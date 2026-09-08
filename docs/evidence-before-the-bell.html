@@ -291,9 +291,9 @@
   <div class="verdict yes">
     <div class="q">Will it run at the open?</div>
     <div class="a">Yes</div>
-    <p>834 tests green, 23 dashboard panels verified in a real browser, service supervised
-    and restart-durable. Session rules and the 15:30 same-day-expiry close are enforced and
-    tested.</p>
+    <p>891 tests green, 23 dashboard panels and all 19 endpoints verified live, service
+    supervised and restart-durable. Session rules and the 15:30 same-day-expiry close are
+    enforced and tested. Data mirrors to Postgres behind a queue that cannot stall the loop.</p>
   </div>
   <div class="verdict no">
     <div class="q">Will it make money?</div>
@@ -589,6 +589,93 @@
   accounted for.</p>
   <p>The two hard gates added today are the highest-confidence money decisions available, and both
   are refusals. That is not a satisfying answer, but it is the one the evidence supports.</p>
+</section>
+
+<section class="col">
+  <div class="kicker">Shipped after this page was first written</div>
+  <h2>Seven controls that existed only on paper</h2>
+  <p class="lede">Each had a config key, a docstring, or a function signature, and no caller.
+  Every one had passing tests.</p>
+
+  <div class="find fixed">
+    <span class="tag">The feedback arrow</span>
+    <h4>The learning loop can now change a decision</h4>
+    <p><em class="term">calibrate()</em> ran every cycle, was rendered on the dashboard, and
+    nothing read it. Band floors and source weights were always passed the frozen priors, so the
+    bot measured itself and adapted nothing. A measured source weight now reaches the score every
+    news cluster is built from, and is persisted &mdash; <em class="term">Calibration.save</em>
+    had existed since the first version with no caller, so on a bot that restarted six times in
+    four days, learning could never accumulate at all.</p>
+    <p>Always derived from the frozen prior plus the whole history, never from the last learned
+    value: compounding would walk a source all the way to its recent evidence, and the rule is
+    that learning moves <em>part way</em>.</p>
+  </div>
+
+  <div class="find fixed">
+    <span class="tag">Kill switch</span>
+    <h4>A halt that could never engage</h4>
+    <p><em class="term">kill_switch_daily_loss_fraction</em> was in config from the first
+    version and the capability ladder had taken a <em class="term">kill_switch</em> argument for
+    just as long. Nothing ever passed it true. It is now computed from the book every cycle, on
+    realised losses and friction paid &mdash; not on unrealised drawdown, which is ordinary and
+    reverses, and halting on it would stop the bot at the worst moment of every normal trade.</p>
+  </div>
+
+  <div class="find fixed">
+    <span class="tag">Flow, measured against tenor</span>
+    <h4>A ratio that scored expiry, not activity</h4>
+    <p>Volume is one day's trading; open interest accumulates over a contract's whole life. So
+    volume-to-open-interest falls with tenor by construction, and steeply &mdash; measured on the
+    live chain, <strong>2.10 at 2&ndash;7 days against 0.34 at 22&ndash;45</strong>. A fixed
+    threshold read a 30-day contract at 0.60 as "quiet" when it was twice as busy as its peers,
+    and a 3-day contract at 1.5 as "fresh positioning" when it was below them.</p>
+    <p>That bias ran directly against raising the contract budget to reach longer-dated
+    contracts, whose entire appeal is a third of the decay rate. The two changes would have
+    fought each other.</p>
+  </div>
+
+  <div class="find fixed">
+    <span class="tag">Book integrity</span>
+    <h4>Two silent ways the record could become wrong</h4>
+    <p>A sell with no position took the <em>opening</em> branch: it credited the proceeds to cash
+    and recorded an uncovered short &mdash; the position R12 exists to forbid, with unbounded
+    loss. And a fill that flipped through zero kept the old side's cost basis, so long 2 at $3.00
+    sold 5 at $1.00 became a short 3 still marked at $3.00, and every later close computed its
+    gain from a number describing a position no longer held.</p>
+  </div>
+
+  <div class="find fixed">
+    <span class="tag">Concurrency</span>
+    <h4>A 500 at exactly the wrong moment</h4>
+    <p>The dashboard serves from a separate thread while the trading loop mutates the positions
+    dictionary. Iterating it live raises "dictionary changed size during iteration" and fails the
+    positions panel at the instant a fill lands &mdash; when someone is most likely to be looking
+    at it.</p>
+  </div>
+
+  <div class="find fixed">
+    <span class="tag">Postgres</span>
+    <h4>24 tables, 41 editable settings, and a queue</h4>
+    <p>Local disk stays the system of record and Postgres receives a copy, because a cycle with a
+    60-second budget cannot have a database in us-west-2 on its critical path. Verified: five rows
+    written during a simulated outage were queued with no exception raised, then drained on
+    recovery with all five present.</p>
+    <p>Settings live in a table and every row is checked before it is believed &mdash; refused, never
+    clamped, since clamping would let a request for 95% of the account appear in the log as though
+    50% had been asked for. Paths and credentials never travel through it, an exclusion a test
+    forced into existence after one run's temporary database path was served back to another as
+    policy.</p>
+  </div>
+
+  <div class="find gate">
+    <span class="tag">Sizing</span>
+    <h4>"Halved in a degraded state" &mdash; read only by tests</h4>
+    <p><em class="term">Level.size_multiplier</em> promised it and nothing applied it, so a
+    degraded system sized exactly like a healthy one. One tension is named rather than resolved
+    silently: the smallest tradeable size is one contract, so halving one gives zero, and taking
+    that literally would turn L3 into a no-trade state &mdash; contradicting the ladder, which
+    explicitly admits L3.</p>
+  </div>
 </section>
 
 <footer class="col">
