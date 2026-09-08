@@ -23,7 +23,10 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import math
 import re
+from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from enum import StrEnum
 
@@ -241,19 +244,79 @@ def title_tokens(title: str) -> frozenset[str]:
     )
 
 
-def title_similarity(a: str, b: str) -> float:
-    """Jaccard overlap of content words, between 0 and 1.
+def build_idf(titles: Iterable[str]) -> dict[str, float]:
+    """Inverse document frequency of each token across a batch of headlines.
+
+    Plain Jaccard counts every shared word equally, and in a single-symbol news
+    corpus that is badly wrong: "tesla" appears in nearly every headline and is
+    evidence of nothing, while "roadster" or "illinois" almost pins the story.
+
+    Measured on 466 live items, the failure this causes is not subtle. These two
+    pairs both scored 0.29 -- the same number, on opposite sides of the only
+    question that matters:
+
+        Tesla 'flying' Roadster demo could come this month      [electrek]
+        Tesla's 'Flying Roadster' May Debut This Month          [inside_evs]
+            -- the same story, seen by two independent outlets
+
+        Tesla climbs 6% ahead of Cybercab event                 [seeking_alpha]
+        10 Facts About The Tesla Cybercab                       [cleantechnica]
+            -- two unrelated pieces that share "tesla" and "cybercab"
+
+    Lowering the threshold to catch the first also catches the second, which
+    would fabricate a second independent source and let a story clear the action
+    threshold on corroboration that does not exist. That is a far worse outcome
+    than not trading, so the discrimination has to come from *which* words are
+    shared rather than from how many.
+
+    `log(1 + n/df)` is that discrimination: a token in one headline out of 466
+    weighs 6.1, a token in all 466 weighs 0.69, so the distinctive word carries
+    roughly nine times the evidence of the ubiquitous one.
+
+    The `1 +` is not cosmetic. The textbook `log(n/df)` gives a token appearing
+    in *every* document a weight of exactly zero -- and in a small batch every
+    token appears in every document, so all weights are zero, the denominator is
+    zero, and **nothing clusters at all**. Three existing tests caught this: two
+    identical headlines scored 0.0 similarity. Live, it would have meant that on
+    a quiet news day -- exactly when a story most needs corroborating -- the
+    clustering silently stopped working. A common word must be weak evidence,
+    never no evidence.
+    """
+    counts: Counter[str] = Counter()
+    n = 0
+    for title in titles:
+        n += 1
+        counts.update(title_tokens(title))
+    if n == 0:
+        return {}
+    return {tok: math.log(1.0 + n / df) for tok, df in counts.items() if df > 0}
+
+
+def title_similarity(a: str, b: str, idf: dict[str, float] | None = None) -> float:
+    """Overlap of content words, between 0 and 1.
 
     Exact-hash matching was the original approach and it failed completely in
     live use: 269 news items produced 268 clusters, because outlets do not write
     identical headlines about the same story. Without grouping there is never any
     corroboration, so every confidence score collapsed to zero and the bot could
     never act.
+
+    With ``idf`` supplied the overlap is weighted by how distinctive each shared
+    word is -- see `build_idf` for the measurement that motivates it. Without it
+    this is plain Jaccard, which is what callers comparing two headlines in
+    isolation get, because an IDF needs a corpus to be computed from.
     """
     ta, tb = title_tokens(a), title_tokens(b)
     if not ta or not tb:
         return 0.0
-    return len(ta & tb) / len(ta | tb)
+    if idf is None:
+        return len(ta & tb) / len(ta | tb)
+    # An unseen token is maximally distinctive: it appeared in neither the batch
+    # nor, therefore, in any other headline.
+    default = max(idf.values(), default=1.0)
+    shared = sum(idf.get(t, default) for t in ta & tb)
+    total = sum(idf.get(t, default) for t in ta | tb)
+    return shared / total if total > 0 else 0.0
 
 
 def classify(title: str, *, is_filing: bool = False) -> EventClass:
@@ -339,7 +402,7 @@ def cluster_items(
     items: list[NewsItem],
     *,
     window_s: float = 10800.0,
-    similarity: float = 0.30,
+    similarity: float = 0.12,
 ) -> list[NewsCluster]:
     """Group items telling the same story.
 
@@ -351,11 +414,30 @@ def cluster_items(
 
     The window is three hours because a story propagates across outlets over
     hours, not minutes.
+
+    The 0.12 threshold is IDF-weighted, so it is not comparable to the 0.30 that
+    preceded it -- weighting by distinctiveness lowers every score, including the
+    real matches. It was chosen from the gap in a hand-labelled set drawn from
+    466 live items: same-story pairs scored 0.135 to 0.345, unrelated pairs
+    sharing only "tesla" and "cybercab" scored 0.082 to 0.091. Nothing sat
+    between 0.091 and 0.135, and 0.12 is inside that gap. On plain Jaccard the
+    two groups overlapped outright (0.250-0.455 against a flat 0.286), so no
+    threshold could have separated them at all.
+
+    Validated on the whole corpus rather than on the labelled pairs alone: seven
+    clusters gained a second distinct source, up from three, the largest cluster
+    stayed at five items, and reading all seven showed six were unambiguously the
+    same event and the seventh was two preview pieces about the same launch.
     """
     ordered = sorted(
         [i for i in items if i.published_ts and i.is_relevant],
         key=lambda i: i.published_ts,
     )
+    # Computed from the batch being clustered, so "common" means common in the
+    # news this symbol is actually generating right now rather than in some
+    # frozen table. On a day when every outlet is writing about a recall, the
+    # word "recall" stops being evidence, which is correct.
+    idf = build_idf(i.title for i in ordered)
     clusters: list[NewsCluster] = []
     for item in ordered:
         best: NewsCluster | None = None
@@ -364,7 +446,8 @@ def cluster_items(
             gap = abs((item.published_ts - c.first_seen).total_seconds())
             if gap > window_s:
                 continue
-            score = max(title_similarity(item.title, other.title) for other in c.items)
+            score = max(title_similarity(item.title, other.title, idf)
+                        for other in c.items)
             if score >= best_score:
                 best, best_score = c, score
         if best is not None:

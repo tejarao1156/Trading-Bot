@@ -10,11 +10,14 @@ from tbot.data.news import (
     NewsItem,
     TimestampKind,
     TimestampPrecision,
+    _stem,
+    build_idf,
     classify,
     cluster_items,
     normalise_title,
     score_cluster,
     title_hash,
+    title_similarity,
 )
 
 T0 = dt.datetime(2026, 9, 3, 14, 0, tzinfo=dt.UTC)
@@ -379,3 +382,87 @@ def test_corroboration_raises_confidence_rather_than_lowering_it():
                           now, ceiling=1.0)
     assert three.confidence > one.confidence
     assert three.c > one.c
+
+
+# ------------------------------------------- corroboration and distinctive words
+def test_a_shared_common_word_is_not_evidence_of_the_same_story():
+    """Plain Jaccard cannot separate these, and the gap is not a tuning problem.
+
+    Measured on 466 live items. Both pairs scored **0.286** on plain Jaccard --
+    the same number on opposite sides of the only question that matters. So no
+    threshold exists that admits the first and refuses the second, and lowering
+    it to catch real corroboration would have fabricated corroboration that does
+    not exist, letting a story clear the action threshold on a second source that
+    was never there.
+    """
+    same = ("Tesla 'flying' Roadster demo could come this month",
+            "Tesla's 'Flying Roadster' May Debut This Month Alongside")
+    different = ("Tesla climbs 6% ahead of Cybercab event",
+                 "10 Facts About The Tesla Cybercab")
+
+    corpus = [*_tsla_corpus(),
+        "Tesla climbs 6% ahead of Cybercab event",
+        "10 Facts About The Tesla Cybercab",
+        "My Tesla Cybercab launch predictions",
+        "Tesla Cybercab Readies for Launch",
+        "Tesla Cybercab Rollout Being Investigated",
+        "Tesla 'flying' Roadster demo could come this month",
+        "Tesla's 'Flying Roadster' May Debut This Month Alongside",
+        "Tesla raises Cybertruck prices by $5,000",
+        "Tesla discontinues its Solar Roof tiles",
+        "Tesla FSD can soon avoid potholes says Elon Musk",
+    ]
+    idf = build_idf(corpus)
+
+    plain_same = title_similarity(*same)
+    plain_diff = title_similarity(*different)
+    assert plain_diff >= plain_same * 0.6, (
+        "the historical failure: unrelated pieces scored as high as real matches"
+    )
+
+    idf_same = title_similarity(*same, idf)
+    idf_diff = title_similarity(*different, idf)
+    assert idf_same > idf_diff * 2, (
+        f"distinctive words must dominate: same={idf_same:.3f} diff={idf_diff:.3f}"
+    )
+
+
+def _tsla_corpus() -> list[str]:
+    """A realistic single-symbol feed: every headline says "Tesla", once each.
+
+    The size matters. IDF separates by how *unusual* a word is, and in a
+    three-item corpus nothing is unusual -- a word in one of three documents is
+    only twice as rare as one in all three. The live measurement that motivated
+    this used 466 items, where the ratio is nine to one.
+    """
+    subjects = ["recalls 12,000 vehicles", "opens a Berlin factory",
+                "beats delivery estimates", "names a chief financial officer",
+                "cuts Model Y pricing", "reports a battery fire",
+                "wins a Nevada tax ruling", "delays the Semi programme",
+                "expands Supercharger access", "settles an Autopilot suit",
+                "starts Optimus production", "halts Shanghai output",
+                "files an annual report", "adds a board director",
+                "raises Cybertruck prices", "opens a Texas showroom",
+                "posts record revenue", "buys a lithium refinery",
+                "faces an NHTSA probe", "launches insurance in Ohio"]
+    return [f"Tesla {s}" for s in subjects]
+
+
+def test_a_word_in_every_headline_carries_almost_no_weight():
+    """"tesla" is in every item of a TSLA feed, so it cannot distinguish stories."""
+    idf = build_idf(_tsla_corpus())
+    assert idf[_stem("tesla")] < idf[_stem("recalls")] / 3, (
+        "a word in every headline must be weak evidence, never decisive"
+    )
+    assert idf[_stem("tesla")] > 0, "but never zero -- that stops all clustering"
+
+
+def test_two_unrelated_headlines_sharing_only_the_ticker_do_not_cluster():
+    """The guard that matters: corroboration must never be manufactured.
+
+    A fabricated second source is worse than no trade at all -- it is the one
+    input the action threshold cannot check for itself.
+    """
+    idf = build_idf(_tsla_corpus())
+    a, b = "Tesla opens a Berlin factory", "Tesla names a chief financial officer"
+    assert title_similarity(a, b, idf) < 0.12, "below the clustering threshold"
