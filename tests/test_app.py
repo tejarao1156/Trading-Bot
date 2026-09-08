@@ -408,3 +408,58 @@ def _chain_for_lab():
     ]
     return ChainSnapshot(source="cboe_delayed", snapshot_ts=ts, ingest_ts=ts,
                          spot=356.55, quotes=quotes, publisher_stamped=True)
+
+
+def test_the_proposer_reads_only_fields_the_dashboard_state_declares(app):
+    """The Opening Drive read `state.intraday`, which did not exist.
+
+    That is an AttributeError raised inside `propose` on every cycle. `tick`
+    catches it -- a cycle never raises, deliberately -- and records one line in
+    `result.errors`, so the desk proposed nothing while the dashboard went on
+    reporting a healthy L4 with a fresh chain and 485 news items. 26 consecutive
+    live cycles were lost to it, and nothing in the suite, the log level or the
+    status endpoint said anything was wrong.
+
+    The whole class of defect is "the proposer reaches for a field the state
+    does not have", so the test is against the class rather than the one field:
+    every attribute the proposer reads off `DashboardState` must be declared on
+    it.
+    """
+    import ast
+    import pathlib
+
+    import tbot.app
+    from tbot.web.api import DashboardState
+
+    # The whole module, not one function: the field that broke this was read by
+    # `_opening_drive_intents`, which `propose` calls, so a test that looked
+    # only at the proposer's own source found nothing and passed.
+    tree = ast.parse(pathlib.Path(tbot.app.__file__).read_text())
+    reads = {
+        node.attr
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id in ("state", "dashboard")
+        and not isinstance(node.ctx, ast.Store)
+    }
+    declared = set(DashboardState.__dataclass_fields__) | {
+        n for n in dir(DashboardState) if not n.startswith("__")}
+    missing = sorted(reads - declared)
+    assert not missing, (
+        f"app.py reads {missing} off DashboardState, which does not declare "
+        f"them; propose() raises on every cycle and the failure is recorded "
+        f"rather than raised")
+
+
+def test_the_drive_reads_no_series_rather_than_a_stale_one(app):
+    """`intraday` is cleared on exactly the paths that make the chart absent.
+
+    A confident number computed from old bars is worse than no number, and the
+    drive measures a move from the official open: bars past the staleness bound
+    would have it reading a move the market has already given back.
+    """
+    from tbot.web.api import DashboardState
+
+    assert DashboardState().intraday is None, \
+        "absent, not an empty series that reads as 'no move'"

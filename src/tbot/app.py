@@ -1115,14 +1115,25 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
         # confident number computed from old bars is worse than no number.
         series = bar_cache["series"]
         at = bar_cache["at"]
+        # Published for every consumer of the series, not just the chart. The
+        # Opening Drive reads it off the dashboard state, and it is set to None
+        # on exactly the paths that make the chart absent -- no bars, or bars
+        # past the staleness bound -- so the drive cannot be the one component
+        # still trusting a series the rest of the system has given up on.
         if series is None or at is None:
+            if dashboard is not None:
+                dashboard.intraday = None
             return None
         age_s = (now_ - at).total_seconds()
         if age_s > STALE_BAR_LIMIT_S:
             log.warning("five-minute bars are %.0f minutes old, past the "
                         "%.0f-minute limit; the chart reads as absent rather "
                         "than stale", age_s / 60, STALE_BAR_LIMIT_S / 60)
+            if dashboard is not None:
+                dashboard.intraday = None
             return None
+        if dashboard is not None:
+            dashboard.intraday = series
         return read_regime(series)
 
     def get_marks() -> dict[str, float]:

@@ -144,6 +144,21 @@ class DashboardState:
     watchdog: object | None = None
     learning: dict = field(default_factory=dict)
     daily_closes: list = field(default_factory=list)
+    intraday: object | None = None
+    """The five-minute series, as the chart reader last saw it.
+
+    Published beside ``daily_closes`` and for the same reason: the Opening Drive
+    measures the move from the official open off these bars, and it read them
+    from this object before this object had them. That is an AttributeError
+    inside ``propose``, and a cycle never raises -- so it was recorded as one
+    line in ``result.errors`` and the desk simply proposed nothing, on every
+    cycle, with the dashboard reporting a healthy L4. 26 consecutive live cycles
+    were lost to it before a blue-green boot on the spare port surfaced it.
+
+    ``None`` rather than an empty series when the bars are absent or past the
+    staleness bound, because the drive must read that as "unknown" and refuse,
+    never as "no move".
+    """
     trigger_outcomes: dict = field(default_factory=dict)
     gamma: object | None = None
     vols: dict = field(default_factory=dict)
