@@ -482,3 +482,74 @@ def test_both_new_rules_are_actually_registered():
     )
     assert r17_no_premium_across_earnings in RULES
     assert r18_no_zero_dte_premium in RULES
+
+
+# ================================================ the kill switch, finally armed
+def test_the_kill_switch_halts_the_day_once_the_loss_limit_is_crossed():
+    """`kill_switch_daily_loss_fraction` was declared from the first version and
+    passed to the ladder by nobody. The parameter existed, the config key
+    existed, and the control could never engage.
+    """
+    import datetime as dt
+
+    from tbot.broker.base import Fill
+    from tbot.risk.portfolio import Portfolio
+
+    day = dt.date(2026, 9, 8)
+    at = dt.datetime(2026, 9, 8, 14, 0, tzinfo=dt.UTC)
+    pf = Portfolio(starting_cash=5000.0)
+    pf.apply_fill(Fill(occ_symbol="TSLA260918C00380000", quantity=2, price=2.00,
+                       fees=0.16, filled_at=at), fill_key="a")
+    pf.apply_fill(Fill(occ_symbol="TSLA260918C00380000", quantity=-2, price=0.50,
+                       fees=0.16, filled_at=at), fill_key="b")
+
+    assert pf.realised_on(day) < 0, "the day closed out at a loss"
+    lost = pf.day_loss_fraction(day, equity=pf.equity())
+    assert lost > 0.05, f"{lost:.1%} of equity gone today"
+
+
+def test_a_profitable_day_never_trips_the_switch():
+    import datetime as dt
+
+    from tbot.broker.base import Fill
+    from tbot.risk.portfolio import Portfolio
+
+    day = dt.date(2026, 9, 8)
+    at = dt.datetime(2026, 9, 8, 14, 0, tzinfo=dt.UTC)
+    pf = Portfolio(starting_cash=5000.0)
+    pf.apply_fill(Fill(occ_symbol="TSLA260918C00380000", quantity=1, price=1.00,
+                       fees=0.08, filled_at=at), fill_key="a")
+    pf.apply_fill(Fill(occ_symbol="TSLA260918C00380000", quantity=-1, price=3.00,
+                       fees=0.08, filled_at=at), fill_key="b")
+    assert pf.day_loss_fraction(day, equity=pf.equity()) == 0.0
+
+
+def test_yesterdays_loss_does_not_halt_this_morning():
+    """A running total cannot answer "how much today", and a loss carried from
+    last week must not stop the bot at the open."""
+    import datetime as dt
+
+    from tbot.broker.base import Fill
+    from tbot.risk.portfolio import Portfolio
+
+    yesterday = dt.datetime(2026, 9, 4, 14, 0, tzinfo=dt.UTC)
+    pf = Portfolio(starting_cash=5000.0)
+    pf.apply_fill(Fill(occ_symbol="TSLA260918C00380000", quantity=3, price=2.00,
+                       fees=0.24, filled_at=yesterday), fill_key="a")
+    pf.apply_fill(Fill(occ_symbol="TSLA260918C00380000", quantity=-3, price=0.10,
+                       fees=0.24, filled_at=yesterday), fill_key="b")
+
+    assert pf.day_loss_fraction(dt.date(2026, 9, 4), equity=pf.equity()) > 0.05
+    assert pf.day_loss_fraction(dt.date(2026, 9, 8), equity=pf.equity()) == 0.0
+
+
+def test_an_engaged_kill_switch_halts_the_ladder():
+    """L0 is the level that opens nothing. The switch has to reach it."""
+    from tbot.ops.health import CapabilityLadder as _Ladder
+    from tbot.ops.health import Level, SourceRegistry
+
+    ladder = _Ladder(registry=SourceRegistry())
+    halted = ladder.evaluate(TRADING_TS, market_open=True,
+                             has_unpriceable_position=False, kill_switch=True)
+    assert halted is Level.L0_HALTED
+    assert not halted.may_open

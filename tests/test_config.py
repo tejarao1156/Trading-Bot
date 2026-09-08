@@ -171,7 +171,6 @@ _PENDING_KEYS = frozenset({
     "fee_sec_per_million_sell",
     "chain_poll_seconds",
     "news_poll_seconds",
-    "kill_switch_daily_loss_fraction",
     "supabase_url",
     "parquet_dir",
     "source_cboe_enabled",

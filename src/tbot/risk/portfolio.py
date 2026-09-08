@@ -61,6 +61,14 @@ class Portfolio:
     realised_pnl: float = 0.0
     fees_paid: float = 0.0
     friction_by_day: dict[dt.date, float] = field(default_factory=dict)
+    realised_by_day: dict[dt.date, float] = field(default_factory=dict)
+    """Realised profit and loss, per trading day.
+
+    Needed by the kill switch, which asks how much has been lost *today* rather
+    than in total. Keyed by day for the same reason `friction_by_day` is: a
+    running total cannot answer that question, and a loss carried from last week
+    must not halt trading this morning.
+    """
     _seen_fills: set[str] = field(default_factory=set)
 
     def __post_init__(self) -> None:
@@ -99,6 +107,8 @@ class Portfolio:
             gain = (price - pos.avg_cost) * 100.0 * closing * direction
             pos.realised += gain
             self.realised_pnl += gain
+            day = fill.filled_at.date()
+            self.realised_by_day[day] = self.realised_by_day.get(day, 0.0) + gain
 
         pos.quantity += qty
         if pos.quantity == 0:
@@ -132,6 +142,22 @@ class Portfolio:
 
     def friction_spent(self, day: dt.date) -> float:
         return self.friction_by_day.get(day, 0.0)
+
+    def realised_on(self, day: dt.date) -> float:
+        """Profit and loss closed out on one day. Negative is a loss."""
+        return self.realised_by_day.get(day, 0.0)
+
+    def day_loss_fraction(self, day: dt.date, *, equity: float) -> float:
+        """Today's realised loss as a share of equity. Zero when up.
+
+        Friction counts. A day spent entirely on bid-ask is a day the account
+        got smaller, and a kill switch that ignored it would let the book be
+        ground down by a cost it was told not to measure.
+        """
+        if equity <= 0:
+            return 0.0
+        lost = -(self.realised_on(day) - self.friction_spent(day))
+        return max(0.0, lost / equity)
 
     def equity(self, marks: dict[str, float] | None = None) -> float:
         """Cash plus the marked value of open positions.

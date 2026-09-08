@@ -155,9 +155,17 @@ class Engine:
         # 2. Capability level, from live health plus what we can price.
         marks = self._safe_marks(result)
         unpriceable = self.portfolio.unpriceable(marks)
+        # The kill switch. `kill_switch_daily_loss_fraction` had been declared
+        # since the first version and passed to the ladder by nobody, so the
+        # parameter existed, the config key existed, and the control could never
+        # engage. Now it is computed from the book every cycle.
+        killed, kill_why = self._kill_switch(local.date(), marks)
+        if killed:
+            result.errors.append(kill_why)
         level = self.ladder.evaluate(
             now, market_open=market_open,
             has_unpriceable_position=bool(unpriceable),
+            kill_switch=killed,
         )
         result.level = level
         if unpriceable:
@@ -325,6 +333,28 @@ class Engine:
         sink.append(f"{pos.occ_symbol} {decision.describe()} [{outcome}]")
 
     # ----------------------------------------------------------------- utils
+    def _kill_switch(self, day, marks) -> tuple[bool, str]:
+        """Halt for the day once realised losses cross the configured share.
+
+        Realised only, and deliberately. An unrealised drawdown on an open
+        option position is normal and reverses routinely; halting on it would
+        stop the bot at the worst moment of every ordinary trade. What cannot
+        reverse is money already closed out, and friction already paid.
+
+        Never raises: a kill switch that could itself fail the cycle would be a
+        new way to stop trading rather than a control on it.
+        """
+        try:
+            fraction = float(self.config.get("kill_switch_daily_loss_fraction", 0.05))
+            equity = self.portfolio.equity(marks)
+            lost = self.portfolio.day_loss_fraction(day, equity=equity)
+            if lost >= fraction > 0:
+                return True, (f"kill switch: {lost:.1%} of equity lost today, "
+                              f"limit {fraction:.1%}")
+        except Exception:
+            return False, ""
+        return False, ""
+
     def _safe_marks(self, result: CycleResult) -> dict[str, float]:
         try:
             return self.marks()
