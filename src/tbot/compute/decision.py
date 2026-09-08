@@ -29,12 +29,52 @@ from tbot.compute.conviction import chart_path, combine_paths, news_path
 from tbot.compute.regime import Regime
 from tbot.learning.precedent import Precedent
 
-__all__ = ["ACT_THRESHOLD", "ContractSignal", "rank_contracts", "score_contract"]
+__all__ = ["ACT_THRESHOLD", "TYPICAL_VOL_OI_BY_DTE", "ContractSignal",
+           "rank_contracts", "score_contract", "typical_vol_oi"]
 
 # The operator's number: at 75% the bot trades one contract.
 ACT_THRESHOLD = 0.75
 # Below this the contract is not even shown as a candidate.
 SHOW_THRESHOLD = 0.35
+
+
+TYPICAL_VOL_OI_BY_DTE: tuple[tuple[int, float], ...] = (
+    (1, 3.00),
+    (7, 2.10),
+    (21, 0.59),
+    (45, 0.34),
+    (10_000, 0.30),
+)
+"""Median volume over open interest, by days to expiry. Measured, not assumed.
+
+The ratio falls with tenor **by construction** and the fall is steep: volume is
+one day's trading while open interest accumulates over the contract's whole
+life, so a month-dated contract starts every session with weeks of inventory in
+its denominator. Measured on the live chain across contracts this account can
+actually buy:
+
+    2-7 days   median 2.10
+    8-21 days  median 0.59
+    22-45 days median 0.34
+
+A fixed threshold therefore reads tenor rather than activity: a 30-day contract
+at 0.60 is twice as busy as its peers and scored "quiet", while a 3-day contract
+at 1.5 is *below* its peers and scored "fresh positioning". The bias runs
+directly against the per-contract budget being raised to reach longer-dated
+contracts, whose whole appeal is a third of the decay rate.
+
+So the comparison is against a contract's own tenor. The question worth asking
+is whether this contract is unusually active for its expiry, and a raw ratio
+cannot answer it.
+"""
+
+
+def typical_vol_oi(dte: int) -> float:
+    """Median volume-to-open-interest for contracts of this tenor."""
+    for ceiling, value in TYPICAL_VOL_OI_BY_DTE:
+        if dte <= ceiling:
+            return value
+    return TYPICAL_VOL_OI_BY_DTE[-1][1]
 
 
 def _flow_factor(row: ContractRow, direction: str) -> tuple[float, str]:
@@ -45,6 +85,10 @@ def _flow_factor(row: ContractRow, direction: str) -> tuple[float, str]:
     downward one, but flow never says who opened the position or why, so the
     factor is capped well below 1 and a contract on the wrong side of the view
     is penalised rather than merely ignored.
+
+    Measured **relative to the contract's own tenor** -- see
+    `TYPICAL_VOL_OI_BY_DTE` for why a raw ratio scores expiry rather than
+    activity.
     """
     if row.vol_oi is None or row.open_interest <= 0:
         return 0.5, "no open interest to compare volume against"
@@ -52,13 +96,17 @@ def _flow_factor(row: ContractRow, direction: str) -> tuple[float, str]:
              (direction == "down" and row.right == "P")
     if not agrees:
         return 0.35, f"a {row.right} does not express a {direction} view"
-    if row.vol_oi >= 2.0:
-        return 0.95, f"volume is {row.vol_oi:.1f}x open interest, heavy fresh positioning"
-    if row.vol_oi >= 1.0:
-        return 0.85, f"volume is {row.vol_oi:.1f}x open interest, fresh positioning"
-    if row.vol_oi >= 0.3:
-        return 0.70, f"volume is {row.vol_oi:.1f}x open interest, ordinary activity"
-    return 0.55, f"volume is only {row.vol_oi:.2f}x open interest, quiet"
+
+    baseline = typical_vol_oi(row.dte)
+    relative = row.vol_oi / baseline if baseline > 0 else 0.0
+    how = f"{row.vol_oi:.1f}x open interest, {relative:.1f}x the usual at {row.dte}d"
+    if relative >= 2.0:
+        return 0.95, f"volume is {how} -- heavy fresh positioning"
+    if relative >= 1.2:
+        return 0.85, f"volume is {how} -- fresh positioning"
+    if relative >= 0.5:
+        return 0.70, f"volume is {how} -- ordinary activity"
+    return 0.55, f"volume is only {how} -- quiet"
 
 
 def _precedent_factor(p: Precedent | None, direction: str) -> tuple[float, str]:

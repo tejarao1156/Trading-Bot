@@ -328,13 +328,21 @@ def test_the_odds_served_to_the_dashboard_carry_their_horizon(snapshot):
 
 def test_the_flow_factor_on_the_blockers_panel_was_a_hardcoded_constant(snapshot):
     """0.95 was a literal on the one panel whose job is to explain why the bot is
-    not trading. Measured on the 2026-09-03 capture, the best of the 14 affordable
-    and liquid candidates carries 0.85, so the fabricated number overstated the
-    reachable ceiling by 12%."""
+    not trading, so the fabricated number overstated the reachable ceiling.
+
+    The measured answer is now 0.70 rather than the 0.85 this test first
+    recorded, and the change is the point rather than a regression. Flow is
+    measured against a contract's own tenor: this candidate expires in a day,
+    where the median volume-to-open-interest is 3.0, so 1.8x is *below* its peers
+    and reads as ordinary activity. Against the old fixed threshold the same
+    contract read as "fresh positioning" -- which scored its expiry rather than
+    its activity.
+    """
     body = TestClient(create_app(dashboard(snapshot))).get("/api/blockers").json()
     flow = next(f for f in body["factors"] if f["name"] == "flow")
-    assert flow["value"] == pytest.approx(0.85)
+    assert flow["value"] == pytest.approx(0.70)
     assert "1.8x open interest" in flow["why"]
+    assert "the usual at" in flow["why"], "the comparison must be visible"
     assert "TSLA260904C00402500" in flow["why"]
 
 
@@ -364,3 +372,56 @@ def test_a_feature_with_no_call_site_is_not_reported_live(snapshot):
     body = TestClient(create_app(dashboard(snapshot))).get("/api/features").json()
     by_name = {r["name"]: r for r in body["features"]}
     assert by_name["LLM rotation"]["state"] == "BUILDING"
+
+
+def test_flow_is_measured_against_the_contracts_own_tenor():
+    """Volume is one day's trading; open interest accumulates over a contract's
+    whole life. So the ratio falls with tenor by construction, and steeply --
+    measured on the live chain, a median of 2.10 at 2-7 days against 0.34 at
+    22-45.
+
+    A fixed threshold therefore scores expiry rather than activity, and the bias
+    runs directly against the per-contract budget being raised to reach
+    longer-dated contracts, whose whole appeal is a third of the decay rate.
+    """
+    import datetime as dt
+
+    from tbot.compute.contracts import ContractRow
+    from tbot.compute.decision import _flow_factor, typical_vol_oi
+
+    def row(dte, vol_oi):
+        return ContractRow(
+            occ_symbol="TSLA260918C00370000", strike=370.0, right="C",
+            expiry=dt.date(2026, 9, 18), dte=dte, premium=3.0, cost=300.0,
+            bid=2.95, ask=3.05, spread_fraction=0.03, volume=vol_oi * 1000,
+            open_interest=1000, vol_oi=vol_oi, gex=1e6, delta=0.35, iv=0.45,
+            friction=12.0, unusual=False)
+
+    # A 30-day contract at 0.60 is roughly twice as busy as its peers...
+    long_busy, why_long = _flow_factor(row(30, 0.60), "up")
+    # ...while a 3-day contract at 1.5 is below its own median of 2.10.
+    short_quiet, _ = _flow_factor(row(3, 1.50), "up")
+
+    assert long_busy > short_quiet, (
+        "a raw ratio would rank these the other way round, on tenor alone"
+    )
+    assert "the usual at 30d" in why_long
+
+    assert typical_vol_oi(3) > typical_vol_oi(30) > typical_vol_oi(200)
+
+
+def test_a_contract_far_above_its_tenors_median_still_reads_as_heavy():
+    import datetime as dt
+
+    from tbot.compute.contracts import ContractRow
+    from tbot.compute.decision import _flow_factor
+
+    r = ContractRow(
+        occ_symbol="TSLA261016C00400000", strike=400.0, right="C",
+        expiry=dt.date(2026, 10, 16), dte=38, premium=3.0, cost=300.0,
+        bid=2.95, ask=3.05, spread_fraction=0.03, volume=2000,
+        open_interest=1000, vol_oi=2.0, gex=1e6, delta=0.3, iv=0.45,
+        friction=12.0, unusual=True)
+    value, why = _flow_factor(r, "up")
+    assert value == 0.95
+    assert "heavy fresh positioning" in why
