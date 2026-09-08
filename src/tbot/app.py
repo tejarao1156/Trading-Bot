@@ -55,6 +55,7 @@ from tbot.learning.precedent import PrecedentBook
 from tbot.market_calendar import ET, session_for
 from tbot.ops.health import CapabilityLadder, SourceRegistry
 from tbot.ops.supervisor import Checkpoint, Restart, Supervisor, Watchdog
+from tbot.research.trials import TrialRegistry
 from tbot.risk.order import Leg, OrderIntent, Side
 from tbot.risk.rules import passes_liquidity
 from tbot.storage.config_table import ConfigTable
@@ -322,6 +323,10 @@ class Application:
                 self.dashboard.precedent = loop.precedent
                 self.dashboard.calibration = loop.calibration
                 self.dashboard.learning = loop.summary()
+                # The loop itself, so the readiness gate can read each outcome's
+                # profit, cost and date rather than a summary that has already
+                # thrown those away.
+                self.dashboard.learning_loop = loop
 
     def _save_calibration(self, cal) -> None:
         """Persist what was learned, so a restart does not discard it.
@@ -813,6 +818,9 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
     # for type and against a hard bound before it is believed: a settings table
     # feeds the risk engine rather than bypassing it, and a bad value there does
     # not look like an order -- it looks like a policy, and is obeyed silently.
+    # How many configurations this project has ever evaluated. The readiness
+    # gate widens its interval by it, so a result selected from many attempts is
+    # not read as though it were the only one tried.
     overlay = settings.load(config)
     if overlay:
         config = {**config, **overlay}
@@ -997,6 +1005,11 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
     )
     dashboard.regime_reader = get_regime
     dashboard.chain_router = chain_router
+    # How many configurations this project has ever evaluated. The readiness
+    # gate widens its interval by it, so a result selected from many attempts is
+    # not read as though it were the only one tried.
+    dashboard.n_trials = max(1, TrialRegistry(
+        path=Path(config["data_dir"]) / "trials.json").n)
 
     engine = Engine(
         ladder=CapabilityLadder(registry),

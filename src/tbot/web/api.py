@@ -112,6 +112,20 @@ class DashboardState:
     clusters: list[NewsCluster] = field(default_factory=list)
     calibration: object | None = None
     precedent: object | None = None
+    learning_loop: object | None = None
+    """The loop itself, for the readiness gate to read resolved outcomes from.
+
+    `learning` holds a summary dict, which is enough to render but not enough to
+    judge: the gate needs each trade's own profit, cost and date. Passing the
+    loop rather than widening the summary keeps one source of truth.
+    """
+
+    n_trials: int = 1
+    """Configurations evaluated, from the trial registry.
+
+    A result selected from thirty attempts is a weaker claim than the same
+    result from one, and the readiness gate widens its interval accordingly.
+    """
     regime: object | None = None
     regime_reader: object | None = None
     chain_router: object | None = None
@@ -282,6 +296,50 @@ def _blocker_flow(state: DashboardState) -> tuple[float | None, str]:
     best = max(rows, key=lambda r: _flow_factor(r, "up")[0])
     factor, why = _flow_factor(best, "up")
     return factor, f"{best.occ_symbol}: {why} (best of {len(rows)} candidates)"
+
+
+def _readiness_view(state: DashboardState) -> dict[str, Any]:
+    """Whether any strategy has earned real money yet. Usually not, and it says why.
+
+    Reads the resolved reflections, which are the only record of a belief and
+    its outcome together. Never raises: a verdict that can break the dashboard
+    would take out the panel that explains why the bot is not trading.
+    """
+    from tbot.research.readiness import assess_readiness
+
+    loop = getattr(state, "learning_loop", None)
+    resolved = list(getattr(getattr(loop, "reflections", None), "resolved", []) or [])
+    if not resolved:
+        return {"ready": False, "trades": 0,
+                "summary": "NOT READY: no resolved trades yet",
+                "failures": ["nothing has been graded, so nothing can be judged"]}
+
+    class _T:
+        __slots__ = ("net", "opened", "won")
+
+        def __init__(self, refl):
+            o = refl.outcome
+            cost = (o.friction or 0.0) + (o.fees or 0.0)
+            self.net = o.realised_pnl - cost
+            self.opened = refl.resolved_at.date()
+            self.won = self.net > 0
+
+    try:
+        trials = getattr(state, "n_trials", 1) or 1
+        v = assess_readiness([_T(r) for r in resolved], n_trials=int(trials))
+    except Exception as exc:                       # never break the panel
+        return {"ready": False, "trades": len(resolved),
+                "summary": f"readiness not computable: {type(exc).__name__}",
+                "failures": []}
+    return {
+        "ready": v.ready, "trades": v.trades, "trading_days": v.trading_days,
+        "win_rate": v.win_rate, "wilson_low": v.wilson_low,
+        "breakeven": v.breakeven, "margin": v.margin,
+        "net_after_costs": v.net_after_costs,
+        "net_after_haircut": v.net_after_haircut,
+        "max_drawdown": v.max_drawdown, "n_trials": v.n_trials,
+        "summary": v.summary(), "failures": v.failures, "notes": v.notes,
+    }
 
 
 def _busiest_contract(snap, expiry, budget: float) -> dict[str, Any]:
@@ -1076,9 +1134,15 @@ def create_app(state: DashboardState) -> FastAPI:
         cal = state.calibration
         if cal is None:
             return {"available": False,
-                    "note": "no calibration yet; every threshold at its prior"}
+                    "note": "no calibration yet; every threshold at its prior",
+                    "readiness": _readiness_view(state)}
         return {
             "available": True,
+            # The gate between virtual money, paper money and real money. Shown
+            # here rather than computed and filed away: a readiness verdict
+            # nobody can see is a readiness verdict nobody acts on, and this
+            # repository has a habit of building those.
+            "readiness": _readiness_view(state),
             "observations": getattr(cal, "observations", 0),
             "is_learning": getattr(cal, "is_learning", False),
             "summary": cal.summary() if hasattr(cal, "summary") else "",
