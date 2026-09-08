@@ -19,6 +19,14 @@ dependencies = [
     "structlog>=24.1",
     "fastapi>=0.115",
     "uvicorn[standard]>=0.30",
+    # The Postgres mirror. Undeclared until 2026-09-08, which meant any clean
+    # install -- a container, a new machine, CI -- came up with the mirror
+    # silently off: `PostgresMirror.connect` catches the ImportError, logs at
+    # WARNING and sets `enabled = False`, so nothing raises and nothing is
+    # queued. Five of its own tests fail on such an install and the bot does
+    # not. `[binary]` because building libpq from source needs a toolchain in
+    # the runtime image for no benefit; manylinux and macOS wheels both exist.
+    "psycopg[binary]>=3.1",
 ]
 
 [project.optional-dependencies]
@@ -30,6 +38,12 @@ dev = [
     "freezegun>=1.5",
     "respx>=0.21",
     "httpx>=0.27",
+    # `scripts/verify_ui.py` drives a real Chromium, because endpoints
+    # returning 200 did not catch a duplicate `const` that left every panel
+    # blank for four days. Undeclared until 2026-09-08, so the one check that
+    # can see a blank dashboard was absent from any clean checkout.
+    # Needs `playwright install chromium` after pip; dev only, never shipped.
+    "playwright>=1.44",
 ]
 
 [project.scripts]

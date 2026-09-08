@@ -1,0 +1,89 @@
+# The bot, unattended.
+#
+#   docker compose build
+#   docker compose up -d
+#   docker compose logs -f
+#
+# Live orders are OFF unless you set TBOT_DRY_RUN=false below. The image
+# defaults to a dry run on purpose: placing orders is a decision made per
+# deployment, never a property of the artefact.
+
+services:
+  tbot:
+    build:
+      context: .
+      target: runtime
+    image: tbot:runtime
+    container_name: tbot
+
+    # `unless-stopped`, not `always`: `always` restarts the container when the
+    # Docker daemon starts even if you deliberately stopped it, which is how a
+    # bot you switched off comes back trading on a host reboot. This is the
+    # direct replacement for the launchd LaunchAgent's KeepAlive + RunAtLoad.
+    restart: unless-stopped
+
+    env_file:
+      - .env
+    environment:
+      # Paper trading with the internal simulator. Set to "false" only when you
+      # mean it; there is no second confirmation anywhere downstream.
+      TBOT_DRY_RUN: "true"
+      TBOT_DATA_DIR: /data
+      TBOT_BIND_HOST: "0.0.0.0"
+
+    ports:
+      # Bound to the HOST's loopback, not 0.0.0.0. The dashboard is read-only
+      # and enforced so by test, but it has no authentication and it shows
+      # positions, cash and every decision. Use an SSH tunnel or a Cloudflare
+      # tunnel to reach it from elsewhere; do not publish it on 0.0.0.0 and
+      # call that done.
+      - "127.0.0.1:8787:8787"
+
+    volumes:
+      # A NAMED volume, not a bind mount. The trade ledger is SQLite in WAL
+      # mode, and WAL needs a filesystem that can mmap the -shm file; Docker
+      # Desktop's VirtioFS bind mounts are the one class where that is
+      # unreliable, and SQLite downgrades to `delete` mode silently rather than
+      # failing. A named volume lives in the Linux VM's own filesystem.
+      - tbot-data:/data
+
+    healthcheck:
+      # Defined in the Dockerfile. It reads the heartbeat age rather than the
+      # port, because a dashboard answering 200 while the trading loop has
+      # stopped is a failure this repository has already shipped once.
+      #
+      # Note what Docker does with an unhealthy container: nothing. It marks it
+      # and moves on. The escalation is the process exiting non-zero, which the
+      # restart policy then acts on.
+      start_period: 180s
+
+    stop_grace_period: 45s
+    # Longer than a cycle. The loop finishes what it is doing and the learning
+    # store is flushed before the process is killed; 10s (the default) lands in
+    # the middle of a cycle most of the time.
+
+    logging:
+      driver: json-file
+      options:
+        # Without this the log grows without bound. The bot logs every HTTP
+        # request at INFO and produced 6 MB in four days.
+        max-size: "20m"
+        max-file: "5"
+
+
+volumes:
+  tbot-data:
+    # Everything irreplaceable lives here: the trade ledger, the lessons, the
+    # trial registry, the lab journal, the LLM spend ledger.
+    #
+    # A volume is NOT a backup. `docker volume rm`, a wrong `--rm`, or a host
+    # disk failure loses all of it, and lessons.json has already been destroyed
+    # once on this machine. Take an off-host copy on a schedule:
+    #
+    #   docker compose stop tbot
+    #   docker run --rm -v tbot-data:/data:ro -v "$PWD":/out busybox \
+    #     tar czf /out/tbot-$(date +%Y%m%dT%H%M%S).tgz -C /data .
+    #   docker compose start tbot
+    #
+    # Stopped, because a running container's WAL makes the tar inconsistent.
+    name: tbot-data

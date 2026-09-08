@@ -1774,8 +1774,9 @@ def _serve(app: Application, *, port: int, max_cycles: int | None) -> None:
                 app.request_stop_loop()
 
     threading.Thread(target=watch, daemon=True, name="tbot-watchdog").start()
-    log.info("command centre on http://127.0.0.1:%d", port)
-    uvicorn.run(create_app(app.dashboard), host="127.0.0.1", port=port,
+    host = str(app.config.get("bind_host", "127.0.0.1"))
+    log.info("command centre on http://%s:%d", host, port)
+    uvicorn.run(create_app(app.dashboard), host=host, port=port,
                 log_level="warning")
 
 

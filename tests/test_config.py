@@ -296,3 +296,42 @@ def test_the_position_cap_can_also_afford_a_contract_at_the_cap():
     cfg = load_config(env={})
     per_position = cfg["capital"] * cfg["max_position_fraction"]
     assert per_position >= cfg["max_cost_per_contract"]
+
+
+def test_the_dashboard_binds_loopback_unless_told_otherwise():
+    """The page shows positions, cash and every decision, with no auth.
+
+    Read-only and enforced so by test, which is not the same as safe to expose.
+    """
+    from tbot.config import load_config
+
+    assert load_config(env={})["bind_host"] == "127.0.0.1"
+    assert load_config(env={"TBOT_BIND_HOST": "0.0.0.0"})["bind_host"] == "0.0.0.0"
+
+
+def test_the_bind_address_can_never_be_set_from_the_shared_settings_table():
+    """A settings row that widens the bind address is a remotely triggered
+    change in exposure, which is the one thing a config table must not be able
+    to do. It sits beside `dry_run` for the same reason."""
+    from tbot.storage.config_table import NEVER_SHARED
+
+    assert "bind_host" in NEVER_SHARED
+    assert "dry_run" in NEVER_SHARED
+
+
+def test_the_server_binds_what_the_config_says():
+    """`uvicorn.run(host="127.0.0.1")` was hardcoded.
+
+    Inside a container that binds the *container's* loopback, so `-p 8787:8787`
+    publishes a port nothing listens on. The healthcheck still passes, because
+    it runs inside the namespace, and only a human trying to open the page finds
+    out. Measured 2026-09-08: 000 from the host, 200 from inside the same
+    container.
+    """
+    import inspect
+
+    import tbot.app as app_mod
+
+    src = inspect.getsource(app_mod._serve)
+    assert 'host="127.0.0.1"' not in src, "the bind address is hardcoded again"
+    assert 'bind_host' in src

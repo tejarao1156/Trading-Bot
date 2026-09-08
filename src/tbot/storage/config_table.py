@@ -62,7 +62,9 @@ NEVER_SHARED: frozenset[str] = frozenset({
     # Identity and mode. Changing what the bot trades, or whether it is in
     # learning mode, from a row is a bigger decision than a settings table
     # should be able to make on its own.
-    "symbol", "dry_run", "learning_mode",
+    "symbol", "dry_run",
+    # Exposure is a host decision, never a row in a shared table.
+    "bind_host", "learning_mode",
 })
 """Keys that never travel through the settings table, in either direction.
 

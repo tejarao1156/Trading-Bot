@@ -258,6 +258,17 @@ DEFAULTS: dict[str, Any] = {
     # turned off is a component whose cost cannot be measured.
     "lab_enabled": True,
     # --- storage ---
+    # Which interface the dashboard binds. Loopback by default, because the
+    # page shows positions, cash and every decision, and it has no
+    # authentication -- it is read-only and enforced so by test, which is not
+    # the same as being safe to expose.
+    #
+    # A container must set 0.0.0.0, or `-p 8787:8787` publishes a port nothing
+    # listens on: uvicorn binds the *container's* loopback, the healthcheck
+    # passes because it runs inside the namespace, and only a human trying to
+    # open the page finds out. Measured 2026-09-08: 000 from the host, 200 from
+    # inside the same container.
+    "bind_host": "127.0.0.1",
     "data_dir": os.path.join(os.path.expanduser("~"), ".trading-bot"),
     "sqlite_path": "",                  # derived from data_dir when empty
     "supabase_url": "",
