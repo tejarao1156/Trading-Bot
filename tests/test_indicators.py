@@ -58,8 +58,40 @@ def test_rsi_first_value_is_the_classic_figure():
 def test_rsi_warmup_suppresses_unconverged_values():
     """EC-56: a half-converged recursive average must not be published."""
     assert all(v is None for v in rsi(WILDER, 14, warmup=14)[:14])
-    assert all(v is None for v in rsi(WILDER, 14))          # default warmup 250
-    assert RSI_WARMUP == 250
+    assert all(v is None for v in rsi(WILDER, 14))
+    assert RSI_WARMUP == 180
+
+
+def test_the_warmup_is_long_enough_to_have_converged_and_no_longer():
+    """250 was conservative by argument; 180 is conservative by measurement.
+
+    Feeding progressively fewer of the same 235 live five-minute bars and
+    comparing the final value against the full series: 200 bars agree to five
+    decimal places, 180 differ by 0.00001 of an RSI point, and even 120 differ
+    by 0.0013 -- against thresholds set at 70 and 30.
+
+    The length is not free. The permitted intraday source offers a five-day
+    window at most: 390 bars on a normal week and 235 after a holiday Monday.
+    At 250 the chart went unavailable for whole sessions, reported as "not
+    enough bars to read the chart" and indistinguishable from an outage. On
+    2026-09-08 RSI was 74.6, above its threshold, and the chart could not say so.
+    """
+    import random
+
+    rng = random.Random(20260908)
+    series = [350.0]
+    for _ in range(600):
+        series.append(max(1.0, series[-1] * (1 + rng.gauss(0, 0.002))))
+
+    reference = rsi(series, 14, warmup=50)[-1]
+    from_warmup = rsi(series[-(RSI_WARMUP + 20):], 14, warmup=RSI_WARMUP)[-1]
+    assert from_warmup is not None
+    assert abs(from_warmup - reference) < 0.05, (
+        "the warm-up must be long enough that the value has converged"
+    )
+
+    # And short enough to be reachable from a holiday-shortened window.
+    assert RSI_WARMUP < 235, "a five-day window after a holiday Monday"
 
 
 def test_rsi_bounds():

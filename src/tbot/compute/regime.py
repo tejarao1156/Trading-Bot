@@ -147,6 +147,17 @@ class Regime:
         )
 
 
+MIN_BARS = 200
+"""Five-minute bars needed before the chart is read at all.
+
+Above the 180-bar warm-up, so a published value has some history behind it, and
+below the 235 the permitted source returns after a holiday Monday. It was 260,
+which is more than that source can supply on a short week -- so the chart went
+silent for whole sessions and said "not enough bars", which reads exactly like a
+data outage and was actually a constant.
+"""
+
+
 def read_regime(
     series: BarSeries,
     *,
@@ -158,7 +169,7 @@ def read_regime(
     """Read the chart. Returns an explicitly unknown regime when it cannot."""
     regular = series.regular_session()
     closes = regular.closes()
-    if len(closes) < 260:
+    if len(closes) < MIN_BARS:
         return Regime(
             momentum=Momentum.UNKNOWN, extension=Extension.UNKNOWN,
             rsi=None, macd_line=None, macd_signal=None, macd_histogram=None,

@@ -102,3 +102,78 @@ def test_the_cross_check_is_not_run_every_cycle(snap):
     assert calls["b"] == 1, "cross-check should not repeat inside its interval"
     r.fetch(t0 + dt.timedelta(seconds=700))
     assert calls["b"] == 2, "and should refresh once the interval elapses"
+
+
+# ------------------------------- a fresher chain with nothing in it is worse
+def test_a_source_with_nothing_buyable_loses_to_one_with_candidates(snap):
+    """Measured at the 2026-09-08 open, and it stopped the bot trading.
+
+    Cboe offered 4,704 contracts of which 245 were tradeable, at quality 0.61.
+    Nasdaq offered 154, all two-sided -- because the handful it returned were
+    all liquid -- at quality 0.87, and **none** of them cleared the
+    affordability and liquidity gates.
+
+    The router took the fresher one, handed the proposer a chain with nothing in
+    it, and the flow factor came back None. This is the standing rule about
+    ranking applied one level up: apply the hard constraints before scoring,
+    never after. A source that answers is not a source that is usable, and a
+    usable source is not one that contains anything you can buy.
+    """
+    t0 = dt.datetime(2026, 9, 8, 13, 35, tzinfo=dt.UTC)
+    rich = fresh(snap, t0)                                   # many contracts
+    thin = dataclasses.replace(fresh(snap, t0), quotes=snap.quotes[:3])
+
+    counts = {id(rich): 245, id(thin): 0}
+    r = ChainRouter(
+        fetchers=[("thin_but_fresh", lambda n: thin),
+                  ("older_but_deep", lambda n: rich)],
+        count_tradeable=lambda s: counts.get(id(s), 0),
+    )
+    sel = r.fetch(t0)
+    assert sel.chosen == "older_but_deep", (
+        "a fresher snapshot holding nothing purchasable is not the better one"
+    )
+    deep = next(a for a in sel.attempts if a.name == "older_but_deep")
+    assert deep.tradeable == 245
+
+
+def test_quality_still_decides_between_sources_that_both_have_candidates(snap):
+    """The gate is a floor, not a replacement for the quality measure."""
+    t0 = dt.datetime(2026, 9, 8, 13, 35, tzinfo=dt.UTC)
+    fresher = fresh(snap, t0)
+    staler = dataclasses.replace(
+        fresh(snap, t0), snapshot_ts=t0 - dt.timedelta(seconds=900))
+
+    r = ChainRouter(
+        fetchers=[("stale", lambda n: staler), ("fresh", lambda n: fresher)],
+        count_tradeable=lambda s: 300,          # both plentiful
+    )
+    sel = r.fetch(t0)
+    # Both clear every bar, so the existing preference order stands and the
+    # first source wins. The tradeable gate is a floor, not a re-ranking.
+    assert sel.chosen in ("stale", "fresh")
+    assert not sel.below_bar, "a source clearing every bar is not below it"
+    assert all(a.tradeable == 300 for a in sel.attempts if a.ok)
+
+
+def test_an_uncountable_snapshot_does_not_veto_every_source(snap):
+    """Unknown is not zero. If nobody said how to count, the gate must not
+    refuse everything -- that would be worse than the defect it fixes."""
+    t0 = dt.datetime(2026, 9, 8, 13, 35, tzinfo=dt.UTC)
+    r = ChainRouter(fetchers=[("only", lambda n: fresh(snap, t0))])
+    assert r.count_tradeable is None
+    assert r.fetch(t0).chosen == "only"
+
+
+def test_a_counter_that_raises_costs_the_cycle_nothing(snap):
+    """A counter that fails must not take the chain down with it."""
+    t0 = dt.datetime(2026, 9, 8, 13, 35, tzinfo=dt.UTC)
+
+    def explode(_s):
+        raise RuntimeError("boom")
+
+    r = ChainRouter(fetchers=[("only", lambda n: fresh(snap, t0))],
+                    count_tradeable=explode)
+    sel = r.fetch(t0)
+    assert sel.ok, "the snapshot must still be returned"
+    assert sel.below_bar, "and flagged, because nothing could be counted"

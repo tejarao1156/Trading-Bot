@@ -309,7 +309,13 @@ def test_live_fetch_returns_a_readable_chart():
     finally:
         client.close()
     assert s is not None
-    assert len(s) >= 260
+    # The five-day window is 390 bars on a normal week and 235 after a holiday
+    # Monday, so this asserts what the regime reader actually needs rather than
+    # a full week. It read 260 and failed on 2026-09-08 for that reason -- a
+    # real market condition, not a defect, but the chart was then unavailable
+    # all session because the warm-up demanded more than the source can supply.
+    from tbot.compute.regime import MIN_BARS
+    assert len(s) >= MIN_BARS, f"{len(s)} bars is below the {MIN_BARS} needed"
     assert all(b.ts.tzinfo is not None for b in s.bars)
     assert len(s.regular_session()) == len(s)
     assert read_regime(s.regular_session()).is_known

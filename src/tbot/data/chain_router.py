@@ -64,6 +64,16 @@ class ChainAttempt:
     skipped: bool = False
     """Whether the source was never asked, as opposed to asked and failing."""
 
+    tradeable: int = 0
+    """Contracts in this snapshot the account could actually buy.
+
+    Measured at the 2026-09-08 open: Cboe offered 4,704 contracts of which 245
+    were tradeable, and Nasdaq offered 154 of which **none** were. Nasdaq scored
+    0.87 against Cboe's 0.61 -- fresher, and 100% two-sided because the handful
+    it returned were all liquid -- so the router chose the snapshot with nothing
+    in it the bot could buy, and the flow factor came back None.
+    """
+
     contracts: int = 0
     quotable: int = 0
     quality: float = 0.0
@@ -82,7 +92,8 @@ class ChainAttempt:
             return f"{self.name}: failed ({self.error})"
         return (
             f"{self.name}: {self.contracts} contracts, "
-            f"{self.quotable_share:.0%} two-sided, quality {self.quality:.0%}"
+            f"{self.quotable_share:.0%} two-sided, {self.tradeable} tradeable, "
+            f"quality {self.quality:.0%}"
             + ("" if self.age_measured else ", age assumed")
         )
 
@@ -186,6 +197,36 @@ class ChainRouter:
     fetchers: list[tuple[str, Callable[[dt.datetime], ChainSnapshot | None]]]
     min_quality: float = 0.70
     min_quotable_share: float = 0.30
+
+    min_tradeable: int = 20
+    """Contracts the account can actually buy before a source is preferred.
+
+    Freshness and a high two-sided share are not the same as usefulness. At the
+    2026-09-08 open Nasdaq returned 154 contracts, all two-sided, scoring 0.87
+    against Cboe's 0.61 -- and **none of them** cleared the affordability and
+    liquidity gates, while Cboe's older snapshot held 245 that did. The router
+    took the fresher one and handed the proposer a chain with nothing in it.
+
+    This is the standing rule about ranking, applied one level up: apply the
+    hard constraints before scoring, never after. A source that answers is not
+    a source that is usable, and a source that is *usable* is not a source that
+    contains anything you can buy.
+
+    Twenty rather than one, so a source scraping past on a couple of contracts
+    does not win on freshness alone. When no source clears it, the one with the
+    most tradeable contracts is used and the selection is flagged below_bar.
+    """
+
+    count_tradeable: Callable[[ChainSnapshot], int] | None = None
+    """How to count what the account could buy. Supplied by the caller.
+
+    The router does not know the operator's budget, premium floor or open
+    interest minimum, and should not: those live in config and in the risk
+    rules. Passing the counter in keeps the router about choosing between
+    sources. Absent, the count is unknown and the gate does not bind -- unknown
+    is not zero, and refusing every source because nobody said how to count
+    would be worse than the defect this fixes.
+    """
     last: ChainSelection | None = None
 
     cross_check_every_s: float = 600.0
@@ -239,18 +280,25 @@ class ChainRouter:
                 continue
 
             accuracy = assess_data(snap)
+            tradeable = self._tradeable(snap)
             attempt = ChainAttempt(
                 name=name, ok=True, contracts=len(snap.quotes),
                 quotable=len(snap.quotable()), quality=accuracy.score,
+                tradeable=tradeable,
                 age_s=snap.data_age_s, age_measured=snap.age_is_measured,
             )
             attempts.append(attempt)
 
-            if best is None or accuracy.score > best[0]:
-                best = (accuracy.score, snap, name)
+            # Ranked on what the account can buy first, and on quality only
+            # among sources that clear it. A fresher snapshot holding nothing
+            # purchasable is worse than an older one holding 245 candidates.
+            rank = (tradeable >= self.min_tradeable, tradeable, accuracy.score)
+            if best is None or rank > best[0]:
+                best = (rank, snap, name)
 
             if (accuracy.score >= self.min_quality
-                    and attempt.quotable_share >= self.min_quotable_share):
+                    and attempt.quotable_share >= self.min_quotable_share
+                    and tradeable >= self.min_tradeable):
                 self._cross_check(snap, name, now)
                 self.last = ChainSelection(snap, name, accuracy.score, attempts,
                                            agreement=self.agreement)
@@ -263,11 +311,25 @@ class ChainRouter:
         # Nothing cleared the bar. Return the best anyway, flagged, so the
         # capability ladder and the confidence score can react rather than the
         # bot silently trading on the worst available data.
-        score, snap, name = best
+        rank, snap, name = best
         self._cross_check(snap, name, now)
-        self.last = ChainSelection(snap, name, score, attempts, below_bar=True,
+        self.last = ChainSelection(snap, name, rank[2], attempts, below_bar=True,
                                    agreement=self.agreement)
         return self.last
+
+    def _tradeable(self, snap: ChainSnapshot) -> int:
+        """How many contracts the account could buy from this snapshot.
+
+        Never raises: a counter that fails must not cost the cycle its chain.
+        An uncountable snapshot returns 0 and therefore loses to any source that
+        could be counted, which is the conservative direction.
+        """
+        if self.count_tradeable is None:
+            return self.min_tradeable      # unknown does not bind the gate
+        try:
+            return int(self.count_tradeable(snap))
+        except Exception:
+            return 0
 
     # ----------------------------------------------------------------- cross-check
     def _cross_check(self, chosen: ChainSnapshot, chosen_name: str,

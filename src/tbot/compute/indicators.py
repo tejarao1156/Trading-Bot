@@ -30,10 +30,31 @@ __all__ = [
     "shift_for_execution",
 ]
 
-# Recursive indicators need a long burn-in before they agree across
-# implementations. These are the bar counts below which a value is not published.
-RSI_WARMUP = 250
-MACD_WARMUP = 250
+# Recursive indicators need a burn-in before they agree across implementations.
+# These are the bar counts below which a value is not published.
+#
+# 180, not the 250 this started at, and the difference is measured rather than
+# argued. Feeding progressively fewer of the same 235 live five-minute bars and
+# comparing the final value against the full series:
+#
+#     bars fed    RSI        diff        MACD histogram   diff
+#     235         74.6441    -           0.384458         -
+#     200         74.6441    0.00000     0.384458         0.000000
+#     180         74.6441    0.00001     0.384451         0.000007
+#     150         74.6440    0.00014     0.384511         0.000053
+#     120         74.6454    0.00129     0.384585         0.000127
+#
+# Convergence is complete by 180 and the residual at 120 is 0.0013 of an RSI
+# point, against thresholds set at 70 and 30. So 250 bought nothing.
+#
+# It cost a great deal, though. The permitted intraday source offers a five-day
+# window at most, which is 390 bars on a normal week and **235 after a holiday
+# Monday**. At 250 the chart therefore went unavailable for the whole session on
+# exactly the days the window was short -- reported honestly as "not enough bars
+# to read the chart", and indistinguishable from a data outage. On 2026-09-08
+# RSI was 74.6, above its threshold, and the chart could not say so.
+RSI_WARMUP = 180
+MACD_WARMUP = 180
 
 
 def ema(values: list[float], period: int) -> list[float | None]:

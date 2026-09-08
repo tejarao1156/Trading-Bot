@@ -987,11 +987,39 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
         """Make the winning snapshot's spot available to the cross-check source."""
         latest["chain"] = snap
 
+    def _count_tradeable(snap: ChainSnapshot) -> int:
+        """Contracts in this snapshot the account could actually buy.
+
+        The router chooses between sources and must not own the definition of
+        "buyable" -- the budget, the premium floor and the liquidity gate live
+        in config and in the risk rules, and duplicating them there would give
+        the router a second, drifting copy.
+
+        The same constraints the proposer applies, so the count answers the
+        question the proposer is about to ask.
+        """
+        try:
+            asof = market_date(snap.snapshot_ts)
+            cap = min(config["capital"] * config["max_position_fraction"],
+                      config["max_cost_per_contract"])
+            n = 0
+            for q in snap.quotes:
+                if q.mid is None or q.mid * 100.0 > cap:
+                    continue
+                if not (0 <= (q.expiry - asof).days <= config.get("max_dte", 45)):
+                    continue
+                if passes_liquidity(q, config):
+                    n += 1
+            return n
+        except Exception:
+            return 0
+
     chain_router = ChainRouter(
         fetchers=[("cboe_delayed", _cboe),
                   ("nasdaq_chain", _nasdaq),
                   ("yahoo_chain", _yahoo)],
         publish_chosen=_publish,
+        count_tradeable=_count_tradeable,
     )
 
     def get_chain(now: dt.datetime) -> ChainSnapshot | None:
