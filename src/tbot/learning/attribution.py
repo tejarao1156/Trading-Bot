@@ -1,0 +1,164 @@
+"""Why a trade won or lost, decomposed rather than asserted.
+
+A win rate says how often, never why, and "how often" is the less useful half.
+Two trades that both lost $40 can have nothing in common: one was wrong about
+direction, the other was right and was eaten by decay while it waited. The first
+says stop taking that setup; the second says take it and hold it for less time.
+A learning loop that records only the outcome cannot tell them apart, so it
+cannot produce either lesson.
+
+So each closed position is split into the four things that actually moved the
+money:
+
+**Delta** -- the underlying moved and the option moved with it. This is the only
+term that reflects whether the view was right.
+
+**Theta** -- time passed. Measured on the live chain, this is the dominant cost
+and it is not close: over contracts with volume, 7-45 days out, |delta| between
+0.15 and 0.60 and inside the budget, median decay is **8.61% of premium per day**
+against a **2.8%** round-trip spread. **A single day of decay costs three times
+the entire bid-ask.** Any lesson that blames friction without first checking the
+clock is blaming the smaller number.
+
+**Vega** -- implied volatility moved. A position can be right about direction and
+still lose because the move arrived with volatility collapsing, which is the
+classic post-event experience and looks identical to being wrong if nobody
+decomposes it.
+
+**Friction** -- the spread crossed on the way in and out, plus fees. Real, and
+routinely mistaken for the whole story.
+
+The decomposition is a first-order one and does not close exactly; the remainder
+is reported as ``unexplained`` rather than being silently spread across the four
+terms to make them sum. A residual that grows is information -- it means the move
+was large enough that second-order effects matter, and the greeks used were the
+ones at entry.
+
+Every term is optional. When the greeks needed to attribute a leg were never
+recorded, that term is ``None`` and the verdict says which piece is missing.
+Guessing it would produce a confident explanation of a trade nobody measured,
+which is worse than admitting the trade is unexplained.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+__all__ = ["Attribution", "attribute"]
+
+
+@dataclass(frozen=True, slots=True)
+class Attribution:
+    """One trade's profit and loss, split by cause. Dollars, per position."""
+
+    net: float
+    delta_pnl: float | None
+    theta_pnl: float | None
+    vega_pnl: float | None
+    friction: float | None
+    unexplained: float | None
+    primary_cause: str
+    lesson: str
+
+    @property
+    def direction_was_right(self) -> bool | None:
+        """Whether the underlying went the way the trade needed.
+
+        Deliberately separate from whether the trade made money. The gap between
+        these two is the whole subject of this module.
+        """
+        return None if self.delta_pnl is None else self.delta_pnl > 0
+
+
+def attribute(
+    *,
+    net: float,
+    entry_price: float,
+    exit_price: float,
+    quantity: int,
+    spot_in: float,
+    spot_out: float,
+    delta_at_entry: float | None,
+    theta_at_entry: float | None,
+    iv_in: float | None,
+    iv_out: float | None,
+    vega_at_entry: float | None,
+    holding_days: float,
+    friction: float | None,
+) -> Attribution:
+    """Split a closed position's profit and loss into its causes.
+
+    First order, using the greeks recorded at entry. Those are the greeks the
+    decision was actually made on, so an attribution built from them explains the
+    decision rather than explaining the market after the fact.
+    """
+    mult = 100.0 * max(1, abs(quantity))
+
+    d_pnl = (None if delta_at_entry is None
+             else delta_at_entry * (spot_out - spot_in) * mult)
+    t_pnl = (None if theta_at_entry is None
+             else -abs(theta_at_entry) * holding_days * mult)
+    v_pnl = (None if (vega_at_entry is None or iv_in is None or iv_out is None)
+             else vega_at_entry * (iv_out - iv_in) * 100.0 * mult)
+
+    known = [x for x in (d_pnl, t_pnl, v_pnl) if x is not None]
+    fric = friction
+    explained = sum(known) - (fric or 0.0)
+    unexplained = None if not known else net - explained
+
+    cause, lesson = _read(net=net, d=d_pnl, t=t_pnl, v=v_pnl, f=fric,
+                          holding_days=holding_days, entry_price=entry_price,
+                          quantity=quantity)
+    return Attribution(net=net, delta_pnl=d_pnl, theta_pnl=t_pnl, vega_pnl=v_pnl,
+                       friction=fric, unexplained=unexplained,
+                       primary_cause=cause, lesson=lesson)
+
+
+def _read(*, net, d, t, v, f, holding_days, entry_price, quantity) -> tuple[str, str]:
+    """Name the dominant cause and write the lesson it implies.
+
+    Written by code rather than by a language model. The record itself has to be
+    measurement; a model may add colour on top of it, never underneath it.
+    """
+    if d is None:
+        return "unmeasured", (
+            "no delta was recorded at entry, so this trade cannot be explained. "
+            "It is excluded from any lesson rather than guessed at."
+        )
+
+    costs = {"theta": -(t or 0.0), "friction": (f or 0.0)}
+    biggest_cost = max(costs, key=lambda k: costs[k])
+    cost_total = sum(costs.values())
+    stake = abs(entry_price) * 100.0 * max(1, abs(quantity))
+
+    if net > 0 and d > 0:
+        share = cost_total / (d if d else 1.0)
+        return "direction", (
+            f"right on direction: the move earned ${d:,.0f} and costs took "
+            f"${cost_total:,.0f} of it ({share:.0%}), leaving ${net:,.0f}."
+        )
+    if net > 0 and d <= 0:
+        return "volatility" if (v or 0) > 0 else "other", (
+            f"profitable while the underlying went the wrong way: ${d:,.0f} lost "
+            f"on direction, offset by ${(v or 0):,.0f} of volatility. Do not read "
+            f"this as the view being right."
+        )
+    if d > 0:
+        # The case the whole module exists for.
+        return f"cost:{biggest_cost}", (
+            f"the view was RIGHT -- the move earned ${d:,.0f} -- and the trade "
+            f"still lost ${abs(net):,.0f}, because {biggest_cost} took "
+            f"${costs[biggest_cost]:,.0f} over {holding_days:.2f} days. "
+            f"The setup is not the problem; the holding cost is."
+        )
+    if (v or 0) < 0 and abs(v or 0) > abs(d):
+        return "volatility", (
+            f"volatility collapsed: ${abs(v):,.0f} lost to falling implied "
+            f"volatility against ${abs(d):,.0f} on direction. Being right after "
+            f"an event is not enough when the premium deflates with it."
+        )
+    return "direction", (
+        f"wrong on direction: ${abs(d):,.0f} lost on the move itself, on a "
+        f"${stake:,.0f} position. Costs of ${cost_total:,.0f} were the smaller "
+        f"part. This setup is what needs re-examining, not the holding time."
+    )

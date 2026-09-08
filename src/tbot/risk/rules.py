@@ -16,8 +16,9 @@ import datetime as dt
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from tbot.data.events import TSLA_SCHEDULE, is_in_event_window
 from tbot.market_calendar import ET, can_submit_order, session_for
-from tbot.risk.order import AccountState, OrderIntent, OrderType
+from tbot.risk.order import AccountState, OrderIntent, OrderType, Side
 
 __all__ = [
     "RULES",
@@ -419,6 +420,92 @@ def r14_buying_power(intent: OrderIntent, ctx: RuleContext) -> Verdict:
 
 RuleFn = Callable[[OrderIntent, RuleContext], Verdict]
 
+def r17_no_premium_across_earnings(intent: OrderIntent, ctx: RuleContext) -> Verdict:
+    """Never hold bought premium through a scheduled earnings announcement.
+
+    This is the best-evidenced negative result in anything this project has
+    reviewed. de Silva, Smith and So, *Review of Finance* 30(2) 2026, using
+    Nasdaq NOM and PHLX open/close data by clientele over **32,758 quarterly
+    announcements**, decompose retail losses around earnings:
+
+        at-the-money straddles underperform on high expected-announcement-
+        volatility dates by 11%, **t = 19.55**
+        the half-spread costs a further 9%
+        closing sluggishly costs another 9% over the following fortnight, t = 8.26
+
+    A t-statistic of 19.55 is an order of magnitude past the t >= 3.0 that Harvey,
+    Liu and Zhu argue is the real threshold once the number of trials in the
+    literature is accounted for. Nothing else reviewed here comes close.
+
+    The apparent counter-example strengthens it. Gao, Xing and Zhang (*JFQA*
+    2018) find pre-earnings straddles profitable at mid-quotes -- but charging
+    the full quoted spread, their large-firm result is **0.55%, t = 0.79**,
+    indistinguishable from zero, and the profit concentrates in small, opaque,
+    low-coverage firms. TSLA is the maximal opposite of that, and their sample
+    ends in December 2010, months after TSLA listed.
+
+    R10 already refuses a front-month volatility kink, which catches this
+    indirectly when the term structure has already priced the event. This rule
+    is the direct form: it uses the published calendar, so it holds even when
+    the kink has not appeared yet, and it covers any contract whose life spans
+    the announcement rather than only the front expiry.
+    """
+    event = is_in_event_window(ctx.now)
+    if event is not None and event.kind in ("earnings", "deliveries"):
+        return Verdict.fail(
+            "R17", f"inside the blackout for {event.name}: buying premium into a "
+                   f"scheduled announcement measured -11% at t=19.55"
+        )
+    # A contract that expires after the announcement is held through it, which is
+    # the same exposure arriving by a different route.
+    for ev in TSLA_SCHEDULE:
+        if ev.kind not in ("earnings", "deliveries") or ev.when <= ctx.now:
+            continue
+        if any(leg.quote.expiry >= ev.when.date() for leg in intent.legs):
+            return Verdict.fail(
+                "R17", f"this contract lives through {ev.name} on "
+                       f"{ev.when.date()}; premium held across an announcement"
+            )
+        break        # only the next one can be spanned by a 45-day contract
+    return Verdict.ok("R17")
+
+
+def r18_no_zero_dte_premium(intent: OrderIntent, ctx: RuleContext) -> Verdict:
+    """Never buy an option expiring today. Measured, not assumed.
+
+    Bogousslavsky and Muravyev (2025) use verified retail brokerage journals --
+    5,182 traders, 2.4 million round-trip parent trades, roughly $15bn, 2020-2022
+    -- and it is the best-identified retail dataset in existence. Their finding:
+    0DTE trades lose **4.71% relative to other option trades, t = -10.09**, while
+    non-0DTE trades earn +0.19% and are statistically indistinguishable from
+    zero. With controls the penalty is 2.27% to 2.95%. **97.1% of non-index 0DTE
+    trades start with a purchase**, so this is a result about buying.
+
+    Their overall conclusion is notably *mild* -- "concerns about severe retail
+    option losses may be overstated" -- which makes the 0DTE exception more
+    striking, not less: it is the one thing that stood out in a dataset whose
+    authors were inclined to find nothing.
+
+    Consistent with the theta measured on this chain: at 0 days to expiry decay
+    runs 12-14% of premium per day, so a directional view has to resolve within
+    hours or the position dies whether or not the view was right.
+
+    R11 previously blocked a 0DTE open only after a wall-clock cutoff, which
+    treated the problem as assignment risk. Assignment is a real and separate
+    hazard, and R11 still covers it; this rule covers the expectancy, which
+    applies from the opening bell.
+    """
+    today = ctx.now.astimezone(ET).date()
+    zero_dte = [leg for leg in intent.legs
+                if leg.quote.expiry == today and leg.side is Side.BUY]
+    if zero_dte:
+        return Verdict.fail(
+            "R18", "buying an option expiring today: measured -4.71% per trade "
+                   "against other option trades, t=-10.09"
+        )
+    return Verdict.ok("R18")
+
+
 RULES: list[RuleFn] = [
     r13_session_gate,        # cheapest and most often decisive, so first
     r8_limit_orders_only,
@@ -433,6 +520,8 @@ RULES: list[RuleFn] = [
     r7_friction_budget,
     r10_event_guard,
     r11_expiry_discipline,
+    r17_no_premium_across_earnings,
+    r18_no_zero_dte_premium,
     r15_concurrent_exposure,
     r16_operator_limits,
     r14_buying_power,

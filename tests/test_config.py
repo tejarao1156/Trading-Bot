@@ -88,7 +88,7 @@ def test_thresholds_permit_the_intended_trade_profile():
 
 
 def test_operator_limits_are_present():
-    """Stated by the operator: $500 a day, 30 trades, $400 per contract.
+    """Stated by the operator: $500 a day, 30 trades; $800 per contract.
 
     The per-contract cap was $150 and the operator raised it to $400. The change
     had been decided and never applied, which is why this test now pins it.
@@ -96,7 +96,7 @@ def test_operator_limits_are_present():
     cfg = load_config(env={})
     assert cfg["daily_trading_budget"] == 500.0
     assert cfg["max_trades_per_day"] == 30
-    assert cfg["max_cost_per_contract"] == 400.0
+    assert cfg["max_cost_per_contract"] == 800.0
 
 
 def test_the_delta_band_reaches_what_the_contract_cap_allows():

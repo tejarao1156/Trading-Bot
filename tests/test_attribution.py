@@ -1,0 +1,114 @@
+"""Why a trade won or lost, not merely whether it did."""
+import pytest
+
+from tbot.learning.attribution import attribute
+
+
+def _t(**kw):
+    base = dict(
+        net=0.0, entry_price=3.00, exit_price=3.00, quantity=1,
+        spot_in=350.0, spot_out=350.0, delta_at_entry=0.35,
+        theta_at_entry=0.26, iv_in=0.45, iv_out=0.45, vega_at_entry=0.20,
+        holding_days=0.25, friction=9.0)
+    base.update(kw)
+    return attribute(**base)
+
+
+def test_right_on_direction_and_still_losing_is_named_as_such():
+    """The case this module exists for, and the one a win rate cannot express.
+
+    Measured on the live chain, median decay is 8.61% of premium per day against
+    a 2.8% round-trip spread -- a single day of theta costs three times the whole
+    bid-ask. So "I was right and lost anyway" is the common outcome, not the
+    exotic one, and it implies a completely different fix from being wrong:
+    hold for less time, do not stop taking the setup.
+    """
+    a = _t(spot_out=352.0, holding_days=2.0, net=-30.0,
+           entry_price=3.00, exit_price=2.61)
+    assert a.direction_was_right
+    assert a.primary_cause.startswith("cost:")
+    assert "RIGHT" in a.lesson
+    assert "holding cost" in a.lesson
+
+
+def test_theta_is_named_ahead_of_friction_when_it_is_the_bigger_cost():
+    """Blaming the spread without checking the clock blames the smaller number."""
+    a = _t(spot_out=352.0, holding_days=3.0, net=-50.0, friction=9.0)
+    assert a.primary_cause == "cost:theta"
+    assert abs(a.theta_pnl) > a.friction
+
+
+def test_friction_is_named_when_the_trade_was_closed_almost_at_once():
+    """On a very short hold the spread really is the dominant cost, and the
+    lesson then is about entering at all rather than about holding."""
+    a = _t(spot_out=350.5, holding_days=0.01, net=-8.0, friction=9.0,
+           theta_at_entry=0.26)
+    assert a.primary_cause == "cost:friction"
+
+
+def test_being_wrong_about_direction_is_not_blamed_on_the_holding_time():
+    """The opposite error, and just as costly: if the setup was wrong, holding
+    for less time would not have saved it."""
+    a = _t(spot_out=344.0, net=-210.0)
+    assert a.direction_was_right is False
+    assert a.primary_cause == "direction"
+    assert "wrong on direction" in a.lesson
+    assert "setup" in a.lesson
+
+
+def test_a_volatility_collapse_is_distinguished_from_a_bad_call():
+    """Right after an event and still losing, because the premium deflated with
+    it. Indistinguishable from being wrong unless it is decomposed."""
+    a = _t(spot_out=349.0, iv_in=0.80, iv_out=0.40, vega_at_entry=0.25,
+           net=-190.0)
+    assert a.primary_cause == "volatility"
+    assert "volatility collapsed" in a.lesson
+
+
+def test_a_win_reports_what_share_of_the_move_the_costs_took():
+    """Winning is not the end of the lesson: a trade that kept a tenth of its
+    move is a warning even though it made money."""
+    a = _t(spot_out=360.0, net=290.0, holding_days=0.25)
+    assert a.primary_cause == "direction"
+    assert a.direction_was_right
+    assert "right on direction" in a.lesson
+
+
+def test_profit_while_the_underlying_went_the_wrong_way_is_not_credited_to_the_view():
+    """Otherwise a lucky volatility expansion teaches the bot that a bad setup
+    works, which is the most expensive kind of wrong lesson."""
+    a = _t(spot_out=346.0, iv_in=0.40, iv_out=0.75, vega_at_entry=0.30,
+           net=140.0)
+    assert a.direction_was_right is False
+    assert "Do not read this as the view being right" in a.lesson
+
+
+def test_a_missing_greek_makes_the_trade_unexplained_rather_than_guessed():
+    """A confident explanation of a trade nobody measured is worse than none.
+
+    The standing rule is that unknown is not zero, and it applies to the reason
+    for a loss exactly as it applies to a bid size.
+    """
+    a = _t(delta_at_entry=None, net=-40.0)
+    assert a.delta_pnl is None
+    assert a.direction_was_right is None
+    assert a.primary_cause == "unmeasured"
+    assert "cannot be explained" in a.lesson
+
+
+def test_the_residual_is_reported_rather_than_hidden_in_the_terms():
+    """A first-order split does not close exactly, and a remainder that grows is
+    information: it says the move was large enough that the entry greeks no
+    longer describe it."""
+    a = _t(spot_out=420.0, net=1000.0)
+    assert a.unexplained is not None
+    total = ((a.delta_pnl or 0) + (a.theta_pnl or 0) + (a.vega_pnl or 0)
+             - (a.friction or 0) + a.unexplained)
+    assert total == pytest.approx(a.net, abs=1e-6), "the split must reconcile"
+
+
+def test_size_scales_every_term_together():
+    one = _t(spot_out=356.0, quantity=1, net=100.0)
+    four = _t(spot_out=356.0, quantity=4, net=400.0)
+    assert four.delta_pnl == pytest.approx(one.delta_pnl * 4)
+    assert four.theta_pnl == pytest.approx(one.theta_pnl * 4)

@@ -43,6 +43,27 @@ DEFAULTS: dict[str, Any] = {
     # at most 30 trades. The per-contract cap was $150 and the operator raised it
     # to $400 on 2026-09-07; the change had not been applied.
     #
+    # Raised again to $800 on 2026-09-08, on a measurement that reframed which
+    # cost actually matters. Friction was assumed to be the dominant term; it is
+    # not. Measured on the live chain over contracts with volume, 7-45 days out,
+    # |delta| 0.15-0.60, above the premium floor:
+    #
+    #     budget   candidates   spread   theta/day   theta $/day   spread $ RT
+    #      $400        25        2.8%      8.61%       $26.27         $8.59
+    #      $800        75        2.4%      5.54%       $26.03        $11.06
+    #
+    # A day of decay costs three times the entire round trip. Dollar decay is
+    # near constant across budgets, so a larger budget does not spend more on
+    # theta -- it buys a bigger base for the same decay, which is what halves the
+    # rate. It also triples the candidate set from 25 to 75, and a universe of 25
+    # is too thin to rank anything meaningfully.
+    #
+    # $800 is 16% of the account, inside the 25% per-position cap, and this runs
+    # in learning mode where no money is at risk. Two implications follow and are
+    # not yet resolved: the hold length matters more than the spread (at 8.61% a
+    # day, holding overnight costs more than eight round trips), and the exit
+    # rules were derived for a cheaper, shorter-dated book.
+    #
     # It is not a cosmetic loosening. At $150 the affordable universe is almost
     # entirely short-dated -- the contracts that decay fastest -- and the exit
     # rules were derived for those. At $400 the reachable set includes 22-45 day
@@ -54,7 +75,7 @@ DEFAULTS: dict[str, Any] = {
     # is a measurement this run has not made yet.
     "daily_trading_budget": 500.0,
     "max_trades_per_day": 30,
-    "max_cost_per_contract": 400.0,
+    "max_cost_per_contract": 800.0,
     "max_position_fraction": 0.25,
     "max_concurrent_positions": 3,
     # Measured need: four positions each inside the 25% per-position cap

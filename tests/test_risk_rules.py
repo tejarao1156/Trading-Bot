@@ -400,3 +400,85 @@ def test_r16_does_not_cap_the_short_leg_of_a_spread():
     """The cap is on what you pay, and a short leg is a credit."""
     v = next(v for v in evaluate(debit_spread(), ctx()).verdicts if v.rule == "R16")
     assert v.passed
+
+
+# ================= R17 / R18: the two measured negative-expectancy trades
+def test_r17_refuses_premium_held_through_a_scheduled_earnings():
+    """The best-evidenced negative result this project has found.
+
+    de Silva, Smith and So, Review of Finance 2026, over 32,758 quarterly
+    announcements: at-the-money straddles underperform on high expected-
+    announcement-volatility dates by 11%, **t = 19.55**, plus 9% of half-spread
+    and 9% of sluggish closing. That t-statistic is an order of magnitude past
+    the t >= 3.0 threshold Harvey, Liu and Zhu argue for once the number of
+    trials in the literature is counted.
+
+    A contract expiring after the announcement is held through it, which is the
+    same exposure arriving by a different route -- so it is the contract's life
+    that is tested, not merely today's date.
+    """
+    from tbot.data.events import TSLA_SCHEDULE
+    from tbot.risk.rules import r17_no_premium_across_earnings
+
+    nxt = next(e for e in TSLA_SCHEDULE if e.kind in ("earnings", "deliveries"))
+    spanning = single_leg(quote=quote(expiry=nxt.when.date() + dt.timedelta(days=2)))
+    v = r17_no_premium_across_earnings(spanning, ctx())
+    assert not v.passed
+    assert "announcement" in v.detail
+
+
+def test_r17_allows_a_contract_that_expires_before_the_announcement():
+    """The gate is about holding through the event, not about the calendar."""
+    from tbot.data.events import TSLA_SCHEDULE
+    from tbot.risk.rules import r17_no_premium_across_earnings
+
+    nxt = next(e for e in TSLA_SCHEDULE if e.kind in ("earnings", "deliveries"))
+    before = single_leg(quote=quote(expiry=nxt.when.date() - dt.timedelta(days=5)))
+    assert r17_no_premium_across_earnings(before, ctx()).passed
+
+
+def test_r18_refuses_buying_an_option_that_expires_today():
+    """Bogousslavsky and Muravyev (2025), 2.4 million verified brokerage round
+    trips: 0DTE trades lose 4.71% relative to other option trades, t = -10.09,
+    while non-0DTE trades earn +0.19% and are indistinguishable from zero.
+
+    R11 previously blocked this only after a wall-clock cutoff, which treats it
+    as assignment risk. Assignment is a separate hazard and R11 still covers it;
+    the expectancy applies from the opening bell.
+    """
+    from tbot.risk.rules import r18_no_zero_dte_premium
+
+    today = TRADING_TS.astimezone(ET).date()
+    v = r18_no_zero_dte_premium(single_leg(quote=quote(expiry=today)), ctx())
+    assert not v.passed
+    assert "-4.71%" in v.detail
+
+
+def test_r18_fires_in_the_morning_not_only_near_the_close():
+    """The whole point of separating it from R11."""
+    from tbot.risk.rules import r18_no_zero_dte_premium
+
+    morning = dt.datetime(2026, 9, 3, 9, 35, tzinfo=ET)
+    v = r18_no_zero_dte_premium(
+        single_leg(quote=quote(expiry=morning.date())), ctx(now=morning))
+    assert not v.passed, "0DTE buying is negative expectancy all session, not just late"
+
+
+def test_r18_leaves_a_later_expiry_alone():
+    from tbot.risk.rules import r18_no_zero_dte_premium
+    assert r18_no_zero_dte_premium(single_leg(), ctx()).passed
+
+
+def test_both_new_rules_are_actually_registered():
+    """A rule that is written and never run is not a rule.
+
+    Every subsystem in this repository that was built, tested and left unwired
+    had passing tests. The call path is what makes it real.
+    """
+    from tbot.risk.rules import (
+        RULES,
+        r17_no_premium_across_earnings,
+        r18_no_zero_dte_premium,
+    )
+    assert r17_no_premium_across_earnings in RULES
+    assert r18_no_zero_dte_premium in RULES

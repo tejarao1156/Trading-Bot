@@ -30,11 +30,23 @@ def test_a_cheap_option_is_charged_the_spread_that_was_measured():
     for a $5,000 account and the least intuitive: a cheap contract is not a cheap
     trade, it is the most expensive one available.
     """
-    assert modelled_spread_fraction(0.10) == 1.000
-    assert modelled_spread_fraction(0.40) == 0.552
-    assert modelled_spread_fraction(1.50) == 0.185
-    assert modelled_spread_fraction(50.0) == 0.034
+    whole = dict(tradeable_only=False)
+    assert modelled_spread_fraction(0.10, **whole) == 1.000
+    assert modelled_spread_fraction(0.40, **whole) == 0.552
+    assert modelled_spread_fraction(1.50, **whole) == 0.185
+    assert modelled_spread_fraction(50.0, **whole) == 0.034
     assert SPREAD_BY_PREMIUM[0][1] > SPREAD_BY_PREMIUM[-1][1], "monotone in premium"
+
+    # The default is the tradeable population, and it is much tighter -- the
+    # whole-chain table is dominated by 3,098 deep contracts and by wings nobody
+    # trades. Costing a strategy on contracts it may not buy measures a
+    # different strategy.
+    assert modelled_spread_fraction(1.50) == 0.086
+    assert modelled_spread_fraction(1.50) < modelled_spread_fraction(1.50, **whole)
+    # Below the premium floor the cost stays at the whole-chain figure: those
+    # contracts are not tradeable, and if the floor is lowered the price of
+    # doing so should be visible rather than interpolated away.
+    assert modelled_spread_fraction(0.10) == 1.000
 
 
 def test_the_front_of_the_volatility_curve_is_expensive():

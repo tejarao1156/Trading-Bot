@@ -101,6 +101,36 @@ costs 100% of what it is worth, which is why a cheap contract is not a cheap
 trade, and why cost has to be checked before anything else about a candidate.
 """
 
+TRADEABLE_SPREAD_BY_PREMIUM: tuple[tuple[float, float], ...] = (
+    (0.50, 1.000),
+    (1.00, 0.119),
+    (2.00, 0.086),
+    (4.00, 0.072),
+    (float("inf"), 0.072),
+)
+"""Median spread among contracts the bot is actually allowed to buy.
+
+`SPREAD_BY_PREMIUM` is the average over the whole chain, and using it was an
+error in the first run of this backtest -- it overstated cost by two to three
+times. The chain average is dominated by 3,098 deep contracts and by far wings
+nobody trades; the bot only ever buys what has volume, costs under $400, expires
+inside 45 days and clears the $0.50 premium floor. On the 2026-09-03 capture that
+is 188 contracts out of 4,505, and their spreads are far tighter:
+
+    band        whole chain    what the bot may buy
+    $0.50-1        42.3%              11.9%
+    $1-2           18.5%               8.6%
+    $2-4           11.4%               7.2%
+
+Below the $0.50 floor the entry stays at 100% deliberately. Those contracts are
+not tradeable under the current rules, and if the floor is ever lowered the cost
+of doing so should be visible rather than interpolated away.
+
+This correction flatters the strategy, which is exactly why it is stated as
+prominently as the number it replaces. Both tables are kept so a result can say
+which one produced it.
+"""
+
 ATM_IV_BY_DTE: tuple[tuple[int, float], ...] = (
     (1, 0.727),
     (7, 0.713),
@@ -215,29 +245,64 @@ class BacktestResult:
         return out
 
 
-def modelled_spread_fraction(mid: float) -> float:
-    """Bid-ask as a share of mid, from the measured table."""
-    for ceiling, frac in SPREAD_BY_PREMIUM:
+def modelled_spread_fraction(mid: float, *, tradeable_only: bool = True) -> float:
+    """Bid-ask as a share of mid, from the measured tables.
+
+    Defaults to the tradeable population, because that is the only population
+    the bot can buy from and costing a strategy on contracts it may not touch
+    measures a different strategy. Pass ``tradeable_only=False`` for the whole
+    chain, which is the conservative bound.
+    """
+    table = (TRADEABLE_SPREAD_BY_PREMIUM if tradeable_only
+             else SPREAD_BY_PREMIUM)
+    for ceiling, frac in table:
         if mid < ceiling:
             return frac
-    return SPREAD_BY_PREMIUM[-1][1]
+    return table[-1][1]
 
 
-def modelled_iv(dte: int, realised_vol: float) -> float:
-    """Implied volatility for a tenor, scaled by the volatility environment.
+IV_BETA = 0.45
+"""How much implied volatility moves when realised volatility moves.
 
-    The curve's shape is measured; its level is scaled by trailing realised
-    volatility against the level on the capture date. Clamped so a quiet stretch
-    cannot produce a nonsensically cheap option, which would manufacture profit
-    out of a modelling choice.
+Not 1.0, and the difference matters more than anything else in this module.
+Scaling implied proportionally with trailing realised was the first version, and
+it produced a result driven by the pricing model rather than by the signal: split
+by realised volatility at entry, the lowest quintile showed 59.2% directional
+accuracy and a +$80 median while the highest showed 36.2% and -$141. That is not
+a market fact. It is the mechanical consequence of pricing options cheaply
+whenever the trailing window happened to be calm, so any subsequent move produced
+a large percentage gain on a small premium.
+
+Real implied volatility is far stickier than realised. It carries a persistent
+premium over it, it mean-reverts to a longer-run level, and it does not halve
+because the last month was quiet. A beta well under one is the standard finding,
+and 0.45 is a deliberately conservative middle -- conservative meaning it keeps
+options *more* expensive in calm periods, which is the direction that flatters
+the strategy least.
+
+This remains the largest modelling assumption here and it is not measured from
+five years of implied data, because no such data is available free. Results are
+therefore reported at several betas rather than at one.
+"""
+
+
+def modelled_iv(dte: int, realised_vol: float, beta: float = IV_BETA) -> float:
+    """Implied volatility for a tenor, damped against the volatility environment.
+
+    The curve's shape is measured. Its level moves with trailing realised
+    volatility only partially -- see ``IV_BETA`` for why a proportional scaling
+    made the pricing model, rather than the signal, produce the backtest's
+    result. Clamped so neither a very quiet nor a very violent stretch can price
+    an option at a level that manufactures a return out of a modelling choice.
     """
     base = ATM_IV_BY_DTE[-1][1]
     for ceiling, iv in ATM_IV_BY_DTE:
         if dte <= ceiling:
             base = iv
             break
-    scale = realised_vol / REFERENCE_REALISED_VOL if REFERENCE_REALISED_VOL else 1.0
-    return max(0.15, min(2.5, base * max(0.35, min(2.5, scale))))
+    ratio = realised_vol / REFERENCE_REALISED_VOL if REFERENCE_REALISED_VOL else 1.0
+    scale = 1.0 + beta * (max(0.35, min(2.5, ratio)) - 1.0)
+    return max(0.15, min(2.5, base * scale))
 
 
 def _realised_vol(closes: list[float], i: int, window: int = 21) -> float | None:
@@ -292,6 +357,9 @@ def run_backtest(
     max_cost_share: float = 0.10,
     freeze_iv: bool = False,
     allow_overlap: bool = False,
+    min_premium: float = 0.50,
+    tradeable_spreads: bool = True,
+    iv_beta: float = IV_BETA,
 ) -> BacktestResult:
     """Trade the chart rules over real price history at modelled option prices.
 
@@ -356,22 +424,31 @@ def run_backtest(
         entry_bar = bars[i + 1]                     # fill on the NEXT open
         spot_in = entry_bar.o
         expiry = entry_bar.d + dt.timedelta(days=target_dte)
-        iv = modelled_iv(target_dte, rv)
+        iv = modelled_iv(target_dte, rv, iv_beta)
 
         # Nearest strike on a $5 grid that the budget can actually reach. The
         # affordability test comes before the choice, never after it.
         strike = None
         for offset in range(0, 40):
             k = round((spot_in + (offset * 5 if right == "C" else -offset * 5)) / 5) * 5
+            if k <= 0:
+                # A put search walking down from a low spot runs off the bottom
+                # of the strike ladder. There is no contract there.
+                break
             mid = _price(spot_in, k, target_dte, iv, right)
-            if 0 < mid * 100 <= budget:
+            # The live premium floor, applied here too. Below it the spread is
+            # the whole of the mid price, so a cheap contract is the most
+            # expensive trade available -- and a backtest that buys them is not
+            # measuring the strategy the bot runs.
+            if min_premium <= mid and mid * 100 <= budget:
                 strike, entry_mid = float(k), mid
                 break
         if strike is None:
             res.skipped_unaffordable += 1
             continue
 
-        frac = modelled_spread_fraction(entry_mid)
+        frac = modelled_spread_fraction(entry_mid,
+                                        tradeable_only=tradeable_spreads)
         half = entry_mid * frac / 2.0
         # Cross half the spread each way, as the live simulator does.
         entry_fill = entry_mid + half
@@ -385,7 +462,7 @@ def run_backtest(
         for j in range(i + 2, min(i + 2 + max_hold_days, len(bars))):
             left = (expiry - bars[j].d).days
             rv_j = rv if freeze_iv else (_realised_vol(closes, j) or rv)
-            iv_j = modelled_iv(max(left, 1), rv_j)
+            iv_j = modelled_iv(max(left, 1), rv_j, iv_beta)
             mid_j = _price(bars[j].c, strike, left, iv_j, right)
             exit_i, exit_mid = j, mid_j
             if mid_j >= entry_mid * (1 + target_gain):
@@ -395,7 +472,8 @@ def run_backtest(
                 reason = "stop"
                 break
 
-        exit_half = exit_mid * modelled_spread_fraction(exit_mid) / 2.0
+        exit_half = exit_mid * modelled_spread_fraction(
+            exit_mid, tradeable_only=tradeable_spreads) / 2.0
         exit_fill = max(0.0, exit_mid - exit_half)
         res.trades.append(ModelledTrade(
             opened=entry_bar.d, closed=bars[exit_i].d, right=right,
