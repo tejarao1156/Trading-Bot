@@ -89,8 +89,16 @@ def test_asof_filter_actually_bites(chain_bytes):
 
 
 def test_data_age_is_computed_from_source_stamp(snapshot):
+    """The stamp is read correctly; the age adds the delay the stamp hides.
+
+    This test asserted 109 seconds, which was the defect written down as an
+    expectation: 109 is the gap between the header stamp and our ingest, and the
+    prices in the file were already 900 seconds old when it was written. The
+    stamp assertion was right and stays; the age assertion was measuring the
+    wrong quantity.
+    """
     assert snapshot.snapshot_ts == dt.datetime(2026, 9, 3, 13, 48, 11, tzinfo=dt.UTC)
-    assert snapshot.data_age_s == pytest.approx(109.0)
+    assert snapshot.data_age_s == pytest.approx(109.0 + 900.0)
 
 
 def test_fixture_shape_matches_the_recorded_probe(snapshot):
@@ -155,3 +163,141 @@ def test_a_vendor_clock_ahead_of_ours_does_not_make_data_negatively_old(chain_by
         publisher_stamped=True,
     )
     assert skewed.data_age_s == 0.0
+
+
+# ============================================================================
+# Six defects found by an adversarial audit of this parser. Each test is named
+# after the mistake and each number below was recomputed from the real capture.
+# ============================================================================
+
+def test_the_fifteen_minutes_cboe_is_behind_are_counted(chain_bytes):
+    """The header stamp says when the file was written, not when prices were true.
+
+    `parse_cboe` used ChainSnapshot's defaults -- `publisher_stamped=True`,
+    `assumed_delay_s=0.0` -- so the age of a delayed feed was understated by
+    exactly its delay on every cycle.
+    """
+    snap = parse_cboe(chain_bytes, ingest_ts=SNAP_INGEST, asof=SNAP_ASOF)
+    measured = (SNAP_INGEST - snap.snapshot_ts).total_seconds()
+    assert snap.data_age_s == pytest.approx(measured + 900.0)
+    assert not snap.age_is_measured, "we time the file, not the prices in it"
+
+
+def test_the_delay_is_the_gap_the_capture_actually_shows(chain_bytes):
+    """900 seconds is measured, not a round number someone liked.
+
+    The newest per-contract trade time in the file is exactly fifteen minutes
+    before the file's own header stamp, and the cutoff is hard: hundreds of
+    trades in each of the four minutes up to it, and none in any minute after.
+    """
+    import json
+    payload = json.loads(chain_bytes)
+    stamp = dt.datetime.fromisoformat(payload["timestamp"])          # UTC, 13:48:11
+    times = [r["last_trade_time"] for r in payload["data"]["options"]
+             if r.get("last_trade_time")]
+    newest = max(dt.datetime.fromisoformat(t) for t in times)        # ET, 09:33:11
+    gap = (stamp.replace(tzinfo=dt.UTC)
+           - newest.replace(tzinfo=dt.timezone(dt.timedelta(hours=-4)))).total_seconds()
+    assert gap == pytest.approx(900.0), "the fixture's own delay"
+
+    from tbot.data.chain import CBOE_DELAY_S
+    assert gap == CBOE_DELAY_S
+
+
+def test_an_evening_snapshot_does_not_delete_todays_expiry(chain_bytes):
+    """`asof` defaulted to the UTC date, and after 20:00 ET that is tomorrow.
+
+    The expiry filter then drops every contract expiring today -- silently, with
+    a full and plausible-looking chain returned. This is the exact failure the
+    standing rule about Eastern dates exists to prevent.
+    """
+    import json
+    payload = json.loads(chain_bytes)
+    payload["timestamp"] = "2026-09-05 00:05:00"        # 20:05 ET on the 4th
+    ingest = dt.datetime(2026, 9, 5, 0, 6, tzinfo=dt.UTC)
+
+    snap = parse_cboe(json.dumps(payload), ingest_ts=ingest)
+    assert any(q.expiry == dt.date(2026, 9, 4) for q in snap.quotes), (
+        "the 0DTE expiry vanished because the UTC date had already rolled"
+    )
+
+
+def test_a_space_padded_occ_symbol_is_not_an_empty_chain(chain_bytes):
+    """The canonical OCC form pads the root to six characters with spaces.
+
+    The pattern could not match a space, and the caller's `except ValueError:
+    continue` swallowed every row. A vendor switching to canonical OCC would
+    have produced an empty chain with no exception and no log line -- an outage
+    indistinguishable from a quiet market.
+    """
+    import json
+    payload = json.loads(chain_bytes)
+    for row in payload["data"]["options"]:
+        sym = row["option"]
+        row["option"] = sym[:4].ljust(6) + sym[4:]      # canonical 21 characters
+        assert len(row["option"]) == 21
+
+    snap = parse_cboe(json.dumps(payload), ingest_ts=SNAP_INGEST, asof=SNAP_ASOF)
+    assert len(snap.quotes) > 4000, "padding emptied the chain"
+    assert all(q.root == "TSLA" for q in snap.quotes)
+
+
+def test_a_nan_quote_cannot_pass_a_guard_written_as_a_comparison():
+    """Every comparison against NaN is False, so NaN passes every gate.
+
+    `nan <= 0`, `nan > ask`, `nan < min_premium` and `nan > max_spread_fraction`
+    are all False. A NaN bid therefore cleared the phantom-mid guard, the
+    premium floor, the spread cap and the position cap, and reached an order
+    intent. `json.loads` parses a bare `NaN` token by default, so nothing
+    unusual is needed to produce one.
+    """
+    assert not (float("nan") <= 0) and not (float("nan") > 0.05)   # the trap itself
+    assert _q(bid=float("nan")).mid is None
+    assert _q(ask=float("inf")).mid is None
+    assert _q(bid=1.0, ask=1.1).mid == pytest.approx(1.05)
+
+
+def test_a_nan_in_the_payload_is_read_as_zero_not_as_a_number():
+    """The other half: `_f` passed float('nan') straight through."""
+    payload = {
+        "timestamp": "2026-09-03 13:48:11",
+        "data": {"current_price": 350.0, "options": [{
+            "option": "TSLA260904C00380000", "bid": float("nan"), "ask": 1.42,
+            "volume": 10, "open_interest": 100, "iv": 0.45, "delta": 0.4,
+            "gamma": 0.01, "theta": -0.5, "vega": 0.1,
+        }]},
+    }
+    import json
+    snap = parse_cboe(json.dumps(payload), ingest_ts=SNAP_INGEST,
+                      asof=dt.date(2026, 9, 3))
+    assert snap.quotes[0].bid == 0.0
+    assert snap.quotes[0].mid is None, "unquotable, not a phantom price"
+
+
+def test_an_explicit_offset_is_converted_not_relabelled(chain_bytes):
+    """`.replace(tzinfo=)` relabels a timestamp; it does not convert it.
+
+    Cboe sends a zone-less stamp today, so the two agree. The moment it sends
+    an offset for the same instant, a replace reports the age four hours too
+    large -- 14,509 seconds against a 1,200-second tolerance, discarding the
+    chain every cycle for a reason nothing surfaces.
+    """
+    import json
+    payload = json.loads(chain_bytes)
+    payload["timestamp"] = "2026-09-03T09:48:11-04:00"   # same instant, stated
+    ingest = dt.datetime(2026, 9, 3, 13, 50, tzinfo=dt.UTC)
+
+    snap = parse_cboe(json.dumps(payload), ingest_ts=ingest, asof=SNAP_ASOF)
+    assert snap.snapshot_ts == dt.datetime(2026, 9, 3, 13, 48, 11, tzinfo=dt.UTC)
+    assert snap.data_age_s == pytest.approx(109.0 + 900.0)
+
+
+def test_a_naive_ingest_ts_is_refused_where_it_is_supplied(chain_bytes):
+    """It used to parse 4,720 quotes happily, then raise TypeError on first use.
+
+    The error surfaced at a property access far from the caller that supplied
+    the bad value. A naive datetime is an error, not a default-to-UTC.
+    """
+    with pytest.raises(ValueError, match="timezone-aware"):
+        parse_cboe(chain_bytes, ingest_ts=dt.datetime(2026, 9, 3, 13, 50),
+                   asof=SNAP_ASOF)

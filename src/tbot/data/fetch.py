@@ -58,7 +58,13 @@ class FetchResult:
 
     @property
     def ok(self) -> bool:
-        return self.status == 200 and self.body is not None
+        """A usable body, whether freshly sent or replayed from a 304.
+
+        304 counts: the source answered, and it said the content we already hold
+        is still current. Treating that as a failure is how a healthy feed reads
+        as an outage on every cycle after the first.
+        """
+        return self.status in (200, 304) and self.body is not None
 
     @property
     def unchanged(self) -> bool:
@@ -79,6 +85,14 @@ class FetchResult:
 class _CacheEntry:
     etag: str | None = None
     last_modified: str | None = None
+    body: bytes | None = None
+    """The last body this URL actually returned.
+
+    Kept so a 304 can replay it. A conditional request that returns 304 means
+    *unchanged*, not empty, and returning an empty body for one made every
+    consumer see the source blink out between cycles -- alive on the cycle that
+    got the 200, dead on every cycle after it until the cache expired.
+    """
 
 
 @dataclass
@@ -175,13 +189,24 @@ class Fetcher:
                 # content timestamp rather than being marked stale.
                 if health:
                     health.record_success(now)
-                return FetchResult(url, 304, None, from_cache=True, elapsed_s=elapsed)
+                # Replay the body we already have. Without this the chain
+                # source Cboe -- which serves a long cache window -- answered
+                # once and then read as "no data" on every subsequent cycle,
+                # so the router treated a perfectly healthy feed as failed and
+                # the bot's only reliable chain flickered in and out.
+                #
+                # Replaying does not make stale data look fresh: the age comes
+                # from the timestamp inside the payload, so a replayed body is
+                # correctly reported as older each time it is served.
+                return FetchResult(url, 304, entry.body if entry else None,
+                                   from_cache=True, elapsed_s=elapsed)
 
             if resp.status_code == 200:
                 self.breaker.record_success(host)
                 self._cache[url] = _CacheEntry(
                     etag=resp.headers.get("ETag"),
                     last_modified=resp.headers.get("Last-Modified"),
+                    body=resp.content,
                 )
                 return FetchResult(url, 200, resp.content, elapsed_s=elapsed)
 

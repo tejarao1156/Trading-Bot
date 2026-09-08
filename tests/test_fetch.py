@@ -149,8 +149,12 @@ def test_conditional_request_sends_etag_and_handles_304(fetcher):
     route.mock(return_value=httpx.Response(304))
     second = fetcher.get(url, source="yahoo_finance", now=T0)
     assert second.unchanged
-    assert second.body is None
     assert route.calls[-1].request.headers.get("If-None-Match") == "v1"
+    # This asserted `body is None`, which was the defect written down as an
+    # expectation. The conditional request asked "has it changed?" and the
+    # server said "no" -- about content we already hold. See
+    # test_a_304_replays_the_body_it_says_is_unchanged.
+    assert second.body == RSS
 
 
 @respx.mock
@@ -414,3 +418,48 @@ def test_a_not_due_source_replays_what_it_last_returned(fetcher):
     again, results = fetch_news(fetcher, [spec], now=T0)
     assert results["cnbc"].not_due
     assert len(again) == len(first), "the cached items are replayed"
+
+
+# ------------------------------------------------ 304 on the chain path
+@respx.mock
+def test_a_304_replays_the_body_it_says_is_unchanged(fetcher):
+    """"Unchanged" is not "empty", and the chain path had never learned that.
+
+    Measured live against Cboe: the first request returned 200 with 2,110,257
+    bytes and every request after it returned 304 with nothing. `ok` was False
+    for those, so no snapshot was produced, the router recorded "failed (no
+    data)", and the source registry recorded a failure -- for a feed that had
+    answered correctly and promptly every time.
+
+    The consequence was worse than a mislabelled health row. Cboe is the only
+    chain source that works without a bootstrap spot, so on every cached cycle
+    the bot's most reliable chain simply vanished.
+    """
+    url = NEWS_SOURCES[1].url
+    route = respx.get(url)
+    route.mock(return_value=httpx.Response(200, content=RSS,
+                                           headers={"ETag": "v1"}))
+    assert fetcher.get(url, source="yahoo_finance", now=T0).body == RSS
+
+    route.mock(return_value=httpx.Response(304))
+    second = fetcher.get(url, source="yahoo_finance", now=T0)
+    assert second.status == 304, "the server really did say unchanged"
+    assert second.ok, "a 304 with a replayed body is usable, not a failure"
+    assert second.body == RSS
+    assert second.from_cache
+    assert len(route.calls) == 2, "the request was made; only the body was reused"
+
+
+@respx.mock
+def test_a_304_with_nothing_cached_is_still_not_usable(fetcher):
+    """The replay is honest about having nothing to replay.
+
+    A 304 for a URL this process has never fetched -- after a restart, say --
+    carries no body and must not pretend to.
+    """
+    url = NEWS_SOURCES[1].url
+    respx.get(url).mock(return_value=httpx.Response(304))
+    r = fetcher.get(url, source="yahoo_finance", now=T0)
+    assert r.status == 304
+    assert r.body is None
+    assert not r.ok

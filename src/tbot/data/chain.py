@@ -14,14 +14,37 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import math
 import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from tbot.compute.timeto import market_date
+
 __all__ = ["ChainSnapshot", "OptionQuote", "parse_cboe", "parse_occ_symbol"]
 
 # OCC 21-character symbol: root(6, space-padded) + YYMMDD + C/P + strike(8, x1000)
+#
+# The canonical form pads the root with spaces to six characters -- "TSLA  260904
+# C00050000" -- and this pattern cannot match a space. Cboe happens to emit the
+# unpadded form, so the padding was never exercised; had the vendor switched to
+# canonical OCC, every one of the 4,720 rows would have raised ValueError into a
+# bare `except ValueError: continue`, and the bot would have seen an empty chain
+# with no exception, no counter and no log line. `_squeeze` removes the padding
+# before matching, which is why the spaces are stripped rather than matched: they
+# are layout, never part of a root.
 _OCC_RE = re.compile(r"^(?P<root>[A-Z0-9]{1,6})(?P<yy>\d{2})(?P<mm>\d{2})(?P<dd>\d{2})(?P<right>[CP])(?P<strike>\d{8})$")
+
+
+def _squeeze(symbol: str) -> str:
+    """Drop the space padding an OCC symbol may carry.
+
+    Spaces appear in an OCC symbol only as right-padding of the root to six
+    characters. Removing them all is therefore lossless, and it makes the parser
+    accept both the canonical 21-character form and the unpadded form vendors
+    actually send.
+    """
+    return symbol.replace(" ", "")
 
 
 def parse_occ_symbol(symbol: str) -> tuple[str, dt.date, str, float]:
@@ -31,7 +54,7 @@ def parse_occ_symbol(symbol: str) -> tuple[str, dt.date, str, float]:
     such as ``TSLA1`` whose deliverable is not 100 shares (EC-20). Callers refuse
     those; this function only reports what it sees.
     """
-    m = _OCC_RE.match(symbol.strip())
+    m = _OCC_RE.match(_squeeze(symbol))
     if not m:
         raise ValueError(f"not an OCC symbol: {symbol!r}")
     g = m.groupdict()
@@ -69,6 +92,14 @@ class OptionQuote:
         A mid built from a zero or crossed quote is a phantom price (EC-39), so
         it is not produced at all rather than produced and flagged.
         """
+        if not (math.isfinite(self.bid) and math.isfinite(self.ask)):
+            # NaN defeats every guard written as a comparison: `nan <= 0`,
+            # `nan > ask` and `nan > max_spread_fraction` are all False, so a
+            # NaN quote passed the mid check, the premium floor, the spread cap
+            # and the position cap, and reached an order intent. Python's json
+            # module parses a bare `NaN` token by default, so this needs no
+            # vendor malice -- one malformed field is enough.
+            return None
         if self.bid <= 0 or self.ask <= 0 or self.bid > self.ask:
             return None
         return (self.bid + self.ask) / 2.0
@@ -192,9 +223,49 @@ def _f(d: dict[str, Any], key: str) -> float:
     if v is None or v == "" or v == "--":
         return 0.0
     try:
-        return float(v)
+        f = float(v)
     except (TypeError, ValueError):
         return 0.0
+    # NaN and infinity reach here from a bare `NaN` or `Infinity` token, which
+    # `json.loads` accepts by default. Zero is the conservative reading: a zero
+    # bid makes `mid` return None, so the row becomes unquotable rather than
+    # becoming a number that silently wins every comparison it is tested with.
+    return f if math.isfinite(f) else 0.0
+
+
+CBOE_DELAY_S = 900.0
+"""How far behind Cboe's free feed runs, measured rather than assumed.
+
+The endpoint is literally ``cdn.cboe.com/api/global/delayed_quotes/...`` and the
+delay is exactly fifteen minutes. Measured on the 2026-09-03 capture: the file's
+own header stamp is 09:48:11 ET, the newest ``last_trade_time`` across all 4,216
+stamped contracts is 09:33:11 ET, and the underlying's own last trade agrees.
+That is a hard cutoff rather than a thin tail -- 175 trades in the 09:30 minute,
+168 in 09:31, 430 in 09:32, 355 in 09:33, and **zero in every minute after**,
+against a stamp fifteen minutes later.
+
+The header stamp is honest about when the *file* was written. It says nothing
+about when the *prices* were true, and `ChainSnapshot` was reading it as though
+it did: `publisher_stamped=True` with `assumed_delay_s=0.0` made `data_age_s`
+understate the real age by exactly this much, every cycle.
+
+What that bought, all of it wrong:
+
+- The router scored Cboe on a 109-second age when the data was 1,009 seconds
+  old, giving 0.853 against a 0.70 bar, so Cboe won the routing before Nasdaq
+  was tried. At the honest age it scores 0.591 and does not.
+- ``r9_quote_freshness`` gates on ``max_chain_staleness_s`` of 1200. With the
+  delay hidden, that tolerance admitted quotes up to 2,100 seconds old.
+- The repricer's staleness band ran on 1.8 minutes instead of 16.8 -- 9.3x too
+  narrow.
+- Every archived ``chain_summary`` row recorded a freshness that was not true,
+  so the stored history cannot be used to check any of this after the fact.
+
+Marked ``publisher_stamped=False`` deliberately: we have a measurement of when
+the file was written, not of when its contents were true, and the router says
+"age assumed" for exactly this case. Claiming otherwise is the "a 200 response
+is not health" mistake in a different costume.
+"""
 
 
 def parse_cboe(
@@ -213,13 +284,32 @@ def parse_cboe(
     Contracts that expired before ``asof`` are dropped, because the vendor file
     keeps them until the next-day roll (EC-28).
     """
+    if ingest_ts.tzinfo is None:
+        # A naive ingest_ts used to parse the whole 4,720-quote file happily and
+        # then raise TypeError on the first `data_age_s` access, far from the
+        # caller that supplied it. A naive datetime is an error here, not a
+        # default-to-UTC.
+        raise ValueError("ingest_ts must be timezone-aware")
     if isinstance(payload, (str, bytes)):
         payload = json.loads(payload)
     data = payload["data"]
     raw_ts = payload["timestamp"]
-    snapshot_ts = dt.datetime.fromisoformat(raw_ts).replace(tzinfo=tz)
+    parsed_ts = dt.datetime.fromisoformat(raw_ts)
+    # `.replace(tzinfo=...)` *relabels* a timestamp; it does not convert it. On
+    # the zone-less stamp Cboe sends today the two are the same, but the moment
+    # the vendor adds an offset -- "09:48:11-04:00" for the same instant -- a
+    # replace would rewrite it to 09:48:11 UTC and report an age four hours and
+    # 109 seconds too large. Against a 1200-second tolerance that discards the
+    # chain every cycle, for a reason nothing would have surfaced.
+    snapshot_ts = (parsed_ts.replace(tzinfo=tz) if parsed_ts.tzinfo is None
+                   else parsed_ts.astimezone(tz))
     if asof is None:
-        asof = snapshot_ts.date()
+        # The market's date is Eastern. `snapshot_ts.date()` is the UTC date,
+        # which after 20:00 ET is already tomorrow -- and the expiry filter below
+        # then drops every contract expiring today. Measured on the 2026-09-03
+        # capture re-stamped to 20:05 ET: 4,720 quotes fell to 4,450, exactly the
+        # 270 contracts of that day's expiry, silently.
+        asof = market_date(snapshot_ts)
 
     spot = float(data.get("current_price") or data.get("close") or 0.0)
     quotes: list[OptionQuote] = []
@@ -258,4 +348,6 @@ def parse_cboe(
         ingest_ts=ingest_ts,
         spot=spot,
         quotes=quotes,
+        publisher_stamped=False,
+        assumed_delay_s=CBOE_DELAY_S,
     )

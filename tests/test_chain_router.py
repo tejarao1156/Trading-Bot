@@ -13,6 +13,22 @@ def snap(snapshot):
     return snapshot
 
 
+def fresh(snap, at):
+    """The same chain, presented as a real-time source stamped just now.
+
+    The captured fixture is Cboe's, and Cboe is fifteen minutes delayed, so its
+    honest quality is 0.59 and it does not clear the router's 0.70 bar. That is
+    correct for Cboe and wrong for these tests, which are about the router's
+    mechanics rather than about any one vendor: a below-bar snapshot makes the
+    router try *every* source, so a fetcher installed to observe the cross-check
+    gets called as a candidate too and the counting stops meaning anything.
+    """
+    return dataclasses.replace(
+        snap, snapshot_ts=at - dt.timedelta(seconds=60), ingest_ts=at,
+        publisher_stamped=True, assumed_delay_s=0.0,
+    )
+
+
 # ------------------------------------------------- cross-source agreement
 def test_identical_sources_agree_exactly(snap):
     """The measurement that was available all along and never taken."""
@@ -72,15 +88,14 @@ def test_the_cross_check_is_not_run_every_cycle(snap):
     Asking every 60 seconds would double the load on providers whose terms we are
     already careful about, to refresh a number measured at 0.00%.
     """
-    snap = snap
+    t0 = dt.datetime(2026, 9, 8, 15, 0, tzinfo=dt.UTC)
     calls = {"b": 0}
 
-    def second(_now):
+    def second(now):
         calls["b"] += 1
-        return snap
+        return fresh(snap, now)
 
-    r = ChainRouter(fetchers=[("a", lambda n: snap), ("b", second)])
-    t0 = dt.datetime(2026, 9, 8, 15, 0, tzinfo=dt.UTC)
+    r = ChainRouter(fetchers=[("a", lambda n: fresh(snap, n)), ("b", second)])
     r.fetch(t0)
     r.fetch(t0 + dt.timedelta(seconds=60))
     r.fetch(t0 + dt.timedelta(seconds=120))
