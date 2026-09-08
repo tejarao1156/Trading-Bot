@@ -48,14 +48,18 @@ Three things this source demands care about:
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import re
 
 import httpx
 
 from tbot.compute.greeks import bs_delta, bs_gamma, bs_price, implied_vol
+from tbot.compute.parity import implied_spot
 from tbot.compute.timeto import years_to_expiry
 from tbot.data.chain import ChainSnapshot, OptionQuote
 from tbot.market_calendar import ET
+
+log = logging.getLogger(__name__)
 
 __all__ = ["ASSUMED_DELAY_S", "NasdaqChainClient", "parse_nasdaq"]
 
@@ -229,4 +233,49 @@ class NasdaqChainClient:
             return None
         snap = parse_nasdaq(payload, symbol=symbol, ingest_ts=now, spot=spot,
                             asof=asof)
-        return snap if snap.quotes else None
+        if not snap.quotes:
+            return None
+
+        # Second pass, on the spot the chain itself implies.
+        #
+        # The `spot` the caller supplied is a bootstrap: this endpoint needs one
+        # to be asked for, and the only source available was the close of the
+        # last five-minute bar. That price then sets every implied volatility
+        # and every greek in the snapshot, so its staleness does not merely
+        # skew a comparison -- it corrupts the book. Measured on 297 of one
+        # session's five-minute bars, TSLA's median absolute move over five
+        # minutes is $0.38, which mis-prices a delta-0.50 contract by $19,
+        # against a $15-46 round-trip friction.
+        #
+        # Put-call parity reads the spot back out of the quotes that just
+        # arrived, so it is exactly as fresh as the book it prices and costs no
+        # request. The re-parse costs about 0.05s against a 60-second cycle.
+        # A refusal keeps the bootstrap: `implied_spot` returns None rather than
+        # a guess when too few pairs agree, and a spot invented from thin quotes
+        # would mis-solve every greek -- which is the failure this prevents, not
+        # one to relocate.
+        implied = implied_spot(snap.quotes, now, reference=spot)
+        if implied is None:
+            log.info("no parity estimate; keeping the supplied spot %.2f", spot)
+            return snap
+        if abs(implied - spot) / spot > 0.05:
+            # Five percent apart is not a stale bar -- TSLA's measured move over
+            # thirty minutes is 0.25% at the median and 1.05% at the ninetieth
+            # percentile -- it is a mismatch: a wrong symbol, a corrupted
+            # payload, a chain from another day.
+            #
+            # The source is refused rather than resolved. Two independent
+            # readings of one underlying that disagree this far mean one of them
+            # is broken and nothing here can say which, so the honest answer is
+            # that this source is not usable this cycle. The router then scores
+            # the alternatives and picks one, which is what it is for. Keeping
+            # the supplied spot would have been the worse half of the guess:
+            # the seed is an unrelated five-minute bar, while parity is computed
+            # from the very quotes it would be pricing.
+            log.warning("parity spot %.2f disagrees with the supplied %.2f by "
+                        "%.1f%%; refusing this chain rather than choosing one",
+                        implied, spot, abs(implied - spot) / spot * 100)
+            return None
+        log.debug("parity spot %.2f (supplied %.2f)", implied, spot)
+        return parse_nasdaq(payload, symbol=symbol, ingest_ts=now,
+                            spot=implied, asof=asof)

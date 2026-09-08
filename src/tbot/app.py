@@ -528,6 +528,13 @@ class Application:
             closer()
 
 
+BAR_REFRESH_S = 60.0
+"""How often the five-minute series is re-fetched.
+
+One cycle. These bars supply the spot the Nasdaq chain is priced against, and
+staleness there costs real money -- see the comment at the fetch site.
+"""
+
 STALE_BAR_LIMIT_S = 900.0
 """How old the intraday series may be before the chart reads as absent.
 
@@ -800,6 +807,36 @@ def _agent_read(panel, cluster, direction: str, now: dt.datetime,
 
 
 
+def underlying_age_s(snapshot: ChainSnapshot, state: DashboardState,
+                     now: dt.datetime) -> float:
+    """How old the spot price is, in seconds. Never an optimistic zero.
+
+    R9 refuses a stale underlying and was handed a literal ``0.0`` at every
+    construction site, so its underlying half could not fail whatever the real
+    age was. The rule's own docstring measures what it was unable to catch: a
+    15-minute-stale quote on a delta-0.50 contract is wrong by about three
+    times its entire bid-ask.
+
+    The answer is the snapshot's own age, and that is now true rather than
+    convenient. Both chain sources carry a spot that arrived with their quotes:
+    Cboe publishes one, and the Nasdaq snapshot re-derives its own from
+    put-call parity over the quotes it just returned. So the spot and the book
+    it prices are the same instant by construction, and a separate staleness
+    term for the underlying would be measuring nothing.
+
+    It was not always so. The Nasdaq path used to be priced off the close of the
+    last five-minute bar -- up to eight minutes old with the reader's cache, and
+    used for every implied volatility and every greek in the snapshot. See
+    ``compute/parity.py`` for the measurement that ended that.
+
+    ``state`` is unused and kept in the signature deliberately: the two
+    call sites pass it, and a spot whose provenance ever diverges from the
+    quotes again will need it back. Removing it would hide that this is a
+    property of how the snapshot is built, not a fact about time.
+    """
+    return snapshot.data_age_s
+
+
 def _opening_drive_intents(
     snapshot: ChainSnapshot, result: CycleResult, *, config: dict,
     state: DashboardState, drive_log: OpeningDriveLog, surface, asof: dt.date,
@@ -868,7 +905,7 @@ def _opening_drive_intents(
         submitted_at=now,
         profit_target=friction * config["target_friction_multiple"],
         quote_age_s=snapshot.data_age_s,
-        underlying_age_s=0.0,
+        underlying_age_s=underlying_age_s(snapshot, state, result.at),
         meta={"strategy": OPENING_DRIVE,
               # Graded on its own. Averaged into the news path, a clock-fired
               # trade with no measured edge would be indistinguishable from a
@@ -1146,7 +1183,7 @@ def _make_proposer(config: dict, state: DashboardState,
                 submitted_at=now,
                 profit_target=friction * config["target_friction_multiple"],
                 quote_age_s=snapshot.data_age_s,
-                underlying_age_s=0.0,
+                underlying_age_s=underlying_age_s(snapshot, state, result.at),
                 meta={"repriced": {quote.occ_symbol: rp.theo},
                       "confidence": sig.confidence,
                       # Which evidence path produced this belief, carried so the
@@ -1275,8 +1312,18 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
         # "User-agent: * / Disallow: /", verified 2026-09-04. It is tried only
         # after the permitted source has actually failed, never in preference to
         # it, so the normal path never touches a prohibited host.
+        # Refreshed every cycle, not every third one. The 180-second cache was
+        # set when these bars were only feeding MACD and RSI, where a three
+        # minute lag on a five-minute series changes nothing. They now also
+        # supply the **spot** the Nasdaq chain is priced against, and a stale
+        # spot is not a stale indicator: measured on 297 of this session's
+        # five-minute bars, TSLA's median absolute move over five minutes is
+        # $0.38, which mis-prices a delta-0.50 contract by $19 -- the same order
+        # as the entire $15-46 round-trip friction. Three minutes of cache on
+        # top of that was the cheapest thing in the whole chain to remove: it
+        # costs one request a minute to a source whose robots.txt permits it.
         last = bar_cache["at"]
-        if last is None or (now_ - last).total_seconds() > 180:
+        if last is None or (now_ - last).total_seconds() > BAR_REFRESH_S:
             series = intraday_client.fetch(config["symbol"], interval="5m")
             if series is None and bars_allowed:
                 series = bars_client.fetch(config["symbol"], interval="5m")

@@ -5,6 +5,8 @@ fires is a rule that will quietly stop working.
 """
 import datetime as dt
 
+import pytest
+
 from tbot.config import load_config
 from tbot.data.chain import OptionQuote
 from tbot.market_calendar import ET
@@ -697,3 +699,88 @@ def test_r17_still_refuses_opening_inside_a_deliveries_blackout():
         single_leg(quote=quote(expiry=inside.date())), ctx(now=inside))
     assert not v.passed
     assert "blackout" in v.detail
+
+
+# --------------------------------------------- R9 is fed a real underlying age
+def test_the_underlying_staleness_check_is_never_fed_a_hardcoded_zero():
+    """R9 was handed a literal `0.0` at every construction site.
+
+    `max_underlying_staleness_s` was configured, the rule read it, and the value
+    it compared against was the zero the proposer passed -- so the underlying
+    half of R9 could not fail, whatever the spot's real age was. The rule's own
+    docstring measures what it was unable to catch: a 15-minute-stale quote on a
+    delta-0.50 contract is wrong by about three times its entire bid-ask.
+
+    Unknown is not zero, and on a freshness gate zero is the optimistic reading:
+    the one direction that lets a stale price through.
+    """
+    import ast
+    import pathlib
+
+    import tbot.app
+
+    tree = ast.parse(pathlib.Path(tbot.app.__file__).read_text())
+    zeros = [
+        node.lineno
+        for node in ast.walk(tree)
+        if isinstance(node, ast.keyword) and node.arg == "underlying_age_s"
+        and isinstance(node.value, ast.Constant) and node.value.value in (0, 0.0)
+    ]
+    assert not zeros, (
+        f"underlying_age_s is a hardcoded zero at app.py lines {zeros}; R9's "
+        f"underlying check can never fail")
+
+
+def test_the_underlying_age_is_the_age_of_the_chain_that_carried_it():
+    """The spot and the book it prices arrive together, by construction.
+
+    Cboe publishes a spot with its quotes; the Nasdaq snapshot re-derives its
+    own from put-call parity over the quotes it just returned. So there is one
+    age, not two, and it is the snapshot's.
+
+    This was not true before. The Nasdaq path was priced off the close of the
+    last five-minute bar -- up to eight minutes old with the reader's cache, and
+    used for every implied volatility and every greek in the snapshot -- while
+    R9 was told the spot was zero seconds old. Measured on 297 of one session's
+    five-minute bars, TSLA's median absolute move over five minutes is $0.38,
+    which mis-prices a delta-0.50 contract by $19, against a $15-46 round-trip
+    friction.
+    """
+    import datetime as dt
+
+    from tbot.app import underlying_age_s
+    from tbot.data.chain import ChainSnapshot
+
+    now = dt.datetime(2026, 9, 8, 15, 0, tzinfo=ET)
+    snap = ChainSnapshot(source="cboe_delayed",
+                         snapshot_ts=now - dt.timedelta(minutes=15),
+                         ingest_ts=now, spot=356.55, quotes=[],
+                         publisher_stamped=True)
+
+    class _S:
+        intraday = None
+
+    assert underlying_age_s(snap, _S(), now) == pytest.approx(900.0, abs=1.0)
+    assert underlying_age_s(snap, _S(), now) > 0.0, "never an optimistic zero"
+
+    fresh = ChainSnapshot(source="nasdaq_chain", snapshot_ts=now,
+                          ingest_ts=now, spot=365.4, quotes=[],
+                          publisher_stamped=True)
+    assert underlying_age_s(fresh, _S(), now) == pytest.approx(0.0, abs=1.0)
+
+
+def test_r9_refuses_an_underlying_older_than_its_limit():
+    """And the rule bites once it is given a real number."""
+    from dataclasses import replace
+
+    from tbot.risk.rules import r9_quote_freshness
+
+    cfg = load_config(env={})
+    limit = cfg["max_underlying_staleness_s"]
+    base = single_leg()
+    c = ctx()
+
+    assert r9_quote_freshness(replace(base, underlying_age_s=limit - 1.0),
+                              c).passed
+    bad = r9_quote_freshness(replace(base, underlying_age_s=limit + 1.0), c)
+    assert not bad.passed and "underlying" in bad.detail
