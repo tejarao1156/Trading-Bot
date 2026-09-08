@@ -37,7 +37,22 @@ from dataclasses import dataclass, field
 from tbot.compute.confidence import assess_data
 from tbot.data.chain import ChainSnapshot
 
-__all__ = ["Agreement", "ChainAttempt", "ChainRouter", "ChainSelection", "compare_snapshots"]
+__all__ = ["Agreement", "ChainAttempt", "ChainRouter", "ChainSelection",
+           "SourceNotDue", "compare_snapshots"]
+
+
+class SourceNotDue(Exception):
+    """Raised by a fetcher when the rate limiter says not to ask yet.
+
+    Distinct from every other failure on purpose. Nothing was asked, so the
+    source has neither answered nor failed, and recording it as a failure is how
+    a healthy feed acquires a failure history it never earned.
+
+    That is not hypothetical here. A dead *critical* source holds the capability
+    ladder at L2_DEFENSIVE, whose `may_open` is False, so a mislabelled skip
+    stops the bot opening any position at all -- which is exactly what a
+    deliberately disabled Yahoo was already doing through the same mechanism.
+    """
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +61,9 @@ class ChainAttempt:
 
     name: str
     ok: bool
+    skipped: bool = False
+    """Whether the source was never asked, as opposed to asked and failing."""
+
     contracts: int = 0
     quotable: int = 0
     quality: float = 0.0
@@ -58,6 +76,8 @@ class ChainAttempt:
         return self.quotable / self.contracts if self.contracts else 0.0
 
     def describe(self) -> str:
+        if self.skipped:
+            return f"{self.name}: not asked ({self.error})"
         if not self.ok:
             return f"{self.name}: failed ({self.error})"
         return (
@@ -206,6 +226,11 @@ class ChainRouter:
         for name, fetch in self.fetchers:
             try:
                 snap = fetch(now)
+            except SourceNotDue:
+                # Not asked, so not a verdict on the source.
+                attempts.append(ChainAttempt(name, False, skipped=True,
+                                             error="not due yet"))
+                continue
             except Exception as exc:
                 attempts.append(ChainAttempt(name, False, error=f"{type(exc).__name__}"))
                 continue

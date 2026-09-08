@@ -347,8 +347,29 @@ class Application:
 
 
 def _register_sources(registry: SourceRegistry) -> None:
+    """Register every source, and never let a disabled one count as critical.
+
+    This was the reason the bot could not open a position at all. `yahoo_chain`
+    is marked critical and is deliberately switched off, because Yahoo publishes
+    a blanket `User-agent: * / Disallow: /` and the standing rule is that
+    sources prohibiting automated access are disabled by default. The registry
+    then reported a dead critical source on every cycle, the capability ladder
+    read that as a degraded system and held at L2_DEFENSIVE, and `L2.may_open`
+    is False.
+
+    So a compliance decision silently disabled trading, through a health check,
+    for the life of the project. The ladder was working exactly as designed on
+    an input that was wrong: **a source we chose not to use is not evidence that
+    the system is degraded.** Its absence is a decision, not a failure, and a
+    health signal must only carry things that could have gone otherwise.
+
+    Redundancy is unaffected -- Cboe is critical and healthy, and Nasdaq answers
+    as the cross-check -- so nothing here weakens the guarantee the flag exists
+    to provide.
+    """
     for spec in NEWS_SOURCES + CHAIN_SOURCES:
-        registry.register(spec.name, critical=spec.critical,
+        registry.register(spec.name,
+                          critical=spec.critical and spec.enabled,
                           expected_gap_s=spec.expected_gap_s, sparse=spec.sparse)
 
 
@@ -872,6 +893,12 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
         for attempt in selection.attempts:
             health = registry.sources.get(attempt.name)
             if health is None:
+                continue
+            if attempt.skipped:
+                # Neither a success nor a failure: nothing was asked. Recording
+                # a failure here gave a healthy feed a failure history it never
+                # earned, and a dead *critical* source pins the capability
+                # ladder at L2_DEFENSIVE, which cannot open a position.
                 continue
             if attempt.ok:
                 health.record_success(now, content_ts=now)

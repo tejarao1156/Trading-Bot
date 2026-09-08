@@ -20,6 +20,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from tbot.data.chain import ChainSnapshot, parse_cboe
+from tbot.data.chain_router import SourceNotDue
 from tbot.data.fetch import SEC_USER_AGENT, Fetcher, FetchResult
 from tbot.data.news import NewsItem, TimestampKind, TimestampPrecision
 
@@ -444,6 +445,13 @@ def fetch_chain(
         return None
 
     result = fetcher.get(spec.url, source=spec.name, headers=spec.headers, now=now)
+    if result.not_due:
+        # We chose not to ask, because the host's minimum interval had not
+        # elapsed. That is not a verdict on the source, and the caller must not
+        # record it as one: a dead *critical* source pins the capability ladder
+        # at L2_DEFENSIVE, which cannot open a position, so mislabelling a skip
+        # as a failure stops the bot trading entirely.
+        raise SourceNotDue(spec.name)
     if not result.ok:
         return None
     snap = parse(result.body, ingest_ts=now, asof=asof)
