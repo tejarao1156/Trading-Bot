@@ -279,3 +279,101 @@ def test_reading_positions_while_the_loop_writes_them_does_not_raise():
     w.join()
     r.join()
     assert not errors, f"reading raced the writer: {errors[0]!r}"
+
+
+def test_a_restart_does_not_swallow_the_next_genuine_fill(tmp_path):
+    """The critical defect an adversarial audit found, reproduced and fixed.
+
+    `SimulatedBroker` minted order ids from an instance counter starting at
+    zero, and `build()` constructs a fresh broker on every process start. So the
+    first order after a restart was always `sim-000001` -- an id the ledger
+    already held. Two things then broke, both silently:
+
+    * `Portfolio.apply_order` keyed its dedupe on the order id, so a genuinely
+      new fill was rejected as a duplicate and never entered the book.
+    * `order_events` carries `UNIQUE (order_id, seq)`, so `record_order` raised
+      and the order and all its fills never reached the ledger at all.
+
+    Verified against a copy of the live database: a restarted process bought
+    four never-before-traded contracts, every one filled at the venue, and the
+    book recorded two while the ledger recorded none. After the next restart the
+    book showed 3 positions and $3,973.89 while the venue held 7 -- and
+    `_run_exits` iterates the book, so the missing positions would never have
+    been exited.
+
+    The rule is that every write is idempotent on a *deterministic* natural key.
+    A per-process counter is not deterministic; the idempotency key is.
+    """
+    import datetime as dt
+
+    from tbot.broker.simulator import SimulatedBroker
+    from tbot.data.chain import OptionQuote
+    from tbot.risk.order import Leg, OrderIntent, Side
+    from tbot.risk.portfolio import Portfolio
+
+    at = dt.datetime(2026, 9, 8, 14, 30, tzinfo=dt.UTC)
+
+    def quote(strike):
+        return OptionQuote(
+            occ_symbol=f"TSLA260918C{int(strike * 1000):08d}", root="TSLA",
+            expiry=dt.date(2026, 9, 18), right="C", strike=strike,
+            bid=3.40, ask=3.50, bid_size=50, ask_size=50, last=3.45,
+            volume=900, open_interest=2000, iv=0.45, delta=0.35, gamma=0.01,
+            theta=-0.5, vega=0.1)
+
+    def buy(broker, strike, key):
+        intent = OrderIntent(
+            legs=[Leg(quote=quote(strike), side=Side.BUY)], quantity=1,
+            limit_price=3.50, submitted_at=at, profit_target=50.0,
+            quote_age_s=30.0, underlying_age_s=5.0)
+        return broker.submit(intent, key)
+
+    # Session one: a fresh process buys one contract.
+    first = SimulatedBroker()
+    pf = Portfolio(starting_cash=5000.0)
+    o1 = buy(first, 385.0, "20260908T1430|TSLA260918C00385000")
+    assert pf.apply_order(o1) == 1
+
+    # Session two: a *new* process, so the counter restarts at zero. Replay the
+    # book, then buy something different.
+    second = SimulatedBroker()
+    replayed = Portfolio(starting_cash=5000.0)
+    for i, f in enumerate(o1.fills):
+        replayed.apply_fill(f, fill_key=f"{o1.idempotency_key}:{i}")
+
+    o2 = buy(second, 390.0, "20260908T1445|TSLA260918C00390000")
+    assert o2.order_id != o1.order_id, (
+        "a per-process counter reissues the previous session's ids"
+    )
+    assert replayed.apply_order(o2) == 1, (
+        "the second session's genuine fill was swallowed as a duplicate"
+    )
+    assert len(replayed.open_positions) == 2
+
+
+def test_the_same_order_submitted_twice_still_dedupes():
+    """The property the counter was there to provide must survive the fix."""
+    import datetime as dt
+
+    from tbot.broker.simulator import SimulatedBroker
+    from tbot.data.chain import OptionQuote
+    from tbot.risk.order import Leg, OrderIntent, Side
+    from tbot.risk.portfolio import Portfolio
+
+    at = dt.datetime(2026, 9, 8, 14, 30, tzinfo=dt.UTC)
+    q = OptionQuote(
+        occ_symbol="TSLA260918C00385000", root="TSLA",
+        expiry=dt.date(2026, 9, 18), right="C", strike=385.0, bid=3.40,
+        ask=3.50, bid_size=50, ask_size=50, last=3.45, volume=900,
+        open_interest=2000, iv=0.45, delta=0.35, gamma=0.01, theta=-0.5,
+        vega=0.1)
+    intent = OrderIntent(legs=[Leg(quote=q, side=Side.BUY)], quantity=1,
+                         limit_price=3.50, submitted_at=at, profit_target=50.0,
+                         quote_age_s=30.0, underlying_age_s=5.0)
+
+    broker = SimulatedBroker()
+    pf = Portfolio(starting_cash=5000.0)
+    key = "20260908T1430|TSLA260918C00385000"
+    assert pf.apply_order(broker.submit(intent, key)) == 1
+    assert pf.apply_order(broker.submit(intent, key)) == 0, "a retry is not a trade"
+    assert len(pf.open_positions) == 1

@@ -203,6 +203,49 @@ DEFAULTS: dict[str, Any] = {
     # stands.
     "learning_act_threshold": 0.44,
     "kill_switch_daily_loss_fraction": 0.05,
+    # --- the opening drive (F23), a lab strategy ---
+    # Every number here is a policy, not a measurement, and the module docstring
+    # in compute/opening_drive.py says what the measurements actually were: an
+    # independent review of opening-range breakout on TSLA over 60 sessions gave
+    # n=57, a 56.1% hit rate and t=1.58, with an unconditional long from the
+    # same entry returning +0.231% -- so most of the apparent effect is drift.
+    # It is built because it fires on a clock and therefore collects graded
+    # observations on days when the news path (about 33% of cycles against a 75%
+    # bar) collects none.
+    "opening_drive_enabled": True,
+    # Minutes after the OFFICIAL session open, not a wall clock. 09:46 to 09:58
+    # on a normal day, and unchanged on a 13:00 half day because the open does
+    # not move -- which a hard-coded "09:46" would also get right today and
+    # would stop getting right the moment an open ever shifts.
+    "opening_drive_start_min": 16.0,
+    "opening_drive_end_min": 28.0,
+    # The move from the official open that arms the entry. TSLA's opening half
+    # hour averages 35.8 bp per five-minute bar against 11.4 bp at 14:00, so
+    # 30 bp is under one opening bar of movement: this selects the direction of
+    # an ordinary opening, it does not identify an unusual one.
+    "opening_drive_move_threshold": 0.0030,
+    # Half the desk's per-contract budget. The cap exists so a hypothesis with a
+    # measured premium expectancy of -2% to -6% cannot reach full size, and a
+    # test fails if it is ever set to 1.0 or above.
+    "opening_drive_max_cost_fraction": 0.50,
+    # How old the newest five-minute bar may be before the move reads as
+    # unknown. Measured against the live vendor rather than argued from bar
+    # lengths -- 600.0 was the argued number and it was wrong.
+    #
+    # Sampled every 20 seconds through 09:48-09:54 ET on 2026-09-08, the newest
+    # bar's age at the moment of fetch ran from 2.95 to 7.61 minutes: the feed
+    # publishes the bar still forming, and replaces it with the next stamp about
+    # 2.9 minutes after that stamp. The loop's bar reader caches for a further
+    # 180 seconds, so the worst age a cycle can actually see is 10.61 minutes.
+    # A 10-minute bound sat underneath that and would have refused the drive on
+    # a slice of ordinary cycles for a reason that had nothing to do with the
+    # market.
+    #
+    # 780 seconds is 13 minutes: above the measured worst case with about two
+    # minutes of margin, and below the 900-second STALE_BAR_LIMIT_S at which the
+    # chart reads as absent anyway, so the drive can never be the one component
+    # still trusting a series the rest of the system has given up on.
+    "opening_drive_max_bar_age_s": 780.0,
     # --- storage ---
     "data_dir": os.path.join(os.path.expanduser("~"), ".trading-bot"),
     "sqlite_path": "",                  # derived from data_dir when empty

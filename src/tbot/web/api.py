@@ -92,10 +92,19 @@ FEATURES: list[tuple[str, str, str | None, str]] = [
     ("LLM agent panel", "BUILDING", None,
      "agents/panel.py is built and tested; only DIRECTIONAL_PRIOR is read from it"),
     ("strategy lab", "PLANNED", None, "no module in src/tbot"),
-    ("opening drive", "PLANNED", None, "no module in src/tbot"),
-    ("readiness gate", "PLANNED", None, "no module in src/tbot"),
-    ("Postgres storage", "PLANNED", None,
-     "local SQLite only; Postgres stays a mirror by design and is not connected"),
+    ("opening drive", "LIVE", "2026-09-08",
+     "fires 09:46-09:58 ET on a +/-0.30% move from the official open, capped at "
+     "half the per-contract budget, graded on its own; measured evidence is "
+     "n=57, 56.1%, t=1.58 -- not significant"),
+    ("readiness gate", "LIVE", "2026-09-08",
+     "seven conditions, Wilson bound widened for every configuration tried, "
+     "breakeven from medians so outliers cannot lower their own bar"),
+    ("Postgres storage", "LIVE", "2026-09-08",
+     "24 tables mirrored behind a local queue, 41 settings editable as rows; "
+     "SQLite remains the system of record"),
+    ("refusal log", "LIVE", "2026-09-08",
+     "every failing rule and every empty cycle written down, because on a day "
+     "with no fills the refusals are the whole dataset"),
 ]
 
 

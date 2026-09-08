@@ -1,0 +1,525 @@
+"""The Opening Drive (F23). A lab strategy, and the evidence says so.
+
+Between 09:46 and 09:58 Eastern, if TSLA has moved at least +/-0.30% from the
+**official** session open, buy the nearest expiry inside the days-to-expiry cap
+in the direction of the move, once a day, and let the existing exit rules manage
+it out. That is the whole strategy. What follows is why it is in the lab.
+
+**What the evidence actually says.** All of it, including the parts that
+disagree with building this at all.
+
+* The operator's own research put the hit rate at roughly 60% measured relative
+  to entry, with a premium expectancy of **-2% to -6%**. A hit rate above half
+  and an expectancy below zero is the signature of an asymmetric loser, not an
+  edge: it wins often and small and loses rarely and large. That is a
+  hypothesis worth measuring, not a reason to trade.
+* An independent review measured opening-range breakout on TSLA **directly**,
+  over 60 sessions. The 15-minute opening range gave n=57, a **56.1% hit rate**
+  and **t=1.58**, which is not significant at any conventional level. The
+  split-half was **+0.744%** in the first half and **-0.002%** in the second, so
+  the whole result lives in one half of an already-short sample. Worse, an
+  unconditional long from the same entry time returned **+0.231%** over the same
+  sessions -- so most of what the breakout appears to capture is drift that was
+  available without the breakout condition at all.
+* The published ORB literature breaks even at about **2.2 cents a share**
+  against a spread of roughly **1 cent**, which is a margin of a little over two
+  to one before any option friction is added, and **76% of its reported profit
+  comes from a single year**.
+
+**So why does it exist?** One honest reason, and it is not about edge. It fires
+on a **clock**. The news path clears its 75% bar on roughly 33% of cycles, so on
+most days nothing else happens at all and a two-week run collects nothing. A
+strategy that fires on a timer produces graded observations on a schedule, and
+observations are the thing this run is short of. Thirty is the sample floor
+before any statistic here is a finding, and at one fire a day that is six weeks.
+
+**What TSLA's own intraday profile contributes.** Measured on this symbol: the
+opening half hour averages **35.8 bp per five-minute bar** against **11.4 bp at
+14:00** -- a **3.1x** ratio -- and carries **15.7% of the day's volume**. That
+says the opening range is where the movement and the liquidity are, which is a
+reason to look for a signal there. It is emphatically **not** evidence that this
+signal works: volatility is what a premium buyer pays for, and paying for it is
+the -2% to -6% above.
+
+**Therefore: the lab, not the main desk.** Enforced rather than described.
+
+1. It runs only while ``learning_mode`` is on. Outside it the bot's action
+   threshold is 0.75 and this strategy has no measured edge to put against it,
+   so it does not run at all rather than running with a number attached.
+2. Its per-contract budget is ``opening_drive_max_cost_fraction`` of the desk's,
+   so it **cannot reach full size** by construction, not by convention.
+3. It buys one contract, once a day, and the day is written to disk.
+
+**Why the state is on disk.** An in-memory flag re-fires after a restart, and
+this bot restarted six times in four days -- inside a twelve-minute window, a
+restart is not a remote possibility, it is the expected case. The record is
+keyed on the Eastern trading date, which is the deterministic natural key, so a
+retried cycle cannot write a second row. A file that exists but cannot be parsed
+is treated as **already fired**: the bot does not know whether it holds a drive
+position, and reading that as "no" costs a duplicate entry while reading it as
+"yes" costs one lab observation.
+
+**What a live session actually looked like.** 2026-09-08, 26 cycles from 09:42
+to 09:55 ET against the real chain and the real five-minute feed. The official
+open was **357.18**. The drive fired on **10 of the 26** cycles, producing one
+candidate each, and the risk engine ALLOWED all ten. It was silent before 09:46
+and it stopped firing at 09:53 when the stock came back to **357.175** — a move
+of **-0.001%** — so the signal is genuinely conditional on the tape rather than
+a timer that always trades.
+
+That last part is the number to keep in view: inside one twelve-minute window
+the reading went from **+0.33%** to flat. The threshold is 0.30% and TSLA's
+opening bars average 35.8 bp, so which side of the line a session falls on is
+decided by well under one bar of movement, and the entry price depends on which
+minute of the window the bot happened to be alive for. That is a property of the
+strategy, not a defect in it, and it is a further reason the position is capped.
+
+**Why the window is twelve minutes and not one.** Measured on a live start
+2026-09-08: the capability ladder begins at L0_HALTED and needs two consecutive
+confirmations, so the first three cycles of any process declare L0 and the
+engine does not call the proposer at all. At a 60-second cadence a restart
+therefore costs the first two or three minutes of whatever window it lands in.
+A single-instant trigger would be lost outright by that; twelve minutes is wide
+enough that the ordinary case survives it.
+
+**What is deliberately not claimed.** Nothing here predicts profit. The exit is
+the existing ``should_exit`` ladder, unchanged, which on this universe closes on
+time long before it closes on price -- decay runs 8.61% of premium a day against
+a 2.8% round-trip spread, so a day of holding costs three times the entire
+bid-ask. If this strategy loses money it will most likely lose it to that, and
+the reflection carries ``carried_by="opening_drive"`` precisely so the loss can
+be attributed to this path rather than averaged into the others.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import logging
+import os
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from tbot.data.bars import BarSeries
+from tbot.data.chain import ChainSnapshot, OptionQuote
+from tbot.market_calendar import ET, Session, session_for
+from tbot.risk.rules import passes_liquidity
+
+log = logging.getLogger(__name__)
+
+__all__ = [
+    "MIN_DTE",
+    "OPENING_DRIVE_CONFIDENCE",
+    "STRATEGY",
+    "DriveReading",
+    "OpeningDriveLog",
+    "lab_budget",
+    "latest_print",
+    "official_open_price",
+    "read_drive",
+    "select_contract",
+]
+
+STRATEGY = "opening_drive"
+"""Written into every intent's ``meta`` so the learning loop can grade this path
+on its own. Averaging it into the news path would make a strategy that never
+works indistinguishable from one that always does."""
+
+MIN_DTE = 1
+"""Never the same-day expiry, even when it is the nearest one.
+
+R18 refuses a 0DTE purchase outright -- measured at **-4.71% per trade against
+other option trades, t=-10.09**, on 2.4 million verified retail round trips --
+so a 0DTE proposal is a candidate spent on a contract that cannot pass. TSLA
+lists an expiry every session, so "the nearest expiry" is 0DTE most days and
+without this floor the strategy would propose all year and never place anything.
+"""
+
+_MOVE_EPS = 1e-9
+"""Slack on the threshold comparison, so a move of exactly the threshold fires.
+
+The rule is "at least +/-0.30%", and in binary floating point
+``(401.20 - 400.00) / 400.00`` is ``0.0029999999999999714``, not ``0.0030``. A
+bare ``>=`` therefore refuses the exact boundary the rule is written to include,
+and refuses it for reasons that have nothing to do with the market. The slack is
+a ten-millionth of a basis point: orders of magnitude below the cent these
+prices are quoted in, and orders of magnitude above the representation error.
+"""
+
+OPENING_DRIVE_CONFIDENCE = 0.55
+"""What is recorded as the belief behind a drive entry.
+
+Not a forecast, and deliberately not the 56.1% hit rate the review measured:
+that figure carries t=1.58 and quoting it as a confidence would dress a
+non-result as a measurement. It is the learning-mode action threshold, which is
+the lowest confidence at which this bot acts at all, and it sits below the 0.75
+live threshold so this path cannot survive a switch to live mode by accident.
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class DriveReading:
+    """What the clock and the tape said this cycle, and why it did or did not fire."""
+
+    at: dt.datetime
+    fires: bool
+    in_window: bool
+    direction: str                  # "up" | "down" | "none"
+    move: float | None              # fraction of the official open; None when unknown
+    session_open: float | None
+    last: float | None
+    why: str
+    bar_age_s: float | None = None
+    """Age of the bar the move was measured against, in seconds.
+
+    Carried rather than only enforced. A bound answers "was this fresh enough";
+    the operator's question is "how fresh was it". A drive that fires every day
+    on an eleven-minute-old print is working differently from one that fires on
+    a three-minute-old print, and a pass/fail threshold hides that completely.
+    """
+
+    def describe(self) -> str:
+        if self.move is None:
+            return f"opening drive: {self.why}"
+        return f"opening drive {self.move:+.2%} from the open: {self.why}"
+
+
+@dataclass
+class OpeningDriveLog:
+    """One row per trading date, on disk, so a restart cannot re-fire the day.
+
+    Written atomically through a temporary file and a rename, the same way the
+    checkpoint and the trial registry are: a half-written record looks valid and
+    is not, and this one gates a position.
+
+    The whole history is kept rather than only today. It is one small object a
+    session -- about 36 KB a year -- and it is the only record of what the lab
+    did on days the bot was later restarted.
+    """
+
+    path: Path | None = None
+    days: dict[str, dict] = field(default_factory=dict)
+    readable: bool = True
+    """False when the file exists and could not be parsed.
+
+    Distinct from an absent file, which is a fresh install and genuinely means
+    nothing has fired. ``fired_on`` refuses on the damaged case and permits on
+    the absent one, which is the conservative reading in both directions.
+    """
+
+    def __post_init__(self) -> None:
+        if self.path is not None:
+            self.load()
+
+    @staticmethod
+    def _key(day: dt.date) -> str:
+        return day.isoformat()
+
+    def fired_on(self, day: dt.date) -> bool:
+        if not self.readable:
+            return True
+        return self._key(day) in self.days
+
+    def blocked(self, day: dt.date) -> str | None:
+        """Why the drive may not fire today, or ``None`` if it may."""
+        if not self.readable:
+            return (f"the opening-drive log at {self.path} is unreadable, so "
+                    "whether today already fired is unknown")
+        row = self.days.get(self._key(day))
+        if row is None:
+            return None
+        return (f"already fired today at {row.get('at', '?')} "
+                f"({row.get('direction', '?')} {row.get('occ_symbol', '?')})")
+
+    def record(self, day: dt.date, *, occ_symbol: str, direction: str,
+               move: float | None, at: dt.datetime) -> bool:
+        """Mark the day as fired. Idempotent on the trading date.
+
+        Called after a submission succeeds rather than when a proposal is made.
+        A risk rejection is not a fire: burning the day on one would let a
+        transient rejection -- a single stale quote, one cycle over the friction
+        budget -- silently retire the strategy, which is this repository's
+        recurring failure in a new shape.
+
+        The residual gap is stated rather than hidden: a crash between the
+        submission and this write leaves the day unrecorded, and the next
+        process would be free to fire again. Closing it would require the write
+        to precede the order, which trades a rare duplicate for a common
+        silent no-trade.
+        """
+        key = self._key(day)
+        if key in self.days:
+            return False
+        self.days[key] = {
+            "occ_symbol": occ_symbol,
+            "direction": direction,
+            "move": move,
+            "at": at.astimezone(ET).isoformat(),
+        }
+        self.save()
+        return True
+
+    # ------------------------------------------------------------- durability
+    def load(self) -> bool:
+        if self.path is None or not Path(self.path).exists():
+            self.readable = True
+            return False
+        try:
+            loaded = json.loads(Path(self.path).read_text())
+            if not isinstance(loaded, dict):
+                raise ValueError("the opening-drive log is not an object")
+            self.days = loaded
+            self.readable = True
+            return True
+        except (OSError, ValueError) as exc:
+            # Never quietly start fresh. An empty log claims nothing fired
+            # today, which is exactly the claim that produces a second entry.
+            log.error("opening-drive log unreadable; the drive is held off "
+                      "for the day rather than risking a duplicate: %s", exc)
+            self.days = {}
+            self.readable = False
+            return False
+
+    def save(self) -> bool:
+        if self.path is None:
+            return False
+        path = Path(self.path)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
+            with os.fdopen(fd, "w") as fh:
+                json.dump(self.days, fh, indent=1, default=str, sort_keys=True)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+            return True
+        except OSError as exc:
+            log.error("could not persist the opening-drive log; a restart "
+                      "before the next write could re-fire the day: %s", exc)
+            return False
+
+
+def lab_budget(config: dict) -> float:
+    """The most the drive may spend on one contract.
+
+    A fraction of the desk's per-contract cap, so this path cannot reach full
+    size however the desk's budget is later raised. The desk cap itself is
+    already the tighter of the 25% per-position rule and the operator's dollar
+    limit; taking a fraction of that keeps both constraints binding.
+    """
+    desk = min(float(config["capital"]) * float(config["max_position_fraction"]),
+               float(config.get("max_cost_per_contract", 1e9)))
+    return desk * float(config.get("opening_drive_max_cost_fraction", 0.5))
+
+
+def official_open_price(series: BarSeries | None,
+                        session: Session | None) -> float | None:
+    """The opening print, from the bar stamped exactly at the session open.
+
+    Exactly, not approximately. A bar's timestamp is its **open** by vendor
+    convention, so the 09:30 bar's open is the opening auction print. Falling
+    back to the earliest bar available would silently measure from 09:35 or
+    later on any morning the feed missed a bar, and on TSLA that is not a
+    rounding error: the opening half hour averages 35.8 bp per five-minute bar,
+    3.1x the 11.4 bp at 14:00, so one missing bar can be most of the threshold.
+
+    ``None`` when the bar is absent. Unknown is not zero.
+    """
+    if series is None or session is None:
+        return None
+    for bar in series.bars:
+        if bar.ts.astimezone(ET) == session.open.astimezone(ET):
+            return bar.open
+    return None
+
+
+def latest_print(series: BarSeries | None, session: Session, now: dt.datetime, *,
+                 max_age_s: float) -> tuple[float | None, float | None, str]:
+    """The newest close from **this** session as ``(price, age_s, why)``.
+
+    Three ways this goes wrong and all three are guarded. A cached series left
+    over from the previous session still has bars, and reading its last close
+    would measure yesterday's drive against today's open. A series that stopped
+    updating gives a price the market has already left. And a bar stamped
+    **after** the decision clock is a price the decision cannot know yet:
+    selecting it makes the move a measurement of the future, which is the same
+    defect as a same-bar fill and the most common way a result is invented.
+
+    ``max_age_s`` is measured against the bar's own timestamp rather than the
+    fetch time, because the bar timestamp is what says when the price was true.
+    The age is returned even when it passes, so the reading can carry how fresh
+    the print actually was rather than only that it cleared a bound.
+
+    The bound itself is measured, not argued, and the argued version was wrong:
+    sampled every 20 seconds through 09:48-09:54 ET on 2026-09-08, the newest
+    bar's age at fetch ran 2.95 to 7.61 minutes -- the vendor publishes the bar
+    still forming and rolls to the next stamp about 2.9 minutes after it -- and
+    the loop's reader caches for a further 180 seconds, so a cycle can see
+    10.61 minutes. See ``opening_drive_max_bar_age_s`` in config.
+    """
+    if series is None or not series.bars:
+        return None, None, "no intraday bars"
+    today = session.open.astimezone(ET).date()
+    bars = [b for b in series.bars
+            if b.is_regular_session and b.ts.astimezone(ET).date() == today]
+    if not bars:
+        return None, None, "no bars from this session"
+    # A bar's timestamp is its open, so in ordinary operation every published
+    # bar has already begun and this filter removes nothing. It matters when the
+    # series and the clock disagree -- a replay, or a vendor stamp ahead of this
+    # machine, which this repository has already measured at 26 seconds on
+    # another feed. Found live on 2026-09-08: replaying 09:46 against a series
+    # fetched at 10:00 produced an age of *minus nine minutes*, sailed past the
+    # freshness bound because a negative number is under any limit, and reported
+    # +0.79% when the price at 09:46 had been +0.33%.
+    visible = [b for b in bars if b.ts <= now]
+    if not visible:
+        return None, None, ("every bar from this session is stamped after the "
+                            "decision time")
+    newest = max(visible, key=lambda b: b.ts)
+    age = (now - newest.ts).total_seconds()
+    if age > max_age_s:
+        return None, age, (f"the newest bar is {age / 60:.1f} minutes old, past "
+                           f"the {max_age_s / 60:.0f}-minute limit")
+    return newest.close, age, ""
+
+
+def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
+               drive_log: OpeningDriveLog | None = None) -> DriveReading:
+    """Whether the opening drive fires this cycle, and why not when it does not.
+
+    A ladder of gates rather than a blended score, checked cheapest and most
+    often decisive first, so the reason returned is always the binding one. The
+    caller logs that reason while the window is open, which is how a strategy
+    that silently stops firing becomes visible.
+    """
+    if now.tzinfo is None:
+        raise ValueError("timestamp must be timezone-aware")
+    local = now.astimezone(ET)
+
+    def no(why: str, *, in_window: bool = False, move: float | None = None,
+           session_open: float | None = None, last: float | None = None,
+           bar_age_s: float | None = None) -> DriveReading:
+        return DriveReading(at=local, fires=False, in_window=in_window,
+                            direction="none", move=move,
+                            session_open=session_open, last=last, why=why,
+                            bar_age_s=bar_age_s)
+
+    if not bool(config.get("opening_drive_enabled", True)):
+        return no("switched off in configuration")
+    if not bool(config.get("learning_mode", True)):
+        # The cap that matters most, and it is structural. This strategy has no
+        # measured edge to put against a 0.75 live threshold.
+        return no("live mode: the opening drive is a lab strategy and does not "
+                  "run on the main desk")
+
+    session = session_for(local.date())
+    if session is None:
+        return no("the market is closed today")
+
+    start = session.open + dt.timedelta(
+        minutes=float(config.get("opening_drive_start_min", 16.0)))
+    end = session.open + dt.timedelta(
+        minutes=float(config.get("opening_drive_end_min", 28.0)))
+    # Half-open, matching Session.contains: a reading stamped exactly at the end
+    # is outside the window, so the boundary belongs to one side only.
+    if not (start <= local < end):
+        return no(f"outside the {start:%H:%M}-{end:%H:%M} ET window")
+
+    # Named ``drive_log`` rather than ``log`` because this module already binds
+    # ``log`` to its logger, and a parameter that shadows it would make the next
+    # ``log.error`` here an AttributeError on a dataclass.
+    if drive_log is not None:
+        blocked = drive_log.blocked(local.date())
+        if blocked is not None:
+            return no(blocked, in_window=True)
+
+    open_px = official_open_price(series, session)
+    if open_px is None or open_px <= 0:
+        return no("no bar stamped at the official open, so there is no open to "
+                  "measure from", in_window=True)
+
+    last, bar_age, why = latest_print(
+        series, session, now,
+        max_age_s=float(config.get("opening_drive_max_bar_age_s", 780.0)))
+    if last is None:
+        return no(why, in_window=True, session_open=open_px, bar_age_s=bar_age)
+
+    # From the **official open**, never the previous close. The overnight gap is
+    # already in the price at 09:30, and including it would make this a gap
+    # strategy wearing a breakout's name: a stock that opens 2% higher and then
+    # stands still would fire every time on a move it took no part in.
+    move = (last - open_px) / open_px
+    threshold = float(config.get("opening_drive_move_threshold", 0.0030))
+    if abs(move) + _MOVE_EPS < threshold:
+        return no(f"{move:+.2%} is inside the +/-{threshold:.2%} threshold",
+                  in_window=True, move=move, session_open=open_px, last=last,
+                  bar_age_s=bar_age)
+
+    direction = "up" if move > 0 else "down"
+    return DriveReading(
+        at=local, fires=True, in_window=True, direction=direction, move=move,
+        session_open=open_px, last=last, bar_age_s=bar_age,
+        why=(f"{move:+.2%} from the {open_px:.2f} open clears "
+             f"+/-{threshold:.2%} on a bar {(bar_age or 0.0) / 60:.1f} minutes old"),
+    )
+
+
+def select_contract(snapshot: ChainSnapshot, reading: DriveReading, *,
+                    asof: dt.date, config: dict) -> OptionQuote | None:
+    """The one contract the lab may buy on this drive, or ``None``.
+
+    Every hard constraint is applied **before** anything is compared: expiry
+    floor and cap, side, liquidity, the delta band and the lab budget. Ranking
+    first and filtering afterwards is the mistake that once put contracts the
+    account could never afford at the top of every list while 23 affordable ones
+    went unexamined.
+
+    Among what survives, the **highest delta** wins. That is not a preference
+    for expensive contracts -- the budget has already excluded those -- it
+    follows from the hold. R4's own measurement is that a delta-0.11 contract
+    needs TSLA to move $4.61 to gain $50, and the exit ladder closes this
+    position after two trading hours, against a one-sigma hourly move of $3.49.
+    A target that needs more than the hold can plausibly deliver is not a target.
+
+    Expiries are walked nearest-first and the first one with a tradeable
+    contract wins, rather than the nearest one being taken and the strategy
+    refusing when it happens to be illiquid. The nearest expiry is frequently
+    the thinnest, and "propose nothing" is how a subsystem ends up built, tested
+    and never called.
+    """
+    if not reading.fires or reading.direction not in ("up", "down"):
+        return None
+
+    right = "C" if reading.direction == "up" else "P"
+    budget = lab_budget(config)
+    delta_lo = float(config["single_leg_delta_min"])
+    delta_hi = float(config["single_leg_delta_max"])
+    max_dte = int(config.get("max_dte", 45))
+
+    affordable: dict[dt.date, list[OptionQuote]] = {}
+    for q in snapshot.quotes:
+        dte = (q.expiry - asof).days
+        if not (MIN_DTE <= dte <= max_dte):
+            continue
+        if q.right != right or not q.is_standard:
+            continue
+        if not (delta_lo <= abs(q.delta) <= delta_hi):
+            continue
+        if not passes_liquidity(q, config):
+            continue
+        # The ask, not the mid. The mid is what the contract is worth and the
+        # ask is what it costs, and a budget checked against the cheaper of the
+        # two is a budget that is exceeded on every fill.
+        if q.ask * 100.0 > budget:
+            continue
+        affordable.setdefault(q.expiry, []).append(q)
+
+    if not affordable:
+        return None
+    # Ties broken on the symbol so the same chain always produces the same
+    # choice: a strategy that picks differently on a replay cannot be audited
+    # against what it did live.
+    nearest = min(affordable)
+    return max(affordable[nearest], key=lambda q: (abs(q.delta), q.occ_symbol))

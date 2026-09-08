@@ -29,6 +29,13 @@ from tbot.compute.contracts import week_table
 from tbot.compute.conviction import CHART_CAP_WHEN_LIVE
 from tbot.compute.decision import ACT_THRESHOLD, rank_contracts
 from tbot.compute.gex import read_gamma_regime
+from tbot.compute.opening_drive import (
+    OPENING_DRIVE_CONFIDENCE,
+    OpeningDriveLog,
+    read_drive,
+    select_contract,
+)
+from tbot.compute.opening_drive import STRATEGY as OPENING_DRIVE
 from tbot.compute.polarity import direction_for_cluster
 from tbot.compute.regime import read_regime
 from tbot.compute.repricer import build_surface, reprice
@@ -634,7 +641,122 @@ def _sized_for_level(quantity: int, level) -> int:
     return max(1, int(quantity * multiplier))
 
 
-def _make_proposer(config: dict, state: DashboardState):
+def _opening_drive_intents(
+    snapshot: ChainSnapshot, result: CycleResult, *, config: dict,
+    state: DashboardState, drive_log: OpeningDriveLog, surface, asof: dt.date,
+) -> list[OrderIntent]:
+    """The Opening Drive's proposal for this cycle: one intent at most, or none.
+
+    Deliberately independent of the news, structural and chart paths. Its entire
+    justification is that it fires on a **clock** rather than on a story, so it
+    runs before the proposer's own early returns rather than after them — the
+    days it exists to cover are precisely the days on which those paths return
+    nothing, and a strategy reachable only when another one already fired would
+    collect nothing at all.
+
+    The clock is ``result.at``, the engine's tick time, and not the ``now`` the
+    rest of the proposer uses. That ``now`` is ``snapshot.ingest_ts``, which is
+    whenever the chain was fetched; the window here is twelve minutes wide and
+    the engine's clock is the authoritative one, so judging the window against a
+    fetch time would be judging the wrong moment.
+
+    Pricing goes through the same repricer and the same marketable limit as the
+    news path, on purpose. Two paths that price differently drift apart, and
+    this repository has already paid for a proposer whose liquidity test
+    disagreed with R3's.
+    """
+    reading = read_drive(now=result.at, series=state.intraday,
+                         config=config, drive_log=drive_log)
+    state.opening_drive = reading
+    if not reading.fires:
+        # Recorded only inside the window. Outside it the answer is "not yet"
+        # on every one of the day's several hundred cycles, and a log line that
+        # appears every cycle is a log line nobody reads.
+        if reading.in_window:
+            result.errors.append(reading.describe())
+        return []
+
+    quote = select_contract(snapshot, reading, asof=asof, config=config)
+    if quote is None:
+        result.errors.append(
+            f"{reading.describe()}, and no contract in the nearest expiries is "
+            f"inside the lab budget, the delta band and the liquidity gate")
+        return []
+
+    now = snapshot.ingest_ts
+    rp = reprice(quote, surface=surface, live_spot=snapshot.spot, asof=asof,
+                 staleness_s=snapshot.data_age_s, now=now)
+    if rp is None:
+        result.errors.append(f"{reading.describe()}, and {quote.occ_symbol} "
+                             f"could not be repriced")
+        return []
+    limit = rp.marketable_limit("buy")
+    if limit is None:
+        # A normal outcome, not an error: the market is asking above fair value.
+        result.errors.append(f"{reading.describe()}, and {quote.occ_symbol} is "
+                             f"offered above fair value")
+        return []
+    friction = quote.round_trip_friction()
+    if friction is None:
+        return []
+    qty = _sized_for_level(1, result.level)
+    if qty <= 0:
+        return []
+    return [OrderIntent(
+        legs=[Leg(quote=quote, side=Side.BUY)],
+        quantity=qty,
+        limit_price=limit,
+        submitted_at=now,
+        profit_target=friction * config["target_friction_multiple"],
+        quote_age_s=snapshot.data_age_s,
+        underlying_age_s=0.0,
+        meta={"strategy": OPENING_DRIVE,
+              # Graded on its own. Averaged into the news path, a clock-fired
+              # trade with no measured edge would be indistinguishable from a
+              # corroborated story, which defeats the point of running it.
+              "carried_by": OPENING_DRIVE,
+              "confidence": OPENING_DRIVE_CONFIDENCE,
+              "event_class": OPENING_DRIVE,
+              "agreement": "single",
+              "headline": reading.describe(),
+              "repriced": {quote.occ_symbol: rp.theo},
+              "greeks": {"delta": quote.delta, "theta": quote.theta,
+                         "vega": quote.vega, "iv": quote.iv},
+              "drive": {"direction": reading.direction, "move": reading.move,
+                        "session_open": reading.session_open,
+                        "last": reading.last},
+              "factors": {"opening_drive": OPENING_DRIVE_CONFIDENCE}},
+    )]
+
+
+def _note_opening_drive(drive_log: OpeningDriveLog, order) -> None:
+    """Write the day to disk once the venue has actually taken the order.
+
+    On the submission rather than on the proposal. A risk rejection is not a
+    fire, and burning the day on one would let a single stale quote or one cycle
+    over the friction budget silently retire the strategy for that session.
+
+    In dry run nothing is ever submitted, so nothing is ever recorded and the
+    drive re-proposes on each cycle inside the window. That is the same
+    behaviour every other path has in dry run, and it is the correct one: the
+    "once daily" rule is about positions, and in dry run there are none.
+    """
+    meta = order.intent.meta or {}
+    if meta.get("strategy") != OPENING_DRIVE or meta.get("exit"):
+        return
+    at = order.intent.submitted_at or order.submitted_at
+    drive = meta.get("drive", {})
+    drive_log.record(
+        market_date(at),
+        occ_symbol=order.intent.legs[0].quote.occ_symbol,
+        direction=str(drive.get("direction", "unknown")),
+        move=drive.get("move"),
+        at=at,
+    )
+
+
+def _make_proposer(config: dict, state: DashboardState,
+                   drive_log: OpeningDriveLog | None = None):
     """Turn the whole signal set into order intents.
 
     The score is::
@@ -672,6 +794,28 @@ def _make_proposer(config: dict, state: DashboardState):
                 result: CycleResult) -> list[OrderIntent]:
         now = snapshot.ingest_ts
         asof = market_date(snapshot.snapshot_ts)
+
+        # Built once and shared. Both the news path and the Opening Drive price
+        # against it, and extracting the surface twice a cycle would be the same
+        # work done twice against a 30-second deadline.
+
+        # Built once and shared. Both the news path and the Opening Drive price
+        # against it, and extracting the surface twice a cycle would be the same
+        # work done twice against a 30-second deadline.
+        surface = build_surface(snapshot, asof)
+
+        # 0. The Opening Drive (F23), first because it is the one path that
+        #    does not depend on anything below it. It fires on a clock, and the
+        #    sessions it exists to cover are the ones where the news path clears
+        #    nothing -- so every early return after this point returns the
+        #    drive's intent rather than an empty list. A strategy reachable only
+        #    once another one has already succeeded is not reachable.
+        drive_intents: list[OrderIntent] = []
+        if drive_log is not None:
+            drive_intents = _opening_drive_intents(
+                snapshot, result, config=config, state=state,
+                drive_log=drive_log, surface=surface, asof=asof)
+
 
         # 1. Data quality. A product term, so poor data stops everything.
         # The router's cross-check, if it has one. Passing this is the whole
@@ -774,7 +918,7 @@ def _make_proposer(config: dict, state: DashboardState):
             result.errors.append(
                 "no news cluster above the 40% floor, no structural thesis, "
                 "and no chart direction")
-            return []
+            return drive_intents
 
         # 4. What this kind of news has done before.
         book = state.precedent
@@ -815,7 +959,7 @@ def _make_proposer(config: dict, state: DashboardState):
             result.errors.append(describe_empty_universe(
                 near=len(near), affordable=len(affordable), quoted=len(quoted),
                 cap=cap, config=config))
-            return []
+            return drive_intents
         signals = rank_contracts(rows, best_reading, precedent=prec,
                                  regime=regime, data=accuracy,
                                  chart_cap=chart_cap,
@@ -831,7 +975,7 @@ def _make_proposer(config: dict, state: DashboardState):
         # exactly the short-dated contracts where the premium is richest.
         signals = _apply_volatility(signals, vols)
 
-        surface = build_surface(snapshot, asof)
+
         intents: list[OrderIntent] = []
 
         for sig in signals:
@@ -901,7 +1045,7 @@ def _make_proposer(config: dict, state: DashboardState):
         # Cheapest friction first: the daily cost budget is finite, so the order
         # of consideration decides what gets it.
         intents.sort(key=lambda i: i.round_trip_friction() or float("inf"))
-        return intents
+        return drive_intents + intents
 
     return propose
 
@@ -1165,6 +1309,14 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
         config=config, portfolio=None, registry=registry, snapshot=None,
         precedent=PrecedentBook(),
     )
+    # The Opening Drive's once-a-day state, on disk beside the other things a
+    # restart must not forget. An in-memory flag would be reset by exactly the
+    # event it exists to survive: this bot has restarted 22 times, and the
+    # window it guards is twelve minutes long.
+    drive_log = OpeningDriveLog(
+        path=Path(config["data_dir"]) / "opening_drive.json")
+    dashboard.opening_drive_log = drive_log
+
     dashboard.regime_reader = get_regime
     dashboard.chain_router = chain_router
     # How many configurations this project has ever evaluated. The readiness
@@ -1173,6 +1325,13 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
     dashboard.n_trials = max(1, TrialRegistry(
         path=Path(config["data_dir"]) / "trials.json").n)
 
+    def _on_order(order) -> None:
+        # The drive's day is written first. Both writes matter, but only this
+        # one prevents a second position, and the ledger write reaches the
+        # network-backed mirror path behind it.
+        _note_opening_drive(drive_log, order)
+        record_order(conn, order, underlying=config["symbol"])
+
     engine = Engine(
         ladder=CapabilityLadder(registry),
         portfolio=rebuild_portfolio(conn, float(config["capital"])),
@@ -1180,9 +1339,8 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
         config=config,
         fetch_news=get_news,
         fetch_chain=get_chain,
-        propose=_make_proposer(config, dashboard),
-        on_order=lambda order: record_order(conn, order,
-                                            underlying=config["symbol"]),
+        propose=_make_proposer(config, dashboard, drive_log),
+        on_order=_on_order,
         marks=get_marks,
         dry_run=bool(config["dry_run"]),
     )

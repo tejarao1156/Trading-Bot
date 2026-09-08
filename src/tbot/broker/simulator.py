@@ -30,6 +30,7 @@ case where the displayed book is not the book that fills.
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 from dataclasses import replace
 
 from tbot.broker.base import Broker, BrokerError, Fill, OrderStatus, PlacedOrder
@@ -139,8 +140,29 @@ class SimulatedBroker(Broker):
             # not create a second one (EC-71).
             return self._orders[self._by_key[idempotency_key]]
 
+        # Derived from the idempotency key, not from a per-process counter.
+        #
+        # `self._seq` restarts at zero in every new process, so the first order
+        # after a restart was always "sim-000001" -- an id the ledger already
+        # held from the previous session. Two things then broke, both silently:
+        # `Portfolio.apply_order` keys its dedupe on the order id, so a genuinely
+        # new fill was rejected as a duplicate; and `order_events` carries
+        # `UNIQUE (order_id, seq)`, so `record_order` raised and the order and
+        # every one of its fills never reached the ledger at all.
+        #
+        # Verified against a copy of the live database: a restarted process
+        # bought four never-before-traded contracts, all filled at the venue,
+        # and the book recorded two while the ledger recorded none. After the
+        # following restart the book showed 3 positions and $3,973.89 while the
+        # venue held 7 -- and `_run_exits` iterates the book, so the missing
+        # positions would never have been exited.
+        #
+        # The standing rule is that every write is idempotent on a *deterministic*
+        # natural key. A counter is not deterministic across processes; the
+        # idempotency key is, so the id is a digest of it.
         self._seq += 1
-        order_id = f"sim-{self._seq:06d}"
+        order_id = "sim-" + hashlib.sha256(
+            idempotency_key.encode()).hexdigest()[:16]
         ts = intent.submitted_at or self.now()
 
         prices: list[float] = []

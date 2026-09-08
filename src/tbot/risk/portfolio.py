@@ -159,7 +159,12 @@ class Portfolio:
     def apply_order(self, order: PlacedOrder) -> int:
         applied = 0
         for i, fill in enumerate(order.fills):
-            if self.apply_fill(fill, fill_key=f"{order.order_id}:{i}"):
+            # The idempotency key, not the order id. The order id came from a
+            # per-process counter that restarted at zero, so after a restart a
+            # genuinely new fill collided with a replayed one and was dropped
+            # from the book without a word. The idempotency key is deterministic
+            # and is what the ledger stores, so the two agree by construction.
+            if self.apply_fill(fill, fill_key=f"{order.idempotency_key}:{i}"):
                 applied += 1
         return applied
 

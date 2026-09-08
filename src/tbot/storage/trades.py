@@ -209,7 +209,7 @@ def record_rejection(conn: sqlite3.Connection, *, as_of: dt.datetime,
         return False
 
 
-def load_fills(conn: sqlite3.Connection) -> list[tuple[str, int, Fill]]:
+def load_fills(conn: sqlite3.Connection) -> list[tuple[str, str, Fill]]:
     """Every recorded fill, oldest first, with its order id and leg index.
 
     Ordered by `filled_at` then `fill_id`, so a replay is deterministic even when
@@ -232,12 +232,8 @@ def load_fills(conn: sqlite3.Connection) -> list[tuple[str, int, Fill]]:
     out: list[tuple[str, int, Fill]] = []
     for r in rows:
         key = r["idempotency_key"]
-        try:
-            leg = int(str(key).rsplit(":", 1)[-1])
-        except ValueError:
-            leg = 0
         out.append((
-            r["order_id"], leg,
+            r["order_id"], key,
             Fill(
                 occ_symbol=r["occ_symbol"], quantity=int(r["qty"]),
                 price=float(r["price"]), fees=float(r["fees"]),
@@ -263,8 +259,12 @@ def rebuild_portfolio(conn: sqlite3.Connection, starting_cash: float):
 
     pf = Portfolio(starting_cash=starting_cash)
     applied = 0
-    for order_id, leg, fill in load_fills(conn):
-        if pf.apply_fill(fill, fill_key=f"{order_id}:{leg}"):
+    for _order_id, key, fill in load_fills(conn):
+        # The stored key itself, which is already "{idempotency_key}:{leg}".
+        # Rebuilding it from the order id would reintroduce the per-process
+        # counter the live path no longer uses, and the two sides would then
+        # disagree about what has already been applied.
+        if pf.apply_fill(fill, fill_key=key):
             applied += 1
     if applied:
         log.info("replayed %d fills from the ledger: cash $%.2f, %d open",

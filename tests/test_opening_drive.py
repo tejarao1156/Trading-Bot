@@ -1,0 +1,700 @@
+"""The Opening Drive (F23): the clock-fired lab strategy.
+
+Every test here is named after something that either was wrong once in this
+repository or would be wrong the moment someone edited the module carelessly:
+a wall-clock window that breaks on a half day, an in-memory fired flag that a
+restart resets, a 0DTE contract the risk engine would refuse anyway, and a lab
+strategy that quietly grows to full size.
+"""
+
+import datetime as dt
+import json
+
+import pytest
+
+from tbot.compute.opening_drive import (
+    MIN_DTE,
+    DriveReading,
+    OpeningDriveLog,
+    lab_budget,
+    official_open_price,
+    read_drive,
+    select_contract,
+)
+from tbot.config import load_config
+from tbot.data.bars import Bar, BarSeries
+from tbot.data.chain import ChainSnapshot, OptionQuote
+from tbot.market_calendar import ET, session_for
+
+# A normal Tuesday. 09:30-16:00 Eastern.
+DAY = dt.date(2026, 9, 8)
+HALF_DAY = dt.date(2026, 11, 27)        # 13:00 close, and the open is still 09:30
+CLOSED = dt.date(2026, 7, 3)            # a full closure, not the half day it looks like
+
+
+def _et(day: dt.date, hh: int, mm: int) -> dt.datetime:
+    return dt.datetime(day.year, day.month, day.day, hh, mm, tzinfo=ET)
+
+
+def _series(day: dt.date, *, open_px: float, last_px: float,
+            last_at: dt.time = dt.time(9, 45),
+            first_at: dt.time | None = dt.time(9, 30)) -> BarSeries:
+    """Five-minute bars from the official open to ``last_at``.
+
+    Only the first and last bars carry meaning for this strategy, so the ones in
+    between are filled at the opening price: the drive reads the official open
+    and the newest print, never the path between them.
+    """
+    bars: list[Bar] = []
+    if first_at is not None:
+        bars.append(Bar(ts=_et(day, first_at.hour, first_at.minute),
+                        open=open_px, high=open_px, low=open_px,
+                        close=open_px, volume=1_000_000))
+    t = _et(day, 9, 35)
+    while t.time() < last_at:
+        bars.append(Bar(ts=t, open=open_px, high=open_px, low=open_px,
+                        close=open_px, volume=500_000))
+        t += dt.timedelta(minutes=5)
+    bars.append(Bar(ts=_et(day, last_at.hour, last_at.minute),
+                    open=open_px, high=max(open_px, last_px),
+                    low=min(open_px, last_px), close=last_px, volume=500_000))
+    return BarSeries("TSLA", "5m", bars)
+
+
+@pytest.fixture()
+def config():
+    return load_config({})
+
+
+@pytest.fixture()
+def log(tmp_path):
+    return OpeningDriveLog(path=tmp_path / "opening_drive.json")
+
+
+# ------------------------------------------------------------------- the clock
+def test_the_window_opens_sixteen_minutes_after_the_official_open(config, log):
+    """09:46, and it is derived from the calendar's open rather than typed in."""
+    series = _series(DAY, open_px=400.0, last_px=402.0)
+    assert read_drive(now=_et(DAY, 9, 45), series=series,
+                      config=config, drive_log=log).fires is False
+    assert read_drive(now=_et(DAY, 9, 46), series=series,
+                      config=config, drive_log=log).fires is True
+
+
+def test_the_window_is_half_open_and_closes_at_nine_fifty_eight(config, log):
+    series = _series(DAY, open_px=400.0, last_px=402.0, last_at=dt.time(9, 55))
+    assert read_drive(now=_et(DAY, 9, 57), series=series,
+                      config=config, drive_log=log).fires is True
+    late = read_drive(now=_et(DAY, 9, 58), series=series, config=config, drive_log=log)
+    assert late.fires is False
+    assert late.in_window is False
+
+
+def test_the_window_is_unmoved_by_an_early_close(config, log):
+    """A 13:00 half day still opens at 09:30, so the window does not shift.
+
+    The failure this guards is the opposite mistake to the one in ExitRules:
+    there a wall-clock 15:30 was wrong because the *close* moves. Here the
+    *open* does not, so a window anchored to the open must not move either --
+    and anchoring it to the close, or to a fraction of the session, would.
+    """
+    session = session_for(HALF_DAY)
+    assert session is not None and session.is_early_close
+    assert session.open.astimezone(ET).time() == dt.time(9, 30)
+    series = _series(HALF_DAY, open_px=400.0, last_px=402.0)
+    assert read_drive(now=_et(HALF_DAY, 9, 46), series=series,
+                      config=config, drive_log=log).fires is True
+
+
+def test_a_full_closure_never_fires(config, log):
+    """July 3 2026 is a full closure, not the half day a casual reading assumes."""
+    assert session_for(CLOSED) is None
+    reading = read_drive(now=_et(CLOSED, 9, 46),
+                         series=_series(DAY, open_px=400.0, last_px=402.0),
+                         config=config, drive_log=log)
+    assert reading.fires is False
+    assert "closed" in reading.why
+
+
+def test_a_naive_timestamp_is_an_error(config, log):
+    with pytest.raises(ValueError):
+        read_drive(now=dt.datetime(2026, 9, 8, 9, 46), series=None,
+                   config=config, drive_log=log)
+
+
+# ------------------------------------------------------------------- the move
+def test_the_move_is_measured_from_the_official_open_not_the_prior_close(config, log):
+    """The overnight gap is already in the price at 09:30.
+
+    Measuring from yesterday's close would make this a gap strategy wearing a
+    breakout's name: a stock that opens 2% higher and then does nothing would
+    fire every time on a move it had no part in.
+    """
+    series = _series(DAY, open_px=400.0, last_px=400.40)     # +0.10% from the open
+    reading = read_drive(now=_et(DAY, 9, 46), series=series, config=config, drive_log=log)
+    assert reading.session_open == pytest.approx(400.0)
+    assert reading.move == pytest.approx(0.0010, abs=1e-9)
+    assert reading.fires is False
+
+
+def test_thirty_basis_points_up_buys_a_call(config, log):
+    series = _series(DAY, open_px=400.0, last_px=401.20)      # +0.30%
+    reading = read_drive(now=_et(DAY, 9, 46), series=series, config=config, drive_log=log)
+    assert reading.fires is True
+    assert reading.direction == "up"
+    assert reading.move == pytest.approx(0.0030, abs=1e-9)
+
+
+def test_thirty_basis_points_down_buys_a_put(config, log):
+    series = _series(DAY, open_px=400.0, last_px=398.80)      # -0.30%
+    reading = read_drive(now=_et(DAY, 9, 46), series=series, config=config, drive_log=log)
+    assert reading.fires is True
+    assert reading.direction == "down"
+
+
+def test_exactly_the_threshold_fires_despite_binary_floating_point(config, log):
+    """"At least 0.30%" must include 0.30%.
+
+    (401.20 - 400.00) / 400.00 is 0.0029999999999999714 in binary floating
+    point, so a bare `>=` refuses the exact boundary the rule is written to
+    include -- and refuses it for a reason that has nothing to do with the
+    market.
+    """
+    assert (401.20 - 400.00) / 400.00 < 0.0030      # the trap, stated
+    series = _series(DAY, open_px=400.0, last_px=401.20)
+    assert read_drive(now=_et(DAY, 9, 46), series=series,
+                      config=config, drive_log=log).fires is True
+
+
+def test_twenty_nine_basis_points_does_not_fire(config, log):
+    series = _series(DAY, open_px=400.0, last_px=401.16)      # +0.29%
+    reading = read_drive(now=_et(DAY, 9, 46), series=series, config=config, drive_log=log)
+    assert reading.fires is False
+    assert reading.direction == "none"
+
+
+# ------------------------------------------------------------------ the data
+def test_a_missing_opening_bar_is_unknown_rather_than_zero(config, log):
+    """Without the 09:30 bar there is no official open, so there is no move.
+
+    Falling back to the first bar available would silently measure from 09:35 or
+    later, which on TSLA is not a rounding error: the opening half hour averages
+    35.8 bp per five-minute bar against 11.4 bp at 14:00.
+    """
+    series = _series(DAY, open_px=400.0, last_px=404.0, first_at=None)
+    reading = read_drive(now=_et(DAY, 9, 46), series=series, config=config, drive_log=log)
+    assert reading.fires is False
+    assert reading.move is None
+    assert reading.session_open is None
+
+
+def test_no_bars_at_all_is_unknown_rather_than_zero(config, log):
+    reading = read_drive(now=_et(DAY, 9, 46), series=None, config=config, drive_log=log)
+    assert reading.fires is False
+    assert reading.move is None
+
+
+def test_a_stale_last_bar_does_not_fire(config, log):
+    """A move to a price the market has already left is not a move."""
+    series = _series(DAY, open_px=400.0, last_px=404.0, last_at=dt.time(9, 35))
+    reading = read_drive(now=_et(DAY, 9, 57), series=series, config=config, drive_log=log)
+    assert reading.fires is False
+    assert "old" in reading.why
+
+
+def test_the_bar_age_bound_admits_the_vendor_worst_case_measured_live(config, log):
+    """The bound was argued from bar lengths and the argument was wrong.
+
+    Sampled every 20 seconds through 09:48-09:54 ET on 2026-09-08, the newest
+    five-minute bar's age at the moment of fetch ran from 2.95 to 7.61 minutes:
+    the feed publishes the bar still forming and rolls to the next stamp about
+    2.9 minutes after that stamp. The loop's reader caches for a further 180
+    seconds, so the worst age a cycle can see is 10.61 minutes -- past the
+    10-minute bound this originally had, which would have refused the drive on
+    ordinary cycles for a reason that had nothing to do with the market.
+    """
+    worst_s = (7.61 + 3.0) * 60.0
+    assert config["opening_drive_max_bar_age_s"] > worst_s
+    # And still under the age at which the chart itself reads as absent, so the
+    # drive is never the last component trusting a dead series.
+    from tbot.app import STALE_BAR_LIMIT_S
+
+    assert config["opening_drive_max_bar_age_s"] < STALE_BAR_LIMIT_S
+
+    # 09:46 against a bar stamped 09:35 is 11 minutes: inside the vendor's
+    # measured worst case, so it must fire rather than refuse.
+    series = _series(DAY, open_px=400.0, last_px=402.40, last_at=dt.time(9, 35))
+    reading = read_drive(now=_et(DAY, 9, 46), series=series, config=config, drive_log=log)
+    assert reading.fires is True
+    assert reading.bar_age_s == pytest.approx(11 * 60.0)
+
+
+def test_a_bar_stamped_after_the_decision_time_is_never_read(config, log):
+    """A negative age is not maximum freshness, it is lookahead.
+
+    Found live on 2026-09-08 rather than in review. Replaying 09:46 against a
+    series fetched at 10:00, the newest bar was stamped 09:55 -- nine minutes
+    into the decision's future. ``age = now - bar.ts`` was **-9 minutes**, which
+    is under any freshness bound, so the guard passed it, ``max(bars)`` picked
+    it in preference to the real 09:45 bar, and the drive reported +0.79% when
+    the move actually available at 09:46 had been +0.33%.
+
+    That is the same defect as a same-bar fill: the decision measured a price it
+    could not yet have known.
+    """
+    series = _series(DAY, open_px=400.0, last_px=403.20, last_at=dt.time(9, 55))
+    reading = read_drive(now=_et(DAY, 9, 46), series=series,
+                         config=config, drive_log=log)
+    # The 09:45 bar is the newest one that had begun, and it closed at the
+    # opening price, so there is no move to fire on.
+    assert reading.last == pytest.approx(400.0)
+    assert reading.bar_age_s == pytest.approx(60.0)
+    assert reading.bar_age_s >= 0
+    assert reading.fires is False
+
+
+def test_a_series_entirely_in_the_future_is_refused_not_used(config, log):
+    series = _series(DAY, open_px=400.0, last_px=404.0)
+    reading = read_drive(now=_et(DAY, 9, 46), series=series, config=config,
+                         drive_log=log)
+    assert reading.fires is True                      # the ordinary case still works
+
+    early = read_drive(now=_et(DAY, 9, 46), series=_series(
+        DAY, open_px=400.0, last_px=404.0, first_at=None,
+        last_at=dt.time(9, 55)), config=config, drive_log=log)
+    assert early.fires is False
+
+
+def test_the_reading_carries_how_fresh_the_print_was(config, log):
+    """A threshold answers "fresh enough"; the operator's question is "how fresh"."""
+    series = _series(DAY, open_px=400.0, last_px=402.40)
+    reading = read_drive(now=_et(DAY, 9, 46), series=series, config=config, drive_log=log)
+    assert reading.bar_age_s == pytest.approx(60.0)      # the 09:45 bar at 09:46
+
+
+def test_yesterdays_bars_never_fire_todays_drive(config, log):
+    """A cached series from the previous session is not today's opening drive."""
+    stale = _series(dt.date(2026, 9, 4), open_px=400.0, last_px=404.0)
+    reading = read_drive(now=_et(DAY, 9, 46), series=stale, config=config, drive_log=log)
+    assert reading.fires is False
+
+
+def test_the_official_open_comes_from_the_bar_stamped_at_the_open(config):
+    session = session_for(DAY)
+    series = _series(DAY, open_px=411.5, last_px=413.0)
+    assert official_open_price(series, session) == pytest.approx(411.5)
+
+
+# ------------------------------------------------------- once daily, persisted
+def test_it_fires_only_once_a_day(config, log):
+    series = _series(DAY, open_px=400.0, last_px=402.0)
+    first = read_drive(now=_et(DAY, 9, 46), series=series, config=config, drive_log=log)
+    assert first.fires is True
+    log.record(DAY, occ_symbol="TSLA260911C00400000", direction="up",
+               move=0.005, at=_et(DAY, 9, 46))
+    again = read_drive(now=_et(DAY, 9, 50), series=series, config=config, drive_log=log)
+    assert again.fires is False
+    assert "already" in again.why
+
+
+def test_a_restart_does_not_refire_the_opening_drive(tmp_path, config):
+    """The named mistake: an in-memory flag re-fires after a restart.
+
+    This bot restarted six times in four days, so a flag that lives only in the
+    process is a flag that is reset inside the twelve-minute window it guards.
+    """
+    path = tmp_path / "opening_drive.json"
+    before = OpeningDriveLog(path=path)
+    before.record(DAY, occ_symbol="TSLA260911C00400000", direction="up",
+                  move=0.005, at=_et(DAY, 9, 46))
+
+    after = OpeningDriveLog(path=path)          # a fresh process
+    series = _series(DAY, open_px=400.0, last_px=402.0)
+    assert after.fired_on(DAY) is True
+    assert read_drive(now=_et(DAY, 9, 50), series=series,
+                      config=config, drive_log=after).fires is False
+
+
+def test_yesterdays_fire_does_not_block_today(tmp_path, config):
+    path = tmp_path / "opening_drive.json"
+    log = OpeningDriveLog(path=path)
+    log.record(dt.date(2026, 9, 4), occ_symbol="TSLA260911C00400000",
+               direction="up", move=0.005, at=_et(dt.date(2026, 9, 4), 9, 46))
+    series = _series(DAY, open_px=400.0, last_px=402.0)
+    assert read_drive(now=_et(DAY, 9, 46), series=series,
+                      config=config, drive_log=OpeningDriveLog(path=path)).fires is True
+
+
+def test_an_unreadable_log_blocks_rather_than_permits(tmp_path, config):
+    """Unknown is not zero, and here the conservative reading is "already fired".
+
+    A damaged file means the bot does not know whether it has an opening-drive
+    position on today. Reading that as "no" is the optimistic assumption, and
+    the cost of it is a duplicate entry; reading it as "yes" costs one skipped
+    lab observation.
+    """
+    path = tmp_path / "opening_drive.json"
+    path.write_text("{ this is not json")
+    log = OpeningDriveLog(path=path)
+    assert log.readable is False
+    assert log.fired_on(DAY) is True
+    series = _series(DAY, open_px=400.0, last_px=402.0)
+    reading = read_drive(now=_et(DAY, 9, 46), series=series, config=config, drive_log=log)
+    assert reading.fires is False
+    assert "unreadable" in reading.why
+
+
+def test_a_missing_log_is_a_fresh_install_not_a_damaged_one(tmp_path):
+    log = OpeningDriveLog(path=tmp_path / "never_written.json")
+    assert log.readable is True
+    assert log.fired_on(DAY) is False
+
+
+def test_the_record_survives_as_readable_json(tmp_path):
+    path = tmp_path / "opening_drive.json"
+    log = OpeningDriveLog(path=path)
+    log.record(DAY, occ_symbol="TSLA260911C00400000", direction="up",
+               move=0.0042, at=_et(DAY, 9, 47))
+    stored = json.loads(path.read_text())
+    assert stored["2026-09-08"]["occ_symbol"] == "TSLA260911C00400000"
+    assert stored["2026-09-08"]["direction"] == "up"
+
+
+# ------------------------------------------------------------------- the lab
+def test_it_does_not_run_outside_learning_mode(config, log):
+    """It belongs in the lab, and that is enforced rather than described."""
+    live = {**config, "learning_mode": False}
+    series = _series(DAY, open_px=400.0, last_px=402.0)
+    reading = read_drive(now=_et(DAY, 9, 46), series=series, config=live, drive_log=log)
+    assert reading.fires is False
+    assert "lab" in reading.why
+
+
+def test_it_can_be_switched_off(config, log):
+    off = {**config, "opening_drive_enabled": False}
+    series = _series(DAY, open_px=400.0, last_px=402.0)
+    assert read_drive(now=_et(DAY, 9, 46), series=series,
+                      config=off, drive_log=log).fires is False
+
+
+def test_the_lab_budget_cannot_reach_full_size(config):
+    """A hypothesis with negative measured expectancy does not get the desk's
+    per-contract budget."""
+    desk = min(config["capital"] * config["max_position_fraction"],
+               config["max_cost_per_contract"])
+    assert lab_budget(config) < desk
+    assert config["opening_drive_max_cost_fraction"] < 1.0
+
+
+# -------------------------------------------------------- contract selection
+def _quote(strike: float, right: str, expiry: dt.date, *, bid: float, ask: float,
+           delta: float, oi: float = 5000.0) -> OptionQuote:
+    return OptionQuote(
+        occ_symbol=f"TSLA{expiry:%y%m%d}{right}{int(strike * 1000):08d}",
+        root="TSLA", expiry=expiry, right=right, strike=strike,
+        bid=bid, ask=ask, bid_size=50, ask_size=50, last=(bid + ask) / 2,
+        volume=8000.0, open_interest=oi, iv=0.45, delta=delta,
+        gamma=0.01, theta=-0.20, vega=0.20,
+    )
+
+
+def _snapshot(quotes: list[OptionQuote], *, spot: float = 400.0) -> ChainSnapshot:
+    ts = _et(DAY, 9, 46)
+    return ChainSnapshot(source="cboe_delayed", snapshot_ts=ts, ingest_ts=ts,
+                         spot=spot, quotes=quotes, publisher_stamped=True)
+
+
+def _reading(direction: str = "up") -> DriveReading:
+    return DriveReading(
+        at=_et(DAY, 9, 46), fires=True, in_window=True, direction=direction,
+        move=0.0042, session_open=400.0, last=401.68, why="fired",
+    )
+
+
+def test_it_never_selects_a_contract_expiring_today(config):
+    """R18 refuses a 0DTE purchase, so proposing one is a candidate spent on a
+    contract that can never pass -- and TSLA lists an expiry every session, so
+    "nearest expiry" would be 0DTE most days and the strategy would never trade
+    at all."""
+    today = _quote(402.0, "C", DAY, bid=1.00, ask=1.02, delta=0.45)
+    tomorrow = _quote(402.0, "C", DAY + dt.timedelta(days=1),
+                      bid=1.50, ask=1.53, delta=0.45)
+    chosen = select_contract(_snapshot([today, tomorrow]), _reading(),
+                             asof=DAY, config=config)
+    assert chosen is not None
+    assert chosen.expiry != DAY
+    assert (chosen.expiry - DAY).days >= MIN_DTE
+
+
+def test_it_takes_the_nearest_tradeable_expiry(config):
+    near = _quote(402.0, "C", DAY + dt.timedelta(days=2), bid=2.00, ask=2.04, delta=0.45)
+    far = _quote(402.0, "C", DAY + dt.timedelta(days=9), bid=3.00, ask=3.06, delta=0.45)
+    chosen = select_contract(_snapshot([near, far]), _reading(),
+                             asof=DAY, config=config)
+    assert chosen is not None and chosen.expiry == near.expiry
+
+
+def test_it_will_not_reach_past_the_dte_cap(config):
+    beyond = _quote(402.0, "C", DAY + dt.timedelta(days=config["max_dte"] + 5),
+                    bid=3.00, ask=3.06, delta=0.45)
+    assert select_contract(_snapshot([beyond]), _reading(),
+                           asof=DAY, config=config) is None
+
+
+def test_a_downward_drive_buys_a_put(config):
+    call = _quote(402.0, "C", DAY + dt.timedelta(days=2), bid=2.00, ask=2.04, delta=0.45)
+    put = _quote(398.0, "P", DAY + dt.timedelta(days=2), bid=2.00, ask=2.04, delta=-0.45)
+    chosen = select_contract(_snapshot([call, put]), _reading("down"),
+                             asof=DAY, config=config)
+    assert chosen is not None and chosen.right == "P"
+
+
+def test_affordability_is_applied_before_the_choice_not_after(config):
+    """Rank only what you can buy.
+
+    The highest-delta contract is always the most expensive, so choosing first
+    and pricing afterwards puts a contract the lab cannot afford at the top of
+    every selection and the strategy proposes nothing.
+    """
+    expiry = DAY + dt.timedelta(days=2)
+    budget = lab_budget(config)
+    rich = _quote(400.0, "C", expiry, bid=budget / 100.0 + 1.0,
+                  ask=budget / 100.0 + 1.05, delta=0.60)
+    cheap = _quote(410.0, "C", expiry, bid=1.50, ask=1.53, delta=0.30)
+    chosen = select_contract(_snapshot([rich, cheap]), _reading(),
+                             asof=DAY, config=config)
+    assert chosen is not None and chosen.occ_symbol == cheap.occ_symbol
+    assert chosen.ask * 100.0 <= budget
+
+
+def test_the_highest_delta_the_lab_can_afford_is_chosen(config):
+    """A delta-0.11 contract needs TSLA to move $4.61 to gain $50, which is not
+    available inside a two-hour hold."""
+    expiry = DAY + dt.timedelta(days=2)
+    low = _quote(430.0, "C", expiry, bid=0.60, ask=0.62, delta=0.12)
+    high = _quote(404.0, "C", expiry, bid=2.00, ask=2.04, delta=0.48)
+    chosen = select_contract(_snapshot([low, high]), _reading(),
+                             asof=DAY, config=config)
+    assert chosen is not None and chosen.occ_symbol == high.occ_symbol
+
+
+def test_the_liquidity_gate_is_r3s_own_predicate(config):
+    """The proposer and R3 must not be able to disagree again."""
+    expiry = DAY + dt.timedelta(days=2)
+    wide = _quote(404.0, "C", expiry, bid=1.00, ask=1.40, delta=0.48)   # 33% spread
+    assert select_contract(_snapshot([wide]), _reading(),
+                           asof=DAY, config=config) is None
+    thin = _quote(404.0, "C", expiry, bid=2.00, ask=2.04, delta=0.48, oi=10.0)
+    assert select_contract(_snapshot([thin]), _reading(),
+                           asof=DAY, config=config) is None
+
+
+def test_the_delta_band_is_applied(config):
+    """R4 rejects anything outside it, so selecting it wastes the candidate."""
+    expiry = DAY + dt.timedelta(days=2)
+    deep = _quote(340.0, "C", expiry, bid=2.00, ask=2.04, delta=0.95)
+    assert select_contract(_snapshot([deep]), _reading(),
+                           asof=DAY, config=config) is None
+
+
+def test_a_reading_that_did_not_fire_selects_nothing(config):
+    quiet = DriveReading(at=_et(DAY, 9, 46), fires=False, in_window=True,
+                         direction="none", move=0.0001, session_open=400.0,
+                         last=400.04, why="quiet")
+    expiry = DAY + dt.timedelta(days=2)
+    assert select_contract(_snapshot([_quote(404.0, "C", expiry, bid=2.0,
+                                            ask=2.04, delta=0.48)]),
+                           quiet, asof=DAY, config=config) is None
+
+
+# ------------------------------------------------------------------- wiring
+#
+# A component that is built, tested and never called is not a feature. These
+# start at `build()` -- the process entry point -- and assert the drive reaches
+# the venue, writes its day, survives a restart and is closed by the exit rules
+# that were already there.
+
+EXPIRY = dt.date(2026, 9, 11)                   # the Friday, 3 days out
+WINDOW = _et(DAY, 9, 46).astimezone(dt.UTC)     # 13:46 UTC
+
+
+@pytest.fixture()
+def drive_chain():
+    """A chain the lab can actually buy from, priced around a $400 spot.
+
+    Deliberately constructed rather than captured, for the same reason the
+    end-to-end fixture is: the 2026-09-03 capture has nothing that clears the
+    gates, so a test built on it would pass by doing nothing.
+    """
+    return _snapshot([
+        _quote(402.0, "C", EXPIRY, bid=2.00, ask=2.04, delta=0.45),
+        _quote(398.0, "P", EXPIRY, bid=2.00, ask=2.04, delta=-0.45),
+        _quote(410.0, "C", EXPIRY, bid=1.00, ask=1.02, delta=0.22),
+    ])
+
+
+def _application(tmp_path, chain, series, *, ticks=(9, 43)):
+    """A whole application with the network replaced, warmed up before the window.
+
+    The capability ladder starts halted and needs consecutive healthy cycles
+    before `may_open` is true, so a one-tick test would pass by never trading.
+    The warm-up ticks are placed *before* 09:46 so they cannot themselves fire
+    the drive.
+    """
+    from tbot.app import build
+
+    app = build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "false"})
+    app.engine.fetch_chain = lambda now: chain
+    app.engine.fetch_news = lambda now: []
+    app.engine.marks = lambda: {q.occ_symbol: q.mid for q in chain.quotable()}
+    app.engine.reconciled = True
+    app.dashboard.regime_reader = None
+    app.dashboard.regime = None
+    app.dashboard.daily_closes = []
+    app.dashboard.intraday = series
+    hour, minute = ticks
+    for i in range(3):
+        app.engine.tick(_et(DAY, hour, minute + i).astimezone(dt.UTC))
+    return app
+
+
+def _drive_orders(result):
+    return [o for o in result.orders
+            if (o.intent.meta or {}).get("strategy") == "opening_drive"]
+
+
+def test_the_drive_reaches_the_venue_on_a_day_with_no_news(tmp_path, drive_chain):
+    """The whole reason it exists, traced from the entry point.
+
+    There is no news, no chart and no structural thesis here, so the news path
+    returns before it ranks anything -- which is the ordinary day this strategy
+    was built to cover. If the drive were evaluated after that return it would
+    be unreachable on exactly the sessions it is for.
+    """
+    series = _series(DAY, open_px=400.0, last_px=402.40)     # +0.60%
+    app = _application(tmp_path, drive_chain, series)
+    try:
+        result = app.run_once(WINDOW)
+        orders = _drive_orders(result)
+        assert orders, f"no drive order; cycle said {result.errors}"
+        assert orders[0].intent.legs[0].quote.right == "C"
+        assert orders[0].intent.legs[0].quote.expiry == EXPIRY
+    finally:
+        app.close()
+
+
+def test_the_order_carries_provenance_the_learning_loop_can_grade(tmp_path, drive_chain):
+    """Averaged into the news path, a clock-fired trade with no measured edge is
+    indistinguishable from a corroborated story."""
+    series = _series(DAY, open_px=400.0, last_px=402.40)
+    app = _application(tmp_path, drive_chain, series)
+    try:
+        result = app.run_once(WINDOW)
+        orders = _drive_orders(result)
+        assert orders
+        meta = orders[0].intent.meta
+        assert meta["carried_by"] == "opening_drive"
+        assert meta["confidence"] < 0.75, "a lab path must not claim a desk score"
+        assert meta["drive"]["direction"] == "up"
+        assert meta["drive"]["session_open"] == pytest.approx(400.0)
+    finally:
+        app.close()
+
+
+def test_the_fired_day_is_written_to_disk_by_the_order_hook(tmp_path, drive_chain):
+    series = _series(DAY, open_px=400.0, last_px=402.40)
+    app = _application(tmp_path, drive_chain, series)
+    try:
+        assert _drive_orders(app.run_once(WINDOW))
+        stored = json.loads((tmp_path / "opening_drive.json").read_text())
+        assert DAY.isoformat() in stored
+        assert stored[DAY.isoformat()]["direction"] == "up"
+    finally:
+        app.close()
+
+
+def test_a_restarted_process_does_not_fire_the_drive_twice(tmp_path, drive_chain):
+    """The named mistake, at the level that matters: a whole new process.
+
+    Six restarts in four days against a twelve-minute window means the second
+    process is the expected case, not the unlucky one.
+    """
+    series = _series(DAY, open_px=400.0, last_px=402.40)
+    first = _application(tmp_path, drive_chain, series)
+    try:
+        assert _drive_orders(first.run_once(WINDOW))
+    finally:
+        first.close()
+
+    second = _application(tmp_path, drive_chain, series, ticks=(9, 50))
+    try:
+        result = second.run_once(_et(DAY, 9, 53).astimezone(dt.UTC))
+        assert not _drive_orders(result)
+        assert any("already fired" in e for e in result.errors)
+    finally:
+        second.close()
+
+
+def test_the_drive_does_not_fire_a_second_time_in_the_same_process(tmp_path, drive_chain):
+    # The moving bar is at 09:45 so it is visible at both 09:46 and 09:52. A
+    # 09:50 bar would be in 09:46's future and correctly ignored there, which is
+    # a different reason not to fire and would let this test pass for the wrong
+    # one.
+    series = _series(DAY, open_px=400.0, last_px=402.40)
+    app = _application(tmp_path, drive_chain, series)
+    try:
+        assert _drive_orders(app.run_once(WINDOW))
+        again = app.run_once(_et(DAY, 9, 52).astimezone(dt.UTC))
+        assert not _drive_orders(again)
+    finally:
+        app.close()
+
+
+def test_outside_the_window_the_drive_proposes_nothing(tmp_path, drive_chain):
+    series = _series(DAY, open_px=400.0, last_px=402.40, last_at=dt.time(10, 30))
+    app = _application(tmp_path, drive_chain, series, ticks=(10, 30))
+    try:
+        result = app.run_once(_et(DAY, 10, 35).astimezone(dt.UTC))
+        assert not _drive_orders(result)
+        assert not (tmp_path / "opening_drive.json").exists()
+    finally:
+        app.close()
+
+
+def test_a_quiet_open_records_why_it_did_not_fire(tmp_path, drive_chain):
+    """Inside the window the reason is written to the cycle, because a strategy
+    that silently stops firing is indistinguishable from one that never had a
+    reason to."""
+    series = _series(DAY, open_px=400.0, last_px=400.20)      # +0.05%
+    app = _application(tmp_path, drive_chain, series)
+    try:
+        result = app.run_once(WINDOW)
+        assert not _drive_orders(result)
+        assert any("opening drive" in e and "threshold" in e for e in result.errors)
+    finally:
+        app.close()
+
+
+def test_the_drive_position_is_closed_by_the_existing_exit_rules(tmp_path, drive_chain):
+    """No new exit path. The two-hour clock and the session-end flatten already
+    in `should_exit` are what manage this out, and decay is the reason: 8.61% of
+    premium a day against a 2.8% round-trip spread."""
+    series = _series(DAY, open_px=400.0, last_px=402.40)
+    app = _application(tmp_path, drive_chain, series)
+    try:
+        assert _drive_orders(app.run_once(WINDOW))
+        opened = len(app.engine.portfolio.open_positions)
+        assert opened
+        later = app.run_once(_et(DAY, 12, 30).astimezone(dt.UTC))
+        assert later.exits, "a drive position held past its window must be closed"
+        assert len(app.engine.portfolio.open_positions) < opened
+    finally:
+        app.close()
+
+
+def test_the_feature_ledger_no_longer_calls_it_planned():
+    """PLANNED meant "no module in src/tbot", and there is one now."""
+    from tbot.web.api import FEATURES
+
+    row = next(f for f in FEATURES if f[0] == "opening drive")
+    assert row[1] != "PLANNED"
