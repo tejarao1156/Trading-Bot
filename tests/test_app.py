@@ -3,6 +3,7 @@
 No network: every source is mocked, so this runs anywhere.
 """
 import datetime as dt
+import time
 
 import httpx
 import pytest
@@ -243,3 +244,77 @@ def test_the_cli_status_command_exits_zero(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("TBOT_DATA_DIR", str(tmp_path))
     assert main(["--status"]) == 0
     assert "Trading-Bot status" in capsys.readouterr().out
+
+
+# ------------------------------------------------------ stop, and come back
+def test_a_stop_inside_the_loop_restart_window_is_not_silently_cancelled(app):
+    """``request_stop_loop`` shared ``_stop`` with ``request_stop`` and had a
+    thread clear it half a second later.
+
+    A SIGTERM landing in that window was therefore undone: the signal handler
+    set the flag, the timer thread cleared it, the loop went on trading, and
+    because nothing raised there was nothing in the log to say the operator's
+    stop had been thrown away. The window opens every time the watchdog forces
+    a restart, which is exactly when an operator is most likely to be reaching
+    for the kill.
+    """
+    app.request_stop_loop()          # the watchdog asking the loop to come back
+    app.request_stop()               # SIGTERM, inside the window
+    time.sleep(0.7)                  # longer than the window ever was
+
+    assert app._stop is True, "a shutdown, once asked for, is never withdrawn"
+    app.config["cycle_seconds"] = 0
+    assert app.run(max_cycles=5) == [], "and the loop must not run again"
+
+
+def test_a_stop_also_stops_the_supervisor_that_would_restart_the_loop(app):
+    """Found by running the fix above against live feeds.
+
+    Once the stop flag stops being cleared, ``run`` returns as soon as it is
+    asked to -- and the supervisor exists to restart anything that returns. A
+    20-second live run produced 26 restarts of a loop that had been told to shut
+    down, one per backoff, and every one of them would have gone on for as long
+    as the process lived. The old behaviour hid it: the flag was withdrawn and
+    the loop simply kept trading.
+    """
+    from tbot.ops.supervisor import Supervisor
+
+    app.config["cycle_seconds"] = 0
+    app.supervisor = Supervisor(run=lambda: app.run(max_cycles=1),
+                                sleep=lambda _s: None, max_restarts=5)
+    app.request_stop()
+
+    assert app.supervisor.stop_requested is True
+    assert app.supervisor.supervise() == 0, \
+        "a loop that was told to stop must not be restarted"
+
+
+def test_asking_the_loop_to_come_back_is_not_asking_the_process_to_stop(app):
+    """The two requests mean opposite things and must not share a flag.
+
+    ``_stop`` is also what the watchdog thread and the supervisor read to decide
+    whether the process is shutting down, so a restart request that raised it
+    told every one of them the wrong thing for half a second.
+    """
+    app.request_stop_loop()
+    assert app._stop is False
+
+
+@respx.mock
+def test_a_restart_request_is_consumed_by_the_loop_it_was_aimed_at(app):
+    """The flag is cleared by the loop that acts on it, not by a timer.
+
+    A timer that cleared it 0.5s later could clear it before the loop noticed --
+    a stuck cycle is the case the watchdog exists for, and a stuck cycle is
+    precisely the one that cannot check a flag within half a second -- so the
+    forced restart was dropped and the stall went on.
+    """
+    for spec in NEWS_SOURCES:
+        if spec.enabled:
+            respx.get(spec.url).mock(return_value=httpx.Response(200, content=RSS))
+    app.config["cycle_seconds"] = 0
+    app.request_stop_loop()
+
+    assert app.run(max_cycles=3) == [], "the request breaks the loop"
+    assert app._restart_loop is False, "and is spent, so the next run proceeds"
+    assert len(app.run(max_cycles=1)) == 1

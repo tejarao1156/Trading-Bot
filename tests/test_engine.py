@@ -6,6 +6,7 @@ import datetime as dt
 
 import pytest
 
+from tbot.broker.base import BrokerError, Fill, OrderStatus, PlacedOrder
 from tbot.broker.simulator import SimulatedBroker
 from tbot.config import load_config
 from tbot.engine import Engine
@@ -197,23 +198,45 @@ def test_a_rejected_order_is_recorded_with_its_reason(ladder, snapshot):
 
 
 # --------------------------------------------------------------- idempotency
-def test_the_idempotency_key_is_stable_within_a_minute(ladder, snapshot):
+def test_the_idempotency_key_is_stable_across_the_whole_session(ladder, snapshot):
+    """It used to be stable only within a minute, which is shorter than the
+    cycle, so a retry never arrived while it still held."""
     eng = make_engine(ladder, snapshot)
     q = quote()
     intent = OrderIntent(legs=[Leg(quote=q, side=Side.BUY)], quantity=1,
                          limit_price=1.42, submitted_at=OPEN, profit_target=1000.0)
     a = eng._idempotency_key(intent, OPEN)
-    b = eng._idempotency_key(intent, OPEN + dt.timedelta(seconds=30))
-    assert a == b, "a retry inside the minute must reuse the key"
+    b = eng._idempotency_key(intent, OPEN + dt.timedelta(hours=4))
+    assert a == b, "a retry anywhere in the session must reuse the key"
 
 
-def test_the_idempotency_key_changes_across_minutes(ladder, snapshot):
+def test_a_fresh_attempt_after_a_finished_one_gets_a_fresh_key(ladder, snapshot):
+    """The counterweight to stability, and what stops it becoming a lock-out.
+
+    A decision the venue finished without filling has not been spent. Without
+    the attempt counter, a cancelled exit re-proposed at an unchanged bid would
+    carry the key of the cancelled order for ever, the venue would hand that
+    order straight back, and the position could never be closed.
+    """
     eng = make_engine(ladder, snapshot)
     q = quote()
     intent = OrderIntent(legs=[Leg(quote=q, side=Side.BUY)], quantity=1,
                          limit_price=1.42, submitted_at=OPEN, profit_target=1000.0)
-    assert eng._idempotency_key(intent, OPEN) != eng._idempotency_key(
-        intent, OPEN + dt.timedelta(minutes=1))
+    key = eng._idempotency_key(intent, OPEN)
+
+    filled = PlacedOrder(order_id="o1", idempotency_key=key,
+                         status=OrderStatus.FILLED, intent=intent, submitted_at=OPEN,
+                         fills=[Fill(occ_symbol=q.occ_symbol, quantity=1, price=1.42,
+                                     fees=0.05, filled_at=OPEN)])
+    eng._attempt_settled(key, filled)
+    assert eng._idempotency_key(intent, OPEN) == key, \
+        "a decision that filled is spent; proposing it again is the duplicate"
+
+    empty = PlacedOrder(order_id="o2", idempotency_key=key,
+                        status=OrderStatus.CANCELLED, intent=intent, submitted_at=OPEN)
+    eng._attempt_settled(key, empty)
+    assert eng._idempotency_key(intent, OPEN) != key, \
+        "a decision the venue finished without filling is retried, not refused"
 
 
 def test_two_ticks_in_the_same_minute_do_not_double_position(ladder, snapshot):
@@ -345,3 +368,146 @@ def test_the_engine_stamps_the_submission_time(ladder, snapshot):
     r = eng.tick(OPEN)
     assert r.orders
     assert r.orders[0].fills[0].filled_at == OPEN, "engine time, not proposer time"
+
+
+# ----------------------------------------- what the venue is left holding
+def two_lots(snap, clusters, result):
+    """Two contracts, so the simulator has a remainder to leave behind."""
+    q = quote(bid=1.38, ask=1.42, last=1.40)
+    return [OrderIntent(
+        legs=[Leg(quote=q, side=Side.BUY)], quantity=2, limit_price=1.42,
+        submitted_at=OPEN, profit_target=q.round_trip_friction() * 20,
+        quote_age_s=60.0, underlying_age_s=5.0,
+    )]
+
+
+def test_a_partially_filled_order_does_not_leave_its_remainder_working(ladder, snapshot):
+    """One contract filled, one left working at the venue, and nothing ever
+    touched it again.
+
+    The remainder was neither re-submitted nor cancelled: it simply vanished
+    from the bot's view while still being live at the broker, so the book said
+    one contract and the venue said one filled and one working. That remainder
+    can fill at any later moment -- after the kill switch has tripped, after the
+    day's friction budget is exhausted, after the position cap is reached -- and
+    it has been through no gate at all, because the risk engine sized it against
+    account state from an instant that has passed.
+    """
+    eng = make_engine(ladder, snapshot, propose=two_lots, dry_run=False,
+                      broker=SimulatedBroker(clock=OPEN, partial_fill_ratio=0.5))
+    r = eng.tick(OPEN)
+
+    assert r.orders, "the order must have gone out"
+    assert r.orders[0].filled_quantity == 1, "and must have partially filled"
+    working = [o for o in eng.broker.reconcile() if not o.is_terminal]
+    assert not working, (
+        f"{len(working)} order(s) still working at the venue after the cycle: "
+        f"{[o.order_id for o in working]}"
+    )
+    assert eng.portfolio.positions["TSLA260918C00380000"].quantity == 1, \
+        "the book keeps what actually filled"
+
+
+def test_an_order_that_never_reached_the_market_is_not_left_resting(ladder, snapshot):
+    """A limit that does not reach the market rests at the venue for ever.
+
+    Same disagreement as the partial fill and the same fix: the bot re-proposes
+    every cycle from fresh quotes, so an order left resting on a limit derived
+    from a snapshot that is already stale is a second, ungated way into the
+    market. It is cancelled, and the next cycle decides again.
+    """
+    class NothingFills(SimulatedBroker):
+        def submit(self, intent, idempotency_key):
+            if idempotency_key in self._by_key:
+                return self._orders[self._by_key[idempotency_key]]
+            self._seq += 1
+            order = PlacedOrder(
+                order_id=f"rest-{self._seq:06d}", idempotency_key=idempotency_key,
+                status=OrderStatus.ACCEPTED, intent=intent,
+                submitted_at=intent.submitted_at or self.now(),
+            )
+            self._record(order)
+            return order
+
+    broker = NothingFills(clock=OPEN)
+    eng = make_engine(ladder, snapshot, dry_run=False, broker=broker)
+    eng.tick(OPEN)
+    eng.tick(OPEN + dt.timedelta(minutes=1))
+
+    assert not [o for o in broker.reconcile() if not o.is_terminal]
+    assert len(broker.reconcile()) == 2, (
+        "an attempt the venue finished without filling must be retried under a "
+        "fresh key, or a cancelled exit could never be re-sent and the position "
+        "could never be closed"
+    )
+
+
+# --------------------------------------------------------------- idempotency
+def test_the_idempotency_key_could_never_collide_at_a_fixed_cycle_rate(ladder, snapshot):
+    """The key existed to stop a retry becoming a second order, and could not.
+
+    It was stamped with the wall-clock minute, so at the configured 60-second
+    cadence every cycle landed in a different minute and one unchanged proposal
+    produced a different key on every one of them. The dedupe in
+    ``Broker.submit`` was unreachable on the only path that reaches it: 20
+    consecutive cycles gave 20 distinct keys.
+    """
+    eng = make_engine(ladder, snapshot)
+    q = quote()
+    intent = OrderIntent(legs=[Leg(quote=q, side=Side.BUY)], quantity=1,
+                         limit_price=1.42, submitted_at=OPEN, profit_target=1000.0)
+    cadence = float(eng.config["cycle_seconds"])
+    keys = {eng._idempotency_key(intent, OPEN + dt.timedelta(seconds=cadence * i))
+            for i in range(20)}
+    assert len(keys) == 1, (
+        f"{len(keys)} distinct keys across 20 cycles at {cadence:.0f}s: the key "
+        "cannot deduplicate anything it is asked to deduplicate"
+    )
+
+
+def test_a_retry_after_an_unknown_outcome_does_not_become_a_second_order(ladder, snapshot):
+    """The duplicate the key exists to prevent, and the only one it can see.
+
+    The order reached the venue; the reply did not reach us. The next cycle
+    re-proposes the same trade, and the key must be the same one so the venue
+    hands back the order it already has instead of creating a second position.
+    """
+    class LostReply(SimulatedBroker):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.lose_next = True
+
+        def submit(self, intent, idempotency_key):
+            order = super().submit(intent, idempotency_key)
+            if self.lose_next:
+                self.lose_next = False
+                raise BrokerError("timed out waiting for the venue's reply")
+            return order
+
+    broker = LostReply(clock=OPEN)
+    eng = make_engine(ladder, snapshot, dry_run=False, broker=broker)
+    first = eng.tick(OPEN)
+    assert any(e.startswith("submit:") for e in first.errors), \
+        "the first submission's outcome must be unknown to the bot"
+
+    eng.tick(OPEN + dt.timedelta(minutes=1))
+    assert len(broker.reconcile()) == 1, (
+        "the venue holds one order; a second would be a duplicate position "
+        "bought on a decision that was only ever made once"
+    )
+
+
+def test_the_idempotency_key_is_the_market_date_not_the_utc_one(ladder, snapshot):
+    """21:34 Eastern is already tomorrow in UTC.
+
+    A key stamped with the UTC date would change in the middle of a session, so
+    the last half-hour of an evening's trading could not deduplicate against the
+    rest of it.
+    """
+    eng = make_engine(ladder, snapshot)
+    q = quote()
+    intent = OrderIntent(legs=[Leg(quote=q, side=Side.BUY)], quantity=1,
+                         limit_price=1.42, submitted_at=OPEN, profit_target=1000.0)
+    morning = dt.datetime(2026, 9, 3, 10, 0, tzinfo=ET)
+    evening = dt.datetime(2026, 9, 3, 21, 34, tzinfo=ET)   # 2026-09-04 in UTC
+    assert eng._idempotency_key(intent, morning) == eng._idempotency_key(intent, evening)

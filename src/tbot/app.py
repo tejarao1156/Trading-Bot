@@ -98,6 +98,17 @@ class Application:
     """Postgres mirror. Optional by design -- the bot runs indefinitely without
     it, and a write that cannot reach Supabase is queued on local disk."""
     _stop: bool = False
+    """Shut the process down. Set once and never cleared."""
+    _restart_loop: bool = False
+    """Break the current loop and come back. Cleared by the loop that acts on it.
+
+    A separate flag from ``_stop`` because the two mean opposite things, and
+    sharing one cost a stop: ``request_stop_loop`` raised ``_stop`` and had a
+    timer thread clear it half a second later, so a SIGTERM arriving inside that
+    window was silently withdrawn and the process went on trading. ``_stop`` is
+    also what the watchdog thread reads to decide whether to keep watching, so
+    for that half second every observer was told the wrong thing.
+    """
     _closers: list = field(default_factory=list)
 
     # ------------------------------------------------------------ persistence
@@ -130,20 +141,33 @@ class Application:
         """Break the current loop so the supervisor restarts it.
 
         Distinct from ``request_stop``, which means shut down. This means come
-        back.
+        back, and it must never be confused with the other: raising ``_stop``
+        for half a second and clearing it from a timer thread meant a SIGTERM in
+        that window was cancelled by the timer, with nothing raised and nothing
+        logged to say the operator's stop had been dropped.
+
+        The flag is consumed by the loop it was aimed at rather than by a clock.
+        A timer could also clear it before the loop noticed -- and a stalled
+        cycle, the case the watchdog exists for, is precisely the one that
+        cannot check a flag within half a second -- so the forced restart was
+        dropped and the stall continued.
         """
-        self._stop = True
-
-        def _clear() -> None:
-            time.sleep(0.5)
-            self._stop = False
-
-        threading.Thread(target=_clear, daemon=True).start()
+        self._restart_loop = True
 
     def request_stop(self, *_args) -> None:
-        """Finish the current cycle, then exit. Never mid-order."""
+        """Finish the current cycle, then exit. Never mid-order.
+
+        The supervisor is told as well, because its whole job is to restart
+        anything that returns and a loop that has been told to stop returns at
+        once: without this it records a clean exit, waits its backoff and calls
+        the loop again, for ever. That could not be seen while the stop flag was
+        being cleared half a second later -- the loop just carried on trading --
+        and it appears the moment a stop actually sticks.
+        """
         log.info("stop requested; finishing the current cycle")
         self._stop = True
+        if self.supervisor is not None:
+            self.supervisor.request_stop()
 
     def run_once(self, now: dt.datetime | None = None) -> CycleResult:
         at = now or dt.datetime.now(dt.UTC)
@@ -208,7 +232,7 @@ class Application:
 
         interval = float(self.config["cycle_seconds"])
         results: list[CycleResult] = []
-        while not self._stop:
+        while not self._stop and not self._restart_loop:
             if max_cycles is not None and len(results) >= max_cycles:
                 break
             started = time.monotonic()
@@ -222,9 +246,15 @@ class Application:
             except Exception:
                 # A cycle must never take the process down. The next tick retries.
                 log.exception("cycle raised; continuing")
-            if self._stop:
+            if self._stop or self._restart_loop:
                 break
             time.sleep(max(0.0, interval - (time.monotonic() - started)))
+        if self._restart_loop:
+            # Spent here, by the loop it was aimed at, so the supervisor's next
+            # call to `run` proceeds. A shutdown is never cleared this way: a
+            # stop, once asked for, stands.
+            self._restart_loop = False
+            log.warning("loop restart requested; handing back to the supervisor")
         return results
 
     def _record_refusals(self, now: dt.datetime, result) -> None:

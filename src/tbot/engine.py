@@ -28,6 +28,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
 from tbot.broker.base import Broker, PlacedOrder
+from tbot.compute.timeto import market_date
 from tbot.data.chain import ChainSnapshot
 from tbot.data.news import NewsCluster, NewsItem, cluster_items, score_cluster
 from tbot.market_calendar import ET, session_for
@@ -122,6 +123,13 @@ class Engine:
     call so the engine stays free of a persistence dependency and remains
     testable offline.
     """
+    _attempts: dict[str, int] = field(default_factory=dict)
+    """Attempts already spent per decision, the counter in the idempotency key.
+
+    See :meth:`_idempotency_key`. Pruned when the market date turns over, since
+    the date is part of what it counts.
+    """
+    _attempts_day: dt.date | None = None
 
     # ------------------------------------------------------------------ tick
     def tick(self, now: dt.datetime) -> CycleResult:
@@ -132,6 +140,14 @@ class Engine:
 
         result = CycleResult(at=local, level=self.ladder.level, market_open=market_open)
         self.cycles += 1
+
+        # The attempt counters are per session, because the session is part of
+        # what they count. Dropped on the turnover so a process that runs for
+        # months does not carry every decision it has ever made.
+        today = market_date(now)
+        if self._attempts_day != today:
+            self._attempts.clear()
+            self._attempts_day = today
 
         # 1. Ingest. Always runs, even outside the session, so learning and the
         #    event study keep receiving data on a closed day.
@@ -251,12 +267,20 @@ class Engine:
                 continue
             if self.dry_run:
                 continue
+            key = self._idempotency_key(intent, now)
             try:
-                order = self.broker.submit(intent, self._idempotency_key(intent, now))
+                order = self.broker.submit(intent, key)
+                # Before the book is touched, so what is recorded is what the
+                # venue is left holding rather than what it briefly held.
+                order = self._cancel_remainder(order, result)
+                self._attempt_settled(key, order)
                 result.orders.append(order)
                 self.portfolio.apply_order(order)
                 self._record(order)
             except Exception as exc:
+                # The outcome is unknown, so the key is not retired: the next
+                # cycle's identical proposal reuses it and the venue returns the
+                # order it already has instead of opening a second position.
                 result.errors.append(f"submit: {type(exc).__name__}: {exc}")
 
         result.elapsed_s = time.monotonic() - started
@@ -308,16 +332,66 @@ class Engine:
             if self.dry_run:
                 self._log_exit(closed, pos, decision, "dry run")
                 continue
+            key = self._idempotency_key(intent, now, kind="exit")
             try:
-                order = self.broker.submit(
-                    intent, f"exit|{self._idempotency_key(intent, now)}")
+                order = self.broker.submit(intent, key)
+                order = self._cancel_remainder(order)
+                self._attempt_settled(key, order)
                 self.portfolio.apply_order(order)
                 self._record(order)
-                self._log_exit(closed, pos, decision, "closed")
+                self._log_exit(closed, pos, decision,
+                               "closed" if order.fills else "did not fill; cancelled")
             except Exception as exc:
                 self._log_exit(closed, pos, decision,
                                f"submit failed: {type(exc).__name__}")
         return closed
+
+    def _cancel_remainder(self, order: PlacedOrder,
+                          result: CycleResult | None = None) -> PlacedOrder:
+        """Leave nothing working at the venue when the cycle ends.
+
+        A partially filled order leaves a remainder live at the broker. Nothing
+        re-submitted it and nothing cancelled it, so it vanished from the bot's
+        view while the venue went on working it: the book said one contract, the
+        venue said one filled and one working, and the disagreement was
+        permanent because the order never appeared in a decision again.
+
+        **Cancelled, not chased.** The risk engine sized and approved that order
+        against account state at one instant, and cash, the day's friction and
+        the position count all move as orders fill. A remainder still resting can
+        fill at any later moment -- after the kill switch has tripped, after the
+        friction budget is exhausted, after the position cap is reached -- and it
+        would have passed through no gate at all. That is a second path into the
+        market that bypasses the risk engine, which is the same thing the
+        read-only dashboard rule forbids.
+
+        Chasing it is worse than waiting a cycle, and waiting a cycle is cheap.
+        The limit came from a snapshot that is already stale within the cycle, so
+        re-sending it aims at a market that has moved. Measured decay is 8.61% of
+        premium a day, which over a 390-minute session is about 0.02% a minute,
+        against a 2.8% round-trip spread: one cycle of delay costs under a
+        hundredth of one crossing. Nothing is abandoned by cancelling either --
+        entries are re-proposed next cycle through every gate, and exits are
+        re-proposed from the position that is still open, at the bid current
+        then.
+
+        A cancel that fails is recorded, never raised. The venue is authoritative
+        and ``reconcile`` will find the order after any restart.
+        """
+        if order.is_terminal:
+            return order
+        try:
+            cancelled = self.broker.cancel(order.order_id)
+        except Exception as exc:
+            note = f"cancel {order.order_id}: {type(exc).__name__}: {exc}"
+            if result is not None:
+                result.errors.append(note)
+            log.warning("remainder left working at the venue: %s", note)
+            return order
+        log.warning("cancelled %d of %d still working on %s after a %s",
+                    order.leaves_quantity, order.intent.quantity,
+                    order.order_id, order.status)
+        return cancelled
 
     def _record(self, order: PlacedOrder) -> None:
         """Hand the order to the ledger. A bookkeeping failure never stops a cycle."""
@@ -384,17 +458,60 @@ class Engine:
             if p.opened_at is not None and p.opened_at.astimezone(ET).date() == today
         )
 
-    @staticmethod
-    def _idempotency_key(intent: OrderIntent, now: dt.datetime) -> str:
-        """Deterministic from the intent and the minute.
+    def _idempotency_key(self, intent: OrderIntent, now: dt.datetime, *,
+                         kind: str = "entry") -> str:
+        """Deterministic from the decision, not from the clock.
 
-        Two identical proposals inside the same minute produce the same key, so
-        a retry cannot become a second position.
+        It used to carry the wall-clock minute, which made it inert. Cycles run
+        at a fixed 60-second cadence, so consecutive ticks always fall in
+        different minutes: one unchanged proposal produced 20 distinct keys
+        across 20 cycles, the dedupe in ``Broker.submit`` was unreachable on the
+        only path that reaches it, and the key could not prevent the duplicate
+        it exists to prevent.
+
+        What identifies a decision is the session it was made in, the contracts,
+        the size and the limit. The session is the **market** date: at 21:34
+        Eastern the UTC date is already tomorrow, so a UTC stamp would split one
+        evening's trading in two.
+
+        ``#n`` is the attempt. It is what separates a retry from a fresh
+        decision, and without it the key would be too sticky to live with: an
+        exit that does not reach the market is cancelled at the end of the cycle
+        and re-proposed next cycle from the position that is still open, and if
+        the bid has not moved that proposal is identical -- so a key derived
+        from content alone would hand back the cancelled order for ever and the
+        position could never be closed. See :meth:`_attempt_settled` for when it
+        advances.
+
+        The counter lives in memory and dies with the process, which is the
+        behaviour a restart wants: after a crash between submitting and
+        recording, the re-proposal reuses the key the lost order carried and the
+        venue returns that order instead of creating a second one.
         """
         legs = "|".join(
             f"{leg.quote.occ_symbol}:{leg.side}:{leg.ratio}" for leg in intent.legs
         )
-        return f"{now:%Y%m%dT%H%M}|{legs}|{intent.quantity}|{intent.limit_price:.2f}"
+        decision = (f"{kind}|{market_date(now)}|{legs}"
+                    f"|{intent.quantity}|{intent.limit_price:.2f}")
+        return f"{decision}#{self._attempts.get(decision, 0)}"
+
+    def _attempt_settled(self, key: str, order: PlacedOrder) -> None:
+        """Retire the key when the venue finished with it and nothing filled.
+
+        An order that filled, wholly or partly, has spent its decision: a
+        content-identical proposal on a later cycle is the duplicate the key
+        exists to refuse, so it must keep colliding.
+
+        An order the venue finished *without* filling has spent nothing, and the
+        next proposal is a new decision rather than a retry of that one.
+
+        An order whose outcome is unknown -- ``submit`` raised, so there is no
+        order to pass here at all -- retires nothing. That is precisely what
+        makes the retry reuse the key.
+        """
+        if order.is_terminal and not order.fills:
+            decision = key.rsplit("#", 1)[0]
+            self._attempts[decision] = self._attempts.get(decision, 0) + 1
 
 
 def _expiry_from_occ(symbol: str) -> dt.date:

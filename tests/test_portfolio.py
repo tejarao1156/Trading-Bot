@@ -377,3 +377,38 @@ def test_the_same_order_submitted_twice_still_dedupes():
     assert pf.apply_order(broker.submit(intent, key)) == 1
     assert pf.apply_order(broker.submit(intent, key)) == 0, "a retry is not a trade"
     assert len(pf.open_positions) == 1
+
+
+def test_a_mid_update_read_never_overstates_equity():
+    """The dashboard reads this book from another thread while the loop writes
+    it, and the order of the two mutations decides what a read in the middle
+    sees.
+
+    Position-first made the contract visible while the money that bought it was
+    still counted as cash, so `equity()` briefly returned cash *plus* a position
+    paid for out of that same cash. A dashboard polling every five seconds lands
+    there eventually, and an overstated equity is the direction that loosens
+    every gate sized against it.
+
+    Cash-first inverts the error: the money is gone before the contract arrives,
+    so a torn read understates rather than overstates.
+    """
+    import datetime as dt
+    import inspect
+
+    from tbot.broker.base import Fill
+    from tbot.risk.portfolio import Portfolio
+
+    src = inspect.getsource(Portfolio.apply_fill)
+    cash_at = src.find("self.cash -= price * 100.0 * qty")
+    pos_at = src.find("pos.quantity += qty")
+    assert cash_at != -1 and pos_at != -1
+    assert cash_at < pos_at, "the contract became visible before it was paid for"
+
+    # And the finished state is unchanged by the reordering.
+    pf = Portfolio(starting_cash=2000.0)
+    pf.apply_fill(Fill(occ_symbol="X", quantity=1, price=5.00, fees=0.04,
+                       filled_at=dt.datetime(2026, 9, 8, 14, tzinfo=dt.UTC)),
+                  fill_key="k")
+    assert pf.cash == pytest.approx(2000.0 - 500.0 - 0.04)
+    assert pf.equity({"X": 5.00}) == pytest.approx(2000.0 - 0.04)

@@ -138,14 +138,35 @@ class Portfolio:
                 pos.avg_cost = price
                 pos.opened_at = fill.filled_at
 
+        # Cash first, then the position. The dashboard reads this book from
+        # another thread while the trading loop writes it, and the order decides
+        # what a read landing in the middle sees.
+        #
+        # Position-first made the contract visible while the money that bought
+        # it was still counted as cash, so `equity()` briefly returned cash plus
+        # a position paid for out of that same cash -- on a $2,000 account with
+        # a $500 contract, $2,500 of equity that never existed. A dashboard
+        # polling every five seconds will land there eventually, and an
+        # overstated equity is the direction that *loosens* every gate sized
+        # against it.
+        #
+        # Cash-first inverts the error: a read in the window sees the money gone
+        # and the contract not yet arrived, understating equity. Conservative,
+        # and it can never manufacture room a risk rule would then spend.
+        #
+        # The alternative was the copy-on-write Book the audit branch proposes,
+        # which removes the window entirely. It is the better design and it is a
+        # large refactor of the most safety-critical file in the system; it is
+        # not something to land while the bot is holding live positions
+        # mid-session. This closes the harmful direction now.
+        self.cash -= price * 100.0 * qty
+        self.cash -= fill.fees
+        self.fees_paid += fill.fees
+
         pos.quantity += qty
         if pos.quantity == 0:
             pos.closed_at = fill.filled_at
             pos.avg_cost = 0.0
-
-        self.cash -= price * 100.0 * qty
-        self.cash -= fill.fees
-        self.fees_paid += fill.fees
         pos.fees_paid += fill.fees
 
         if fill.spread_at_fill:
