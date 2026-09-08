@@ -1,0 +1,169 @@
+"""The Postgres mirror, and the promise that it can never stop the bot trading."""
+import datetime as dt
+
+from tbot.storage.postgres import (
+    PostgresMirror,
+    load_dotenv,
+    to_postgres_schema,
+)
+
+UNREACHABLE = "postgresql://u:p@127.0.0.1:1/none?sslmode=disable"
+NOW = dt.datetime(2026, 9, 8, 13, 0, tzinfo=dt.UTC).isoformat()
+
+
+def _row(i=0):
+    return {"as_of": NOW, "rule_code": f"R{i}", "detail": "t", "recorded_at": NOW}
+
+
+# ------------------------------------------------------- schema translation
+def test_pragmas_do_not_reach_postgres():
+    """`PRAGMA` is not SQL to Postgres and stops the entire script at line 10."""
+    out = to_postgres_schema("PRAGMA journal_mode = WAL;\nCREATE TABLE a (b TEXT);")
+    assert "PRAGMA" not in out
+    assert "CREATE TABLE" in out
+
+
+def test_the_sqlite_rowid_alias_becomes_a_real_sequence():
+    out = to_postgres_schema("id INTEGER PRIMARY KEY AUTOINCREMENT,")
+    assert "BIGSERIAL PRIMARY KEY" in out
+    assert "AUTOINCREMENT" not in out
+
+
+def test_real_is_widened_because_the_two_dialects_disagree_about_it():
+    """REAL exists in both and means different things -- 4 bytes in Postgres
+    against 8 in SQLite. Left alone it silently halves the precision of every
+    price, greek and gamma level in the mirror, and shows up months later as a
+    reconciliation that nearly matches."""
+    out = to_postgres_schema("strike REAL NOT NULL,")
+    assert "DOUBLE PRECISION" in out
+    assert " REAL" not in out
+
+
+def test_a_column_whose_name_merely_contains_real_is_left_alone():
+    out = to_postgres_schema("realised_pnl DOUBLE PRECISION,")
+    assert "realised_pnl" in out
+
+
+def test_the_option_right_is_quoted_because_postgres_reserves_it():
+    """`right` is an ordinary identifier in SQLite and the RIGHT join keyword in
+    Postgres."""
+    out = to_postgres_schema("right TEXT NOT NULL CHECK (right IN ('C','P')),")
+    assert '"right" TEXT' in out
+    assert '"right" IN' in out
+
+
+def test_iso_timestamps_stay_text():
+    """They hold strings written by the local store. Converting them here would
+    make the mirror disagree with its source about what was recorded."""
+    out = to_postgres_schema("recorded_at TEXT NOT NULL")
+    assert "TEXT" in out and "TIMESTAMPTZ" not in out
+
+
+def test_the_real_schema_translates_without_leftovers():
+    import pathlib
+    src = pathlib.Path("src/tbot/storage/schema.sql")
+    out = to_postgres_schema(src.read_text())
+    assert out.count("BIGSERIAL") == 9
+    assert "PRAGMA" not in out and "AUTOINCREMENT" not in out
+    assert not [ln for ln in out.splitlines()
+                if " REAL " in ln or ln.rstrip().endswith(" REAL")]
+
+
+# ------------------------------------------------------------ never blocking
+def test_an_outage_queues_locally_and_raises_nothing(tmp_path):
+    """The whole promise. A mirror that can take down the loop it mirrors is
+    worse than no mirror."""
+    m = PostgresMirror(dsn=UNREACHABLE, queue_path=tmp_path / "q.db")
+    for i in range(5):
+        assert m.write("rejection", _row(i)) is True, (
+            "a queued row is safe, and the caller should not be told otherwise"
+        )
+    assert m.pending() == 5
+
+
+def test_a_missing_connection_string_disables_the_mirror_quietly(monkeypatch):
+    """Running with no Supabase at all is a supported configuration, not an
+    error: the bot runs indefinitely on local disk."""
+    monkeypatch.delenv("SUPABASE_DB_URL", raising=False)
+    m = PostgresMirror()
+    assert m.enabled is False
+    assert m.write("rejection", _row()) is False
+
+
+def test_the_queue_is_bounded_and_says_what_it_dropped(tmp_path, monkeypatch):
+    """An unbounded queue turns a Supabase outage into a disk-space failure on
+    this machine -- a second outage caused by handling the first."""
+    monkeypatch.setattr("tbot.storage.postgres.MAX_QUEUE_ROWS", 10)
+    m = PostgresMirror(dsn=UNREACHABLE, queue_path=tmp_path / "q.db")
+    for i in range(25):
+        m.write("rejection", _row(i))
+    assert m.pending() <= 10
+    assert m.dropped > 0, "a silent drop is the failure this counter exists for"
+    assert m.status()["dropped"] == m.dropped
+
+
+def test_the_queue_survives_a_restart(tmp_path):
+    """Queued rows that die with the process are rows lost to a restart, which
+    is the event most likely to coincide with an outage."""
+    q = tmp_path / "q.db"
+    first = PostgresMirror(dsn=UNREACHABLE, queue_path=q)
+    for i in range(4):
+        first.write("rejection", _row(i))
+    assert PostgresMirror(dsn=UNREACHABLE, queue_path=q).pending() == 4
+
+
+def test_draining_while_still_down_loses_nothing(tmp_path):
+    """A row leaves the queue only once Postgres has accepted it."""
+    m = PostgresMirror(dsn=UNREACHABLE, queue_path=tmp_path / "q.db")
+    for i in range(3):
+        m.write("rejection", _row(i))
+    assert m.drain() == 0
+    assert m.pending() == 3
+
+
+def test_status_reports_the_mirror_honestly(tmp_path):
+    m = PostgresMirror(dsn=UNREACHABLE, queue_path=tmp_path / "q.db")
+    m.write("rejection", _row())
+    s = m.status()
+    assert s["enabled"] is True
+    assert s["connected"] is False
+    assert s["pending"] == 1
+
+
+# ------------------------------------------------------------------ dotenv
+def test_the_environment_wins_over_the_file(tmp_path, monkeypatch):
+    """A value exported for one run must not be replaced by a stale file."""
+    f = tmp_path / ".env"
+    f.write_text("SUPABASE_DB_URL=from-file\nOTHER_KEY=from-file\n")
+    monkeypatch.setenv("SUPABASE_DB_URL", "from-environment")
+    load_dotenv(f)
+    import os
+    assert os.environ["SUPABASE_DB_URL"] == "from-environment"
+    assert os.environ["OTHER_KEY"] == "from-file"
+
+
+def test_comments_and_blank_lines_are_ignored(tmp_path, monkeypatch):
+    f = tmp_path / ".env"
+    f.write_text("# a comment\n\nTBOT_TEST_KEY=value\n")
+    monkeypatch.delenv("TBOT_TEST_KEY", raising=False)
+    assert load_dotenv(f) == 1
+
+
+def test_the_percent_encoded_password_round_trips_to_the_right_value():
+    """Supabase's own note warns about an unencoded '@' in a connection URI.
+
+    Python's `urlsplit` happens to be forgiving -- it splits userinfo at the
+    *last* '@', so the naive form parses correctly here. Other URI parsers split
+    at the first, and then the driver reads part of the password as the host and
+    reports what looks like a wrong password. Encoding removes the ambiguity
+    rather than relying on which parser is in the path, so what this pins is
+    that the encoded form decodes back to the intended secret.
+    """
+    from urllib.parse import unquote, urlsplit
+
+    encoded = "postgresql://user:Pass%40123@host.example:6543/postgres"
+    parts = urlsplit(encoded)
+    assert parts.hostname == "host.example"
+    assert parts.port == 6543
+    assert unquote(parts.password) == "Pass@123"
+    assert "%40" in encoded, "the '@' must not be sent raw"

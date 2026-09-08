@@ -57,8 +57,9 @@ from tbot.ops.health import CapabilityLadder, SourceRegistry
 from tbot.ops.supervisor import Checkpoint, Restart, Supervisor, Watchdog
 from tbot.risk.order import Leg, OrderIntent, Side
 from tbot.risk.rules import passes_liquidity
-from tbot.storage.db import connect, migrate
+from tbot.storage.db import connect, migrate, utcnow_iso
 from tbot.storage.history import record_snapshot
+from tbot.storage.postgres import PostgresMirror, load_dotenv, to_postgres_schema
 from tbot.storage.trades import (
     rebuild_portfolio,
     record_order,
@@ -82,6 +83,9 @@ class Application:
     restarts: list[Restart] = field(default_factory=list)
     learning: LearningLoop | None = None
     conn: object | None = None
+    mirror: object | None = None
+    """Postgres mirror. Optional by design -- the bot runs indefinitely without
+    it, and a write that cannot reach Supabase is queued on local disk."""
     _stop: bool = False
     _closers: list = field(default_factory=list)
 
@@ -213,6 +217,36 @@ class Application:
         if snap is None or self.conn is None:
             return
         record_snapshot(self.conn, snap, market_date(snap.snapshot_ts))
+        self._mirror_snapshot(snap)
+
+    def _mirror_snapshot(self, snap) -> None:
+        """Copy the snapshot to Postgres, after local disk already has it.
+
+        Ordering matters and is the whole design: SQLite is written first and
+        synchronously, Postgres second and best-effort. Supabase is a network
+        hop to us-west-2 and a cycle with a 60-second budget cannot have a
+        remote database on its critical path. A failure here is queued and
+        replayed; the loop is never told.
+        """
+        if self.mirror is None:
+            return
+        try:
+            ts = snap.snapshot_ts.isoformat()
+            quotable = snap.quotable()
+            self.mirror.write("chain_summary", {
+                "snapshot_ts": ts, "source": snap.source, "spot": snap.spot,
+                "contracts_seen": len(snap.quotes),
+                "contracts_usable": len(quotable),
+                "atm_iv": None, "put_call_oi_ratio": None,
+                "data_age_s": int(snap.data_age_s),
+                "recorded_at": utcnow_iso(),
+            }, conflict_key="snapshot_ts")
+            # Opportunistic: an outage leaves rows behind, and the cheapest
+            # place to notice recovery is the next cycle that succeeds.
+            if self.mirror.pending():
+                self.mirror.drain(limit=200)
+        except Exception as exc:                     # never reaches the loop
+            log.debug("mirror skipped this cycle: %s", type(exc).__name__)
 
     # --------------------------------------------------------------- learning
     def _learn(self, now: dt.datetime, result: CycleResult) -> None:
@@ -613,6 +647,17 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
     conn = connect(config["sqlite_path"])
     migrate(conn)
 
+    # Postgres mirror. Absent credentials this disables itself quietly, which is
+    # a supported configuration rather than an error.
+    load_dotenv()
+    mirror = PostgresMirror(
+        queue_path=Path(config["data_dir"]) / "mirror_queue.db")
+    if mirror.enabled and mirror.connect():
+        mirror.apply_schema(to_postgres_schema(
+            (Path(__file__).parent / "storage" / "schema.sql").read_text()))
+        log.info("Postgres mirror connected; %d rows queued locally",
+                 mirror.pending())
+
     registry = SourceRegistry()
     _register_sources(registry)
     fetcher = Fetcher(registry=registry)
@@ -791,11 +836,12 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
     dashboard.precedent = learning.precedent
 
     return Application(
-        checkpoint=ckpt, learning=learning, conn=conn, config=config, engine=engine, fetcher=fetcher,
+        checkpoint=ckpt, learning=learning, conn=conn, mirror=mirror,
+                       config=config, engine=engine, fetcher=fetcher,
                        registry=registry, dashboard=dashboard,
                        _closers=[yahoo.close, bars_client.close,
                                  intraday_client.close, daily_client.close,
-                                 nasdaq.close])
+                                 nasdaq.close, mirror.close])
 
 
 def main(argv: list[str] | None = None) -> int:
