@@ -1,7 +1,14 @@
-"""Intraday price bars from Yahoo. No API key required.
+"""Intraday and daily price bars. No API key required by any client here.
 
-Feeds the indicator layer, which until now computed nothing because nothing
-supplied it with prices.
+Feeds the indicator layer, which for a while computed nothing because nothing
+supplied it with prices: Yahoo was the only intraday source and Yahoo's API host
+publishes a blanket ``User-agent: * / Disallow: /``, so the chart read, MACD, RSI
+and the momentum/extension regime were all permanently absent.
+
+``StockAnalysisIntradayClient`` is the answer to that. It reads the same
+``stockanalysis.com`` API the daily client already uses, whose robots.txt permits
+the ``/api/`` path, and returns real five-minute OHLCV. ``YahooBarClient`` is kept
+as an opt-in fallback only, gated behind ``yahoo_allowed()``.
 
 Yahoo's limits, verified live: 5-minute bars go back 60 days, 1-minute about a
 week, and a request beyond that is refused with an explicit message rather than
@@ -12,13 +19,24 @@ than the 250-bar warm-up the recursive indicators need.
 from __future__ import annotations
 
 import datetime as dt
+import math
 from dataclasses import dataclass, field
 
 import httpx
 
 from tbot.market_calendar import ET
 
-__all__ = ["Bar", "BarSeries", "YahooBarClient", "parse_chart"]
+__all__ = [
+    "SA_INTRADAY_RANGE",
+    "Bar",
+    "BarSeries",
+    "StockAnalysisBarClient",
+    "StockAnalysisIntradayClient",
+    "YahooBarClient",
+    "eastern_from_vendor_epoch",
+    "parse_chart",
+    "parse_sa_candles",
+]
 
 _CHART = "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
 
@@ -127,13 +145,12 @@ def yahoo_allowed() -> bool:
     the reason stated in code, so this returns False unless the operator sets
     ``TBOT_ALLOW_YAHOO``.
 
-    The consequence is larger here than for the news feeds and is worth stating
-    plainly: this is the **only** source of five-minute bars, so with it off the
-    MACD and RSI reading, the momentum and extension regime, the chart factor
-    and the realised-volatility baseline all go quiet. They degrade to neutral
-    rather than to a guess, which is the correct failure, but the bot loses its
-    entire view of the chart. A free API key from Alpha Vantage, Tiingo or
-    Finnhub is the alternative that carries no terms risk.
+    This used to be the **only** source of five-minute bars, which meant the
+    MACD and RSI reading, the momentum and extension regime and the chart factor
+    were all permanently absent. That is no longer true:
+    ``StockAnalysisIntradayClient`` below serves five-minute OHLCV from a host
+    whose robots.txt permits it, so Yahoo is now a fallback rather than the only
+    road. It stays off by default and nothing depends on it.
     """
     import os
 
@@ -231,3 +248,196 @@ class StockAnalysisBarClient:
                if isinstance(r, dict) and r.get("c") is not None]
         out.reverse()
         return out
+
+
+# ------------------------------------------------------------ intraday bars
+_SA_CHART = "https://stockanalysis.com/api/charts/s/{symbol}/{range_}/c"
+
+# The only two ranges that return intraday candles, and the only two the site's
+# own chart offers. Measured 2026-09-08: ``1D`` is one-minute, ``5D`` is
+# five-minute. Every other spelling tried -- 2D, 3D, 6D, 10D, 15D, 20D, 1W, 2W --
+# answers ``{"status":400,"message":"Unknown error"}``, and 1M and longer return
+# daily candles. There is no way to ask this source for more than five sessions
+# of intraday history.
+SA_INTRADAY_RANGE = {"1m": "1D", "5m": "5D"}
+
+
+def eastern_from_vendor_epoch(epoch: int | float) -> dt.datetime:
+    """Read a stockanalysis.com bar stamp as the Eastern wall clock it is.
+
+    **This vendor's ``t`` is not a UTC instant.** It is the Eastern wall-clock
+    time of the bar, encoded as though that wall clock were UTC. Reading it the
+    ordinary way puts every bar four or five hours early -- a full 09:30-16:00
+    session lands at 05:30-12:00 Eastern, ``Bar.is_regular_session`` rejects all
+    78 of them, and the chart read is back to "no chart read" with a 200
+    response and no error anywhere. That is EC-BARS-TZ, and there is a
+    regression test named after it.
+
+    Three independent pieces of evidence, all measured 2026-09-08:
+
+    * The 1D series is exactly 390 one-minute bars whose first stamp reads
+      09:30 and last reads 15:59 when interpreted as UTC. 390 one-minute bars
+      is precisely one 09:30-16:00 regular session, and this source carries no
+      pre- or post-market bars at all (78 per session at five minutes, on each
+      of five sessions).
+    * All 1,254 daily bars in the 5Y series read 00:00:00 UTC -- in January and
+      in July alike. A true UTC instant for an Eastern midnight cannot be
+      00:00Z in both, because the offset changes with daylight time. So the
+      encoding tracks the wall clock, not the instant.
+    * The site's own chart code formats these stamps with ``getUTCHours()`` and
+      ``getUTCMinutes()``, i.e. it deliberately reads them as UTC in order to
+      print Eastern times.
+
+    ``replace(tzinfo=ET)`` keeps the wall-clock fields and swaps the zone, which
+    is exactly the required operation. It resolves the autumn ambiguous hour to
+    the first pass, which is safe here because the fold is 01:00-02:00 Eastern
+    and no regular-session bar exists then.
+    """
+    wall = dt.datetime.fromtimestamp(epoch, dt.UTC)
+    return wall.replace(tzinfo=ET)
+
+
+def parse_sa_candles(payload: dict, symbol: str, interval: str) -> BarSeries:
+    """Parse the stockanalysis.com candle response, dropping unpriced bars.
+
+    A row with no close has no price, so it is dropped rather than carried
+    forward from its neighbour. A row with no volume keeps its price and gets
+    ``nan`` for volume: unknown is not zero, and ``nan`` is a sentinel that
+    poisons any arithmetic downstream instead of quietly reading as "no shares
+    traded". Every one of the 390 rows measured carried a volume, so this is a
+    guard rather than a routine path.
+    """
+    rows = (payload or {}).get("data") or []
+    bars: list[Bar] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        close, stamp = row.get("c"), row.get("t")
+        if close is None or stamp is None:
+            continue
+        try:
+            c = float(close)
+            volume = row.get("v")
+            bars.append(Bar(
+                ts=eastern_from_vendor_epoch(stamp),
+                open=float(row["o"]) if row.get("o") is not None else c,
+                high=float(row["h"]) if row.get("h") is not None else c,
+                low=float(row["l"]) if row.get("l") is not None else c,
+                close=c,
+                volume=float(volume) if volume is not None else math.nan,
+            ))
+        except (OSError, OverflowError, TypeError, ValueError):
+            continue
+    bars.sort(key=lambda b: b.ts)
+    return BarSeries(symbol, interval, bars)
+
+
+class StockAnalysisIntradayClient:
+    """Five-minute (or one-minute) OHLCV with no key and no terms problem.
+
+    This is what unblocked the chart. Before it, the bot had no intraday bars at
+    all: Yahoo is the obvious source and ``query1.finance.yahoo.com/robots.txt``
+    is a blanket ``User-agent: * / Disallow: /``, so MACD, RSI, VWAP and the
+    momentum/extension regime were all structurally unavailable and the decision
+    path carried ``chart: 1.0, why: "no chart read"`` every cycle.
+
+    **Permission, checked before use and quoted rather than summarised.**
+
+    ``stockanalysis.com/robots.txt``, verified 2026-09-08::
+
+        User-agent: *
+        Disallow: /e/
+        Disallow: /p/
+
+    ``api.stockanalysis.com/robots.txt``, the host the site's own client calls,
+    verified the same day::
+
+        User-agent: *
+        Disallow:
+
+    An empty ``Disallow`` permits everything. Neither host restricts ``/api/``,
+    which is the path used here. The terms of use, last updated 12 June 2025,
+    contain no clause about automated access, crawling, scraping, rate limits or
+    APIs; the only restriction on content is "It is not allowed to republish our
+    content in full without our explicit permission. However, you can use
+    snippets of the content as long as you do not modify the content and clearly
+    state where you got it from." Nothing is republished here -- the bars are
+    consumed internally to compute indicators.
+
+    **What it actually returns, measured live 2026-09-08 (market closed; the
+    most recent session was Friday 2026-09-04, Monday the 7th being Labor Day):**
+
+    * ``5D`` -> 390 five-minute bars, 78 on each of five sessions, 09:30 to
+      15:55 Eastern, no pre- or post-market rows. 390 clears the 260 the regime
+      read requires and the 250-bar warm-up the recursive indicators need, but
+      only just: this source cannot supply more, so the chart read has roughly
+      130 bars of headroom and no more.
+    * ``1D`` -> 390 one-minute bars, 09:30 to 15:59 Eastern.
+    * Every row carried o/h/l/c/v; none violated ``low <= open, close <= high``.
+
+    **Three caveats that must travel with the data:**
+
+    * **The closing auction is not in the series.** The last five-minute bar on
+      2026-09-04 closed at 353.90 against an official close of 354.08. Use the
+      daily series, not the last intraday bar, when the official close matters.
+    * **Intraday volume is not the day's volume.** Summed against the daily bar
+      from this same vendor over five sessions it ran 52.3%, 72.0%, 81.0%, 56.0%
+      and 91.8% of the official total. It is regular-session tape only. It is
+      usable as shape -- relative volume across the day -- and must never be
+      quoted as the session's volume.
+    * **The one-minute and five-minute series disagree with each other.** On
+      2026-09-04 they summed to 53,145,806 and 59,098,202 shares, an 11%
+      difference on the same session from the same vendor. Pick one resolution
+      and stay on it; never blend the two inside one snapshot.
+
+    That the ``5D`` window advances during a live session is inferred from the
+    site's own refresh code, which re-fetches for both ``1D`` and ``5D`` while
+    the market is not closed. It was **not** verified against a live session,
+    because the market was shut at the only time it could be tested.
+    """
+
+    def __init__(self, *, timeout_s: float = 25.0,
+                 client: httpx.Client | None = None):
+        self._client = client or httpx.Client(
+            timeout=timeout_s, follow_redirects=True,
+            headers={"User-Agent": ("Mozilla/5.0 (Macintosh) TSLA-PaperBot/0.1 "
+                                    "(contact: aiteam@wybe.ai)")},
+        )
+
+    def close(self) -> None:
+        self._client.close()
+
+    def fetch(self, symbol: str = "TSLA", *,
+              interval: str = "5m") -> BarSeries | None:
+        """Fetch intraday bars, or ``None`` on any failure.
+
+        Never raises: a cycle that dies on a bar fetch is a cycle that stops
+        trading, and the correct degraded mode here is an absent chart read.
+
+        An unsupported interval returns ``None`` rather than silently falling
+        back to a different one. The sibling ``/history`` endpoint accepts
+        ``period=Minute`` and returns **daily** rows regardless, which is the
+        exact shape of mistake this refuses to repeat.
+        """
+        range_ = SA_INTRADAY_RANGE.get(interval)
+        if range_ is None:
+            return None
+        try:
+            resp = self._client.get(
+                _SA_CHART.format(symbol=symbol.lower(), range_=range_))
+        except httpx.HTTPError:
+            return None
+        if resp.status_code != 200:
+            return None
+        try:
+            payload = resp.json()
+        except ValueError:
+            return None
+        if not isinstance(payload, dict):
+            return None
+        # The body carries its own status, and an error body can arrive under a
+        # 200. Anything that is not an explicit 200 is treated as a failure.
+        if payload.get("status") not in (200, None):
+            return None
+        series = parse_sa_candles(payload, symbol, interval)
+        return series if series.bars else None

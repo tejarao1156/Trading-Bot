@@ -37,6 +37,7 @@ from tbot.compute.volatility import Richness, assess_volatility
 from tbot.config import load_config
 from tbot.data.bars import (
     StockAnalysisBarClient,
+    StockAnalysisIntradayClient,
     YahooBarClient,
     yahoo_allowed,
 )
@@ -131,6 +132,17 @@ class Application:
 
     def run_once(self, now: dt.datetime | None = None) -> CycleResult:
         at = now or dt.datetime.now(dt.UTC)
+        # The chart is read BEFORE the cycle, because the proposer reads
+        # ``state.regime`` and this is the only thing that sets it. Refreshing
+        # it afterwards left the first cycle with no chart read at all and every
+        # later cycle deciding on the previous cycle's chart — a full minute
+        # stale, and permanently absent under ``--once``. The reader caches on
+        # its own three-minute cadence, so this is not an extra request.
+        if self.dashboard is not None and self.dashboard.regime_reader is not None:
+            try:
+                self.dashboard.regime = self.dashboard.regime_reader()
+            except Exception:
+                log.exception("chart read failed; the cycle continues without it")
         result = self.engine.tick(at)
         log.info(result.summary())
         for err in result.errors:
@@ -158,8 +170,6 @@ class Application:
                 self.dashboard.marks = self.engine.marks()
                 self.dashboard.snapshot = self.engine.last_snapshot
                 self.dashboard.clusters = self.engine.last_clusters
-                if self.dashboard.regime_reader is not None:
-                    self.dashboard.regime = self.dashboard.regime_reader()
             except Exception:
                 log.exception("dashboard update failed; cycle unaffected")
         return result
@@ -606,13 +616,10 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
         return items
 
     latest: dict[str, ChainSnapshot | None] = {"chain": None}
+    intraday_client = StockAnalysisIntradayClient()
     bars_client = YahooBarClient()
     daily_client = StockAnalysisBarClient()
     bars_allowed = yahoo_allowed()
-    if not bars_allowed:
-        log.info("five-minute bars are off: Yahoo prohibits automated "
-                 "access. MACD, RSI and the chart read are unavailable. "
-                 "Set TBOT_ALLOW_YAHOO=true to override.")
     bar_cache: dict[str, object] = {"series": None, "at": None,
                                     "daily": [], "daily_at": None}
 
@@ -620,22 +627,33 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
         """Read the 5-minute chart, refreshed at most every few minutes.
 
         Bars are fetched on their own cadence rather than every cycle: a
-        5-minute bar cannot change more often than every five minutes, and
-        Yahoo rate-limits quickly.
+        5-minute bar cannot change more often than every five minutes, so a
+        60-second loop asking every cycle would be three requests of waste for
+        every one that could carry new information.
         """
         now_ = dt.datetime.now(dt.UTC)
-        # Five-minute bars are only fetched when the operator has accepted the
-        # Yahoo terms risk. Yahoo's API host publishes a blanket
-        # "User-agent: * / Disallow: /", verified 2026-09-04, and no other free
-        # source of five-minute TSLA bars was found that does not need an API
-        # key. With this off, MACD, RSI and the regime read are simply absent —
-        # which degrades the chart factor to neutral rather than to a guess.
+        # Five-minute bars come from stockanalysis.com, whose robots.txt permits
+        # the /api/ path on both the site and its API host and whose terms carry
+        # no clause about automated access. Measured 2026-09-08: 390 bars, 78 on
+        # each of five sessions, which clears the 260 the regime read needs.
+        #
+        # Yahoo is the fallback and only when the operator has accepted its
+        # terms risk: query1.finance.yahoo.com publishes a blanket
+        # "User-agent: * / Disallow: /", verified 2026-09-04. It is tried only
+        # after the permitted source has actually failed, never in preference to
+        # it, so the normal path never touches a prohibited host.
         last = bar_cache["at"]
-        if bars_allowed and (last is None or (now_ - last).total_seconds() > 180):
-            series = bars_client.fetch(config["symbol"], interval="5m")
+        if last is None or (now_ - last).total_seconds() > 180:
+            series = intraday_client.fetch(config["symbol"], interval="5m")
+            if series is None and bars_allowed:
+                series = bars_client.fetch(config["symbol"], interval="5m")
             if series is not None:
                 bar_cache["series"] = series
                 bar_cache["at"] = now_
+            else:
+                log.warning("no five-minute bars this cycle; the chart read, "
+                            "MACD and RSI degrade to absent rather than to a "
+                            "guess")
         # Daily closes for the realised-volatility baseline. Refreshed far less
         # often than the intraday bars: a daily series changes once a day.
         last_d = bar_cache["daily_at"]
@@ -761,7 +779,9 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
     return Application(
         checkpoint=ckpt, learning=learning, conn=conn, config=config, engine=engine, fetcher=fetcher,
                        registry=registry, dashboard=dashboard,
-                       _closers=[yahoo.close, bars_client.close])
+                       _closers=[yahoo.close, bars_client.close,
+                                 intraday_client.close, daily_client.close,
+                                 nasdaq.close])
 
 
 def main(argv: list[str] | None = None) -> int:

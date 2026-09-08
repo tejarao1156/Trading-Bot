@@ -14,6 +14,24 @@ rate, dividend and day-count conventions it happened to use, and computing them
 keeps one convention across every source, so two sources can actually be
 compared.
 
+**Open terms question, recorded 2026-09-08 while checking sources for intraday
+bars.** ``api.nasdaq.com/robots.txt`` -- the host this module calls -- answers::
+
+    # This robots.txt file disallows all web crawlers from indexing any pages
+    # in this API application to prevent search engine indexing of API endpoints
+
+    User-agent: *
+    Disallow: /
+
+That is the same blanket prohibition that disables every Yahoo source here, and
+this source was added on the strength of a 200 response without the check. Its
+own comment says the intent is to stop *search-engine indexing* rather than API
+use, and ``www.nasdaq.com/robots.txt`` separately disallows ``/api/v1/*`` while
+permitting the rest of the site, so the position is arguable. It is not resolved,
+and it is recorded here rather than left in a chat log. Deciding it is an
+operator call: the standing rule says disable by default, and doing so would
+drop the chain back to two sources.
+
 Three things this source demands care about:
 
 * **Browser headers are required.** Without a real User-Agent, an Accept header
