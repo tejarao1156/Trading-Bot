@@ -343,3 +343,64 @@ def test_unpriceable_is_unreachable_through_the_engine():
         "an unpriceable position freezes the ladder below the level at which "
         "the engine runs exits, so should_exit is never asked about it"
     )
+
+
+# ------------------------------------- the operator's same-day expiry rule
+def test_a_same_day_expiry_is_closed_at_1530_not_1540():
+    """The operator's rule: same-day expiry closes at 15:30 ET.
+
+    It was not being followed. `expiry_force_close_at` said "15:30" in config and
+    was read nowhere; the expiry branch used the general 20-minute window, so a
+    contract expiring today was carried to 15:40 — ten minutes past the rule,
+    with assignment risk rising the whole way.
+    """
+    today = dt.date(2026, 9, 8)
+    at_1530 = dt.datetime(2026, 9, 8, 15, 30, tzinfo=ET)
+    at_1400 = dt.datetime(2026, 9, 8, 14, 0, tzinfo=ET)
+
+    # At 15:30 exactly, thirty minutes remain and the rule binds.
+    closed = should_exit(now=at_1530, entry_price=1.20, mark=1.25,
+                         opened_at=at_1400, expiry=today, theta=None)
+    assert closed.reason is ExitReason.EXPIRY
+    assert closed.urgency == "immediate"
+
+    # The old behaviour was to carry it to 15:40. Prove that window is gone.
+    at_1535 = dt.datetime(2026, 9, 8, 15, 35, tzinfo=ET)
+    late = should_exit(now=at_1535, entry_price=1.20, mark=1.25,
+                       opened_at=at_1400, expiry=today, theta=None)
+    assert late.reason is ExitReason.EXPIRY
+
+
+def test_a_same_day_expiry_is_still_held_at_1525():
+    """The boundary binds at 15:30, not before it."""
+    today = dt.date(2026, 9, 8)
+    at_1525 = dt.datetime(2026, 9, 8, 15, 25, tzinfo=ET)
+    held = should_exit(now=at_1525, entry_price=1.20, mark=1.25,
+                       opened_at=dt.datetime(2026, 9, 8, 14, 0, tzinfo=ET),
+                       expiry=today, theta=None)
+    assert held.reason is not ExitReason.EXPIRY
+
+
+def test_a_later_expiry_still_uses_the_general_window():
+    """Only the contract at or below the DTE floor gets out early. A position
+    with days left is flattened with the rest of the book at 15:40."""
+    at_1535 = dt.datetime(2026, 9, 8, 15, 35, tzinfo=ET)
+    d = should_exit(now=at_1535, entry_price=1.20, mark=1.25,
+                    opened_at=dt.datetime(2026, 9, 8, 15, 0, tzinfo=ET),
+                    expiry=dt.date(2026, 9, 18), theta=None)
+    assert d.reason is not ExitReason.EXPIRY, "not an expiring contract"
+
+
+def test_the_rule_survives_a_half_day():
+    """Expressed in minutes before the close, not as a wall clock.
+
+    2026-11-27 closes at 13:00, so the same-day cutoff must be 12:30. A literal
+    "15:30" would be two and a half hours after the bell — a rule that looks
+    right in config and is wrong twice a year.
+    """
+    half_day = dt.date(2026, 11, 27)
+    at_1231 = dt.datetime(2026, 11, 27, 12, 31, tzinfo=ET)
+    d = should_exit(now=at_1231, entry_price=1.20, mark=1.25,
+                    opened_at=dt.datetime(2026, 11, 27, 11, 0, tzinfo=ET),
+                    expiry=half_day, theta=None)
+    assert d.reason is ExitReason.EXPIRY

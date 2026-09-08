@@ -146,6 +146,26 @@ class ExitRules:
     worthless and a short-dated one gaps.
     """
 
+    expiry_close_before_end_min: float = 30.0
+    """How early a contract at or below the DTE floor is flattened.
+
+    The operator's rule is that a same-day expiry is closed at **15:30 ET**,
+    half an hour before the bell, and it was not being followed. The config key
+    ``expiry_force_close_at`` said "15:30" and was read nowhere; the expiry
+    branch used the general ``close_before_end_min`` instead, so a contract
+    expiring today was carried to 15:40 — ten minutes past the rule, with
+    assignment risk rising the whole way.
+
+    Expressed as minutes before the close rather than a wall-clock time so it
+    stays correct on a half day: 16:00 minus 30 is 15:30, and 13:00 minus 30 is
+    12:30. A fixed "15:30" would be half an hour *after* an early close, which is
+    the kind of rule that looks right in config and is wrong twice a year.
+
+    It is deliberately earlier than ``close_before_end_min``: a contract about to
+    expire has to be out before the book generally does, because the risk it
+    carries into the bell is different in kind, not just in degree.
+    """
+
     min_dte_to_hold: int = 1
     """Days to expiry a contract must still have to be carried past the cutoff.
 
@@ -259,7 +279,7 @@ def should_exit(
     if days_left < 0:
         return ExitDecision(ExitReason.EXPIRY, "already expired", urgency="immediate")
     if (days_left < r.min_dte_to_hold and to_close is not None
-            and to_close * 60 <= r.close_before_end_min):
+            and to_close * 60 <= r.expiry_close_before_end_min):
         return ExitDecision(ExitReason.EXPIRY,
                             f"{days_left}d to expiry is under the "
                             f"{r.min_dte_to_hold}d floor, "

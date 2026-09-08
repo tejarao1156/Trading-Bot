@@ -1,0 +1,94 @@
+"""Point-by-point UI verification in a real browser.
+
+Endpoint tests returning 200 did not catch a duplicate `const` that left every
+panel blank for four days. Only a real browser executing the real script does.
+This drives Chromium against the live dashboard, asserts each panel actually
+rendered content, and reports any JavaScript error the page raised.
+
+Run: .venv/bin/python scripts/verify_ui.py [url]
+"""
+from __future__ import annotations
+
+import sys
+
+from playwright.sync_api import sync_playwright
+
+URL = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8787/"
+
+# (heading shown to the operator, element id it fills, may be legitimately empty)
+PANELS = [
+    ("header chips",        "c-live",       False),
+    ("market level",        "c-level",      False),
+    ("session",             "c-session",    False),
+    ("Breaking news",       "news-unsched", True),
+    ("This week contracts", "week",         False),
+    ("Account",             "account",      False),
+    ("Forward view",        "forward",      False),
+    ("Forward contracts",   "fwdcontracts", False),
+    ("Gamma by strike",     "gex",          False),
+    ("Confidence bands",    "bands",        False),
+    ("Chart read",          "regime",       True),
+    ("Data accuracy",       "accuracy",     False),
+    ("What it has learned", "learning",     True),
+    ("Potential buys",      "watchlist",    False),
+    ("Why not trading",     "blockers",     False),
+    ("Staying online",      "resilience",   False),
+    ("Source health",       "health",       False),
+    ("Open positions",      "positions",    True),
+    ("Closed trades",       "closed",       True),
+    ("Rejections",          "rejections",   True),
+    ("Cycle log",           "cycles",       False),
+    ("Feature status",      "features",     True),
+]
+
+
+def main() -> int:
+    errors: list[str] = []
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page()
+        page.on("pageerror", lambda e: errors.append(f"pageerror: {e}"))
+        page.on("console", lambda m: errors.append(f"console.{m.type}: {m.text}")
+                if m.type == "error" else None)
+        page.goto(URL, wait_until="networkidle", timeout=45_000)
+        page.wait_for_timeout(6_000)          # let one refresh cycle land
+
+        print(f"{URL}\n")
+        print(f"{'panel':<22}{'id':<15}{'chars':>7}  state")
+        print("-" * 62)
+        filled = empty_ok = missing = 0
+        for label, eid, may_be_empty in PANELS:
+            el = page.query_selector(f"#{eid}")
+            if el is None:
+                print(f"{label:<22}{eid:<15}{'--':>7}  ** ELEMENT MISSING **")
+                missing += 1
+                continue
+            text = (el.inner_text() or "").strip()
+            n = len(text)
+            if n > 0:
+                print(f"{label:<22}{eid:<15}{n:>7}  ok")
+                filled += 1
+            elif may_be_empty:
+                print(f"{label:<22}{eid:<15}{n:>7}  empty (allowed)")
+                empty_ok += 1
+            else:
+                print(f"{label:<22}{eid:<15}{n:>7}  ** BLANK **")
+                missing += 1
+
+        title = page.title()
+        browser.close()
+
+    print("-" * 62)
+    print(f"title: {title!r}")
+    print(f"{filled} rendered, {empty_ok} legitimately empty, {missing} broken")
+    if errors:
+        print(f"\n{len(errors)} JavaScript error(s):")
+        for e in errors[:10]:
+            print(f"  {e[:160]}")
+    else:
+        print("\nno JavaScript errors")
+    return 1 if (missing or errors) else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
