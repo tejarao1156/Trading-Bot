@@ -157,6 +157,9 @@ def test_nothing_excluded_is_also_seeded():
         def apply_schema(self, sql):
             return True
 
+        def connect(self):
+            return False        # nothing to purge from a stub
+
         def write(self, table, row, conflict_key=None):
             self.written.append(row["key"])
             return True

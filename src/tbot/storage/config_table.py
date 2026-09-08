@@ -197,7 +197,9 @@ class ConfigTable:
         exclusion existed. Cleaning up on each start means a version that
         predates a new exclusion cannot leave its rows behind indefinitely.
         """
-        if self.mirror is None or not self.mirror.connect():
+        if self.mirror is None or not getattr(self.mirror, "connect", None):
+            return 0
+        if not self.mirror.connect():
             return 0
         try:
             with self.mirror._conn.cursor() as cur:
