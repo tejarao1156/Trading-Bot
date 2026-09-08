@@ -1,0 +1,338 @@
+"""Potential buys: the trades that are not justified yet, and what would justify them.
+
+The bot answers one question — should I trade right now — and answers "no"
+almost every time. That is honest and useless to look at, because a blank screen
+cannot distinguish "nothing is close" from "everything is one headline away".
+
+Measured on the live chain, 2026-09-04 at spot $351.55: of 31 affordable
+contracts inside the delta band, **23 would clear the 75% threshold if a strong
+story broke**. Live news was at 39% and those contracts needed 85%. So the
+system was not idle, it was loaded, and the missing input was identifiable and
+measurable. That is what this module surfaces.
+
+A watch names the *single binding constraint* on a contract, the level or
+confidence that would release it, and the probability of that happening taken
+from the option's own implied volatility — never from a fitted model, so the
+list can never claim a move is likelier than the market prices it.
+
+This module proposes nothing and places nothing. It is a reading, like the rest
+of the dashboard, and the risk engine remains the only route to an order.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import math
+from dataclasses import dataclass, field
+from enum import StrEnum
+
+from tbot.compute.contracts import ContractRow
+from tbot.compute.decision import ACT_THRESHOLD, ContractSignal
+from tbot.compute.gex import Walls
+from tbot.compute.volatility import Richness, VolReading
+
+__all__ = ["Trigger", "Watch", "build_watchlist", "touch_probability"]
+
+MIN_SAMPLE = 30          # the repository's standing floor for any statistic
+
+
+class Trigger(StrEnum):
+    """Why this trade is not justified yet.
+
+    Kept distinct rather than collapsed into one score, because the reasons are
+    genuinely different and the useful one would be hidden. Measured today the
+    binding constraint was NEWS, not PRICE, and a list showing only price
+    triggers would have been silent about it.
+    """
+
+    PRICE = "price"                # the underlying has to move first
+    NEWS = "news"                  # the story is real but thin
+    VOLATILITY = "volatility"      # the option is too expensive to buy
+    CHART = "chart"                # direction is not confirmed
+    READY = "ready"                # nothing is missing; it is actionable now
+
+
+def touch_probability(spot: float, level: float, iv: float, years: float) -> float | None:
+    """Probability the underlying touches ``level`` before expiry.
+
+    The reflection principle for a driftless barrier:
+
+        z = ln(L/S) / (sigma * sqrt(t)),  P(touch) = 2 * (1 - Phi(|z|))
+
+    Taken from the contract's own implied volatility rather than a fitted model,
+    deliberately. It means the watchlist cannot claim a move is more likely than
+    the option's price already implies, which is the most common way a
+    watchlist flatters itself.
+
+    Returns ``None`` when it cannot be computed. Unknown is not zero, and it is
+    certainly not a confident 50%.
+    """
+    if spot <= 0 or level <= 0 or iv <= 0 or years <= 0:
+        return None
+    z = abs(math.log(level / spot)) / (iv * math.sqrt(years))
+    return min(1.0, 2.0 * (1.0 - 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))))
+
+
+@dataclass(frozen=True, slots=True)
+class Watch:
+    """One contract, the single thing standing between it and a buy."""
+
+    row: ContractRow
+    trigger: Trigger
+    detail: str
+    confidence_if_triggered: float
+    spot: float = 0.0
+    level: float | None = None            # underlying price that releases it
+    probability: float | None = None      # of the trigger firing
+    wall: float | None = None             # nearest gamma wall, as a target
+    vol_note: str = ""
+    precedent_note: str = ""
+    sample: int = 0
+    hit_rate: float | None = None
+    theta: float | None = None            # per share per day, from the chain
+    reasons: list[str] = field(default_factory=list)
+
+    # ------------------------------------------------------------ time decay
+    @property
+    def decay_per_day(self) -> float | None:
+        """Dollars lost per day to time alone, holding price still."""
+        return abs(self.theta) * 100.0 if self.theta else None
+
+    @property
+    def decay_per_hour(self) -> float | None:
+        """Per trading hour. A 6.5-hour session, not a 24-hour day."""
+        d = self.decay_per_day
+        return d / 6.5 if d else None
+
+    @property
+    def decay_fraction(self) -> float | None:
+        """Share of the premium burned each day.
+
+        The number that decides whether a watch is worth waiting on. Measured
+        across the affordable universe on 2026-09-04: 94% a day at zero days to
+        expiry, 27% at one to seven, 15% at eight to fourteen, and 9% at fifteen
+        to thirty. Not one contract under the $150 cap decayed slower than 9%.
+        """
+        d = self.decay_per_day
+        return d / self.row.cost if d and self.row.cost else None
+
+    @property
+    def days_to_half(self) -> float | None:
+        """Days until decay alone takes half the premium."""
+        f = self.decay_fraction
+        return 0.5 / f if f else None
+
+    @property
+    def decay_note(self) -> str:
+        f = self.decay_fraction
+        if f is None:
+            return "decay unknown"
+        return (f"-${self.decay_per_day:.0f}/day ({f:.0%} of premium), "
+                f"half gone in {self.days_to_half:.1f}d")
+
+    @property
+    def decay_beats_the_wait(self) -> bool:
+        """Whether waiting for this trigger costs more than the trade is worth.
+
+        A watch on a contract losing a third of its value a day is not a plan,
+        it is a countdown. Surfaced rather than silently dropped, because the
+        operator asked to see the decay.
+        """
+        f = self.decay_fraction
+        return f is not None and f >= 0.25
+
+    @property
+    def is_validated(self) -> bool:
+        """Whether the hit rate behind this rests on enough observations."""
+        return self.sample >= MIN_SAMPLE and self.hit_rate is not None
+
+    @property
+    def rank_key(self) -> tuple:
+        """Measured hit rate first where one exists, else confidence.
+
+        The distinction is kept visible rather than blended, so an unvalidated
+        watch can never outrank a measured one by accident.
+        """
+        return (0 if self.is_validated else 1,
+                -(self.hit_rate or 0.0),
+                -self.confidence_if_triggered)
+
+    @property
+    def move_required(self) -> float | None:
+        if self.level is None or not self.spot:
+            return None
+        return (self.level - self.spot) / self.spot
+
+    @property
+    def target(self) -> str:
+        """The price level this trade is aiming at, with the odds of reaching it."""
+        if self.wall is None:
+            return "no gamma wall in this expiry"
+        move = (self.wall - self.spot) / self.spot if self.spot else 0.0
+        odds = f", P~{self.probability:.0%}" if self.probability is not None else ""
+        return f"${self.wall:.0f} ({move:+.1%}{odds})"
+
+    def describe(self) -> str:
+        side = "CALL" if self.row.right == "C" else "PUT"
+        head = (f"{side} {self.row.strike:g} · {self.row.dte}d · ${self.row.cost:.0f}"
+                f"  needs: {self.detail}")
+        head += f"   -> {self.confidence_if_triggered:.0%} {self.direction}"
+        if not self.is_validated:
+            head += "  [unvalidated]"
+        return head
+
+    @property
+    def direction(self) -> str:
+        """Which way this contract profits.
+
+        Confidence on its own is only half an answer: 80% confident of *what*?
+        A call and a put on the same underlying at the same confidence are
+        opposite trades, so the direction travels with the number everywhere it
+        is displayed.
+        """
+        return "up" if self.row.right == "C" else "down"
+
+
+def _releasable_confidence(sig: ContractSignal, trigger: Trigger) -> float:
+    """Confidence once the binding constraint is released, not today's.
+
+    The blocking factor is replaced by the best it can reach and the rest are
+    held where they are. Showing the *current* confidence here would be
+    misleading in the one way that matters: the whole point of the row is what
+    the trade would be worth if the thing it is waiting for happened.
+    """
+    others = (sig.news_factor * sig.flow_factor * sig.precedent_factor
+              * sig.regime_factor * sig.data_factor)
+    if trigger is Trigger.NEWS and sig.news_factor > 0:
+        others = others / sig.news_factor * 1.0
+    elif trigger is Trigger.VOLATILITY:
+        others = others * 1.10          # a cheap option earns the buyer bonus
+    elif trigger is Trigger.CHART and sig.regime_factor > 0:
+        others = others / sig.regime_factor * 1.10
+    return min(1.0, others)
+
+
+def _binding_constraint(
+    sig: ContractSignal, vol: VolReading | None, regime_dir: str,
+) -> tuple[Trigger, str]:
+    """The single weakest link, not a list of everything imperfect.
+
+    Naming one constraint is the point. A watch that says "news is thin, the
+    chart disagrees and volatility is rich" tells the operator nothing they can
+    act on or wait for.
+    """
+    if sig.is_actionable:
+        return Trigger.READY, "nothing — actionable now"
+
+    if vol is not None and vol.richness is Richness.RICH:
+        return (Trigger.VOLATILITY,
+                f"implied {vol.implied:.0%} to fall toward realised {vol.realised:.0%}")
+
+    # News is expressed as the confidence the *other* factors leave room for.
+    others = (sig.flow_factor * sig.precedent_factor
+              * sig.regime_factor * sig.data_factor)
+    if others > 0:
+        needed = ACT_THRESHOLD / others
+        if needed <= 1.0 and sig.news_factor < needed:
+            return Trigger.NEWS, f"news at {needed:.0%} (now {sig.news_factor:.0%})"
+
+    if regime_dir == "unclear":
+        return Trigger.CHART, "momentum and RSI to agree on a direction"
+
+    return Trigger.PRICE, "a favourable move in the underlying"
+
+
+def build_watchlist(
+    signals: list[ContractSignal],
+    *,
+    spot: float,
+    walls: dict[dt.date, Walls] | None = None,
+    vols: dict[dt.date, VolReading] | None = None,
+    regime_direction: str = "unclear",
+    years_to: dict[str, float] | None = None,
+    thetas: dict[str, float] | None = None,
+    outcomes: dict[str, tuple[int, float]] | None = None,
+    limit: int = 25,
+) -> list[Watch]:
+    """Turn scored contracts into watches, ranked by what is actually known.
+
+    ``signals`` must already have passed the affordability, liquidity and delta
+    gates. A watchlist topped by contracts the account cannot buy is the same
+    bug that cost a full trading session once already.
+
+    ``outcomes`` maps a trigger kind to ``(sample, hit_rate)`` from the learning
+    loop. Below the 30-observation floor a kind is ranked by confidence and
+    labelled unvalidated rather than being trusted.
+    """
+    walls = walls or {}
+    vols = vols or {}
+    years_to = years_to or {}
+    thetas = thetas or {}
+    outcomes = outcomes or {}
+
+    out: list[Watch] = []
+    for sig in signals:
+        row = sig.row
+        vol = vols.get(row.expiry)
+        trigger, detail = _binding_constraint(sig, vol, regime_direction)
+
+        w = walls.get(row.expiry)
+        wall = (w.call_wall if row.right == "C" else w.put_wall) if w else None
+
+        level = probability = None
+        if trigger is Trigger.PRICE and wall is not None:
+            level = wall
+            t = years_to.get(row.occ_symbol)
+            if t and row.iv:
+                probability = touch_probability(spot, level, row.iv, t)
+            detail = f"TSLA ${level:.2f} ({(level - spot) / spot:+.1%})"
+
+        # The nearest wall is a price level for every row, not only for the
+        # rows whose binding constraint happens to be price. The operator asked
+        # for "if it reaches this price": that target is real regardless of what
+        # else the trade is waiting on.
+        if wall is not None and probability is None:
+            t = years_to.get(row.occ_symbol)
+            if t and row.iv:
+                probability = touch_probability(spot, wall, row.iv, t)
+
+        sample, hit = outcomes.get(str(trigger), (0, None))
+        out.append(Watch(
+            row=row, trigger=trigger, detail=detail,
+            confidence_if_triggered=_releasable_confidence(sig, trigger), spot=spot,
+            level=level, probability=probability, wall=wall,
+            vol_note=(vol.describe() if vol else ""),
+            precedent_note="", sample=sample, hit_rate=hit,
+            theta=thetas.get(row.occ_symbol),
+            reasons=list(sig.reasons),
+        ))
+
+    out.sort(key=lambda x: x.rank_key)
+    return out[:limit]
+
+
+def build_two_sided_watchlist(
+    rows: list[ContractRow],
+    *,
+    reading_up,
+    reading_down,
+    spot: float,
+    rank_fn,
+    limit: int = 25,
+    **kw,
+) -> list[Watch]:
+    """Watches for both directions, merged and ranked together.
+
+    Confidence is not a scalar, and treating it as one hid half the board. The
+    caller used to supply a single directional reading, so the list could only
+    ever contain calls or only puts, and whichever direction the caller happened
+    to assume was the only one the operator could see.
+
+    A call pays off on a rise and a put on a fall, so each contract is scored
+    under the reading that matches what it actually pays off on. Both sides then
+    compete in one ranking.
+    """
+    calls = [r for r in rows if r.right == "C"]
+    puts = [r for r in rows if r.right == "P"]
+    signals = rank_fn(calls, reading_up) + rank_fn(puts, reading_down)
+    return build_watchlist(signals, spot=spot, limit=limit, **kw)

@@ -1,0 +1,861 @@
+"""Wiring and the run loop.
+
+This is the only module that knows how the pieces fit together, so everything
+else stays independently testable. It is deliberately thin.
+
+Safety defaults, all of which must be turned off explicitly:
+
+* ``dry_run`` is on, so the bot evaluates and records but places nothing.
+* Sources whose terms restrict automated access are disabled.
+* Without credentials the bot still runs, on public feeds, at whatever
+  capability level its health warrants.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import logging
+import os
+import signal
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from tbot.broker.base import Broker
+from tbot.broker.simulator import SimulatedBroker
+from tbot.compute.confidence import assess_data, explain
+from tbot.compute.contracts import week_table
+from tbot.compute.decision import ACT_THRESHOLD, rank_contracts
+from tbot.compute.gex import read_gamma_regime
+from tbot.compute.polarity import direction_for_cluster
+from tbot.compute.regime import read_regime
+from tbot.compute.repricer import build_surface, reprice
+from tbot.compute.timeto import market_date
+from tbot.compute.volatility import Richness, assess_volatility
+from tbot.config import load_config
+from tbot.data.bars import (
+    StockAnalysisBarClient,
+    YahooBarClient,
+    yahoo_allowed,
+)
+from tbot.data.chain import ChainSnapshot
+from tbot.data.chain_router import ChainRouter
+from tbot.data.events import classify_timing, is_in_event_window
+from tbot.data.fetch import Fetcher
+from tbot.data.nasdaq_chain import NasdaqChainClient
+from tbot.data.news import NewsCluster, NewsItem, score_cluster
+from tbot.data.sources import CHAIN_SOURCES, NEWS_SOURCES, fetch_chain, fetch_news
+from tbot.data.yahoo_chain import YahooChainClient
+from tbot.engine import CycleResult, Engine
+from tbot.learning.loop import LearningLoop
+from tbot.learning.precedent import PrecedentBook
+from tbot.market_calendar import ET, session_for
+from tbot.ops.health import CapabilityLadder, SourceRegistry
+from tbot.ops.supervisor import Checkpoint, Restart, Supervisor, Watchdog
+from tbot.risk.order import Leg, OrderIntent, Side
+from tbot.risk.portfolio import Portfolio
+from tbot.risk.rules import passes_liquidity
+from tbot.storage.db import connect, migrate
+from tbot.storage.history import record_snapshot
+from tbot.web.api import DashboardState
+
+__all__ = ["Application", "build", "main"]
+
+log = logging.getLogger("tbot")
+
+
+@dataclass
+class Application:
+    config: dict
+    engine: Engine
+    fetcher: Fetcher
+    registry: SourceRegistry
+    dashboard: DashboardState | None = None
+    watchdog: Watchdog = field(default_factory=lambda: Watchdog(timeout_s=300.0))
+    checkpoint: Checkpoint | None = None
+    restarts: list[Restart] = field(default_factory=list)
+    learning: LearningLoop | None = None
+    conn: object | None = None
+    _stop: bool = False
+    _closers: list = field(default_factory=list)
+
+    # ------------------------------------------------------------ persistence
+    def save_checkpoint(self) -> None:
+        """Write what a replacement process would need to resume.
+
+        Positions live in the ledger, which is already durable. What is written
+        here is the operator-facing state a fresh process cannot rebuild from
+        the ledger alone: how long it has been running, what it last saw, and
+        how many times it has had to come back.
+        """
+        if self.checkpoint is None:
+            return
+        self.checkpoint.save({
+            "cycles": self.engine.cycles,
+            "cash": self.engine.portfolio.cash,
+            "open_positions": len(self.engine.portfolio.open_positions),
+            "level": str(self.engine.ladder.level),
+            "beats": self.watchdog.beats,
+            "restarts": len(self.restarts),
+        })
+
+    def resume(self) -> dict:
+        """What the previous process left behind, if anything."""
+        return self.checkpoint.load() if self.checkpoint else {}
+
+    supervisor: Supervisor | None = None
+
+    def request_stop_loop(self) -> None:
+        """Break the current loop so the supervisor restarts it.
+
+        Distinct from ``request_stop``, which means shut down. This means come
+        back.
+        """
+        self._stop = True
+
+        def _clear() -> None:
+            time.sleep(0.5)
+            self._stop = False
+
+        threading.Thread(target=_clear, daemon=True).start()
+
+    def request_stop(self, *_args) -> None:
+        """Finish the current cycle, then exit. Never mid-order."""
+        log.info("stop requested; finishing the current cycle")
+        self._stop = True
+
+    def run_once(self, now: dt.datetime | None = None) -> CycleResult:
+        at = now or dt.datetime.now(dt.UTC)
+        result = self.engine.tick(at)
+        log.info(result.summary())
+        for err in result.errors:
+            log.warning("cycle error: %s", err)
+
+        # Market-structure history. Without this there is nothing to ever ask
+        # whether gamma or flow predicted anything, because there is no record.
+        try:
+            self._record_history()
+        except Exception:
+            log.exception("history write failed; cycle unaffected")
+
+        # Learning runs after the cycle and can never affect it. A failure to
+        # learn must not stop the bot trading, and a failure to trade must not
+        # stop it learning, so this is guarded and separate.
+        try:
+            self._learn(at, result)
+        except Exception:
+            log.exception("learning failed; trading unaffected")
+        if self.dashboard is not None:
+            # The dashboard observes; it is never in the decision path, and a
+            # failure to update it must not affect the cycle that just ran.
+            try:
+                self.dashboard.record_cycle(result)
+                self.dashboard.marks = self.engine.marks()
+                self.dashboard.snapshot = self.engine.last_snapshot
+                self.dashboard.clusters = self.engine.last_clusters
+                if self.dashboard.regime_reader is not None:
+                    self.dashboard.regime = self.dashboard.regime_reader()
+            except Exception:
+                log.exception("dashboard update failed; cycle unaffected")
+        return result
+
+    def run(self, *, max_cycles: int | None = None) -> list[CycleResult]:
+        """Loop until stopped.
+
+        Sleeps the full interval outside market hours rather than spinning, but
+        keeps ingesting so the event study and learning still receive data.
+        """
+        # Signal handlers can only be installed on the main thread. When the
+        # loop runs alongside the dashboard it is a worker, and the server owns
+        # the signals instead.
+        if threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGINT, self.request_stop)
+            signal.signal(signal.SIGTERM, self.request_stop)
+
+        interval = float(self.config["cycle_seconds"])
+        results: list[CycleResult] = []
+        while not self._stop:
+            if max_cycles is not None and len(results) >= max_cycles:
+                break
+            started = time.monotonic()
+            try:
+                results.append(self.run_once())
+                # Proof of progress for the watchdog. A loop that is alive but
+                # stuck raises nothing, so the only evidence is that this stops
+                # advancing, and only an observer outside the loop can see it.
+                self.watchdog.beat()
+                self.save_checkpoint()
+            except Exception:
+                # A cycle must never take the process down. The next tick retries.
+                log.exception("cycle raised; continuing")
+            if self._stop:
+                break
+            time.sleep(max(0.0, interval - (time.monotonic() - started)))
+        return results
+
+    def _record_history(self) -> None:
+        snap = self.engine.last_snapshot
+        if snap is None or self.conn is None:
+            return
+        record_snapshot(self.conn, snap, market_date(snap.snapshot_ts))
+
+    # --------------------------------------------------------------- learning
+    def _learn(self, now: dt.datetime, result: CycleResult) -> None:
+        """Record what was believed, settle what has matured, adapt.
+
+        Order matters. Recording happens first so a decision made this cycle is
+        never settled in the same one, which would judge a trade on the instant
+        it was placed.
+        """
+        loop = self.learning
+        if loop is None:
+            return
+
+        # 1. Record every fill, with the belief that produced it.
+        for order in result.orders:
+            meta = order.intent.meta or {}
+            factors = meta.get("factors", {})
+            fill = order.fills[0] if order.fills else None
+            if fill is None:
+                continue
+            loop.record(
+                decision_id=order.idempotency_key,
+                now=now,
+                occ_symbol=fill.occ_symbol,
+                direction="down" if fill.occ_symbol[-9] == "P" else "up",
+                confidence=float(meta.get("confidence", 0.0)),
+                event_class=str(meta.get("event_class", "unclassified")),
+                sources=tuple(sorted(factors)),
+                level=str(result.level).split("_")[0],
+                entry_price=fill.price,
+                spot=self.engine.last_snapshot.spot if self.engine.last_snapshot else 0.0,
+            )
+
+        # 2. Settle everything whose window has fully elapsed.
+        marks = self.engine.marks()
+        spot = self.engine.last_snapshot.spot if self.engine.last_snapshot else None
+        lessons = loop.settle(now, marks=marks, spot=spot,
+                              portfolio=self.engine.portfolio)
+
+        # 3. Recalibrate only when something new was learned, and persist.
+        if lessons:
+            from tbot.compute.confidence import BANDS
+            from tbot.data.news import SOURCE_RELIABILITY
+
+            loop.recalibrate(
+                now,
+                band_floors={str(b.band): b.floor for b in BANDS},
+                source_weights=dict(SOURCE_RELIABILITY),
+                class_direction={},
+            )
+            loop.save()
+            if self.dashboard is not None:
+                self.dashboard.precedent = loop.precedent
+                self.dashboard.calibration = loop.calibration
+                self.dashboard.learning = loop.summary()
+
+    def close(self) -> None:
+        if self.learning is not None:
+            self.learning.save()
+        self.fetcher.close()
+        for closer in self._closers:
+            closer()
+
+
+def _register_sources(registry: SourceRegistry) -> None:
+    for spec in NEWS_SOURCES + CHAIN_SOURCES:
+        registry.register(spec.name, critical=spec.critical,
+                          expected_gap_s=spec.expected_gap_s, sparse=spec.sparse)
+
+
+def _apply_volatility(signals, vols):
+    """Re-weight ranked signals by how the option is priced against realised.
+
+    Returns a new list, re-sorted, with the volatility factor recorded on each
+    signal's reasons so a decision can still be explained afterwards.
+    """
+    import dataclasses
+
+    out = []
+    for sig in signals:
+        vol = vols.get(sig.row.expiry) if vols else None
+        if vol is None:
+            out.append(sig)
+            continue
+        f = vol.buyer_factor
+        if f == 1.0:
+            out.append(sig)
+            continue
+        conf = round(min(1.0, sig.confidence * f), 4)
+        # ``action`` is a stored field, not a property, so it has to be
+        # recomputed alongside the confidence that produced it. Replacing one
+        # without the other leaves a downgraded signal still saying "buy",
+        # which is the worst possible direction for that error.
+        if sig.blockers or conf < ACT_THRESHOLD:
+            action, quantity = "hold", 0
+        else:
+            action, quantity = sig.action, sig.quantity
+        out.append(dataclasses.replace(
+            sig, confidence=conf, action=action, quantity=quantity,
+            reasons=[*sig.reasons, f"volatility {vol.richness} ({f:.2f}x)"],
+        ))
+    out.sort(key=lambda s: -s.confidence)
+    return out
+
+
+def _direction_for(cluster: NewsCluster) -> str:
+    """Delegates to the shared resolver so the dashboard cannot diverge."""
+    return direction_for_cluster(cluster)
+
+
+def _structural_reading(snapshot, asof, vols, gamma, regime, accuracy, now):
+    """A thesis built from market structure alone, when there is no news.
+
+    Deliberately hard to satisfy, and capped well below what news can reach.
+    Three conditions must all hold, which follows the Arena guide's shape — a
+    stack of gates, not a blended score — rather than letting a weak reading
+    accumulate its way into a trade:
+
+    1. The front expiry must be **cheap** against realised volatility. A buyer
+       paying a premium needs a reason, and "no news" is not one.
+    2. The chart must give a direction. It may not originate a trade on its own —
+       measured over 4,626 five-minute and 5,085 hourly bars, 42 rules produced
+       exactly one survivor once overlapping windows were removed, which is what
+       chance alone predicts — but it is the only directional input available
+       here, so without it there is nothing to express.
+    3. The data must be good enough to trust at all.
+
+    The ceiling is 0.80. That is not a tuned value: it is below the 0.90 STRONG
+    band, so a structural thesis can never reach full size, and above the 0.75
+    act threshold, so it can trade when everything aligns.
+    """
+    if accuracy is None or not accuracy.is_tradeable:
+        return None
+    if regime is None:
+        return None
+    direction = regime.direction if hasattr(regime, "direction") else None
+    if direction not in ("up", "down"):
+        return None
+    front = next(iter(vols.values()), None) if vols else None
+    if front is None or front.richness is not Richness.CHEAP:
+        return None
+    return explain(
+        min(0.80, 0.80 * front.buyer_factor / 1.10),
+        direction=direction, timing="unscheduled", components={},
+        sources=["market structure"], data=accuracy,
+    )
+
+
+def _make_proposer(config: dict, state: DashboardState):
+    """Turn the whole signal set into order intents.
+
+    Every component feeds this, and the score is a product so any weak one stops
+    the trade:
+
+        news x flow x precedent x chart x data quality
+
+    Nothing here is decorative. Before this was wired the engine filtered on
+    liquidity alone and would have traded without consulting a single signal,
+    which is worse than not trading: it would have produced a record that looked
+    like a strategy and was not one.
+
+    A language model never enters this path. It classifies news upstream; the
+    price, the size and the decision are all computed here.
+    """
+    def propose(snapshot: ChainSnapshot, clusters: list[NewsCluster],
+                result: CycleResult) -> list[OrderIntent]:
+        now = snapshot.ingest_ts
+        asof = market_date(snapshot.snapshot_ts)
+
+        # 1. Data quality. A product term, so poor data stops everything.
+        accuracy = assess_data(snapshot)
+
+        # 2. The chart, as a filter on direction rather than a signal.
+        regime = state.regime
+
+        # 3. What the option market says about price, independent of news.
+        #    This is a *volatility* reading, not a directional one, and it is the
+        #    first question a premium buyer should ask: measured 2026-09-04, the
+        #    zero-day contract carried a 13.5-point volatility premium over
+        #    realised while every expiry from five days out was priced below it.
+        vols = assess_volatility(snapshot, asof, daily_closes=state.daily_closes)
+
+        # 4. Where dealer hedging concentrates. A volatility and target reading,
+        #    never a directional one, and UNKNOWN when the flip estimate
+        #    straddles spot rather than a guess.
+        gamma = read_gamma_regime(snapshot, asof)
+
+        # 5. The strongest news cluster, if there is one.
+        #
+        #    News is a contributor here, not a gate. It used to be a gate: no
+        #    cluster above 40% and the proposer returned an empty list, so on a
+        #    quiet news day nothing could trade however strongly everything else
+        #    lined up. That is the wrong shape for a signal — in a product an
+        #    absent factor multiplies to zero and silently vetoes, when the
+        #    honest reading of "no news" is "no information from news", which is
+        #    neutral.
+        # The capability level caps news confidence. A degraded system is meant
+        # to trade less, and the ceiling is how that is expressed: at L3 it is
+        # 0.75, exactly the act threshold, so a reduced bot needs everything
+        # else perfect before it acts at all. Hardcoding 1.0 here meant the
+        # ceiling was computed every cycle, written to the log, and had no
+        # effect on a single decision.
+        ceiling = result.level.confidence_ceiling
+        window = is_in_event_window(now)
+        best_reading = None
+        best_cluster = None
+        for cluster in clusters:
+            score = score_cluster(cluster, now, ceiling=ceiling)
+            if score.confidence < 0.40:
+                continue
+            direction = _direction_for(cluster)
+            if direction == "unclear":
+                continue
+            reading = explain(
+                score.confidence, direction=direction,
+                timing=classify_timing(cluster, now=now),
+                components=score.components, sources=sorted(cluster.origins),
+                data=accuracy, in_event_window=window.name if window else None,
+            )
+            if best_reading is None or reading.confidence > best_reading.confidence:
+                best_reading, best_cluster = reading, cluster
+
+        # 6. With no news, a trade can still be justified — at a lower ceiling.
+        #
+        #    The ceiling is the honest part. News has a mechanism, a corroboration
+        #    model and a precedent book behind it. A structure-only thesis has a
+        #    mechanism and no measured edge on this data, so it is allowed to
+        #    trade but never at full confidence.
+        if best_reading is None:
+            best_reading = _structural_reading(
+                snapshot, asof, vols, gamma, state.regime, accuracy, now)
+            if best_reading is None:
+                result.errors.append(
+                    "no news cluster above the 40% floor and no structural thesis")
+                return []
+
+        # 4. What this kind of news has done before.
+        book = state.precedent
+        prec = (book.lookup(str(best_cluster.event_class))
+                if book and best_cluster is not None else None)
+
+        # 7. Score the contracts this account can actually buy.
+        #
+        # Affordability is filtered BEFORE ranking, not after. Ranking first and
+        # filtering second was a real bug: on a $356 underlying the highest
+        # scoring contracts are all near the money at $300-500 each, so the top
+        # of the ranking was always above the $150 per-contract cap and the
+        # engine proposed nothing while 23 affordable contracts sat inside the
+        # delta band unexamined. Rank what you can buy.
+        cap = min(config["capital"] * config["max_position_fraction"],
+                  config.get("max_cost_per_contract", 1e9))
+        # Both the affordability cap and the liquidity gate are applied here,
+        # before ranking. The liquidity gate is R3's own predicate rather than a
+        # copy of it: the two used to disagree, so the proposer would rank and
+        # propose a contract that R3 rejected on every cycle, burning the
+        # candidate budget against a 30-second deadline.
+        by_symbol = {q.occ_symbol: q for q in snapshot.quotes}
+        rows = [
+            r for r in week_table(snapshot, asof,
+                                  max_dte=config.get("max_dte", 45),
+                                  limit=400, near_spot=0.25)
+            if r.cost <= cap
+            and r.occ_symbol in by_symbol
+            and passes_liquidity(by_symbol[r.occ_symbol], config)
+        ]
+        if not rows:
+            result.errors.append(f"no contract at or under ${cap:.0f}")
+            return []
+        signals = rank_contracts(rows, best_reading, precedent=prec,
+                                 regime=regime, data=accuracy)
+
+        # The volatility reading applies per expiry, so it is folded in after
+        # ranking rather than inside score_contract, which sees one contract at a
+        # time and has no view of the term structure. Bounded 0.70-1.10, so it
+        # can discourage or mildly encourage and never carry a trade alone.
+        # Measured 2026-09-04: the zero-day contract carried a 13.5-point
+        # volatility premium over realised while every expiry from five days out
+        # was priced below it, and the $150 cap pushes the affordable set toward
+        # exactly the short-dated contracts where the premium is richest.
+        signals = _apply_volatility(signals, vols)
+
+        surface = build_surface(snapshot, asof)
+        intents: list[OrderIntent] = []
+
+        for sig in signals:
+            if not sig.is_actionable:
+                continue
+            quote = next((q for q in snapshot.quotes
+                          if q.occ_symbol == sig.row.occ_symbol), None)
+            if quote is None or quote.ask * 100.0 > cap:
+                continue
+            rp = reprice(quote, surface=surface, live_spot=snapshot.spot,
+                         asof=asof, staleness_s=snapshot.data_age_s, now=now)
+            if rp is None:
+                continue
+            limit = rp.marketable_limit("buy")
+            if limit is None:
+                continue      # the market is asking above fair value
+            friction = quote.round_trip_friction()
+            if friction is None:
+                continue
+            intents.append(OrderIntent(
+                legs=[Leg(quote=quote, side=Side.BUY)],
+                quantity=sig.quantity,
+                limit_price=limit,
+                submitted_at=now,
+                profit_target=friction * config["target_friction_multiple"],
+                quote_age_s=snapshot.data_age_s,
+                underlying_age_s=0.0,
+                meta={"repriced": {quote.occ_symbol: rp.theo},
+                      "confidence": sig.confidence,
+                      # There may be no cluster at all: the structural thesis
+                      # exists precisely for the quiet-news case. Dereferencing
+                      # it unconditionally raised AttributeError, which the
+                      # engine caught and recorded as a cycle error, so the
+                      # whole no-news path failed silently and looked like
+                      # "nothing qualified" rather than a crash.
+                      "headline": (best_cluster.items[0].title
+                                   if best_cluster and best_cluster.items else
+                                   "market structure, no news"),
+                      "event_class": (str(best_cluster.event_class)
+                                      if best_cluster else "structural"),
+                      "factors": {"news": sig.news_factor, "flow": sig.flow_factor,
+                                  "precedent": sig.precedent_factor,
+                                  "chart": sig.regime_factor,
+                                  "data": sig.data_factor}},
+            ))
+
+        # Cheapest friction first: the daily cost budget is finite, so the order
+        # of consideration decides what gets it.
+        intents.sort(key=lambda i: i.round_trip_friction() or float("inf"))
+        return intents
+
+    return propose
+
+
+def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) -> Application:
+    """Assemble the application from configuration."""
+    config = load_config(env)
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)-7s %(message)s",
+        datefmt="%H:%M:%S",
+    )
+
+    conn = connect(config["sqlite_path"])
+    migrate(conn)
+
+    registry = SourceRegistry()
+    _register_sources(registry)
+    fetcher = Fetcher(registry=registry)
+    for spec in NEWS_SOURCES + CHAIN_SOURCES:
+        from urllib.parse import urlsplit
+        fetcher.set_rate_limit(urlsplit(spec.url).netloc, spec.min_interval_s)
+
+    enabled_chain = [s for s in CHAIN_SOURCES if s.enabled and s.name != "yahoo_chain"]
+    yahoo = YahooChainClient()
+    nasdaq = NasdaqChainClient()
+    yahoo_enabled = any(s.name == "yahoo_chain" and s.enabled for s in CHAIN_SOURCES)
+
+    def get_news(now: dt.datetime) -> list[NewsItem]:
+        items, _ = fetch_news(fetcher, now=now)
+        return items
+
+    latest: dict[str, ChainSnapshot | None] = {"chain": None}
+    bars_client = YahooBarClient()
+    daily_client = StockAnalysisBarClient()
+    bars_allowed = yahoo_allowed()
+    if not bars_allowed:
+        log.info("five-minute bars are off: Yahoo prohibits automated "
+                 "access. MACD, RSI and the chart read are unavailable. "
+                 "Set TBOT_ALLOW_YAHOO=true to override.")
+    bar_cache: dict[str, object] = {"series": None, "at": None,
+                                    "daily": [], "daily_at": None}
+
+    def get_regime():
+        """Read the 5-minute chart, refreshed at most every few minutes.
+
+        Bars are fetched on their own cadence rather than every cycle: a
+        5-minute bar cannot change more often than every five minutes, and
+        Yahoo rate-limits quickly.
+        """
+        now_ = dt.datetime.now(dt.UTC)
+        # Five-minute bars are only fetched when the operator has accepted the
+        # Yahoo terms risk. Yahoo's API host publishes a blanket
+        # "User-agent: * / Disallow: /", verified 2026-09-04, and no other free
+        # source of five-minute TSLA bars was found that does not need an API
+        # key. With this off, MACD, RSI and the regime read are simply absent —
+        # which degrades the chart factor to neutral rather than to a guess.
+        last = bar_cache["at"]
+        if bars_allowed and (last is None or (now_ - last).total_seconds() > 180):
+            series = bars_client.fetch(config["symbol"], interval="5m")
+            if series is not None:
+                bar_cache["series"] = series
+                bar_cache["at"] = now_
+        # Daily closes for the realised-volatility baseline. Refreshed far less
+        # often than the intraday bars: a daily series changes once a day.
+        last_d = bar_cache["daily_at"]
+        if last_d is None or (now_ - last_d).total_seconds() > 3600:
+            # Daily closes come from stockanalysis.com rather than Yahoo: its
+            # robots.txt permits the /api/ path, whereas Yahoo's host is a
+            # blanket disallow. Ten years of daily bars with volume, keyless.
+            closes = daily_client.closes(config["symbol"])
+            if closes:
+                bar_cache["daily"] = closes
+                bar_cache["daily_at"] = now_
+        if dashboard is not None:
+            dashboard.daily_closes = bar_cache["daily"]
+
+        series = bar_cache["series"]
+        return read_regime(series) if series is not None else None
+
+    def get_marks() -> dict[str, float]:
+        """Current mid for every contract in the latest snapshot.
+
+        Without this the bot holds positions it cannot price and freezes, which
+        is the correct response to missing marks but the wrong outcome when the
+        marks are sitting in the snapshot it just fetched.
+        """
+        snap = latest.get("chain")
+        if snap is None:
+            return {}
+        return {q.occ_symbol: q.mid for q in snap.quotes if q.mid is not None}
+
+    def _cboe(now: dt.datetime) -> ChainSnapshot | None:
+        for spec in enabled_chain:
+            snap = fetch_chain(fetcher, spec, now=now)
+            if snap is not None:
+                return snap
+        return None
+
+    def _yahoo(now: dt.datetime) -> ChainSnapshot | None:
+        return yahoo.fetch(config["symbol"], now=now) if yahoo_enabled else None
+
+    def _nasdaq(now: dt.datetime) -> ChainSnapshot | None:
+        """A third, independent chain. Greeks solved locally, not vendor-supplied.
+
+        Added 2026-09-04 after Yahoo began returning 429 on every request, which
+        left Cboe as the only working chain source — a single point of failure
+        for the data every trade is priced from.
+
+        Cross-validated against Cboe the same minute over 2,348 shared contracts:
+        median mid-price difference **$0.000** (p90 $0.05), and locally-solved
+        implied volatility within **0.3 percentage points** of Cboe's vendor
+        figure on 1,933 contracts five or more days out. So this is a real
+        alternative rather than a worse one, and it publishes a fresher
+        timestamp: 38 seconds against Cboe's fifteen-minute delay.
+        """
+        # Nasdaq publishes no underlying price with the chain, so the spot from
+        # the previous cycle's snapshot is used. On the very first cycle there
+        # is none and this source is simply unavailable — Cboe answers, and a
+        # guessed spot would mis-solve every implied volatility in the chain.
+        prior = latest.get("chain")
+        spot = prior.spot if prior else None
+        if not spot:
+            return None
+        return nasdaq.fetch(config["symbol"], spot=spot,
+                            asof=market_date(now), ingest_ts=now)
+
+    # Ordered by expected quality, but the router measures rather than trusts
+    # the order: a source that answers is not a source that is usable.
+    chain_router = ChainRouter(fetchers=[("cboe_delayed", _cboe),
+                                         ("nasdaq_chain", _nasdaq),
+                                         ("yahoo_chain", _yahoo)])
+
+    def get_chain(now: dt.datetime) -> ChainSnapshot | None:
+        """Best available source this cycle. Sources are never blended."""
+        selection = chain_router.fetch(now)
+        for attempt in selection.attempts:
+            health = registry.sources.get(attempt.name)
+            if health is None:
+                continue
+            if attempt.ok:
+                health.record_success(now, content_ts=now)
+            else:
+                health.record_failure(now, attempt.error)
+        if selection.snapshot is not None:
+            latest["chain"] = selection.snapshot
+        return selection.snapshot
+
+    dashboard = DashboardState(
+        config=config, portfolio=None, registry=registry, snapshot=None,
+        precedent=PrecedentBook(),
+    )
+    dashboard.regime_reader = get_regime
+    dashboard.chain_router = chain_router
+
+    engine = Engine(
+        ladder=CapabilityLadder(registry),
+        portfolio=Portfolio(starting_cash=float(config["capital"])),
+        broker=broker or SimulatedBroker(),
+        config=config,
+        fetch_news=get_news,
+        fetch_chain=get_chain,
+        propose=_make_proposer(config, dashboard),
+        marks=get_marks,
+        dry_run=bool(config["dry_run"]),
+    )
+    dashboard.portfolio = engine.portfolio
+    ckpt = Checkpoint(Path(config["sqlite_path"]).with_name("checkpoint.json"))
+    learning = LearningLoop(
+        path=Path(config["sqlite_path"]).with_name("lessons.json"))
+    restored = learning.load()
+    if restored:
+        log.info("restored %d prior lessons across %d event classes",
+                 restored, len(learning.precedent.classes()))
+    dashboard.precedent = learning.precedent
+
+    return Application(
+        checkpoint=ckpt, learning=learning, conn=conn, config=config, engine=engine, fetcher=fetcher,
+                       registry=registry, dashboard=dashboard,
+                       _closers=[yahoo.close, bars_client.close])
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="tbot", description="TSLA options paper-trading bot")
+    parser.add_argument("--once", action="store_true", help="run a single cycle and exit")
+    parser.add_argument("--cycles", type=int, default=None, help="stop after N cycles")
+    parser.add_argument("--status", action="store_true",
+                        help="print configuration and source health, then exit")
+    parser.add_argument("--serve", action="store_true",
+                        help="run the bot and serve the command centre")
+    parser.add_argument("--port", type=int, default=8787)
+    parser.add_argument("--install-service", action="store_true",
+                        help="start automatically at login and after a crash")
+    parser.add_argument("--uninstall-service", action="store_true")
+    parser.add_argument("--service-status", action="store_true")
+    args = parser.parse_args(argv)
+
+    if args.install_service or args.uninstall_service or args.service_status:
+        from tbot.ops import service
+
+        if args.service_status:
+            st = service.status()
+            print("auto-restart service")
+            for k, v in st.items():
+                print(f"  {k:<12} {v}")
+            if not st.get("installed"):
+                print("\n  install with: tbot --install-service")
+            return 0
+        if args.uninstall_service:
+            print("removed" if service.uninstall() else "not installed")
+            return 0
+        # launchd does not read a shell profile, so anything the bot needs
+        # must travel in the job definition itself.
+        path = service.install(port=args.port, env={
+            k: v for k, v in os.environ.items()
+            if k.startswith("TBOT_") or k.startswith("ALPACA_")
+            or k.startswith("OPENROUTER_") or k.startswith("SUPABASE_")
+        })
+        print(f"installed {path}")
+        print("  starts at login, restarts after any crash, throttled to 30s")
+        return 0
+
+    app = build()
+    try:
+        if args.status:
+            _print_status(app)
+            return 0
+        if args.once:
+            app.run_once()
+            return 0
+        if args.serve:
+            _serve(app, port=args.port, max_cycles=args.cycles)
+            return 0
+        app.run(max_cycles=args.cycles)
+        return 0
+    finally:
+        app.close()
+
+
+def _serve(app: Application, *, port: int, max_cycles: int | None) -> None:
+    """Run the trading loop and the dashboard together.
+
+    The loop runs in a background thread and the web server in the foreground.
+    They share only the dashboard state, and the server can never call into the
+    engine, so a stalled request cannot delay a cycle.
+    """
+    import uvicorn
+
+    from tbot.web.api import create_app
+
+    def on_restart(record: Restart) -> None:
+        # Restarting is only safe because the engine reconciles with the venue
+        # before its first decision. Clearing the flag forces that to happen
+        # again, so a crash between placing an order and recording it cannot
+        # become a second position. A duplicate costs money; being down does not.
+        app.engine.reconciled = False
+        app.restarts.append(record)
+        if app.dashboard is not None:
+            app.dashboard.restarts = app.restarts
+        log.warning("recovered: %s", record.describe())
+
+    supervisor = Supervisor(
+        run=lambda: app.run(max_cycles=max_cycles),
+        watchdog=app.watchdog,
+        on_restart=on_restart,
+    )
+    app.supervisor = supervisor
+    if app.dashboard is not None:
+        app.dashboard.watchdog = app.watchdog
+    prior = app.resume()
+    if prior:
+        log.info("resuming after a previous run: %d cycles, %d restarts",
+                 prior.get("cycles", 0), prior.get("restarts", 0))
+
+    worker = threading.Thread(
+        target=supervisor.supervise, daemon=True, name="tbot-loop",
+    )
+    worker.start()
+
+    # The watchdog observes from outside the loop, which is the only place a
+    # stall is visible. A stuck cycle raises nothing, so without this the
+    # process would sit there looking healthy and trading nothing.
+    def watch() -> None:
+        while not app._stop:
+            time.sleep(30.0)
+            if app.watchdog.expired():
+                log.error("loop stalled for %.0fs; forcing a restart",
+                          app.watchdog.idle_s)
+                app.watchdog.beat()          # so it fires once, not every 30s
+                app.request_stop_loop()
+
+    threading.Thread(target=watch, daemon=True, name="tbot-watchdog").start()
+    log.info("command centre on http://127.0.0.1:%d", port)
+    uvicorn.run(create_app(app.dashboard), host="127.0.0.1", port=port,
+                log_level="warning")
+
+
+def _print_status(app: Application) -> None:
+    cfg = app.config
+    now = dt.datetime.now(dt.UTC)
+    session = session_for(now.astimezone(ET).date())
+    print("Trading-Bot status")
+    print(f"  symbol            {cfg['symbol']}")
+    print(f"  capital           ${cfg['capital']:,.0f} ({cfg['account_type']})")
+    print(f"  dry run           {cfg['dry_run']}")
+    print(f"  max position      {cfg['max_position_fraction']:.0%}")
+    print(f"  liquidity gate    premium >= ${cfg['min_premium']:.2f}, "
+          f"spread <= {cfg['max_spread_fraction']:.0%}, OI >= {cfg['min_open_interest']}")
+    print(f"  profit target     >= {cfg['target_friction_multiple']:.0f}x friction")
+    print(f"  friction budget   {cfg['daily_friction_budget_fraction']:.1%} of capital "
+          f"(${cfg['capital'] * cfg['daily_friction_budget_fraction']:,.0f}/day)")
+    print(f"  storage           {cfg['sqlite_path']}")
+    if session:
+        print(f"  session today     {session.open:%H:%M}-{session.close:%H:%M} ET"
+              f"{' (early close)' if session.is_early_close else ''}")
+    else:
+        print("  session today     market closed")
+    print("\nSources")
+    for spec in NEWS_SOURCES + CHAIN_SOURCES:
+        state = "enabled " if spec.enabled else "disabled"
+        note = f"  {spec.note}" if spec.note else ""
+        print(f"  {state} {spec.name:<16}{note}")
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

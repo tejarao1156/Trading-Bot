@@ -1,0 +1,253 @@
+"""Source health and the capability ladder.
+
+This is the machinery behind the requirement that **no single failure stops the
+system**. Rather than a scatter of try/except blocks, every source reports a
+health record, and the ladder derives one declared operating level from all of
+them.
+
+Two properties matter more than the details:
+
+* **A feed returning HTTP 200 with week-old content is dead** (EC-25). Health is
+  measured by content freshness against the feed's own expected cadence, never by
+  status code. This was observed live: two feeds returned valid XML whose newest
+  item was over a year old.
+* **Downgrades are immediate, upgrades are not.** A flapping feed must not
+  oscillate the system into and out of trading, so recovery requires the
+  condition to hold for consecutive observations.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+from dataclasses import dataclass, field
+from enum import StrEnum
+
+__all__ = [
+    "CapabilityLadder",
+    "CircuitBreaker",
+    "Level",
+    "SourceHealth",
+    "SourceRegistry",
+    "Status",
+]
+
+
+class Status(StrEnum):
+    HEALTHY = "healthy"
+    DEGRADED = "degraded"
+    DEAD = "dead"
+
+
+class Level(StrEnum):
+    """Declared operating mode. Computed, never asserted by hand."""
+
+    L4_FULL = "L4"        # everything live: normal size
+    L3_REDUCED = "L3"     # a non-critical source down: trade, smaller, lower ceiling
+    L2_DEFENSIVE = "L2"   # chain or underlying degraded: manage and exit only
+    L1_FROZEN = "L1"      # an open position cannot be priced: no orders at all
+    L0_HALTED = "L0"      # market closed, or the kill switch fired
+
+    @property
+    def may_open(self) -> bool:
+        return self in (Level.L4_FULL, Level.L3_REDUCED)
+
+    @property
+    def may_close(self) -> bool:
+        return self in (Level.L4_FULL, Level.L3_REDUCED, Level.L2_DEFENSIVE)
+
+    @property
+    def size_multiplier(self) -> float:
+        """Position sizing is halved in a degraded state rather than unchanged."""
+        return 1.0 if self is Level.L4_FULL else (0.5 if self is Level.L3_REDUCED else 0.0)
+
+    @property
+    def confidence_ceiling(self) -> float:
+        """A degraded system cannot reach high confidence, so it trades less."""
+        return {Level.L4_FULL: 1.0, Level.L3_REDUCED: 0.75}.get(self, 0.0)
+
+
+@dataclass
+class SourceHealth:
+    """One source's live state."""
+
+    name: str
+    critical: bool = False
+    expected_gap_s: float = 300.0
+    sparse: bool = False
+    """Content age is not a health signal for this source.
+
+    Regulatory filings arrive a few times a quarter, so a six-week gap is normal
+    and says nothing about whether the feed works. For these, health is decided
+    by whether the request succeeded. Measured: Tesla's median gap between 8-K
+    filings is 21 days, and the longest observed was 71.
+    """
+    last_success: dt.datetime | None = None
+    last_failure: dt.datetime | None = None
+    last_content_ts: dt.datetime | None = None
+    consecutive_failures: int = 0
+    attempts_1h: int = 0
+    errors_1h: int = 0
+    detail: str = ""
+
+    def record_success(self, now: dt.datetime, content_ts: dt.datetime | None = None) -> None:
+        self.last_success = now
+        self.consecutive_failures = 0
+        self.attempts_1h += 1
+        if content_ts is not None:
+            self.last_content_ts = content_ts
+
+    def record_failure(self, now: dt.datetime, detail: str = "") -> None:
+        self.last_failure = now
+        self.consecutive_failures += 1
+        self.attempts_1h += 1
+        self.errors_1h += 1
+        self.detail = detail
+
+    def staleness_s(self, now: dt.datetime) -> float | None:
+        if self.last_content_ts is None:
+            return None
+        return (now - self.last_content_ts).total_seconds()
+
+    def status(self, now: dt.datetime, *, stale_multiple: float = 5.0,
+               error_rate_limit: float = 0.20) -> Status:
+        """Health from content freshness and error rate, never from a status code."""
+        if self.last_success is None and self.consecutive_failures > 0:
+            return Status.DEAD
+        if self.consecutive_failures >= 3:
+            return Status.DEAD
+
+        if not self.sparse:
+            stale = self.staleness_s(now)
+            if stale is not None and stale > self.expected_gap_s * stale_multiple:
+                # HTTP 200 with old content is the failure mode that looks healthy.
+                return Status.DEAD
+            if stale is not None and stale > self.expected_gap_s * 2:
+                return Status.DEGRADED
+
+        if self.attempts_1h >= 5 and (self.errors_1h / self.attempts_1h) > error_rate_limit:
+            return Status.DEGRADED
+        if self.consecutive_failures > 0:
+            return Status.DEGRADED
+        return Status.HEALTHY
+
+
+class CircuitBreaker:
+    """Per-host breaker so one bad source cannot consume the cycle budget."""
+
+    def __init__(self, threshold: int = 3, cooldown_s: float = 900.0):
+        self.threshold = threshold
+        self.cooldown_s = cooldown_s
+        self._opened_at: dict[str, dt.datetime] = {}
+        self._failures: dict[str, int] = {}
+
+    def record_failure(self, host: str, now: dt.datetime) -> None:
+        self._failures[host] = self._failures.get(host, 0) + 1
+        if self._failures[host] >= self.threshold:
+            self._opened_at[host] = now
+
+    def record_success(self, host: str) -> None:
+        self._failures.pop(host, None)
+        self._opened_at.pop(host, None)
+
+    def is_open(self, host: str, now: dt.datetime) -> bool:
+        opened = self._opened_at.get(host)
+        if opened is None:
+            return False
+        if (now - opened).total_seconds() >= self.cooldown_s:
+            # Probe again rather than staying open forever.
+            self._opened_at.pop(host, None)
+            self._failures[host] = self.threshold - 1
+            return False
+        return True
+
+
+@dataclass
+class SourceRegistry:
+    sources: dict[str, SourceHealth] = field(default_factory=dict)
+
+    def register(self, name: str, *, critical: bool = False,
+                 expected_gap_s: float = 300.0, sparse: bool = False) -> SourceHealth:
+        h = SourceHealth(name=name, critical=critical,
+                         expected_gap_s=expected_gap_s, sparse=sparse)
+        self.sources[name] = h
+        return h
+
+    def get(self, name: str) -> SourceHealth:
+        return self.sources[name]
+
+    def statuses(self, now: dt.datetime) -> dict[str, Status]:
+        return {n: h.status(now) for n, h in self.sources.items()}
+
+    def dead(self, now: dt.datetime) -> list[str]:
+        return [n for n, s in self.statuses(now).items() if s is Status.DEAD]
+
+    def critical_dead(self, now: dt.datetime) -> list[str]:
+        return [n for n in self.dead(now) if self.sources[n].critical]
+
+
+class CapabilityLadder:
+    """Derives one declared level from source health, positions and the session."""
+
+    def __init__(self, registry: SourceRegistry, *, upgrade_confirmations: int = 2):
+        self.registry = registry
+        self.upgrade_confirmations = upgrade_confirmations
+        self._level = Level.L0_HALTED
+        self._pending: Level | None = None
+        self._pending_count = 0
+        self.history: list[tuple[dt.datetime, Level, str]] = []
+
+    @property
+    def level(self) -> Level:
+        return self._level
+
+    def _target(self, now: dt.datetime, *, market_open: bool,
+                kill_switch: bool, has_unpriceable_position: bool) -> tuple[Level, str]:
+        if kill_switch:
+            return Level.L0_HALTED, "kill switch engaged"
+        if not market_open:
+            return Level.L0_HALTED, "market closed"
+        if has_unpriceable_position:
+            return Level.L1_FROZEN, "an open position cannot be priced"
+
+        critical_dead = self.registry.critical_dead(now)
+        if critical_dead:
+            return Level.L2_DEFENSIVE, f"critical source down: {', '.join(sorted(critical_dead))}"
+
+        statuses = self.registry.statuses(now)
+        impaired = sorted(n for n, s in statuses.items() if s is not Status.HEALTHY)
+        if impaired:
+            return Level.L3_REDUCED, f"impaired: {', '.join(impaired)}"
+        return Level.L4_FULL, "all sources healthy"
+
+    def evaluate(self, now: dt.datetime, *, market_open: bool = True,
+                 kill_switch: bool = False,
+                 has_unpriceable_position: bool = False) -> Level:
+        """Recompute the level.
+
+        A downgrade applies at once. An upgrade must be confirmed on consecutive
+        evaluations, so a flapping feed cannot oscillate the bot into trading.
+        """
+        target, reason = self._target(
+            now, market_open=market_open, kill_switch=kill_switch,
+            has_unpriceable_position=has_unpriceable_position,
+        )
+        order = [Level.L0_HALTED, Level.L1_FROZEN, Level.L2_DEFENSIVE,
+                 Level.L3_REDUCED, Level.L4_FULL]
+        if order.index(target) <= order.index(self._level):
+            if target is not self._level:
+                self._set(now, target, reason)
+            self._pending, self._pending_count = None, 0
+            return self._level
+
+        if self._pending is target:
+            self._pending_count += 1
+        else:
+            self._pending, self._pending_count = target, 1
+        if self._pending_count >= self.upgrade_confirmations:
+            self._set(now, target, f"{reason} (confirmed {self._pending_count}x)")
+            self._pending, self._pending_count = None, 0
+        return self._level
+
+    def _set(self, now: dt.datetime, level: Level, reason: str) -> None:
+        self._level = level
+        self.history.append((now, level, reason))

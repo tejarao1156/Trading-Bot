@@ -1,0 +1,182 @@
+"""Outcome-grounded reflection.
+
+The pattern is taken from TradingAgents and kept for the same reason: a
+reflection written at decision time records intentions, and intentions are not
+evidence. A reflection is only written once the trade's outcome is fully known.
+
+Three properties, each preventing a specific way learning goes wrong:
+
+* **Deferred.** A decision is stored pending with no model call. It resolves only
+  after the holding window has completely elapsed.
+* **Point-in-time gated.** Every lesson carries the date it resolved, and a
+  backtest may only read lessons resolved on or before the bar it is simulating.
+  Without this, memory leaks the future into every backtest.
+* **Impairment-aware.** Trades made while the system was degraded are excluded,
+  so an outage is never mistaken for a market condition.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+from dataclasses import dataclass, field
+
+__all__ = ["Outcome", "PendingDecision", "Reflection", "ReflectionLog"]
+
+
+@dataclass(frozen=True, slots=True)
+class Outcome:
+    """What actually happened, measured rather than described."""
+
+    realised_pnl: float
+    friction: float
+    fees: float
+    holding_s: float
+    benchmark_move: float = 0.0     # underlying move over the same window
+
+    @property
+    def gross_pnl(self) -> float:
+        return self.realised_pnl + self.friction + self.fees
+
+    @property
+    def was_right_directionally(self) -> bool:
+        """Whether the view was correct before costs.
+
+        Kept separate from profitability on purpose: a correct call that lost to
+        friction is a different lesson from a wrong call.
+        """
+        return self.gross_pnl > 0
+
+    @property
+    def cost_share(self) -> float | None:
+        if self.gross_pnl == 0:
+            return None
+        return (self.friction + self.fees) / abs(self.gross_pnl)
+
+
+@dataclass(frozen=True, slots=True)
+class PendingDecision:
+    """A decision awaiting its outcome. No model call is made to create one."""
+
+    decision_id: str
+    made_at: dt.datetime
+    direction: str
+    confidence: float
+    event_class: str
+    sources: tuple[str, ...]
+    occ_symbol: str
+    capability_level: str
+    resolve_after: dt.datetime
+
+    def is_resolvable(self, now: dt.datetime) -> bool:
+        return now >= self.resolve_after
+
+
+@dataclass(frozen=True, slots=True)
+class Reflection:
+    """A resolved lesson."""
+
+    decision_id: str
+    resolved_at: dt.datetime
+    direction: str
+    event_class: str
+    sources: tuple[str, ...]
+    outcome: Outcome
+    lesson: str
+    impaired: bool = False
+
+    @property
+    def usable_for_learning(self) -> bool:
+        """Trades made while the system was degraded teach nothing about markets."""
+        return not self.impaired
+
+
+@dataclass
+class ReflectionLog:
+    """Pending decisions in, resolved lessons out."""
+
+    pending: dict[str, PendingDecision] = field(default_factory=dict)
+    resolved: list[Reflection] = field(default_factory=list)
+
+    def store(self, decision: PendingDecision) -> bool:
+        """Record a decision. Idempotent on its id."""
+        if decision.decision_id in self.pending:
+            return False
+        self.pending[decision.decision_id] = decision
+        return True
+
+    def resolvable(self, now: dt.datetime) -> list[PendingDecision]:
+        """Decisions whose holding window has fully elapsed.
+
+        A partially elapsed window is never settled: judging a trade early is
+        how a lucky first hour becomes a permanent lesson.
+        """
+        return [d for d in self.pending.values() if d.is_resolvable(now)]
+
+    def resolve(self, decision_id: str, outcome: Outcome, now: dt.datetime,
+                lesson: str = "") -> Reflection | None:
+        decision = self.pending.pop(decision_id, None)
+        if decision is None:
+            return None
+        if not decision.is_resolvable(now):
+            self.pending[decision_id] = decision
+            return None
+        reflection = Reflection(
+            decision_id=decision_id,
+            resolved_at=now,
+            direction=decision.direction,
+            event_class=decision.event_class,
+            sources=decision.sources,
+            outcome=outcome,
+            lesson=lesson or self._describe(decision, outcome),
+            impaired=decision.capability_level not in ("L4", "L3"),
+        )
+        self.resolved.append(reflection)
+        return reflection
+
+    @staticmethod
+    def _describe(decision: PendingDecision, outcome: Outcome) -> str:
+        """A factual summary, written by code rather than by a model.
+
+        A model may add colour later; the record itself must be measurement.
+        """
+        verdict = "right" if outcome.was_right_directionally else "wrong"
+        cost = outcome.cost_share
+        cost_note = (
+            f", costs took {cost:.0%} of the gross move" if cost is not None else ""
+        )
+        return (
+            f"{decision.event_class} {decision.direction} at confidence "
+            f"{decision.confidence:.2f} was directionally {verdict}; "
+            f"net ${outcome.realised_pnl:+.0f}{cost_note}"
+        )
+
+    # -------------------------------------------------------- point in time
+    def lessons_asof(self, asof: dt.date, *, limit: int = 5,
+                     include_impaired: bool = False) -> list[Reflection]:
+        """Lessons that had resolved by ``asof``.
+
+        This is what stops memory leaking the future into a backtest. A lesson
+        resolved on the 10th is invisible to a simulation of the 9th.
+        """
+        usable = [
+            r for r in self.resolved
+            if r.resolved_at.date() <= asof
+            and (include_impaired or r.usable_for_learning)
+        ]
+        usable.sort(key=lambda r: r.resolved_at, reverse=True)
+        return usable[:limit]
+
+    def hit_rate(self, *, event_class: str | None = None,
+                 min_sample: int = 30) -> tuple[float | None, int]:
+        """Directional hit rate for a class, or ``None`` below the sample floor.
+
+        Refusing to answer is the point. A hit rate from six trades is noise, and
+        publishing it invites it to be quoted later as though it were a finding.
+        """
+        pool = [r for r in self.resolved if r.usable_for_learning]
+        if event_class is not None:
+            pool = [r for r in pool if r.event_class == event_class]
+        if len(pool) < min_sample:
+            return None, len(pool)
+        wins = sum(1 for r in pool if r.outcome.was_right_directionally)
+        return wins / len(pool), len(pool)

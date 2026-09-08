@@ -1,0 +1,216 @@
+"""The dashboard API: read-only, and honest about staleness."""
+import datetime as dt
+
+import pytest
+from fastapi.testclient import TestClient
+
+from tbot.engine import CycleResult
+from tbot.market_calendar import ET
+from tbot.ops.health import Level, SourceRegistry
+from tbot.risk.portfolio import Portfolio
+from tbot.web.api import DashboardState, create_app
+
+NOW = dt.datetime(2026, 9, 4, 11, 0, tzinfo=ET)
+
+
+@pytest.fixture()
+def state(snapshot):
+    reg = SourceRegistry()
+    reg.register("yahoo_chain", critical=True, expected_gap_s=900)
+    reg.register("sec_edgar", expected_gap_s=1_840_000, sparse=True)
+    reg.get("yahoo_chain").record_success(dt.datetime.now(dt.UTC),
+                                          content_ts=dt.datetime.now(dt.UTC))
+    st = DashboardState(
+        config={"symbol": "TSLA", "capital": 5000.0, "dry_run": True,
+                "daily_friction_budget_fraction": 0.025,
+                "max_chain_staleness_s": 1200},
+        portfolio=Portfolio(starting_cash=5000.0),
+        registry=reg,
+        snapshot=snapshot,
+    )
+    return st
+
+
+@pytest.fixture()
+def client(state):
+    return TestClient(create_app(state))
+
+
+def cycle(**kw) -> CycleResult:
+    base = dict(at=NOW, level=Level.L4_FULL, market_open=True,
+                news_items=30, clusters=12, candidates=3)
+    base.update(kw)
+    return CycleResult(**base)
+
+
+# ------------------------------------------------------------- read-only
+def test_the_api_exposes_no_write_endpoints(client):
+    """An interface that can act on the bot bypasses the risk engine."""
+    app = client.app
+    for route in app.routes:
+        methods = getattr(route, "methods", set()) or set()
+        assert not (methods & {"POST", "PUT", "PATCH", "DELETE"}), route.path
+
+
+# --------------------------------------------------------------- liveness
+def test_a_bot_that_has_never_run_is_reported_not_live(client):
+    """A dashboard that looks fine while the bot is dead is worse than one that
+    is obviously broken."""
+    body = client.get("/api/status").json()
+    assert body["live"] is False
+    assert body["cycles"] == 0
+
+
+def test_a_recent_cycle_makes_it_live(client, state):
+    state.record_cycle(cycle())
+    assert client.get("/api/status").json()["live"] is True
+
+
+def test_an_old_heartbeat_is_reported_dead(client, state):
+    state.record_cycle(cycle())
+    state.last_heartbeat = dt.datetime.now(dt.UTC) - dt.timedelta(minutes=30)
+    body = client.get("/api/status").json()
+    assert body["live"] is False
+    assert body["heartbeat_age_s"] > 600
+
+
+# ---------------------------------------------------------------- account
+def test_account_reports_nothing_when_there_is_no_portfolio(snapshot):
+    c = TestClient(create_app(DashboardState()))
+    assert c.get("/api/account").json()["available"] is False
+
+
+def test_account_reports_the_friction_budget(client):
+    body = client.get("/api/account").json()
+    assert body["friction_budget"] == pytest.approx(125.0)
+    assert body["equity"] == pytest.approx(5000.0)
+
+
+def test_unpriceable_positions_are_surfaced(client, state):
+    from tbot.broker.base import Fill
+
+    state.portfolio.apply_fill(Fill(
+        occ_symbol="TSLA260918C00380000", quantity=1, price=5.0, fees=0.1,
+        filled_at=NOW, spread_at_fill=0.15))
+    body = client.get("/api/account").json()
+    assert body["unpriceable"] == ["TSLA260918C00380000"]
+
+
+def test_positions_show_an_unpriced_mark_as_null(client, state):
+    from tbot.broker.base import Fill
+
+    state.portfolio.apply_fill(Fill(
+        occ_symbol="TSLA260918C00380000", quantity=1, price=5.0, fees=0.1,
+        filled_at=NOW, spread_at_fill=0.15))
+    rows = client.get("/api/positions").json()
+    assert rows[0]["mark"] is None
+    assert rows[0]["unrealised"] is None
+
+
+# ----------------------------------------------------------------- market
+def test_market_reproduces_the_recorded_figures(client):
+    body = client.get("/api/market").json()
+    assert body["available"] is True
+    assert body["gex"]["net"] / 1e6 == pytest.approx(724.4, abs=0.1)
+    assert body["gex"]["call_wall"] == 400.0
+    assert body["gex"]["put_wall"] == 350.0
+
+
+def test_market_flags_a_stale_snapshot(client, state):
+    import dataclasses
+
+    old = dataclasses.replace(
+        state.snapshot,
+        ingest_ts=state.snapshot.snapshot_ts + dt.timedelta(hours=2))
+    state.snapshot = old
+    assert client.get("/api/market").json()["stale"] is True
+
+
+def test_market_reports_unavailable_without_a_snapshot():
+    c = TestClient(create_app(DashboardState(config={})))
+    assert c.get("/api/market").json()["available"] is False
+
+
+def test_flow_rows_are_returned(client):
+    body = client.get("/api/market").json()
+    assert body["flow"]["top"]
+    assert body["flow"]["put_call_ratio"] == pytest.approx(0.27, abs=0.01)
+
+
+# ----------------------------------------------------------------- health
+def test_health_reports_every_source_with_its_age(client):
+    rows = client.get("/api/health").json()
+    names = {r["source"] for r in rows}
+    assert {"yahoo_chain", "sec_edgar"} <= names
+    sec = next(r for r in rows if r["source"] == "sec_edgar")
+    assert sec["sparse"] is True
+
+
+# ----------------------------------------------------------------- cycles
+def test_cycles_are_returned_newest_first(client, state):
+    for i in range(3):
+        state.record_cycle(cycle(at=NOW + dt.timedelta(minutes=i)))
+    rows = client.get("/api/cycles").json()
+    assert rows[0]["at"] > rows[-1]["at"]
+
+
+def test_rejections_are_aggregated(client, state):
+    from tbot.risk.rules import RiskDecision, Verdict
+
+    d = RiskDecision(allowed=False, verdicts=[Verdict.fail("R7", "budget")])
+    state.record_cycle(cycle(decisions=[d, d]))
+    assert client.get("/api/rejections").json()["R7"] == 2
+
+
+def test_the_cycle_log_is_capped(client, state):
+    for i in range(300):
+        state.record_cycle(cycle(at=NOW + dt.timedelta(seconds=i)))
+    assert len(state.cycles) <= 200
+
+
+def test_the_index_page_is_served(client):
+    r = client.get("/")
+    assert r.status_code == 200
+    assert "Trading-Bot" in r.text
+    assert "cannot place, cancel or modify" in r.text
+
+
+# ------------------------------------------------ startup is not death
+def test_a_bot_that_has_not_finished_its_first_cycle_reads_as_starting():
+    """"Bot not running" appeared during an ordinary startup.
+
+    The first cycle is the slow one — every feed is fetched cold — and it is
+    exactly when the operator is most likely to be looking. Reporting a healthy
+    startup as a dead bot trains them to ignore the indicator.
+    """
+    from tbot.ops.supervisor import Watchdog
+    from tbot.web.api import DashboardState
+
+    state = DashboardState(watchdog=Watchdog())
+    assert state.last_heartbeat is None
+    assert state.run_state == "starting"
+    assert not state.is_live
+
+
+def test_a_bot_that_has_beaten_and_then_stopped_reads_as_stale():
+    import datetime as _dt
+
+    from tbot.ops.supervisor import Watchdog
+    from tbot.web.api import DashboardState
+
+    wd = Watchdog()
+    wd.beat()
+    state = DashboardState(watchdog=wd)
+    state.last_heartbeat = _dt.datetime.now(_dt.UTC) - _dt.timedelta(hours=1)
+    assert state.run_state == "stale"
+
+
+def test_a_beating_bot_reads_as_live():
+    import datetime as _dt
+
+    from tbot.web.api import DashboardState
+
+    state = DashboardState()
+    state.last_heartbeat = _dt.datetime.now(_dt.UTC)
+    assert state.run_state == "live"
+    assert state.is_live

@@ -1,0 +1,338 @@
+"""The decision cycle, and the chaos tests that prove nothing stops it.
+
+Every collaborator is injected, so each can be made to fail in turn.
+"""
+import datetime as dt
+
+import pytest
+
+from tbot.broker.simulator import SimulatedBroker
+from tbot.config import load_config
+from tbot.engine import Engine
+from tbot.market_calendar import ET
+from tbot.ops.health import CapabilityLadder, Level, SourceRegistry
+from tbot.risk.order import Leg, OrderIntent, Side
+from tbot.risk.portfolio import Portfolio
+from tests.test_risk_rules import quote
+
+OPEN = dt.datetime(2026, 9, 3, 11, 0, tzinfo=ET)
+CLOSED = dt.datetime(2026, 9, 3, 20, 0, tzinfo=ET)
+HOLIDAY = dt.datetime(2026, 7, 3, 11, 0, tzinfo=ET)
+
+
+def boom(*_args, **_kwargs):
+    raise RuntimeError("source exploded")
+
+
+@pytest.fixture()
+def registry():
+    r = SourceRegistry()
+    r.register("chain", critical=True, expected_gap_s=120)
+    r.register("news", expected_gap_s=1080)
+    for n in r.sources:
+        r.get(n).record_success(OPEN.astimezone(dt.UTC), content_ts=OPEN.astimezone(dt.UTC))
+    return r
+
+
+@pytest.fixture()
+def ladder(registry):
+    lad = CapabilityLadder(registry)
+    lad.evaluate(OPEN, market_open=True)
+    lad.evaluate(OPEN, market_open=True)
+    return lad
+
+
+def make_engine(ladder, snapshot, *, propose=None, dry_run=True, **kw):
+    def default_propose(snap, clusters, result):
+        # Under the operator's $150 per-contract cap, with a limit that
+        # actually reaches the market.
+        q = quote(bid=1.38, ask=1.42, last=1.40)
+        return [OrderIntent(
+            legs=[Leg(quote=q, side=Side.BUY)], quantity=1, limit_price=1.42,
+            submitted_at=OPEN, profit_target=q.round_trip_friction() * 10,
+            quote_age_s=60.0, underlying_age_s=5.0,
+        )]
+
+    defaults = dict(
+        ladder=ladder,
+        portfolio=Portfolio(starting_cash=2000.0),
+        broker=SimulatedBroker(clock=OPEN),
+        config=load_config(env={}),
+        fetch_news=lambda now: [],
+        fetch_chain=lambda now: snapshot,
+        propose=propose or default_propose,
+        dry_run=dry_run,
+    )
+    defaults.update(kw)
+    return Engine(**defaults)
+
+
+# ------------------------------------------------------------------ sessions
+def test_a_closed_market_does_not_trade_but_still_ingests(ladder, snapshot):
+    seen = []
+    eng = make_engine(ladder, snapshot, fetch_news=lambda now: seen.append(now) or [])
+    r = eng.tick(CLOSED)
+    assert not r.market_open
+    assert r.level is Level.L0_HALTED
+    assert not r.traded
+    assert seen, "ingest must continue so learning keeps receiving data"
+
+
+def test_a_holiday_halts_trading(ladder, snapshot):
+    r = make_engine(ladder, snapshot).tick(HOLIDAY)
+    assert not r.market_open
+    assert r.level is Level.L0_HALTED
+
+
+def test_an_open_market_reaches_the_proposal_stage(ladder, snapshot):
+    r = make_engine(ladder, snapshot).tick(OPEN)
+    assert r.market_open
+    assert r.candidates == 1
+    assert r.decisions
+
+
+# -------------------------------------------------------------- chaos tests
+def test_a_news_source_exploding_does_not_stop_the_cycle(ladder, snapshot):
+    r = make_engine(ladder, snapshot, fetch_news=boom).tick(OPEN)
+    assert r.errors and "news" in r.errors[0]
+    assert r.candidates == 1, "the cycle continued to the proposal stage"
+
+
+def test_the_chain_exploding_leaves_the_cycle_running(ladder, snapshot):
+    r = make_engine(ladder, snapshot, fetch_chain=boom).tick(OPEN)
+    assert r.errors and "chain" in r.errors[0]
+    assert not r.traded
+    assert r.level is not None, "a level is still declared"
+
+
+def test_a_broken_proposer_does_not_stop_the_cycle(ladder, snapshot):
+    r = make_engine(ladder, snapshot, propose=boom).tick(OPEN)
+    assert r.errors and "propose" in r.errors[0]
+    assert r.candidates == 0
+
+
+def test_broken_marks_do_not_stop_the_cycle(ladder, snapshot):
+    r = make_engine(ladder, snapshot, marks=boom).tick(OPEN)
+    assert any("marks" in e for e in r.errors)
+    assert r.candidates == 1
+
+
+def test_a_failing_reconcile_stops_trading_but_not_the_cycle(ladder, snapshot):
+    class BadBroker(SimulatedBroker):
+        def reconcile(self):
+            raise RuntimeError("venue unreachable")
+
+    r = make_engine(ladder, snapshot, broker=BadBroker(clock=OPEN)).tick(OPEN)
+    assert any("reconcile" in e for e in r.errors)
+    assert not r.traded, "must not trade with unknown venue state"
+
+
+def test_every_collaborator_failing_at_once_still_returns_a_result(ladder, snapshot):
+    """The worst case: nothing works, and the bot still reports its state."""
+    r = make_engine(ladder, snapshot, fetch_news=boom, fetch_chain=boom,
+                    propose=boom, marks=boom).tick(OPEN)
+    assert isinstance(r.summary(), str)
+    assert len(r.errors) >= 3
+
+
+# ------------------------------------------------------------- reconciliation
+def test_reconcile_happens_before_the_first_decision(ladder, snapshot):
+    calls = []
+
+    class Watching(SimulatedBroker):
+        def reconcile(self):
+            calls.append("reconcile")
+            return super().reconcile()
+
+        def submit(self, intent, idempotency_key):
+            calls.append("submit")
+            return super().submit(intent, idempotency_key)
+
+    eng = make_engine(ladder, snapshot, broker=Watching(clock=OPEN), dry_run=False)
+    eng.tick(OPEN)
+    assert calls[0] == "reconcile"
+
+
+def test_reconcile_runs_once_not_every_tick(ladder, snapshot):
+    calls = []
+
+    class Watching(SimulatedBroker):
+        def reconcile(self):
+            calls.append(1)
+            return super().reconcile()
+
+    eng = make_engine(ladder, snapshot, broker=Watching(clock=OPEN))
+    eng.tick(OPEN)
+    eng.tick(OPEN)
+    assert len(calls) == 1
+
+
+# ------------------------------------------------------------------ dry run
+def test_dry_run_evaluates_but_never_submits(ladder, snapshot):
+    eng = make_engine(ladder, snapshot, dry_run=True)
+    r = eng.tick(OPEN)
+    assert r.decisions
+    assert not r.orders, "dry run must not place an order"
+
+
+def test_live_mode_submits_an_allowed_order(ladder, snapshot):
+    eng = make_engine(ladder, snapshot, dry_run=False)
+    r = eng.tick(OPEN)
+    assert r.orders, str([str(d) for d in r.decisions])
+    assert eng.portfolio.positions
+
+
+def test_a_rejected_order_is_recorded_with_its_reason(ladder, snapshot):
+    def bad_propose(snap, clusters, result):
+        q = quote(bid=1.38, ask=1.42, last=1.40)
+        return [OrderIntent(
+            legs=[Leg(quote=q, side=Side.BUY)], quantity=1, limit_price=1.42,
+            submitted_at=OPEN, profit_target=1.0,      # far below 10x friction
+            quote_age_s=60.0, underlying_age_s=5.0,
+        )]
+
+    r = make_engine(ladder, snapshot, propose=bad_propose, dry_run=False).tick(OPEN)
+    assert not r.orders
+    assert "R6" in r.rejections
+
+
+# --------------------------------------------------------------- idempotency
+def test_the_idempotency_key_is_stable_within_a_minute(ladder, snapshot):
+    eng = make_engine(ladder, snapshot)
+    q = quote()
+    intent = OrderIntent(legs=[Leg(quote=q, side=Side.BUY)], quantity=1,
+                         limit_price=1.42, submitted_at=OPEN, profit_target=1000.0)
+    a = eng._idempotency_key(intent, OPEN)
+    b = eng._idempotency_key(intent, OPEN + dt.timedelta(seconds=30))
+    assert a == b, "a retry inside the minute must reuse the key"
+
+
+def test_the_idempotency_key_changes_across_minutes(ladder, snapshot):
+    eng = make_engine(ladder, snapshot)
+    q = quote()
+    intent = OrderIntent(legs=[Leg(quote=q, side=Side.BUY)], quantity=1,
+                         limit_price=1.42, submitted_at=OPEN, profit_target=1000.0)
+    assert eng._idempotency_key(intent, OPEN) != eng._idempotency_key(
+        intent, OPEN + dt.timedelta(minutes=1))
+
+
+def test_two_ticks_in_the_same_minute_do_not_double_position(ladder, snapshot):
+    """The cycle-level guarantee against duplicates."""
+    eng = make_engine(ladder, snapshot, dry_run=False)
+    eng.tick(OPEN)
+    eng.tick(OPEN)
+    total = sum(abs(p.quantity) for p in eng.portfolio.positions.values())
+    assert total == 1
+
+
+# ---------------------------------------------------------------- reporting
+def test_the_summary_is_readable_in_every_state(ladder, snapshot):
+    eng = make_engine(ladder, snapshot)
+    assert "market closed" in eng.tick(CLOSED).summary()
+    assert "L" in eng.tick(OPEN).summary()
+
+
+def test_a_cycle_records_its_elapsed_time(ladder, snapshot):
+    r = make_engine(ladder, snapshot).tick(OPEN)
+    assert r.elapsed_s >= 0.0
+
+
+def test_confidence_ceiling_follows_the_capability_level(ladder, registry, snapshot):
+    from tbot.data.news import NewsItem
+
+    def news(now):
+        return [NewsItem(news_id="sec:1", source="sec_edgar",
+                         title="Tesla files 8-K", published_ts=now)]
+
+    full = make_engine(ladder, snapshot, fetch_news=news).tick(OPEN).top_confidence
+
+    for _ in range(3):
+        registry.get("news").record_failure(OPEN.astimezone(dt.UTC), "dead")
+    reduced = make_engine(ladder, snapshot, fetch_news=news).tick(OPEN)
+    assert reduced.level is Level.L3_REDUCED
+    assert reduced.top_confidence < full
+
+
+# ------------------------------------------------- intra-tick budget accrual
+def test_the_friction_budget_bites_within_a_single_tick(ladder, snapshot):
+    """Regression, found in a live run. Account state was computed once per
+    tick, so six orders went through on a budget with room for fewer. Cash and
+    the day's friction move as orders fill, so the state must be recomputed for
+    every candidate.
+    """
+    def many(snap, clusters, result):
+        out = []
+        for i in range(12):
+            # 4.3% spread so the liquidity gate passes and the friction budget
+            # is the binding constraint: $20 per round trip against a $125 day.
+            # 2.9% spread so the liquidity gate passes; $4 round-trip friction.
+            q = quote(bid=1.38, ask=1.42, last=1.40,
+                      occ_symbol=f"TSLA260918C0038{i:04d}")
+            out.append(OrderIntent(
+                legs=[Leg(quote=q, side=Side.BUY)], quantity=1, limit_price=1.42,
+                submitted_at=OPEN, profit_target=q.round_trip_friction() * 10,
+                quote_age_s=60.0, underlying_age_s=5.0,
+            ))
+        return out
+
+    eng = make_engine(ladder, snapshot, propose=many, dry_run=False)
+    # Relax the portfolio limits so the friction budget is what binds; the
+    # concurrent-exposure rule is covered separately below.
+    # Relax every other limit so the friction budget is what binds. Friction on
+    # the fixture contract is $4 per round trip, so a $20 budget allows five.
+    eng.config = {**eng.config, "max_concurrent_positions": 99,
+                  "max_total_exposure_fraction": 0.99,
+                  "daily_trading_budget": 100000.0, "max_trades_per_day": 999,
+                  "daily_friction_budget_fraction": 0.004}
+    r = eng.tick(OPEN)
+    budget = eng.config["capital"] * eng.config["daily_friction_budget_fraction"]
+    spent = eng.portfolio.friction_spent(OPEN.date())
+    assert r.candidates == 12
+    assert len(r.orders) < 12, "the budget must stop the run"
+    assert spent <= budget * 1.5, f"spent ${spent:.0f} against a ${budget:.0f} budget"
+    assert "R7" in r.rejections, "the friction rule is what should stop it"
+
+
+def test_concurrent_exposure_stops_the_account_being_fully_deployed(ladder, snapshot):
+    """Regression, found in a live dry run. Four positions each inside the 25%
+    per-position cap together committed 88% of a $5,000 account.
+    """
+    def many(snap, clusters, result):
+        out = []
+        for i in range(12):
+            q = quote(bid=1.38, ask=1.42, last=1.40,
+                      occ_symbol=f"TSLA260918C0039{i:04d}")
+            out.append(OrderIntent(
+                legs=[Leg(quote=q, side=Side.BUY)], quantity=1, limit_price=1.42,
+                submitted_at=OPEN, profit_target=q.round_trip_friction() * 10,
+                quote_age_s=60.0, underlying_age_s=5.0,
+            ))
+        return out
+
+    eng = make_engine(ladder, snapshot, propose=many, dry_run=False)
+    # Relax the cost limits so the position count is what binds.
+    eng.config = {**eng.config, "daily_friction_budget_fraction": 0.99,
+                  "daily_trading_budget": 100000.0, "max_trades_per_day": 999,
+                  "max_total_exposure_fraction": 0.99}
+    r = eng.tick(OPEN)
+    assert "R15" in r.rejections
+    assert len(eng.portfolio.open_positions) <= eng.config["max_concurrent_positions"]
+
+
+def test_the_engine_stamps_the_submission_time(ladder, snapshot):
+    """A proposer's timestamp comes from whenever its data was fetched, which
+    books the fill on the wrong day near midnight."""
+    stale = OPEN - dt.timedelta(hours=6)
+
+    def old_stamp(snap, clusters, result):
+        q = quote(bid=1.38, ask=1.42, last=1.40)
+        return [OrderIntent(
+            legs=[Leg(quote=q, side=Side.BUY)], quantity=1, limit_price=1.42,
+            submitted_at=stale, profit_target=q.round_trip_friction() * 10,
+            quote_age_s=60.0, underlying_age_s=5.0,
+        )]
+
+    eng = make_engine(ladder, snapshot, propose=old_stamp, dry_run=False)
+    r = eng.tick(OPEN)
+    assert r.orders
+    assert r.orders[0].fills[0].filled_at == OPEN, "engine time, not proposer time"

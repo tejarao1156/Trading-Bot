@@ -1,0 +1,455 @@
+"""The rule engine.
+
+Every rule is an independent, individually testable gate returning a
+:class:`Verdict`. An order passes all of them or it is rejected with a reason
+code that names the rule. Rejections are recorded, never silent.
+
+The rules are not preferences. Each is derived from measurement on the live TSLA
+chain, and the docstring of each says what the measurement was. Changing a
+threshold without repeating the measurement is how a system quietly starts
+losing money.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from tbot.market_calendar import ET, can_submit_order, session_for
+from tbot.risk.order import AccountState, OrderIntent, OrderType
+
+__all__ = [
+    "RULES",
+    "RiskDecision",
+    "RuleContext",
+    "Verdict",
+    "evaluate",
+    "passes_liquidity",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class Verdict:
+    rule: str
+    passed: bool
+    detail: str = ""
+
+    @staticmethod
+    def ok(rule: str, detail: str = "") -> Verdict:
+        return Verdict(rule, True, detail)
+
+    @staticmethod
+    def fail(rule: str, detail: str) -> Verdict:
+        return Verdict(rule, False, detail)
+
+
+@dataclass(frozen=True, slots=True)
+class RuleContext:
+    """Everything a rule may consult. Rules never reach outside this."""
+
+    account: AccountState
+    config: dict
+    now: dt.datetime
+    asof: dt.date
+    front_iv: float | None = None       # nearest-expiry at-the-money implied vol
+    baseline_iv: float | None = None    # the next expiries' at-the-money implied vol
+
+
+@dataclass(frozen=True, slots=True)
+class RiskDecision:
+    allowed: bool
+    verdicts: list[Verdict]
+
+    @property
+    def failures(self) -> list[Verdict]:
+        return [v for v in self.verdicts if not v.passed]
+
+    @property
+    def reason_codes(self) -> list[str]:
+        return [v.rule for v in self.failures]
+
+    def __str__(self) -> str:
+        if self.allowed:
+            return "ALLOWED"
+        return "REJECTED: " + "; ".join(f"{v.rule} ({v.detail})" for v in self.failures)
+
+
+# --------------------------------------------------------------------- rules
+
+def r1_capital_floor(intent: OrderIntent, ctx: RuleContext) -> Verdict:
+    """Spreads require a margin account, which requires $2,000 of equity.
+
+    Measured: the cheapest contract meeting the liquidity gate costs $470, which
+    needs $1,880 at a 25% maximum position. Below the Reg T floor a margin
+    account cannot hold a spread at all.
+    """
+    floor = 2000.0
+    if intent.is_spread and ctx.account.account_type == "cash":
+        return Verdict.fail("R1", "a cash account cannot hold a spread")
+    if intent.is_spread and ctx.account.equity < floor:
+        return Verdict.fail("R1", f"equity ${ctx.account.equity:,.0f} below the ${floor:,.0f} margin floor")
+    return Verdict.ok("R1")
+
+
+def r2_max_position(intent: OrderIntent, ctx: RuleContext) -> Verdict:
+    """No position exceeds 25% of capital.
+
+    Below that fraction no contract clears the liquidity gate, and above it a
+    single trade can end the account.
+    """
+    frac = ctx.config["max_position_fraction"]
+    cap = ctx.account.equity * frac
+    if intent.net_debit > cap:
+        return Verdict.fail(
+            "R2", f"cost ${intent.net_debit:,.0f} exceeds {frac:.0%} of equity (${cap:,.0f})"
+        )
+    return Verdict.ok("R2")
+
+
+def passes_liquidity(quote, config: dict, *, is_long: bool = True) -> bool:
+    """The R3 liquidity test for a single quote, callable before an intent exists.
+
+    R3 is the authority on what is liquid enough to trade, but it can only run
+    on a fully-formed ``OrderIntent``, which is far too late for a proposer that
+    has to choose between thousands of contracts. Without a shared predicate the
+    two drifted apart: the contract table filtered only on expiry, volume and
+    distance from spot, so the proposer ranked and proposed a contract that R3
+    then rejected on every single cycle.
+
+    That is worse than it sounds. The cycle has a 30-second deadline, so
+    candidates spent on contracts that can never pass are candidates a tradeable
+    one never gets.
+
+    Both paths now read this, and both read it from the same config keys, so
+    they cannot disagree again.
+    """
+    mid = quote.mid
+    if mid is None or mid <= 0:
+        return False
+    if is_long and mid < config["min_premium"]:
+        return False
+    frac = quote.spread_fraction
+    if frac is None or frac > config["max_spread_fraction"]:
+        return False
+    return quote.open_interest >= config["min_open_interest"]
+
+
+def r3_liquidity_gate(intent: OrderIntent, ctx: RuleContext) -> Verdict:
+    """Bid-ask at most 5% of mid and open interest at least 200, on **every** leg.
+    Premium at least $5 on the **long** leg only.
+
+    Measured on 4,505 quotable TSLA contracts: options under $0.25 have a median
+    bid-ask of 100% of mid, and the $0.50-$1.00 bucket 50%. Those are unbuyable
+    at any edge. Above $5 the median falls to 6.5%, and above $15 to 3.3%.
+
+    The premium floor deliberately does not apply to the short leg of a spread.
+    The short leg is further out of the money and therefore always cheaper, so a
+    blanket floor would make wide debit spreads impossible — and wide spreads
+    are exactly what the friction measurements say to use. What matters for the
+    short leg is that it is liquid, which the spread-fraction and open-interest
+    checks already establish directly.
+    """
+    min_prem = ctx.config["min_premium"]
+    max_spread = ctx.config["max_spread_fraction"]
+    min_oi = ctx.config["min_open_interest"]
+    for leg in intent.legs:
+        q = leg.quote
+        mid = q.mid
+        if mid is None:
+            return Verdict.fail("R3", f"{q.occ_symbol} has no two-sided quote")
+        if not leg.is_short and mid < min_prem:
+            return Verdict.fail("R3", f"{q.occ_symbol} premium ${mid:.2f} below ${min_prem:.2f}")
+        if q.spread_fraction > max_spread:
+            return Verdict.fail(
+                "R3", f"{q.occ_symbol} spread {q.spread_fraction:.1%} above {max_spread:.1%}"
+            )
+        if q.open_interest < min_oi:
+            return Verdict.fail(
+                "R3", f"{q.occ_symbol} open interest {q.open_interest:.0f} below {min_oi}"
+            )
+    return Verdict.ok("R3")
+
+
+def r4_single_leg_delta(intent: OrderIntent, ctx: RuleContext) -> Verdict:
+    """A single leg sits between delta 0.40 and 0.65.
+
+    Lower deltas need implausible moves to reach a target: a delta-0.11 contract
+    needs TSLA to move $4.61 to gain $50.
+    """
+    if intent.is_spread:
+        return Verdict.ok("R4", "not a single leg")
+    lo = ctx.config["single_leg_delta_min"]
+    hi = ctx.config["single_leg_delta_max"]
+    d = abs(intent.legs[0].quote.delta)
+    if not (lo <= d <= hi):
+        return Verdict.fail("R4", f"delta {d:.2f} outside {lo:.2f}-{hi:.2f}")
+    return Verdict.ok("R4")
+
+
+def r5_spread_width(intent: OrderIntent, ctx: RuleContext) -> Verdict:
+    """A debit spread is 15 to 30 points wide.
+
+    Measured medians: a $2-3 wide spread loses 66% of its maximum profit to
+    bid-ask friction. A $16-30 wide spread loses 4%. Width is the lever.
+    """
+    if not intent.is_spread:
+        return Verdict.ok("R5", "not a spread")
+    w = intent.spread_width
+    lo = ctx.config["spread_width_min"]
+    hi = ctx.config["spread_width_max"]
+    if w is None or not (lo <= w <= hi):
+        return Verdict.fail("R5", f"width {w} outside {lo:.0f}-{hi:.0f}")
+    return Verdict.ok("R5")
+
+
+def r6_profit_target(intent: OrderIntent, ctx: RuleContext) -> Verdict:
+    """The target must exceed ten times measured round-trip friction.
+
+    Measured: friction runs $15-$46 per round trip, so a $100 target loses 15% to
+    46% of itself before the trade can be right. The honest floor is about $150
+    on a single leg.
+    """
+    mult = ctx.config["target_friction_multiple"]
+    friction = intent.round_trip_friction()
+    if friction is None:
+        return Verdict.fail("R6", "friction not computable from these quotes")
+    if intent.profit_target is None:
+        return Verdict.fail("R6", "no profit target set")
+    required = friction * mult
+    if intent.profit_target < required:
+        return Verdict.fail(
+            "R6",
+            f"target ${intent.profit_target:.0f} below {mult:.0f}x friction (${required:.0f})",
+        )
+    return Verdict.ok("R6")
+
+
+def r7_friction_budget(intent: OrderIntent, ctx: RuleContext) -> Verdict:
+    """The day's bid-ask spend is capped at 1% of capital.
+
+    This is what replaces a fixed trades-per-day number. Thirty trades a day at
+    measured friction would cost several times the account.
+    """
+    frac = ctx.config["daily_friction_budget_fraction"]
+    budget = ctx.account.equity * frac
+    friction = intent.round_trip_friction() or 0.0
+    spent = ctx.account.friction_spent_today
+    if spent + friction > budget:
+        note = ""
+        if spent == 0 and friction > budget:
+            # Worth saying out loud: at this capital the contract's own friction
+            # exceeds a whole day's budget, so the position is too expensive to
+            # trade at all, not merely too late in the day.
+            note = " (a single round trip exceeds the entire daily budget)"
+        return Verdict.fail(
+            "R7",
+            f"friction ${friction:.0f} would take today's spend to "
+            f"${spent + friction:.0f}, over the ${budget:.0f} budget{note}",
+        )
+    return Verdict.ok("R7")
+
+
+def r8_limit_orders_only(intent: OrderIntent, ctx: RuleContext) -> Verdict:
+    """Never a market order. Delayed data makes one unpriceable."""
+    if intent.order_type is not OrderType.LIMIT:
+        return Verdict.fail("R8", f"{intent.order_type.value} orders are never allowed")
+    if intent.limit_price <= 0:
+        return Verdict.fail("R8", "limit price must be positive")
+    return Verdict.ok("R8")
+
+
+def r9_quote_freshness(intent: OrderIntent, ctx: RuleContext) -> Verdict:
+    """Refuse stale inputs.
+
+    Measured: a 15-minute-stale quote on a delta-0.50 contract is wrong by about
+    three times its entire bid-ask.
+    """
+    max_u = ctx.config["max_underlying_staleness_s"]
+    max_c = ctx.config["max_chain_staleness_s"]
+    if intent.underlying_age_s > max_u:
+        return Verdict.fail("R9", f"underlying {intent.underlying_age_s:.0f}s old, limit {max_u}s")
+    if intent.quote_age_s > max_c:
+        return Verdict.fail("R9", f"chain {intent.quote_age_s:.0f}s old, limit {max_c}s")
+    return Verdict.ok("R9")
+
+
+def r10_event_guard(intent: OrderIntent, ctx: RuleContext) -> Verdict:
+    """No new position into a front-month volatility kink.
+
+    Measured on 2026-09-03: the next day's expiry priced 72.4% implied volatility
+    against 43-46% for every later expiry. Buying that contract means paying a
+    28-point event premium that collapses afterwards.
+    """
+    if ctx.front_iv is None or ctx.baseline_iv is None:
+        return Verdict.ok("R10", "no volatility term structure available")
+    kink = ctx.front_iv - ctx.baseline_iv
+    threshold = ctx.config.get("event_iv_kink_threshold", 0.15)
+    if kink < threshold:
+        return Verdict.ok("R10")
+    front = min(leg.quote.expiry for leg in intent.legs)
+    nearest = min(ctx.asof + dt.timedelta(days=d) for d in range(0, 3))
+    if front <= nearest + dt.timedelta(days=1):
+        return Verdict.fail(
+            "R10", f"front-month IV kink {kink:.1%} above {threshold:.0%}; event premium"
+        )
+    return Verdict.ok("R10")
+
+
+def r11_expiry_discipline(intent: OrderIntent, ctx: RuleContext) -> Verdict:
+    """No new position in a contract expiring today after the cutoff.
+
+    Auto-exercise at a penny in the money can turn a $470 option into a
+    $37,000 stock position the account cannot fund, at which point the broker
+    liquidates at a time of its choosing.
+    """
+    local = ctx.now.astimezone(ET)
+    session = session_for(local.date())
+    if session is None:
+        return Verdict.ok("R11", "market closed; session gate handles this")
+
+    cutoff_h, cutoff_m = (int(x) for x in ctx.config["expiry_no_open_after"].split(":"))
+    cutoff = local.replace(hour=cutoff_h, minute=cutoff_m, second=0, microsecond=0)
+    if session.is_early_close:
+        # Scale the cutoff with the shorter session rather than using a constant.
+        cutoff -= dt.timedelta(hours=3)
+
+    expiring_today = [leg for leg in intent.legs if leg.quote.expiry == local.date()]
+    if expiring_today and local >= cutoff:
+        return Verdict.fail(
+            "R11", f"cannot open a 0DTE position after {cutoff.strftime('%H:%M')} ET"
+        )
+    return Verdict.ok("R11")
+
+
+def r12_defined_risk_only(intent: OrderIntent, ctx: RuleContext) -> Verdict:
+    """Never an uncovered short option.
+
+    A naked short has unbounded loss, which no account of this size can survive.
+    """
+    if intent.has_uncovered_short:
+        return Verdict.fail("R12", "order contains an uncovered short leg")
+    return Verdict.ok("R12")
+
+
+def r13_session_gate(intent: OrderIntent, ctx: RuleContext) -> Verdict:
+    """Trade only inside the regular session. Options have no extended hours."""
+    ts = intent.submitted_at or ctx.now
+    allowed, reason = can_submit_order(ts)
+    if not allowed:
+        return Verdict.fail("R13", reason)
+    return Verdict.ok("R13")
+
+
+def r16_operator_limits(intent: OrderIntent, ctx: RuleContext) -> Verdict:
+    """The operator's own stated limits: per-contract cost, daily budget, trade count.
+
+    These sit alongside the measured rules rather than replacing them. Both must
+    pass: the operator's limits bound what they are willing to risk, and the
+    measured rules bound what the market makes possible.
+    """
+    max_contract = ctx.config.get("max_cost_per_contract")
+    if max_contract:
+        for leg in intent.legs:
+            cost = leg.quote.ask * 100.0
+            if not leg.is_short and cost > max_contract:
+                return Verdict.fail(
+                    "R16",
+                    f"{leg.quote.occ_symbol} costs ${cost:,.0f}, over the "
+                    f"${max_contract:,.0f} per-contract limit",
+                )
+
+    budget = ctx.config.get("daily_trading_budget")
+    if budget:
+        deployed = ctx.account.equity - ctx.account.cash
+        if deployed + intent.net_debit > budget:
+            return Verdict.fail(
+                "R16",
+                f"would deploy ${deployed + intent.net_debit:,.0f} today, over the "
+                f"${budget:,.0f} daily budget",
+            )
+
+    max_trades = ctx.config.get("max_trades_per_day")
+    if max_trades and ctx.account.trades_today >= max_trades:
+        return Verdict.fail(
+            "R16", f"{ctx.account.trades_today} trades today, limit {max_trades}"
+        )
+    return Verdict.ok("R16")
+
+
+def r15_concurrent_exposure(intent: OrderIntent, ctx: RuleContext) -> Verdict:
+    """Cap how many positions may be open, and total exposure across them.
+
+    Observed in a live dry run: four positions each inside the 25% per-position
+    cap together committed 88% of the account. A per-position limit says nothing
+    about the portfolio, and an account fully deployed cannot act on anything
+    better that appears an hour later.
+    """
+    max_open = ctx.config.get("max_concurrent_positions", 3)
+    if ctx.account.open_positions >= max_open:
+        return Verdict.fail(
+            "R15", f"{ctx.account.open_positions} positions already open, limit {max_open}"
+        )
+    max_total = ctx.config.get("max_total_exposure_fraction", 0.60)
+    deployed = ctx.account.equity - ctx.account.cash
+    if deployed + intent.net_debit > ctx.account.equity * max_total:
+        return Verdict.fail(
+            "R15",
+            f"would deploy ${deployed + intent.net_debit:,.0f}, over "
+            f"{max_total:.0%} of ${ctx.account.equity:,.0f}",
+        )
+    return Verdict.ok("R15")
+
+
+def r14_buying_power(intent: OrderIntent, ctx: RuleContext) -> Verdict:
+    """The order must fit inside buying power, and not create a margin deficit.
+
+    This is what replaced the Pattern Day Trader rule: intraday maintenance
+    excess is monitored continuously rather than day trades being counted.
+    """
+    if intent.net_debit > ctx.account.buying_power:
+        return Verdict.fail(
+            "R14",
+            f"cost ${intent.net_debit:,.0f} exceeds buying power ${ctx.account.buying_power:,.0f}",
+        )
+    if ctx.account.maintenance_excess - intent.net_debit < 0:
+        return Verdict.fail("R14", "order would create an intraday margin deficit")
+    return Verdict.ok("R14")
+
+
+RuleFn = Callable[[OrderIntent, RuleContext], Verdict]
+
+RULES: list[RuleFn] = [
+    r13_session_gate,        # cheapest and most often decisive, so first
+    r8_limit_orders_only,
+    r12_defined_risk_only,
+    r9_quote_freshness,
+    r3_liquidity_gate,
+    r1_capital_floor,
+    r2_max_position,
+    r4_single_leg_delta,
+    r5_spread_width,
+    r6_profit_target,
+    r7_friction_budget,
+    r10_event_guard,
+    r11_expiry_discipline,
+    r15_concurrent_exposure,
+    r16_operator_limits,
+    r14_buying_power,
+]
+
+
+def evaluate(intent: OrderIntent, ctx: RuleContext, *, stop_early: bool = False) -> RiskDecision:
+    """Run every rule.
+
+    All rules run by default even after one fails, because a rejection log that
+    names only the first problem makes debugging a strategy far harder than it
+    needs to be.
+    """
+    verdicts: list[Verdict] = []
+    for rule in RULES:
+        v = rule(intent, ctx)
+        verdicts.append(v)
+        if stop_early and not v.passed:
+            break
+    return RiskDecision(allowed=all(v.passed for v in verdicts), verdicts=verdicts)

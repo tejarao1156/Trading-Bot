@@ -1,0 +1,30 @@
+# secrets
+.env
+.env.*
+!.env.example
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# data (large, regenerable)
+data/
+*.parquet
+*.db
+*.sqlite3
+logs/
+
+# node
+node_modules/
+.next/
+out/
+
+# os
+.DS_Store
+.coverage
+htmlcov/

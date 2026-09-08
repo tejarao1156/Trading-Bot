@@ -1,0 +1,164 @@
+"""Position and account state, rebuilt from an append-only event log.
+
+Positions are a **projection**, never the source of truth. The truth is the
+ordered sequence of fills. That choice is what makes a crash recoverable: after
+any failure the state is rebuilt by replay, and replay is pure, so it cannot
+re-submit an order or call a model (EC-86).
+
+The daily friction counter lives here too, because the rule that limits trading
+by cost needs somewhere authoritative to read from.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+from dataclasses import dataclass, field
+
+from tbot.broker.base import Fill, PlacedOrder
+from tbot.market_calendar import ET
+
+__all__ = ["Portfolio", "Position"]
+
+
+@dataclass(slots=True)
+class Position:
+    occ_symbol: str
+    quantity: int = 0
+    avg_cost: float = 0.0          # per share, positive for a long
+    realised: float = 0.0
+    fees_paid: float = 0.0
+    opened_at: dt.datetime | None = None
+    closed_at: dt.datetime | None = None
+
+    @property
+    def is_open(self) -> bool:
+        return self.quantity != 0
+
+    @property
+    def is_long(self) -> bool:
+        return self.quantity > 0
+
+    def cost_basis(self) -> float:
+        return abs(self.quantity) * self.avg_cost * 100.0
+
+    def unrealised(self, mark: float | None) -> float | None:
+        if mark is None or self.quantity == 0:
+            return None
+        return (mark - self.avg_cost) * 100.0 * self.quantity
+
+
+@dataclass
+class Portfolio:
+    """Account state derived from fills.
+
+    ``starting_cash`` is the only input that is not an event. Everything else is
+    replayed, so two portfolios fed the same fills are identical.
+    """
+
+    starting_cash: float
+    positions: dict[str, Position] = field(default_factory=dict)
+    cash: float = 0.0
+    realised_pnl: float = 0.0
+    fees_paid: float = 0.0
+    friction_by_day: dict[dt.date, float] = field(default_factory=dict)
+    _seen_fills: set[str] = field(default_factory=set)
+
+    def __post_init__(self) -> None:
+        if self.cash == 0.0:
+            self.cash = self.starting_cash
+
+    # ------------------------------------------------------------- ingestion
+    def apply_fill(self, fill: Fill, *, fill_key: str | None = None) -> bool:
+        """Apply one fill. Returns ``False`` if it was already applied.
+
+        Idempotency is on the key, so replaying the log after a crash cannot
+        double-count a position (EC-71, EC-86).
+        """
+        key = fill_key or f"{fill.occ_symbol}:{fill.filled_at.isoformat()}:{fill.quantity}:{fill.price}"
+        if key in self._seen_fills:
+            return False
+        self._seen_fills.add(key)
+
+        pos = self.positions.setdefault(fill.occ_symbol, Position(occ_symbol=fill.occ_symbol))
+        qty, price = fill.quantity, fill.price
+
+        if pos.quantity == 0:
+            # Opening a new position.
+            pos.avg_cost = price
+            pos.opened_at = fill.filled_at
+            pos.closed_at = None
+        elif (pos.quantity > 0) == (qty > 0):
+            # Adding to the same side: weighted-average the cost.
+            pos.avg_cost = (
+                (pos.avg_cost * pos.quantity + price * qty) / (pos.quantity + qty)
+            )
+        else:
+            # Reducing or closing: realise the part that closes.
+            closing = min(abs(qty), abs(pos.quantity))
+            direction = 1 if pos.quantity > 0 else -1
+            gain = (price - pos.avg_cost) * 100.0 * closing * direction
+            pos.realised += gain
+            self.realised_pnl += gain
+
+        pos.quantity += qty
+        if pos.quantity == 0:
+            pos.closed_at = fill.filled_at
+            pos.avg_cost = 0.0
+
+        self.cash -= price * 100.0 * qty
+        self.cash -= fill.fees
+        self.fees_paid += fill.fees
+        pos.fees_paid += fill.fees
+
+        if fill.spread_at_fill:
+            day = fill.filled_at.astimezone(ET).date()
+            self.friction_by_day[day] = (
+                self.friction_by_day.get(day, 0.0)
+                + abs(fill.spread_at_fill) * 100.0 * abs(qty) / 2.0
+            )
+        return True
+
+    def apply_order(self, order: PlacedOrder) -> int:
+        applied = 0
+        for i, fill in enumerate(order.fills):
+            if self.apply_fill(fill, fill_key=f"{order.order_id}:{i}"):
+                applied += 1
+        return applied
+
+    # ------------------------------------------------------------------ views
+    @property
+    def open_positions(self) -> list[Position]:
+        return [p for p in self.positions.values() if p.is_open]
+
+    def friction_spent(self, day: dt.date) -> float:
+        return self.friction_by_day.get(day, 0.0)
+
+    def equity(self, marks: dict[str, float] | None = None) -> float:
+        """Cash plus the marked value of open positions.
+
+        A position with no mark contributes at cost, and :meth:`unpriceable`
+        reports it so the capability ladder can freeze rather than guess.
+        """
+        marks = marks or {}
+        total = self.cash
+        for pos in self.open_positions:
+            mark = marks.get(pos.occ_symbol)
+            total += (mark if mark is not None else pos.avg_cost) * 100.0 * pos.quantity
+        return total
+
+    def unpriceable(self, marks: dict[str, float] | None = None) -> list[str]:
+        """Open positions with no current mark.
+
+        Drives the frozen capability level: a bot that cannot price what it holds
+        must not place orders.
+        """
+        marks = marks or {}
+        return [p.occ_symbol for p in self.open_positions if marks.get(p.occ_symbol) is None]
+
+    @classmethod
+    def replay(cls, starting_cash: float, orders: list[PlacedOrder]) -> Portfolio:
+        """Rebuild from an ordered log. Pure: no side effects, no external calls."""
+        pf = cls(starting_cash=starting_cash)
+        for order in sorted(orders, key=lambda o: o.submitted_at):
+            pf.apply_order(order)
+        return pf

@@ -1,0 +1,2378 @@
+# TradingAgents — cited claims by subsystem
+
+Every claim carries `file:line` evidence against commit `9dee508` (v0.4.1).
+Produced by ten subsystem readers, adversarially checked for accuracy and completeness.
+See `../tradingagents-reference.md` for the synthesis.
+
+
+---
+
+## graph-support (analyst execution plan, checkpointing, deferred reflection, signal extraction, report writer)
+
+### Claims (53)
+
+- **[wiring]** Analysts execute strictly sequentially: START edges to the first spec's agent node and each spec's clear node edges to the next spec's agent node (or 'Bull Researcher' for the last), with no fan-out.
+  - `tradingagents/graph/setup.py:115`
+  - `tradingagents/graph/setup.py:118-135`
+  - `tradingagents/graph/analyst_execution.py:72-73`
+- **[wiring]** Each analyst has a tool loop: a conditional edge routes to its ToolNode when the last message has tool_calls, otherwise to its 'Msg Clear X' node; the ToolNode has an unconditional edge back to the same analyst.
+  - `tradingagents/graph/setup.py:124-129`
+  - `tradingagents/graph/conditional_logic.py:14-50`
+- **[behavior]** An analyst node writes its report into state only when the LLM result has zero tool_calls; otherwise the report key is set to empty string and the loop continues.
+  - `tradingagents/agents/analysts/market_analyst.py:85-93`
+- **[behavior]** The 'Msg Clear' node removes every message via RemoveMessage and appends a HumanMessage placeholder anchored to instrument context and trade date (not a bare 'Continue').
+  - `tradingagents/agents/utils/agent_utils.py:204-228`
+  - `tradingagents/graph/setup.py:100`
+- **[config]** ANALYST_NODE_SPECS registers exactly four analysts: market ('Market Analyst', 'tools_market', 'market_report'), social ('Sentiment Analyst', 'tools_social', 'sentiment_report'), news ('News Analyst', 'tools_news', 'news_report'), fundamentals ('Fundamentals Analyst', 'tools_fundamentals', 'fundamentals_report').
+  - `tradingagents/graph/analyst_execution.py:20-53`
+- **[wiring]** The wire key 'social' is retained for saved-config back-compat while the user-facing label is 'Sentiment Analyst' (v0.2.5 rename); the router method is still named should_continue_social but returns 'Msg Clear Sentiment'.
+  - `tradingagents/graph/analyst_execution.py:28-38`
+  - `tradingagents/graph/conditional_logic.py:22-34`
+  - `tests/test_analyst_execution.py:32-41`
+- **[behavior]** build_analyst_execution_plan preserves the caller's order and raises ValueError('unknown analyst key: ...') for unknown keys and ValueError('at least one analyst must be selected') for an empty selection.
+  - `tradingagents/graph/analyst_execution.py:56-69`
+  - `tests/test_analyst_execution.py:12-22`
+- **[cli]** The CLI normalizes the user's analyst set to the fixed ANALYST_ORDER ['market','social','news','fundamentals'] before building the plan, so graph order is fixed regardless of selection order.
+  - `cli/main.py:836`
+  - `cli/main.py:1014-1016`
+- **[behavior]** Parallel analyst execution is not implemented; the no-op analyst_concurrency_limit config knob was removed and parallelism is 'planned for a later release' (#979).
+  - `CHANGELOG.md:157-158`
+  - `tradingagents/graph/setup.py:115-135`
+- **[state]** AnalystWallTimeTracker.mark_started is idempotent (setdefault) and mark_completed is a no-op if already recorded or never started; wall time is clamped to >= 0.
+  - `tradingagents/graph/analyst_execution.py:82-100`
+- **[state]** sync_analyst_tracker_from_chunk assumes sequential execution: every spec whose report_key is truthy in the chunk is marked started+completed at 'now', and only the first spec without a report is marked started.
+  - `tradingagents/graph/analyst_execution.py:117-135`
+  - `tests/test_analyst_execution.py:68-90`
+- **[cli]** format_summary emits 'Analyst wall time: Market 3.00s | News 5.00s' in plan order with the ' Analyst' suffix stripped, or 'Analyst wall time: pending' when nothing has completed; the CLI prints it after the run.
+  - `tradingagents/graph/analyst_execution.py:105-114`
+  - `cli/main.py:1262`
+  - `cli/main.py:1275`
+- **[wiring]** The wall-time tracker and sync helper are only used by the CLI (and tests); TradingAgentsGraph does not instantiate them.
+  - `cli/main.py:45-49`
+  - `cli/main.py:867`
+  - `cli/main.py:1016-1017`
+  - `tradingagents/graph/trading_graph.py:38-43`
+- **[config]** Checkpoint DBs are one SQLite file per ticker at <data_cache_dir>/checkpoints/<TICKER>.db, with the ticker validated by safe_ticker_component and upper-cased.
+  - `tradingagents/graph/checkpointer.py:19-25`
+  - `tradingagents/dataflows/utils.py:17-42`
+  - `README.md:251`
+- **[state]** thread_id is the first 16 hex chars of sha256('TICKER:date' or 'TICKER:date:signature'); an empty signature reproduces the legacy ID.
+  - `tradingagents/graph/checkpointer.py:28-38`
+  - `tests/test_checkpoint_resume.py:152-166`
+- **[state]** The run signature folded into thread_id is 'analysts=<csv>|debate=<max_debate_rounds>|risk=<max_risk_discuss_rounds>|asset=<asset_type>', so changing analyst selection, debate depth, risk depth, or asset mode starts a fresh run (#1089).
+  - `tradingagents/graph/trading_graph.py:390-402`
+  - `tests/test_checkpoint_resume.py:195-214`
+- **[state]** get_checkpointer opens sqlite3 with check_same_thread=False, wraps it in SqliteSaver, calls saver.setup(), and closes the connection in finally.
+  - `tradingagents/graph/checkpointer.py:41-51`
+  - `pyproject.toml:19`
+- **[state]** checkpoint_step returns None when the DB file does not exist or get_tuple returns None; otherwise it returns metadata['step'] of the latest checkpoint; has_checkpoint is 'step is not None'.
+  - `tradingagents/graph/checkpointer.py:54-70`
+  - `tests/test_checkpoint_resume.py:65-68`
+- **[state]** clear_checkpoint deletes rows only from the 'writes' and 'checkpoints' tables for the thread_id and silently swallows sqlite3.OperationalError; clear_all_checkpoints unlinks every *.db and returns the count.
+  - `tradingagents/graph/checkpointer.py:73-98`
+- **[config]** Checkpointing is disabled by default (checkpoint_enabled=False), overridable via TRADINGAGENTS_CHECKPOINT_ENABLED env var or the CLI --checkpoint/--no-checkpoint flag (flag wins only when explicitly given).
+  - `tradingagents/default_config.py:18`
+  - `tradingagents/default_config.py:111`
+  - `cli/main.py:997-1001`
+  - `cli/main.py:1305-1310`
+- **[state]** begin_checkpoint returns None and leaves self.graph untouched when checkpointing is disabled; otherwise it enters get_checkpointer, recompiles self.workflow with the saver, probes checkpoint_step to set self._resuming, logs 'Resuming from step N' or 'Starting fresh', and returns the thread_id.
+  - `tradingagents/graph/trading_graph.py:431-458`
+  - `tests/test_checkpoint_lifecycle.py:63-84`
+- **[state]** On resume the graph is fed None (checkpoint_input returns None when _resuming) so LangGraph continues the interrupted thread; re-passing the initial state would duplicate messages through the reducer (#1249).
+  - `tradingagents/graph/trading_graph.py:460-468`
+  - `tradingagents/graph/trading_graph.py:534-535`
+  - `cli/main.py:1143`
+  - `tests/test_checkpoint_lifecycle.py:87-116`
+- **[state]** end_checkpoint exits the saver context, recompiles the plain uncheckpointed graph, and resets _resuming; the CLI calls it in a finally so the checkpointer is torn down even if the stream raises.
+  - `tradingagents/graph/trading_graph.py:470-476`
+  - `cli/main.py:1251-1253`
+- **[behavior]** A completed run clears its own checkpoint (clear_checkpoint_on_success) so the next run starts fresh; a mid-stream failure skips this and leaves the checkpoint for resume.
+  - `tradingagents/graph/trading_graph.py:486-492`
+  - `tradingagents/graph/trading_graph.py:571-572`
+  - `cli/main.py:1246-1250`
+  - `tests/test_checkpoint_lifecycle.py:150-155`
+- **[behavior]** Prior to #1249 the CLI streamed the checkpointer-less graph so --checkpoint was a no-op; the lifecycle was extracted into begin/end/clear methods on TradingAgentsGraph shared by propagate() and the CLI.
+  - `CHANGELOG.md:40-43`
+  - `tests/test_checkpoint_lifecycle.py:1-9`
+  - `tradingagents/graph/trading_graph.py:436-440`
+- **[wiring]** The thread_id is injected into graph args as config.configurable.thread_id; graph args also carry stream_mode='values' and recursion_limit=max_recur_limit (default 100).
+  - `tradingagents/graph/trading_graph.py:529-532`
+  - `tradingagents/graph/propagation.py:71-84`
+  - `tradingagents/default_config.py:118`
+  - `cli/main.py:1137-1138`
+- **[llm]** Reflector uses the quick-thinking LLM and its only method reflect_on_final_decision sends a two-message list [('system', prompt), ('human', 'Raw return: +x.x%\nAlpha vs <benchmark>: +y.y%\n\nFinal Decision:\n<text>')] and returns .content.
+  - `tradingagents/graph/reflection.py:9-12`
+  - `tradingagents/graph/reflection.py:46-57`
+  - `tradingagents/graph/trading_graph.py:151`
+  - `tests/test_memory_log.py:478-490`
+- **[behavior]** Reflection is deferred: at the start of propagate(), before the graph runs, _resolve_pending_entries resolves only same-ticker pending memory-log entries; entries for other tickers wait until that ticker is run.
+  - `tradingagents/graph/trading_graph.py:420-423`
+  - `tradingagents/graph/trading_graph.py:326-338`
+  - `tests/test_memory_log.py:670-677`
+- **[data]** Outcomes are 5-trading-day returns from yfinance: raw = (Close[5]-Close[0])/Close[0] for the (normalized) ticker, alpha = raw minus the same for the benchmark; if either series has <= holding_days rows the entry stays pending (#1169).
+  - `tradingagents/graph/trading_graph.py:273-324`
+  - `tests/test_memory_log.py:583-598`
+- **[config]** The alpha benchmark is config['benchmark_ticker'] if set, else the exchange-suffix map (e.g. .T -> ^N225, .HK -> ^HSI), else 'SPY'; the benchmark name is threaded into the reflection prompt label.
+  - `tradingagents/graph/trading_graph.py:252-271`
+  - `tradingagents/default_config.py:157-169`
+  - `tradingagents/graph/trading_graph.py:340-353`
+  - `tests/test_memory_log.py:635-648`
+- **[data]** Reflection text is stored verbatim as a REFLECTION section in the markdown memory log and the pending tag is replaced with '[date | ticker | rating | +raw% | +alpha% | 5d | resolved:YYYY-MM-DD]' via a temp-file + replace atomic write.
+  - `tradingagents/graph/trading_graph.py:354-365`
+  - `tradingagents/agents/utils/memory.py:177-229`
+  - `tradingagents/agents/utils/memory.py:233-246`
+- **[behavior]** Reflections re-enter the pipeline as past_context (up to 5 same-ticker full entries + 3 cross-ticker reflection-only entries) injected into initial state and read by the Portfolio Manager prompt; historical runs filter to lessons resolved on/before the trade date (#1251).
+  - `tradingagents/graph/trading_graph.py:379-388`
+  - `tradingagents/graph/trading_graph.py:516-526`
+  - `tradingagents/agents/utils/memory.py:70-107`
+  - `tradingagents/agents/managers/portfolio_manager.py:36-39`
+- **[behavior]** The legacy reflect_and_remember() and FinancialSituationMemory/BM25 memory were removed; TradingAgentsGraph must not expose reflect_and_remember, though main.py still contains a stale commented call.
+  - `CHANGELOG.md:302-304`
+  - `tests/test_memory_log.py:856-858`
+  - `main.py:18-19`
+- **[behavior]** SignalProcessor.process_signal returns one of Buy/Overweight/Hold/Underweight/Sell or the sentinel 'REVIEW'; it never returns a 3-tier BUY/SELL/HOLD.
+  - `tradingagents/graph/signal_processing.py:29-38`
+  - `tradingagents/agents/utils/rating.py:23-31`
+  - `tradingagents/graph/trading_graph.py:414-418`
+- **[llm]** SignalProcessor makes zero LLM calls: the constructor accepts an LLM for back-compat but discards it; tests assert invoke/with_structured_output are never called.
+  - `tradingagents/graph/signal_processing.py:23-27`
+  - `tests/test_signal_processing.py:82-91`
+- **[behavior]** extract_rating NFKC-normalizes the text, then scans each line for regex 'rating.*?[:\-][\s*]*(\w+)' (case-insensitive) whose captured word is a 5-tier rating, then falls back to the first whole-word tier anywhere in the text; returns None if neither matches.
+  - `tradingagents/agents/utils/rating.py:37-66`
+  - `tests/test_signal_processing.py:102-117`
+- **[behavior]** An unparseable decision surfaces REVIEW rather than a fabricated Hold (#1170); a fullwidth colon 'Rating：Overweight' now parses via NFKC. parse_rating (used by the memory log tag) intentionally keeps the silent 'Hold' default.
+  - `tradingagents/agents/utils/rating.py:69-78`
+  - `tradingagents/agents/utils/memory.py:45`
+  - `CHANGELOG.md:37-39`
+  - `tests/test_signal_processing.py:93-106`
+- **[wiring]** The signal input is final_state['final_trade_decision'], which the Portfolio Manager sets (and mirrors into risk_debate_state.judge_decision) from render_pm_decision output whose first line is '**Rating**: <tier>'.
+  - `tradingagents/graph/trading_graph.py:574`
+  - `tradingagents/agents/managers/portfolio_manager.py:69-93`
+  - `tradingagents/agents/schemas.py:236-255`
+- **[behavior]** propagate() returns (final_state, signal); callers must guard with is_review() before mapping the signal onto the PortfolioRating enum.
+  - `tradingagents/graph/trading_graph.py:414-418`
+  - `tradingagents/graph/trading_graph.py:574`
+  - `tradingagents/agents/utils/rating.py:81-83`
+  - `tradingagents/agents/schemas.py:44-51`
+- **[data]** write_report_tree writes 1_analysts/{market,sentiment,news,fundamentals}.md, 2_research/{bull,bear,manager}.md, 3_trading/trader.md, 4_risk/{aggressive,conservative,neutral}.md, 5_portfolio/decision.md, each only if the corresponding state field is truthy, plus complete_report.md.
+  - `tradingagents/reporting.py:19-101`
+  - `tests/test_reporting.py:22-33`
+- **[data]** complete_report.md starts with '# Trading Analysis Report: {ticker}\n\nGenerated: <YYYY-MM-DD HH:MM:SS>' and joins sections titled '## I. Analyst Team Reports', '## II. Research Team Decision', '## III. Trading Team Plan', '## IV. Risk Management Team Decision', '## V. Portfolio Manager Decision', each with '### <Agent>' subsections.
+  - `tradingagents/reporting.py:38-40`
+  - `tradingagents/reporting.py:59-61`
+  - `tradingagents/reporting.py:68`
+  - `tradingagents/reporting.py:87-89`
+  - `tradingagents/reporting.py:96`
+  - `tradingagents/reporting.py:99-100`
+- **[data]** The Portfolio Manager section of the report is written from risk_debate_state['judge_decision'] and is nested inside the 'if risk_debate_state' branch, not read from final_trade_decision.
+  - `tradingagents/reporting.py:71-96`
+- **[behavior]** TradingAgentsGraph.save_reports defaults save_path to <results_dir>/reports/<safe_ticker>_<YYYYmmdd_HHMMSS> and delegates to write_report_tree; it works unbound with an explicit save_path.
+  - `tradingagents/graph/trading_graph.py:494-507`
+  - `tests/test_reporting.py:36-50`
+  - `CHANGELOG.md:118-119`
+- **[cli]** The CLI prompts 'Save report?' (default Y) with default path <cwd>/reports/<ticker>_<timestamp> and calls write_report_tree via save_report_to_disk; it then optionally prints the same sections to the console.
+  - `cli/main.py:763-765`
+  - `cli/main.py:1281-1301`
+- **[data]** Independently of the report tree, _run_graph always writes a JSON full-state log to <results_dir>/<safe_ticker>/TradingAgentsStrategy_logs/full_states_log_<trade_date>.json containing reports, both debate states, trader plan, investment_plan, and final_trade_decision.
+  - `tradingagents/graph/trading_graph.py:561-562`
+  - `tradingagents/graph/trading_graph.py:576-616`
+- **[cli]** During a CLI run, per-section markdown files (<section>.md) and a message_tool.log are written incrementally under <results_dir>/<ticker>/<analysis_date>/ via decorators on the message buffer.
+  - `cli/main.py:1029-1035`
+  - `cli/main.py:1036-1084`
+- **[state]** Both propagate()'s debug path and the CLI merge streamed chunks with dict.update into final_state; comments describe chunks as 'per-node deltas' although stream_mode is 'values'.
+  - `tradingagents/graph/trading_graph.py:550-554`
+  - `cli/main.py:1255-1259`
+  - `tradingagents/graph/propagation.py:82`
+- **[behavior]** _run_graph stores the decision as a pending memory-log entry (no LLM call) after every run via memory_log.store_decision, with an idempotency guard on '[date | ticker |' ... '| pending]'.
+  - `tradingagents/graph/trading_graph.py:564-569`
+  - `tradingagents/agents/utils/memory.py:30-49`
+- **[packaging]** tradingagents/graph/__init__.py re-exports Reflector and SignalProcessor (but not the analyst_execution or checkpointer symbols) alongside TradingAgentsGraph, ConditionalLogic, GraphSetup, Propagator.
+  - `tradingagents/graph/__init__.py:1-17`
+- **[wiring]** External callers of these modules: setup.py and cli/main.py (analyst_execution); trading_graph.py, cli/main.py, tests (checkpointer); trading_graph.py, tests/test_memory_log.py (reflection); trading_graph.py, scripts/smoke_structured_output.py, tests (signal_processing); trading_graph.py, cli/main.py, tests (reporting).
+  - `tradingagents/graph/setup.py:25`
+  - `cli/main.py:45-52`
+  - `tradingagents/graph/trading_graph.py:36-43`
+  - `cli/main.py:1319-1320`
+  - `scripts/smoke_structured_output.py:29`
+  - `tests/test_memory_log.py:12`
+  - `tests/test_reporting.py:9`
+- **[wiring]** Callees: checkpointer imports langgraph.checkpoint.sqlite.SqliteSaver and tradingagents.dataflows.utils.safe_ticker_component; signal_processing imports RATING_REVIEW/extract_rating from tradingagents.agents.utils.rating; analyst_execution and reporting import stdlib only; reflection depends only on the injected LLM's .invoke.
+  - `tradingagents/graph/checkpointer.py:14-16`
+  - `tradingagents/graph/signal_processing.py:17`
+  - `tradingagents/graph/analyst_execution.py:1-3`
+  - `tradingagents/reporting.py:9-10`
+  - `tradingagents/graph/reflection.py:3`
+- **[test]** Tests covering this subsystem: tests/test_analyst_execution.py, tests/test_checkpoint_resume.py, tests/test_checkpoint_lifecycle.py, tests/test_signal_processing.py, tests/test_reporting.py, and the deferred-reflection section of tests/test_memory_log.py.
+  - `tests/test_analyst_execution.py:1-8`
+  - `tests/test_checkpoint_resume.py:9-15`
+  - `tests/test_checkpoint_lifecycle.py:18-19`
+  - `tests/test_signal_processing.py:13-20`
+  - `tests/test_reporting.py:8-9`
+  - `tests/test_memory_log.py:389-390`
+- **[cli]** Checkpoint resume is documented as opt-in via --checkpoint with per-ticker SQLite under ~/.tradingagents/cache/checkpoints/<TICKER>.db and cleared automatically on success; --clear-checkpoints resets all before a run.
+  - `README.md:247-256`
+  - `CHANGELOG.md:253-256`
+  - `cli/main.py:1312-1321`
+
+### Gotchas (20)
+
+- Signal is 5-tier (Buy/Overweight/Hold/Underweight/Sell) or 'REVIEW', not BUY/SELL/HOLD; any consumer expecting 3-tier must map it and must guard with is_review() first (tradingagents/graph/signal_processing.py:29-38; tradingagents/graph/trading_graph.py:414-418).
+- extract_rating's label regex 'rating.*?[:\-][\s*]*(\w+)' matches any line containing 'rating' followed by ':' or '-' and a tier word, and the fallback matches the first standalone tier word anywhere in the text — so free-text decisions mentioning 'sell-side' or 'hold' in prose can be mis-read; it is only robust because render_pm_decision puts '**Rating**: X' on line 1 (tradingagents/agents/utils/rating.py:37-66; tradingagents/agents/schemas.py:244-246).
+- Reflector returns llm.invoke(...).content assumed to be a str; providers that return content as a list of blocks would write a non-string into the memory log (tradingagents/graph/reflection.py:57).
+- Reflection LLM calls happen on every propagate() start for all same-ticker pending entries whose 5-day window has traded, before and outside the checkpoint scope; a crash after reflection but before store_decision can re-run reflections only if the batch write did not land (tradingagents/graph/trading_graph.py:420-429, 326-365).
+- Only same-ticker pending entries are resolved per run; other tickers' entries accumulate until that ticker is run again (tradingagents/graph/trading_graph.py:332-334).
+- holding_days=5 is a hard-coded default in _fetch_returns and is never sourced from config (tradingagents/graph/trading_graph.py:273-276).
+- begin_checkpoint opens the SqliteSaver connection and then calls checkpoint_step, which opens a second connection to the same DB via get_checkpointer while the first is still open (tradingagents/graph/trading_graph.py:446-452; tradingagents/graph/checkpointer.py:59-70).
+- clear_checkpoint deletes only from the 'writes' and 'checkpoints' tables and swallows sqlite3.OperationalError, so a schema mismatch or extra tables silently leave residue (tradingagents/graph/checkpointer.py:84-98).
+- begin_checkpoint replaces self.graph with a checkpointed compile; end_checkpoint recompiles the plain graph. Any code holding a reference to the old self.graph across begin/end streams the wrong graph (tradingagents/graph/trading_graph.py:448, 475).
+- checkpoint_input relies on the instance flag self._resuming set by begin_checkpoint; calling it without begin_checkpoint always returns the initial state (tradingagents/graph/trading_graph.py:442, 453, 468).
+- Comments in both stream paths call chunks 'per-node deltas', but get_graph_args sets stream_mode='values' (full state snapshots); dict.update merging still yields the final state (tradingagents/graph/trading_graph.py:550-554; cli/main.py:1255-1259; tradingagents/graph/propagation.py:82).
+- sync_analyst_tracker_from_chunk and update_analyst_statuses assume sequential analysts (exactly one 'in progress'); if parallel execution is added later the timing inference breaks (tradingagents/graph/analyst_execution.py:117-135; cli/main.py:853-898).
+- AnalystWallTimeTracker.mark_started uses setdefault, so the CLI's early mark_started(selected_analyst_keys[0]) at cli/main.py:1104 fixes the first analyst's start; subsequent analysts' start times are the first chunk time at which they became 'active', which is the previous analyst's completion chunk (tradingagents/graph/analyst_execution.py:85, 133-135).
+- write_report_tree writes the Portfolio Manager section only if risk_debate_state is present and uses risk['judge_decision'], not final_trade_decision; a state with only final_trade_decision produces no 5_portfolio/decision.md (tradingagents/reporting.py:71-96).
+- write_report_tree does not sanitize ticker or save_path itself; TradingAgentsGraph.save_reports sanitizes with safe_ticker_component only for the default path, while the CLI passes the raw user ticker into a Path under cwd (tradingagents/reporting.py:13-16; tradingagents/graph/trading_graph.py:500-506; cli/main.py:1284-1291).
+- Report parity between CLI and API exists only for write_report_tree; the CLI additionally writes incremental <section>.md files and message_tool.log under <results_dir>/<ticker>/<date>/, and _run_graph writes a JSON state log — three different on-disk artifact sets (cli/main.py:1029-1084; tradingagents/graph/trading_graph.py:576-616).
+- main.py still carries a stale commented '# ta.reflect_and_remember(1000)' although the method was removed and tests assert its absence (main.py:19; tests/test_memory_log.py:856-858).
+- pyproject.toml declares version 0.4.0 while the task labels this commit v0.4.1; CHANGELOG/README describe v0.4.0 features (pyproject.toml:7; README.md:33).
+- SignalProcessor is exported from tradingagents.graph but analyst_execution and checkpointer symbols are not; import them from their modules directly (tradingagents/graph/__init__.py:1-17).
+- The memory log's rating tag uses parse_rating (silent Hold default) while the returned signal uses extract_rating (REVIEW), so a REVIEW-signal run is logged as 'Hold' in trading_memory.md (tradingagents/agents/utils/memory.py:45; tradingagents/graph/signal_processing.py:37-38).
+
+---
+
+## graph-core (tradingagents/graph: __init__, trading_graph, setup, propagation, conditional_logic; plus imported analyst_execution, checkpointer, reflection, signal_processing)
+
+### Claims (55)
+
+- **[wiring]** TradingAgentsGraph.__init__ signature is (selected_analysts=("market","social","news","fundamentals"), debug=False, config: dict|None=None, callbacks: list|None=None).
+  - `tradingagents/graph/trading_graph.py:82-88`
+- **[config]** When config is None the constructor uses the module-level DEFAULT_CONFIG object directly (no copy) and immediately pushes it into the dataflows global config via set_config.
+  - `tradingagents/graph/trading_graph.py:98`
+  - `tradingagents/graph/trading_graph.py:102`
+  - `tradingagents/dataflows/config.py:16-30`
+- **[behavior]** The constructor creates data_cache_dir and results_dir on disk as a side effect.
+  - `tradingagents/graph/trading_graph.py:105-106`
+- **[llm]** Two LLMs are instantiated eagerly via create_llm_client(provider=config['llm_provider'], model=..., base_url=config.get('backend_url'), **llm_kwargs).get_llm(): deep_thinking_llm from 'deep_think_llm' and quick_thinking_llm from 'quick_think_llm'.
+  - `tradingagents/graph/trading_graph.py:115-129`
+  - `tradingagents/llm_clients/factory.py:5-54`
+- **[wiring]** Callbacks passed to the constructor are injected into the LLM constructor kwargs (llm_kwargs['callbacks']), not into the graph invoke config on the propagate() path.
+  - `tradingagents/graph/trading_graph.py:112-113`
+  - `tradingagents/graph/trading_graph.py:527`
+- **[llm]** _get_provider_kwargs maps google->thinking_level, openai->reasoning_effort, anthropic->effort (only when set), and forwards temperature as float, max_retries (validated >=0 int), and max_tokens (as 'max_output_tokens' for google, else 'max_tokens', validated >0 int).
+  - `tradingagents/graph/trading_graph.py:168-208`
+  - `tradingagents/graph/trading_graph.py:48-76`
+- **[wiring]** Tool nodes are a dict of four langgraph ToolNodes: market=[get_stock_data, get_indicators, get_verified_market_snapshot]; social=[get_news]; news=[get_news, get_global_news, get_insider_transactions, get_macro_indicators, get_prediction_markets]; fundamentals=[get_fundamentals, get_balance_sheet, get_cashflow, get_income_statement].
+  - `tradingagents/graph/trading_graph.py:210-250`
+  - `tradingagents/graph/trading_graph.py:15-30`
+- **[config]** ConditionalLogic is constructed from config['max_debate_rounds'] and config['max_risk_discuss_rounds']; Propagator from config.get('max_recur_limit', 100); defaults are 1, 1, 100.
+  - `tradingagents/graph/trading_graph.py:137-150`
+  - `tradingagents/default_config.py:116-118`
+- **[behavior]** SignalProcessor receives quick_thinking_llm but ignores it; process_signal is a deterministic heuristic returning a 5-tier rating or 'REVIEW'.
+  - `tradingagents/graph/trading_graph.py:152`
+  - `tradingagents/graph/signal_processing.py:23-38`
+  - `tradingagents/agents/utils/rating.py:31`
+- **[wiring]** The uncompiled StateGraph is kept as self.workflow and compiled to self.graph; begin_checkpoint recompiles self.graph with a checkpointer and end_checkpoint recompiles without one.
+  - `tradingagents/graph/trading_graph.py:163-164`
+  - `tradingagents/graph/trading_graph.py:448`
+  - `tradingagents/graph/trading_graph.py:475`
+- **[wiring]** GraphSetup.setup_graph builds StateGraph(AgentState) and, per selected analyst spec, adds exactly three nodes named spec.agent_node, spec.clear_node, spec.tool_node.
+  - `tradingagents/graph/setup.py:95`
+  - `tradingagents/graph/setup.py:98-101`
+- **[wiring]** Analyst node names by key: market -> 'Market Analyst'/'Msg Clear Market'/'tools_market'; social -> 'Sentiment Analyst'/'Msg Clear Sentiment'/'tools_social'; news -> 'News Analyst'/'Msg Clear News'/'tools_news'; fundamentals -> 'Fundamentals Analyst'/'Msg Clear Fundamentals'/'tools_fundamentals'.
+  - `tradingagents/graph/analyst_execution.py:20-53`
+- **[wiring]** The eight fixed nodes are 'Bull Researcher', 'Bear Researcher', 'Research Manager', 'Trader', 'Aggressive Analyst', 'Neutral Analyst', 'Conservative Analyst', 'Portfolio Manager'; with all four analysts the graph has 20 nodes.
+  - `tradingagents/graph/setup.py:104-111`
+  - `tradingagents/graph/setup.py:98-101`
+- **[llm]** LLM assignment: all four analysts, Bull, Bear, Trader, Aggressive, Neutral, Conservative use quick_thinking_llm; Research Manager and Portfolio Manager use deep_thinking_llm.
+  - `tradingagents/graph/setup.py:75-92`
+- **[wiring]** Edge START -> plan.specs[0].agent_node (the first selected analyst, in caller-supplied order).
+  - `tradingagents/graph/setup.py:115`
+- **[wiring]** For each analyst i: conditional edge agent_node -> router getattr(conditional_logic, f'should_continue_{key}') with path list [tool_node, clear_node]; fixed edge tool_node -> agent_node; fixed edge clear_node -> next analyst's agent_node, or -> 'Bull Researcher' for the last analyst.
+  - `tradingagents/graph/setup.py:118-135`
+- **[wiring]** Both 'Bull Researcher' and 'Bear Researcher' have a conditional edge driven by should_continue_debate with the full DEBATE_PATH_MAP {'Bull Researcher','Bear Researcher','Research Manager'} (identity mapping).
+  - `tradingagents/graph/setup.py:32-36`
+  - `tradingagents/graph/setup.py:138-143`
+- **[wiring]** Fixed edges 'Research Manager' -> 'Trader' and 'Trader' -> 'Aggressive Analyst'.
+  - `tradingagents/graph/setup.py:144-145`
+- **[wiring]** 'Aggressive Analyst', 'Conservative Analyst', and 'Neutral Analyst' each have a conditional edge driven by should_continue_risk_analysis with the full RISK_ANALYSIS_PATH_MAP {'Aggressive Analyst','Conservative Analyst','Neutral Analyst','Portfolio Manager'}.
+  - `tradingagents/graph/setup.py:37-42`
+  - `tradingagents/graph/setup.py:147-152`
+- **[wiring]** Fixed edge 'Portfolio Manager' -> END; setup_graph returns the uncompiled workflow.
+  - `tradingagents/graph/setup.py:154-156`
+- **[state]** Analyst routers branch on state['messages'][-1].tool_calls: truthy -> tool node name, else the Msg Clear node name; should_continue_social returns 'tools_social' / 'Msg Clear Sentiment' (legacy 'social' key, renamed label).
+  - `tradingagents/graph/conditional_logic.py:14-50`
+- **[state]** Investment debate terminates when investment_debate_state['count'] >= 2 * max_debate_rounds (route 'Research Manager'); otherwise routes to 'Bear Researcher' if current_response startswith 'Bull' else 'Bull Researcher'.
+  - `tradingagents/graph/conditional_logic.py:52-61`
+- **[state]** Bull and Bear researcher nodes each increment investment_debate_state.count by 1 and set current_response to 'Bull Analyst: ...' / 'Bear Analyst: ...', so one debate round = one Bull turn + one Bear turn; default sequence is Bull(count=1) -> Bear(count=2) -> Research Manager.
+  - `tradingagents/agents/researchers/bull_researcher.py:52-62`
+  - `tradingagents/agents/researchers/bear_researcher.py:54-64`
+  - `tradingagents/graph/propagation.py:48`
+- **[state]** Risk debate terminates when risk_debate_state['count'] >= 3 * max_risk_discuss_rounds (route 'Portfolio Manager'); otherwise latest_speaker startswith 'Aggressive' -> 'Conservative Analyst', startswith 'Conservative' -> 'Neutral Analyst', anything else -> 'Aggressive Analyst'.
+  - `tradingagents/graph/conditional_logic.py:63-73`
+- **[state]** Each risk debator increments risk_debate_state.count by 1 and sets latest_speaker to 'Aggressive'/'Conservative'/'Neutral'; default sequence is Aggressive(1) -> Conservative(2) -> Neutral(3) -> Portfolio Manager.
+  - `tradingagents/agents/risk_mgmt/aggressive_debator.py:53-59`
+  - `tradingagents/agents/risk_mgmt/conservative_debator.py:53-61`
+  - `tradingagents/agents/risk_mgmt/neutral_debator.py:53-59`
+  - `tradingagents/graph/propagation.py:62`
+- **[state]** Research Manager writes investment_debate_state.judge_decision/current_response = investment_plan and preserves count; Portfolio Manager writes risk_debate_state.judge_decision = final_trade_decision, latest_speaker='Judge', preserves count, and also sets top-level final_trade_decision.
+  - `tradingagents/agents/managers/research_manager.py:56-68`
+  - `tradingagents/agents/managers/portfolio_manager.py:77-93`
+- **[test]** Router fall-through under label drift (empty/translated/renamed speaker) always yields a key present in the shared path maps, verified by unit tests; this was introduced for #1088.
+  - `tradingagents/graph/setup.py:28-31`
+  - `tests/test_risk_router_path_map.py:24-81`
+  - `CHANGELOG.md:80-82`
+- **[state]** Propagator.create_initial_state seeds messages=[('human', company_name)], asset_type, instrument_context, trade_date=str(trade_date), past_context, zeroed InvestDebateState and RiskDebateState (count=0, latest_speaker=''), and empty market/fundamentals/sentiment/news reports.
+  - `tradingagents/graph/propagation.py:18-69`
+- **[config]** Propagator.get_graph_args returns {'stream_mode': 'values', 'config': {'recursion_limit': max_recur_limit}} and adds 'callbacks' to config only when a non-empty list is passed.
+  - `tradingagents/graph/propagation.py:71-84`
+- **[behavior]** propagate(company_name, trade_date, asset_type='stock') sets self.ticker, calls _resolve_pending_entries(company_name) BEFORE running the graph, then runs _run_graph inside checkpoint_scope and returns (final_state, signal).
+  - `tradingagents/graph/trading_graph.py:404-429`
+- **[state]** _run_graph computes past_context via memory_log.get_past_context(company, as_of=_memory_as_of(trade_date)) and instrument_context via resolve_instrument_context, then builds the initial state with both.
+  - `tradingagents/graph/trading_graph.py:516-526`
+- **[behavior]** _memory_as_of returns the trade date string only when it is lexicographically before today's YYYY-MM-DD (historical/backtest run), else None (no point-in-time filter).
+  - `tradingagents/graph/trading_graph.py:379-388`
+  - `tradingagents/agents/utils/memory.py:70-84`
+- **[behavior]** When a checkpoint thread id is present, _run_graph sets args['config']['configurable']['thread_id']; the graph input is None on resume (so LangGraph continues) else the initial state.
+  - `tradingagents/graph/trading_graph.py:529-535`
+  - `tradingagents/graph/trading_graph.py:460-468`
+- **[behavior]** In debug mode _run_graph iterates self.graph.stream(graph_input, **args), pretty-prints the trailing message only when (type, content) changes, appends chunks to a trace only when chunk['messages'] is truthy, and merges via final_state.update(chunk); non-debug uses self.graph.invoke.
+  - `tradingagents/graph/trading_graph.py:536-556`
+- **[behavior]** After the run, _run_graph stores curr_state, writes a JSON state log, appends a pending memory-log entry via store_decision(ticker, trade_date, final_trade_decision), clears the checkpoint, and returns process_signal(final_state['final_trade_decision']).
+  - `tradingagents/graph/trading_graph.py:558-574`
+  - `tradingagents/agents/utils/memory.py:30-49`
+- **[data]** _log_state writes results_dir/<safe_ticker>/TradingAgentsStrategy_logs/full_states_log_<trade_date>.json containing reports, both debate histories/judge decisions, investment_plan, trader plan and final decision (but not count, latest_speaker, messages, asset_type, instrument_context or past_context).
+  - `tradingagents/graph/trading_graph.py:576-616`
+  - `tradingagents/dataflows/utils.py:17-29`
+- **[behavior]** _resolve_pending_entries only settles pending entries whose ticker equals the current ticker; for each it calls _fetch_returns (yfinance, holding_days=5, +7 day buffer, requires > holding_days bars in both series) and Reflector.reflect_on_final_decision, then one batch_update_with_outcomes.
+  - `tradingagents/graph/trading_graph.py:326-365`
+  - `tradingagents/graph/trading_graph.py:273-324`
+- **[config]** _resolve_benchmark returns config['benchmark_ticker'] when set, else the first benchmark_map entry whose non-empty suffix matches the upper-cased ticker, else benchmark_map[''] (SPY).
+  - `tradingagents/graph/trading_graph.py:252-271`
+  - `tradingagents/default_config.py:157-169`
+- **[config]** Checkpointing is gated on config['checkpoint_enabled'] (default False); begin_checkpoint returns None and leaves self.graph untouched when disabled.
+  - `tradingagents/graph/trading_graph.py:442-444`
+  - `tradingagents/default_config.py:111`
+  - `tests/test_checkpoint_lifecycle.py:63-70`
+- **[behavior]** Checkpoint thread id = sha256('TICKER:date:signature')[:16] where signature = 'analysts=a,b|debate=N|risk=N|asset=X', so changing analyst selection, debate depth, risk depth, or asset type invalidates a resume.
+  - `tradingagents/graph/trading_graph.py:390-402`
+  - `tradingagents/graph/checkpointer.py:28-38`
+  - `tests/test_checkpoint_resume.py:195-214`
+- **[data]** Checkpoint DBs are per-ticker SQLite files at <data_cache_dir>/checkpoints/<SAFE_UPPER_TICKER>.db; clear_checkpoint deletes only that thread's rows from the 'writes' and 'checkpoints' tables.
+  - `tradingagents/graph/checkpointer.py:19-25`
+  - `tradingagents/graph/checkpointer.py:84-98`
+- **[state]** Msg Clear nodes (create_msg_delete) emit RemoveMessage for every message in state and append a single HumanMessage placeholder anchored to the instrument context and trade date, so each analyst starts with a clean message list; reports propagate via state keys, not messages.
+  - `tradingagents/agents/utils/agent_utils.py:204-228`
+  - `tradingagents/graph/setup.py:100`
+- **[state]** Analyst nodes return {'messages': [result], '<x>_report': report} where report is result.content only when the AIMessage has zero tool_calls, otherwise ''.
+  - `tradingagents/agents/analysts/market_analyst.py:81-92`
+  - `tradingagents/agents/analysts/news_analyst.py:59-66`
+  - `tradingagents/agents/analysts/fundamentals_analyst.py:59-66`
+- **[wiring]** The Trader node is functools.partial(trader_node, name='Trader') and is the only node that appends an AIMessage after the analysts and sets 'sender'.
+  - `tradingagents/agents/trader/trader.py:24`
+  - `tradingagents/agents/trader/trader.py:77-83`
+  - `tradingagents/graph/trading_graph.py:542-544`
+- **[behavior]** resolve_instrument_context calls resolve_instrument_identity (lru_cache(256), yfinance .info, fail-open to {}) then build_instrument_context; agents read it via get_instrument_context_from_state which falls back to ticker-only context.
+  - `tradingagents/graph/trading_graph.py:367-377`
+  - `tradingagents/agents/utils/agent_utils.py:92-133`
+  - `tradingagents/agents/utils/agent_utils.py:186-201`
+- **[behavior]** build_analyst_execution_plan raises ValueError on an unknown analyst key or an empty selection, so setup_graph cannot build a graph with zero analysts.
+  - `tradingagents/graph/analyst_execution.py:56-69`
+  - `tradingagents/graph/setup.py:73`
+- **[cli]** External callers: main.py constructs TradingAgentsGraph(debug=True, config=DEFAULT_CONFIG.copy()) and calls propagate('NVDA','2024-05-10'); cli/main.py constructs TradingAgentsGraph(selected_analyst_keys, config=config, debug=True, callbacks=[stats_handler]).
+  - `main.py:1-16`
+  - `cli/main.py:45-51`
+  - `cli/main.py:1020-1025`
+- **[cli]** The CLI bypasses propagate(): it calls graph.resolve_instrument_context, graph.propagator.create_initial_state (without past_context), graph.propagator.get_graph_args(callbacks=[stats_handler]), graph.begin_checkpoint, streams graph.graph.stream(graph.checkpoint_input(init_agent_state), **args), then graph.clear_checkpoint_on_success and graph.end_checkpoint in finally; cli/main.py has no reference to memory_log, store_decision, past_context, _log_state or process_signal.
+  - `cli/main.py:1113-1144`
+  - `cli/main.py:1246-1259`
+- **[wiring]** Modules called out to from graph-core: tradingagents.agents factories, agents.utils.agent_states, agents.utils.agent_utils tools, agents.utils.memory.TradingMemoryLog, dataflows.config.set_config, dataflows.utils.safe_ticker_component, dataflows.symbol_utils.normalize_symbol (lazy), default_config.DEFAULT_CONFIG, llm_clients.create_llm_client, reporting.write_report_tree, yfinance, langgraph StateGraph/START/END/ToolNode, langgraph.checkpoint.sqlite.SqliteSaver.
+  - `tradingagents/graph/trading_graph.py:11-43`
+  - `tradingagents/graph/setup.py:5-26`
+  - `tradingagents/graph/trading_graph.py:287`
+  - `tradingagents/graph/checkpointer.py:14-16`
+- **[test]** Tests instantiate TradingAgentsGraph with object.__new__ and set attributes manually to test _get_provider_kwargs, _fetch_returns, _run_signature, save_reports, begin/end_checkpoint, and process_signal without building LLMs.
+  - `tests/test_checkpoint_lifecycle.py:48-57`
+  - `tests/test_temperature_config.py:67-71`
+  - `tests/test_signal_processing.py:131-133`
+  - `tests/test_checkpoint_resume.py:195-214`
+  - `tests/test_market_toolnode.py:10-16`
+- **[behavior]** TradingAgentsGraph has no reflect_and_remember method (main.py comment references a removed API; a test asserts absence).
+  - `main.py:18-19`
+  - `tests/test_memory_log.py:856-858`
+- **[config]** All debate/risk/analyst config keys are env-overridable via TRADINGAGENTS_MAX_DEBATE_ROUNDS, TRADINGAGENTS_MAX_RISK_ROUNDS, TRADINGAGENTS_CHECKPOINT_ENABLED etc., coerced to the default's type at DEFAULT_CONFIG import time.
+  - `tradingagents/default_config.py:10-29`
+  - `tradingagents/default_config.py:59-72`
+- **[packaging]** graph/__init__.py exports TradingAgentsGraph, ConditionalLogic, GraphSetup, Propagator, Reflector, SignalProcessor only; checkpointer and analyst_execution must be imported by full module path (as cli/main.py does).
+  - `tradingagents/graph/__init__.py:3-17`
+  - `cli/main.py:45-50`
+  - `cli/main.py:1319`
+- **[packaging]** Dependency pins relevant to graph-core: langgraph>=0.4.8, langgraph-checkpoint-sqlite>=2.0.0, langchain-core>=0.3.81; pyproject version string is 0.4.0 although the clone is the v0.4.1 merge commit.
+  - `pyproject.toml:7`
+  - `pyproject.toml:12-19`
+- **[behavior]** save_reports(final_state, ticker, save_path=None) defaults save_path to results_dir/reports/<safe_ticker>_<YYYYmmdd_HHMMSS> and delegates to reporting.write_report_tree.
+  - `tradingagents/graph/trading_graph.py:494-507`
+  - `tradingagents/reporting.py:13-16`
+
+### Gotchas (21)
+
+- config=None uses the shared DEFAULT_CONFIG dict itself (trading_graph.py:98) and set_config deep-merges it into the dataflows global (dataflows/config.py:16-30); README/main.py copy it first, so mutating self.config on a default-constructed graph mutates the module default.
+- Constructor callbacks are bound to the LLM constructors only (trading_graph.py:112-113); propagate()'s _run_graph calls propagator.get_graph_args() with no callbacks (527), so tool-execution callbacks are attached only on the CLI path (cli/main.py:1128).
+- The CLI does not go through propagate(): no past_context injection, no pending-entry resolution, no memory_log.store_decision, no _log_state, no process_signal (cli/main.py:1113-1259 vs trading_graph.py:509-574). README.md:243 says 'The decision log is always on', which only holds for programmatic propagate() callers based on cli/main.py contents.
+- should_continue_debate's inline comment says '3 rounds of back-and-forth between 2 agents' but the threshold is 2 * max_debate_rounds (conditional_logic.py:55-57); the risk comment '3 rounds ... between 3 agents' likewise describes 3 * max_risk_discuss_rounds.
+- Debate ordering relies on string prefixes: current_response.startswith('Bull') (conditional_logic.py:59) and latest_speaker.startswith('Aggressive'/'Conservative') (69-71). Agents hard-code 'Bull Analyst: ' / 'Bear Analyst: ' (bull_researcher.py:52; bear_researcher.py:54) and 'Aggressive'/'Conservative'/'Neutral' (aggressive_debator.py:53 etc.). Drift makes the router fall through to 'Bull Researcher'/'Aggressive Analyst' -- no crash thanks to the full path maps (setup.py:28-42), but speaker order would silently repeat.
+- Analyst conditional edges pass a list [tool_node, clear_node] as the path map (setup.py:127), so router return strings must equal node names exactly; the routers are looked up by getattr(f'should_continue_{spec.key}') (setup.py:126), so adding a new analyst key requires a matching ConditionalLogic method or setup fails with AttributeError.
+- The 'social' key vs 'Sentiment' label mismatch is intentional back-compat: key 'social', tool node 'tools_social', but agent/clear nodes 'Sentiment Analyst'/'Msg Clear Sentiment' (analyst_execution.py:28-38; conditional_logic.py:22-34).
+- Analyst routers access last_message.tool_calls without hasattr guard (conditional_logic.py:18,32,40,48); safe only because analyst nodes always append an AIMessage (market_analyst.py:90-91).
+- Debug-path stream merging: chunks are only appended to trace when chunk['messages'] is truthy (trading_graph.py:540,549); with stream_mode='values' the seed human message guarantees non-empty messages, but the inline comments describe chunks as 'per-node deltas' (550-551; cli/main.py:1255) whereas stream_mode='values' yields full state snapshots (propagation.py:82).
+- The Trader is the only post-analyst node that appends to messages (trader.py:78), so the trailing message repeats across chunks for Bull/Bear/RM/risk/PM steps; debug printing dedups on (type, content) (trading_graph.py:542-548).
+- propagate() performs network + LLM work BEFORE the graph runs: _resolve_pending_entries does yfinance history calls and one Reflector LLM call per settled same-ticker pending entry (trading_graph.py:340-353), and resolve_instrument_context does a yfinance .info lookup (agent_utils.py:113, cached per process).
+- _fetch_returns hard-codes holding_days=5 and a +7 calendar-day fetch buffer (trading_graph.py:274,291); it returns all-None when either series has <= holding_days bars, leaving the entry pending (303-304).
+- Only same-ticker pending entries are resolved per run; other tickers' entries stay pending until that ticker is run again (trading_graph.py:326-336, docstring 333-334).
+- _memory_as_of compares ISO date strings lexicographically against datetime.now() (trading_graph.py:387-388); a non-ISO trade_date would silently disable or misapply the point-in-time filter.
+- begin_checkpoint mutates self.graph and self._checkpointer_ctx (trading_graph.py:446-448); a single TradingAgentsGraph instance is not safe for concurrent propagate() calls. checkpoint_step also opens and closes a separate SqliteSaver connection before begin_checkpoint opens the long-lived one (checkpointer.py:59-70; trading_graph.py:446-451).
+- The message-clear design means downstream agents never see prior analysts' raw tool outputs -- only the report strings in state (agent_utils.py:215-226; setup.py:100). Risk debators and researchers read state['*_report'] directly (bull_researcher.py:17-20).
+- recursion_limit (max_recur_limit, default 100) is the only guard if debate counters were ever not incremented; CHANGELOG.md:229 notes max_recur_limit was previously read but not applied.
+- _log_state omits count, latest_speaker, current_*_response, asset_type, instrument_context, past_context and messages (trading_graph.py:578-606); the JSON file name uses the raw trade_date string (614).
+- SignalProcessor returns 'REVIEW' (not Hold) for unparseable decisions (signal_processing.py:37-38); propagate() surfaces it as the second tuple element -- callers mapping to an enum must guard with rating.is_review (trading_graph.py:414-418).
+- main.py:19 references ta.reflect_and_remember(1000) in a comment, but the method no longer exists (tests/test_memory_log.py:856-858).
+- pyproject.toml:7 still says version = '0.4.0' at the v0.4.1 merge commit (git log: 9dee508).
+
+---
+
+## agents-debate-and-decision
+
+### Claims (50)
+
+- **[wiring]** All eight debate/decision factories are re-exported from tradingagents.agents and are the only creators of these nodes; GraphSetup.setup_graph is the sole production caller.
+  - `tradingagents/agents/__init__.py:8-15`
+  - `tradingagents/graph/setup.py:8-22`
+  - `tradingagents/graph/setup.py:83-92`
+- **[llm]** LLM tier assignment: bull researcher, bear researcher, trader, aggressive, neutral, and conservative debators use quick_thinking_llm; research manager and portfolio manager use deep_thinking_llm.
+  - `tradingagents/graph/setup.py:83-92`
+  - `tradingagents/graph/trading_graph.py:115-129`
+  - `tradingagents/graph/trading_graph.py:141-146`
+- **[config]** Default model ids are deep_think_llm='gpt-5.6' and quick_think_llm='gpt-5.6-luna' with provider 'openai'; overridable via TRADINGAGENTS_DEEP_THINK_LLM / TRADINGAGENTS_QUICK_THINK_LLM.
+  - `tradingagents/default_config.py:82-84`
+  - `tradingagents/default_config.py:12-13`
+- **[wiring]** Graph node names are exactly 'Bull Researcher', 'Bear Researcher', 'Research Manager', 'Trader', 'Aggressive Analyst', 'Neutral Analyst', 'Conservative Analyst', 'Portfolio Manager'.
+  - `tradingagents/graph/setup.py:104-111`
+- **[wiring]** Edge wiring: last analyst's clear node -> 'Bull Researcher'; Bull/Bear -> conditional should_continue_debate with DEBATE_PATH_MAP; 'Research Manager' -> 'Trader'; 'Trader' -> 'Aggressive Analyst'; each risk node -> conditional should_continue_risk_analysis with RISK_ANALYSIS_PATH_MAP; 'Portfolio Manager' -> END.
+  - `tradingagents/graph/setup.py:135`
+  - `tradingagents/graph/setup.py:138-143`
+  - `tradingagents/graph/setup.py:144-145`
+  - `tradingagents/graph/setup.py:147-152`
+  - `tradingagents/graph/setup.py:154`
+- **[behavior]** should_continue_debate returns 'Research Manager' when investment_debate_state.count >= 2*max_debate_rounds, else 'Bear Researcher' if current_response startswith 'Bull', else 'Bull Researcher'; so Bull always opens and Bear always speaks last before the judge.
+  - `tradingagents/graph/conditional_logic.py:52-61`
+  - `tradingagents/graph/setup.py:135`
+  - `tradingagents/agents/researchers/bull_researcher.py:52`
+- **[behavior]** should_continue_risk_analysis returns 'Portfolio Manager' when risk_debate_state.count >= 3*max_risk_discuss_rounds; otherwise latest_speaker 'Aggressive'->'Conservative Analyst', 'Conservative'->'Neutral Analyst', anything else->'Aggressive Analyst'; fixed order Aggressive -> Conservative -> Neutral.
+  - `tradingagents/graph/conditional_logic.py:63-73`
+  - `tradingagents/graph/setup.py:145`
+- **[config]** Defaults max_debate_rounds=1 and max_risk_discuss_rounds=1 (env TRADINGAGENTS_MAX_DEBATE_ROUNDS / TRADINGAGENTS_MAX_RISK_ROUNDS) give exactly one Bull and one Bear turn, and one turn each for the three risk analysts.
+  - `tradingagents/default_config.py:116-117`
+  - `tradingagents/default_config.py:16-17`
+  - `tradingagents/graph/trading_graph.py:137-140`
+- **[wiring]** Both routers' full return sets are mapped in shared DEBATE_PATH_MAP / RISK_ANALYSIS_PATH_MAP so a label drift (i18n, rename) can never hit a missing LangGraph path (#1088).
+  - `tradingagents/graph/setup.py:28-42`
+  - `tests/test_risk_router_path_map.py:24-81`
+- **[state]** InvestDebateState has fields bull_history, bear_history, history, current_response, judge_decision (all str) and count (int); RiskDebateState has aggressive_history, conservative_history, neutral_history, history, latest_speaker, current_aggressive_response, current_conservative_response, current_neutral_response, judge_decision, count.
+  - `tradingagents/agents/utils/agent_states.py:8-18`
+  - `tradingagents/agents/utils/agent_states.py:22-44`
+- **[state]** Propagator.create_initial_state seeds both debate states with empty strings and count=0, and places past_context and instrument_context in the top-level state.
+  - `tradingagents/graph/propagation.py:34-69`
+- **[state]** Bull node reads investment_debate_state (history, bull_history, current_response), market_report, sentiment_report, news_report, fundamentals_report, asset_type, instrument_context; it writes only investment_debate_state with history and bull_history extended by 'Bull Analyst: {content}', bear_history passed through, current_response=argument, count+1.
+  - `tradingagents/agents/researchers/bull_researcher.py:10-28`
+  - `tradingagents/agents/researchers/bull_researcher.py:50-62`
+- **[state]** Bear node is the mirror image: writes 'Bear Analyst: {content}' to history and bear_history, passes bull_history through, sets current_response, count+1.
+  - `tradingagents/agents/researchers/bear_researcher.py:52-64`
+- **[prompt]** opponent_argument_or_opening substitutes '(The {opponent} has not spoken yet — open the debate with your own case.)' whenever the opponent's latest response is empty/whitespace, used by all five debators (#1176).
+  - `tradingagents/agents/utils/agent_utils.py:68-79`
+  - `tradingagents/agents/researchers/bull_researcher.py:14-16`
+  - `tradingagents/agents/risk_mgmt/aggressive_debator.py:14-19`
+  - `tests/test_debate_opening.py:68-111`
+- **[prompt]** Researcher prompts adapt labels by asset_type: target_label 'stock' vs 'asset', and fundamentals label 'Company fundamentals report' vs 'Asset fundamentals report (may be unavailable for crypto)'.
+  - `tradingagents/agents/researchers/bull_researcher.py:22-28`
+  - `tradingagents/agents/researchers/bear_researcher.py:22-28`
+- **[llm]** Researchers and risk debators call llm.invoke(prompt) with a single string and use response.content as free text; no structured output or final-line requirement.
+  - `tradingagents/agents/researchers/bull_researcher.py:50-52`
+  - `tradingagents/agents/researchers/bear_researcher.py:52-54`
+  - `tradingagents/agents/risk_mgmt/aggressive_debator.py:44-46`
+  - `tradingagents/agents/risk_mgmt/conservative_debator.py:44-46`
+  - `tradingagents/agents/risk_mgmt/neutral_debator.py:44-46`
+- **[state]** Research Manager reads only investment_debate_state.history and instrument context (no raw analyst reports); writes investment_debate_state.judge_decision and current_response to the rendered plan (count unchanged) and top-level investment_plan.
+  - `tradingagents/agents/managers/research_manager.py:21-24`
+  - `tradingagents/agents/managers/research_manager.py:56-68`
+- **[data]** Research Manager output is rendered as '**Recommendation**: X' / '**Rationale**: ...' / '**Strategic Actions**: ...' where X is a 5-tier PortfolioRating.
+  - `tradingagents/agents/schemas.py:73-115`
+  - `tests/test_structured_agents.py:279-292`
+- **[prompt]** Trader reads company_of_interest, investment_plan, market_report; when market_report is non-empty it adds a system grounding sentence ('Ground concrete price levels ... in the technical market report's price structure') and a 'Technical Market Report:' user section (#1167).
+  - `tradingagents/agents/trader/trader.py:25-44`
+  - `tradingagents/agents/trader/trader.py:57-66`
+  - `tests/test_structured_agents.py:204-227`
+- **[state]** Trader is the only node in this subsystem writing to messages (AIMessage(content=trader_plan)) and sender ('Trader', bound via functools.partial); it also writes trader_investment_plan.
+  - `tradingagents/agents/trader/trader.py:77-83`
+- **[data]** Trader structured schema is 3-tier TraderAction (Buy/Hold/Sell) and the renderer always appends the line 'FINAL TRANSACTION PROPOSAL: **BUY|HOLD|SELL**' after optional Entry Price / Stop Loss / Position Sizing.
+  - `tradingagents/agents/schemas.py:54-65`
+  - `tradingagents/agents/schemas.py:160-182`
+  - `tests/test_structured_agents.py:37-68`
+- **[behavior]** 'FINAL TRANSACTION PROPOSAL: **BUY/HOLD/SELL**' also appears in the four analyst system prompts as a legacy stop-signal, but no graph code parses it; routing is purely count/label based.
+  - `tradingagents/agents/analysts/market_analyst.py:66-67`
+  - `tradingagents/agents/analysts/news_analyst.py:41-42`
+  - `tradingagents/agents/schemas.py:163-165`
+  - `tradingagents/graph/conditional_logic.py:52-73`
+- **[state]** Each risk debator reads risk_debate_state (history, own history, two opponents' current responses), the four reports, instrument context, and trader_investment_plan; the prompt embeds the trader decision verbatim.
+  - `tradingagents/agents/risk_mgmt/aggressive_debator.py:10-31`
+  - `tradingagents/agents/risk_mgmt/conservative_debator.py:10-31`
+  - `tradingagents/agents/risk_mgmt/neutral_debator.py:10-31`
+- **[state]** Each risk debator writes a full new risk_debate_state: history and own *_history extended by '{Role} Analyst: {content}', the other two histories and current responses passed through, own current_*_response=argument, latest_speaker set to 'Aggressive'|'Conservative'|'Neutral', count+1.
+  - `tradingagents/agents/risk_mgmt/aggressive_debator.py:46-62`
+  - `tradingagents/agents/risk_mgmt/conservative_debator.py:46-64`
+  - `tradingagents/agents/risk_mgmt/neutral_debator.py:46-62`
+- **[prompt]** Risk debator prompts instruct 'Output conversationally as if you are speaking without any special formatting' and hard-code the label 'Company Fundamentals Report' regardless of asset_type.
+  - `tradingagents/agents/risk_mgmt/aggressive_debator.py:39-42`
+  - `tradingagents/agents/risk_mgmt/conservative_debator.py:39-42`
+  - `tradingagents/agents/risk_mgmt/neutral_debator.py:39-42`
+- **[state]** Portfolio Manager reads risk_debate_state.history, investment_plan, trader_investment_plan, and past_context; it writes risk_debate_state.judge_decision, latest_speaker='Judge' (count unchanged) and top-level final_trade_decision.
+  - `tradingagents/agents/managers/portfolio_manager.py:31-36`
+  - `tradingagents/agents/managers/portfolio_manager.py:77-93`
+- **[prompt]** Memory injection happens ONLY in the Portfolio Manager: if state['past_context'] is non-empty, the prompt gains '- Lessons from prior decisions and outcomes:\n{past_context}' in the Context section; if empty the line is omitted entirely. No other agent in the subsystem references past_context.
+  - `tradingagents/agents/managers/portfolio_manager.py:36-41`
+  - `tradingagents/agents/managers/portfolio_manager.py:56-61`
+  - `tests/test_memory_log.py:729-745`
+  - `CHANGELOG.md:295-297`
+- **[wiring]** past_context is computed once per run in TradingAgentsGraph._run_graph via memory_log.get_past_context(company_name, as_of=_memory_as_of(trade_date)) and passed into Propagator.create_initial_state.
+  - `tradingagents/graph/trading_graph.py:516-526`
+  - `tradingagents/graph/propagation.py:18-40`
+- **[behavior]** get_past_context returns up to n_same=5 same-ticker resolved entries (tag + DECISION + REFLECTION) under 'Past analyses of {ticker} (most recent first):' and up to n_cross=3 cross-ticker entries (reflection only, or first 300 chars of decision) under 'Recent cross-ticker lessons:'; pending entries are excluded; with as_of set only entries whose resolved date <= as_of are used (#1251).
+  - `tradingagents/agents/utils/memory.py:70-107`
+  - `tradingagents/agents/utils/memory.py:318-334`
+- **[behavior]** _memory_as_of returns the trade date string when it is lexicographically before today's yyyy-mm-dd, else None (live runs see all resolved lessons).
+  - `tradingagents/graph/trading_graph.py:379-388`
+- **[behavior]** After the graph finishes, memory_log.store_decision appends a pending entry '[trade_date | ticker | rating | pending]\n\nDECISION:\n{final_trade_decision}<!-- ENTRY_END -->' using parse_rating (silent default 'Hold'); duplicates for the same (date, ticker) are skipped.
+  - `tradingagents/graph/trading_graph.py:565-569`
+  - `tradingagents/agents/utils/memory.py:13`
+  - `tradingagents/agents/utils/memory.py:30-49`
+  - `tradingagents/agents/utils/rating.py:69-78`
+- **[behavior]** At the start of the next run for the same ticker, _resolve_pending_entries fetches 5-day raw and alpha returns vs a benchmark (SPY default, suffix-mapped otherwise), calls Reflector.reflect_on_final_decision (quick LLM) and batch-writes resolved tags with resolution_date; only same-ticker pending entries are resolved per run.
+  - `tradingagents/graph/trading_graph.py:326-365`
+  - `tradingagents/graph/trading_graph.py:252-324`
+  - `tradingagents/graph/reflection.py:31-57`
+  - `tradingagents/default_config.py:157-169`
+- **[prompt]** The reflection prompt asks for exactly 2-4 sentences of plain prose covering (1) directional correctness citing alpha, (2) which thesis part held/failed, (3) one concrete lesson; input is raw return, alpha vs benchmark, and the final decision text.
+  - `tradingagents/graph/reflection.py:20-29`
+  - `tradingagents/graph/reflection.py:46-57`
+- **[behavior]** Legacy FinancialSituationMemory (per-agent BM25) and TradingAgentsGraph.reflect_and_remember were removed; create_portfolio_manager(llm) accepts only llm and raises TypeError if memory= is passed.
+  - `tests/test_memory_log.py:846-865`
+  - `CHANGELOG.md:303-304`
+  - `main.py:18-19`
+- **[llm]** RM, Trader, and PM share the structured-output pattern: bind_structured returns llm.with_structured_output(schema) or None on NotImplementedError/AttributeError; invoke_structured_or_freetext renders the Pydantic result or, on any exception or a None result, logs a warning and falls back once to plain_llm.invoke(prompt).content.
+  - `tradingagents/agents/utils/structured.py:42-56`
+  - `tradingagents/agents/utils/structured.py:59-89`
+  - `tests/test_structured_agents.py:157-171`
+  - `tests/test_structured_agents.py:229-239`
+- **[prompt]** NO_EXTERNAL_TOOLS ('Use only the evidence provided in this prompt. Do not call external tools or search the web; if something is missing, say so explicitly.') is embedded in the RM, Trader, and PM prompts because schema-only binding exposes exactly one tool and a stray tool call discards the structured attempt (#1130).
+  - `tradingagents/agents/utils/structured.py:31-39`
+  - `tradingagents/agents/managers/research_manager.py:46`
+  - `tradingagents/agents/trader/trader.py:53`
+  - `tradingagents/agents/managers/portfolio_manager.py:67`
+  - `tests/test_structured_agent_prompts.py:46-106`
+- **[data]** PortfolioDecision renders to '**Rating**: X' / '**Executive Summary**: ...' / '**Investment Thesis**: ...' with optional '**Price Target**:' and '**Time Horizon**:' lines; this exact shape is what SignalProcessor, memory log, CLI and reports parse.
+  - `tradingagents/agents/schemas.py:190-255`
+  - `tests/test_memory_log.py:747-765`
+  - `tests/test_signal_processing.py:42-49`
+- **[data]** Optional float fields (Trader entry_price/stop_loss, PM price_target) coerce placeholder strings ('None','N/A','null','-','TBD','unknown', '') to None via a before-validator (#1058).
+  - `tradingagents/agents/schemas.py:26-36`
+  - `tradingagents/agents/schemas.py:154-157`
+  - `tradingagents/agents/schemas.py:230-233`
+- **[prompt]** v0.4.1 commit a4acd8a (#1196) changed both manager prompts and both rating field descriptions to allow Hold for 'balanced, materially conflicting, ambiguous, or insufficient' evidence and to weigh sides 'independent of speaking order', replacing 'Be decisive' / 'reserve Hold for genuinely balanced'.
+  - `tradingagents/agents/managers/research_manager.py:39`
+  - `tradingagents/agents/managers/portfolio_manager.py:65`
+  - `tradingagents/agents/schemas.py:82-91`
+  - `tradingagents/agents/schemas.py:199-207`
+- **[behavior]** The final signal returned by propagate() is SignalProcessor.process_signal(final_trade_decision): a regex two-pass (explicit 'Rating: X' label, then first standalone 5-tier word) returning 'REVIEW' when nothing parses (#1170); the LLM argument to SignalProcessor is ignored.
+  - `tradingagents/graph/trading_graph.py:574`
+  - `tradingagents/graph/trading_graph.py:618-620`
+  - `tradingagents/graph/signal_processing.py:23-38`
+  - `tradingagents/agents/utils/rating.py:37-66`
+- **[prompt]** get_language_instruction() is appended to every prompt in the subsystem; it returns '' when config output_language is English and ' Write your entire response in {lang}.' otherwise (env TRADINGAGENTS_OUTPUT_LANGUAGE).
+  - `tradingagents/agents/utils/agent_utils.py:52-65`
+  - `tradingagents/agents/researchers/bull_researcher.py:48`
+  - `tradingagents/agents/risk_mgmt/neutral_debator.py:42`
+  - `tradingagents/agents/managers/portfolio_manager.py:67`
+  - `tradingagents/default_config.py:15`
+  - `tradingagents/default_config.py:114`
+- **[prompt]** Instrument identity context is read from state['instrument_context'] (resolved once at run start via yfinance) with a ticker-only fallback; crypto adds 'Treat it as a crypto asset rather than a company, and do not assume company fundamentals are available.'
+  - `tradingagents/agents/utils/agent_utils.py:136-201`
+  - `tradingagents/graph/trading_graph.py:367-377`
+  - `tradingagents/graph/trading_graph.py:519`
+- **[behavior]** reporting.write_report_tree persists bull_history->2_research/bull.md, bear_history->bear.md, debate judge_decision->manager.md, trader_investment_plan->3_trading/trader.md, risk histories->4_risk/{aggressive,conservative,neutral}.md, risk judge_decision->5_portfolio/decision.md, plus complete_report.md.
+  - `tradingagents/reporting.py:43-101`
+  - `tradingagents/graph/trading_graph.py:494-507`
+- **[behavior]** TradingAgentsGraph._log_state writes results_dir/{ticker}/TradingAgentsStrategy_logs/full_states_log_{date}.json containing the debate states (minus count/latest_speaker/current_* for risk), trader_investment_decision, investment_plan, final_trade_decision.
+  - `tradingagents/graph/trading_graph.py:576-616`
+- **[cli]** The Rich CLI maps investment_debate_state chunks to the 'investment_plan' report section (Bull/Bear/Research Manager sub-headers), trader_investment_plan to 'trader_investment_plan', and risk_debate_state to 'final_trade_decision', and flips agent status pills as judge_decision fields become non-empty.
+  - `cli/main.py:99-104`
+  - `cli/main.py:1172-1239`
+- **[config]** The checkpoint thread signature embeds max_debate_rounds and max_risk_discuss_rounds so resuming under a different debate depth starts fresh (#1089).
+  - `tradingagents/graph/trading_graph.py:390-402`
+  - `tradingagents/graph/trading_graph.py:445-458`
+- **[test]** Unit tests cover: opening-marker behaviour for all five debators; router path-map completeness; structured happy path and free-text fallback for RM/Trader/PM; NO_EXTERNAL_TOOLS presence; PM past_context inclusion/omission; render shapes.
+  - `tests/test_debate_opening.py:60-111`
+  - `tests/test_risk_router_path_map.py:24-81`
+  - `tests/test_structured_agents.py:174-311`
+  - `tests/test_structured_agent_prompts.py:46-106`
+  - `tests/test_memory_log.py:709-777`
+- **[test]** scripts/smoke_structured_output.py drives RM (deep), Trader (quick), PM (deep) and SignalProcessor directly against a real provider and asserts the section markers '**Recommendation**:', '**Action**:'+'FINAL TRANSACTION PROPOSAL:', '**Rating**:'/'**Executive Summary**:'/'**Investment Thesis**:'.
+  - `scripts/smoke_structured_output.py:126-156`
+- **[config]** Memory log path defaults to ~/.tradingagents/memory/trading_memory.md (env TRADINGAGENTS_MEMORY_LOG_PATH); memory_log_max_entries=None disables rotation; pending entries are never pruned.
+  - `tradingagents/default_config.py:76-80`
+  - `tradingagents/agents/utils/memory.py:18-26`
+  - `tradingagents/agents/utils/memory.py:248-283`
+- **[packaging]** The repo's pyproject declares version 0.4.0 while HEAD 9dee508 is the merge of the v0.4.1 branch (git describe v0.4.0-5-g9dee508); CHANGELOG top entry is 0.4.0 dated 2026-08-31.
+  - `pyproject.toml:7`
+  - `CHANGELOG.md:9`
+
+### Gotchas (20)
+
+- Portfolio Manager indexes risk_debate_state with [] (history, aggressive_history, ..., count) rather than .get(), so a partially-populated risk state raises KeyError; Research Manager uses .get() for the same pattern (tradingagents/agents/managers/portfolio_manager.py:31,79-87 vs research_manager.py:58-62).
+- Bull always opens and Bear always closes the investment debate (setup.py:135; conditional_logic.py:59-61); Neutral always closes the risk debate (conditional_logic.py:69-73). The only mitigation for order bias is prompt text telling the managers to ignore speaking order (research_manager.py:39; portfolio_manager.py:65).
+- Debate routing depends on the literal English prefix 'Bull' in current_response (conditional_logic.py:59) and 'Aggressive'/'Conservative' in latest_speaker (conditional_logic.py:69-71). The prefixes are hard-coded in code not LLM output (bull_researcher.py:52; aggressive_debator.py:53), so they survive output_language changes, but a label drift would make the router re-select the same speaker until the count limit ends the debate.
+- Each debate turn re-injects ALL four analyst reports plus the growing full history into the prompt (bull_researcher.py:39-46; aggressive_debator.py:35-40); token cost grows roughly linearly with rounds and each debator sees the same reports (5 debators x 4 reports minimum per run).
+- Risk debator prompts hard-code 'Company Fundamentals Report' even for crypto runs (aggressive_debator.py:39) while researcher prompts adapt the label (bull_researcher.py:24-28); bull key points also say 'company's market opportunities' regardless of asset type (bull_researcher.py:33).
+- Research Manager and Portfolio Manager never see the raw analyst reports -- only debate history, plans, and (PM) lessons (research_manager.py:21-46; portfolio_manager.py:43-67). Price/technical detail reaches the final decision only via the Trader's proposal.
+- When structured output falls back to free text, the guaranteed '**Rating**:' / 'FINAL TRANSACTION PROPOSAL:' lines may be absent (structured.py:88-89); the memory log then silently records 'Hold' via parse_rating (rating.py:69-78; memory.py:45) while propagate() returns 'REVIEW' (rating.py:31; signal_processing.py:38) -- two different answers for the same decision text.
+- extract_rating's second pass matches the first standalone word Buy/Overweight/Hold/Underweight/Sell anywhere in the text (rating.py:39-42, 62-64), so a free-text decision whose prose mentions 'buy' before its verdict can be mis-rated.
+- with_structured_output binds exactly one tool; a model that emits a search tool call causes the structured attempt to be discarded and a second (free-text) LLM call -- hence NO_EXTERNAL_TOOLS in every structured prompt (structured.py:31-39).
+- invoke_structured_or_freetext swallows every Exception from the structured call (including auth/network errors) and retries as plain text, which can double API spend and mask real provider failures behind a logger.warning (structured.py:82-88).
+- Only the Portfolio Manager gets memory; bull/bear/trader/risk debators have no access to past lessons (grep: past_context appears only in portfolio_manager.py among agent files). CHANGELOG frames this as intentional to prevent fabricated lessons (#572; CHANGELOG.md:295-297).
+- Memory lessons are keyed on same-ticker only for resolution: pending entries for other tickers stay pending until that ticker is run again (trading_graph.py:333-336). Holding period is a hard-coded 5 trading days (trading_graph.py:274).
+- _memory_as_of compares date strings lexicographically against datetime.now() (trading_graph.py:387-388); it assumes yyyy-mm-dd formatting of trade_date.
+- Trader's node signature is (state, name) bound with functools.partial(name='Trader') (trader.py:24, 83) -- differs from all other nodes' (state) signature.
+- Research Manager overwrites investment_debate_state.current_response with the rendered plan (research_manager.py:61), so after the debate current_response no longer starts with 'Bull'/'Bear'.
+- The debate `count` fields are never reset between the two debates (they are separate dicts), and the RM/PM copy count through unchanged (research_manager.py:62; portfolio_manager.py:87).
+- main.py:19 still carries a commented call to ta.reflect_and_remember(1000), which no longer exists (tests/test_memory_log.py:857-859).
+- pyproject.toml:7 says version 0.4.0 while HEAD is the v0.4.1 merge commit (9dee508); the only v0.4.1 change to this subsystem is the Hold-under-ambiguity prompt/schema edit (commit a4acd8a, #1196).
+- Temperature defaults to None (provider default) so debate outputs are non-deterministic run to run (default_config.py:99).
+- Debug mode merges streamed chunks with dict.update, and nodes after the Trader do not append messages, so the same trailing AIMessage repeats across chunks (trading_graph.py:536-554).
+
+---
+
+## agents-state-memory-tools
+
+### Claims (55)
+
+- **[wiring]** There is no `Toolkit` class in the repository at this commit; grep for 'Toolkit' over *.py and *.md returns nothing. Tools are module-level `@tool` functions re-exported via `agent_utils.__all__`.
+  - `tradingagents/agents/utils/agent_utils.py:9-47`
+- **[state]** AgentState subclasses langgraph's MessagesState and declares exactly 15 additional fields: company_of_interest, asset_type, instrument_context, trade_date, sender, market_report, sentiment_report, news_report, fundamentals_report, investment_debate_state, investment_plan, trader_investment_plan, risk_debate_state, final_trade_decision, past_context.
+  - `tradingagents/agents/utils/agent_states.py:3`
+  - `tradingagents/agents/utils/agent_states.py:47-76`
+- **[state]** InvestDebateState has six fields: bull_history, bear_history, history, current_response, judge_decision (all str) and count (int).
+  - `tradingagents/agents/utils/agent_states.py:8-18`
+- **[state]** RiskDebateState has ten fields: aggressive_history, conservative_history, neutral_history, history, latest_speaker, current_aggressive_response, current_conservative_response, current_neutral_response, judge_decision (str) and count (int).
+  - `tradingagents/agents/utils/agent_states.py:22-44`
+- **[state]** No AgentState field other than the inherited `messages` has a reducer; each field is `Annotated[str, doc]`, so node return values overwrite. Debate sub-dicts are replaced wholesale, which is why each debater copies the other side's history through.
+  - `tradingagents/agents/utils/agent_states.py:47-76`
+  - `tradingagents/agents/researchers/bull_researcher.py:54-62`
+  - `tradingagents/agents/risk_mgmt/aggressive_debator.py:48-61`
+- **[state]** Propagator.create_initial_state seeds messages=[('human', company_name)], all four reports as '', both debate dicts with '' strings and count=0, plus asset_type, instrument_context, trade_date=str(trade_date), past_context.
+  - `tradingagents/graph/propagation.py:18-69`
+- **[wiring]** ConditionalLogic routes analyst loops on `messages[-1].tool_calls` (to 'tools_<key>' else 'Msg Clear <Name>'), ends the research debate when investment_debate_state.count >= 2*max_debate_rounds and otherwise alternates on current_response.startswith('Bull'), and ends the risk debate when risk_debate_state.count >= 3*max_risk_discuss_rounds and otherwise cycles on latest_speaker.startswith('Aggressive'/'Conservative').
+  - `tradingagents/graph/conditional_logic.py:14-50`
+  - `tradingagents/graph/conditional_logic.py:52-73`
+- **[state]** Bull/Bear researchers prefix their argument with 'Bull Analyst: ' / append to history and their own side history, set current_response=argument, and increment count by 1; research_manager sets judge_decision and current_response to the plan, leaves count unchanged, and writes investment_plan.
+  - `tradingagents/agents/researchers/bull_researcher.py:52-62`
+  - `tradingagents/agents/researchers/bear_researcher.py:58-61`
+  - `tradingagents/agents/managers/research_manager.py:57-68`
+- **[state]** Risk debaters set latest_speaker to 'Aggressive', 'Conservative', or 'Neutral' and increment count; the Portfolio Manager sets latest_speaker='Judge', judge_decision=final_trade_decision, and writes top-level final_trade_decision.
+  - `tradingagents/agents/risk_mgmt/aggressive_debator.py:53-59`
+  - `tradingagents/agents/risk_mgmt/conservative_debator.py:53-61`
+  - `tradingagents/agents/risk_mgmt/neutral_debator.py:53-59`
+  - `tradingagents/agents/managers/portfolio_manager.py:77-93`
+- **[state]** The `sender` field is written only by the Trader node ('sender': 'Trader') and is never read anywhere in the codebase.
+  - `tradingagents/agents/trader/trader.py:78-82`
+  - `tradingagents/agents/utils/agent_states.py:53`
+- **[state]** Analyst nodes write `messages: [result]` and set their report field only when the LLM result has zero tool_calls (otherwise report is ''), so the report field is populated on the final non-tool-calling pass.
+  - `tradingagents/agents/analysts/market_analyst.py:81-94`
+- **[prompt]** past_context is consumed only by the Portfolio Manager, which injects it as '- Lessons from prior decisions and outcomes:\n{past_context}\n' in its Context block and omits the line entirely when empty.
+  - `tradingagents/agents/managers/portfolio_manager.py:36-41`
+  - `tradingagents/agents/managers/portfolio_manager.py:56-59`
+  - `tests/test_memory_log.py:729-746`
+- **[prompt]** get_language_instruction() reads get_config()['output_language'] (default 'English') lazily via a function-local import; returns '' for English and ' Write your entire response in {lang}.' otherwise. A parametrized test enforces that all 12 report-producing agent modules contain the literal 'get_language_instruction()'.
+  - `tradingagents/agents/utils/agent_utils.py:52-65`
+  - `tradingagents/default_config.py:114`
+  - `tests/test_i18n_coverage.py:19-32`
+  - `tests/test_i18n_coverage.py:50-59`
+- **[prompt]** opponent_argument_or_opening(text, opponent) returns the stripped text or the marker '(The {opponent} has not spoken yet — open the debate with your own case.)'; it is used by all five debaters (bull, bear, aggressive, conservative, neutral) but is NOT listed in agent_utils.__all__.
+  - `tradingagents/agents/utils/agent_utils.py:29-47`
+  - `tradingagents/agents/utils/agent_utils.py:68-79`
+  - `tradingagents/agents/researchers/bull_researcher.py:14-16`
+  - `tradingagents/agents/risk_mgmt/neutral_debator.py:14-19`
+  - `tests/test_debate_opening.py:60-63`
+- **[data]** resolve_instrument_identity is decorated with functools.lru_cache(maxsize=256), calls yf.Ticker(normalize_symbol(ticker)).info, returns {} on any exception (logged at DEBUG), and maps longName|shortName->company_name, sector->sector, industry->industry, exchange->exchange, quoteType->quote_type after _clean_identity_value filtering.
+  - `tradingagents/agents/utils/agent_utils.py:92-133`
+  - `tradingagents/agents/utils/agent_utils.py:82-89`
+  - `tests/test_instrument_identity.py:23-65`
+  - `tests/test_symbol_normalization_paths.py:16-33`
+- **[prompt]** build_instrument_context emits 'The {instrument|asset} to analyze is `{ticker}`. Use this exact ticker in every tool call, report, and recommendation, preserving any exchange suffix (e.g. `.TO`, `.L`, `.HK`, `.T`, `-USD`).' plus an optional ' Resolved identity: Company: X; Business classification: S / I; Exchange: E. Do not substitute a different company or ticker unless a tool result explicitly disproves this resolved identity.' and for crypto ' Treat it as a crypto asset rather than a company, and do not assume company fundamentals are available.'
+  - `tradingagents/agents/utils/agent_utils.py:136-183`
+- **[state]** get_instrument_context_from_state prefers a non-empty state['instrument_context']; otherwise it calls build_instrument_context(str(state['company_of_interest']), state.get('asset_type','stock')) with no network lookup, and raises KeyError if company_of_interest is absent.
+  - `tradingagents/agents/utils/agent_utils.py:186-201`
+  - `tests/test_instrument_identity.py:101-118`
+- **[wiring]** create_msg_delete() returns a node that emits RemoveMessage(id=m.id) for every message and one HumanMessage 'Proceed with your assigned analysis for this workflow. {instrument_context} The analysis date is {trade_date}.' (trade_date defaults to 'the requested date'); GraphSetup registers it as each analyst's clear_node ('Msg Clear Market', etc.).
+  - `tradingagents/agents/utils/agent_utils.py:204-228`
+  - `tradingagents/graph/setup.py:98-101`
+  - `tradingagents/graph/analyst_execution.py:20-53`
+  - `tests/test_instrument_identity.py:121-166`
+- **[wiring]** Eleven of the twelve tools are one-line wrappers over dataflows.interface.route_to_vendor(method_name, *args); only get_verified_market_snapshot calls dataflows.market_data_validator.build_verified_market_snapshot directly.
+  - `tradingagents/agents/utils/core_stock_tools.py:5,24`
+  - `tradingagents/agents/utils/fundamental_data_tools.py:22,41,60,79`
+  - `tradingagents/agents/utils/macro_data_tools.py:36`
+  - `tradingagents/agents/utils/news_data_tools.py:24,46,60`
+  - `tradingagents/agents/utils/prediction_markets_tools.py:31`
+  - `tradingagents/agents/utils/technical_indicators_tools.py:32`
+  - `tradingagents/agents/utils/market_data_validation_tools.py:5,23`
+- **[llm]** get_indicators splits the `indicator` argument on commas, lowercases each, calls route_to_vendor once per indicator, converts ValueError to its string message in the output, and joins results with blank lines — explicitly to tolerate LLMs passing 'rsi,macd'.
+  - `tradingagents/agents/utils/technical_indicators_tools.py:26-35`
+- **[llm]** get_balance_sheet, get_cashflow, get_income_statement declare `curr_date: Annotated[str, ...] = None` (default None despite str annotation) and `freq` default 'quarterly'.
+  - `tradingagents/agents/utils/fundamental_data_tools.py:25-30`
+  - `tradingagents/agents/utils/fundamental_data_tools.py:44-49`
+  - `tradingagents/agents/utils/fundamental_data_tools.py:63-68`
+- **[config]** get_global_news takes look_back_days and limit as Optional[int] defaulting to None so DEFAULT_CONFIG global_news_lookback_days=7 and global_news_article_limit=10 apply downstream.
+  - `tradingagents/agents/utils/news_data_tools.py:26-46`
+  - `tradingagents/default_config.py:123-124`
+- **[wiring]** route_to_vendor resolves the vendor chain as tool_vendors[method] -> data_vendors[category] -> 'default' (all available vendors); the configured list IS the chain with no silent fallback to unconfigured vendors; it catches VendorRateLimitError, VendorNotConfiguredError, NoMarketDataError and generic Exception per vendor, returns a 'NO_DATA_AVAILABLE: ...' string when any vendor reported no data, returns 'DATA_UNAVAILABLE: optional {category} ...' for macro_data/prediction_markets failures, and otherwise re-raises the first error.
+  - `tradingagents/dataflows/interface.py:153-166`
+  - `tradingagents/dataflows/interface.py:168-262`
+  - `tradingagents/dataflows/interface.py:92`
+- **[config]** Default data_vendors are core_stock_apis/technical_indicators/fundamental_data/news_data='yfinance', macro_data='fred', prediction_markets='polymarket'; tool_vendors is empty by default.
+  - `tradingagents/default_config.py:139-150`
+- **[data]** build_verified_market_snapshot loads OHLCV via stockstats_utils.load_ohlcv (which normalizes the symbol, caches 5y, and filters rows > curr_date), re-applies the date cutoff, computes a fixed indicator set (close_10_ema, close_50_sma, close_200_sma, rsi, boll, boll_ub, boll_lb, macd, macds, macdh, atr), caps the recent-closes window at min(look_back_days,30), and appends an instruction paragraph telling the LLM to treat it as source of truth.
+  - `tradingagents/dataflows/market_data_validator.py:18-25`
+  - `tradingagents/dataflows/market_data_validator.py:28-45`
+  - `tradingagents/dataflows/market_data_validator.py:62-123`
+  - `tradingagents/dataflows/stockstats_utils.py:184-195`
+- **[wiring]** TradingAgentsGraph._create_tool_nodes builds four ToolNodes: market=[get_stock_data, get_indicators, get_verified_market_snapshot], social=[get_news], news=[get_news, get_global_news, get_insider_transactions, get_macro_indicators, get_prediction_markets], fundamentals=[get_fundamentals, get_balance_sheet, get_cashflow, get_income_statement]; a regression test asserts the snapshot tool is in the market ToolNode.
+  - `tradingagents/graph/trading_graph.py:210-250`
+  - `tests/test_market_toolnode.py:13-23`
+- **[wiring]** Analysts bind the same tool objects via llm.bind_tools: market analyst binds [get_stock_data, get_indicators, get_verified_market_snapshot]; news analyst binds [get_news, get_global_news, get_macro_indicators, get_prediction_markets] (not get_insider_transactions); fundamentals binds all four fundamentals tools; the sentiment analyst does not bind tools but calls get_news.func(ticker, start_date, end_date) directly.
+  - `tradingagents/agents/analysts/market_analyst.py:18-22`
+  - `tradingagents/agents/analysts/news_analyst.py:20-25`
+  - `tradingagents/agents/analysts/fundamentals_analyst.py:18-23`
+  - `tradingagents/agents/analysts/sentiment_analyst.py:70`
+- **[config]** TradingMemoryLog stores everything in a single markdown file; the default path is ~/.tradingagents/memory/trading_memory.md, overridable via config memory_log_path or env TRADINGAGENTS_MEMORY_LOG_PATH; with no path configured every method is a no-op returning []/''.
+  - `tradingagents/agents/utils/memory.py:18-26`
+  - `tradingagents/agents/utils/memory.py:37-38`
+  - `tradingagents/default_config.py:76`
+  - `tests/test_memory_log.py:294-298`
+- **[state]** memory.py contains no embeddings, vector store, BM25, or LLM calls: its only imports are re, pathlib.Path, and rating.parse_rating. Tests assert FinancialSituationMemory and BM25Okapi are absent and TradingAgentsGraph has no reflect_and_remember.
+  - `tradingagents/agents/utils/memory.py:3-6`
+  - `tests/test_memory_log.py:844-859`
+  - `CHANGELOG.md:303-304`
+- **[data]** Entries are delimited by '\n\n<!-- ENTRY_END -->\n\n' (chosen because an HTML comment cannot appear in LLM prose) and headed by a pipe tag; a pending tag is '[{trade_date} | {ticker} | {rating} | pending]' followed by '\n\nDECISION:\n{final_trade_decision}'.
+  - `tradingagents/agents/utils/memory.py:12-13`
+  - `tradingagents/agents/utils/memory.py:45-47`
+  - `tests/test_memory_log.py:161-165`
+- **[state]** store_decision is idempotent per (trade_date, ticker): it scans raw lines for a line starting with '[{trade_date} | {ticker} |' and ending with '| pending]' and returns early if found; the rating is parsed via parse_rating which silently defaults to 'Hold'.
+  - `tradingagents/agents/utils/memory.py:39-45`
+  - `tradingagents/agents/utils/rating.py:69-78`
+  - `tests/test_memory_log.py:132-137`
+  - `tests/test_memory_log.py:179-182`
+- **[data]** A resolved tag is '[{trade_date} | {ticker} | {rating} | {raw:+.1%} | {alpha:+.1%} | {holding_days}d' plus optional ' | resolved:{resolution_date}' then ']'; update appends '\n\nREFLECTION:\n{reflection}' after the DECISION body.
+  - `tradingagents/agents/utils/memory.py:135-136`
+  - `tradingagents/agents/utils/memory.py:157-163`
+  - `tradingagents/agents/utils/memory.py:233-246`
+- **[state]** update_with_outcome and batch_update_with_outcomes write atomically: full text is rebuilt, written to <log>.tmp, then Path.replace() onto the log; update_with_outcome rewrites only the first matching pending block; batch matches by (trade_date, ticker) map and deletes consumed keys.
+  - `tradingagents/agents/utils/memory.py:149-175`
+  - `tradingagents/agents/utils/memory.py:189-229`
+  - `tests/test_memory_log.py:432-443`
+- **[data]** _parse_entry requires a bracketed first line with >=4 pipe fields; sets pending = fields[3]=='pending', raw=fields[3] (or None), alpha=fields[4], holding=fields[5], and reads 'resolved:' from fields[6:]; DECISION/REFLECTION bodies are extracted by regex.
+  - `tradingagents/agents/utils/memory.py:285-316`
+  - `tradingagents/agents/utils/memory.py:15-16`
+- **[state]** get_past_context excludes pending entries, then (if as_of given) keeps only entries whose parsed 'resolved' date is truthy and <= as_of via string comparison; iterates entries in reverse file order collecting up to n_same=5 same-ticker and n_cross=3 cross-ticker; renders 'Past analyses of {ticker} (most recent first):' with full DECISION+REFLECTION and 'Recent cross-ticker lessons:' reflection-only (or decision[:300]+'...' if no reflection), joined with '\n\n'.
+  - `tradingagents/agents/utils/memory.py:70-107`
+  - `tradingagents/agents/utils/memory.py:318-334`
+  - `tests/test_memory_log.py:783-838`
+- **[state]** Point-in-time gating (#1251): legacy resolved entries with no 'resolved:' field are excluded whenever as_of is set (conservative) but included when as_of is None; TradingAgentsGraph._memory_as_of returns the trade_date only when it is lexically before today's date, else None.
+  - `tradingagents/agents/utils/memory.py:77-84`
+  - `tradingagents/graph/trading_graph.py:379-388`
+  - `tests/test_memory_pointintime.py:57-69`
+  - `tests/test_memory_pointintime.py:81-95`
+- **[config]** Rotation is opt-in via memory_log_max_entries (default None); _apply_rotation counts resolved blocks (bracketed tag not ending '| pending]') and drops the oldest resolved blocks exceeding the cap, never pending ones; it runs only inside update paths, not on store_decision.
+  - `tradingagents/agents/utils/memory.py:25-26`
+  - `tradingagents/agents/utils/memory.py:171`
+  - `tradingagents/agents/utils/memory.py:225`
+  - `tradingagents/agents/utils/memory.py:248-283`
+  - `tradingagents/default_config.py:77-80`
+  - `tests/test_memory_log.py:309-341`
+- **[wiring]** Phase A write happens in TradingAgentsGraph._run_graph after graph completion: memory_log.store_decision(ticker=company_name, trade_date=trade_date, final_trade_decision=final_state['final_trade_decision']).
+  - `tradingagents/graph/trading_graph.py:564-569`
+- **[wiring]** Phase B runs at the start of propagate(): _resolve_pending_entries(ticker) filters get_pending_entries() to the same ticker, calls _fetch_returns per entry (skipping None results so they stay pending), asks Reflector.reflect_on_final_decision(final_decision=entry['decision'], raw_return, alpha_return, benchmark_name), and applies one batch_update_with_outcomes with resolution_date.
+  - `tradingagents/graph/trading_graph.py:420-423`
+  - `tradingagents/graph/trading_graph.py:326-365`
+  - `tests/test_memory_log.py:663-705`
+- **[data]** _fetch_returns uses holding_days=5, fetches yfinance history from trade_date to trade_date+holding_days+7 for normalize_symbol(ticker) and the benchmark, requires len > holding_days in BOTH series (else (None,None,None,None) so the entry stays pending, #1169), computes raw=(close[5]-close[0])/close[0], alpha=raw-bench_ret, and resolution_date=stock.index[5].
+  - `tradingagents/graph/trading_graph.py:273-324`
+  - `tests/test_memory_log.py:494-562`
+- **[config]** The alpha benchmark is config['benchmark_ticker'] if set, else the first matching suffix in config['benchmark_map'] (e.g. '.T'->'^N225', '.HK'->'^HSI'), else the ''->'SPY' entry.
+  - `tradingagents/graph/trading_graph.py:252-271`
+  - `tradingagents/default_config.py:157-169`
+- **[wiring]** Phase C read happens in _run_graph before state creation: past_context = memory_log.get_past_context(company_name, as_of=self._memory_as_of(trade_date)) and is passed to create_initial_state alongside instrument_context = resolve_instrument_context(company_name, asset_type).
+  - `tradingagents/graph/trading_graph.py:512-526`
+- **[behavior]** The interactive CLI (cli/main.py) calls graph.resolve_instrument_context and graph.propagator.create_initial_state WITHOUT past_context and streams graph.graph directly, never calling propagate(); cli/ contains no reference to memory_log, store_decision, get_past_context, or _resolve_pending_entries, so the CLI path neither reads nor writes the memory log.
+  - `cli/main.py:1113-1125`
+  - `cli/main.py:1143`
+  - `tradingagents/graph/trading_graph.py:404-429`
+- **[wiring]** TradingMemoryLog is instantiated once in TradingAgentsGraph.__init__ as self.memory_log = TradingMemoryLog(self.config) and Reflector(self.quick_thinking_llm) is the LLM used for reflections.
+  - `tradingagents/graph/trading_graph.py:131`
+  - `tradingagents/graph/trading_graph.py:151`
+- **[wiring]** The importers of agent_states are graph/setup.py (StateGraph(AgentState)), graph/propagation.py (InvestDebateState, RiskDebateState), graph/conditional_logic.py (typing), and agents/__init__.py (re-export).
+  - `tradingagents/graph/setup.py:23,95`
+  - `tradingagents/graph/propagation.py:5-8`
+  - `tradingagents/graph/conditional_logic.py:3`
+  - `tradingagents/agents/__init__.py:16`
+- **[wiring]** agent_utils is imported by graph/trading_graph.py (tools + build_instrument_context + resolve_instrument_identity), agents/__init__.py (create_msg_delete), and all 12 agent modules (market/news/fundamentals/sentiment analysts, bull/bear researchers, research/portfolio managers, aggressive/conservative/neutral debators, trader).
+  - `tradingagents/graph/trading_graph.py:15-30`
+  - `tradingagents/agents/__init__.py:17`
+  - `tradingagents/agents/analysts/market_analyst.py:3-9`
+  - `tradingagents/agents/managers/portfolio_manager.py:14-17`
+  - `tradingagents/agents/trader/trader.py:10-12`
+  - `tradingagents/agents/risk_mgmt/aggressive_debator.py:1-5`
+- **[wiring]** Outbound dependencies of this subsystem: dataflows.interface.route_to_vendor, dataflows.market_data_validator.build_verified_market_snapshot, dataflows.config.get_config (lazy import inside get_language_instruction), dataflows.symbol_utils.normalize_symbol (lazy import inside resolve_instrument_identity), agents.utils.rating.parse_rating, yfinance, langchain_core.tools.tool, langchain_core.messages.HumanMessage/RemoveMessage, langgraph.graph.MessagesState.
+  - `tradingagents/agents/utils/agent_utils.py:6-7,61,110`
+  - `tradingagents/agents/utils/core_stock_tools.py:3-5`
+  - `tradingagents/agents/utils/market_data_validation_tools.py:3-5`
+  - `tradingagents/agents/utils/memory.py:6`
+  - `tradingagents/agents/utils/agent_states.py:3-4`
+- **[test]** Tools are LangChain StructuredTool objects: tests call get_verified_market_snapshot.invoke({'symbol':..., 'curr_date':...}), inspect get_news.args for 'ticker', and analysts call get_news.func(...) for the raw function.
+  - `tests/test_market_data_validator.py:67-75`
+  - `tests/test_news_analyst_prompt.py:14-18`
+  - `tradingagents/agents/analysts/sentiment_analyst.py:70`
+- **[behavior]** Full-state JSON logging (_log_state) writes results_dir/<safe_ticker>/TradingAgentsStrategy_logs/full_states_log_<date>.json but omits asset_type, instrument_context, past_context, sender, debate count, and latest_speaker.
+  - `tradingagents/graph/trading_graph.py:576-616`
+- **[data]** normalize_symbol (used by identity resolution and return fetching) maps aliases (XAUUSD->GC=F, SPX500->^GSPC), crypto bases quoted in USD/USDT/USDC -> BASE-USD, and 6-letter ISO forex pairs -> PAIR=X; purely syntactic, no network.
+  - `tradingagents/dataflows/symbol_utils.py:53-70`
+  - `tradingagents/dataflows/symbol_utils.py:104-138`
+- **[config]** get_config() returns a deepcopy of a module-global dict initialized from DEFAULT_CONFIG; set_config merges dict-valued keys one level deep. TradingAgentsGraph.__init__ calls set_config(self.config), which is how tools see the vendor config.
+  - `tradingagents/dataflows/config.py:9-37`
+  - `tradingagents/graph/trading_graph.py:98-102`
+- **[test]** Tests covering this subsystem: tests/test_memory_log.py (storage, resolution, PM injection, legacy removal), tests/test_memory_pointintime.py (as_of gating), tests/test_instrument_identity.py (identity, context, placeholder), tests/test_debate_opening.py, tests/test_i18n_coverage.py, tests/test_market_toolnode.py, tests/test_news_analyst_prompt.py, tests/test_market_data_validator.py::TestTool, tests/test_symbol_normalization_paths.py, tests/test_ticker_symbol_handling.py.
+  - `tests/test_memory_log.py:1-15`
+  - `tests/test_memory_pointintime.py:1-13`
+  - `tests/test_instrument_identity.py:1-15`
+  - `tests/test_debate_opening.py:20`
+  - `tests/test_i18n_coverage.py:13`
+  - `tests/test_market_toolnode.py:10`
+  - `tests/test_news_analyst_prompt.py:11`
+  - `tests/test_market_data_validator.py:69-71`
+  - `tests/test_symbol_normalization_paths.py:10`
+  - `tests/test_ticker_symbol_handling.py:6`
+- **[packaging]** pyproject.toml declares version '0.4.0' and CHANGELOG's top section is [0.4.0] even though the checked-out commit 9dee508 is 'Merge pull request #1285 from TauricResearch/v0.4.1'; local tags stop at v0.4.0.
+  - `pyproject.toml:7`
+  - `CHANGELOG.md:9`
+- **[packaging]** Root main.py still carries the stale comment '# ta.reflect_and_remember(1000)' referencing the removed BM25-era API.
+  - `main.py:18-19`
+  - `tests/test_memory_log.py:857-859`
+- **[state]** agent_states.py has copy-paste comment errors: bear_history is commented '# Bullish Conversation history' and judge_decision '# Last response'.
+  - `tradingagents/agents/utils/agent_states.py:12-17`
+
+### Gotchas (23)
+
+- No `Toolkit` class exists despite the task framing; anything referencing `Toolkit(config)` is from an older version. Tools are bare module-level StructuredTools re-exported from agent_utils (tradingagents/agents/utils/agent_utils.py:9-47).
+- The interactive CLI never touches the memory log: cli/main.py builds state via create_initial_state without past_context and streams graph.graph directly instead of propagate(); grep of cli/ for memory_log/store_decision/get_past_context/_resolve_pending_entries returns nothing (cli/main.py:1113-1125,1143). README's 'The decision log is always on' (README.md:243) is only true for programmatic propagate() callers.
+- parse_rating silently defaults an unparseable final decision to 'Hold' in the memory log tag, while the signal processor returns 'REVIEW' for the same input — the log and the emitted signal can disagree (tradingagents/agents/utils/memory.py:45; tradingagents/agents/utils/rating.py:69-78; tradingagents/graph/signal_processing.py:37-38).
+- Point-in-time filtering compares ISO date strings lexically (`e['resolved'] <= as_of`) and `_memory_as_of` compares `str(trade_date) < today` lexically — correct only if dates are strictly 'YYYY-MM-DD' (tradingagents/agents/utils/memory.py:84; tradingagents/graph/trading_graph.py:387-388).
+- Legacy resolved entries lacking 'resolved:' are excluded from any as_of-filtered (backtest) run but included in live runs, so backtests and live runs see different lesson sets from the same file (tradingagents/agents/utils/memory.py:83-84; tests/test_memory_pointintime.py:57-69).
+- Only same-ticker pending entries are resolved per run; pending entries for other tickers accumulate until that ticker is run again (tradingagents/graph/trading_graph.py:333-336).
+- Rotation (memory_log_max_entries) is applied only inside update_with_outcome/batch_update_with_outcomes, never on store_decision, so a log with many pending entries and no resolutions grows unbounded (tradingagents/agents/utils/memory.py:171,225).
+- store_decision's idempotency check only looks for a *pending* tag with the same (date, ticker); once an entry is resolved, re-running the same ticker+date appends a second entry (tradingagents/agents/utils/memory.py:40-44).
+- _format_full drops the 'resolved:' field when rendering into past_context (6-field tag) so the LLM never sees resolution dates; _format_reflection_only renders a 4-field tag (tradingagents/agents/utils/memory.py:318-334).
+- store_decision uses plain append mode (not atomic) while updates use tmp+replace; a crash mid-append can leave a truncated final block (tradingagents/agents/utils/memory.py:48-49 vs 173-175).
+- _fetch_returns uses fixed holding_days=5 trading bars and a +7 calendar-day buffer; index[holding_days] is the 6th bar, so 'return' is close[5] vs close[0] (tradingagents/graph/trading_graph.py:274,291,306-317).
+- resolve_instrument_identity is lru_cached per process with maxsize 256; tests must call .cache_clear(). A transient yfinance failure returning {} is cached for the rest of the process (tradingagents/agents/utils/agent_utils.py:92-116).
+- get_instrument_context_from_state raises KeyError when state lacks company_of_interest and instrument_context is empty (tradingagents/agents/utils/agent_utils.py:195-201).
+- AgentState fields have no reducers; the debate sub-dicts must be returned in full by every debater or fields are lost. The Portfolio Manager and Research Manager use direct indexing (state['risk_debate_state']['aggressive_history']) while debaters use .get with defaults (tradingagents/agents/managers/portfolio_manager.py:77-88 vs risk_mgmt/*.py).
+- `sender` is write-only (Trader only) and `count`/`latest_speaker` are omitted from the persisted full_states_log JSON, as are asset_type, instrument_context and past_context (tradingagents/graph/trading_graph.py:576-606).
+- get_balance_sheet/get_cashflow/get_income_statement annotate curr_date as str but default it to None; vendors must handle None (tradingagents/agents/utils/fundamental_data_tools.py:29,48,67).
+- get_verified_market_snapshot bypasses the vendor router entirely and always uses the yfinance-backed load_ohlcv cache, regardless of data_vendors config (tradingagents/agents/utils/market_data_validation_tools.py:5,23; tradingagents/dataflows/market_data_validator.py:18,35).
+- The 'social' ToolNode registers get_news but the sentiment analyst pre-fetches via get_news.func and does not bind tools, so that ToolNode is effectively unused (tradingagents/graph/trading_graph.py:225-230; tradingagents/agents/analysts/sentiment_analyst.py:70).
+- get_insider_transactions is in the news ToolNode but is not bound to the news analyst LLM, so it can never be called (tradingagents/graph/trading_graph.py:236; tradingagents/agents/analysts/news_analyst.py:20-25).
+- opponent_argument_or_opening is used by five agents but missing from agent_utils.__all__ (tradingagents/agents/utils/agent_utils.py:29-47,68).
+- get_language_instruction and resolve_instrument_identity use function-local imports (dataflows.config, dataflows.symbol_utils) — likely to avoid circular imports; keep that in mind when reorganizing (tradingagents/agents/utils/agent_utils.py:61,110).
+- pyproject version is '0.4.0' and CHANGELOG top is [0.4.0] on the v0.4.1 merge commit; root main.py still comments out the removed reflect_and_remember API (pyproject.toml:7; CHANGELOG.md:9; main.py:18-19).
+- Comment typos in agent_states.py: bear_history labelled 'Bullish Conversation history', judge_decision labelled 'Last response' (tradingagents/agents/utils/agent_states.py:12-17).
+
+---
+
+## agents-analysts
+
+### Claims (57)
+
+- **[wiring]** tradingagents.agents re-exports the four analyst factories plus the deprecated create_social_media_analyst alias; graph/setup.py imports factories from this facade.
+  - `tradingagents/agents/__init__.py:1-7`
+  - `tradingagents/agents/__init__.py:27-35`
+  - `tradingagents/graph/setup.py:8-22`
+- **[wiring]** GraphSetup.setup_graph maps analyst wire keys to factories, all built with quick_thinking_llm: market->create_market_analyst, social->create_sentiment_analyst, news->create_news_analyst, fundamentals->create_fundamentals_analyst.
+  - `tradingagents/graph/setup.py:75-80`
+- **[wiring]** For each selected analyst the graph registers three nodes named from ANALYST_NODE_SPECS: agent_node (e.g. 'Market Analyst'), clear_node ('Msg Clear Market', create_msg_delete()), tool_node ('tools_market', self.tool_nodes[key]); the social key maps to agent_node 'Sentiment Analyst', clear 'Msg Clear Sentiment', tool 'tools_social', report_key 'sentiment_report'.
+  - `tradingagents/graph/setup.py:98-101`
+  - `tradingagents/graph/analyst_execution.py:20-53`
+- **[wiring]** Analyst ReAct loop: conditional edge should_continue_{key} returns tools_<key> when the last message has tool_calls else 'Msg Clear <Name>'; tool node edges back to the analyst; clear node edges to the next analyst or 'Bull Researcher' for the last one; START edges to the first analyst.
+  - `tradingagents/graph/setup.py:115-135`
+  - `tradingagents/graph/conditional_logic.py:14-50`
+- **[wiring]** ToolNodes are built in TradingAgentsGraph._create_tool_nodes: market=[get_stock_data, get_indicators, get_verified_market_snapshot]; social=[get_news]; news=[get_news, get_global_news, get_insider_transactions, get_macro_indicators, get_prediction_markets]; fundamentals=[get_fundamentals, get_balance_sheet, get_cashflow, get_income_statement].
+  - `tradingagents/graph/trading_graph.py:210-249`
+- **[llm]** Market analyst binds exactly three tools via llm.bind_tools: get_stock_data, get_indicators, get_verified_market_snapshot; the chain is prompt | llm.bind_tools(tools) invoked on state['messages'].
+  - `tradingagents/agents/analysts/market_analyst.py:18-22`
+  - `tradingagents/agents/analysts/market_analyst.py:81-83`
+- **[llm]** Fundamentals analyst binds get_fundamentals, get_balance_sheet, get_cashflow, get_income_statement.
+  - `tradingagents/agents/analysts/fundamentals_analyst.py:18-23`
+  - `tradingagents/agents/analysts/fundamentals_analyst.py:55`
+- **[llm]** News analyst binds get_news, get_global_news, get_macro_indicators, get_prediction_markets — it does NOT bind get_insider_transactions even though the news ToolNode registers it.
+  - `tradingagents/agents/analysts/news_analyst.py:20-25`
+  - `tradingagents/agents/analysts/news_analyst.py:56`
+  - `tradingagents/graph/trading_graph.py:231-240`
+- **[llm]** Sentiment analyst binds no tools; it pre-fetches get_news.func(ticker, start_date, end_date), fetch_stocktwits_messages(ticker, limit=30, start_date=..., end_date=...) and fetch_reddit_posts(ticker, start_date=..., end_date=...) before the LLM call and formats the prompt with prompt.format_messages(messages=state['messages']).
+  - `tradingagents/agents/analysts/sentiment_analyst.py:70-76`
+  - `tradingagents/agents/analysts/sentiment_analyst.py:109-112`
+- **[wiring]** The 'social' ToolNode ([get_news]) and should_continue_social's 'tools_social' branch are effectively dead: the sentiment node returns a plain AIMessage(content=report_text) which has no tool_calls, so routing always goes to 'Msg Clear Sentiment'.
+  - `tradingagents/graph/trading_graph.py:225-230`
+  - `tradingagents/agents/analysts/sentiment_analyst.py:122-125`
+  - `tradingagents/graph/conditional_logic.py:22-34`
+- **[state]** Market/fundamentals/news nodes return {'messages': [result], '<x>_report': report} where report = result.content only when len(result.tool_calls) == 0, otherwise ''. So during tool-call rounds the report key is overwritten with an empty string.
+  - `tradingagents/agents/analysts/market_analyst.py:85-93`
+  - `tradingagents/agents/analysts/fundamentals_analyst.py:59-67`
+  - `tradingagents/agents/analysts/news_analyst.py:59-67`
+- **[state]** Sentiment node returns {'messages': [AIMessage(content=report_text)], 'sentiment_report': report_text}; the test asserts the message content equals the report string.
+  - `tradingagents/agents/analysts/sentiment_analyst.py:122-125`
+  - `tests/test_structured_agents.py:408-413`
+- **[state]** AgentState declares market_report, sentiment_report, news_report, fundamentals_report as plain str fields (last-write-wins), initialised to '' by Propagator.create_initial_state, with initial messages [('human', company_name)].
+  - `tradingagents/agents/utils/agent_states.py:56-61`
+  - `tradingagents/graph/propagation.py:35`
+  - `tradingagents/graph/propagation.py:65-68`
+- **[state]** Analysts read state['trade_date'] (as current_date), state['company_of_interest'], state.get('asset_type','stock') and state.get('instrument_context'); get_instrument_context_from_state falls back to build_instrument_context(ticker, asset_type) with no network when instrument_context is absent/blank.
+  - `tradingagents/agents/analysts/market_analyst.py:15-16`
+  - `tradingagents/agents/analysts/news_analyst.py:15-18`
+  - `tradingagents/agents/analysts/sentiment_analyst.py:62-65`
+  - `tradingagents/agents/utils/agent_utils.py:186-201`
+- **[state]** Report consumers: bull/bear researchers and the three risk debators read all four report fields; the Trader reads only market_report (for price-level grounding); reporting.py, cli/main.py and trading_graph._log_state persist/display them.
+  - `tradingagents/agents/researchers/bull_researcher.py:17-20`
+  - `tradingagents/agents/researchers/bull_researcher.py:41-44`
+  - `tradingagents/agents/risk_mgmt/aggressive_debator.py:21-24`
+  - `tradingagents/agents/trader/trader.py:33-41`
+  - `tradingagents/reporting.py:22-37`
+  - `cli/main.py:775-782`
+  - `tradingagents/graph/trading_graph.py:581-584`
+- **[state]** The Msg Clear node between analysts emits RemoveMessage for every message and appends HumanMessage 'Proceed with your assigned analysis for this workflow. {instrument_context} The analysis date is {trade_date}.' so the next analyst starts with context-only history.
+  - `tradingagents/agents/utils/agent_utils.py:204-228`
+- **[prompt]** The three tool-calling analysts share a system preamble: 'You are a helpful AI assistant, collaborating with other assistants. Use the provided tools ... If you or any other assistant has the FINAL TRANSACTION PROPOSAL: **BUY/HOLD/SELL** ... prefix your response ... You have access to the following tools: {tool_names}. Today's date is {current_date}; treat it as now for all analysis and tool-call date ranges. {instrument_context}\n{system_message}', followed by MessagesPlaceholder('messages'); tool_names is ', '.join(tool.name).
+  - `tradingagents/agents/analysts/market_analyst.py:58-79`
+  - `tradingagents/agents/analysts/fundamentals_analyst.py:32-53`
+  - `tradingagents/agents/analysts/news_analyst.py:33-54`
+- **[prompt]** Market analyst system_message lists 12 indicator names (close_50_sma, close_200_sma, close_10_ema, macd, macds, macdh, rsi, boll, boll_ub, boll_lb, atr, vwma) in five categories, caps selection at 8, requires get_stock_data first then get_indicators with exact names, then get_verified_market_snapshot as the source of truth for OHLCV/price/indicator claims, forbids unsupported historical-validation claims, and demands a trailing Markdown table.
+  - `tradingagents/agents/analysts/market_analyst.py:25-54`
+- **[prompt]** Every analyst appends get_language_instruction(), which returns '' when config output_language is English and ' Write your entire response in {lang}.' otherwise; tests/test_i18n_coverage.py scans each analyst source for the literal 'get_language_instruction()'.
+  - `tradingagents/agents/utils/agent_utils.py:52-65`
+  - `tradingagents/agents/analysts/market_analyst.py:55`
+  - `tradingagents/agents/analysts/fundamentals_analyst.py:29`
+  - `tradingagents/agents/analysts/news_analyst.py:30`
+  - `tradingagents/agents/analysts/sentiment_analyst.py:192`
+  - `tests/test_i18n_coverage.py:19-32`
+  - `tests/test_i18n_coverage.py:52-59`
+- **[prompt]** News analyst prompt spells out tool signatures — get_news(ticker, start_date, end_date), get_global_news(curr_date, look_back_days, limit), get_macro_indicators(indicator, curr_date, look_back_days) with example aliases cpi/core_pce/unemployment/fed_funds_rate/10y_treasury/yield_curve, get_prediction_markets(topic, limit) — and uses asset_label 'company' for stocks else 'asset'; a test guards the get_news signature text against drift (#1116).
+  - `tradingagents/agents/analysts/news_analyst.py:16-17`
+  - `tradingagents/agents/analysts/news_analyst.py:28`
+  - `tests/test_news_analyst_prompt.py:22-25`
+- **[prompt]** Sentiment analyst preamble intentionally omits '{tool_names}' and 'tool-call date ranges' and appends NO_EXTERNAL_TOOLS ('Use only the evidence provided in this prompt. Do not call external tools or search the web; if something is missing, say so explicitly.'); tests assert the constant reaches the rendered prompt and 'tool-call date ranges' does not.
+  - `tradingagents/agents/analysts/sentiment_analyst.py:87-103`
+  - `tradingagents/agents/utils/structured.py:31-39`
+  - `tests/test_structured_agent_prompts.py:110-130`
+- **[prompt]** Sentiment system message injects the three pre-fetched blocks verbatim inside <start_of_news>/<end_of_news>, <start_of_stocktwits>/<end_of_stocktwits>, <start_of_reddit>/<end_of_reddit> tags, then an 8-point rubric (StockTwits ratio thresholds 70/30, >=90/10 contrarian, cross-source divergence, engagement weighting, opinion vs event, themes, data-limit honesty, catalysts, non-predictive framing) and an 'Output fields' section naming overall_band, overall_score, confidence, narrative.
+  - `tradingagents/agents/analysts/sentiment_analyst.py:140-192`
+- **[prompt]** The FINAL TRANSACTION PROPOSAL stop-signal wording is present in all four analyst preambles even though analysts never emit it; render_trader_proposal preserves the literal for back-compat with this text.
+  - `tradingagents/agents/analysts/market_analyst.py:66-67`
+  - `tradingagents/agents/analysts/sentiment_analyst.py:92-93`
+  - `tradingagents/agents/schemas.py:160-181`
+- **[llm]** bind_structured(llm, schema, agent_name) returns llm.with_structured_output(schema) or None when that raises NotImplementedError or AttributeError, logging a warning that the agent will use free-text for every call.
+  - `tradingagents/agents/utils/structured.py:42-56`
+- **[llm]** invoke_structured_or_freetext: if structured_llm is not None, invoke it; a None result raises ValueError('structured output returned no parsed result'); any Exception logs a warning 'retrying once as free text'; then (or directly when structured_llm is None) returns plain_llm.invoke(prompt).content with the same prompt object.
+  - `tradingagents/agents/utils/structured.py:59-89`
+  - `tests/test_structured_agents.py:158-172`
+- **[llm]** Structured binding happens once at factory-creation time (module/graph setup), not per node invocation, for Sentiment Analyst, Research Manager, Trader and Portfolio Manager.
+  - `tradingagents/agents/analysts/sentiment_analyst.py:59`
+  - `tradingagents/agents/managers/research_manager.py:18`
+  - `tradingagents/agents/trader/trader.py:22`
+  - `tradingagents/agents/managers/portfolio_manager.py:26`
+- **[llm]** Provider side: NormalizedChatOpenAI.with_structured_output raises NotImplementedError when the model capability table has preferred_structured_method == 'none' (triggering bind_structured's None path), otherwise uses method or caps.preferred_structured_method (default 'function_calling') and sets tool_choice=None when the model rejects tool_choice; LocalCompatibleChatOpenAI always drops tool_choice for function_calling.
+  - `tradingagents/llm_clients/openai_client.py:38-51`
+  - `tradingagents/llm_clients/openai_client.py:64-68`
+  - `tradingagents/llm_clients/capabilities.py:21-26`
+  - `tradingagents/llm_clients/capabilities.py:84-89`
+- **[llm]** All framework LLM clients wrap invoke with normalize_content, which joins list-of-block content into a single string, so result.content written into <x>_report is a str when the LLM came from create_llm_client.
+  - `tradingagents/llm_clients/base_client.py:6-22`
+  - `tradingagents/llm_clients/openai_client.py:35-36`
+  - `tradingagents/llm_clients/anthropic_client.py:50`
+  - `tradingagents/llm_clients/google_client.py:17`
+- **[data]** SentimentReport fields: overall_band: SentimentBand; overall_score: float with ge=0.0, le=10.0 (only bounds enforced; band-consistency guidance is descriptive); confidence: Literal['low','medium','high']; narrative: str with a 5-part ordered content spec including a markdown table.
+  - `tradingagents/agents/schemas.py:278-330`
+  - `tests/test_structured_agents.py:359-366`
+- **[data]** SentimentBand has six values: Bullish, Mildly Bullish, Neutral, Mixed, Mildly Bearish, Bearish.
+  - `tradingagents/agents/schemas.py:263-275`
+- **[data]** render_sentiment_report emits exactly: '**Overall Sentiment:** **{band}** (Score: {score:.1f}/10)' newline '**Confidence:** {confidence.capitalize()}' blank line then narrative.
+  - `tradingagents/agents/schemas.py:333-346`
+  - `tests/test_structured_agents.py:320-339`
+- **[data]** PortfolioRating is the 5-tier str Enum Buy/Overweight/Hold/Underweight/Sell used by ResearchPlan.recommendation and PortfolioDecision.rating; TraderAction is the 3-tier Buy/Hold/Sell used by TraderProposal.action.
+  - `tradingagents/agents/schemas.py:44-65`
+  - `tradingagents/agents/schemas.py:82-91`
+  - `tradingagents/agents/schemas.py:132-134`
+  - `tradingagents/agents/schemas.py:199-207`
+- **[data]** Render formats: render_research_plan -> '**Recommendation**: X' / '**Rationale**: ...' / '**Strategic Actions**: ...'; render_trader_proposal -> '**Action**: X', '**Reasoning**', optional Entry Price/Stop Loss/Position Sizing, then 'FINAL TRANSACTION PROPOSAL: **BUY|HOLD|SELL**'; render_pm_decision -> '**Rating**: X', '**Executive Summary**', '**Investment Thesis**', optional Price Target/Time Horizon.
+  - `tradingagents/agents/schemas.py:107-115`
+  - `tradingagents/agents/schemas.py:160-182`
+  - `tradingagents/agents/schemas.py:236-255`
+- **[data]** Before-validators on TraderProposal.entry_price/stop_loss and PortfolioDecision.price_target coerce strings in {'', 'none', 'n/a', 'na', 'null', 'nil', '-', 'tbd', 'unknown'} (case/whitespace-insensitive) to None while letting numeric strings like '189.5' parse (#1058).
+  - `tradingagents/agents/schemas.py:26-36`
+  - `tradingagents/agents/schemas.py:154-157`
+  - `tradingagents/agents/schemas.py:230-233`
+  - `tests/test_structured_agents.py:88`
+- **[data]** RATINGS_5_TIER = ('Buy','Overweight','Hold','Underweight','Sell') ordered most-bullish to most-bearish; RATING_REVIEW = 'REVIEW' is a non-tradeable sentinel.
+  - `tradingagents/agents/utils/rating.py:22-31`
+- **[behavior]** extract_rating: returns None for empty text; NFKC-normalises; pass 1 scans each line for regex r'rating.*?[:\-][\s*]*(\w+)' (IGNORECASE) and returns group(1).capitalize() if it is a tier; pass 2 returns the first standalone tier word matched with \b boundaries anywhere in the text; else None.
+  - `tradingagents/agents/utils/rating.py:37-42`
+  - `tradingagents/agents/utils/rating.py:45-66`
+  - `tests/test_signal_processing.py:30-40`
+  - `tests/test_signal_processing.py:112-117`
+- **[behavior]** parse_rating(text, default='Hold') wraps extract_rating and silently returns default; is_review(signal) is signal == 'REVIEW'.
+  - `tradingagents/agents/utils/rating.py:69-83`
+  - `tests/test_signal_processing.py:119-122`
+- **[wiring]** SignalProcessor.process_signal ignores its LLM argument and returns extract_rating(text) or 'REVIEW'; TradingMemoryLog.store_decision tags entries with parse_rating(final_trade_decision) (silent Hold default).
+  - `tradingagents/graph/signal_processing.py:20-38`
+  - `tradingagents/agents/utils/memory.py:6`
+  - `tradingagents/agents/utils/memory.py:45-46`
+- **[wiring]** Rating normalisation is applied only to final_state['final_trade_decision'] (Portfolio Manager output) via propagate -> process_signal; analyst reports are never rating-parsed.
+  - `tradingagents/graph/trading_graph.py:574`
+  - `tradingagents/graph/trading_graph.py:618-620`
+  - `tradingagents/graph/trading_graph.py:414-418`
+- **[config]** Sentiment lookback is hard-coded to 7 calendar days: start_date = trade_date - 7 days via datetime.strptime('%Y-%m-%d'); the prompt labels news/reddit 'past 7 days'.
+  - `tradingagents/agents/analysts/sentiment_analyst.py:47-48`
+  - `tradingagents/agents/analysts/sentiment_analyst.py:63-64`
+  - `tradingagents/agents/analysts/sentiment_analyst.py:144`
+  - `tradingagents/agents/analysts/sentiment_analyst.py:158`
+- **[config]** Sentiment fetch parameters are hard-coded: StockTwits limit=30; Reddit defaults limit_per_sub=5 over DEFAULT_SUBREDDITS ('wallstreetbets','stocks','investing') with inter_request_delay=1.0s jittered sleep between subreddits; both trim to [start_date, end_date] and return placeholder strings when empty (#1220).
+  - `tradingagents/agents/analysts/sentiment_analyst.py:73-76`
+  - `tradingagents/dataflows/reddit.py:70`
+  - `tradingagents/dataflows/reddit.py:247-255`
+  - `tradingagents/dataflows/reddit.py:271-279`
+  - `tradingagents/dataflows/reddit.py:314-319`
+  - `tradingagents/dataflows/stocktwits.py:67-73`
+  - `tradingagents/dataflows/stocktwits.py:98-105`
+- **[config]** get_news (used by both news and sentiment analysts) is route_to_vendor('get_news', ticker, start_date, end_date); default data_vendors.news_data is 'yfinance'; output_language default 'English' controls get_language_instruction.
+  - `tradingagents/agents/utils/news_data_tools.py:8-24`
+  - `tradingagents/default_config.py:114`
+  - `tradingagents/default_config.py:143`
+  - `tradingagents/dataflows/interface.py:124-126`
+- **[config]** instrument_context is resolved once per run by TradingAgentsGraph.resolve_instrument_context (lru_cache(256) yfinance .info lookup, fail-open to {}), injected into the initial state, and embedded verbatim in every analyst system prompt; crypto adds 'Treat it as a crypto asset ... do not assume company fundamentals are available.'
+  - `tradingagents/agents/utils/agent_utils.py:92-133`
+  - `tradingagents/agents/utils/agent_utils.py:136-183`
+  - `tradingagents/graph/trading_graph.py:367-377`
+  - `tradingagents/graph/trading_graph.py:519-526`
+- **[cli]** CLI keeps wire key 'social' (AnalystType.SOCIAL='social') but labels it 'Sentiment Analyst' and maps it to sentiment_report; REPORT_SECTIONS ties each report to (analyst_key, finalizing agent name).
+  - `cli/models.py:4-10`
+  - `cli/main.py:96-104`
+  - `cli/main.py:840-849`
+- **[cli]** For crypto asset type the CLI drops the fundamentals analyst from the selection (filter_analysts_for_asset_type), leaving market/social/news.
+  - `cli/utils.py:90-99`
+  - `tests/test_crypto_asset_mode.py:17-32`
+- **[test]** Sentiment analyst tests use a MagicMock llm whose with_structured_output returns a structured mock; they cover rendered header content, message/report equality, ticker in prompt, fallback when with_structured_output raises NotImplementedError, and fallback when structured invoke raises ValueError.
+  - `tests/test_structured_agents.py:369-434`
+- **[test]** test_market_toolnode asserts get_verified_market_snapshot, get_stock_data and get_indicators are all registered in the market ToolNode (regression for snapshot bound to LLM but missing from executor).
+  - `tests/test_market_toolnode.py:14-23`
+- **[test]** test_tool_using_analysts_keep_their_date_guidance asserts the literal 'tool-call date ranges' remains in market_analyst.py and news_analyst.py source (#836), while sentiment prompt must not contain it.
+  - `tests/test_structured_agent_prompts.py:129-140`
+- **[test]** Sentiment prompt tests stub network fetchers by monkeypatching sentiment.fetch_stocktwits_messages, sentiment.fetch_reddit_posts and sentiment.get_news.func (raising=False).
+  - `tests/test_structured_agent_prompts.py:113-116`
+- **[packaging]** social_media_analyst.py is a shim that re-exports from sentiment_analyst and emits DeprecationWarning at import; create_social_media_analyst(llm) warns and returns create_sentiment_analyst(llm).
+  - `tradingagents/agents/analysts/social_media_analyst.py:11-23`
+  - `tradingagents/agents/analysts/sentiment_analyst.py:198-214`
+- **[packaging]** pyproject.toml declares version '0.4.0' although the clone's HEAD is the v0.4.1 merge (9dee508); CHANGELOG top entry is 0.4.0 dated 2026-08-31.
+  - `pyproject.toml:7`
+  - `CHANGELOG.md:9`
+- **[behavior]** Fundamentals analyst's system_message is assigned inside parentheses with a trailing comma after get_language_instruction(), making it a 1-tuple rather than a str; it is then passed to prompt.partial(system_message=...), so the f-string template renders the tuple repr (parenthesised, quoted) into the system prompt.
+  - `tradingagents/agents/analysts/fundamentals_analyst.py:25-30`
+  - `tradingagents/agents/analysts/fundamentals_analyst.py:50`
+- **[behavior]** Market prompt's redundancy example says 'do not select both rsi and stochrsi' although stochrsi is not in the offered indicator list.
+  - `tradingagents/agents/analysts/market_analyst.py:49`
+- **[behavior]** AnalystWallTimeTracker.sync_analyst_tracker_from_chunk treats a truthy report_key in a streamed chunk as analyst completion, consistent with analysts writing '' during tool rounds and content only on the final turn.
+  - `tradingagents/graph/analyst_execution.py:117-135`
+  - `tradingagents/agents/analysts/market_analyst.py:85-88`
+- **[behavior]** Downstream prompts still label sentiment_report as 'Social media sentiment report' (researchers) / 'Social Media Sentiment Report' (risk debators) and the CLI section header is 'Social Sentiment', despite the v0.2.5 rename.
+  - `tradingagents/agents/researchers/bull_researcher.py:42`
+  - `tradingagents/agents/researchers/bear_researcher.py:44`
+  - `tradingagents/agents/risk_mgmt/neutral_debator.py:37`
+  - `cli/main.py:206`
+- **[behavior]** Sentiment analyst calls the raw function under the LangChain tool (get_news.func) rather than tool.invoke, bypassing tool-call plumbing and callbacks.
+  - `tradingagents/agents/analysts/sentiment_analyst.py:70`
+- **[behavior]** The structured-output module docstring and schemas docstring describe the provider modes as json_schema for OpenAI/xAI, response_schema for Gemini, tool-use for Anthropic; the CHANGELOG notes OpenAI calls actually default to method='function_calling' to avoid parse warnings.
+  - `tradingagents/agents/schemas.py:9-11`
+  - `tradingagents/agents/analysts/sentiment_analyst.py:16-21`
+  - `CHANGELOG.md:289-291`
+  - `tradingagents/llm_clients/capabilities.py:84-89`
+
+### Gotchas (19)
+
+- Fundamentals analyst system_message is a 1-tuple, not a str: the parenthesised concatenation ends with a trailing comma (`+ get_language_instruction(),`) — tradingagents/agents/analysts/fundamentals_analyst.py:25-30. It is passed to prompt.partial(system_message=...) at line 50, so LangChain's f-string formatting will str() the tuple and the model sees the prompt wrapped as `('You are a researcher ...',)`. Not verified at runtime (read-only), but Python semantics are unambiguous.
+- The 'social' ToolNode registering get_news is dead wiring: the sentiment analyst never binds tools and returns an AIMessage without tool_calls, so should_continue_social always routes to 'Msg Clear Sentiment' — tradingagents/graph/trading_graph.py:225-230, tradingagents/agents/analysts/sentiment_analyst.py:122-125, tradingagents/graph/conditional_logic.py:30-34.
+- News ToolNode registers get_insider_transactions but the news analyst never binds it, so the model can never call it — tradingagents/graph/trading_graph.py:231-240 vs tradingagents/agents/analysts/news_analyst.py:20-25.
+- Report fields are overwritten with '' on every tool-calling turn and only receive content on the final turn (len(result.tool_calls)==0) — market_analyst.py:85-88. The CLI wall-time tracker relies on this truthiness (analyst_execution.py:126-131). Any consumer reading a report mid-loop sees ''.
+- Sentiment prompt splices raw scraped text (news, StockTwits posts, Reddit titles/bodies) into the system message between <start_of_*> tags — sentiment_analyst.py:147-163 — a prompt-injection surface: hostile post text is in the system role with no sanitisation beyond newline stripping/truncation in the fetchers (stocktwits.py:120-122, reddit.py:298-300).
+- Sentiment window and fetch sizes are hard-coded: 7 days back (sentiment_analyst.py:47-48), StockTwits limit=30 (73-75), Reddit 5 posts x 3 subreddits with a jittered 1.0s sleep between subreddits (reddit.py:250-252, 271-273) — adds ~2s latency per run and there is no config knob.
+- StockTwits' public stream serves only recent messages, so on any historical trade_date the StockTwits block is always the placeholder '<no StockTwits messages ... within start..end (public stream serves only recent messages)>' — stocktwits.py:98-104. Backtests therefore never have StockTwits data; the prompt's rubric #6 instructs the model to lower confidence accordingly.
+- SentimentReport enforces only the 0-10 bounds on overall_score; band/score consistency (e.g. band 'Bearish' with score 8.0) is unvalidated — schemas.py:297-308.
+- extract_rating's label regex `rating.*?[:\-][\s*]*(\w+)` has no word boundary before 'rating', so a line like 'Operating leverage - Sell pressure...' would match 'Sell'; pass 2 returns the first standalone tier word anywhere, so negated prose ('do not Buy here') still yields 'Buy' — rating.py:37-42, 57-64.
+- bind_structured only catches NotImplementedError and AttributeError; any other exception from with_structured_output (e.g. a pydantic schema conversion error) propagates at graph-setup time, not at invocation — structured.py:48-56.
+- The free-text fallback path in invoke_structured_or_freetext reuses the same messages, which never mention the JSON schema; the sentiment prompt's 'Output fields' section (sentiment_analyst.py:183-190) is what keeps the fallback output roughly header-shaped, but there is no guarantee of the '**Overall Sentiment:**' header in fallback mode.
+- get_news.func bypasses the LangChain tool wrapper (no callbacks/tool-call tracing) — sentiment_analyst.py:70; tests monkeypatch `.func` with raising=False, implying awareness it may not exist on some tool types (tests/test_structured_agent_prompts.py:116).
+- _seven_days_back uses datetime.strptime(trade_date, '%Y-%m-%d') with no guard; a differently formatted trade_date raises ValueError inside the node — sentiment_analyst.py:47-48.
+- Market prompt's redundancy example mentions 'stochrsi', an indicator not in the offered list — market_analyst.py:49. The tool docstring says 'Call this tool once per indicator' (technical_indicators_tools.py:20), so up to 8 sequential tool calls per run.
+- All four analyst preambles still advertise the FINAL TRANSACTION PROPOSAL stop-signal even though analysts never produce it — market_analyst.py:66-67, sentiment_analyst.py:92-93.
+- Naming drift: wire key 'social' vs node 'Sentiment Analyst' vs downstream prompt labels 'Social media sentiment report' / 'Social Media Sentiment Report' vs CLI header 'Social Sentiment' — analyst_execution.py:28-38, bull_researcher.py:42, aggressive_debator.py:37, cli/main.py:206.
+- pyproject.toml version is 0.4.0 while the clone is the v0.4.1 merge commit — pyproject.toml:7.
+- Deprecated import paths still work but emit DeprecationWarning at import time of tradingagents.agents.analysts.social_media_analyst — social_media_analyst.py:18-23.
+- Analysts are all constructed with quick_thinking_llm (never deep) — setup.py:76-79 — and the structured binding for the sentiment analyst occurs at graph-setup time (setup.py:77 -> sentiment_analyst.py:59), so a provider that lacks structured output logs its warning during setup, once.
+
+---
+
+## dataflows-core (tradingagents/dataflows: interface.py vendor router, config.py, errors.py, symbol_utils.py, date_window.py, utils.py, stockstats_utils.py, market_data_validator.py)
+
+### Claims (56)
+
+- **[wiring]** TOOLS_CATEGORIES defines exactly six categories mapping to twelve tool method names: core_stock_apis[get_stock_data], technical_indicators[get_indicators], fundamental_data[get_fundamentals, get_balance_sheet, get_cashflow, get_income_statement], news_data[get_news, get_global_news, get_insider_transactions], macro_data[get_macro_indicators], prediction_markets[get_prediction_markets].
+  - `tradingagents/dataflows/interface.py:36-78`
+- **[wiring]** VENDOR_METHODS registers two vendors (alpha_vantage, yfinance) for every core/fundamental/news method, only fred for get_macro_indicators, and only polymarket for get_prediction_markets; alpha_vantage is listed first for every dual-vendor method except get_global_news where yfinance is first.
+  - `tradingagents/dataflows/interface.py:95-144`
+  - `tradingagents/dataflows/interface.py:128-131`
+- **[config]** get_vendor gives tool-level config precedence: if `method` is in config['tool_vendors'] that value is returned; otherwise config['data_vendors'][category], defaulting to the string 'default'.
+  - `tradingagents/dataflows/interface.py:153-166`
+- **[behavior]** route_to_vendor splits the configured vendor string on commas (stripping whitespace) to form an ordered chain; explicit names not registered in VENDOR_METHODS[method] are dropped, and if none remain a ValueError listing available vendors is raised before any vendor is called.
+  - `tradingagents/dataflows/interface.py:172`
+  - `tradingagents/dataflows/interface.py:184-191`
+  - `tests/test_vendor_routing.py:86-90`
+- **[behavior]** An explicitly configured single vendor never falls back to an unconfigured vendor (regression #988/#289); only the literal 'default' sentinel (or empty config) expands the chain to all vendors registered for the method.
+  - `tradingagents/dataflows/interface.py:179-193`
+  - `tests/test_vendor_routing.py:58-65`
+  - `tests/test_vendor_routing.py:92-97`
+- **[behavior]** Inside the vendor loop, VendorRateLimitError is logged and skipped; VendorNotConfiguredError is logged, stored as first_error (if none yet) and skipped; NoMarketDataError is stored as last_no_data and skipped; any other Exception is logged at WARNING with the vendor name, stored as first_error and skipped.
+  - `tradingagents/dataflows/interface.py:197-221`
+  - `tests/test_vendor_routing.py:74-84`
+  - `tests/test_vendor_errors.py:60-87`
+- **[behavior]** When any vendor raised NoMarketDataError, route_to_vendor RETURNS (does not raise) a string beginning 'NO_DATA_AVAILABLE: No usable market data for '<symbol>'' that appends ' (resolved to '<canonical>')' when canonical differs, ' (<detail>)' when detail is set, and the instruction 'Do not estimate or fabricate values'; this takes precedence over any other vendor's real error, which is only logged.
+  - `tradingagents/dataflows/interface.py:227-247`
+  - `tests/test_no_data_handling.py:51-84`
+  - `tests/test_yfinance_stale_ohlcv_guard.py:92-109`
+- **[behavior]** If no vendor produced data or a NoMarketDataError but one raised a real error, methods in OPTIONAL_CATEGORIES (macro_data, prediction_markets) return a 'DATA_UNAVAILABLE: optional {category} could not be retrieved (...)' sentinel, whereas core categories re-raise first_error.
+  - `tradingagents/dataflows/interface.py:92`
+  - `tradingagents/dataflows/interface.py:253-260`
+  - `tests/test_vendor_routing.py:102-119`
+- **[behavior]** A sole configured vendor raising VendorNotConfiguredError (e.g. AlphaVantageNotConfiguredError for a missing ALPHA_VANTAGE_API_KEY) surfaces as that exception to the caller for core categories rather than being swallowed.
+  - `tradingagents/dataflows/interface.py:206-210`
+  - `tradingagents/dataflows/interface.py:253-260`
+  - `tests/test_vendor_errors.py:89-101`
+- **[wiring]** route_to_vendor forwards *args/**kwargs positionally to the vendor impl, so every vendor implementation of a method must share the same positional signature (e.g. get_stock(symbol, start_date, end_date) vs get_YFin_data_online(symbol, start_date, end_date); get_indicator(symbol, indicator, curr_date, look_back_days) vs get_stock_stats_indicators_window(same)).
+  - `tradingagents/dataflows/interface.py:202`
+  - `tradingagents/dataflows/alpha_vantage_stock.py:6-10`
+  - `tradingagents/dataflows/y_finance.py:18-22`
+  - `tradingagents/dataflows/alpha_vantage_indicator.py:4-8`
+  - `tradingagents/dataflows/y_finance.py:72-78`
+- **[wiring]** The router supports a list-valued VENDOR_METHODS entry by taking element [0] (`vendor_impl[0] if isinstance(vendor_impl, list)`), but no current entry is a list.
+  - `tradingagents/dataflows/interface.py:198-199`
+  - `tradingagents/dataflows/interface.py:95-144`
+- **[state]** config.py keeps a single module-global `_config`; initialize_config deep-copies DEFAULT_CONFIG only when `_config is None` and is invoked at import time.
+  - `tradingagents/dataflows/config.py:6-13`
+  - `tradingagents/dataflows/config.py:41`
+- **[state]** set_config deep-copies the incoming dict and merges dict-valued keys one level deep with dict.update (so a partial {'data_vendors': {'core_stock_apis': 'alpha_vantage'}} keeps the other categories), while scalar keys are replaced; keys can never be removed.
+  - `tradingagents/dataflows/config.py:16-30`
+  - `tests/test_dataflows_config.py:40-61`
+  - `tests/conftest.py:40-56`
+- **[state]** get_config returns a deepcopy, so mutating the returned dict does not affect global state.
+  - `tradingagents/dataflows/config.py:33-37`
+  - `tests/test_dataflows_config.py:17-24`
+- **[config]** DEFAULT_CONFIG['data_vendors'] defaults to yfinance for core_stock_apis, technical_indicators, fundamental_data and news_data; fred for macro_data; polymarket for prediction_markets; DEFAULT_CONFIG['tool_vendors'] is an empty dict.
+  - `tradingagents/default_config.py:139-150`
+- **[config]** There is no TRADINGAGENTS_* environment override for data_vendors or tool_vendors (the _ENV_OVERRIDES table lists only LLM/debate/checkpoint/benchmark keys), and the CLI never assigns those keys, so vendor selection is only changeable via the config dict passed to TradingAgentsGraph or set_config.
+  - `tradingagents/default_config.py:10-29`
+  - `cli/main.py:985-1000`
+  - `tradingagents/graph/trading_graph.py:102`
+- **[config]** TradingAgentsGraph.__init__ calls set_config(self.config) so the graph's config dict becomes the routing config; data_cache_dir defaults to ~/.tradingagents/cache overridable by TRADINGAGENTS_CACHE_DIR.
+  - `tradingagents/graph/trading_graph.py:99-102`
+  - `tradingagents/default_config.py:3`
+  - `tradingagents/default_config.py:75`
+- **[data]** The error taxonomy is VendorError -> {NoMarketDataError, VendorRateLimitError, VendorNotConfiguredError}; VendorNotConfiguredError additionally inherits ValueError for back-compat with `except ValueError` callers.
+  - `tradingagents/dataflows/errors.py:21-55`
+  - `tests/test_vendor_errors.py:30-36`
+- **[data]** NoMarketDataError stores .symbol, .canonical (defaults to symbol) and .detail; its message is 'No market data for {symbol!r}' plus ' (queried as {canonical!r})' when they differ plus ': {detail}' when set. Empty and stale data share this one type and differ only in detail.
+  - `tradingagents/dataflows/errors.py:25-43`
+  - `tradingagents/dataflows/errors.py:13-15`
+  - `tests/test_symbol_utils.py:57-67`
+- **[data]** Vendor-specific subclasses AlphaVantageNotConfiguredError(VendorNotConfiguredError), AlphaVantageRateLimitError(VendorRateLimitError) and FredNotConfiguredError(VendorNotConfiguredError) exist; get_api_key() raises them when ALPHA_VANTAGE_API_KEY / FRED_API_KEY are unset.
+  - `tradingagents/dataflows/alpha_vantage_common.py:18-34`
+  - `tradingagents/dataflows/alpha_vantage_common.py:58-60`
+  - `tradingagents/dataflows/fred.py:82-98`
+  - `tests/test_vendor_errors.py:38-43`
+- **[wiring]** symbol_utils re-exports NoMarketDataError from errors.py (`from .errors import NoMarketDataError as NoMarketDataError`) and most call sites (y_finance, stockstats_utils, tests) import it from symbol_utils.
+  - `tradingagents/dataflows/symbol_utils.py:26-28`
+  - `tradingagents/dataflows/y_finance.py:15`
+  - `tradingagents/dataflows/stockstats_utils.py:12`
+  - `tests/test_vendor_errors.py:45-49`
+- **[behavior]** date_window.in_window implements a half-open window [to_utc(start), to_utc(end) + 1 day): an item stamped exactly at midnight after end is excluded, 23:59:59 on end is included, and offset-aware timestamps are converted to UTC rather than truncated; naive datetimes are assumed UTC.
+  - `tradingagents/dataflows/date_window.py:17-30`
+  - `tests/test_news_lookahead.py:52-71`
+  - `tests/test_social_lookahead.py:38-46`
+- **[behavior]** in_window(None, ...) (undated item) returns True only when to_utc(end) >= now_utc - 1 day, i.e. undated items are kept in live runs and dropped in backtests.
+  - `tradingagents/dataflows/date_window.py:25-30`
+  - `tests/test_news_lookahead.py:42-49`
+- **[wiring]** in_window is the single look-ahead filter shared by yfinance ticker news, yfinance global news, StockTwits and Reddit fetchers.
+  - `tradingagents/dataflows/yfinance_news.py:103`
+  - `tradingagents/dataflows/yfinance_news.py:190`
+  - `tradingagents/dataflows/stocktwits.py:24`
+  - `tradingagents/dataflows/stocktwits.py:51`
+  - `tradingagents/dataflows/reddit.py:34`
+  - `tradingagents/dataflows/reddit.py:54`
+- **[behavior]** safe_ticker_component accepts only ^[A-Za-z0-9._\-\^=+]+$ up to 32 chars, rejects non-strings, empty strings and values made solely of dots ('.', '..', '...'), raising ValueError; it returns the value unchanged otherwise.
+  - `tradingagents/dataflows/utils.py:14-42`
+  - `tests/test_safe_ticker_component.py:13-46`
+- **[wiring]** safe_ticker_component guards every ticker-derived filesystem path: the OHLCV cache filename, the SQLite checkpoint DB name, the report directory, and the full-state log directory.
+  - `tradingagents/dataflows/stockstats_utils.py:195`
+  - `tradingagents/graph/checkpointer.py:22`
+  - `tradingagents/graph/trading_graph.py:505`
+  - `tradingagents/graph/trading_graph.py:610`
+- **[packaging]** utils.save_output, get_current_date, decorate_all_methods, get_next_weekday and SavePathType have no callers anywhere in the repo (dead code).
+  - `tradingagents/dataflows/utils.py:7`
+  - `tradingagents/dataflows/utils.py:45-75`
+- **[behavior]** normalize_symbol resolution order is: explicit _ALIASES table -> crypto rule (`<BASE>-USD`) -> forex rule (six letters whose halves are both in _FOREX_CURRENCIES -> `PAIR=X`) -> upper-cased passthrough; a trailing '+' is stripped before matching and non-string/blank input is returned unchanged.
+  - `tradingagents/dataflows/symbol_utils.py:104-138`
+  - `tests/test_symbol_utils.py:16-53`
+- **[behavior]** Concrete mappings: XAUUSD/XAUUSD+/GOLD -> GC=F, XAGUSD -> SI=F, USOIL -> CL=F, SPX500/US500 -> ^GSPC, NAS100 -> ^NDX, US30 -> ^DJI, EURUSD -> EURUSD=X, BTCUSD/BTCUSDT/BTC-USDT/BTC-USDC -> BTC-USD, AAPL/GC=F/^GSPC/600519.SS unchanged, ABCDEF unchanged.
+  - `tradingagents/dataflows/symbol_utils.py:53-70`
+  - `tests/test_symbol_utils.py:25-50`
+  - `tests/test_cli_symbol_handling.py:14-27`
+- **[behavior]** crypto_base recognises only 11 bases (BTC, ETH, SOL, XRP, ADA, DOGE, LTC, BCH, DOT, AVAX, LINK) quoted in USDT/USDC/USD (checked longest-first), after stripping whitespace, trailing '+', and '-'; it returns None for unknown bases such as XYZ-USD and for the alias GOLD.
+  - `tradingagents/dataflows/symbol_utils.py:45-47`
+  - `tradingagents/dataflows/symbol_utils.py:80-95`
+  - `tests/test_symbol_utils.py:82-93`
+- **[wiring]** Every yfinance data path normalizes the symbol before querying Yahoo: OHLCV history, stockstats cache loader, fundamentals/balance sheet/cashflow/income statement/insider transactions, ticker news, instrument identity resolution, and realized-return lookup in reflection.
+  - `tradingagents/dataflows/y_finance.py:28`
+  - `tradingagents/dataflows/y_finance.py:279`
+  - `tradingagents/dataflows/y_finance.py:347`
+  - `tradingagents/dataflows/y_finance.py:382`
+  - `tradingagents/dataflows/y_finance.py:417`
+  - `tradingagents/dataflows/y_finance.py:450`
+  - `tradingagents/dataflows/stockstats_utils.py:194`
+  - `tradingagents/dataflows/yfinance_news.py:83`
+  - `tradingagents/agents/utils/agent_utils.py:110-113`
+  - `tradingagents/graph/trading_graph.py:287-297`
+  - `tests/test_symbol_normalization_paths.py:16-78`
+- **[behavior]** Alpha Vantage implementations pass the raw symbol to the API without normalize_symbol, so a broker symbol like XAUUSD would be sent verbatim to Alpha Vantage.
+  - `tradingagents/dataflows/alpha_vantage_stock.py:32-38`
+  - `tradingagents/dataflows/alpha_vantage_indicator.py:79-132`
+  - `tradingagents/dataflows/alpha_vantage_news.py:18-24`
+- **[cli]** The CLI's normalize_ticker_symbol delegates to dataflows.symbol_utils.normalize_symbol (falling back to strip().upper() on import failure), and detect_asset_type classifies the canonical symbol as CRYPTO when it ends with one of CRYPTO_SUFFIXES = ('-USD', '-USDT', '-USDC', '-BTC', '-ETH'), else STOCK.
+  - `cli/utils.py:65-87`
+  - `cli/utils.py:23`
+  - `cli/models.py:13-15`
+  - `tests/test_cli_symbol_handling.py:45-62`
+- **[behavior]** Crypto asset mode removes the Fundamentals analyst (filter_analysts_for_asset_type), flows asset_type into the initial graph state and AgentState.asset_type, and makes build_instrument_context label the ticker an 'asset' and append 'Treat it as a crypto asset rather than a company, and do not assume company fundamentals are available.'; the dataflows layer itself has no asset-mode branch beyond symbol normalization.
+  - `cli/utils.py:90-99`
+  - `cli/main.py:557-597`
+  - `cli/main.py:729`
+  - `tradingagents/graph/propagation.py:18-39`
+  - `tradingagents/agents/utils/agent_states.py:49`
+  - `tradingagents/agents/utils/agent_utils.py:148-182`
+  - `tests/test_crypto_asset_mode.py:17-52`
+- **[wiring]** crypto_base is reused by non-yfinance social vendors: StockTwits queries `<BASE>.X` (Yahoo's BTC-USD form 404s) and Reddit searches for the bare base (e.g. 'BTC').
+  - `tradingagents/dataflows/stocktwits.py:56-64`
+  - `tradingagents/dataflows/reddit.py:267-269`
+- **[behavior]** MAX_OHLCV_STALE_DAYS = 10 and OHLCV_CACHE_TTL_SECONDS = 900 are module constants in stockstats_utils; _assert_ohlcv_not_stale raises NoMarketDataError with detail 'latest row is YYYY-MM-DD, N days before the requested YYYY-MM-DD (stale) — refusing to use it' when (requested - latest).days > 10, and silently returns for empty frames or unparseable dates.
+  - `tradingagents/dataflows/stockstats_utils.py:20`
+  - `tradingagents/dataflows/stockstats_utils.py:26`
+  - `tradingagents/dataflows/stockstats_utils.py:130-164`
+  - `tests/test_yfinance_stale_ohlcv_guard.py:39-58`
+- **[behavior]** yf_retry retries only yfinance.exceptions.YFRateLimitError, up to 3 retries with delays 2s, 4s, 8s (base_delay * 2**attempt), and re-raises after the last attempt; other exceptions propagate immediately.
+  - `tradingagents/dataflows/stockstats_utils.py:29-45`
+- **[data]** load_ohlcv always requests a fixed 5-year window from (today - 5y) to (today + 1 day) regardless of curr_date, because yfinance's `end` is exclusive (#986); the cache file is `{data_cache_dir}/{safe_symbol}-YFin-data-{start}-{end}.csv`, so the file name (and hence the cache key) changes every calendar day.
+  - `tradingagents/dataflows/stockstats_utils.py:200-213`
+  - `tests/test_date_boundaries.py:43-61`
+- **[behavior]** load_ohlcv serves the CSV cache only if it is non-empty, has a 'Close' column, and (for a current-day request) its mtime is within OHLCV_CACHE_TTL_SECONDS; historical requests (curr_date < today) always reuse the cache.
+  - `tradingagents/dataflows/stockstats_utils.py:167-181`
+  - `tradingagents/dataflows/stockstats_utils.py:218-228`
+  - `tests/test_ohlcv_cache_freshness.py:32-109`
+- **[behavior]** load_ohlcv downloads via yf.download(canonical, start, end, multi_level_index=False, progress=False, auto_adjust=True) wrapped in yf_retry, raises NoMarketDataError(symbol, canonical, 'Yahoo Finance returned no rows') on an empty/columnless result WITHOUT writing the cache file, and only persists real data.
+  - `tradingagents/dataflows/stockstats_utils.py:230-246`
+  - `tests/test_no_data_handling.py:34-46`
+- **[behavior]** After cleaning, load_ohlcv filters rows to Date <= curr_date (look-ahead guard), then raises NoMarketDataError('latest in-range OHLCV bar has no closing price') if the newest in-range bar has a NaN Close, then drops other NaN-Close rows and ffill/bfill gaps, then applies the staleness guard.
+  - `tradingagents/dataflows/stockstats_utils.py:248-268`
+  - `tests/test_ohlcv_latest_bar.py:99-136`
+- **[behavior]** Date normalization is per-element (_local_midnight): tz-aware timestamps have tzinfo dropped keeping the local wall-clock date, then normalized to midnight, so mixed DST offsets from cached CSVs and positive-offset (e.g. +09:00) markets keep their own calendar day instead of shifting via utc=True.
+  - `tradingagents/dataflows/stockstats_utils.py:63-86`
+  - `tests/test_ohlcv_latest_bar.py:20-58`
+- **[behavior]** _ensure_date_column renames the first of 'index', 'Datetime', 'date' to 'Date' when 'Date' is absent (#890), so yfinance builds with unnamed indexes or intraday 'Datetime' columns still feed stockstats.
+  - `tradingagents/dataflows/stockstats_utils.py:48-60`
+  - `tests/test_stockstats_date_column.py:28-70`
+- **[behavior]** filter_financials_by_date drops DataFrame columns whose parsed date is after curr_date (yfinance statements use fiscal period end dates as columns) and returns data unchanged if curr_date is falsy or the frame is empty; it is applied to balance sheet, cashflow, and income statement before the empty check.
+  - `tradingagents/dataflows/stockstats_utils.py:271-282`
+  - `tradingagents/dataflows/y_finance.py:356`
+  - `tradingagents/dataflows/y_finance.py:391`
+  - `tradingagents/dataflows/y_finance.py:426`
+- **[behavior]** StockstatsUtils.get_stock_stats wraps load_ohlcv output with stockstats.wrap, formats Date as 'YYYY-MM-DD' strings, accesses df[indicator] to trigger computation, and returns the value whose Date startswith curr_date, else the literal string 'N/A: Not a trading day (weekend or holiday)'.
+  - `tradingagents/dataflows/stockstats_utils.py:285-308`
+- **[behavior]** The yfinance get_indicators implementation whitelists 13 stockstats indicator names (close_50_sma, close_200_sma, close_10_ema, macd, macds, macdh, rsi, boll, boll_ub, boll_lb, atr, vwma, mfi) and raises ValueError('Indicator X is not supported. Please choose from: [...]') otherwise; the Alpha Vantage counterpart supports 12 (no mfi) and returns an informative message for vwma.
+  - `tradingagents/dataflows/y_finance.py:81-157`
+  - `tradingagents/dataflows/alpha_vantage_indicator.py:32-45`
+  - `tradingagents/dataflows/alpha_vantage_indicator.py:133-136`
+- **[behavior]** get_stock_stats_indicators_window computes all rows once (_get_stock_stats_bulk -> dict date->str), emits one 'YYYY-MM-DD: value' line per calendar day from curr_date back look_back_days days (non-trading days get 'N/A: Not a trading day (weekend or holiday)'), then appends the indicator's fixed description; on a generic Exception it falls back to per-day get_stockstats_indicator calls, but NoMarketDataError is re-raised for the router.
+  - `tradingagents/dataflows/y_finance.py:159-209`
+  - `tradingagents/dataflows/y_finance.py:212-243`
+  - `tradingagents/dataflows/y_finance.py:246-271`
+- **[wiring]** The get_indicators tool wrapper splits an LLM-supplied comma-separated indicator string, lowercases each, calls route_to_vendor once per indicator, converts ValueError into the returned text, and joins results with blank lines.
+  - `tradingagents/agents/utils/technical_indicators_tools.py:26-35`
+- **[behavior]** build_verified_market_snapshot bypasses the vendor router: it calls stockstats_utils.load_ohlcv directly (always yfinance), re-applies Date <= curr_date defensively, raises ValueError on empty data or no rows on/before curr_date, computes DEFAULT_SNAPSHOT_INDICATORS via stockstats.wrap with per-indicator try/except ('N/A (ExcName)'), and clamps look_back_days to [1, 30].
+  - `tradingagents/dataflows/market_data_validator.py:18`
+  - `tradingagents/dataflows/market_data_validator.py:28-45`
+  - `tradingagents/dataflows/market_data_validator.py:62-87`
+  - `tests/test_market_data_validator.py:26-63`
+- **[wiring]** The snapshot is exposed as the get_verified_market_snapshot tool, registered in the 'market' ToolNode alongside get_stock_data and get_indicators, bound to the market analyst LLM, and the market analyst system prompt instructs the model to call it before the final report and treat it as source of truth.
+  - `tradingagents/agents/utils/market_data_validation_tools.py:8-23`
+  - `tradingagents/graph/trading_graph.py:213-223`
+  - `tradingagents/agents/analysts/market_analyst.py:18-22`
+  - `tradingagents/agents/analysts/market_analyst.py:51`
+  - `tests/test_market_toolnode.py:14-23`
+- **[wiring]** Callers of route_to_vendor are exactly the seven tool modules: core_stock_tools (get_stock_data), technical_indicators_tools (get_indicators), fundamental_data_tools (get_fundamentals, get_balance_sheet, get_cashflow, get_income_statement), news_data_tools (get_news, get_global_news, get_insider_transactions), macro_data_tools (get_macro_indicators), prediction_markets_tools (get_prediction_markets); these are re-exported by agents/utils/agent_utils.py and grouped into ToolNodes market/social/news/fundamentals in trading_graph._create_tool_nodes.
+  - `tradingagents/agents/utils/core_stock_tools.py:5`
+  - `tradingagents/agents/utils/technical_indicators_tools.py:5`
+  - `tradingagents/agents/utils/fundamental_data_tools.py:5`
+  - `tradingagents/agents/utils/news_data_tools.py:5`
+  - `tradingagents/agents/utils/macro_data_tools.py:5`
+  - `tradingagents/agents/utils/prediction_markets_tools.py:5`
+  - `tradingagents/agents/utils/agent_utils.py:10-25`
+  - `tradingagents/graph/trading_graph.py:210-249`
+- **[wiring]** The sentiment analyst bypasses the vendor router for social data: it imports fetch_reddit_posts and fetch_stocktwits_messages directly from dataflows and pre-fetches them into the prompt (no tool calling), while ticker news still goes via the get_news tool.
+  - `tradingagents/agents/analysts/sentiment_analyst.py:33-43`
+  - `tradingagents/agents/analysts/sentiment_analyst.py:1-25`
+- **[behavior]** get_YFin_data_online (yfinance get_stock_data) requests end_date + 1 day so the requested end row is included (#987), raises NoMarketDataError when the frame is empty, strips index tz, applies _assert_ohlcv_not_stale against end_date, rounds prices to 2dp, and returns a CSV string with a header noting '{canonical} (from {symbol})' when the symbol was resolved.
+  - `tradingagents/dataflows/y_finance.py:24-70`
+  - `tests/test_date_boundaries.py:16-39`
+  - `tests/test_yfinance_stale_ohlcv_guard.py:63-81`
+- **[behavior]** yfinance get_insider_transactions returns the plain string 'No insider transactions reported for symbol ...' (not NoMarketDataError) on empty data because empty is normal there, whereas fundamentals/balance sheet/cashflow/income statement raise NoMarketDataError on empty and return 'Error retrieving ...' strings on other exceptions.
+  - `tradingagents/dataflows/y_finance.py:455-458`
+  - `tradingagents/dataflows/y_finance.py:284-338`
+  - `tradingagents/dataflows/y_finance.py:358-373`
+- **[test]** Test coverage for this subsystem: routing chain semantics (test_vendor_routing), error hierarchy and base-type catching (test_vendor_errors), no-data sentinel and no-cache-poisoning (test_no_data_handling), config isolation/merge (test_dataflows_config), symbol normalization (test_symbol_utils, test_cli_symbol_handling, test_symbol_normalization_paths), path guard (test_safe_ticker_component), window predicate (test_news_lookahead, test_social_lookahead), OHLCV loader (test_ohlcv_latest_bar, test_ohlcv_cache_freshness, test_date_boundaries, test_stockstats_date_column, test_yfinance_stale_ohlcv_guard), validator (test_market_data_validator, test_market_toolnode).
+  - `tests/test_vendor_routing.py:1-7`
+  - `tests/test_vendor_errors.py:1-4`
+  - `tests/test_no_data_handling.py:1-8`
+  - `tests/test_dataflows_config.py:1`
+  - `tests/test_symbol_utils.py:1`
+  - `tests/test_safe_ticker_component.py:1`
+  - `tests/test_news_lookahead.py:1-8`
+  - `tests/test_social_lookahead.py:1-7`
+  - `tests/test_ohlcv_latest_bar.py:1-9`
+  - `tests/test_ohlcv_cache_freshness.py:1-8`
+  - `tests/test_date_boundaries.py:1-6`
+  - `tests/test_stockstats_date_column.py:1-5`
+  - `tests/test_yfinance_stale_ohlcv_guard.py:1-7`
+  - `tests/test_market_data_validator.py:1`
+  - `tests/test_market_toolnode.py:1-7`
+- **[packaging]** Runtime dependencies used by this subsystem are pandas>=2.3.0, yfinance>=1.4.1 and stockstats>=0.6.5 (plus python-dateutil via y_finance); the package is tradingagents version 0.4.0 in pyproject (clone is at merge commit for v0.4.1).
+  - `pyproject.toml:20`
+  - `pyproject.toml:30`
+  - `pyproject.toml:33`
+  - `pyproject.toml:7`
+  - `tradingagents/dataflows/stockstats_utils.py:6-9`
+
+### Gotchas (22)
+
+- set_config merges and can never delete a key; a stale tool_vendors override persists for the process lifetime unless `config_module._config` is replaced outright (tests do exactly this) — tradingagents/dataflows/config.py:16-30; tests/conftest.py:40-56; tests/test_vendor_routing.py:21-24.
+- route_to_vendor returns sentinel STRINGS (NO_DATA_AVAILABLE / DATA_UNAVAILABLE) rather than raising, so programmatic callers must string-match to detect failure — tradingagents/dataflows/interface.py:242-247, 256-259.
+- get_global_news tool passes look_back_days=None and limit=None positionally; the Alpha Vantage impl declares defaults (7, 50) but receives None, so `timedelta(days=None)` raises TypeError; with the default yfinance-first chain this is caught as first_error, but with news_data='alpha_vantage' alone it propagates as a core-category error — tradingagents/agents/utils/news_data_tools.py:46; tradingagents/dataflows/alpha_vantage_news.py:26-43; tradingagents/dataflows/interface.py:214-221, 253-260.
+- Alpha Vantage paths do not normalize symbols (XAUUSD is sent raw), while every yfinance path does; a mixed chain 'yfinance,alpha_vantage' can therefore query different instruments per vendor — tradingagents/dataflows/alpha_vantage_stock.py:32-38 vs tradingagents/dataflows/y_finance.py:28.
+- The verified market snapshot always uses yfinance via load_ohlcv regardless of data_vendors['technical_indicators'] or ['core_stock_apis']; if those are set to alpha_vantage the 'source of truth' comes from a different vendor than the other tools — tradingagents/dataflows/market_data_validator.py:18,35.
+- load_ohlcv's cache filename embeds today's date in both start and end, so a fresh 5-year CSV is downloaded and written once per symbol per calendar day and old files are never pruned — tradingagents/dataflows/stockstats_utils.py:200-213.
+- load_ohlcv downloads with auto_adjust=True, so cached/served Close is split/dividend-adjusted, whereas get_YFin_data_online uses ticker.history() (yfinance default also adjusts but keeps 'Adj Close' handling separate) — tradingagents/dataflows/stockstats_utils.py:231-238; tradingagents/dataflows/y_finance.py:35,55.
+- _normalize_dates drops tzinfo and keeps local wall-clock date deliberately (not UTC); date_window.to_utc does the opposite (converts to UTC) — two different timezone conventions for OHLCV vs news — tradingagents/dataflows/stockstats_utils.py:63-86; tradingagents/dataflows/date_window.py:17-19.
+- MAX_OHLCV_STALE_DAYS=10 means a request for a symbol that halted trading >10 calendar days ago (or a curr_date far in the past relative to the last row) yields NO_DATA_AVAILABLE rather than the last known prices — tradingagents/dataflows/stockstats_utils.py:20,156-164.
+- OHLCV_CACHE_TTL_SECONDS=900 governs ALL current-day requests, including a completed day's bar; row inspection cannot distinguish a partial intraday candle from a final one — tradingagents/dataflows/stockstats_utils.py:167-181.
+- The yfinance indicator whitelist includes 'mfi' but the market analyst prompt and Alpha Vantage impl do not; the analyst prompt also mentions 'stochrsi' as an example not to pair with rsi even though it is not supported by either vendor — tradingagents/dataflows/y_finance.py:147-151; tradingagents/agents/analysts/market_analyst.py:25-49; tradingagents/dataflows/alpha_vantage_indicator.py:32-45.
+- Indicator descriptions are duplicated verbatim in three places (y_finance.py:81-152, alpha_vantage_indicator.py:47-60, market_analyst.py:27-47) — a maintenance hazard when adding indicators.
+- y_finance.get_stock_stats_indicators_window and get_stockstats_indicator use print() for errors instead of the logger, and the per-day fallback returns '' on generic exceptions, silently producing 'YYYY-MM-DD: ' lines — tradingagents/dataflows/y_finance.py:190-200, 265-269.
+- Alpha Vantage get_indicator returns error text ('Error retrieving ... data: ...') as a successful string on generic exceptions rather than raising, so the router cannot fall back to yfinance in those cases — tradingagents/dataflows/alpha_vantage_indicator.py:213-215.
+- normalize_symbol's forex rule fires on ANY six-letter string whose halves are both currency codes (e.g. 'USDCAD'), so an equity ticker that happens to look like a currency pair would be mangled; the 6-letter length check excludes 5-letter tickers — tradingagents/dataflows/symbol_utils.py:131-132.
+- normalize_symbol always emits '<BASE>-USD' (never -USDT), so the CLI's '-USDT'/'-USDC'/'-BTC'/'-ETH' CRYPTO_SUFFIXES only match unknown bases that pass through unchanged (e.g. 'XYZ-USDT'), and such symbols are classified crypto but will likely return NO_DATA from Yahoo — cli/utils.py:23,80-87; tradingagents/dataflows/symbol_utils.py:98-101.
+- Alias table gives 'GOLD' -> GC=F, so the real equity ticker GOLD (Barrick) cannot be analysed by name; likewise 'SPX', 'WTI', 'COPPER' are hijacked — tradingagents/dataflows/symbol_utils.py:55,59,62,64.
+- VENDOR_LIST (interface.py:80-85), is_yahoo_safe (symbol_utils.py:141-143), and utils.save_output/get_current_date/decorate_all_methods/get_next_weekday (utils.py:45-75) have no production callers.
+- The list-valued VENDOR_METHODS branch (`vendor_impl[0] if isinstance(vendor_impl, list)`) is dead code — no registry entry is a list — tradingagents/dataflows/interface.py:198-199.
+- The 'social' ToolNode only contains get_news; StockTwits/Reddit are fetched directly by the sentiment analyst outside the router, so data_vendors cannot redirect social data — tradingagents/graph/trading_graph.py:225-230; tradingagents/agents/analysts/sentiment_analyst.py:42-43.
+- yfinance get_insider_transactions treats empty as a plain message (not NoMarketDataError), so in a chain it counts as success and stops fallback — tradingagents/dataflows/y_finance.py:455-458.
+- The technical_indicators tool converts ValueError to text but lets other exceptions (e.g. re-raised first_error from a core-category vendor failure) propagate into the ToolNode — tradingagents/agents/utils/technical_indicators_tools.py:30-34.
+
+---
+
+## dataflows-vendors
+
+### Claims (55)
+
+- **[wiring]** Alpha Vantage requests all go through _make_api_request, which issues exactly one requests.get to https://www.alphavantage.co/query with timeout=30 and no retry; every request carries function, apikey and source='trading_agents'.
+  - `tradingagents/dataflows/alpha_vantage_common.py:11`
+  - `tradingagents/dataflows/alpha_vantage_common.py:15`
+  - `tradingagents/dataflows/alpha_vantage_common.py:69-87`
+- **[config]** Alpha Vantage authentication is the ALPHA_VANTAGE_API_KEY env var, read on every request; if unset, AlphaVantageNotConfiguredError (a VendorNotConfiguredError and therefore a ValueError) is raised.
+  - `tradingagents/dataflows/alpha_vantage_common.py:28-35`
+  - `tradingagents/dataflows/alpha_vantage_common.py:72`
+  - `tradingagents/dataflows/errors.py:50-55`
+- **[behavior]** Alpha Vantage rate limits are detected by substring matching on the JSON Information/Note notice ('rate limit', 'requests per day', 'call frequency', 'premium') and raised as AlphaVantageRateLimitError; notices mentioning 'api key'/'apikey' without those phrases raise AlphaVantageNotConfiguredError so a bad key is not mislabeled as transient.
+  - `tradingagents/dataflows/alpha_vantage_common.py:98-110`
+  - `tests/test_alpha_vantage_hardening.py:40-59`
+- **[data]** _make_api_request returns the raw HTTP body as a str in all success cases: CSV for datatype=csv endpoints, and the JSON text (not a parsed dict) for OVERVIEW/statements/NEWS_SENTIMENT/INSIDER_TRANSACTIONS, despite 'dict[str, str] | str' return annotations in alpha_vantage_news.py.
+  - `tradingagents/dataflows/alpha_vantage_common.py:93-96`
+  - `tradingagents/dataflows/alpha_vantage_common.py:112`
+  - `tradingagents/dataflows/alpha_vantage_news.py:4`
+  - `tradingagents/dataflows/alpha_vantage_news.py:26`
+  - `tests/test_alpha_vantage_hardening.py:76-84`
+- **[config]** An 'entitlement' parameter is taken from a module global _current_entitlement via globals().get, but nothing in the repository ever assigns that global, so the branch is dead code.
+  - `tradingagents/dataflows/alpha_vantage_common.py:76-84`
+- **[behavior]** Alpha Vantage OHLCV uses TIME_SERIES_DAILY_ADJUSTED with datatype=csv; outputsize is 'compact' when start_date is fewer than 100 days before the wall-clock today (datetime.now(), not end_date) else 'full', and the CSV is then filtered inclusively to [start_date, end_date] on its first column.
+  - `tradingagents/dataflows/alpha_vantage_stock.py:24-40`
+  - `tradingagents/dataflows/alpha_vantage_common.py:116-146`
+- **[behavior]** _filter_csv_by_date_range swallows every exception, prints a warning to stdout, and returns the unfiltered CSV, so a parse failure silently yields data outside the requested (possibly historical) window.
+  - `tradingagents/dataflows/alpha_vantage_common.py:148-151`
+- **[behavior]** Alpha Vantage balance sheet, cash flow and income statement drop annualReports/quarterlyReports entries whose fiscalDateEnding string is greater than curr_date (string comparison) after json.loads of the payload; OVERVIEW (get_fundamentals) is not date-filtered and the freq argument is ignored on all three statements.
+  - `tradingagents/dataflows/alpha_vantage_fundamentals.py:6-27`
+  - `tradingagents/dataflows/alpha_vantage_fundamentals.py:30-45`
+  - `tradingagents/dataflows/alpha_vantage_fundamentals.py:48-63`
+- **[behavior]** Alpha Vantage get_indicator supports exactly 12 names (close_50_sma, close_200_sma, close_10_ema, macd, macds, macdh, rsi, boll, boll_ub, boll_lb, atr, vwma) mapped to SMA(50)/SMA(200)/EMA(10)/MACD/RSI(time_period)/BBANDS(20)/ATR(time_period) with datatype=csv; 'vwma' returns a static not-available message without calling the API.
+  - `tradingagents/dataflows/alpha_vantage_indicator.py:32-45`
+  - `tradingagents/dataflows/alpha_vantage_indicator.py:79-136`
+- **[data]** Alpha Vantage get_indicator parses the CSV by locating a 'time' header column and an indicator-specific value column (e.g. 'MACD_Signal', 'Real Upper Band'), keeps rows whose date parses as %Y-%m-%d and falls in [curr_date - look_back_days, curr_date], sorts ascending, and renders '## {INDICATOR} values from A to B:' plus 'date: value' lines and a description.
+  - `tradingagents/dataflows/alpha_vantage_indicator.py:141-206`
+- **[behavior]** get_indicator re-raises AlphaVantageNotConfiguredError but converts every other exception, including AlphaVantageRateLimitError, into the string 'Error retrieving {indicator} data: ...', so the router cannot fall back to the next vendor when Alpha Vantage rate-limits an indicator call.
+  - `tradingagents/dataflows/alpha_vantage_indicator.py:208-215`
+  - `tradingagents/dataflows/interface.py:203-205`
+- **[wiring]** Alpha Vantage get_global_news has defaults look_back_days=7, limit=50 but the get_global_news tool forwards None for both when the LLM omits them, which makes timedelta(days=None) raise TypeError on the Alpha Vantage path (the yfinance path handles None by reading config).
+  - `tradingagents/dataflows/alpha_vantage_news.py:26-44`
+  - `tradingagents/agents/utils/news_data_tools.py:29-30`
+  - `tradingagents/agents/utils/news_data_tools.py:46`
+  - `tradingagents/dataflows/yfinance_news.py:141-145`
+- **[behavior]** Alpha Vantage news uses NEWS_SENTIMENT with tickers/time_from/time_to in YYYYMMDDTHHMM form for ticker news, and topics='financial_markets,economy_macro,economy_monetary' plus limit for global news; insider data uses INSIDER_TRANSACTIONS with no date filter.
+  - `tradingagents/dataflows/alpha_vantage_news.py:18-24`
+  - `tradingagents/dataflows/alpha_vantage_news.py:46-53`
+  - `tradingagents/dataflows/alpha_vantage_news.py:68-72`
+  - `tradingagents/dataflows/alpha_vantage_common.py:37-56`
+- **[behavior]** There is no caching, memoization or disk persistence anywhere in the Alpha Vantage, FRED, Polymarket, Reddit or StockTwits adapters; each call performs a fresh network request.
+  - `tradingagents/dataflows/alpha_vantage_common.py:62-112`
+  - `tradingagents/dataflows/fred.py:135-150`
+  - `tradingagents/dataflows/polymarket.py:29-34`
+  - `tradingagents/dataflows/reddit.py:146-200`
+  - `tradingagents/dataflows/stocktwits.py:86-95`
+- **[behavior]** yf_retry retries only yfinance.exceptions.YFRateLimitError, up to 3 retries with delays 2s, 4s, 8s (base_delay * 2**attempt), and re-raises other exceptions immediately; it wraps every yfinance network call in y_finance.py, yfinance_news.py and load_ohlcv.
+  - `tradingagents/dataflows/stockstats_utils.py:29-45`
+  - `tradingagents/dataflows/y_finance.py:35`
+  - `tradingagents/dataflows/y_finance.py:282`
+  - `tradingagents/dataflows/yfinance_news.py:87`
+  - `tradingagents/dataflows/yfinance_news.py:153`
+  - `tradingagents/dataflows/stockstats_utils.py:231`
+- **[behavior]** get_YFin_data_online normalizes the symbol, calls Ticker.history(start=start_date, end=end_date+1 day) because yfinance treats end as exclusive, raises NoMarketDataError on an empty frame, strips tz, runs the stale guard against end_date, rounds Open/High/Low/Close/Adj Close to 2 dp, and returns a 3-line '# ...' header plus CSV; it does not use the OHLCV cache.
+  - `tradingagents/dataflows/y_finance.py:24-70`
+  - `tests/test_date_boundaries.py:16-39`
+- **[data]** The yfinance indicator window supports 13 indicators (the Alpha Vantage 12 plus 'mfi'), computes them with stockstats over the cached 5-year OHLCV, and emits one line per calendar day from curr_date backwards (newest first) with 'N/A: Not a trading day (weekend or holiday)' for non-trading days, whereas the Alpha Vantage version lists only trading days oldest-first.
+  - `tradingagents/dataflows/y_finance.py:81-152`
+  - `tradingagents/dataflows/y_finance.py:165-186`
+  - `tradingagents/dataflows/y_finance.py:212-243`
+  - `tradingagents/dataflows/alpha_vantage_indicator.py:189-194`
+- **[behavior]** If the bulk stockstats path raises anything other than NoMarketDataError, get_stock_stats_indicators_window prints the error and falls back to calling get_stockstats_indicator once per calendar day, each of which re-enters load_ohlcv (served from the CSV cache) and returns '' on any non-NoMarketData exception.
+  - `tradingagents/dataflows/y_finance.py:188-200`
+  - `tradingagents/dataflows/y_finance.py:257-271`
+  - `tradingagents/dataflows/stockstats_utils.py:285-308`
+- **[state]** load_ohlcv caches one CSV per symbol under config['data_cache_dir'] named '{safe_symbol}-YFin-data-{today-5y}-{today+1d}.csv'; because both dates derive from pd.Timestamp.today(), the cache key changes every calendar day and old files are never removed.
+  - `tradingagents/dataflows/stockstats_utils.py:194-213`
+  - `tradingagents/default_config.py:75`
+- **[state]** A cached OHLCV file is served only if it is non-empty, has a 'Close' column, and (for a request whose curr_date is today or later) its mtime is within OHLCV_CACHE_TTL_SECONDS=900; historical curr_dates always reuse the cache regardless of age.
+  - `tradingagents/dataflows/stockstats_utils.py:26`
+  - `tradingagents/dataflows/stockstats_utils.py:167-181`
+  - `tradingagents/dataflows/stockstats_utils.py:219-228`
+  - `tests/test_ohlcv_cache_freshness.py:33-57`
+- **[behavior]** load_ohlcv downloads via yf.download(canonical, start, end, multi_level_index=False, progress=False, auto_adjust=True); an empty result or missing Close raises NoMarketDataError and is never written to the cache.
+  - `tradingagents/dataflows/stockstats_utils.py:231-246`
+  - `tests/test_no_data_handling.py:34-46`
+- **[behavior]** After loading, load_ohlcv normalizes dates to naive midnight per element, coerces prices to numeric, drops rows after curr_date, raises NoMarketDataError if the latest in-range bar has a NaN Close, forward/back-fills remaining gaps, and rejects frames whose latest row is more than MAX_OHLCV_STALE_DAYS=10 calendar days before curr_date.
+  - `tradingagents/dataflows/stockstats_utils.py:20`
+  - `tradingagents/dataflows/stockstats_utils.py:89-110`
+  - `tradingagents/dataflows/stockstats_utils.py:248-268`
+  - `tradingagents/dataflows/stockstats_utils.py:130-164`
+- **[behavior]** The cache filename symbol is validated by safe_ticker_component (regex ^[A-Za-z0-9._\-\^=+]+$, max 32 chars, not all dots) to prevent path traversal from LLM-supplied tickers.
+  - `tradingagents/dataflows/stockstats_utils.py:195`
+  - `tradingagents/dataflows/utils.py:14-42`
+- **[behavior]** yfinance get_fundamentals reads Ticker.info (always current data), never uses curr_date, extracts 28 named fields, raises NoMarketDataError when info is empty or yields no non-None fields, and returns '# Company Fundamentals for {canonical}' header plus 'Label: value' lines.
+  - `tradingagents/dataflows/y_finance.py:274-338`
+- **[behavior]** yfinance statements choose quarterly_balance_sheet/quarterly_cashflow/quarterly_income_stmt when freq.lower()=='quarterly' else the annual property, drop fiscal-period columns after curr_date via filter_financials_by_date, raise NoMarketDataError on empty, and return a '# {Statement} data for {canonical} ({freq})' header plus DataFrame.to_csv().
+  - `tradingagents/dataflows/y_finance.py:341-443`
+  - `tradingagents/dataflows/stockstats_utils.py:271-282`
+- **[behavior]** yfinance get_insider_transactions applies no date filter and returns a plain 'No insider transactions reported for symbol' string (not NoMarketDataError) when empty; on any exception it returns 'Error retrieving insider transactions ...'.
+  - `tradingagents/dataflows/y_finance.py:446-470`
+- **[behavior]** get_news_yfinance asks Ticker.get_news(count=config['news_article_limit']) (default 20) using the normalized symbol, keeps only articles whose pub_date satisfies in_window, and returns '## {ticker}{resolved} News, from A to B:' with '### title (source: publisher)' blocks; every exception becomes 'Error fetching news for ...'.
+  - `tradingagents/dataflows/yfinance_news.py:79-120`
+  - `tradingagents/default_config.py:122`
+  - `tests/test_symbol_normalization_paths.py:61-78`
+- **[behavior]** get_global_news_yfinance defaults look_back_days and limit from config (7 and 10), iterates the 5 configured global_news_queries with yf.Search(news_count=limit, enable_fuzzy_query=True), dedupes by title, stops once limit candidates are collected, window-filters, and returns 'No global news found between ...' when nothing survives.
+  - `tradingagents/dataflows/yfinance_news.py:141-208`
+  - `tradingagents/default_config.py:123-133`
+  - `tests/test_news_lookahead.py:75-105`
+- **[data]** _extract_article_data parses nested-'content' articles (pubDate ISO with Z) and flat articles (providerPublishTime epoch parsed as UTC-aware) into {title, summary, publisher, link, pub_date}, so both shapes are date-filterable.
+  - `tradingagents/dataflows/yfinance_news.py:15-60`
+  - `tests/test_news_lookahead.py:22-31`
+- **[behavior]** date_window.in_window keeps an item iff to_utc(start) <= to_utc(pub) < to_utc(end)+1 day; an undated item is kept only when end >= now-1 day (live window), and it is shared by yfinance news, Reddit and StockTwits.
+  - `tradingagents/dataflows/date_window.py:17-30`
+  - `tradingagents/dataflows/yfinance_news.py:103`
+  - `tradingagents/dataflows/reddit.py:54`
+  - `tradingagents/dataflows/stocktwits.py:51`
+- **[config]** FRED authentication is FRED_API_KEY; absence raises FredNotConfiguredError (VendorNotConfiguredError/ValueError). Requests go to https://api.stlouisfed.org/fred/{path} with api_key and file_type=json, timeout=30, no retry; a 400 is converted to ValueError carrying FRED's error_message.
+  - `tradingagents/dataflows/fred.py:22`
+  - `tradingagents/dataflows/fred.py:32`
+  - `tradingagents/dataflows/fred.py:82-99`
+  - `tradingagents/dataflows/fred.py:135-150`
+- **[behavior]** get_macro_data makes two FRED calls per invocation ('series' for metadata, then 'series/observations' with observation_start=curr_date-look_back_days, observation_end=curr_date, sort_order=asc) and pins realtime_start=realtime_end=min(curr_date, FRED-Chicago-today) on both so historical runs see the vintage published by that date.
+  - `tradingagents/dataflows/fred.py:175-221`
+  - `tradingagents/dataflows/fred.py:28`
+  - `tradingagents/dataflows/fred.py:125-132`
+  - `tests/test_fred.py:139-192`
+- **[behavior]** FRED indicator resolution lowercases and replaces spaces/dashes with underscores to look up MACRO_SERIES (31 aliases such as cpi->CPIAUCSL, unemployment->UNRATE, 10y_treasury->DGS10, vix->VIXCLS); otherwise the uppercased input is used as a raw series ID unless it is empty, >30 chars, or contains whitespace, in which case get_macro_data returns a 'FRED: ... not a known macro alias' guidance string without calling the API.
+  - `tradingagents/dataflows/fred.py:44-79`
+  - `tradingagents/dataflows/fred.py:102-122`
+  - `tradingagents/dataflows/fred.py:195-198`
+- **[data]** The FRED report is markdown: '## FRED: {title} ({id})', Units/Frequency (seasonal)/Window bullets, a bold Latest and Change-over-window line (delta and percent computed from first and last non-'.' observation), and a |Date|Value| table truncated to the most recent MAX_ROWS=40 rows with a note; missing observations encoded as '.' are dropped.
+  - `tradingagents/dataflows/fred.py:40`
+  - `tradingagents/dataflows/fred.py:224-272`
+  - `tests/test_fred.py:92-137`
+- **[behavior]** Polymarket uses the keyless Gamma endpoint https://gamma-api.polymarket.com/public-search with q=topic and limit_per_type=20, timeout=30, no retry; a requests.RequestException returns a 'Polymarket data is currently unavailable (network error ...)' string, while other exceptions (e.g. invalid JSON) propagate to the router.
+  - `tradingagents/dataflows/polymarket.py:20-34`
+  - `tradingagents/dataflows/polymarket.py:85-92`
+  - `tests/test_polymarket.py:95-102`
+- **[behavior]** Polymarket keeps only markets that are not closed, whose endDate is not in the past, and that have parseable outcomes and outcomePrices (JSON-string arrays), sorts by volumeNum descending, takes limit (default 6), and renders '- **question** — {outcomes[0]} {prices[0]:.0%} (${volume:,.0f} volume, resolves YYYY-MM-DD, 1-week +x.xpp)'; there is no curr_date/point-in-time handling.
+  - `tradingagents/dataflows/polymarket.py:26`
+  - `tradingagents/dataflows/polymarket.py:37-65`
+  - `tradingagents/dataflows/polymarket.py:94-139`
+  - `tests/test_polymarket.py:50-85`
+- **[wiring]** Reddit fetches the public Atom feed https://www.reddit.com/r/{sub}/search.rss?q={ticker}&restrict_sr=on&sort=new&t=week&limit={n} with User-Agent 'tradingagents/0.2 (+https://github.com/TauricResearch/TradingAgents)'; the JSON search endpoint (_fetch_subreddit_json) is retained but not called by default because Reddit's WAF returns 403.
+  - `tradingagents/dataflows/reddit.py:58-80`
+  - `tradingagents/dataflows/reddit.py:203-244`
+  - `tests/test_reddit_fallback.py:95-107`
+- **[behavior]** Reddit rate-limit handling: on HTTP 429 the RSS fetch sleeps for Retry-After (capped at 30s, a literal 0 honoured) or, absent the header, 5.0s with +/-20% jitter, then retries exactly once; any other HTTPError, OSError, http.client.HTTPException or XML ParseError yields an empty list. Bodies over 5 MiB are refused.
+  - `tradingagents/dataflows/reddit.py:107-143`
+  - `tradingagents/dataflows/reddit.py:165-183`
+  - `tests/test_reddit_fallback.py:126-193`
+- **[config]** fetch_reddit_posts defaults: subreddits ('wallstreetbets','stocks','investing'), limit_per_sub=5, timeout=10.0, inter_request_delay=1.0 (jittered) between subreddits; crypto pairs are searched by base symbol (BTC-USD -> BTC); posts are window-filtered when start/end dates are given, with undated posts dropped in historical windows.
+  - `tradingagents/dataflows/reddit.py:70`
+  - `tradingagents/dataflows/reddit.py:247-277`
+  - `tradingagents/dataflows/reddit.py:40-56`
+  - `tests/test_reddit_fallback.py:225-243`
+- **[data]** Reddit RSS posts carry score=None and num_comments=None with source='rss'; the formatter prints '[YYYY-MM-DD] title' plus a 240-char 'body excerpt' and adds '(via RSS feed; scores/comments unavailable)' to the subreddit header rather than fake zeros; the all-empty case returns '<no Reddit posts found mentioning TICKER across r/... in the past 7 days>'.
+  - `tradingagents/dataflows/reddit.py:185-200`
+  - `tradingagents/dataflows/reddit.py:279-313`
+  - `tests/test_reddit_fallback.py:197-221`
+- **[behavior]** StockTwits fetches https://api.stocktwits.com/api/2/streams/symbol/{SYMBOL}.json (crypto mapped to <BASE>.X) with the same identified User-Agent, timeout=10.0, no auth, no retry; OSError/HTTPException/JSONDecodeError return '<stocktwits unavailable: {ExceptionName}>'.
+  - `tradingagents/dataflows/stocktwits.py:29-30`
+  - `tradingagents/dataflows/stocktwits.py:56-64`
+  - `tradingagents/dataflows/stocktwits.py:86-95`
+  - `tests/test_stocktwits_resilience.py:32-77`
+- **[data]** StockTwits output is a summary line 'Bullish: n (x%) · Bearish: n (y%) · Unlabeled: n · Total: N most-recent messages' followed by '[created_at · @user · Bullish|Bearish|no-label] body' lines (body truncated at 280 chars), taking sentiment from entities.sentiment.basic and at most limit=30 messages after window filtering.
+  - `tradingagents/dataflows/stocktwits.py:107-139`
+  - `tradingagents/dataflows/stocktwits.py:98`
+- **[wiring]** Reddit and StockTwits are not registered in VENDOR_METHODS; the sentiment analyst imports them directly and calls fetch_stocktwits_messages(ticker, limit=30, start_date, end_date) and fetch_reddit_posts(ticker, start_date=..., end_date=...) with start_date = trade_date - 7 days.
+  - `tradingagents/agents/analysts/sentiment_analyst.py:43-48`
+  - `tradingagents/agents/analysts/sentiment_analyst.py:64-76`
+  - `tradingagents/dataflows/interface.py:95-144`
+- **[wiring]** interface.VENDOR_METHODS maps get_stock_data/get_indicators/get_fundamentals/get_balance_sheet/get_cashflow/get_income_statement/get_news/get_insider_transactions to {alpha_vantage, yfinance}, get_global_news to {yfinance, alpha_vantage} (yfinance listed first), get_macro_indicators to {fred} and get_prediction_markets to {polymarket}.
+  - `tradingagents/dataflows/interface.py:95-144`
+- **[behavior]** route_to_vendor builds the vendor chain from tool_vendors[method] or data_vendors[category] (comma-separated, ordered, no silent fallback to unlisted vendors; 'default' means all available), skips a vendor on VendorRateLimitError/VendorNotConfiguredError/NoMarketDataError/any Exception, then returns the NO_DATA_AVAILABLE sentinel if any vendor raised NoMarketDataError, else re-raises the first error (or returns a DATA_UNAVAILABLE string for macro_data/prediction_markets).
+  - `tradingagents/dataflows/interface.py:153-166`
+  - `tradingagents/dataflows/interface.py:168-262`
+  - `tradingagents/default_config.py:139-150`
+  - `tests/test_vendor_errors.py:60-101`
+  - `tests/test_fred.py:216-231`
+- **[config]** DEFAULT_CONFIG data_vendors defaults are core_stock_apis/technical_indicators/fundamental_data/news_data = 'yfinance', macro_data = 'fred', prediction_markets = 'polymarket'; tool_vendors is empty; data_cache_dir defaults to ~/.tradingagents/cache overridable by TRADINGAGENTS_CACHE_DIR.
+  - `tradingagents/default_config.py:75`
+  - `tradingagents/default_config.py:139-150`
+- **[behavior]** Every yfinance entry point (price, indicators, fundamentals, statements, insider, news) normalizes the input symbol via symbol_utils.normalize_symbol (alias table for metals/energy/indices, crypto -> BASE-USD, 6-letter forex -> PAIR=X) and reports the resolved symbol in headers/errors when it differs.
+  - `tradingagents/dataflows/y_finance.py:28`
+  - `tradingagents/dataflows/y_finance.py:65-66`
+  - `tradingagents/dataflows/y_finance.py:279`
+  - `tradingagents/dataflows/yfinance_news.py:83-84`
+  - `tradingagents/dataflows/stockstats_utils.py:194`
+  - `tradingagents/dataflows/symbol_utils.py:104-138`
+- **[wiring]** Other modules that bypass the vendor layer and call yfinance directly: agent_utils.resolve_instrument_identity (yf.Ticker(...).info, lru_cache(256)) and TradingAgentsGraph._fetch_returns (yf.Ticker(...).history for realized returns), both after normalize_symbol.
+  - `tradingagents/agents/utils/agent_utils.py:95-115`
+  - `tradingagents/graph/trading_graph.py:287-297`
+- **[wiring]** The LangChain tool wrappers forward positional args exactly matching the vendor signatures: get_stock_data(symbol,start,end), get_indicators(symbol, ind, curr_date, look_back_days=30) splitting comma-separated indicator lists and stringifying ValueError, get_news(ticker,start,end), get_global_news(curr_date, look_back_days=None, limit=None), get_insider_transactions(ticker), get_fundamentals(ticker, curr_date), statements (ticker, freq, curr_date), get_macro_indicators(indicator, curr_date, look_back_days=None), get_prediction_markets(topic, limit=None).
+  - `tradingagents/agents/utils/core_stock_tools.py:24`
+  - `tradingagents/agents/utils/technical_indicators_tools.py:13-35`
+  - `tradingagents/agents/utils/news_data_tools.py:24-60`
+  - `tradingagents/agents/utils/fundamental_data_tools.py:22-79`
+  - `tradingagents/agents/utils/macro_data_tools.py:36`
+  - `tradingagents/agents/utils/prediction_markets_tools.py:31`
+- **[wiring]** market_data_validator.build_verified_market_snapshot reads OHLCV through load_ohlcv, so it shares the same 5-year CSV cache and stale/NaN guards as the indicator path.
+  - `tradingagents/dataflows/market_data_validator.py:18`
+  - `tradingagents/dataflows/market_data_validator.py:28-45`
+- **[packaging]** Declared runtime dependencies relevant to this subsystem are requests>=2.32.4, yfinance>=1.4.1, stockstats>=0.6.5, pandas>=2.3.0 and pytz>=2025.2; python-dateutil (imported as dateutil.relativedelta in y_finance.py and alpha_vantage_indicator.py) is not declared directly and arrives transitively via pandas.
+  - `pyproject.toml:11-34`
+  - `tradingagents/dataflows/y_finance.py:6`
+  - `tradingagents/dataflows/alpha_vantage_indicator.py:30`
+- **[packaging]** pyproject.toml declares version 0.4.0 even though the clone is tagged v0.4.1; the CHANGELOG top entry is 0.4.0 (2026-08-31).
+  - `pyproject.toml:7`
+  - `CHANGELOG.md:9`
+- **[test]** Tests mock all network access; conftest injects a placeholder ALPHA_VANTAGE_API_KEY and resets the dataflows config before/after each test, and dedicated regression suites exist for Alpha Vantage hardening, Reddit fallback, StockTwits resilience, Polymarket, FRED, cache freshness, stale-OHLCV guard, date boundaries, social/news look-ahead and vendor routing.
+  - `tests/conftest.py:14-56`
+  - `tests/test_alpha_vantage_hardening.py:1-7`
+  - `tests/test_reddit_fallback.py:1-2`
+  - `tests/test_stocktwits_resilience.py:1-6`
+  - `tests/test_polymarket.py:1-5`
+  - `tests/test_fred.py:1-5`
+  - `tests/test_ohlcv_cache_freshness.py:1-8`
+  - `tests/test_yfinance_stale_ohlcv_guard.py:1-7`
+  - `tests/test_social_lookahead.py:1-7`
+  - `tests/test_vendor_routing.py:14-18`
+- **[test]** A root-level test.py script (not under tests/) calls get_stock_stats_indicators_window('AAPL','macd','2024-11-01',30) against the live network and prints timing; it is a manual smoke script, not a pytest test.
+  - `test.py:1-14`
+- **[behavior]** get_indicator's date parsing uses strptime('%Y-%m-%d') so with interval other than 'daily' (weekly/monthly still date-only) it works, but intraday-style timestamps would be silently skipped via the except ValueError: continue clause.
+  - `tradingagents/dataflows/alpha_vantage_indicator.py:178-187`
+
+### Gotchas (23)
+
+- Alpha Vantage get_indicator swallows AlphaVantageRateLimitError into an 'Error retrieving ...' string (only AlphaVantageNotConfiguredError is re-raised), so the router's rate-limit fallback never triggers for indicators and the agent receives a success-looking error string (tradingagents/dataflows/alpha_vantage_indicator.py:208-215; tradingagents/dataflows/interface.py:203-205).
+- Alpha Vantage get_global_news crashes with TypeError when the tool passes look_back_days=None (the tool default), because timedelta(days=None) is evaluated before any config fallback; only the yfinance implementation reads config defaults (tradingagents/dataflows/alpha_vantage_news.py:39-44; tradingagents/agents/utils/news_data_tools.py:29-46).
+- _current_entitlement is read via globals().get but never assigned anywhere in the repo, so the Alpha Vantage entitlement branch is dead (tradingagents/dataflows/alpha_vantage_common.py:76-84).
+- Alpha Vantage news/fundamentals return the raw JSON body as an unbounded string straight into the LLM context (NEWS_SENTIMENT with limit up to 50 articles), with no summarization or truncation (tradingagents/dataflows/alpha_vantage_common.py:112; tradingagents/dataflows/alpha_vantage_news.py:46-53).
+- _filter_csv_by_date_range returns the unfiltered CSV and prints to stdout on any parse error, so a malformed Alpha Vantage response can leak rows outside the requested window (tradingagents/dataflows/alpha_vantage_common.py:148-151).
+- Alpha Vantage outputsize is chosen from wall-clock datetime.now() versus start_date, not from end_date/curr_date, and OVERVIEW plus INSIDER_TRANSACTIONS have no look-ahead filtering (tradingagents/dataflows/alpha_vantage_stock.py:25-30; tradingagents/dataflows/alpha_vantage_fundamentals.py:30-45; tradingagents/dataflows/alpha_vantage_news.py:56-72).
+- yfinance get_fundamentals ignores curr_date and reads Ticker.info, which is always the present snapshot: a backtest sees today's market cap/PE/52-week range (tradingagents/dataflows/y_finance.py:274-338). yfinance insider transactions likewise have no date filter (tradingagents/dataflows/y_finance.py:446-470).
+- The OHLCV cache filename embeds today's date on both ends ({today-5y}-{today+1d}), so a fresh 5-year download happens every calendar day per symbol and stale files accumulate in ~/.tradingagents/cache with no eviction (tradingagents/dataflows/stockstats_utils.py:201-213).
+- load_ohlcv always downloads 5 years to today regardless of curr_date, then filters; a historical backtest therefore still needs live network access and gets adjusted prices as of today (auto_adjust=True), meaning historical bars can shift after later splits/dividends (tradingagents/dataflows/stockstats_utils.py:201-207,231-238).
+- Only YFRateLimitError is retried by yf_retry; connection errors, timeouts, and yfinance parse errors propagate immediately (tradingagents/dataflows/stockstats_utils.py:29-45).
+- get_YFin_data_online bypasses the OHLCV cache and hits Ticker.history on every call, so the market analyst's price tool and indicator tool can disagree if Yahoo returns different data between calls (tradingagents/dataflows/y_finance.py:29-35 vs stockstats_utils.py:184-268).
+- Indicator output ordering differs by vendor: yfinance lists every calendar day newest-first with 'N/A: Not a trading day' fillers, Alpha Vantage lists only trading days oldest-first; prompts consuming these should not assume one shape (tradingagents/dataflows/y_finance.py:168-186; tradingagents/dataflows/alpha_vantage_indicator.py:189-194).
+- The yfinance bulk-indicator fallback path re-calls load_ohlcv once per calendar day in the window and returns '' for failures, silently producing blank values (tradingagents/dataflows/y_finance.py:190-200,265-269).
+- Yahoo news (Ticker.get_news, yf.Search), Reddit (t=week) and StockTwits (recent stream only) serve only current items; for any historical trade_date the window filter removes everything and the agent gets a 'No news/posts/messages ...' placeholder, i.e. there is no historical social/news coverage at all (tradingagents/dataflows/yfinance_news.py:87-115; tradingagents/dataflows/reddit.py:78,279; tradingagents/dataflows/stocktwits.py:99-105).
+- Reddit's empty-result strings say 'in the past 7 days' even when a historical start/end window was applied, which is misleading in backtests (tradingagents/dataflows/reddit.py:279,308-312).
+- Reddit fetching blocks the sentiment node with time.sleep: ~1s jittered between each of 3 subreddits plus up to 30s on a 429 Retry-After, all synchronous (tradingagents/dataflows/reddit.py:170-176,272-274).
+- Polymarket has no point-in-time support: a backtest for a past date receives today's open markets and probabilities, and only outcomes[0]/prices[0] is shown so multi-outcome markets are reduced to a single number (tradingagents/dataflows/polymarket.py:94-139).
+- Polymarket only catches requests.RequestException; a non-JSON 200 body raises from response.json() and propagates (the router then returns the DATA_UNAVAILABLE sentinel because prediction_markets is optional) (tradingagents/dataflows/polymarket.py:29-34,85-92; tradingagents/dataflows/interface.py:253-259).
+- FRED makes two sequential HTTP requests per indicator call and has no caching, so an analyst calling several aliases burns 2N requests; there is no handling of FRED's own rate limits beyond raise_for_status (tradingagents/dataflows/fred.py:200,212-221).
+- FRED alias resolution uppercases any unknown short token and sends it as a series ID; an LLM typo like 'unemploymnt' produces a 'series not found' message rather than a suggestion (tradingagents/dataflows/fred.py:113-122,201-205).
+- VendorNotConfiguredError is also a ValueError; the get_indicators tool catches ValueError and appends str(e) to the result, so with alpha_vantage as sole indicator vendor and no key the LLM sees the error text as tool output rather than an exception (tradingagents/dataflows/errors.py:50-55; tradingagents/agents/utils/technical_indicators_tools.py:31-34).
+- Diagnostics in y_finance.py and alpha_vantage_*.py use print() rather than the logging module used by fred/polymarket/reddit/stocktwits, so they cannot be silenced or routed uniformly (tradingagents/dataflows/y_finance.py:191,266; tradingagents/dataflows/alpha_vantage_indicator.py:214; tradingagents/dataflows/alpha_vantage_common.py:150).
+- python-dateutil is imported directly but not declared in pyproject dependencies (only transitively via pandas) (pyproject.toml:11-34; tradingagents/dataflows/y_finance.py:6).
+
+---
+
+## llm-clients
+
+### Claims (58)
+
+- **[wiring]** create_llm_client lowercases the provider and dispatches exactly four native providers by string equality (anthropic, google, azure, bedrock) before consulting the OpenAI-compatible registry; anything else raises ValueError('Unsupported LLM provider: ...').
+  - `tradingagents/llm_clients/factory.py:29-54`
+- **[packaging]** Every provider module is imported lazily inside its factory branch, so importing tradingagents.llm_clients (or factory) does not import langchain_openai/anthropic/google/aws SDKs.
+  - `tradingagents/llm_clients/factory.py:12-15`
+  - `tradingagents/llm_clients/factory.py:34-50`
+  - `tradingagents/llm_clients/__init__.py:1-4`
+- **[wiring]** OpenAI-compatible providers are constructed as OpenAIClient(model, base_url, provider=provider_lower, **kwargs); the provider name is passed as a keyword and lowercased again inside OpenAIClient.__init__.
+  - `tradingagents/llm_clients/factory.py:50-52`
+  - `tradingagents/llm_clients/openai_client.py:266-274`
+- **[behavior]** BaseLLMClient stores model, base_url, and the raw **kwargs dict; get_llm() and validate_model() are abstract; warn_if_unknown_model emits a RuntimeWarning (not an error) when validate_model() is False.
+  - `tradingagents/llm_clients/base_client.py:28-31`
+  - `tradingagents/llm_clients/base_client.py:40-52`
+  - `tradingagents/llm_clients/base_client.py:54-62`
+- **[behavior]** normalize_content only touches responses whose .content is a list: it keeps dict blocks with type=='text' (their 'text' field) and bare strings, discards reasoning/other blocks, joins with '\n', and mutates response.content in place.
+  - `tradingagents/llm_clients/base_client.py:6-22`
+- **[behavior]** All five Normalized* chat-model subclasses override only invoke() to apply normalize_content; ainvoke/stream/batch and with_structured_output chains are not normalized.
+  - `tradingagents/llm_clients/openai_client.py:35-36`
+  - `tradingagents/llm_clients/anthropic_client.py:49-50`
+  - `tradingagents/llm_clients/google_client.py:16-17`
+  - `tradingagents/llm_clients/azure_client.py:17-18`
+  - `tradingagents/llm_clients/bedrock_client.py:34-35`
+- **[data]** The OPENAI_COMPATIBLE_PROVIDERS registry has exactly 16 keys: openai, xai, deepseek, qwen, qwen-cn, glm, glm-cn, minimax, minimax-cn, openrouter, mistral, kimi, groq, nvidia, ollama, openai_compatible.
+  - `tradingagents/llm_clients/openai_client.py:212-233`
+  - `tests/test_provider_registry.py:27-48`
+- **[config]** Registry default base URLs: xai https://api.x.ai/v1; deepseek https://api.deepseek.com; qwen https://dashscope-intl.aliyuncs.com/compatible-mode/v1; qwen-cn https://dashscope.aliyuncs.com/compatible-mode/v1; glm https://api.z.ai/api/paas/v4/; glm-cn https://open.bigmodel.cn/api/paas/v4/; minimax https://api.minimax.io/v1; minimax-cn https://api.minimaxi.com/v1; openrouter https://openrouter.ai/api/v1; mistral https://api.mistral.ai/v1; kimi https://api.moonshot.ai/v1; groq https://api.groq.com/openai/v1; nvidia https://integrate.api.nvidia.com/v1; ollama http://localhost:11434/v1; openai None (SDK default); openai_compatible None (user must supply).
+  - `tradingagents/llm_clients/openai_client.py:213-232`
+- **[config]** Only the 'openai' spec sets use_responses_api=True; only 'deepseek' uses DeepSeekChatOpenAI; 'minimax' and 'minimax-cn' use MinimaxChatOpenAI; 'openai_compatible' uses LocalCompatibleChatOpenAI with require_base_url=True and key_optional=True; 'ollama' is key_optional with placeholder_key='ollama' and base_url_env='OLLAMA_BASE_URL'; every other provider uses NormalizedChatOpenAI with the default placeholder 'EMPTY'.
+  - `tradingagents/llm_clients/openai_client.py:200-206`
+  - `tradingagents/llm_clients/openai_client.py:213-232`
+  - `tests/test_provider_registry.py:51-59`
+- **[behavior]** base_url precedence in OpenAIClient.get_llm is explicit client base_url > os.environ[spec.base_url_env] > spec.base_url, evaluated at get_llm() call time (not import time); if the spec has require_base_url and none resolves, a ValueError naming backend_url / TRADINGAGENTS_LLM_BACKEND_URL is raised.
+  - `tradingagents/llm_clients/openai_client.py:286-299`
+  - `tests/test_ollama_base_url.py:51-56`
+  - `tests/test_ollama_base_url.py:76-87`
+  - `tests/test_openai_compatible_provider.py:27-30`
+- **[behavior]** API key resolution in OpenAIClient.get_llm: read os.environ[get_api_key_env(provider)]; if present use it; elif spec.key_optional send spec.placeholder_key; elif an env var name exists raise ValueError('API key for provider X is not set. Please set the ENV ...'). This env check runs before any user-supplied api_key kwarg is applied.
+  - `tradingagents/llm_clients/openai_client.py:301-314`
+  - `tradingagents/llm_clients/openai_client.py:324-330`
+- **[behavior]** A user-supplied api_key kwarg overrides the env-derived key because the passthrough loop writes llm_kwargs['api_key'] after the env resolution block.
+  - `tradingagents/llm_clients/openai_client.py:166-169`
+  - `tradingagents/llm_clients/openai_client.py:303-306`
+  - `tradingagents/llm_clients/openai_client.py:325-330`
+- **[llm]** The OpenAI Responses API (use_responses_api=True) is enabled only when the spec flag is set AND _is_native_openai_base_url(base_url) is True, i.e. base_url is unset or its host is exactly api.openai.com or ends with '.openai.com' (a scheme is prepended when missing); custom gateways/proxies fall back to Chat Completions.
+  - `tradingagents/llm_clients/openai_client.py:241-254`
+  - `tradingagents/llm_clients/openai_client.py:316-320`
+  - `tests/test_openai_responses_base_url.py:16-43`
+- **[config]** OpenAI-compatible passthrough kwargs are exactly timeout, max_retries, reasoning_effort, temperature, max_tokens, api_key, callbacks, http_client, http_async_client; any other kwarg (e.g. effort, thinking_level, max_output_tokens) is silently ignored.
+  - `tradingagents/llm_clients/openai_client.py:166-169`
+  - `tradingagents/llm_clients/openai_client.py:325-330`
+- **[llm]** reasoning_effort is forwarded only when the lowercased, stripped model name matches ^(gpt-5|o[1-9]); gpt-4.1/gpt-4o/gpt-3.5 drop it silently. This gate applies to every OpenAI-compatible provider, not only native openai.
+  - `tradingagents/llm_clients/openai_client.py:171-180`
+  - `tradingagents/llm_clients/openai_client.py:328-329`
+  - `tests/test_openai_reasoning_effort.py:16-42`
+- **[llm]** NormalizedChatOpenAI.with_structured_output resolves method from get_capabilities(self.model_name).preferred_structured_method when not given, raises NotImplementedError if that is 'none', and when method=='function_calling' and supports_tool_choice is False sets kwargs['tool_choice']=None so the schema is still bound as a tool but no tool_choice is sent.
+  - `tradingagents/llm_clients/openai_client.py:38-51`
+  - `tests/test_deepseek_reasoning.py:144-179`
+- **[llm]** LocalCompatibleChatOpenAI (generic openai_compatible endpoint) unconditionally sets tool_choice=None for function_calling structured output regardless of the model's capability entry, so LM Studio/vLLM servers that reject object-form tool_choice still work.
+  - `tradingagents/llm_clients/openai_client.py:54-68`
+  - `tests/test_openai_compatible_provider.py:77-100`
+- **[llm]** DeepSeekChatOpenAI._create_chat_result copies choice.message.reasoning_content into generation.message.additional_kwargs['reasoning_content']; _get_request_payload re-attaches it to the corresponding outgoing assistant message dict by zipping payload['messages'] with _input_to_messages(input_) (strict=False). This round-trip is unconditional (does not consult requires_reasoning_content_roundtrip).
+  - `tradingagents/llm_clients/openai_client.py:88-129`
+  - `tests/test_deepseek_reasoning.py:65-115`
+- **[behavior]** _input_to_messages returns a list input as-is, calls .to_messages() on ChatPromptValue-like inputs, and returns [] for anything else (e.g. a bare string).
+  - `tradingagents/llm_clients/openai_client.py:71-85`
+  - `tests/test_deepseek_reasoning.py:35-47`
+- **[llm]** MinimaxChatOpenAI._get_request_payload adds extra_body={'reasoning_split': True} (never a top-level param) only when get_capabilities(model).requires_reasoning_split is True, i.e. for MiniMax-M<digit> models; minimax-text-01 / Coding Plan get nothing.
+  - `tradingagents/llm_clients/openai_client.py:153-162`
+  - `tradingagents/llm_clients/capabilities.py:77-83`
+  - `tradingagents/llm_clients/capabilities.py:115`
+  - `tests/test_minimax.py:28-43`
+- **[data]** ModelCapabilities is a frozen dataclass with six fields: supports_tool_choice, supports_json_mode, supports_json_schema, preferred_structured_method (Literal function_calling|json_mode|json_schema|none), requires_reasoning_content_roundtrip=False, requires_reasoning_split=False.
+  - `tradingagents/llm_clients/capabilities.py:21-45`
+  - `tests/test_capabilities.py:150-155`
+- **[data]** Four capability rows exist: _DEEPSEEK_THINKING (tool_choice False, json_mode True, json_schema False, function_calling, roundtrip True), _DEEPSEEK_CHAT (tool_choice True, json_mode True, json_schema False, function_calling), _MINIMAX_THINKING (tool_choice False, json_mode False, json_schema False, function_calling, reasoning_split True), _DEFAULT (all True, function_calling). No row uses 'json_mode', 'json_schema', or 'none' as preferred method.
+  - `tradingagents/llm_clients/capabilities.py:54-90`
+- **[behavior]** get_capabilities strips a leading 'deepseek/' (OpenRouter namespace) only, then checks _BY_ID exact match (deepseek-chat→CHAT; deepseek-reasoner, deepseek-v4-flash, deepseek-v4-pro→THINKING; MiniMax-M2.7/-highspeed, M2.5/-highspeed, M2.1/-highspeed, M2→MINIMAX_THINKING), then patterns ^deepseek-v\d, ^deepseek-reasoner, ^MiniMax-M\d, then _DEFAULT; 'tngtech/deepseek-v4-flash' stays _DEFAULT.
+  - `tradingagents/llm_clients/capabilities.py:94-135`
+  - `tests/test_capabilities.py:120-147`
+- **[gotcha]** Only supports_tool_choice, preferred_structured_method, and requires_reasoning_split are read by client code; supports_json_mode, supports_json_schema, and requires_reasoning_content_roundtrip are declared but never consulted anywhere in tradingagents/.
+  - `tradingagents/llm_clients/openai_client.py:39-50`
+  - `tradingagents/llm_clients/openai_client.py:65`
+  - `tradingagents/llm_clients/openai_client.py:155`
+  - `tradingagents/llm_clients/capabilities.py:33-45`
+- **[config]** PROVIDER_API_KEY_ENV maps: openai→OPENAI_API_KEY, anthropic→ANTHROPIC_API_KEY, google→GOOGLE_API_KEY, azure→AZURE_OPENAI_API_KEY, bedrock→None, xai→XAI_API_KEY, deepseek→DEEPSEEK_API_KEY, qwen→DASHSCOPE_API_KEY, qwen-cn→DASHSCOPE_CN_API_KEY, glm→ZHIPU_API_KEY, glm-cn→ZHIPU_CN_API_KEY, minimax→MINIMAX_API_KEY, minimax-cn→MINIMAX_CN_API_KEY, openrouter→OPENROUTER_API_KEY, mistral→MISTRAL_API_KEY, kimi→MOONSHOT_API_KEY, groq→GROQ_API_KEY, nvidia→NVIDIA_API_KEY, ollama→None, openai_compatible→OPENAI_COMPATIBLE_API_KEY.
+  - `tradingagents/llm_clients/api_key_env.py:14-44`
+  - `tests/test_api_key_env.py:30-57`
+  - `.env.example:1-25`
+- **[behavior]** get_api_key_env is case-insensitive and returns None both for keyless providers (ollama, bedrock) and for unknown providers; callers are told to treat None as 'no key check possible', not 'no key required'.
+  - `tradingagents/llm_clients/api_key_env.py:47-53`
+  - `tests/test_api_key_env.py:52-62`
+- **[cli]** The CLI's ensure_api_key returns None without prompting when get_api_key_env is None, returns the env value without prompting when the provider's registry spec is key_optional (ollama, openai_compatible), otherwise prompts via questionary.password and persists the pasted key with dotenv.set_key to find_dotenv(usecwd=True) or ./.env and exports it into os.environ.
+  - `cli/utils.py:603-650`
+  - `tests/test_api_key_env.py:77-148`
+- **[data]** MODEL_OPTIONS has 18 provider keys (openai, anthropic, google, xai, deepseek, qwen, qwen-cn, glm, glm-cn, minimax, minimax-cn, ollama, openai_compatible, mistral, kimi, groq, nvidia, bedrock); azure and openrouter are absent, so get_model_options raises KeyError for them and the CLI special-cases both.
+  - `tradingagents/llm_clients/model_catalog.py:81-191`
+  - `tradingagents/llm_clients/model_catalog.py:194-196`
+  - `cli/utils.py:294-301`
+- **[data]** OpenAI catalog: quick = gpt-5.6-luna, gpt-5.6-terra, gpt-5.4-mini; deep = gpt-5.6, gpt-5.6-terra, gpt-5.5, gpt-5.4. Anthropic: quick = claude-sonnet-5, claude-haiku-4-5; deep = claude-fable-5, claude-opus-4-8, claude-sonnet-5, claude-opus-4-7. Google: quick = gemini-3.5-flash, gemini-3.1-flash-lite; deep = gemini-3.1-pro-preview, gemini-3.5-flash. xAI: quick = grok-4.3, grok-4.20-0309-non-reasoning, grok-build-0.1; deep = grok-4.3, grok-4.20-0309-reasoning, grok-4.20-multi-agent-0309.
+  - `tradingagents/llm_clients/model_catalog.py:82-128`
+- **[data]** DeepSeek catalog exposes only deepseek-v4-flash (quick+deep) and deepseek-v4-pro (deep) plus 'custom'; the comment says deepseek-chat/deepseek-reasoner aliases are deprecated (2026-07-24) and map to V4 Flash.
+  - `tradingagents/llm_clients/model_catalog.py:129-143`
+- **[data]** Qwen, GLM, and MiniMax each share one model list across their international and -cn provider keys: Qwen = qwen3.7-plus, qwen3.6-plus (quick), qwen3.7-max, qwen3.6-max, qwen3.7-plus (deep); GLM = glm-5.3-flash, glm-5-turbo, glm-4.5-air (quick), glm-5.3, glm-5.2, glm-5.1, glm-4.7 (deep); MiniMax = MiniMax-M3, MiniMax-M2.7-highspeed, MiniMax-M2.5-highspeed (quick), MiniMax-M3, MiniMax-M2.7, MiniMax-M2.7-highspeed, MiniMax-M2.5 (deep); all lists end with ('Custom model ID','custom').
+  - `tradingagents/llm_clients/model_catalog.py:19-78`
+  - `tradingagents/llm_clients/model_catalog.py:144-155`
+- **[data]** Ollama catalog suggests qwen3:latest, gpt-oss:latest, glm-4.7-flash:latest plus 'custom' (custom last); openai_compatible, mistral, kimi, groq, nvidia, and bedrock offer only 'Custom model ID'.
+  - `tradingagents/llm_clients/model_catalog.py:10-13`
+  - `tradingagents/llm_clients/model_catalog.py:164-190`
+  - `tests/test_ollama_base_url.py:180-188`
+- **[behavior]** get_known_models flattens every catalog value across quick and deep into a sorted per-provider list and includes the literal sentinel 'custom', so validate_model(provider, 'custom') returns True for catalog providers like deepseek/qwen/glm/minimax.
+  - `tradingagents/llm_clients/model_catalog.py:199-210`
+  - `tradingagents/llm_clients/validators.py:13-17`
+  - `tradingagents/llm_clients/validators.py:33`
+- **[behavior]** validate_model returns True for the eight accept-anything providers (ollama, openrouter, openai_compatible, mistral, kimi, groq, nvidia, bedrock), True for any provider not in VALID_MODELS (azure, unknown), and otherwise checks catalog membership; OpenAI/anthropic/google/xai/deepseek/qwen*/glm*/minimax* are the strict providers.
+  - `tradingagents/llm_clients/validators.py:8-33`
+  - `tests/test_model_validation.py:26-55`
+- **[config]** AnthropicClient passthrough kwargs are timeout, max_retries, api_key, max_tokens, temperature, callbacks, http_client, http_async_client, effort; base_url is forwarded when set; the LLM is NormalizedChatAnthropic.
+  - `tradingagents/llm_clients/anthropic_client.py:9-12`
+  - `tradingagents/llm_clients/anthropic_client.py:59-74`
+- **[llm]** Anthropic 'effort' is forwarded only if the lowercased model is in {claude-mythos-preview, claude-mythos-5} or matches ^claude-(opus|sonnet|fable)-(\d+)(?:-(\d+))?$ with (major,minor) >= opus (4,5) / sonnet (4,6) / fable (5,0); haiku and any non-matching ID (including dated snapshot names) never receive effort.
+  - `tradingagents/llm_clients/anthropic_client.py:19-38`
+  - `tradingagents/llm_clients/anthropic_client.py:70-71`
+  - `tests/test_anthropic_effort.py:25-83`
+- **[config]** GoogleClient forwards timeout, max_retries, temperature, max_output_tokens, callbacks, http_client, http_async_client; maps kwargs['api_key'] (precedence) or kwargs['google_api_key'] to google_api_key; forwards thinking_level, remapping 'minimal'→'low' when 'pro' is in the lowercased model name; a plain max_tokens kwarg is ignored.
+  - `tradingagents/llm_clients/google_client.py:26-54`
+  - `tests/test_google_api_key.py:13-27`
+  - `tests/test_google_thinking_level.py:26-46`
+  - `tests/test_llm_max_tokens.py:92-99`
+- **[config]** AzureOpenAIClient builds {'model': model, 'azure_deployment': env AZURE_OPENAI_DEPLOYMENT_NAME or model} plus passthrough timeout, max_retries, api_key, reasoning_effort, temperature, callbacks, http_client, http_async_client; it never reads base_url, never gates reasoning_effort by model, does not forward max_tokens, and validate_model() is always True. Endpoint/key/version come from AZURE_OPENAI_ENDPOINT, AZURE_OPENAI_API_KEY, OPENAI_API_VERSION read by langchain's AzureChatOpenAI.
+  - `tradingagents/llm_clients/azure_client.py:8-11`
+  - `tradingagents/llm_clients/azure_client.py:22-29`
+  - `tradingagents/llm_clients/azure_client.py:34-51`
+- **[packaging]** BedrockClient lazily imports langchain_aws.ChatBedrockConverse inside _bedrock_class(), raising ImportError with the hint pip install "tradingagents[bedrock]" if absent, and caches the NormalizedChatBedrockConverse subclass in module global _BEDROCK_CLASS.
+  - `tradingagents/llm_clients/bedrock_client.py:9-38`
+  - `pyproject.toml:42-46`
+  - `tests/test_bedrock_provider.py:29-35`
+- **[config]** BedrockClient.get_llm resolves region_name = AWS_REGION or AWS_DEFAULT_REGION or 'us-west-2', passes AWS_BEARER_TOKEN_BEDROCK as api_key when set (bearer auth wins over ambient AWS_PROFILE/SigV4), and forwards only temperature, max_tokens, max_retries, callbacks; an api_key kwarg, timeout, or http_client passed by the caller is ignored.
+  - `tradingagents/llm_clients/bedrock_client.py:8`
+  - `tradingagents/llm_clients/bedrock_client.py:52-72`
+  - `tests/test_bedrock_provider.py:52-69`
+- **[wiring]** TradingAgentsGraph.__init__ builds one kwargs dict via _get_provider_kwargs(), appends callbacks when given, and creates the deep and quick clients with the same provider/base_url/kwargs (only the model differs), then calls .get_llm() on each; the BaseLLMClient wrappers are discarded.
+  - `tradingagents/graph/trading_graph.py:108-129`
+- **[config]** _get_provider_kwargs maps config to client kwargs: google→thinking_level (from google_thinking_level), openai→reasoning_effort (from openai_reasoning_effort), anthropic→effort (from anthropic_effort); temperature is float()-coerced when not None/''; llm_max_retries→max_retries via _coerce_max_retries; max_tokens is emitted as 'max_output_tokens' for google and 'max_tokens' for everyone else via _coerce_max_tokens.
+  - `tradingagents/graph/trading_graph.py:168-208`
+  - `tests/test_llm_max_tokens.py:55-81`
+  - `tests/test_temperature_config.py:62-83`
+- **[behavior]** _coerce_max_retries rejects booleans, non-integers, and negatives; _coerce_max_tokens rejects booleans, non-integers (including '1.5' and None), and values <= 0 — all raise ValueError so misconfiguration fails at graph construction.
+  - `tradingagents/graph/trading_graph.py:48-76`
+  - `tests/test_llm_max_tokens.py:20-44`
+- **[config]** DEFAULT_CONFIG LLM defaults: llm_provider='openai', deep_think_llm='gpt-5.6', quick_think_llm='gpt-5.6-luna', backend_url=None, google_thinking_level=None, openai_reasoning_effort=None, anthropic_effort=None, temperature=None, llm_max_retries=None, max_tokens=None; None means 'leave the provider/SDK default'.
+  - `tradingagents/default_config.py:82-108`
+- **[config]** Env overrides TRADINGAGENTS_LLM_PROVIDER, _DEEP_THINK_LLM, _QUICK_THINK_LLM, _LLM_BACKEND_URL, _TEMPERATURE, _LLM_MAX_RETRIES, _MAX_TOKENS, _GOOGLE_THINKING_LEVEL, _OPENAI_REASONING_EFFORT, _ANTHROPIC_EFFORT are applied at import of default_config; because the defaults are None, the values stay raw strings and are coerced later by trading_graph (float()/_coerce_*).
+  - `tradingagents/default_config.py:10-29`
+  - `tradingagents/default_config.py:36-69`
+  - `tests/test_llm_max_tokens.py:118-122`
+  - `tests/test_temperature_config.py:45-51`
+- **[packaging]** tradingagents/__init__.py calls load_dotenv(find_dotenv(usecwd=True)) and load_dotenv for .env.enterprise with override=False at package import, so os.environ lookups in the clients see .env keys without clobbering exported values.
+  - `tradingagents/__init__.py:4-17`
+- **[cli]** The CLI provider table lists 17 providers with default URLs (OpenAI https://api.openai.com/v1, Anthropic https://api.anthropic.com/, GLM https://open.bigmodel.cn/api/paas/v4/, Ollama from OLLAMA_BASE_URL or localhost, Google/Azure/Bedrock/openai_compatible None, others matching the registry); resolve_backend_url precedence is env_url > menu_url > provider_default_url.
+  - `cli/utils.py:338-366`
+  - `cli/utils.py:369-388`
+  - `tests/test_openai_compatible_provider.py:68-74`
+- **[cli]** CLI region prompts for qwen/minimax/glm replace the provider key and URL with (qwen|qwen-cn, dashscope-intl|dashscope), (minimax|minimax-cn, api.minimax.io|api.minimaxi.com), (glm|glm-cn, api.z.ai|open.bigmodel.cn), which is how the -cn provider keys and their separate API-key env vars are reached.
+  - `cli/utils.py:493-570`
+  - `cli/main.py:649-654`
+  - `tests/test_api_key_env.py:15-27`
+- **[cli]** CLI effort/thinking choices are: OpenAI reasoning_effort in {medium (default), high, low}; Anthropic effort in {high (recommended), medium, low} (the API also accepts 'max', not exposed); Gemini thinking_level in {high, minimal}; prompts are skipped when the matching TRADINGAGENTS_* var or TRADINGAGENTS_LLM_PROVIDER is set.
+  - `cli/utils.py:433-490`
+  - `cli/main.py:694-725`
+- **[cli]** CLI model selection: openrouter fetches https://openrouter.ai/api/v1/models live, sorts newest-first, filters to mainstream namespaces {openai, anthropic, google, deepseek, qwen, mistralai, meta-llama, x-ai, z-ai, minimax, moonshotai}, shows top 5 + Custom; azure prompts free-text deployment name; others use get_model_options(provider, mode) and 'custom' → free-text model ID.
+  - `cli/utils.py:206-226`
+  - `cli/utils.py:246-326`
+- **[wiring]** Downstream, agents/utils/structured.bind_structured wraps llm.with_structured_output(schema) and returns None on NotImplementedError or AttributeError (logging a warning), and invoke_structured_or_freetext falls back to plain_llm.invoke(prompt).content on any exception or a None parsed result — this is the consumer of NormalizedChatOpenAI's NotImplementedError branch.
+  - `tradingagents/agents/utils/structured.py:42-89`
+  - `tradingagents/llm_clients/openai_client.py:40-44`
+- **[wiring]** Tool calling in the graph uses plain LangChain llm.bind_tools(tools) on the quick LLM in the market, fundamentals, and news analysts (chain = prompt | llm.bind_tools(tools)); no capability gating is applied on that path — only structured output consults the capability table.
+  - `tradingagents/agents/analysts/market_analyst.py:81-83`
+  - `tradingagents/agents/analysts/fundamentals_analyst.py:55-57`
+  - `tradingagents/agents/analysts/news_analyst.py:56-57`
+- **[test]** The test harness autouse fixture sets 14 API-key env vars to 'placeholder' when empty (OPENAI, GOOGLE, ANTHROPIC, XAI, DEEPSEEK, DASHSCOPE, DASHSCOPE_CN, ZHIPU, ZHIPU_CN, MINIMAX, MINIMAX_CN, OPENROUTER, AZURE_OPENAI, ALPHA_VANTAGE) but not MISTRAL/MOONSHOT/GROQ/NVIDIA/OPENAI_COMPATIBLE; this is why get_llm() env checks pass in tests that pass api_key='placeholder' as a kwarg.
+  - `tests/conftest.py:14-37`
+  - `tests/test_temperature_config.py:28-32`
+  - `tradingagents/llm_clients/openai_client.py:303-314`
+- **[test]** The mock_llm_client fixture patches 'tradingagents.llm_clients.factory.create_llm_client', but no test uses it, and trading_graph binds create_llm_client from the package at import (from tradingagents.llm_clients import create_llm_client), so that patch target would not intercept graph construction anyway.
+  - `tests/conftest.py:59-67`
+  - `tradingagents/graph/trading_graph.py:35`
+- **[test]** Unit tests pin: registry rows (test_provider_registry), capability lookups incl. OpenRouter prefix (test_capabilities), DeepSeek round-trip + tool_choice suppression (test_deepseek_reasoning), MiniMax extra_body (test_minimax), reasoning_effort gate (test_openai_reasoning_effort), Anthropic effort gate (test_anthropic_effort), Gemini thinking_level + api_key mapping (test_google_thinking_level, test_google_api_key), Responses-API host gate (test_openai_responses_base_url), generic endpoint (test_openai_compatible_provider), OLLAMA_BASE_URL (test_ollama_base_url), Bedrock (test_bedrock_provider), key env map (test_api_key_env), catalog/validator (test_model_validation), temperature and max_tokens forwarding (test_temperature_config, test_llm_max_tokens).
+  - `tests/test_provider_registry.py:1-59`
+  - `tests/test_capabilities.py:1-155`
+  - `tests/test_deepseek_reasoning.py:1-239`
+  - `tests/test_minimax.py:1-73`
+  - `tests/test_openai_reasoning_effort.py:1-42`
+  - `tests/test_anthropic_effort.py:1-98`
+  - `tests/test_google_thinking_level.py:1-46`
+  - `tests/test_google_api_key.py:1-31`
+  - `tests/test_openai_responses_base_url.py:1-43`
+  - `tests/test_openai_compatible_provider.py:1-100`
+  - `tests/test_ollama_base_url.py:1-188`
+  - `tests/test_bedrock_provider.py:1-80`
+  - `tests/test_api_key_env.py:1-148`
+  - `tests/test_model_validation.py:1-55`
+  - `tests/test_temperature_config.py:1-83`
+  - `tests/test_llm_max_tokens.py:1-122`
+- **[behavior]** get_provider_name returns self.provider when set (only OpenAIClient sets it) else the class name minus 'Client' lowercased, so warnings say 'anthropic', 'google', 'azureopenai', 'bedrock' for the native clients.
+  - `tradingagents/llm_clients/base_client.py:33-38`
+  - `tradingagents/llm_clients/openai_client.py:274`
+  - `tradingagents/llm_clients/azure_client.py:21`
+- **[packaging]** Required SDK versions: langchain-openai>=0.3.23, langchain-anthropic>=0.3.15, langchain-google-genai>=4.0.0, langchain-core>=0.3.81, python-dotenv>=1.0.0; langchain-aws>=1.5.0 only via the [bedrock] extra; pyproject declares version 0.4.0 although the checked-out commit is the v0.4.1 merge.
+  - `pyproject.toml:7`
+  - `pyproject.toml:11-34`
+  - `pyproject.toml:42-46`
+- **[test]** The live smoke script constructs clients through the factory for openai, google, anthropic, deepseek, qwen, glm, xai with default models gpt-5.4-mini, gemini-3.5-flash, claude-sonnet-4-6, deepseek-v4-flash, qwen3.7-plus, glm-5, grok-4.3, and exercises Research Manager, Trader, Portfolio Manager structured outputs plus SignalProcessor.
+  - `scripts/smoke_structured_output.py:26-40`
+  - `scripts/smoke_structured_output.py:120-147`
+
+### Gotchas (19)
+
+- OpenAIClient.get_llm raises ValueError when the provider's env var is unset and the provider is not key_optional, even if the caller passed api_key= as a kwarg — the env check (openai_client.py:303-314) runs before the passthrough loop (openai_client.py:325-330). Tests only pass because conftest sets placeholder env vars (tests/conftest.py:14-37). When both exist, the kwarg wins.
+- normalize_content is applied only in invoke(); ainvoke/stream/batch and the RunnableSequence returned by with_structured_output bypass it, so async or streaming callers may still see list-typed content (base_client.py:6-22; openai_client.py:35-36; anthropic_client.py:49-50; google_client.py:16-17). It also mutates the AIMessage in place and discards reasoning blocks.
+- The reasoning_effort gate ^(gpt-5|o[1-9]) is applied for every OpenAI-compatible provider, so an OpenRouter model like 'openai/gpt-5.5' or a Groq/NVIDIA model silently loses reasoning_effort (openai_client.py:175-180, 328-329). In the graph path this is moot because _get_provider_kwargs only sets reasoning_effort when llm_provider == 'openai' (trading_graph.py:178-181).
+- Anthropic effort regex ^claude-(opus|sonnet|fable)-(\d+)(?:-(\d+))?$ does not match dated snapshot IDs (e.g. claude-opus-4-5-20251101) or '-latest' aliases, so effort is silently dropped for them; haiku is never eligible (anthropic_client.py:23-38; test_anthropic_effort.py:77-83 calls this 'conservative').
+- deepseek-chat and deepseek-reasoner are in the capabilities table but NOT in the deepseek model catalog, so using them emits 'Model ... is not in the known model list' RuntimeWarning while still working (capabilities.py:95-96; model_catalog.py:133-143; validators.py:13-17,33; base_client.py:40-52). The smoke script's claude-sonnet-4-6 and glm-5 defaults trigger the same warning (scripts/smoke_structured_output.py:32-40).
+- The catalog sentinel value 'custom' is swept into VALID_MODELS by get_known_models, so validate_model('deepseek', 'custom') (and qwen/glm/minimax) returns True for the literal string 'custom' (model_catalog.py:199-210; validators.py:13-17).
+- supports_json_mode, supports_json_schema and requires_reasoning_content_roundtrip are declared on ModelCapabilities but never read by any client; DeepSeekChatOpenAI round-trips reasoning_content unconditionally for every model on the deepseek provider (capabilities.py:33-45; openai_client.py:39-50, 65, 103-129, 155).
+- NormalizedChatOpenAI's NotImplementedError branch for preferred_structured_method == 'none' is currently dead code — no capability row uses 'none' (capabilities.py:54-90; openai_client.py:40-44); the downstream fallback in agents/utils/structured.py:48-56 is therefore only reachable via AttributeError or a mocked LLM.
+- AzureOpenAIClient ignores base_url entirely and does not forward max_tokens, so TRADINGAGENTS_MAX_TOKENS / config max_tokens is silently dropped on Azure while trading_graph forwards it (azure_client.py:8-11, 34-47; trading_graph.py:203-206). azure_deployment silently defaults to the model name when AZURE_OPENAI_DEPLOYMENT_NAME is unset (azure_client.py:40).
+- GoogleClient forwards only max_output_tokens, not max_tokens; the rename is done in trading_graph._get_provider_kwargs (trading_graph.py:205), so direct callers passing max_tokens to GoogleClient get nothing (google_client.py:34-37). Any model whose lowercased name contains 'pro' has thinking_level 'minimal' remapped to 'low' (google_client.py:50-51).
+- BedrockClient ignores an api_key kwarg, timeout, http_client — only AWS_BEARER_TOKEN_BEDROCK (env) becomes api_key; region silently defaults to us-west-2 when AWS_REGION/AWS_DEFAULT_REGION are unset (bedrock_client.py:8, 57-71).
+- CLI default URL for 'glm' is the China endpoint https://open.bigmodel.cn/api/paas/v4/ while the registry default for 'glm' is https://api.z.ai/api/paas/v4/ (cli/utils.py:355 vs openai_client.py:218). Interactively the region prompt overrides this, but with TRADINGAGENTS_LLM_PROVIDER=glm and no TRADINGAGENTS_LLM_BACKEND_URL, cli/main.py:629-633 resolves backend_url to the CN URL and pairs it with ZHIPU_API_KEY (the international key); the programmatic path (backend_url=None) uses api.z.ai.
+- The CLI passes https://api.openai.com/v1 as backend_url for openai (cli/utils.py:349), which still passes _is_native_openai_base_url so the Responses API stays on; any other host on the openai provider silently downgrades to Chat Completions (openai_client.py:241-254, 319-320).
+- Placeholder keys differ: ollama sends api_key='ollama', openai_compatible sends 'EMPTY' (openai_client.py:227-232).
+- No temperature gating exists in this repo: temperature is forwarded to every provider including GPT-5/o-series (openai_client.py:166-169; trading_graph.py:191-193). test_temperature_config.py:19-21 claims the GPT-5 family 'correctly drop temperature', but any such dropping happens inside langchain_openai, not here.
+- get_model_options raises KeyError for 'azure' and 'openrouter' (not in MODEL_OPTIONS); the CLI avoids this by special-casing both before calling it (model_catalog.py:194-196; cli/utils.py:294-301).
+- The mock_llm_client fixture patches tradingagents.llm_clients.factory.create_llm_client, but trading_graph imported the name from the package (trading_graph.py:35), so the patch would not affect TradingAgentsGraph; the fixture is also unused by any test (tests/conftest.py:59-67).
+- DeepSeekChatOpenAI._get_request_payload aligns outgoing payload messages with input messages by positional zip(strict=False); if langchain inserts or reorders messages (e.g. system-message merging), reasoning_content could attach to the wrong dict (openai_client.py:103-112).
+- pyproject.toml declares version 0.4.0 while the checked-out commit is the 'v0.4.1' merge (pyproject.toml:7; git log 9dee508).
+
+---
+
+## cli-config-packaging
+
+### Claims (59)
+
+- **[config]** DEFAULT_CONFIG paths default under ~/.tradingagents: results_dir=~/.tradingagents/logs, data_cache_dir=~/.tradingagents/cache, memory_log_path=~/.tradingagents/memory/trading_memory.md, each overridable by TRADINGAGENTS_RESULTS_DIR / TRADINGAGENTS_CACHE_DIR / TRADINGAGENTS_MEMORY_LOG_PATH read via os.getenv (not via _ENV_OVERRIDES).
+  - `tradingagents/default_config.py:3`
+  - `tradingagents/default_config.py:74-76`
+- **[config]** project_dir defaults to the absolute path of the tradingagents package directory and is not consumed anywhere else in the package.
+  - `tradingagents/default_config.py:73`
+- **[config]** LLM defaults: llm_provider='openai', deep_think_llm='gpt-5.6', quick_think_llm='gpt-5.6-luna', backend_url=None (None means each provider client uses its own default endpoint).
+  - `tradingagents/default_config.py:82-90`
+  - `tests/test_env_overrides.py:23-26`
+- **[config]** Provider-specific thinking knobs google_thinking_level, openai_reasoning_effort, anthropic_effort default to None and are forwarded to the LLM client only when set and only for the matching provider (as thinking_level / reasoning_effort / effort kwargs).
+  - `tradingagents/default_config.py:92-94`
+  - `tradingagents/graph/trading_graph.py:171-186`
+- **[config]** temperature, llm_max_retries, max_tokens default to None; when set they are forwarded to every provider client as float(temperature), _coerce_max_retries(int>=0), and _coerce_max_tokens(int>0) under key max_output_tokens for google else max_tokens.
+  - `tradingagents/default_config.py:99-108`
+  - `tradingagents/graph/trading_graph.py:48-76`
+  - `tradingagents/graph/trading_graph.py:191-206`
+- **[config]** checkpoint_enabled defaults False; output_language defaults 'English'; max_debate_rounds=1; max_risk_discuss_rounds=1; max_recur_limit=100 (used as LangGraph recursion_limit).
+  - `tradingagents/default_config.py:111-118`
+  - `tradingagents/graph/trading_graph.py:149`
+  - `tradingagents/graph/propagation.py:78`
+- **[config]** News knobs: news_article_limit=20, global_news_article_limit=10, global_news_lookback_days=7, and global_news_queries is a list of 5 macro search strings (Fed rates/inflation, S&P earnings/GDP, geopolitical risk, ECB/BoE/BOJ policy, oil/commodities); all consumed by dataflows/yfinance_news.py.
+  - `tradingagents/default_config.py:122-133`
+  - `tradingagents/dataflows/yfinance_news.py:79`
+  - `tradingagents/dataflows/yfinance_news.py:143-146`
+- **[config]** data_vendors is a category->vendor-chain map defaulting core_stock_apis/technical_indicators/fundamental_data/news_data='yfinance', macro_data='fred', prediction_markets='polymarket'; tool_vendors (default empty) overrides per tool method and takes precedence in interface.get_vendor lookup.
+  - `tradingagents/default_config.py:139-150`
+  - `tradingagents/dataflows/interface.py:157-166`
+- **[config]** benchmark_ticker=None and benchmark_map keys exchange suffix -> index (.NS ^NSEI, .BO ^BSESN, .T ^N225, .HK ^HSI, .L ^FTSE, .TO ^GSPTSE, .AX ^AXJO, .SS 000001.SS, .SZ 399001.SZ, '' SPY); benchmark_ticker overrides the map in TradingAgentsGraph._resolve_benchmark.
+  - `tradingagents/default_config.py:157-169`
+  - `tradingagents/graph/trading_graph.py:263-266`
+- **[config]** memory_log_max_entries defaults None (no rotation) and is read by TradingMemoryLog along with memory_log_path.
+  - `tradingagents/default_config.py:80`
+  - `tradingagents/agents/utils/memory.py:21-26`
+- **[config]** _ENV_OVERRIDES maps exactly 15 env vars: TRADINGAGENTS_LLM_PROVIDER, _DEEP_THINK_LLM, _QUICK_THINK_LLM, _LLM_BACKEND_URL, _OUTPUT_LANGUAGE, _MAX_DEBATE_ROUNDS, _MAX_RISK_ROUNDS->max_risk_discuss_rounds, _CHECKPOINT_ENABLED, _BENCHMARK_TICKER, _TEMPERATURE, _LLM_MAX_RETRIES, _MAX_TOKENS, _GOOGLE_THINKING_LEVEL, _OPENAI_REASONING_EFFORT, _ANTHROPIC_EFFORT.
+  - `tradingagents/default_config.py:10-29`
+- **[config]** _coerce coerces by the type of the existing default: bool accepts true/1/yes/on and false/0/no/off (case-insensitive, stripped) else ValueError; int (non-bool) via int(); float via float(); anything else (including None defaults) is passed through as the raw string.
+  - `tradingagents/default_config.py:32-56`
+  - `tests/test_env_overrides.py:59-68`
+  - `tests/test_env_overrides.py:113-120`
+- **[config]** Env values that are unset or empty string are skipped so they never clobber a default; invalid values raise ValueError('Invalid value for <VAR>: ...') at import time of default_config.
+  - `tradingagents/default_config.py:61-68`
+  - `tests/test_env_overrides.py:92-110`
+- **[config]** Because temperature/llm_max_retries/max_tokens default to None, env-set values remain strings in DEFAULT_CONFIG (e.g. '8192') and are coerced only inside TradingAgentsGraph._get_provider_kwargs.
+  - `tests/test_llm_max_tokens.py:121-122`
+  - `tests/test_llm_max_retries.py:99-100`
+  - `tradingagents/graph/trading_graph.py:193-206`
+- **[config]** tradingagents/__init__.py loads .env (find_dotenv(usecwd=True)) and then .env.enterprise with override=False at package import, so exported shell vars beat .env and .env beats .env.enterprise; ImportError of dotenv is swallowed.
+  - `tradingagents/__init__.py:11-17`
+- **[wiring]** TradingAgentsGraph.__init__(selected_analysts=('market','social','news','fundamentals'), debug=False, config=None, callbacks=None) falls back to DEFAULT_CONFIG when config is None, calls dataflows.config.set_config(self.config), and creates data_cache_dir and results_dir.
+  - `tradingagents/graph/trading_graph.py:82-106`
+- **[state]** dataflows.config.set_config deep-merges dict-valued keys one level (so partial data_vendors overrides keep other categories) and replaces scalars; get_config returns a deepcopy; tests reset the global before/after each test via an autouse fixture.
+  - `tradingagents/dataflows/config.py:16-37`
+  - `tests/conftest.py:40-56`
+- **[cli]** The CLI Typer app has a single command `analyze` with options --checkpoint/--no-checkpoint (bool|None, default None) and --clear-checkpoints (bool, default False); with one command Typer runs it when no subcommand is given, which tests exercise via CliRunner().invoke(m.app, []).
+  - `cli/main.py:68-72`
+  - `cli/main.py:1304-1317`
+  - `tests/test_cli_no_console.py:41`
+- **[cli]** --clear-checkpoints calls tradingagents.graph.checkpointer.clear_all_checkpoints(DEFAULT_CONFIG['data_cache_dir']) which deletes <cache>/checkpoints/*.db and prints the count before running.
+  - `cli/main.py:1318-1321`
+  - `tradingagents/graph/checkpointer.py:73-78`
+- **[cli]** On Windows only, cli/main.py imports prompt_toolkit's NoConsoleScreenBufferError into _NO_CONSOLE_ERRORS and analyze() translates it into a one-line stderr message and typer.Exit(1); elsewhere the tuple is empty so nothing is caught.
+  - `cli/main.py:61-66`
+  - `cli/main.py:1322-1334`
+  - `tests/test_cli_no_console.py:16-26`
+- **[cli]** get_user_selections Step 1 uses questionary.text with charset validation (alnum plus . _ - ^ =, max 32 chars), defaults empty input to 'SPY', normalizes via dataflows.symbol_utils.normalize_symbol (fallback upper()), and derives asset_type 'crypto' if canonical symbol ends in -USD/-USDT/-USDC/-BTC/-ETH.
+  - `cli/main.py:548-563`
+  - `cli/utils.py:23-87`
+- **[cli]** Step 2 (analysis date) uses cli/main.py's own typer.prompt loop with default today (YYYY-MM-DD) and rejects future dates; cli/utils.py has a separate questionary get_analysis_date that cli/main.py does not import.
+  - `cli/main.py:565-574`
+  - `cli/main.py:744-760`
+  - `cli/utils.py:102-132`
+- **[cli]** Step 3 output language offers English, Chinese, Japanese, Korean, Hindi, Spanish, Portuguese, French, German, Arabic, Russian, or Custom; cancel falls back to 'English'; skipped entirely when TRADINGAGENTS_OUTPUT_LANGUAGE is set.
+  - `cli/main.py:576-589`
+  - `cli/utils.py:653-688`
+- **[cli]** Step 4 analyst checkbox lists Market/Sentiment/News/Fundamentals (values market/social/news/fundamentals), hides Fundamentals for crypto, and requires at least one selection (exit(1) on cancel).
+  - `cli/main.py:591-600`
+  - `cli/utils.py:16-21`
+  - `cli/utils.py:90-99`
+  - `cli/utils.py:135-164`
+- **[cli]** Step 5 research depth maps Shallow=1, Medium=3, Deep=5 and is skipped only when BOTH TRADINGAGENTS_MAX_DEBATE_ROUNDS and TRADINGAGENTS_MAX_RISK_ROUNDS are set, in which case research_depth is reported as DEFAULT_CONFIG['max_debate_rounds'].
+  - `cli/main.py:602-622`
+  - `cli/utils.py:171-175`
+  - `tests/test_cli_env_skip.py:86-115`
+- **[cli]** Step 6 provider table has 17 rows: openai, google(None), anthropic, xai, deepseek, qwen, glm, minimax, openrouter, mistral, kimi, groq, nvidia, azure(None), bedrock(None), ollama(OLLAMA_BASE_URL or http://localhost:11434/v1), openai_compatible(None); qwen/minimax/glm trigger region sub-prompts that may switch the key to qwen-cn/minimax-cn/glm-cn with China endpoints.
+  - `cli/utils.py:338-366`
+  - `cli/main.py:649-654`
+  - `cli/utils.py:493-570`
+- **[cli]** Backend URL precedence is env_url (TRADINGAGENTS_LLM_BACKEND_URL via DEFAULT_CONFIG['backend_url']) > menu/region URL > provider default; applied both when provider comes from env and when chosen interactively.
+  - `cli/utils.py:378-388`
+  - `cli/main.py:629-635`
+  - `cli/main.py:656-660`
+  - `tests/test_openai_compatible_provider.py:71`
+- **[cli]** When provider is openai_compatible and no URL came from menu or env, the interactive path prompts for a base URL requiring http:// or https:// prefix; for ollama, confirm_ollama_endpoint prints the resolved URL and advisory warnings about missing scheme or port 11434.
+  - `cli/main.py:662-670`
+  - `cli/utils.py:391-402`
+  - `cli/utils.py:573-600`
+- **[cli]** ensure_api_key looks up the env var via llm_clients.api_key_env.get_api_key_env; returns None for ollama/bedrock/unknown, returns without prompting for key_optional providers (ollama, openai_compatible), otherwise prompts with questionary.password and persists via dotenv.set_key to find_dotenv(usecwd=True) or ./.env and exports to os.environ.
+  - `cli/utils.py:603-650`
+  - `tradingagents/llm_clients/api_key_env.py:14-53`
+  - `tradingagents/llm_clients/openai_client.py:227-232`
+- **[cli]** Step 7 model pickers: openrouter fetches https://openrouter.ai/api/v1/models (10s timeout), sorts newest-first, shows top 5 from mainstream namespaces plus Custom; azure asks free-text deployment name; all others use model_catalog.get_model_options(provider, mode) with 'custom' -> free-text prompt; skipped when TRADINGAGENTS_QUICK_THINK_LLM or TRADINGAGENTS_DEEP_THINK_LLM is set.
+  - `cli/main.py:677-692`
+  - `cli/utils.py:212-336`
+  - `tradingagents/llm_clients/model_catalog.py:194-196`
+- **[cli]** Step 8 asks a provider-specific knob only for google (high/minimal), openai (medium/high/low), anthropic (high/medium/low); skipped (using DEFAULT_CONFIG values) when the matching env var is set or when the provider itself came from env.
+  - `cli/main.py:534-546`
+  - `cli/main.py:694-725`
+  - `cli/utils.py:433-490`
+  - `tests/test_cli_env_skip.py:118-145`
+- **[cli]** get_user_selections returns a dict with keys ticker, asset_type, analysis_date, analysts (list[AnalystType]), research_depth, llm_provider (lowercased), backend_url, shallow_thinker, deep_thinker, google_thinking_level, openai_reasoning_effort, anthropic_effort, output_language.
+  - `cli/main.py:727-741`
+- **[cli]** _build_run_config copies DEFAULT_CONFIG and sets max_debate_rounds/max_risk_discuss_rounds from research_depth only if the respective env var is unset, sets models/backend_url/provider/thinking knobs/output_language from selections, and sets checkpoint_enabled only when the flag is not None.
+  - `cli/main.py:974-1001`
+  - `tests/test_cli_config_precedence.py:28-69`
+- **[wiring]** run_analysis builds TradingAgentsGraph(selected_analyst_keys, config=config, debug=True, callbacks=[StatsCallbackHandler()]) with analysts normalized to ANALYST_ORDER market, social, news, fundamentals.
+  - `cli/main.py:837`
+  - `cli/main.py:1010-1025`
+- **[behavior]** The CLI writes live artifacts to <results_dir>/<ticker>/<analysis_date>/message_tool.log and <...>/reports/<section>.md by monkey-patching message_buffer.add_message, add_tool_call and update_report_section with logging decorators.
+  - `cli/main.py:1033-1079`
+- **[wiring]** The CLI bypasses propagate(): it calls graph.resolve_instrument_context, graph.propagator.create_initial_state (without past_context), graph.propagator.get_graph_args(callbacks=[stats_handler]), graph.begin_checkpoint (injecting thread_id into config.configurable), streams graph.graph.stream(graph.checkpoint_input(init_state), **args), then clear_checkpoint_on_success and end_checkpoint in finally.
+  - `cli/main.py:1117-1253`
+  - `tradingagents/graph/trading_graph.py:431-492`
+  - `tradingagents/graph/propagation.py:18-84`
+- **[behavior]** get_graph_args returns stream_mode='values' and config={recursion_limit: max_recur_limit, callbacks?}, so each streamed chunk is the full graph state; the CLI merges chunks with dict.update into final_state.
+  - `tradingagents/graph/propagation.py:71-84`
+  - `cli/main.py:1255-1259`
+- **[behavior]** Streaming loop dedupes messages by message.id in _processed_message_ids, classifies HumanMessage 'Continue' as Control, HumanMessage as User, ToolMessage as Data, AIMessage as Agent, else System; records tool_calls (dict or object form).
+  - `cli/main.py:1145-1162`
+  - `cli/main.py:941-964`
+- **[behavior]** update_analyst_statuses marks selected analysts completed when their report key has content, the first without a report in_progress, the rest pending, and flips Bull Researcher to in_progress when no analyst is active; it also syncs an AnalystWallTimeTracker from the chunk.
+  - `cli/main.py:852-897`
+  - `tradingagents/graph/analyst_execution.py:117-135`
+- **[behavior]** Research/trader/risk statuses are driven by chunk fields investment_debate_state (bull_history/bear_history/judge_decision), trader_investment_plan, and risk_debate_state (aggressive/conservative/neutral_history, judge_decision); the judge_decision of risk_debate_state completes all risk analysts and the Portfolio Manager.
+  - `cli/main.py:1171-1239`
+- **[behavior]** The dashboard is a rich Live layout refreshed at 4 fps: header panel, progress table (Team/Agent/Status with spinner for in_progress), messages table (12 newest, content truncated to 200 chars, tool args to 80), current report Markdown panel, footer 'Agents a/b | LLM n | Tools n | Tokens in↑ out↓ | Reports x/y | ⏱ mm:ss'.
+  - `cli/main.py:265-278`
+  - `cli/main.py:288-492`
+  - `cli/main.py:1084`
+  - `cli/main.py:967-972`
+- **[behavior]** MessageBuffer.get_completed_reports_count counts a section only when it has content AND its finalizing agent (Market/Sentiment/News/Fundamentals Analyst, Research Manager, Trader, Portfolio Manager) is 'completed', so interim debate updates do not count.
+  - `cli/main.py:96-104`
+  - `cli/main.py:152-171`
+- **[behavior]** After the run, outside Live, the CLI prints the analyst wall-time summary, prompts 'Save report?' (default Y) with default path ./reports/<TICKER>_<YYYYmmdd_HHMMSS> written via tradingagents.reporting.write_report_tree (1_analysts/…, research, trading, risk, portfolio subfolders plus complete_report.md), then 'Display full report on screen?' (default Y).
+  - `cli/main.py:1277-1301`
+  - `cli/main.py:763-765`
+  - `tradingagents/reporting.py:13-101`
+- **[wiring]** StatsCallbackHandler is passed both to the LLM constructors (via TradingAgentsGraph callbacks kwarg) and to the graph run config (for tool tracking); it counts on_llm_start/on_chat_model_start, on_tool_start, and sums usage_metadata input/output tokens under a threading.Lock.
+  - `cli/stats_handler.py:9-76`
+  - `tradingagents/graph/trading_graph.py:111-113`
+  - `cli/main.py:1126-1128`
+- **[cli]** Announcements are fetched from https://api.tauric.ai/v1/announcements with timeout 1.0s; any failure yields a fallback link panel; if the payload sets require_attention the CLI blocks on getpass 'Press Enter to continue...'.
+  - `cli/config.py:1-6`
+  - `cli/announcements.py:10-52`
+  - `cli/main.py:522-524`
+- **[behavior]** Python API usage (main.py): config=DEFAULT_CONFIG.copy(); ta=TradingAgentsGraph(debug=True, config=config); _, decision = ta.propagate('NVDA','2024-05-10'); propagate returns (final_state, signal) where signal is a 5-tier rating or 'REVIEW'.
+  - `main.py:9-16`
+  - `tradingagents/graph/trading_graph.py:404-429`
+- **[behavior]** propagate()/_run_graph additionally resolves pending memory-log entries, injects past_context gated by trade date, writes full_states_log_<date>.json under results_dir/<ticker>/TradingAgentsStrategy_logs, stores the decision in the memory log, and clears the checkpoint — none of which the CLI stream path does.
+  - `tradingagents/graph/trading_graph.py:420-429`
+  - `tradingagents/graph/trading_graph.py:516-574`
+  - `tradingagents/graph/trading_graph.py:608-616`
+  - `cli/main.py:1117-1259`
+- **[packaging]** pyproject declares name tradingagents version 0.4.0, requires-python >=3.10, setuptools build, console script tradingagents=cli.main:app, packages tradingagents* and cli*, package-data cli/static/*, extras dev and bedrock.
+  - `pyproject.toml:1-55`
+- **[packaging]** Runtime deps include langchain-core>=0.3.81, langchain-openai>=0.3.23, langchain-anthropic>=0.3.15, langchain-google-genai>=4.0.0, langgraph>=0.4.8, langgraph-checkpoint-sqlite>=2.0.0, questionary>=2.1.0, rich>=14.0.0, typer>=0.21.0, python-dotenv>=1.0.0, yfinance>=1.4.1, pandas>=2.3.0, stockstats>=0.6.5, backtrader, redis>=6.2.0, parsel, pytz, requests, tqdm, typing-extensions, setuptools>=80.9.0; requirements.txt is just '.'.
+  - `pyproject.toml:11-34`
+  - `requirements.txt:1`
+- **[test]** pytest config: testpaths=['tests'], addopts '-ra --strict-markers', markers unit/integration/smoke, DeprecationWarning ignored; ruff: line-length 100, target py310, rules E W F I B UP C4 SIM with E501 ignored, __init__.py F401 ignored, results/ and worklog/ excluded.
+  - `pyproject.toml:57-88`
+- **[packaging]** Dockerfile: builder stage python:3.12-slim creates /opt/venv, copies the repo to /build and pip installs it; runtime stage copies the venv and /build to /home/appuser/app, runs as non-root appuser with pre-created /home/appuser/.tradingagents, ENTRYPOINT ['tradingagents']; .dockerignore excludes .env, .git, results, Dockerfile, compose file.
+  - `Dockerfile:1-28`
+  - `.dockerignore:1-15`
+- **[packaging]** docker-compose: service tradingagents builds ., loads env_file .env, mounts named volume tradingagents_data at /home/appuser/.tradingagents, tty+stdin_open; profile ollama adds an ollama/ollama:latest service and tradingagents-ollama with TRADINGAGENTS_LLM_PROVIDER=ollama and OLLAMA_BASE_URL=http://ollama:11434/v1; README runs `docker compose run --rm tradingagents`.
+  - `docker-compose.yml:1-36`
+  - `README.md:118-129`
+- **[test]** CI runs on push to main and PRs with per-ref cancel-in-progress: pytest -q on Python 3.10/3.11/3.12/3.13 after `pip install -e ".[dev]"`, a clean `pip install .` + `python -c 'import tradingagents, cli.main'` smoke on 3.12, and `ruff check .` with ruff>=0.15.
+  - `.github/workflows/ci.yml:3-61`
+- **[wiring]** The CLI layer is imported only by tests (test_cli_env_skip, test_cli_config_precedence, test_cli_no_console, test_cli_symbol_handling, test_ticker_symbol_handling, test_crypto_asset_mode, test_ollama_base_url, test_openrouter_model_select, test_openai_compatible_provider, test_api_key_env); nothing in the tradingagents package imports cli.*.
+  - `tests/test_cli_env_skip.py:18`
+  - `tests/test_cli_config_precedence.py:12`
+  - `tests/test_cli_no_console.py:13`
+  - `tests/test_crypto_asset_mode.py:3-4`
+  - `tests/test_openrouter_model_select.py:9`
+- **[wiring]** cli/main.py calls out to tradingagents.default_config.DEFAULT_CONFIG, graph.analyst_execution (AnalystWallTimeTracker, build_analyst_execution_plan, get_initial_analyst_node, sync_analyst_tracker_from_chunk), graph.trading_graph.TradingAgentsGraph, reporting.write_report_tree, graph.checkpointer.clear_all_checkpoints, and langchain_core.messages; cli/utils.py calls llm_clients.api_key_env.get_api_key_env, llm_clients.model_catalog.get_model_options, llm_clients.openai_client.OPENAI_COMPATIBLE_PROVIDERS, dataflows.symbol_utils.normalize_symbol.
+  - `cli/main.py:44-52`
+  - `cli/main.py:948`
+  - `cli/main.py:1319`
+  - `cli/utils.py:8-10`
+  - `cli/utils.py:74`
+  - `cli/utils.py:620`
+- **[wiring]** DEFAULT_CONFIG is imported by tradingagents/graph/trading_graph.py (fallback config), tradingagents/dataflows/config.py (initial global), main.py, cli/main.py, and many tests; dataflows/config._config is a deepcopy of DEFAULT_CONFIG at import.
+  - `tradingagents/graph/trading_graph.py:34`
+  - `tradingagents/graph/trading_graph.py:98`
+  - `tradingagents/dataflows/config.py:3-13`
+  - `main.py:1`
+- **[state]** Checkpoint thread_id incorporates a run signature of analysts, debate rounds, risk rounds and asset type so a changed graph shape starts fresh; per-ticker SQLite DBs live at <data_cache_dir>/checkpoints/<ticker>.db.
+  - `tradingagents/graph/trading_graph.py:390-402`
+  - `tradingagents/graph/trading_graph.py:446-458`
+  - `tradingagents/graph/checkpointer.py:19-25`
+- **[test]** scripts/smoke_structured_output.py is a manual (non-CI) script that takes a provider positional (openai/google/anthropic/deepseek/qwen/glm/xai) with --deep-model/--quick-model overrides, runs Research Manager -> Trader -> Portfolio Manager -> SignalProcessor and exits 1 if expected markdown markers are missing.
+  - `scripts/smoke_structured_output.py:32-40`
+  - `scripts/smoke_structured_output.py:105-170`
+- **[prompt]** output_language is consumed by agent_utils via get_config(); when it is not 'english' (case-insensitive) a suffix ' Write your entire response in {lang}.' is appended to prompts.
+  - `tradingagents/agents/utils/agent_utils.py:61-65`
+
+### Gotchas (21)
+
+- pyproject.toml:7 still says version='0.4.0' and CHANGELOG.md:9 tops out at [0.4.0] although the checked-out commit is 'Merge pull request #1285 from TauricResearch/v0.4.1' (git log); the package version was not bumped for 0.4.1.
+- main.py:19 comments out ta.reflect_and_remember(1000) but that method was removed (CHANGELOG.md:303-304) and tests assert it is absent (tests/test_memory_log.py:856-858); uncommenting it raises AttributeError.
+- results_dir/data_cache_dir/memory_log_path are read with os.getenv directly (tradingagents/default_config.py:74-76), not via _ENV_OVERRIDES, so an env var set to an empty string DOES clobber the default with '' (unlike the _ENV_OVERRIDES keys, default_config.py:63).
+- Keys whose default is None (backend_url, temperature, llm_max_retries, max_tokens, thinking knobs) receive raw strings from env because _coerce has no type reference (default_config.py:36-56); e.g. DEFAULT_CONFIG['max_tokens']=='8192' (tests/test_llm_max_tokens.py:121). Coercion happens only in TradingAgentsGraph._get_provider_kwargs (trading_graph.py:191-206); other consumers must handle strings.
+- Invalid TRADINGAGENTS_MAX_DEBATE_ROUNDS / _CHECKPOINT_ENABLED values raise ValueError at import of tradingagents.default_config (default_config.py:65-68), i.e. `import tradingagents.graph.trading_graph` or the CLI itself crashes before any prompt.
+- The CLI stream path bypasses propagate(): it never injects past_context from the memory log, never calls memory_log.store_decision, and never writes full_states_log_<date>.json (compare cli/main.py:1117-1259 with trading_graph.py:516-569). CLI runs therefore do not feed the decision-log/reflection loop.
+- cli/main.py:1255-1256 comment says 'Streamed chunks are per-node deltas' but get_graph_args uses stream_mode='values' (propagation.py:82), so each chunk is the full state; final_state.update(chunk) still works but the last chunk alone would suffice.
+- When TRADINGAGENTS_LLM_PROVIDER=openai_compatible is set without TRADINGAGENTS_LLM_BACKEND_URL, the env branch (cli/main.py:629-637) skips prompt_openai_compatible_url, leaving backend_url None; the failure surfaces later in the OpenAI-compatible client which requires a base_url (openai_client.py:205, 230-232).
+- When the provider comes from env, Step 8 thinking knobs are never prompted even if their env vars are unset — DEFAULT_CONFIG values (None) are used silently (cli/main.py:704-707).
+- Research depth is skipped only when BOTH round env vars are set (cli/main.py:606-608); with just one set, the prompt still appears but _build_run_config keeps the env value for that one key and applies research_depth to the other (cli/main.py:984-987, tests/test_cli_config_precedence.py:47-54).
+- The CLI selected_ticker is used raw in the results path (cli/main.py:1034) without safe_ticker_component; it is only safe because get_ticker's charset validator rejects '/' and limits to 32 chars (cli/utils.py:26-34). trading_graph.py:610 uses safe_ticker_component for its own path.
+- Two different get_analysis_date implementations exist: cli/main.py:744-760 (typer.prompt, used) and cli/utils.py:102-132 (questionary, dead code for the CLI, not imported by cli/main.py).
+- questionary-based prompts call bare exit(1) on cancel (cli/utils.py:60, 130, 162, 194, 242, 278, 321, 401, 427) rather than raising typer.Exit; in library/test contexts this raises SystemExit.
+- ensure_api_key persists a pasted key to the nearest .env found from CWD (or ./ .env) via dotenv.set_key (cli/utils.py:645-649) — a side effect on the user's filesystem; Ollama and openai_compatible never prompt (key_optional).
+- Announcements: every CLI start does a network GET to https://api.tauric.ai/v1/announcements (1s timeout) and, if the server sets require_attention, blocks on getpass until Enter (cli/announcements.py:17, 49-50). OpenRouter model selection does a second network GET to openrouter.ai (cli/utils.py:216).
+- The CLI monkey-patches instance methods on the module-global message_buffer (cli/main.py:1077-1079), so calling run_analysis twice in one process stacks decorators and double-logs; message_buffer is a module singleton (cli/main.py:262).
+- The 'Save report?' default path is Path.cwd()/reports/<TICKER>_<ts> (cli/main.py:1285); in Docker the CWD is /home/appuser/app which is NOT on the tradingagents_data volume (docker-compose.yml:7), so reports saved there vanish with `docker compose run --rm`. Only ~/.tradingagents (results_dir logs, cache, memory) persists.
+- test.py at repo root is not a pytest test (testpaths=['tests'], pyproject.toml:58); it performs a live yfinance call for AAPL when executed.
+- Package version pins in pyproject (langchain-core>=0.3.81, langgraph>=0.4.8) are far below the versions mentioned in tradingagents/__init__.py comments (langchain-core 1.3.3, langgraph-checkpoint 4.0.3), so installs resolve to much newer libraries than the floors suggest; the warnings filter there is a temporary workaround to be removed after a langgraph-checkpoint bump (tradingagents/__init__.py:27-37).
+- AnalystWallTimeTracker.mark_started is called with selected_analyst_keys[0] (cli/main.py:1104) and sync_analyst_tracker_from_chunk resets started_at to 'now' for every chunk where the report is present (analyst_execution.py:128-130) so completed durations are measured between chunk arrivals, not true node runtime; the summary is printed as 'Analyst wall time: ...' (analyst_execution.py:105-114).
+- docker-compose ollama profile hard-codes TRADINGAGENTS_LLM_PROVIDER=ollama so the provider prompt is skipped, but models must still be picked interactively (or set via TRADINGAGENTS_QUICK/DEEP_THINK_LLM in .env) and must already be pulled inside the ollama container (docker-compose.yml:22-24).
+
+---
+
+## readme-changelog-tests
+
+### Claims (64)
+
+- **[behavior]** README declares the framework research-only and not financial/investment/trading advice; performance varies by backbone model, temperature, period, data quality.
+  - `README.md:61`
+- **[config]** README states the supported provider list as OpenAI, Google, Anthropic, xAI, DeepSeek, Qwen (intl+CN), GLM, MiniMax (global+CN), OpenRouter, Ollama, Azure; plus Bedrock, openai_compatible in the install section; env keys enumerated.
+  - `README.md:131-157`
+  - `README.md:201`
+- **[config]** README example defaults are deep_think_llm 'gpt-5.6' and quick_think_llm 'gpt-5.6-luna'; test_env_overrides pins these as DEFAULT_CONFIG defaults with llm_provider 'openai', backend_url None, max_debate_rounds 1, checkpoint_enabled False.
+  - `README.md:226-227`
+  - `tests/test_env_overrides.py:21-28`
+  - `tradingagents/default_config.py:82-84`
+- **[behavior]** README documents the decision log at ~/.tradingagents/memory/trading_memory.md (override TRADINGAGENTS_MEMORY_LOG_PATH) and opt-in --checkpoint with per-ticker SQLite at ~/.tradingagents/cache/checkpoints/<TICKER>.db, cleared on success, --clear-checkpoints to reset.
+  - `README.md:241-256`
+  - `tradingagents/default_config.py:76`
+- **[behavior]** README Reproducibility section: only ticker->company identity resolution and the verified market snapshot are deterministic; reasoning models largely ignore temperature; backtests not guaranteed to match published figures.
+  - `README.md:267-285`
+- **[data]** Paper reference is arXiv 2412.20138 'TradingAgents: Multi-Agents LLM Financial Trading Framework' by Xiao, Sun, Luo, Wang (2025); Trading-R1 technical report arXiv 2509.11420 mentioned.
+  - `README.md:6`
+  - `README.md:41`
+  - `README.md:296-304`
+- **[packaging]** The clone HEAD is the merge of PR #1285 'v0.4.1' but pyproject.toml version is still 0.4.0 and CHANGELOG's top entry is 0.4.0; the four v0.4.1 commits (FRED vintage clamp, Reddit Retry-After:0 + jitter, bounded Reddit feed read, manager prompts allow Hold under ambiguity #1196) are not in CHANGELOG.
+  - `pyproject.toml:7`
+  - `CHANGELOG.md:9`
+  - `tests/test_fred.py:172-192`
+  - `tests/test_reddit_fallback.py:151-169`
+  - `tests/test_reddit_fallback.py:187-193`
+- **[behavior]** CHANGELOG 0.4.0 fixes: FRED vintage pin (#1275), social look-ahead via shared dataflows/date_window (#1220), memory PIT resolved date (#1251), premature reflection (#1169), latest OHLCV bar (#1201), debate opening (#1176), silent Hold -> REVIEW with parse_rating keeping silent default (#1170), CLI --checkpoint no-op fixed with resume feeding None (#1249), DeepSeek via OpenRouter namespace strip (#1199), Trader receives market report (#1167).
+  - `CHANGELOG.md:14-49`
+- **[config]** CHANGELOG 0.4.0 added max_tokens / TRADINGAGENTS_MAX_TOKENS forwarded to every provider (Gemini as max_output_tokens) and GPT-5.6 family + GLM-5.3 models.
+  - `CHANGELOG.md:51-58`
+- **[behavior]** CHANGELOG 0.3.0 established the 'verified data-access contract': symbol normalization on every vendor path, configured vendor list is the exact resolution chain with no silent fallback, typed VendorError taxonomy, look-ahead-safe news windows, stale-OHLCV rejection, inclusive yfinance date ranges; and config precedence (env/CLI flag beats interactive defaults; invalid booleans fail loudly).
+  - `CHANGELOG.md:126-134`
+- **[test]** CI runs `pytest -q` on Python 3.10/3.11/3.12/3.13 after `pip install -e ".[dev]"`, a clean-install smoke importing tradingagents and cli.main, and strict `ruff check .`; pytest config: testpaths=tests, addopts '-ra --strict-markers', markers unit/integration/smoke, DeprecationWarning ignored.
+  - `.github/workflows/ci.yml:13-61`
+  - `pyproject.toml:57-67`
+- **[test]** conftest autouse fixture sets 14 API-key env vars to their existing value or 'placeholder' (using `or`, so present-but-empty vars are also replaced), and another autouse fixture hard-replaces tradingagents.dataflows.config._config with deepcopy(DEFAULT_CONFIG) before and after each test because set_config merges and never clears keys.
+  - `tests/conftest.py:14-37`
+  - `tests/conftest.py:40-56`
+- **[config]** TRADINGAGENTS_* env overlay: 15 mapped vars; string/int/bool coercion against the default's type; empty string is passthrough; invalid int or bool raises ValueError naming the var at import; unknown TRADINGAGENTS_ vars ignored; bool accepts true/1/yes/on and false/0/no/off.
+  - `tests/test_env_overrides.py:31-129`
+  - `tradingagents/default_config.py:10-29`
+  - `tradingagents/default_config.py:32-33`
+  - `tradingagents/default_config.py:61-69`
+- **[cli]** CLI precedence: env-configured max_debate_rounds/max_risk_discuss_rounds win over interactive research_depth (partial env overrides only that count); checkpoint=None keeps env default while explicit True/False flag overrides.
+  - `tests/test_cli_config_precedence.py:28-69`
+- **[cli]** When TRADINGAGENTS_LLM_PROVIDER/DEEP_THINK_LLM/QUICK_THINK_LLM/LLM_BACKEND_URL/OUTPUT_LANGUAGE are set, get_user_selections skips the provider/language/model prompts but still calls ensure_api_key exactly once; both round envs skip the research-depth prompt (research_depth taken from env); TRADINGAGENTS_OPENAI_REASONING_EFFORT skips the effort prompt.
+  - `tests/test_cli_env_skip.py:35-82`
+  - `tests/test_cli_env_skip.py:87-115`
+  - `tests/test_cli_env_skip.py:120-145`
+- **[cli]** ensure_api_key returns an existing key, is a no-op for ollama and unknown providers, otherwise prompts via questionary.password and writes the value to both os.environ and a .env file (preserving existing keys); an empty/cancelled prompt writes nothing.
+  - `tests/test_api_key_env.py:77-148`
+- **[config]** PROVIDER_API_KEY_ENV maps openai->OPENAI_API_KEY, anthropic->ANTHROPIC_API_KEY, google->GOOGLE_API_KEY, azure->AZURE_OPENAI_API_KEY, xai->XAI_API_KEY, deepseek->DEEPSEEK_API_KEY, qwen->DASHSCOPE_API_KEY, qwen-cn->DASHSCOPE_CN_API_KEY, glm->ZHIPU_API_KEY, glm-cn->ZHIPU_CN_API_KEY, minimax->MINIMAX_API_KEY, minimax-cn->MINIMAX_CN_API_KEY, openrouter->OPENROUTER_API_KEY, openai_compatible->OPENAI_COMPATIBLE_API_KEY; ollama and bedrock -> None; lookup case-insensitive.
+  - `tests/test_api_key_env.py:30-62`
+  - `tests/test_bedrock_provider.py:23-26`
+  - `tests/test_openai_compatible_provider.py:59-63`
+- **[llm]** OPENAI_COMPATIBLE_PROVIDERS registry pins base URLs: xai https://api.x.ai/v1, deepseek https://api.deepseek.com (DeepSeekChatOpenAI), qwen dashscope-intl / qwen-cn dashscope compatible-mode/v1, glm https://api.z.ai/api/paas/v4/, glm-cn https://open.bigmodel.cn/api/paas/v4/, minimax api.minimax.io/v1 & minimax-cn api.minimaxi.com/v1 (MinimaxChatOpenAI), openrouter, mistral, kimi api.moonshot.ai, groq, nvidia integrate.api.nvidia.com, ollama http://localhost:11434/v1; only openai has use_responses_api True; ollama & openai_compatible key_optional; openai_compatible require_base_url; ollama base_url_env OLLAMA_BASE_URL.
+  - `tests/test_provider_registry.py:27-59`
+- **[llm]** Anthropic effort gating: haiku (any) and sonnet-4-5/4-0 never receive effort; opus-4-5+ and sonnet-4-6+ do, with forward-compat by version pattern (opus-4-8, opus-5-0, sonnet-5-0); single-number Claude 5 ids (claude-sonnet-5, claude-fable-5, claude-mythos-5) and claude-mythos-preview receive it; unknown ids do not; other kwargs still forwarded when effort skipped.
+  - `tests/test_anthropic_effort.py:25-98`
+- **[llm]** OpenAI reasoning_effort is forwarded only for gpt-5.x and o-series (_supports_reasoning_effort True for gpt-5.5/5.4/5.4-mini/5.5-pro/o1/o3-mini; False for gpt-4.1/4o/4o-mini/3.5-turbo); the Responses API is enabled only when base_url is unset or api.openai.com (api.openai.com.evil.com is not native).
+  - `tests/test_openai_reasoning_effort.py:16-42`
+  - `tests/test_openai_responses_base_url.py:15-43`
+- **[llm]** Capability table: exact ids deepseek-reasoner/v4-flash/v4-pro and regexes deepseek-v\d*/reasoner*/MiniMax-M\d* set supports_tool_choice False and requires_reasoning_content_roundtrip (DeepSeek) / requires_reasoning_split (MiniMax M2+) True; MiniMax M2.x supports_json_mode False; default (gpt/grok/unknown) supports_tool_choice True with preferred_structured_method 'function_calling'; exact match precedes pattern (deepseek-chat keeps tool_choice); only the 'deepseek/' OpenRouter namespace is stripped (tngtech/deepseek-v4-flash stays default); rows are frozen dataclasses.
+  - `tests/test_capabilities.py:13-155`
+- **[llm]** DeepSeekChatOpenAI captures response 'reasoning_content' into AIMessage.additional_kwargs and re-attaches it to the outgoing assistant dict (also for ChatPromptValue inputs); with_structured_output binds the schema as a tool but omits tool_choice for reasoner/V4/v5-* models; NormalizedChatOpenAI does not override _get_request_payload.
+  - `tests/test_deepseek_reasoning.py:56-115`
+  - `tests/test_deepseek_reasoning.py:130-179`
+  - `tests/test_deepseek_reasoning.py:232-239`
+- **[llm]** MinimaxChatOpenAI sends reasoning_split=True inside extra_body (never top-level) for M2-prefixed models only; M2.x structured output suppresses tool_choice but binds the schema tool.
+  - `tests/test_minimax.py:28-73`
+- **[llm]** openai_compatible provider: create_llm_client returns OpenAIClient; get_llm raises ValueError 'requires a base_url' without one; produces LocalCompatibleChatOpenAI with placeholder key 'EMPTY' when OPENAI_COMPATIBLE_API_KEY unset, Chat Completions (no Responses API), any model accepted; with_structured_output uses method='function_calling' and tool_choice=None.
+  - `tests/test_openai_compatible_provider.py:19-65`
+  - `tests/test_openai_compatible_provider.py:78-100`
+- **[llm]** Bedrock: factory returns BedrockClient; any model id validates; missing langchain_aws raises ImportError mentioning 'bedrock'; AWS_BEARER_TOKEN_BEDROCK is passed as api_key with AWS_DEFAULT_REGION as region_name, otherwise no api_key kwarg (credential chain).
+  - `tests/test_bedrock_provider.py:17-69`
+- **[llm]** Gemini: GoogleClient forwards thinking_level string (Flash: minimal/low/medium/high; Pro remaps 'minimal'->'low'), never thinking_budget; accepts api_key or legacy google_api_key (unified wins) mapped to google_api_key; max_output_tokens forwarded through construction.
+  - `tests/test_google_thinking_level.py:26-46`
+  - `tests/test_google_api_key.py:13-27`
+  - `tests/test_llm_max_tokens.py:92-99`
+- **[config]** Temperature: when set it reaches openai(gpt-4.1)/anthropic/google/deepseek clients as .temperature; when unset llm.temperature is None; _get_provider_kwargs float-coerces strings and omits None/'' ; TRADINGAGENTS_TEMPERATURE env is stored as string and consumed via float().
+  - `tests/test_temperature_config.py:15-83`
+- **[config]** llm_max_retries and max_tokens: coercers accept ints and numeric strings, reject booleans, negatives/non-positive, non-integers and None with ValueError; _get_provider_kwargs forwards max_retries to all providers and max_tokens as 'max_output_tokens' for google / 'max_tokens' for others; DEFAULT_CONFIG default None; env value stays a string until coerced downstream.
+  - `tests/test_llm_max_retries.py:18-100`
+  - `tests/test_llm_max_tokens.py:20-122`
+  - `tradingagents/graph/trading_graph.py:48-66`
+- **[data]** date_window.in_window(pub_dt, start, end) is the shared look-ahead rule: half-open [start, end+1day) in UTC, naive datetimes assumed UTC, offset-aware converted not truncated; undated items kept only when end >= now-1day (live), excluded in backtests; used by yfinance news, StockTwits, and Reddit.
+  - `tradingagents/dataflows/date_window.py:17-30`
+  - `tests/test_news_lookahead.py:35-71`
+  - `tests/test_social_lookahead.py:38-54`
+- **[data]** yfinance news: flat articles get a tz-aware pub_date from providerPublishTime; get_global_news_yfinance excludes future-dated articles and returns 'No global news found' (no '###' body) when everything is filtered.
+  - `tests/test_news_lookahead.py:23-31`
+  - `tests/test_news_lookahead.py:75-105`
+- **[data]** StockTwits and Reddit fetchers accept start_date/end_date; historical windows exclude recent messages and emit placeholders ('no StockTwits messages' with the window; 'no posts'/'no reddit posts'); no dates means unfiltered live behaviour.
+  - `tests/test_social_lookahead.py:69-121`
+- **[data]** FRED: get_macro_data sets observation_end=curr_date and observation_start=curr_date-look_back days, and pins realtime_start/realtime_end on both 'series' and 'series/observations' requests to min(curr_date, _fred_today()); observation_end still tracks curr_date when the vintage is clamped.
+  - `tests/test_fred.py:139-192`
+- **[data]** FRED formatting: header '## FRED: <title> (<ID>)', 'Units:', 'Frequency: X (SA)', '**Latest:** v (date)', change over full window even when table truncated to MAX_ROWS=40 with 'most recent N'; '.' observations skipped; empty -> 'No observations'; unknown series -> 'not found'; invalid alias phrase -> guidance 'not a known macro alias' without API call; FredNotConfiguredError is a ValueError.
+  - `tests/test_fred.py:51-137`
+  - `tradingagents/dataflows/fred.py:40`
+- **[data]** Vendor router: the configured data_vendors chain is exact (a pinned single vendor never falls back to an unlisted healthy vendor); comma-separated list opts into ordered fallback; 'default' uses all vendors; unknown vendor name raises ValueError; primary exceptions are logged at WARNING on logger 'tradingagents.dataflows.interface'; core category with sole failing vendor raises; optional categories (macro_data, prediction_markets) degrade to a 'DATA_UNAVAILABLE' sentinel naming the category.
+  - `tests/test_vendor_routing.py:58-119`
+  - `tests/test_fred.py:216-231`
+- **[data]** VendorError taxonomy: NoMarketDataError, VendorRateLimitError, VendorNotConfiguredError(ValueError) derive from VendorError; AlphaVantageRateLimitError/AlphaVantageNotConfiguredError/FredNotConfiguredError subclass the generic bases; router skips to the next vendor on rate-limit or not-configured, surfaces the error if sole vendor; NoMarketDataError from all vendors becomes a 'NO_DATA_AVAILABLE' sentinel containing requested symbol, canonical symbol, detail (e.g. 'stale'), and 'Do not estimate'.
+  - `tradingagents/dataflows/errors.py:21-55`
+  - `tests/test_vendor_errors.py:30-101`
+  - `tests/test_no_data_handling.py:51-84`
+  - `tests/test_yfinance_stale_ohlcv_guard.py:92-109`
+- **[data]** load_ohlcv: an empty download raises NoMarketDataError and writes no cache file (second call re-fetches); cache filename '{SYMBOL}-YFin-data-{today-5y}-{today+1d}.csv'; a same-day cache older than OHLCV_CACHE_TTL_SECONDS=900 is refetched (even if today's row exists, since it may be a partial candle); fresh cache and historical dates never refetch; yfinance end is requested as end_date+1 day.
+  - `tests/test_no_data_handling.py:34-46`
+  - `tests/test_ohlcv_cache_freshness.py:33-109`
+  - `tradingagents/dataflows/stockstats_utils.py:26`
+  - `tests/test_date_boundaries.py:16-61`
+- **[data]** OHLCV freshness: _assert_ohlcv_not_stale raises NoMarketDataError with 'stale' detail when the latest row is more than MAX_OHLCV_STALE_DAYS=10 before curr_date (9-day gap OK, empty frame ignored); get_YFin_data_online propagates it.
+  - `tests/test_yfinance_stale_ohlcv_guard.py:39-81`
+  - `tradingagents/dataflows/stockstats_utils.py:20`
+- **[data]** Latest-bar handling (#1201): _normalize_dates strips tz per element to local midnight (mixed DST offsets, +09:00 keeps its day, garbage -> NaT); _clean_dataframe no longer drops NaN closes; _fill_price_gaps drops them; load_ohlcv raises NoMarketDataError 'no closing price' if the latest in-range bar has NaN close but drops older NaN rows and keeps tz-aware cutoff-day bars.
+  - `tests/test_ohlcv_latest_bar.py:21-136`
+- **[data]** Alpha Vantage: requests pass timeout=REQUEST_TIMEOUT (30); 'Information' bodies mentioning rate limit and 'Note' bodies raise AlphaVantageRateLimitError while 'apikey is invalid' raises AlphaVantageNotConfiguredError; fundamentals endpoints (balance sheet/income/cashflow) parse the JSON string and drop annual/quarterly reports with fiscalDateEnding after curr_date, returning a str; no curr_date or non-JSON passes through.
+  - `tests/test_alpha_vantage_hardening.py:33-96`
+  - `tradingagents/dataflows/alpha_vantage_common.py:15`
+- **[data]** Reddit: default fetch is RSS-only (JSON endpoint not called); opt-in JSON path falls back to RSS on 403 or IncompleteRead; RSS 429 retries exactly once honouring Retry-After (including '0' -> sleep(0.0)) or a jittered ~5s (4.0-6.0) wait, gives up cleanly to []; malformed XML and feeds larger than _MAX_FEED_BYTES (5MB) yield []; formatter notes 'via RSS feed' and omits fake score arrows; crypto pairs search by base symbol.
+  - `tests/test_reddit_fallback.py:95-243`
+  - `tradingagents/dataflows/reddit.py:133`
+- **[data]** StockTwits: any transport error yields a string starting '<stocktwits unavailable'; crypto tickers map to '<BASE>.X' (BTC-USD/BTCUSD/BTC-USDT -> BTC.X) and the request hits /symbol/BTC.X.json; equities, BRK-B, GOLD, unknown-base XYZ-USD untouched.
+  - `tests/test_stocktwits_resilience.py:34-77`
+- **[data]** Symbol normalization: uppercases/strips; XAUUSD/XAUUSD+/GOLD->GC=F, XAGUSD->SI=F, USOIL->CL=F, SPX500->^GSPC, NAS100->^NDX, US30->^DJI, 6-letter currency pairs get '=X', crypto forms (BTCUSD, BTC-USDT, BTC-USDC) -> BTC-USD, non-currency 6-letter strings untouched; crypto_base returns base for known crypto forms and None for AAPL/BRK-B/GOLD/XYZ-USD/EURUSD; the same normalization is applied on identity lookup, _fetch_returns, news lookup, and CLI normalize_ticker_symbol.
+  - `tests/test_symbol_utils.py:16-98`
+  - `tests/test_symbol_normalization_paths.py:16-78`
+  - `tests/test_cli_symbol_handling.py:14-62`
+- **[data]** safe_ticker_component accepts AAPL/BRK-B/BRK.A/0700.HK/7203.T/^GSPC/GC=F/XAUUSD+, rejects path separators, whitespace, NUL, empty/non-str, >32 chars, and dot-only values; used by checkpointer._db_path.
+  - `tests/test_safe_ticker_component.py:13-53`
+  - `tradingagents/graph/checkpointer.py:19-25`
+- **[state]** Checkpoint thread_id = sha256(f'{TICKER}:{date}[:{signature}]')[:16]; signature '' equals legacy id; TradingAgentsGraph._run_signature(asset_type) differs on asset mode, analyst selection, max_debate_rounds, max_risk_discuss_rounds; a different date or signature never resumes another run's checkpoint; clear_checkpoint deletes the thread's rows from 'writes' and 'checkpoints' tables.
+  - `tradingagents/graph/checkpointer.py:28-38`
+  - `tradingagents/graph/checkpointer.py:84-98`
+  - `tests/test_checkpoint_resume.py:108-214`
+- **[state]** Checkpoint lifecycle on TradingAgentsGraph: begin_checkpoint(ticker, date, asset_type) returns None and leaves graph untouched when checkpoint_enabled False, else recompiles self.graph with a SqliteSaver and returns the thread id, sets _resuming; checkpoint_input(init) returns init when fresh and None when resuming; end_checkpoint restores _checkpointer_ctx None; clear_checkpoint_on_success removes the checkpoint so the next run starts fresh; resuming with invoke(None) continues from the crashed node.
+  - `tests/test_checkpoint_lifecycle.py:64-155`
+  - `tradingagents/graph/trading_graph.py:431-493`
+- **[wiring]** Routers: ConditionalLogic.should_continue_risk_analysis returns only keys of RISK_ANALYSIS_PATH_MAP for any latest_speaker (including '', renamed, translated) and 'Portfolio Manager' once count >= 3*max_risk_discuss_rounds; should_continue_debate returns only DEBATE_PATH_MAP keys with 'Research Manager' terminal.
+  - `tests/test_risk_router_path_map.py:25-81`
+- **[wiring]** Analyst execution plan: keys map to agent_node/tool_node/clear_node/report_key (news -> 'News Analyst'/'tools_news'/'Msg Clear News'; 'social' -> 'Sentiment Analyst'/'sentiment_report'); unknown keys raise ValueError; the market ToolNode must register get_verified_market_snapshot alongside get_stock_data and get_indicators; wall-time summary format 'Analyst wall time: News 4.00s | Market 2.25s'.
+  - `tests/test_analyst_execution.py:12-90`
+  - `tests/test_market_toolnode.py:14-23`
+- **[behavior]** Report tree: write_report_tree(state, ticker, dir) writes 1_analysts/market.md & news.md, 2_research/manager.md (investment_debate_state.judge_decision), 3_trading/trader.md, 5_portfolio/decision.md (risk_debate_state.judge_decision), and complete_report.md titled 'Trading Analysis Report: <TICKER>'; save_reports defaults to results_dir/reports/<TICKER>_<stamp>/.
+  - `tests/test_reporting.py:12-50`
+- **[behavior]** Rating: RATINGS_5_TIER = Buy/Overweight/Hold/Underweight/Sell; extract_rating NFKC-normalizes, matches 'Rating: X' (bold-tolerant, fullwidth colon OK) then a standalone whole word, returns None if absent; parse_rating defaults to 'Hold'; RATING_REVIEW='REVIEW'; SignalProcessor.process_signal never calls its LLM and returns REVIEW for unparseable text; TradingAgentsGraph.process_signal honours the '5-tier or REVIEW' contract; memory log still uses the silent Hold default.
+  - `tradingagents/agents/utils/rating.py:23-83`
+  - `tests/test_signal_processing.py:28-140`
+  - `tests/test_memory_log.py:179-182`
+- **[llm]** Structured agents: Trader/Research Manager/Portfolio Manager/Sentiment Analyst call llm.with_structured_output(Schema) and render fixed markdown; any failure (NotImplementedError on binding, exception on invoke, or a None result) falls back to plain llm.invoke free text via invoke_structured_or_freetext; optional float fields coerce 'None'/'N/A'/'null'/'-'/''/'TBD' to None while '189.5' parses.
+  - `tests/test_structured_agents.py:72-98`
+  - `tests/test_structured_agents.py:157-171`
+  - `tests/test_structured_agents.py:229-239`
+  - `tests/test_structured_agents.py:420-434`
+  - `tests/test_memory_log.py:769-779`
+- **[prompt]** Trader prompt is a list of {role, content} dicts containing 'Proposed Investment Plan' and, when market_report is non-empty, a 'Technical Market Report:' section in the user message and 'Ground concrete price levels' in the system message; both omitted when market_report is ''; rendered plan also appended as messages[0].content.
+  - `tests/test_structured_agents.py:195-227`
+- **[prompt]** Debate opening: opponent_argument_or_opening('', role) returns text containing 'has not spoken yet' and strips real arguments; bull/bear researcher opening prompts contain the marker; the three risk debators contain it twice when both opponent slots are empty; real arguments pass through verbatim.
+  - `tests/test_debate_opening.py:61-111`
+- **[state]** Memory log entry format: pending tag '[YYYY-MM-DD | TICKER | Rating | pending]' becomes '[date | TICKER | Rating | +4.2% | +2.1% | 5d]' with optional 'resolved:YYYY-MM-DD'; entries hold DECISION: and REFLECTION: blocks separated by TradingMemoryLog._SEPARATOR; store_decision is idempotent per (ticker,date); update is atomic via a trading_memory.tmp rename; memory_log_max_entries prunes oldest resolved only, never pending; config None makes the log a no-op.
+  - `tests/test_memory_log.py:117-165`
+  - `tests/test_memory_log.py:294-351`
+  - `tests/test_memory_log.py:432-464`
+  - `tests/test_memory_pointintime.py:28-33`
+- **[state]** get_past_context(ticker, n_same, n_cross, as_of=None) returns '' when no resolved entries; 'Past analyses of <T>' with full DECISION/REFLECTION for same-ticker and 'Recent cross-ticker lessons' with reflection only; with as_of it excludes lessons whose resolved date is after as_of and excludes legacy entries lacking a resolved date; _memory_as_of(trade_date) returns the date for past dates and None for today/future.
+  - `tests/test_memory_log.py:251-291`
+  - `tests/test_memory_log.py:783-820`
+  - `tests/test_memory_pointintime.py:37-95`
+- **[state]** _fetch_returns(ticker, date, holding_days=5, benchmark) returns (raw, alpha, days, resolution_date) with days==5 and resolution_date = index[5] when >=6 price rows exist for both series; returns (None,None,None,None) for empty, single-row, or fewer rows than the holding window (#1169), so _resolve_pending_entries leaves the entry pending and never calls the reflector; benchmark resolved by exchange suffix map (.T ^N225, .HK ^HSI, .NS ^NSEI, .L ^FTSE, .TO ^GSPTSE, .AX ^AXJO, .BO ^BSESN, .SS 000001.SS, .SZ 399001.SZ, '' SPY) with benchmark_ticker override and SPY fallback for unknown suffixes.
+  - `tests/test_memory_log.py:494-629`
+  - `tests/test_memory_log.py:693-705`
+  - `tests/test_symbol_normalization_paths.py:36-58`
+- **[prompt]** Portfolio Manager prompt includes a 'Lessons from prior decisions and outcomes' section only when past_context is non-empty; renders '**Rating**: X', '**Executive Summary**:', '**Investment Thesis**:', optional '**Price Target**:' and '**Time Horizon**:'; create_portfolio_manager accepts only llm (memory= raises TypeError); FinancialSituationMemory, BM25Okapi and reflect_and_remember are gone; propagate() stores a pending entry after the run.
+  - `tests/test_memory_log.py:729-779`
+  - `tests/test_memory_log.py:846-910`
+- **[prompt]** Instrument identity: resolve_instrument_identity uppercases and normalizes the symbol, reads yfinance info longName/shortName/sector/industry/exchange, skips placeholder values, fails open to {} on exceptions, and is lru-cached; build_instrument_context emits 'Company:', 'Sector / Industry', 'Exchange:', 'Do not substitute a different company' (crypto: 'Name:' + 'crypto asset rather than a company'); create_msg_delete replaces history with RemoveMessages plus a placeholder HumanMessage carrying identity and trade date (never bare 'Continue').
+  - `tests/test_instrument_identity.py:23-166`
+  - `tests/test_symbol_normalization_paths.py:16-33`
+- **[prompt]** i18n: get_language_instruction() returns '' for English and a directive containing the language and 'entire response' otherwise; the 12 report-producing agent modules must textually contain 'get_language_instruction()'.
+  - `tests/test_i18n_coverage.py:19-59`
+- **[prompt]** NO_EXTERNAL_TOOLS = 'Use only the evidence provided in this prompt. Do not call external tools or search the web; if something is missing, say so explicitly.' and must appear in the rendered prompts of Trader, RM, PM, Sentiment Analyst; it has no braces; sentiment prompt must not contain 'tool-call date ranges' while market/news analyst sources must.
+  - `tradingagents/agents/utils/structured.py:36-39`
+  - `tests/test_structured_agent_prompts.py:47-148`
+- **[cli]** CLI ticker validation accepts GC=F, EURUSD=X, ^GSPC, 0700.HK and empty string (defaults to SPY downstream) but rejects 'bad symbol!' and 40-char strings; detect_asset_type classifies BTCUSD/BTC-USDT/ETHUSD as CRYPTO and GC=F/600519.SS as STOCK; crypto mode removes the FUNDAMENTALS analyst; Propagator.create_initial_state carries asset_type and past_context (default '').
+  - `tests/test_cli_symbol_handling.py:31-56`
+  - `tests/test_crypto_asset_mode.py:17-52`
+  - `tests/test_memory_log.py:716-725`
+- **[cli]** OpenRouter CLI: models fetched from requests.get and sorted newest-first by 'created'; dropdown keeps mainstream namespaces (anthropic/, openai/) and drops openrouter/ and niche ones, always adding a 'custom' choice, falling back to all models when none are mainstream; prompt message says 'Quick-Thinking'/'Deep-Thinking'; cancelling select/custom-id prompts raises SystemExit; ask_output_language cancel returns 'English'.
+  - `tests/test_openrouter_model_select.py:17-122`
+- **[cli]** Windows: cli.main._NO_CONSOLE_ERRORS is (NoConsoleScreenBufferError,) on win32 and () elsewhere; run_analysis raising it makes the Typer app exit 1 with 'no Windows console available' and no traceback; other exceptions propagate.
+  - `tests/test_cli_no_console.py:16-57`
+  - `cli/main.py:64-66`
+  - `cli/main.py:1324`
+- **[data]** Verified market snapshot: build_verified_market_snapshot(symbol, curr_date, look_back_days) excludes rows after curr_date, uses the previous trading day for weekends, includes indicator columns like boll_lb, caps the closes table at 30 rows, and raises ValueError on empty data or no rows on/before the date; exposed as tool get_verified_market_snapshot.
+  - `tests/test_market_data_validator.py:26-76`
+- **[data]** Polymarket: closed markets and past endDate excluded, ranked by volumeNum, limit applied; lines render 'Yes 76%', '$5,000,000 volume', 'resolves 2030-12-31', '1-week -4.5pp' (omitted when null); no matches -> 'No open prediction markets'; RequestException -> 'unavailable' text including the query.
+  - `tests/test_polymarket.py:50-102`
+
+### Gotchas (28)
+
+- Version drift: HEAD is the 'v0.4.1' merge (git 9dee508, describe v0.4.0-5-g9dee508) but pyproject.toml:7 says version = "0.4.0" and CHANGELOG.md:9 tops out at 0.4.0; four v0.4.1 commits (FRED vintage clamp, Reddit Retry-After:0/jitter, bounded RSS read, manager Hold-under-ambiguity #1196) are undocumented in CHANGELOG and the README 'News' (README.md:33).
+- CHANGELOG compare links are only defined for 0.1.0-0.2.4 (CHANGELOG.md:493-499); 0.2.5, 0.3.0, 0.3.1, 0.4.0 headings have no link definitions.
+- conftest placeholder-key fixture uses `os.environ.get(var) or 'placeholder'`, so a blank key in a copied .env is silently replaced — tests can never detect an empty-key misconfiguration (tests/conftest.py:37).
+- set_config merges and never clears keys; conftest hard-replaces the global (tests/conftest.py:40-56) and several test files ALSO reset it in setUp/tearDown (tests/test_vendor_routing.py:21-24, test_fred.py:197-201) — routing tests are order-sensitive without that.
+- test_no_data_handling writes a real `_tmp_cache` directory under tests/ (os.path.dirname(__file__)) instead of tmp_path and rmdir's it in tearDown; a crash mid-test leaves litter in the repo (tests/test_no_data_handling.py:25-32).
+- Multiple tests importlib.reload() modules (default_config, cli.utils, cli.main, openai_client), which changes class identities; test_openai_compatible_provider asserts by class NAME for this reason (tests/test_openai_compatible_provider.py:14-15) and test_ollama_base_url has a module-scoped fixture to resync cli.main after reload (tests/test_ollama_base_url.py:10-24).
+- Many tests build TradingAgentsGraph via object.__new__ and call methods unbound (e.g. _create_tool_nodes(None), save_reports(None, ...), _fetch_returns(None, ...)) — these methods are implicitly contracted to not depend on instance state beyond self.config (tests/test_market_toolnode.py:16, test_reporting.py:39, test_symbol_normalization_paths.py:51-53).
+- 13 test files carry no @pytest.mark.unit despite --strict-markers and declared markers; only test_deepseek_reasoning has an @pytest.mark.integration test, which self-skips unless DEEPSEEK_API_KEY is real (tests/test_deepseek_reasoning.py:187-196).
+- normalize_symbol maps the equity ticker 'GOLD' (Barrick) to gold futures GC=F (tests/test_symbol_utils.py:29), while _stocktwits_symbol and crypto_base leave GOLD untouched (tests/test_stocktwits_resilience.py:61, test_symbol_utils.py:92) — a real Barrick analysis is silently retargeted on the price/identity/news paths.
+- Futures like GC=F are classified as AssetType.STOCK (tests/test_cli_symbol_handling.py:52), so the fundamentals analyst is still run for commodities.
+- Empty ticker input is considered valid by is_valid_ticker_input and 'defaults to SPY downstream' (tests/test_cli_symbol_handling.py:37).
+- Two different length limits: is_valid_ticker_input rejects 40 chars (tests/test_cli_symbol_handling.py:39) while safe_ticker_component rejects 33 chars (tests/test_safe_ticker_component.py:37-39).
+- Rating parsing is dual-mode: SignalProcessor/graph surface RATING_REVIEW for unparseable output (#1170) but parse_rating (used by the memory log) still silently defaults to 'Hold' (tests/test_signal_processing.py:119-122, tradingagents/agents/utils/rating.py:69-78), so the memory log can record 'Hold' for a REVIEW decision.
+- _memory_as_of compares against local datetime.now(); a run dated today or in the future is treated as live (no PIT filter) (tests/test_memory_pointintime.py:82-95). in_window's undated-item rule also depends on wall-clock now (tradingagents/dataflows/date_window.py:30).
+- Legacy memory entries without a 'resolved:' date are excluded from every as_of (backtest) query — a migration silently drops all pre-0.4.0 lessons from backtests (tests/test_memory_pointintime.py:58-69).
+- _fetch_returns needs >= holding_days+1 rows for BOTH the stock and the benchmark; otherwise the entry stays pending forever until enough bars exist (tests/test_memory_log.py:548-562); delisted tickers therefore never resolve.
+- FRED vintage pin clamps to _fred_today() (FRED's US-Central clock); a local date one day ahead of Chicago previously 400'd and the router silently dropped macro data (tests/test_fred.py:172-192).
+- Alpha Vantage rate-limit vs invalid-key classification is substring matching on the 'Information'/'Note' body text (tests/test_alpha_vantage_hardening.py:41-59); an AV message wording change would misclassify.
+- Reddit RSS 429 handling retries exactly once, then returns [] silently; a headerless 429 waits a jittered 5s (4.0-6.0s) (tests/test_reddit_fallback.py:126-169). Reddit 'score'/'num_comments' are None on the RSS path so the formatter prints no counts.
+- Same-day OHLCV cache refresh is purely TTL-based (900s); a partial intraday candle cannot be distinguished from a final bar by inspection (tests/test_ohlcv_cache_freshness.py:39-43).
+- Stale guard threshold MAX_OHLCV_STALE_DAYS=10 (tradingagents/dataflows/stockstats_utils.py:20) — illiquid or long-holiday markets exceeding 10 calendar days without a bar will be rejected as stale.
+- Several invariants are enforced by grepping source text: 'get_language_instruction()' in 12 agent files (tests/test_i18n_coverage.py:52-59), 'get_news(ticker, start_date, end_date)' in news_analyst (tests/test_news_analyst_prompt.py:22-25), 'tool-call date ranges' in market/news analysts (tests/test_structured_agent_prompts.py:134-140) — refactoring into helpers breaks these tests even if behaviour is preserved.
+- ensure_api_key persists user-pasted secrets to a .env file in the current working directory (via find_dotenv walk) and mutates os.environ (tests/test_api_key_env.py:99-113).
+- Config precedence relies on DEFAULT_CONFIG already reflecting env at import; tests emulate this by patching cli.main.DEFAULT_CONFIG (tests/test_cli_config_precedence.py:39-41) — changing env after import has no effect on the CLI.
+- OpenRouter dropdown filters to 'mainstream' namespaces and drops openrouter/* and niche publishers; models are only reachable via 'custom' (tests/test_openrouter_model_select.py:52-75).
+- The README's Sentiment Analyst is wired under the legacy AnalystType.SOCIAL='social' key with report_key 'sentiment_report' (tests/test_analyst_execution.py:32-41; CHANGELOG.md:209-212).
+- test_ensure_api_key_user_cancels_returns_none tolerates a .env existing or not depending on find_dotenv's walk (tests/test_api_key_env.py:127-131) — behaviour depends on the filesystem above tmp_path.
+- test_checkpoint_lifecycle and test_checkpoint_resume use module-level mutable `_should_crash` globals; running tests in parallel within a module could interfere (tests/test_checkpoint_lifecycle.py:21, test_checkpoint_resume.py:18).

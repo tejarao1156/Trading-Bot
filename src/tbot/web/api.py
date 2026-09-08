@@ -1,0 +1,892 @@
+"""Read-only HTTP API for the command centre.
+
+Read-only on purpose. The dashboard observes; it cannot place, cancel or modify
+anything. A trading system whose interface can act on it has two ways to trade,
+and only one of them goes through the risk engine.
+
+The API is also a separate process from the bot. If it dies the bot is
+unaffected, and if the bot dies the API reports exactly that rather than serving
+its last known state as though it were current.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from tbot.agents.panel import DIRECTIONAL_PRIOR  # noqa: F401  (re-exported for tests)
+from tbot.compute.confidence import BANDS, assess_data, explain
+from tbot.compute.contracts import forward_table, week_table
+from tbot.compute.decision import ACT_THRESHOLD, rank_contracts
+from tbot.compute.flow import compute_flow
+from tbot.compute.gex import compute_gex, gamma_profile, zero_gamma_level
+from tbot.compute.polarity import direction_for_cluster
+from tbot.compute.timeto import market_date
+from tbot.data.chain import ChainSnapshot
+from tbot.data.events import (
+    Timing,
+    classify_timing,
+    is_in_event_window,
+    upcoming_events,
+)
+from tbot.data.news import NewsCluster, score_cluster
+from tbot.engine import CycleResult
+from tbot.market_calendar import ET, session_for
+from tbot.ops.health import SourceRegistry
+from tbot.risk.portfolio import Portfolio
+
+__all__ = ["DashboardState", "create_app"]
+
+_STATIC = Path(__file__).parent / "static"
+_STALE_AFTER_S = 180.0
+
+
+@dataclass
+class DashboardState:
+    """What the API is allowed to see. Written by the bot, read by the API."""
+
+    config: dict = field(default_factory=dict)
+    portfolio: Portfolio | None = None
+    registry: SourceRegistry | None = None
+    snapshot: ChainSnapshot | None = None
+    cycles: list[CycleResult] = field(default_factory=list)
+    marks: dict[str, float] = field(default_factory=dict)
+    clusters: list[NewsCluster] = field(default_factory=list)
+    calibration: object | None = None
+    precedent: object | None = None
+    regime: object | None = None
+    regime_reader: object | None = None
+    chain_router: object | None = None
+    last_heartbeat: dt.datetime | None = None
+    router_status: dict = field(default_factory=dict)
+    restarts: list = field(default_factory=list)
+    watchdog: object | None = None
+    learning: dict = field(default_factory=dict)
+    daily_closes: list = field(default_factory=list)
+    trigger_outcomes: dict = field(default_factory=dict)
+    gamma: object | None = None
+    vols: dict = field(default_factory=dict)
+
+    def record_cycle(self, result: CycleResult, *, keep: int = 200) -> None:
+        self.cycles.append(result)
+        del self.cycles[:-keep]
+        self.last_heartbeat = dt.datetime.now(dt.UTC)
+
+    @property
+    def is_live(self) -> bool:
+        """Whether the bot is actually running.
+
+        A dashboard that looks fine while the bot is dead is worse than one that
+        is obviously broken.
+        """
+        if self.last_heartbeat is None:
+            return False
+        age = (dt.datetime.now(dt.UTC) - self.last_heartbeat).total_seconds()
+        return age < _STALE_AFTER_S
+
+    @property
+    def run_state(self) -> str:
+        """``starting`` | ``live`` | ``stale``.
+
+        "Not running" was shown whenever the heartbeat was missing, which
+        includes the ordinary case of a process that has started and not yet
+        finished its first cycle — and the first cycle is the slow one, since
+        every feed is fetched cold. Reporting a healthy startup as a dead bot
+        trains the operator to ignore the indicator, which defeats it.
+
+        A stale heartbeat is still reported as stale. The distinction is only
+        between "has not started yet" and "has stopped".
+        """
+        if self.last_heartbeat is None:
+            wd = self.watchdog
+            if wd is not None and getattr(wd, "beats", 0) == 0:
+                return "starting"
+            return "stale"
+        return "live" if self.is_live else "stale"
+
+
+def _age(ts: dt.datetime | None) -> float | None:
+    if ts is None:
+        return None
+    return (dt.datetime.now(dt.UTC) - ts).total_seconds()
+
+
+def _precedent_json(state: DashboardState, event_class: str) -> dict | None:
+    """What happened last time news of this class arrived."""
+    book = state.precedent
+    if book is None:
+        return None
+    p = book.lookup(event_class)
+    if p is None:
+        return None
+    return {
+        "event_class": p.event_class, "sample": p.sample,
+        "observed_sample": p.observed_sample, "median_move": p.median_move,
+        "up_rate": p.up_rate, "direction": p.direction,
+        "sufficient": p.sufficient, "trustworthy": p.trustworthy,
+        "horizon_minutes": p.horizon_minutes, "describe": p.describe(),
+    }
+
+
+def create_app(state: DashboardState) -> FastAPI:
+    app = FastAPI(title="Trading-Bot command centre", docs_url="/api/docs")
+
+    @app.get("/api/status")
+    def status() -> dict[str, Any]:
+        now = dt.datetime.now(dt.UTC)
+        session = session_for(now.astimezone(ET).date())
+        last = state.cycles[-1] if state.cycles else None
+        return {
+            "live": state.is_live,
+            "heartbeat_age_s": _age(state.last_heartbeat),
+            "run_state": state.run_state,
+            "level": str(last.level) if last else None,
+            "market_open": bool(last.market_open) if last else False,
+            "session": (
+                {
+                    "open": session.open.isoformat(),
+                    "close": session.close.isoformat(),
+                    "early_close": session.is_early_close,
+                }
+                if session else None
+            ),
+            "dry_run": state.config.get("dry_run", True),
+            "capital": state.config.get("capital"),
+            "symbol": state.config.get("symbol"),
+            "cycles": len(state.cycles),
+        }
+
+    @app.get("/api/account")
+    def account() -> dict[str, Any]:
+        pf = state.portfolio
+        if pf is None:
+            return {"available": False}
+        today = market_date(dt.datetime.now(dt.UTC))
+        budget = float(state.config.get("capital", 0)) * float(
+            state.config.get("daily_friction_budget_fraction", 0)
+        )
+        return {
+            "available": True,
+            "cash": pf.cash,
+            "equity": pf.equity(state.marks),
+            "realised_pnl": pf.realised_pnl,
+            "fees_paid": pf.fees_paid,
+            "friction_today": pf.friction_spent(today),
+            "friction_budget": budget,
+            "open_positions": len(pf.open_positions),
+            "unpriceable": pf.unpriceable(state.marks),
+        }
+
+    @app.get("/api/positions")
+    def positions() -> list[dict[str, Any]]:
+        """Open positions, with the price paid and the price planned.
+
+        The exit target is derived, not chosen: it must clear ten times the
+        round-trip friction, and it is raised further when precedent says this
+        kind of news has historically moved the stock more than that.
+        """
+        pf = state.portfolio
+        if pf is None:
+            return []
+        snap = state.snapshot
+        by_symbol = {q.occ_symbol: q for q in snap.quotes} if snap else {}
+
+        out = []
+        for pos in pf.open_positions:
+            mark = state.marks.get(pos.occ_symbol)
+            quote = by_symbol.get(pos.occ_symbol)
+            friction = quote.round_trip_friction() if quote else None
+            multiple = float(state.config.get("target_friction_multiple", 10))
+
+            target_gain = friction * multiple if friction else None
+            basis = "ten times measured round-trip friction"
+            book = state.precedent
+            if book is not None and quote is not None:
+                # If history says this class moves more than the friction floor
+                # demands, aim for the historical move instead.
+                best = max(
+                    (p for p in book.all() if p.trustworthy),
+                    key=lambda p: abs(p.median_move), default=None,
+                )
+                if best is not None and snap is not None:
+                    implied = abs(best.median_move) * snap.spot * abs(quote.delta) * 100
+                    if target_gain is None or implied > target_gain:
+                        target_gain = implied
+                        basis = (
+                            f"historical median move for {best.event_class} "
+                            f"({best.median_move:+.1%} over {best.horizon_minutes}m)"
+                        )
+
+            target_price = (
+                pos.avg_cost + target_gain / 100.0 / max(abs(pos.quantity), 1)
+                if target_gain else None
+            )
+            progress = None
+            if target_price and mark is not None and target_price > pos.avg_cost:
+                progress = max(0.0, min(1.0,
+                    (mark - pos.avg_cost) / (target_price - pos.avg_cost)))
+
+            out.append({
+                "symbol": pos.occ_symbol,
+                "quantity": pos.quantity,
+                "bought_at": pos.avg_cost,
+                "avg_cost": pos.avg_cost,
+                "cost_basis": pos.cost_basis(),
+                "mark": mark,
+                "unrealised": pos.unrealised(mark),
+                "opened_at": pos.opened_at.isoformat() if pos.opened_at else None,
+                "sold_at": None,
+                "target_price": round(target_price, 2) if target_price else None,
+                "target_gain": round(target_gain, 2) if target_gain else None,
+                "target_basis": basis if target_gain else "no quote to derive one",
+                "progress": round(progress, 3) if progress is not None else None,
+                "friction": round(friction, 2) if friction else None,
+            })
+        return out
+
+    @app.get("/api/closed")
+    def closed(limit: int = 20) -> list[dict[str, Any]]:
+        """Closed round trips: what was paid, what it sold for, what was made."""
+        pf = state.portfolio
+        if pf is None:
+            return []
+        rows = [
+            {
+                "symbol": p.occ_symbol,
+                "bought_at": None,
+                "sold_at": None,
+                "realised": p.realised,
+                "fees": p.fees_paid,
+                "opened_at": p.opened_at.isoformat() if p.opened_at else None,
+                "closed_at": p.closed_at.isoformat() if p.closed_at else None,
+            }
+            for p in pf.positions.values() if not p.is_open and p.closed_at
+        ]
+        rows.sort(key=lambda r: r["closed_at"] or "", reverse=True)
+        return rows[:limit]
+
+    @app.get("/api/health")
+    def health() -> list[dict[str, Any]]:
+        """Every source, with the age of its content. Stale is always visible."""
+        if state.registry is None:
+            return []
+        now = dt.datetime.now(dt.UTC)
+        return [
+            {
+                "source": name,
+                "status": str(h.status(now)),
+                "critical": h.critical,
+                "sparse": h.sparse,
+                "staleness_s": h.staleness_s(now),
+                "expected_gap_s": h.expected_gap_s,
+                "consecutive_failures": h.consecutive_failures,
+                "detail": h.detail,
+            }
+            for name, h in sorted(state.registry.sources.items())
+        ]
+
+    @app.get("/api/market")
+    def market() -> dict[str, Any]:
+        snap = state.snapshot
+        if snap is None:
+            return {"available": False}
+        asof = market_date(snap.snapshot_ts)
+        g = compute_gex(snap)
+        flip = zero_gamma_level(gamma_profile(snap, asof, points=15))
+        f = compute_flow(snap, asof, max_dte=7)
+        return {
+            "available": True,
+            "source": snap.source,
+            "spot": snap.spot,
+            "snapshot_ts": snap.snapshot_ts.isoformat(),
+            "data_age_s": snap.data_age_s,
+            "age_is_measured": snap.age_is_measured,
+            "assumed_delay_s": snap.assumed_delay_s,
+            "stale": snap.data_age_s > float(
+                state.config.get("max_chain_staleness_s", 1200)),
+            "contracts": len(snap.quotes),
+            "gex": {
+                "net": g.total, "call": g.call_total, "put": g.put_total,
+                "call_wall": g.call_wall, "put_wall": g.put_wall,
+                "flip": flip, "coverage": g.coverage,
+                "by_strike": [
+                    {"strike": s.strike, "call": s.call_gex, "put": s.put_gex,
+                     "net": s.net}
+                    for s in g.by_strike
+                    if abs(s.strike - snap.spot) / snap.spot <= 0.08
+                ],
+            },
+            "flow": {
+                "call_volume": f.call_volume, "put_volume": f.put_volume,
+                "put_call_ratio": f.put_call_volume_ratio,
+                "call_premium_share": f.call_premium_share,
+                "total_premium": f.total_premium,
+                "top": [
+                    {"strike": r.quote.strike, "right": r.quote.right,
+                     "volume": r.quote.volume, "open_interest": r.quote.open_interest,
+                     "vol_oi": r.vol_oi, "premium": r.premium, "unusual": r.unusual}
+                    for r in f.top_by_premium(12)
+                ],
+            },
+        }
+
+    @app.get("/api/news")
+    def news(limit: int = 12, max_age_h: float = 24.0) -> dict[str, Any]:
+        """Breaking news, split into scheduled and unscheduled.
+
+        The split matters because the two demand opposite trades. Scheduled news
+        has its uncertainty already priced, which is why the front expiry can
+        carry a volatility premium of thirty points. Unscheduled news is where
+        the reaction has not happened yet.
+        """
+        now = dt.datetime.now(dt.UTC)
+        last = state.cycles[-1] if state.cycles else None
+        # The news panel shows the *unclipped* score. A halted bot has a zero
+        # confidence ceiling, which is right for trading and useless for
+        # reading: it made every headline display as 0%. The ceiling is
+        # reported separately so the reason is visible.
+        ceiling = last.level.confidence_ceiling if last else 1.0
+        accuracy = (
+            assess_data(state.snapshot) if state.snapshot is not None else None
+        )
+        window = is_in_event_window(now)
+
+        # Feeds return large archives: measured median item age across eight
+        # live sources was 10 days. Showing that as "breaking news" is worse
+        # than showing nothing, so anything older than the window is excluded
+        # and the count of what was filtered is reported instead.
+        cutoff = now - dt.timedelta(hours=max_age_h)
+        fresh = [c for c in state.clusters
+                 if c.first_seen is not None and c.first_seen >= cutoff]
+
+        rows = []
+        for cluster in fresh:
+            score = score_cluster(cluster, now, ceiling=1.0)
+            capped = min(score.confidence, ceiling)
+            timing = classify_timing(cluster, now=now)
+            # Direction from the deterministic prior for the event class. A
+            # hardcoded "unclear" blocked every reading regardless of evidence.
+            # Resolved exactly as the engine does. Reading DIRECTIONAL_PRIOR
+            # directly made the dashboard disagree with the decision it was
+            # supposed to be showing: the prior maps 6 of 14 event classes and
+            # none to UP, so every bullish story rendered as "unclear" and
+            # permanently blocked here while the engine traded it.
+            prior = direction_for_cluster(cluster)
+            reading = explain(
+                score.confidence,
+                direction=prior,
+                timing=timing,
+                components=score.components,
+                sources=sorted(cluster.origins),
+                data=accuracy,
+                in_event_window=window.name if window else None,
+            )
+            first = cluster.first_seen
+            rows.append({
+                "cluster_id": cluster.cluster_id,
+                "headline": cluster.items[0].title if cluster.items else "",
+                "extra_headlines": [i.title for i in cluster.items[1:4]],
+                "event_class": str(cluster.event_class),
+                "timing": str(timing),
+                "sources": sorted(cluster.origins),
+                "source_count": len(cluster.origins),
+                "first_seen": first.isoformat() if first else None,
+                "age_s": (now - first).total_seconds() if first else None,
+                "direction": prior,
+                "is_social_only": cluster.is_social_only,
+                "history": _precedent_json(state, str(cluster.event_class)),
+                "confidence": reading.confidence,
+                "confidence_after_ceiling": round(capped, 3),
+                "band": str(reading.band),
+                "action": str(reading.action),
+                "meaning": reading.meaning,
+                "reasons": reading.reasons,
+                "blockers": reading.blockers,
+                "components": score.components,
+            })
+        # Social chatter is separated rather than mixed in. StockTwits alone
+        # produced most of the recent volume in live testing, and at a 0.20
+        # reliability prior it can never clear an action threshold, so letting
+        # it fill the breaking-news panel hides the journalism underneath.
+        social = [r for r in rows if r["is_social_only"]]
+        reported = [r for r in rows if not r["is_social_only"]]
+        reported.sort(key=lambda r: (-r["confidence"], r["age_s"] or 0))
+        social.sort(key=lambda r: r["age_s"] or 0)
+
+        return {
+            "scheduled": [r for r in reported if r["timing"] == Timing.SCHEDULED][:limit],
+            "unscheduled": [r for r in reported if r["timing"] == Timing.UNSCHEDULED][:limit],
+            "unknown": [r for r in reported if r["timing"] == Timing.UNKNOWN][:limit],
+            "social": social[:6],
+            "social_count": len(social),
+            "window_hours": max_age_h,
+            "confidence_ceiling": ceiling,
+            "fresh_clusters": len(fresh),
+            "total_clusters": len(state.clusters),
+            "filtered_as_old": len(state.clusters) - len(fresh),
+            "event_window": (
+                {"name": window.name, "when": window.when.isoformat(),
+                 "kind": window.kind} if window else None
+            ),
+            "upcoming": [
+                {"name": e.name, "when": e.when.isoformat(), "kind": e.kind,
+                 "days": round((e.when - now).total_seconds() / 86400, 1)}
+                for e in upcoming_events(now, days=120)
+            ],
+        }
+
+    @app.get("/api/contracts")
+    def contracts() -> dict[str, Any]:
+        """The compact per-contract view: this week, and the forward months."""
+        snap = state.snapshot
+        if snap is None:
+            return {"available": False}
+        asof = market_date(snap.snapshot_ts)
+        week = week_table(snap, asof)
+        forward = forward_table(snap, asof)
+        return {
+            "available": True,
+            "spot": snap.spot,
+            "asof": asof.isoformat(),
+            "week": [
+                {"symbol": r.occ_symbol, "strike": r.strike, "right": r.right,
+                 "expiry": r.expiry.isoformat(), "dte": r.dte,
+                 "premium": r.premium, "cost": r.cost,
+                 "volume": r.volume, "open_interest": r.open_interest,
+                 "vol_oi": r.vol_oi, "gex": r.gex, "delta": r.delta,
+                 "iv": r.iv, "friction": r.friction,
+                 "unusual": r.unusual, "bias": r.bias}
+                for r in week
+            ],
+            "forward_contracts": [
+                {"expiry": q.expiry.isoformat(),
+                 "dte": (q.expiry - asof).days,
+                 "strike": q.strike, "right": q.right,
+                 "premium": q.mid or q.last, "cost": (q.mid or q.last) * 100,
+                 "volume": q.volume, "open_interest": q.open_interest,
+                 "vol_oi": (q.volume / q.open_interest) if q.open_interest > 0 else None,
+                 "iv": q.iv, "delta": q.delta}
+                for q in sorted(
+                    (x for x in snap.quotes
+                     if 0 <= (x.expiry - asof).days <= 65
+                     and x.volume > 0 and x.mid is not None
+                     and abs(x.strike - snap.spot) / snap.spot <= 0.12),
+                    key=lambda x: (x.expiry, -(x.volume * (x.mid or 0))),
+                )[:120]
+            ],
+            "forward": [
+                {"expiry": e.expiry.isoformat(), "dte": e.dte,
+                 "call_oi": e.call_oi, "put_oi": e.put_oi,
+                 "call_volume": e.call_volume, "put_volume": e.put_volume,
+                 "put_call_volume": e.put_call_volume,
+                 "net_gex": e.net_gex, "atm_iv": e.atm_iv, "lean": e.lean}
+                for e in forward
+            ],
+        }
+
+    @app.get("/api/signals")
+    def signals(limit: int = 10) -> dict[str, Any]:
+        """Per-contract confidence: news, flow, precedent and data combined.
+
+        A product rather than an average, so any weak factor holds the whole
+        score down. Strong news on an untraded contract is not a trade, and
+        perfect flow on stale data is not a trade either.
+        """
+        snap = state.snapshot
+        if snap is None or not state.clusters:
+            return {"available": False, "threshold": ACT_THRESHOLD}
+        now = dt.datetime.now(dt.UTC)
+        asof = market_date(snap.snapshot_ts)
+        accuracy = assess_data(snap)
+        rows = week_table(snap, asof)
+        window = is_in_event_window(now)
+
+        best: list[dict[str, Any]] = []
+        for cluster in state.clusters:
+            score = score_cluster(cluster, now, ceiling=1.0)
+            if score.confidence < 0.40:
+                continue
+            # Resolved exactly as the engine does. Reading DIRECTIONAL_PRIOR
+            # directly made the dashboard disagree with the decision it was
+            # supposed to be showing: the prior maps 6 of 14 event classes and
+            # none to UP, so every bullish story rendered as "unclear" and
+            # permanently blocked here while the engine traded it.
+            prior = direction_for_cluster(cluster)
+            reading = explain(
+                score.confidence, direction=prior,
+                timing=classify_timing(cluster, now=now),
+                components=score.components, sources=sorted(cluster.origins),
+                data=accuracy, in_event_window=window.name if window else None,
+            )
+            book = state.precedent
+            prec = book.lookup(str(cluster.event_class)) if book else None
+            for sig in rank_contracts(rows, reading, precedent=prec,
+                                      regime=state.regime, data=accuracy)[:3]:
+                best.append({
+                    "symbol": sig.row.occ_symbol, "strike": sig.row.strike,
+                    "right": sig.row.right, "expiry": sig.row.expiry.isoformat(),
+                    "dte": sig.row.dte, "cost": sig.row.cost,
+                    "direction": sig.direction, "confidence": sig.confidence,
+                    "news_factor": sig.news_factor, "flow_factor": sig.flow_factor,
+                    "precedent_factor": sig.precedent_factor,
+                    "regime_factor": sig.regime_factor,
+                    "data_factor": sig.data_factor,
+                    "action": sig.action, "quantity": sig.quantity,
+                    "reasons": sig.reasons, "blockers": sig.blockers,
+                    "headline": cluster.items[0].title if cluster.items else "",
+                    "event_class": str(cluster.event_class),
+                })
+        best.sort(key=lambda r: -r["confidence"])
+        actionable = [r for r in best if r["action"] in ("buy", "sell")]
+        return {
+            "available": True,
+            "threshold": ACT_THRESHOLD,
+            "data_accuracy": accuracy.score,
+            "signals": best[:limit],
+            "actionable": len(actionable),
+            "note": (
+                "" if actionable else
+                f"nothing reaches {ACT_THRESHOLD:.0%}. "
+                f"Data accuracy {accuracy.score:.0%} caps every score."
+            ),
+        }
+
+    @app.get("/api/watchlist", response_model=None)
+    def watchlist() -> dict:
+        """Potential buys: what the bot would trade, and what is stopping it.
+
+        Read-only, like everything else here. It proposes nothing and places
+        nothing; the risk engine remains the only route to an order.
+        """
+        import functools
+
+        from tbot.compute.confidence import assess_data, explain
+        from tbot.compute.contracts import week_table
+        from tbot.compute.decision import rank_contracts
+        from tbot.compute.gex import walls_for_expiry
+        from tbot.compute.timeto import market_date, years_to_expiry
+        from tbot.compute.volatility import assess_volatility
+        from tbot.compute.watchlist import build_two_sided_watchlist
+
+        snap = state.snapshot
+        if snap is None:
+            return {"available": False, "note": "no chain snapshot yet"}
+        asof = market_date(snap.snapshot_ts)
+        acc = assess_data(snap)
+        cfg = state.config
+        cap = min(cfg.get("capital", 5000) * cfg.get("max_position_fraction", 0.25),
+                  cfg.get("max_cost_per_contract", 150))
+        rows = [r for r in week_table(snap, asof, max_dte=45, limit=400,
+                                      near_spot=0.25) if r.cost <= cap]
+        if not rows:
+            return {"available": False, "note": f"nothing at or under ${cap:.0f}"}
+
+        # The live news reading, applied to both directions. A call and a put
+        # are opposite trades, so each is scored under the reading it pays off
+        # on rather than under one direction the caller happened to assume.
+        best = 0.0
+        for c in state.clusters:
+            try:
+                best = max(best, score_cluster(c, dt.datetime.now(dt.UTC),
+                                               ceiling=1.0).confidence)
+            except Exception:
+                continue
+        mk = lambda d: explain(  # noqa: E731
+            best, direction=d, timing="unscheduled", components={},
+            sources=["live"], data=acc)
+        regime = state.regime
+        rank = functools.partial(
+            lambda rs, rd: rank_contracts(rs, rd, regime=regime, data=acc,
+                                          show_threshold=0.0))
+        watches = build_two_sided_watchlist(
+            rows, reading_up=mk("up"), reading_down=mk("down"), spot=snap.spot,
+            rank_fn=rank,
+            walls={e: walls_for_expiry(snap, e) for e in {r.expiry for r in rows}},
+            vols=assess_volatility(snap, asof, daily_closes=state.daily_closes),
+            regime_direction=regime.direction if regime else "unclear",
+            years_to={r.occ_symbol: years_to_expiry(snap.snapshot_ts, r.expiry)
+                      for r in rows},
+            thetas={q.occ_symbol: q.theta for q in snap.quotes if q.theta},
+            outcomes=state.trigger_outcomes,
+            limit=20,
+        )
+        return {
+            "available": True,
+            "spot": snap.spot,
+            "news_now": round(best, 3),
+            "watches": [
+                {
+                    "contract": w.row.occ_symbol,
+                    "strike": w.row.strike, "right": w.row.right,
+                    "dte": w.row.dte, "cost": round(w.row.cost, 2),
+                    "direction": w.direction,
+                    "trigger": str(w.trigger), "needs": w.detail,
+                    "confidence_if_triggered": round(w.confidence_if_triggered, 3),
+                    "target": w.wall,
+                    "target_move": w.move_required,
+                    "probability": w.probability,
+                    "decay_per_day": w.decay_per_day,
+                    "decay_fraction": w.decay_fraction,
+                    "days_to_half": w.days_to_half,
+                    "decay_note": w.decay_note,
+                    "decay_warning": w.decay_beats_the_wait,
+                    "validated": w.is_validated,
+                    "sample": w.sample,
+                    "hit_rate": w.hit_rate,
+                    "vol_note": w.vol_note,
+                }
+                for w in watches
+            ],
+        }
+
+    @app.get("/api/resilience", response_model=None)
+    def resilience() -> dict:
+        """Whether the bot is up, and what it has had to survive.
+
+        A dashboard that only shows green when things are fine is not much use.
+        This shows the recoveries, because a bot that restarted nine times
+        overnight is telling you something even though it is running now.
+        """
+        wd = state.watchdog
+        return {
+            "running": state.is_live,
+            "last_heartbeat": (state.last_heartbeat.isoformat()
+                               if state.last_heartbeat else None),
+            "idle_s": round(wd.idle_s, 1) if wd else None,
+            "beats": wd.beats if wd else None,
+            "stalled": wd.expired() if wd else False,
+            "restarts": len(state.restarts),
+            "recent": [
+                {"at": r.at.isoformat(), "attempt": r.attempt,
+                 "reason": r.reason, "backoff_s": round(r.backoff_s, 1)}
+                for r in state.restarts[-10:]
+            ],
+        }
+
+    @app.get("/api/blockers")
+    def blockers() -> dict[str, Any]:
+        """Why the bot is not trading, factor by factor.
+
+        The score is a product, so one weak factor stops everything. This names
+        which one, because a bot that silently never trades looks identical to a
+        bot that is being patient.
+        """
+        now = dt.datetime.now(dt.UTC)
+        snap = state.snapshot
+        last = state.cycles[-1] if state.cycles else None
+        accuracy = assess_data(snap) if snap is not None else None
+
+        best_news = 0.0
+        best_headline = ""
+        best_sources = 0
+        for cluster in state.clusters:
+            sc = score_cluster(cluster, now, ceiling=1.0)
+            if sc.confidence > best_news:
+                best_news = sc.confidence
+                best_headline = cluster.items[0].title if cluster.items else ""
+                best_sources = len(cluster.origins)
+
+        regime_factor = 1.0
+        regime_why = "no chart read"
+        if state.regime is not None:
+            regime_factor, regime_why = state.regime.factor("up")
+
+        data_factor = accuracy.score if accuracy else 0.0
+        flow_factor = 0.95
+        product = best_news * flow_factor * regime_factor * data_factor
+        ceiling = 1.0 * flow_factor * regime_factor * data_factor
+
+        factors = [
+            {"name": "news", "value": round(best_news, 3),
+             "why": (f"best of {len(state.clusters)} clusters, {best_sources} "
+                     f"source(s): {best_headline[:60]}"
+                     if best_headline else "no Tesla-relevant clusters"),
+             "fix": ("needs a second independent outlet on one story"
+                     if best_sources < 2 else "")},
+            {"name": "flow", "value": flow_factor, "why": "volume against open interest", "fix": ""},
+            {"name": "chart", "value": round(regime_factor, 3), "why": regime_why, "fix": ""},
+            {"name": "data", "value": round(data_factor, 3),
+             "why": (f"{state.chain_router.last.summary()}"
+                     if state.chain_router is not None
+                     and getattr(state.chain_router, "last", None) else "no chain"),
+             "fix": ("a source with a published timestamp and two-sided quotes"
+                     if data_factor < 0.70 else "")},
+        ]
+        binding = min(factors, key=lambda f: f["value"])
+        return {
+            "market_open": bool(last.market_open) if last else False,
+            "run_state": state.run_state,
+            "level": str(last.level) if last else None,
+            "threshold": ACT_THRESHOLD,
+            "current_best": round(product, 3),
+            "ceiling_with_perfect_news": round(ceiling, 3),
+            "reachable": ceiling >= ACT_THRESHOLD,
+            "factors": factors,
+            "binding_factor": binding["name"],
+            "verdict": (
+                "reachable: waiting for a strong enough story"
+                if ceiling >= ACT_THRESHOLD else
+                f"NOT reachable: even perfect news gives {ceiling:.0%}. "
+                f"The {binding['name']} factor is the constraint."
+            ),
+            "chain_attempts": [
+                a.describe() for a in
+                (state.chain_router.last.attempts
+                 if state.chain_router is not None
+                 and getattr(state.chain_router, "last", None) else [])
+            ],
+        }
+
+    @app.get("/api/regime")
+    def regime() -> dict[str, Any]:
+        """What the 5-minute chart says. A filter on news, never a signal alone.
+
+        Intraday technical rules do not survive data-snooping correction once
+        costs are included, so the chart adjusts a directional view rather than
+        producing one.
+        """
+        r = state.regime
+        if r is None:
+            return {"available": False,
+                    "note": "no chart read yet; needs 250 five-minute bars to converge"}
+        up_factor, up_why = r.factor("up")
+        down_factor, down_why = r.factor("down")
+        return {
+            "available": True,
+            "momentum": str(r.momentum),
+            "extension": str(r.extension),
+            "rsi": r.rsi,
+            "macd": r.macd_line,
+            "macd_signal": r.macd_signal,
+            "macd_histogram": r.macd_histogram,
+            "just_crossed": r.just_crossed,
+            "bars_used": r.bars_used,
+            "describe": r.describe(),
+            "effect": {"up": {"factor": up_factor, "why": up_why},
+                       "down": {"factor": down_factor, "why": down_why}},
+            "note": "a filter on news, never an entry on its own",
+        }
+
+    @app.get("/api/precedent")
+    def precedent() -> dict[str, Any]:
+        """How each news class has moved the stock before."""
+        book = state.precedent
+        if book is None:
+            return {"available": False,
+                    "note": "no precedent recorded yet; the bot has seen no outcomes"}
+        return {
+            "available": True,
+            "summary": book.summary(),
+            "classes": [
+                {"event_class": p.event_class, "sample": p.sample,
+                 "observed_sample": p.observed_sample,
+                 "median_move": p.median_move, "up_rate": p.up_rate,
+                 "direction": p.direction, "sufficient": p.sufficient,
+                 "trustworthy": p.trustworthy, "describe": p.describe()}
+                for p in book.all()
+            ],
+        }
+
+    @app.get("/api/confidence")
+    def confidence() -> dict[str, Any]:
+        """What the confidence rate means, and how good the data behind it is."""
+        accuracy = assess_data(state.snapshot) if state.snapshot is not None else None
+        cal = state.calibration
+        learned = getattr(cal, "band_floors", {}) if cal else {}
+        return {
+            "bands": [
+                {"band": str(s.band), "floor": learned.get(str(s.band), s.floor),
+                 "prior_floor": s.floor,
+                 "learned": str(s.band) in learned,
+                 "action": str(s.action), "size_multiplier": s.size_multiplier,
+                 "delta_min": s.delta_min, "delta_max": s.delta_max,
+                 "meaning": s.meaning}
+                for s in sorted(BANDS, key=lambda b: -b.floor)
+            ],
+            "formula": "confidence = source reliability x corroboration x recency",
+            "data_accuracy": (
+                {"score": accuracy.score, "label": accuracy.label,
+                 "staleness_s": accuracy.staleness_s,
+                 "greek_coverage": accuracy.greek_coverage,
+                 "quotable_share": accuracy.quotable_share,
+                 "sources_agreeing": accuracy.sources_agreeing,
+                 "tradeable": accuracy.is_tradeable,
+                 "notes": accuracy.notes}
+                if accuracy else None
+            ),
+        }
+
+    @app.get("/api/learning")
+    def learning() -> dict[str, Any]:
+        """What the bot has learned, and what it is still refusing to conclude."""
+        cal = state.calibration
+        if cal is None:
+            return {"available": False,
+                    "note": "no calibration yet; every threshold at its prior"}
+        return {
+            "available": True,
+            "observations": getattr(cal, "observations", 0),
+            "is_learning": getattr(cal, "is_learning", False),
+            "summary": cal.summary() if hasattr(cal, "summary") else "",
+            "updated_at": getattr(cal, "updated_at", None),
+            "adjustments": [
+                {"key": a.key, "prior": a.prior, "learned": a.learned,
+                 "sample": a.sample, "hit_rate": a.hit_rate,
+                 "reason": a.reason, "describe": a.describe()}
+                for a in getattr(cal, "adjustments", [])
+            ],
+            "source_weights": getattr(cal, "source_weights", {}),
+            "class_direction": getattr(cal, "class_direction", {}),
+            "model_error_abs": getattr(cal, "model_error_abs", None),
+        }
+
+    @app.get("/api/cycles")
+    def cycles(limit: int = 30) -> list[dict[str, Any]]:
+        out = []
+        for c in state.cycles[-limit:]:
+            out.append({
+                "at": c.at.isoformat(),
+                "level": str(c.level),
+                "market_open": c.market_open,
+                "news_items": c.news_items,
+                "clusters": c.clusters,
+                "top_confidence": c.top_confidence,
+                "candidates": c.candidates,
+                "orders": len(c.orders),
+                "rejections": c.rejections,
+                "errors": c.errors,
+                "truncated": c.truncated,
+                "elapsed_s": c.elapsed_s,
+                "summary": c.summary(),
+            })
+        return list(reversed(out))
+
+    @app.get("/api/rejections")
+    def rejections() -> dict[str, int]:
+        """Why the bot is not trading. Usually the most useful panel."""
+        counts: dict[str, int] = {}
+        for c in state.cycles[-50:]:
+            for code in c.rejections:
+                counts[code] = counts.get(code, 0) + 1
+        return dict(sorted(counts.items(), key=lambda kv: -kv[1]))
+
+    @app.get("/api/router")
+    def router() -> dict[str, Any]:
+        return state.router_status or {"available": False}
+
+    @app.get("/", response_model=None)
+    def index():
+        page = _STATIC / "index.html"
+        if not page.exists():
+            return JSONResponse({"error": "dashboard not built"}, status_code=404)
+        return FileResponse(page)
+
+    if _STATIC.exists():
+        app.mount("/static", StaticFiles(directory=_STATIC), name="static")
+    return app

@@ -1,0 +1,402 @@
+"""Every rule R1-R14 has a test that rejects a violating order.
+
+This is the Phase 5 acceptance criterion. A rule without a test that actually
+fires is a rule that will quietly stop working.
+"""
+import datetime as dt
+
+from tbot.config import load_config
+from tbot.data.chain import OptionQuote
+from tbot.market_calendar import ET
+from tbot.risk.order import AccountState, Leg, OrderIntent, OrderType, Side
+from tbot.risk.rules import RULES, RuleContext, evaluate
+
+TRADING_TS = dt.datetime(2026, 9, 3, 11, 0, tzinfo=ET)   # a Thursday, mid-session
+ASOF = dt.date(2026, 9, 3)
+
+
+def quote(**kw) -> OptionQuote:
+    base = dict(
+        occ_symbol="TSLA260918C00380000", root="TSLA", expiry=dt.date(2026, 9, 18),
+        # ~$140 per contract with a 3% spread: what the operator's $150
+        # per-contract cap actually reaches on the live chain.
+        right="C", strike=405.0, bid=1.38, ask=1.42, bid_size=50, ask_size=50,
+        last=1.40, volume=1000, open_interest=3000, iv=0.45, delta=0.12,
+        gamma=0.01, theta=-0.6, vega=0.3,
+    )
+    base.update(kw)
+    return OptionQuote(**base)
+
+
+def account(**kw) -> AccountState:
+    base = dict(equity=5000.0, cash=5000.0, buying_power=5000.0,
+                account_type="margin", friction_spent_today=0.0,
+                maintenance_excess=5000.0, open_positions=0)
+    base.update(kw)
+    return AccountState(**base)
+
+
+def ctx(**kw) -> RuleContext:
+    base = dict(account=account(), config=load_config(env={}), now=TRADING_TS, asof=ASOF)
+    base.update(kw)
+    return RuleContext(**base)
+
+
+def single_leg(**kw) -> OrderIntent:
+    q = kw.pop("quote", quote())
+    base = dict(
+        legs=[Leg(quote=q, side=Side.BUY)],
+        quantity=1,
+        limit_price=1.42,
+        submitted_at=TRADING_TS,
+        profit_target=1000.0,
+        quote_age_s=60.0,
+        underlying_age_s=5.0,
+    )
+    base.update(kw)
+    return OrderIntent(**base)
+
+
+def debit_spread(width=20.0, **kw) -> OrderIntent:
+    lo = quote(strike=380.0, occ_symbol="TSLA260918C00380000", bid=1.38, ask=1.42)
+    hi = quote(strike=380.0 + width, occ_symbol="TSLA260918C00400000",
+               bid=0.60, ask=0.62, delta=0.06, last=0.61)
+    base = dict(
+        legs=[Leg(quote=lo, side=Side.BUY), Leg(quote=hi, side=Side.SELL)],
+        quantity=1,
+        limit_price=0.82,
+        submitted_at=TRADING_TS,
+        profit_target=3000.0,
+        quote_age_s=60.0,
+        underlying_age_s=5.0,
+    )
+    base.update(kw)
+    return OrderIntent(**base)
+
+
+# ------------------------------------------------------------------ baseline
+def test_a_clean_single_leg_passes_every_rule():
+    d = evaluate(single_leg(), ctx())
+    assert d.allowed, str(d)
+
+
+def test_a_clean_wide_debit_spread_passes():
+    d = evaluate(debit_spread(), ctx())
+    assert d.allowed, str(d)
+
+
+def test_every_rule_reports_a_verdict():
+    d = evaluate(single_leg(), ctx())
+    assert len(d.verdicts) == len(RULES)
+    assert len({v.rule for v in d.verdicts}) == len(RULES)
+
+
+# ------------------------------------------------------------ rule by rule
+def test_r1_rejects_a_spread_in_a_cash_account():
+    d = evaluate(debit_spread(), ctx(account=account(account_type="cash")))
+    assert "R1" in d.reason_codes
+
+
+def test_r1_rejects_a_spread_below_the_margin_floor():
+    d = evaluate(debit_spread(), ctx(account=account(equity=1500.0, cash=1500.0,
+                                                     buying_power=1500.0,
+                                                     maintenance_excess=1500.0)))
+    assert "R1" in d.reason_codes
+
+
+def test_r2_rejects_a_position_over_a_quarter_of_capital():
+    d = evaluate(single_leg(limit_price=14.00, quantity=1), ctx())
+    assert "R2" in d.reason_codes or "R16" in d.reason_codes   # over both caps
+
+
+def test_r3_rejects_a_cheap_contract():
+    """Measured: options under $0.25 have a median spread of 100% of mid."""
+    d = evaluate(single_leg(quote=quote(bid=0.10, ask=0.25, last=0.18)), ctx())
+    assert "R3" in d.reason_codes
+
+
+def test_r3_premium_floor_does_not_apply_to_a_short_leg():
+    """The short leg of a wide spread is always cheaper. A blanket floor would
+    make the very instrument the friction data recommends impossible."""
+    v = next(v for v in evaluate(debit_spread(), ctx()).verdicts if v.rule == "R3")
+    assert v.passed
+
+
+def test_r3_still_rejects_an_illiquid_short_leg():
+    lo = quote(strike=380.0)
+    hi = quote(strike=400.0, occ_symbol="TSLA260918C00400000",
+               bid=2.38, ask=2.45, delta=0.25, open_interest=10)
+    intent = OrderIntent(
+        legs=[Leg(quote=lo, side=Side.BUY), Leg(quote=hi, side=Side.SELL)],
+        quantity=1, limit_price=3.2, submitted_at=TRADING_TS, profit_target=3000.0,
+    )
+    assert "R3" in evaluate(intent, ctx()).reason_codes
+
+
+def test_r3_rejects_a_wide_spread():
+    d = evaluate(single_leg(quote=quote(bid=1.30, ask=1.50)), ctx())
+    assert "R3" in d.reason_codes
+
+
+def test_r3_rejects_thin_open_interest():
+    d = evaluate(single_leg(quote=quote(open_interest=50)), ctx())
+    assert "R3" in d.reason_codes
+
+
+def test_r3_rejects_a_one_sided_quote():
+    d = evaluate(single_leg(quote=quote(bid=0.0)), ctx())
+    assert "R3" in d.reason_codes
+
+
+def test_r4_rejects_a_delta_below_the_band():
+    """The band widened to 0.08 to match what a $150 cap can reach, but a
+    contract below even that is a lottery ticket."""
+    d = evaluate(single_leg(quote=quote(delta=0.03)), ctx())
+    assert "R4" in d.reason_codes
+
+
+def test_r4_rejects_a_deep_in_the_money_single_leg():
+    d = evaluate(single_leg(quote=quote(delta=0.92)), ctx())
+    assert "R4" in d.reason_codes
+
+
+def test_r4_does_not_apply_to_spreads():
+    v = next(v for v in evaluate(debit_spread(), ctx()).verdicts if v.rule == "R4")
+    assert v.passed
+
+
+def test_r5_rejects_a_narrow_spread():
+    """Measured: a $2-3 wide spread loses 66% of max profit to friction."""
+    d = evaluate(debit_spread(width=2.0), ctx())
+    assert "R5" in d.reason_codes
+
+
+def test_r5_rejects_an_overly_wide_spread():
+    d = evaluate(debit_spread(width=50.0), ctx())
+    assert "R5" in d.reason_codes
+
+
+def test_r6_rejects_a_target_below_ten_times_friction():
+    """Friction on the fixture contract is $4, so a $20 target is only 5x it."""
+    d = evaluate(single_leg(profit_target=20.0), ctx())
+    assert "R6" in d.reason_codes
+
+
+def test_r6_accepts_a_target_that_clears_ten_times_friction():
+    v = next(v for v in evaluate(single_leg(profit_target=50.0), ctx()).verdicts
+             if v.rule == "R6")
+    assert v.passed, "a $50 target against $4 friction is 12.5x, comfortably clear"
+
+
+def test_r6_rejects_a_missing_target():
+    d = evaluate(single_leg(profit_target=None), ctx())
+    assert "R6" in d.reason_codes
+
+
+def test_r7_rejects_once_the_daily_friction_budget_is_spent():
+    d = evaluate(single_leg(), ctx(account=account(friction_spent_today=124.0)))
+    assert "R7" in d.reason_codes
+
+
+def test_r7_allows_the_first_trade_of_the_day():
+    v = next(v for v in evaluate(single_leg(), ctx()).verdicts if v.rule == "R7")
+    assert v.passed
+
+
+def test_r8_rejects_a_market_order():
+    d = evaluate(single_leg(order_type=OrderType.MARKET), ctx())
+    assert "R8" in d.reason_codes
+
+
+def test_r8_rejects_a_nonpositive_limit():
+    d = evaluate(single_leg(limit_price=0.0), ctx())
+    assert "R8" in d.reason_codes
+
+
+def test_r9_rejects_a_stale_underlying():
+    d = evaluate(single_leg(underlying_age_s=300.0), ctx())
+    assert "R9" in d.reason_codes
+
+
+def test_r9_rejects_a_stale_chain():
+    d = evaluate(single_leg(quote_age_s=2000.0), ctx())
+    assert "R9" in d.reason_codes
+
+
+def test_r10_rejects_buying_into_a_volatility_kink():
+    """Measured: the 1-day expiry priced 72.4% against 44% for later expiries."""
+    front = quote(expiry=dt.date(2026, 9, 4), occ_symbol="TSLA260904C00380000")
+    d = evaluate(single_leg(quote=front), ctx(front_iv=0.724, baseline_iv=0.445))
+    assert "R10" in d.reason_codes
+
+
+def test_r10_allows_a_later_expiry_during_a_kink():
+    d = evaluate(single_leg(), ctx(front_iv=0.724, baseline_iv=0.445))
+    v = next(v for v in d.verdicts if v.rule == "R10")
+    assert v.passed
+
+
+def test_r10_is_inert_without_a_term_structure():
+    v = next(v for v in evaluate(single_leg(), ctx()).verdicts if v.rule == "R10")
+    assert v.passed
+
+
+def test_r11_rejects_opening_a_zero_dte_position_late():
+    today = quote(expiry=ASOF, occ_symbol="TSLA260903C00380000")
+    late = dt.datetime(2026, 9, 3, 15, 30, tzinfo=ET)
+    d = evaluate(single_leg(quote=today, submitted_at=late), ctx(now=late))
+    assert "R11" in d.reason_codes
+
+
+def test_r11_allows_a_zero_dte_position_early():
+    today = quote(expiry=ASOF, occ_symbol="TSLA260903C00380000")
+    early = dt.datetime(2026, 9, 3, 10, 0, tzinfo=ET)
+    d = evaluate(single_leg(quote=today, submitted_at=early), ctx(now=early))
+    v = next(v for v in d.verdicts if v.rule == "R11")
+    assert v.passed
+
+
+def test_r11_cutoff_scales_on_an_early_close_day():
+    """A 13:00 close needs a proportionally earlier cutoff, not the same clock time."""
+    day = dt.date(2026, 11, 27)
+    today = quote(expiry=day, occ_symbol="TSLA261127C00380000")
+    noon = dt.datetime(2026, 11, 27, 12, 30, tzinfo=ET)
+    d = evaluate(single_leg(quote=today, submitted_at=noon), ctx(now=noon, asof=day))
+    assert "R11" in d.reason_codes
+
+
+def test_r12_rejects_an_uncovered_short():
+    naked = OrderIntent(
+        legs=[Leg(quote=quote(), side=Side.SELL)],
+        quantity=1, limit_price=4.5, submitted_at=TRADING_TS, profit_target=1000.0,
+    )
+    d = evaluate(naked, ctx())
+    assert "R12" in d.reason_codes
+
+
+def test_r12_accepts_a_short_leg_covered_by_a_long_of_the_same_expiry():
+    v = next(v for v in evaluate(debit_spread(), ctx()).verdicts if v.rule == "R12")
+    assert v.passed
+
+
+def test_r12_rejects_a_short_covered_only_by_a_different_expiry():
+    lo = quote(strike=380.0, expiry=dt.date(2026, 9, 18))
+    hi = quote(strike=400.0, expiry=dt.date(2026, 10, 16),
+               occ_symbol="TSLA261016C00400000", bid=2.3, ask=2.45, delta=0.25)
+    calendar = OrderIntent(
+        legs=[Leg(quote=lo, side=Side.BUY), Leg(quote=hi, side=Side.SELL)],
+        quantity=1, limit_price=4.9, submitted_at=TRADING_TS, profit_target=3000.0,
+    )
+    assert "R12" in evaluate(calendar, ctx()).reason_codes
+
+
+def test_r13_rejects_a_holiday():
+    hol = dt.datetime(2026, 7, 3, 11, 0, tzinfo=ET)
+    d = evaluate(single_leg(submitted_at=hol), ctx(now=hol))
+    assert "R13" in d.reason_codes
+
+
+def test_r13_rejects_after_the_close():
+    late = dt.datetime(2026, 9, 3, 16, 0, tzinfo=ET)
+    d = evaluate(single_leg(submitted_at=late), ctx(now=late))
+    assert "R13" in d.reason_codes
+
+
+def test_r13_rejects_a_weekend():
+    sat = dt.datetime(2026, 9, 5, 11, 0, tzinfo=ET)
+    d = evaluate(single_leg(submitted_at=sat), ctx(now=sat))
+    assert "R13" in d.reason_codes
+
+
+def test_r14_rejects_beyond_buying_power():
+    d = evaluate(single_leg(), ctx(account=account(buying_power=100.0)))
+    assert "R14" in d.reason_codes
+
+
+def test_r14_rejects_an_order_creating_a_margin_deficit():
+    d = evaluate(single_leg(), ctx(account=account(maintenance_excess=100.0)))
+    assert "R14" in d.reason_codes
+
+
+# ------------------------------------------------------------------ engine
+def test_all_rules_run_even_after_one_fails():
+    """A rejection log naming only the first problem makes debugging harder."""
+    bad = single_leg(order_type=OrderType.MARKET, profit_target=1.0,
+                     quote=quote(open_interest=1))
+    d = evaluate(bad, ctx())
+    assert len(d.verdicts) == len(RULES)
+    assert len(d.failures) >= 3
+
+
+def test_stop_early_short_circuits_when_asked():
+    bad = single_leg(submitted_at=dt.datetime(2026, 7, 3, 11, 0, tzinfo=ET))
+    d = evaluate(bad, ctx(now=dt.datetime(2026, 7, 3, 11, 0, tzinfo=ET)), stop_early=True)
+    assert len(d.verdicts) == 1
+    assert not d.allowed
+
+
+def test_decision_renders_its_reasons():
+    d = evaluate(single_leg(profit_target=1.0), ctx())
+    assert "REJECTED" in str(d)
+    assert "R6" in str(d)
+
+
+def test_friction_accounts_for_both_legs_of_a_spread():
+    """A spread crosses two markets, which is why width matters."""
+    one = single_leg().round_trip_friction()
+    two = debit_spread().round_trip_friction()
+    assert two > one
+
+
+# --------------------------------------------------- R15 concurrent exposure
+def test_r15_caps_the_number_of_open_positions():
+    d = evaluate(single_leg(), ctx(account=account(open_positions=3)))
+    assert "R15" in d.reason_codes
+
+
+def test_r15_caps_total_deployed_capital():
+    """Four positions each inside the 25% per-position cap together committed
+    88% of the account. A per-position limit says nothing about the portfolio.
+    """
+    nearly_full = account(equity=5000.0, cash=500.0, buying_power=5000.0,
+                          maintenance_excess=5000.0, open_positions=1)
+    # deployed = 4500, already over 60% of equity
+    d = evaluate(single_leg(), ctx(account=nearly_full))
+    assert "R15" in d.reason_codes
+
+
+def test_r15_allows_an_empty_account():
+    v = next(v for v in evaluate(single_leg(), ctx()).verdicts if v.rule == "R15")
+    assert v.passed
+
+
+# ------------------------------------------------- R16 operator limits
+def test_r16_rejects_a_contract_over_the_per_contract_cap():
+    """The operator's stated limit: $150 per contract."""
+    dear = quote(bid=5.50, ask=5.70, last=5.60)
+    d = evaluate(single_leg(quote=dear, limit_price=5.70), ctx())
+    assert "R16" in d.reason_codes
+
+
+def test_r16_rejects_once_the_daily_budget_is_deployed():
+    spent = account(equity=5000.0, cash=4500.0, buying_power=5000.0,
+                    maintenance_excess=5000.0)
+    d = evaluate(single_leg(), ctx(account=spent))
+    assert "R16" in d.reason_codes
+
+
+def test_r16_rejects_beyond_the_daily_trade_count():
+    busy = account(trades_today=30)
+    d = evaluate(single_leg(), ctx(account=busy))
+    assert "R16" in d.reason_codes
+
+
+def test_r16_allows_a_normal_trade():
+    v = next(v for v in evaluate(single_leg(), ctx()).verdicts if v.rule == "R16")
+    assert v.passed
+
+
+def test_r16_does_not_cap_the_short_leg_of_a_spread():
+    """The cap is on what you pay, and a short leg is a credit."""
+    v = next(v for v in evaluate(debit_spread(), ctx()).verdicts if v.rule == "R16")
+    assert v.passed

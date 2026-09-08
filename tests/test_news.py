@@ -1,0 +1,381 @@
+"""Confidence scoring, and the syndication trap it exists to avoid."""
+import datetime as dt
+
+import pytest
+
+from tbot.data.news import (
+    SOCIAL_CONFIDENCE_CAP,
+    EventClass,
+    NewsCluster,
+    NewsItem,
+    TimestampKind,
+    TimestampPrecision,
+    classify,
+    cluster_items,
+    normalise_title,
+    score_cluster,
+    title_hash,
+)
+
+T0 = dt.datetime(2026, 9, 3, 14, 0, tzinfo=dt.UTC)
+
+
+def item(source, title="Tesla announces something", *, ts=T0, origin=None, **kw) -> NewsItem:
+    return NewsItem(
+        news_id=f"{source}:{abs(hash((source, title, ts)))}",
+        source=source, title=title, published_ts=ts, origin_domain=origin, **kw
+    )
+
+
+# ------------------------------------------------------------ normalisation
+def test_titles_normalise_past_stopwords_and_case():
+    a = normalise_title("Tesla Cuts the Price of the Model Y")
+    b = normalise_title("tesla cuts price of model y")
+    assert a == b
+
+
+def test_same_story_hashes_alike():
+    assert title_hash("Tesla Recalls 12,000 Vehicles") == title_hash("tesla recalls 12,000 vehicles")
+
+
+# ------------------------------------------------------------ classification
+@pytest.mark.parametrize(
+    "title,expected",
+    [
+        ("Tesla recalls 12,000 Model Y vehicles", EventClass.RECALL),
+        ("Tesla Q3 deliveries beat estimates", EventClass.DELIVERIES),
+        ("Tesla cuts price of Model 3 in Europe", EventClass.PRICE_CHANGE),
+        ("Cybercab launch event begins in Austin", EventClass.FSD_ROBOTAXI),
+        ("NHTSA opens probe into Tesla Autopilot", EventClass.REGULATORY),
+        ("Morgan Stanley downgrades Tesla, cuts price target", EventClass.ANALYST_RATING),
+        ("Tesla CFO resigns after four years", EventClass.EXEC_CHANGE),
+        ("Fed holds rates steady at FOMC meeting", EventClass.MACRO),
+        ("Something entirely unrelated happens", EventClass.UNCLASSIFIED),
+    ],
+)
+def test_keyword_classification(title, expected):
+    assert classify(title) is expected
+
+
+def test_a_filing_is_classified_as_a_filing_regardless_of_wording():
+    assert classify("Some cheerful headline", is_filing=True) is EventClass.FILING_8K
+
+
+def test_factual_class_wins_over_tone():
+    """EC-102: a recall is negative however cheerfully it is written."""
+    assert classify("Tesla proactively improves safety with recall") is EventClass.RECALL
+
+
+# ------------------------------------------------------------- corroboration
+def test_syndication_does_not_inflate_corroboration():
+    """EC-93: one Benzinga story on four feeds is one confirmation, not four."""
+    syndicated = NewsCluster(
+        cluster_id="c1",
+        items=[
+            item("yahoo_finance", origin="benzinga.com"),
+            item("nasdaq_rss", origin="benzinga.com"),
+            item("alpaca_news", origin="benzinga.com"),
+            item("google_news", origin="benzinga.com"),
+        ],
+    )
+    independent = NewsCluster(
+        cluster_id="c2",
+        items=[
+            item("cnbc", origin="cnbc.com"),
+            item("marketwatch", origin="marketwatch.com"),
+            item("electrek", origin="electrek.co"),
+            item("teslarati", origin="teslarati.com"),
+        ],
+    )
+    assert score_cluster(syndicated, T0).c < score_cluster(independent, T0).c
+
+
+def test_a_single_tier1_source_sets_corroboration_to_one():
+    c = NewsCluster(cluster_id="c", items=[item("sec_edgar", ts=T0)])
+    assert score_cluster(c, T0).c == 1.0
+
+
+def test_more_independent_sources_raise_corroboration():
+    one = NewsCluster(cluster_id="a", items=[item("cnbc", origin="cnbc.com")])
+    two = NewsCluster(cluster_id="b", items=[item("cnbc", origin="cnbc.com"),
+                                             item("marketwatch", origin="mw.com")])
+    assert score_cluster(two, T0).c > score_cluster(one, T0).c
+
+
+# ------------------------------------------------------------------ recency
+def test_confidence_decays_with_age():
+    c = NewsCluster(cluster_id="c", items=[item("cnbc", origin="cnbc.com")])
+    fresh = score_cluster(c, T0).confidence
+    old = score_cluster(c, T0 + dt.timedelta(hours=2)).confidence
+    assert old < fresh
+
+
+def test_half_life_is_shorter_for_a_musk_post_than_a_filing():
+    musk = NewsCluster(cluster_id="m", event_class=EventClass.MUSK_POST,
+                       items=[item("x_syndication", origin="x.com")])
+    filing = NewsCluster(cluster_id="f", event_class=EventClass.FILING_8K,
+                         items=[item("x_syndication", origin="x.com")])
+    later = T0 + dt.timedelta(minutes=30)
+    assert score_cluster(musk, later).d < score_cluster(filing, later).d
+
+
+# -------------------------------------------------------------------- caps
+def test_social_only_cluster_cannot_clear_the_action_threshold():
+    """A message-board surge must never trigger a trade on its own."""
+    c = NewsCluster(
+        cluster_id="s",
+        items=[item("stocktwits", origin="stocktwits.com") for _ in range(50)],
+    )
+    score = score_cluster(c, T0)
+    assert score.confidence <= SOCIAL_CONFIDENCE_CAP
+    assert score.confidence < 0.6, "below the action threshold"
+
+
+def test_social_cap_holds_even_if_a_prior_is_raised():
+    """The cap is belt and braces: social priors are already low, but the
+    guarantee must survive someone later raising one."""
+    import tbot.data.news as news
+
+    original = news.SOURCE_RELIABILITY["stocktwits"]
+    try:
+        news.SOURCE_RELIABILITY["stocktwits"] = 0.95
+        c = NewsCluster(
+            cluster_id="s",
+            items=[item("stocktwits", origin=f"s{i}.com") for i in range(10)],
+        )
+        score = score_cluster(c, T0)
+        assert score.confidence == SOCIAL_CONFIDENCE_CAP
+        assert score.capped_by == "social_only"
+    finally:
+        news.SOURCE_RELIABILITY["stocktwits"] = original
+
+
+def test_degraded_capability_caps_confidence():
+    """A degraded system cannot reach high confidence, so it trades less."""
+    c = NewsCluster(cluster_id="c", items=[item("sec_edgar")])
+    full = score_cluster(c, T0, ceiling=1.0)
+    reduced = score_cluster(c, T0, ceiling=0.75)
+    assert reduced.confidence < full.confidence
+    assert reduced.capped_by == "capability_level"
+
+
+def test_confidence_never_exceeds_one():
+    c = NewsCluster(cluster_id="c", items=[item("sec_edgar") for _ in range(20)])
+    assert score_cluster(c, T0).confidence <= 1.0
+
+
+def test_empty_cluster_scores_zero_rather_than_raising():
+    assert score_cluster(NewsCluster(cluster_id="e"), T0).confidence == 0.0
+
+
+# --------------------------------------------------------------- components
+def test_every_component_is_preserved_for_backtesting():
+    c = NewsCluster(cluster_id="c", items=[item("cnbc", origin="cnbc.com")])
+    s = score_cluster(c, T0)
+    assert set(s.components) == {"R", "C", "D"}
+    assert s.raw == pytest.approx(s.r * s.c * s.d)
+
+
+def test_a_tier1_filing_clears_the_action_threshold_alone():
+    c = NewsCluster(cluster_id="c", event_class=EventClass.FILING_8K,
+                    items=[item("sec_edgar")])
+    assert score_cluster(c, T0).confidence >= 0.6
+
+
+def test_a_single_low_tier_blog_does_not_clear_the_threshold():
+    c = NewsCluster(cluster_id="c", items=[item("seeking_alpha", origin="seekingalpha.com")])
+    assert score_cluster(c, T0).confidence < 0.6
+
+
+# ---------------------------------------------------------------- clustering
+def test_identical_headlines_within_the_window_form_one_cluster():
+    items = [
+        item("yahoo_finance", "Tesla recalls 12000 vehicles", origin="a.com"),
+        item("cnbc", "Tesla Recalls 12000 Vehicles", ts=T0 + dt.timedelta(minutes=5),
+             origin="b.com"),
+    ]
+    assert len(cluster_items(items)) == 1
+
+
+def test_the_same_headline_outside_the_window_is_a_new_story():
+    """The window is three hours: a story propagates across outlets over hours."""
+    items = [
+        item("yahoo_finance", "Tesla recalls 12000 vehicles", origin="a.com"),
+        item("cnbc", "Tesla recalls 12000 vehicles", ts=T0 + dt.timedelta(hours=5),
+             origin="b.com"),
+    ]
+    assert len(cluster_items(items)) == 2
+
+
+def test_outlets_writing_different_headlines_still_cluster():
+    """Regression, found live: exact-hash matching produced 268 clusters from
+    269 items, so no story ever had a second source and every confidence score
+    collapsed to zero. Outlets do not write identical headlines.
+    """
+    items = [
+        item("cnbc", "Tesla recalls 12,000 Model Y vehicles over suspension",
+             origin="cnbc.com"),
+        item("marketwatch", "Tesla is recalling 12,000 Model Y cars for suspension issue",
+             ts=T0 + dt.timedelta(minutes=25), origin="marketwatch.com"),
+        item("electrek", "Tesla issues Model Y suspension recall covering 12,000 vehicles",
+             ts=T0 + dt.timedelta(minutes=50), origin="electrek.co"),
+    ]
+    clusters = cluster_items(items)
+    assert len(clusters) == 1
+    assert len(clusters[0].origins) == 3
+
+
+def test_unrelated_stories_do_not_merge():
+    """Both must be Tesla-relevant, or the filter removes one before clustering."""
+    items = [
+        item("cnbc", "Tesla recalls Model Y vehicles over suspension", origin="a.com"),
+        item("cnbc", "Musk says Optimus production begins next quarter",
+             ts=T0 + dt.timedelta(minutes=10), origin="b.com"),
+    ]
+    assert len(cluster_items(items)) == 2
+
+
+def test_clustering_creates_the_corroboration_that_confidence_needs():
+    """A single source can never clear the action threshold by design, so
+    grouping is what makes any score reachable at all."""
+    headline = "Tesla recalls Model Y vehicles over suspension"
+    solo = cluster_items([item("cnbc", headline, origin="cnbc.com")])[0]
+    grouped = cluster_items([
+        item("cnbc", headline, origin="cnbc.com"),
+        item("marketwatch", "Tesla recalling Model Y cars for suspension problem",
+             ts=T0 + dt.timedelta(minutes=20), origin="marketwatch.com"),
+        item("electrek", "Tesla Model Y suspension recall announced",
+             ts=T0 + dt.timedelta(minutes=40), origin="electrek.co"),
+    ])[0]
+    assert len(grouped.origins) == 3
+    assert score_cluster(grouped, T0).c > score_cluster(solo, T0).c
+
+
+def test_headline_similarity_is_measurable():
+    from tbot.data.news import title_similarity
+
+    a = "Tesla recalls 12,000 Model Y vehicles over suspension"
+    b = "Tesla recalling 12,000 Model Y cars for suspension issue"
+    c = "Fed holds rates steady at September meeting"
+    assert title_similarity(a, b) > 0.35
+    assert title_similarity(a, c) < 0.10
+    assert title_similarity(a, a) == 1.0
+
+
+def test_different_headlines_stay_separate():
+    items = [
+        item("cnbc", "Tesla recalls vehicles", origin="a.com"),
+        item("cnbc", "Tesla cuts prices in Europe", origin="b.com"),
+    ]
+    assert len(cluster_items(items)) == 2
+
+
+def test_undated_items_are_excluded_rather_than_assumed_now():
+    undated = NewsItem(news_id="x", source="cnbc", title="Something", published_ts=None)
+    assert cluster_items([undated]) == []
+
+
+def test_timestamp_provenance_is_recorded():
+    """EC-55: an ingestion time mistaken for a publication time corrupts labels."""
+    it = item("gdelt", origin="x.com", ts_kind=TimestampKind.SEEN,
+              ts_precision=TimestampPrecision.BATCH_15MIN)
+    assert it.ts_kind is TimestampKind.SEEN
+    assert it.ts_precision is TimestampPrecision.BATCH_15MIN
+
+
+# ------------------------------------------------------------- relevance
+def test_unrelated_market_news_is_excluded():
+    """Regression, found live. CNBC and MarketWatch carry general market news,
+    and the bot was treating "Adobe names new CEO" as a Tesla signal.
+    """
+    adobe = item("cnbc", "Adobe names Anil Chakravarthy as CEO", origin="cnbc.com")
+    assert not adobe.is_relevant
+    assert cluster_items([adobe]) == []
+
+
+def test_tesla_news_from_a_general_feed_is_kept():
+    for title in ("Tesla shares rally ahead of Cybercab event",
+                  "TSLA climbs 6% on delivery numbers",
+                  "Musk says robotaxi launch is imminent",
+                  "NHTSA probes Model Y suspension failures"):
+        assert item("cnbc", title, origin="cnbc.com").is_relevant, title
+
+
+def test_a_symbol_specific_feed_needs_no_keyword():
+    """Electrek and the TSLA-tagged feeds only ever carry Tesla items."""
+    assert item("electrek", "New Supercharger sites open in Norway").is_relevant
+    assert item("seeking_alpha", "Q3 delivery preview").is_relevant
+    assert not item("marketwatch", "New Supercharger sites open in Norway").is_relevant
+
+
+# ------------------------------------------------- regressions, 2026-09-04
+def test_the_plural_models_is_not_a_tesla_story():
+    """"Select Models" matched `model\\s*[3sxy]` as "Model S".
+
+    On 2026-09-04 that made "Chris Auffenberg Buick Is Offering 1.9% APR on
+    Select Models" the single highest-confidence Tesla item across every feed,
+    and the only one above the 40% floor. A false positive here does not add
+    noise, it becomes the story the bot trades.
+    """
+    from tbot.data.news import _RELEVANCE
+
+    assert not _RELEVANCE.search("Chris Auffenberg Buick Is Offering 1.9% APR "
+                                 "on Select Models")
+    assert not _RELEVANCE.search("GM announces new electric models for 2027")
+
+
+def test_the_real_tesla_models_still_match():
+    from tbot.data.news import _RELEVANCE
+
+    for title in ("Tesla Model S Plaid sets a record", "Model 3 refresh spotted",
+                  "New Model Y arrives in Europe", "Model X recall widens"):
+        assert _RELEVANCE.search(title), title
+
+
+def test_the_half_life_outlives_the_measured_corroboration_lag():
+    """Confidence is R x C x D, so a story needs corroboration AND freshness.
+
+    Measured across 20 multi-source clusters on the live feeds, the lag from
+    the first independent source to the second was a median of 5.7 hours. At
+    the previous 30-minute default that gives D = 0.0004, so a story had
+    decayed to nothing before it could ever be corroborated — the two
+    requirements were mutually exclusive and no news signal could clear its
+    floor. Observed: a five-source cluster with R=0.75 and C=0.87 scored 0%.
+    """
+    from tbot.data.news import DEFAULT_HALF_LIFE_S
+
+    measured_lag_s = 5.7 * 3600
+    decay_at_lag = 2.0 ** (-measured_lag_s / DEFAULT_HALF_LIFE_S)
+    assert decay_at_lag > 0.25, (
+        "a corroborated story must still be worth something when its second "
+        "source arrives"
+    )
+
+
+def test_corroboration_raises_confidence_rather_than_lowering_it():
+    """The property the old parameters inverted.
+
+    Merging more coverage into a cluster pulls `first_seen` earlier, so with a
+    short half-life every extra source made the score *worse*. Two sources must
+    beat one at the same age.
+    """
+    import datetime as _dt
+
+    from tbot.data.news import EventClass, NewsCluster, NewsItem, score_cluster
+
+    now = _dt.datetime(2026, 9, 4, 18, 0, tzinfo=_dt.UTC)
+    at = now - _dt.timedelta(hours=3)
+
+    def cluster(sources):
+        return NewsCluster(
+            cluster_id="c", event_class=EventClass.RECALL,
+            items=[NewsItem(news_id=f"n{i}", source=s,
+                            title="Tesla recalls 200,000 Model Y",
+                            published_ts=at, origin_domain=f"{s}.com")
+                   for i, s in enumerate(sources)])
+
+    one = score_cluster(cluster(["cnbc"]), now, ceiling=1.0)
+    three = score_cluster(cluster(["cnbc", "marketwatch", "investing_com"]),
+                          now, ceiling=1.0)
+    assert three.confidence > one.confidence
+    assert three.c > one.c

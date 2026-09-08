@@ -1,0 +1,259 @@
+"""Learned adjustments to the things the bot would otherwise guess.
+
+Every threshold in this system started as a convention. This module replaces
+each with a measured value once there is enough evidence, and leaves it alone
+until then.
+
+What adapts, and from what evidence:
+
+* **Confidence bands.** A band claiming "act" should win more often than one
+  saying "lean". If the measured hit rates say otherwise, the thresholds move.
+* **Source reliability.** The priors were assigned by reputation. They are
+  replaced by how often each source's news actually preceded a move.
+* **Model pricing error.** The repricer's band starts at a measured default and
+  narrows or widens as real fills accumulate.
+* **Event-class direction.** A recall is assumed negative. If the record says
+  otherwise for TSLA specifically, the prior yields to the record.
+
+The rule that governs all of it: **nothing adapts below its sample floor.** With
+one or two trades a day, most cells will stay at their priors for a long time,
+and a system that adjusts on six observations is not learning, it is chasing
+noise.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+from tbot.learning.reflection import Reflection
+
+__all__ = [
+    "MIN_BAND_SAMPLE",
+    "MIN_CLASS_SAMPLE",
+    "MIN_SOURCE_SAMPLE",
+    "Adjustment",
+    "Calibration",
+    "calibrate",
+]
+
+# Floors, chosen so an adjustment means something. Separating a 55% hit rate
+# from 50% needs hundreds of observations; these are the minimum at which a
+# direction of travel is worth acting on at all.
+MIN_BAND_SAMPLE = 30
+MIN_SOURCE_SAMPLE = 20
+MIN_CLASS_SAMPLE = 30
+MIN_FILL_SAMPLE = 20
+
+
+@dataclass(frozen=True, slots=True)
+class Adjustment:
+    """One learned change, with the evidence that produced it."""
+
+    key: str
+    prior: float
+    learned: float
+    sample: int
+    hit_rate: float | None = None
+    reason: str = ""
+
+    @property
+    def delta(self) -> float:
+        return self.learned - self.prior
+
+    def describe(self) -> str:
+        arrow = "raised" if self.delta > 0 else "lowered"
+        return (
+            f"{self.key}: {arrow} from {self.prior:.2f} to {self.learned:.2f} "
+            f"on {self.sample} observations"
+            + (f", hit rate {self.hit_rate:.0%}" if self.hit_rate is not None else "")
+        )
+
+
+@dataclass
+class Calibration:
+    """The learned state. Persisted, so learning survives a restart."""
+
+    band_floors: dict[str, float] = field(default_factory=dict)
+    source_weights: dict[str, float] = field(default_factory=dict)
+    class_direction: dict[str, str] = field(default_factory=dict)
+    model_error_abs: float | None = None
+    adjustments: list[Adjustment] = field(default_factory=list)
+    updated_at: str | None = None
+    observations: int = 0
+
+    @property
+    def is_learning(self) -> bool:
+        """Whether anything has actually been learned yet."""
+        return bool(self.adjustments)
+
+    def summary(self) -> str:
+        if not self.is_learning:
+            return (
+                f"no adjustments yet: {self.observations} observations, "
+                f"all thresholds at their priors"
+            )
+        return f"{len(self.adjustments)} learned adjustments from {self.observations} observations"
+
+    # ------------------------------------------------------------ persistence
+    def save(self, path: str | Path) -> None:
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps({
+            "band_floors": self.band_floors,
+            "source_weights": self.source_weights,
+            "class_direction": self.class_direction,
+            "model_error_abs": self.model_error_abs,
+            "adjustments": [asdict(a) for a in self.adjustments],
+            "updated_at": self.updated_at,
+            "observations": self.observations,
+        }, indent=2))
+
+    @classmethod
+    def load(cls, path: str | Path) -> Calibration:
+        p = Path(path)
+        if not p.exists():
+            return cls()
+        try:
+            raw = json.loads(p.read_text())
+        except ValueError:
+            return cls()
+        return cls(
+            band_floors=raw.get("band_floors", {}),
+            source_weights=raw.get("source_weights", {}),
+            class_direction=raw.get("class_direction", {}),
+            model_error_abs=raw.get("model_error_abs"),
+            adjustments=[Adjustment(**a) for a in raw.get("adjustments", [])],
+            updated_at=raw.get("updated_at"),
+            observations=int(raw.get("observations", 0)),
+        )
+
+
+def _hit_rate(rows: list[Reflection]) -> float:
+    if not rows:
+        return 0.0
+    return sum(1 for r in rows if r.outcome.was_right_directionally) / len(rows)
+
+
+def calibrate(
+    reflections: list[Reflection],
+    *,
+    prior_band_floors: dict[str, float],
+    prior_source_weights: dict[str, float],
+    prior_class_direction: dict[str, str],
+    now: dt.datetime,
+    fill_errors: list[float] | None = None,
+    confidence_of: dict[str, float] | None = None,
+) -> Calibration:
+    """Derive learned values from resolved outcomes.
+
+    ``confidence_of`` maps a decision id to the confidence it was taken at, so
+    outcomes can be grouped by band. Without it, band calibration is skipped
+    rather than guessed.
+    """
+    usable = [r for r in reflections if r.usable_for_learning]
+    cal = Calibration(
+        band_floors=dict(prior_band_floors),
+        source_weights=dict(prior_source_weights),
+        class_direction=dict(prior_class_direction),
+        observations=len(usable),
+        updated_at=now.isoformat(),
+    )
+    adjustments: list[Adjustment] = []
+
+    # --- source reliability, from whether a source's news preceded a move -----
+    by_source: dict[str, list[Reflection]] = {}
+    for r in usable:
+        for s in r.sources:
+            by_source.setdefault(s, []).append(r)
+    for source, rows in by_source.items():
+        if len(rows) < MIN_SOURCE_SAMPLE:
+            continue
+        prior = prior_source_weights.get(source, 0.30)
+        rate = _hit_rate(rows)
+        # Move a third of the way toward the evidence. A full jump would let one
+        # unusual month erase a reputation built over years.
+        learned = round(prior + (rate - prior) / 3.0, 3)
+        learned = min(max(learned, 0.05), 1.0)
+        if abs(learned - prior) >= 0.02:
+            cal.source_weights[source] = learned
+            adjustments.append(Adjustment(
+                key=f"source:{source}", prior=prior, learned=learned,
+                sample=len(rows), hit_rate=rate,
+                reason="measured how often this source's news preceded a move",
+            ))
+
+    # --- event-class direction, where the record contradicts the prior --------
+    by_class: dict[str, list[Reflection]] = {}
+    for r in usable:
+        by_class.setdefault(r.event_class, []).append(r)
+    for cls, rows in by_class.items():
+        if len(rows) < MIN_CLASS_SAMPLE:
+            continue
+        rate = _hit_rate(rows)
+        prior_dir = prior_class_direction.get(cls)
+        if prior_dir in ("up", "down") and rate < 0.40:
+            # The prior was wrong often enough that asserting it is worse than
+            # asserting nothing.
+            cal.class_direction[cls] = "unclear"
+            adjustments.append(Adjustment(
+                key=f"class:{cls}", prior=1.0, learned=0.0, sample=len(rows),
+                hit_rate=rate,
+                reason=f"prior direction '{prior_dir}' was right only {rate:.0%} of the time",
+            ))
+
+    # --- confidence bands, from hit rate by band -----------------------------
+    if confidence_of:
+        buckets: dict[str, list[Reflection]] = {}
+        for r in usable:
+            conf = confidence_of.get(r.decision_id)
+            if conf is None:
+                continue
+            band = _band_name(conf, prior_band_floors)
+            buckets.setdefault(band, []).append(r)
+        for band, rows in buckets.items():
+            if len(rows) < MIN_BAND_SAMPLE:
+                continue
+            rate = _hit_rate(rows)
+            prior = prior_band_floors.get(band)
+            if prior is None:
+                continue
+            # A band that acts should be right more often than not. If it is not,
+            # demand more confidence before entering it.
+            if rate < 0.50:
+                learned = round(min(prior + 0.05, 0.95), 3)
+            elif rate > 0.65:
+                learned = round(max(prior - 0.03, 0.05), 3)
+            else:
+                continue
+            if abs(learned - prior) >= 0.01:
+                cal.band_floors[band] = learned
+                adjustments.append(Adjustment(
+                    key=f"band:{band}", prior=prior, learned=learned,
+                    sample=len(rows), hit_rate=rate,
+                    reason="threshold moved to match the band's measured hit rate",
+                ))
+
+    # --- model pricing error, from realised fills ----------------------------
+    if fill_errors and len(fill_errors) >= MIN_FILL_SAMPLE:
+        errs = sorted(abs(e) for e in fill_errors)
+        p75 = errs[int(len(errs) * 0.75)]
+        cal.model_error_abs = round(p75, 3)
+        adjustments.append(Adjustment(
+            key="repricer:model_error_abs", prior=0.20, learned=round(p75, 3),
+            sample=len(errs),
+            reason="75th percentile of realised fill against the repriced estimate",
+        ))
+
+    cal.adjustments = adjustments
+    return cal
+
+
+def _band_name(confidence: float, floors: dict[str, float]) -> str:
+    best, best_floor = "none", -1.0
+    for name, floor in floors.items():
+        if confidence >= floor > best_floor:
+            best, best_floor = name, floor
+    return best

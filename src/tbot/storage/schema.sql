@@ -1,0 +1,288 @@
+-- Trading-Bot local store (SQLite). This is the PRIMARY store.
+-- Supabase Postgres is a mirror, never a dependency (PRD 4.3, 12.1).
+--
+-- Design rules enforced here:
+--   * every fact carries as_of (market time) and recorded_at (ingest time)
+--   * deterministic natural keys so restarts and retries cannot duplicate
+--   * order_events is append-only; orders and positions are projections
+--   * raw option snapshots live in Parquet, not here (221 MB/day would not fit)
+
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+
+-- ---------------------------------------------------------------- sessions
+CREATE TABLE IF NOT EXISTS market_session (
+    trading_date   TEXT PRIMARY KEY,          -- YYYY-MM-DD
+    open_ts        TEXT NOT NULL,             -- ISO8601 UTC
+    close_ts       TEXT NOT NULL,
+    is_early_close INTEGER NOT NULL DEFAULT 0,
+    expected_bars  INTEGER NOT NULL,
+    recorded_at    TEXT NOT NULL
+);
+
+-- ------------------------------------------------------------- instruments
+CREATE TABLE IF NOT EXISTS option_contract (
+    contract_id  INTEGER PRIMARY KEY AUTOINCREMENT,
+    occ_symbol   TEXT NOT NULL UNIQUE,
+    underlying   TEXT NOT NULL,
+    expiry       TEXT NOT NULL,
+    strike       REAL NOT NULL,
+    right        TEXT NOT NULL CHECK (right IN ('C','P')),
+    multiplier   INTEGER NOT NULL DEFAULT 100,
+    root_symbol  TEXT NOT NULL,               -- non-standard roots are refused downstream
+    first_seen   TEXT NOT NULL,
+    last_seen    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_contract_expiry ON option_contract(underlying, expiry, strike);
+
+-- --------------------------------------------------------------- rollups
+-- One row per chain snapshot. Raw per-contract rows go to Parquet.
+CREATE TABLE IF NOT EXISTS chain_summary (
+    snapshot_ts       TEXT PRIMARY KEY,
+    source            TEXT NOT NULL,
+    spot              REAL,
+    contracts_seen    INTEGER NOT NULL,
+    contracts_usable  INTEGER NOT NULL,
+    atm_iv            REAL,
+    put_call_oi_ratio REAL,
+    data_age_s        INTEGER NOT NULL,
+    recorded_at       TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS gex_levels (
+    snapshot_ts       TEXT PRIMARY KEY,
+    total_gex         REAL,
+    call_gex          REAL,
+    put_gex           REAL,
+    zero_gamma_level  REAL,
+    call_wall         REAL,
+    put_wall          REAL,
+    recorded_at       TEXT NOT NULL,
+    FOREIGN KEY (snapshot_ts) REFERENCES chain_summary(snapshot_ts)
+);
+
+CREATE TABLE IF NOT EXISTS flow_interval (
+    snapshot_ts    TEXT NOT NULL,
+    contract_id    INTEGER NOT NULL,
+    delta_volume   INTEGER NOT NULL,
+    premium        REAL NOT NULL,
+    vol_oi_ratio   REAL,
+    is_unusual     INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (snapshot_ts, contract_id),
+    FOREIGN KEY (contract_id) REFERENCES option_contract(contract_id)
+);
+
+-- ------------------------------------------------------------------- news
+CREATE TABLE IF NOT EXISTS news_item (
+    news_id        TEXT PRIMARY KEY,          -- source:native_id, deterministic
+    source         TEXT NOT NULL,
+    origin_domain  TEXT,                      -- origination, distinct from delivery (EC-93)
+    url            TEXT,
+    title          TEXT NOT NULL,
+    published_ts   TEXT,
+    ts_kind        TEXT NOT NULL,             -- published | accepted | seen | captured
+    ts_precision   TEXT NOT NULL,             -- second | minute | 15min_batch | day
+    title_hash     TEXT NOT NULL,
+    recorded_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_news_published ON news_item(published_ts);
+CREATE INDEX IF NOT EXISTS ix_news_hash ON news_item(title_hash);
+
+CREATE TABLE IF NOT EXISTS news_cluster (
+    cluster_id   TEXT PRIMARY KEY,
+    first_seen   TEXT NOT NULL,
+    event_class  TEXT,
+    r_component  REAL,                        -- source reliability
+    c_component  REAL,                        -- corroboration
+    d_component  REAL,                        -- recency decay
+    confidence   REAL,
+    recorded_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS news_cluster_member (
+    cluster_id TEXT NOT NULL,
+    news_id    TEXT NOT NULL,
+    PRIMARY KEY (cluster_id, news_id),
+    FOREIGN KEY (cluster_id) REFERENCES news_cluster(cluster_id),
+    FOREIGN KEY (news_id)    REFERENCES news_item(news_id)
+);
+
+-- ------------------------------------------------------- strategies (SCD2)
+CREATE TABLE IF NOT EXISTS strategy (
+    strategy_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    code        TEXT NOT NULL UNIQUE,
+    name        TEXT NOT NULL,
+    created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS strategy_version (
+    strategy_version_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    strategy_id  INTEGER NOT NULL,
+    version_no   INTEGER NOT NULL,
+    params_json  TEXT NOT NULL,
+    params_hash  TEXT NOT NULL,
+    valid_from   TEXT NOT NULL,
+    valid_to     TEXT,                        -- NULL means current
+    change_reason TEXT,
+    UNIQUE (strategy_id, version_no),
+    FOREIGN KEY (strategy_id) REFERENCES strategy(strategy_id)
+);
+-- Exactly one current version per strategy (EC-87).
+CREATE UNIQUE INDEX IF NOT EXISTS ux_strategy_current
+    ON strategy_version(strategy_id) WHERE valid_to IS NULL;
+
+-- -------------------------------------------------------------- decisions
+CREATE TABLE IF NOT EXISTS decision (
+    decision_id  TEXT PRIMARY KEY,
+    as_of        TEXT NOT NULL,
+    strategy_version_id INTEGER,
+    action       TEXT NOT NULL,               -- BUY | SELL | HOLD | REVIEW
+    contract_id  INTEGER,
+    qty          INTEGER,
+    limit_price  REAL,
+    confidence   REAL,
+    capability_level TEXT NOT NULL,           -- L0..L4 at decision time
+    rationale    TEXT,
+    recorded_at  TEXT NOT NULL,
+    FOREIGN KEY (strategy_version_id) REFERENCES strategy_version(strategy_version_id),
+    FOREIGN KEY (contract_id) REFERENCES option_contract(contract_id)
+);
+
+CREATE TABLE IF NOT EXISTS rejection (
+    rejection_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    as_of        TEXT NOT NULL,
+    rule_code    TEXT NOT NULL,               -- R1..R14, EC-nn
+    detail       TEXT,
+    contract_id  INTEGER,
+    recorded_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_rejection_rule ON rejection(rule_code, as_of);
+
+-- ------------------------------------------------- execution (event-sourced)
+CREATE TABLE IF NOT EXISTS order_events (
+    event_id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id        TEXT NOT NULL,
+    seq             INTEGER NOT NULL,
+    event_type      TEXT NOT NULL CHECK (event_type IN
+        ('created','submitted','submission_unknown','accepted','partially_filled',
+         'filled','cancel_requested','cancelled','rejected','expired','replaced')),
+    payload_json    TEXT,
+    occurred_at     TEXT NOT NULL,
+    recorded_at     TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    UNIQUE (order_id, seq)
+);
+
+CREATE TABLE IF NOT EXISTS fill (
+    fill_id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id        TEXT NOT NULL,
+    contract_id     INTEGER NOT NULL,
+    qty             INTEGER NOT NULL,
+    price           REAL NOT NULL,
+    fees            REAL NOT NULL,
+    spread_at_fill  REAL,
+    repriced_estimate REAL,                   -- for divergence measurement (PRD 6.6)
+    filled_at       TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    FOREIGN KEY (contract_id) REFERENCES option_contract(contract_id)
+);
+
+CREATE TABLE IF NOT EXISTS position (
+    contract_id   INTEGER PRIMARY KEY,
+    qty           INTEGER NOT NULL,
+    avg_cost      REAL NOT NULL,
+    opened_at     TEXT NOT NULL,
+    mark          REAL,
+    unrealized    REAL,
+    version       INTEGER NOT NULL DEFAULT 0,
+    FOREIGN KEY (contract_id) REFERENCES option_contract(contract_id)
+);
+
+CREATE TABLE IF NOT EXISTS account_snapshot (
+    as_of         TEXT PRIMARY KEY,
+    cash          REAL NOT NULL,
+    equity        REAL NOT NULL,
+    buying_power  REAL NOT NULL,
+    realized_pnl  REAL NOT NULL,
+    unrealized_pnl REAL NOT NULL,
+    friction_spent_today REAL NOT NULL DEFAULT 0,
+    recorded_at   TEXT NOT NULL
+);
+
+-- --------------------------------------------------------------- learning
+CREATE TABLE IF NOT EXISTS reflection (
+    reflection_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    decision_id   TEXT NOT NULL,
+    pending       INTEGER NOT NULL DEFAULT 1,
+    outcome_raw   REAL,
+    outcome_alpha REAL,
+    holding_minutes INTEGER,
+    resolved_at   TEXT,                       -- point-in-time gate (EC-43)
+    text          TEXT,
+    recorded_at   TEXT NOT NULL,
+    FOREIGN KEY (decision_id) REFERENCES decision(decision_id)
+);
+
+CREATE TABLE IF NOT EXISTS source_reliability (
+    source      TEXT NOT NULL,
+    valid_from  TEXT NOT NULL,
+    valid_to    TEXT,
+    weight      REAL NOT NULL,
+    PRIMARY KEY (source, valid_from)
+);
+
+-- ------------------------------------------------------------- operations
+CREATE TABLE IF NOT EXISTS source_health (
+    source        TEXT PRIMARY KEY,
+    last_success  TEXT,
+    last_failure  TEXT,
+    error_count_1h INTEGER NOT NULL DEFAULT 0,
+    staleness_s   INTEGER,
+    status        TEXT NOT NULL,              -- healthy | degraded | dead
+    detail        TEXT,
+    updated_at    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS capability_event (
+    event_id    INTEGER PRIMARY KEY AUTOINCREMENT,
+    at          TEXT NOT NULL,
+    level       TEXT NOT NULL CHECK (level IN ('L0','L1','L2','L3','L4')),
+    reason      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_capability_at ON capability_event(at);
+
+CREATE TABLE IF NOT EXISTS model_call (
+    call_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    at           TEXT NOT NULL,
+    provider     TEXT NOT NULL,
+    model        TEXT NOT NULL,
+    task         TEXT NOT NULL,
+    prompt_tokens INTEGER,
+    completion_tokens INTEGER,
+    cost_usd     REAL NOT NULL DEFAULT 0,
+    latency_ms   INTEGER,
+    status       TEXT NOT NULL,
+    error        TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_model_call_at ON model_call(at);
+
+CREATE TABLE IF NOT EXISTS quota_ledger (
+    provider     TEXT NOT NULL,
+    window_start TEXT NOT NULL,
+    requests     INTEGER NOT NULL DEFAULT 0,
+    tokens       INTEGER NOT NULL DEFAULT 0,
+    reset_at     TEXT,
+    PRIMARY KEY (provider, window_start)
+);
+
+CREATE TABLE IF NOT EXISTS heartbeat (
+    component  TEXT PRIMARY KEY,
+    last_seen  TEXT NOT NULL,
+    status     TEXT NOT NULL,
+    detail     TEXT
+);
+
+CREATE TABLE IF NOT EXISTS schema_version (
+    version    INTEGER PRIMARY KEY,
+    applied_at TEXT NOT NULL
+);

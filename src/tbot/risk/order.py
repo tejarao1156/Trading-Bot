@@ -1,0 +1,109 @@
+"""Order intent — what the risk manager inspects before anything reaches a broker."""
+
+from __future__ import annotations
+
+import datetime as dt
+from dataclasses import dataclass, field
+from enum import StrEnum
+
+from tbot.data.chain import OptionQuote
+
+__all__ = ["AccountState", "Leg", "OrderIntent", "OrderType", "Side"]
+
+
+class Side(StrEnum):
+    BUY = "buy"
+    SELL = "sell"
+
+
+class OrderType(StrEnum):
+    LIMIT = "limit"
+    MARKET = "market"     # defined so it can be rejected explicitly, never used
+
+
+@dataclass(frozen=True, slots=True)
+class Leg:
+    quote: OptionQuote
+    side: Side
+    ratio: int = 1
+
+    @property
+    def is_short(self) -> bool:
+        return self.side is Side.SELL
+
+
+@dataclass(frozen=True, slots=True)
+class OrderIntent:
+    """A proposed trade, before any gate has run."""
+
+    legs: list[Leg]
+    quantity: int
+    limit_price: float                # net debit per contract, in dollars per share
+    order_type: OrderType = OrderType.LIMIT
+    submitted_at: dt.datetime | None = None
+    profit_target: float | None = None   # dollars per contract
+    horizon: str = "swing"               # "intraday" | "swing"
+    quote_age_s: float = 0.0
+    underlying_age_s: float = 0.0
+    meta: dict = field(default_factory=dict)
+
+    @property
+    def is_spread(self) -> bool:
+        return len(self.legs) > 1
+
+    @property
+    def net_debit(self) -> float:
+        """Cost per contract in dollars."""
+        return self.limit_price * 100.0 * self.quantity
+
+    @property
+    def has_uncovered_short(self) -> bool:
+        """A short leg with no long leg of the same right protecting it."""
+        for leg in self.legs:
+            if not leg.is_short:
+                continue
+            covered = any(
+                (not other.is_short)
+                and other.quote.right == leg.quote.right
+                and other.quote.expiry == leg.quote.expiry
+                and other.ratio >= leg.ratio
+                for other in self.legs
+            )
+            if not covered:
+                return True
+        return False
+
+    @property
+    def spread_width(self) -> float | None:
+        if not self.is_spread:
+            return None
+        strikes = [leg.quote.strike for leg in self.legs]
+        return max(strikes) - min(strikes)
+
+    def round_trip_friction(self) -> float | None:
+        """Total dollars of bid-ask crossed to enter and exit this position.
+
+        A spread crosses two markets, which is why narrow spreads lose to
+        friction and wide ones do not.
+        """
+        total = 0.0
+        for leg in self.legs:
+            f = leg.quote.round_trip_friction()
+            if f is None:
+                return None
+            total += f * leg.ratio
+        return total * self.quantity
+
+
+@dataclass(frozen=True, slots=True)
+class AccountState:
+    """What the risk manager needs to know about the account right now."""
+
+    equity: float
+    cash: float
+    buying_power: float
+    account_type: str = "margin"            # "margin" | "cash"
+    friction_spent_today: float = 0.0
+    open_positions: int = 0
+    maintenance_excess: float = 0.0
+    trades_today: int = 0
