@@ -474,7 +474,8 @@ def create_app(state: DashboardState) -> FastAPI:
                 "opened_at": p.opened_at.isoformat() if p.opened_at else None,
                 "closed_at": p.closed_at.isoformat() if p.closed_at else None,
             }
-            for p in pf.positions.values() if not p.is_open and p.closed_at
+            # Snapshot before iterating: the trading loop mutates this dict.
+            for p in list(pf.positions.values()) if not p.is_open and p.closed_at
         ]
         rows.sort(key=lambda r: r["closed_at"] or "", reverse=True)
         return rows[:limit]

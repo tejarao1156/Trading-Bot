@@ -235,3 +235,47 @@ def test_reducing_without_flipping_leaves_the_cost_basis_alone():
     pos = pf.positions["X"]
     assert pos.quantity == 3
     assert pos.avg_cost == 3.00
+
+
+def test_reading_positions_while_the_loop_writes_them_does_not_raise():
+    """The dashboard serves from a separate thread while the trading loop calls
+    `apply_fill`, which does a `setdefault` on the positions dict. Iterating it
+    live raises "dictionary changed size during iteration" and 500s the
+    positions panel at the exact moment a fill lands -- which is when someone is
+    most likely to be looking at it.
+    """
+    import datetime as dt
+    import threading
+
+    from tbot.broker.base import Fill
+    from tbot.risk.portfolio import Portfolio
+
+    at = dt.datetime(2026, 9, 8, 14, tzinfo=dt.UTC)
+    pf = Portfolio(starting_cash=500_000.0)
+    errors: list[BaseException] = []
+    stop = threading.Event()
+
+    def write():
+        for i in range(2000):
+            if stop.is_set():
+                return
+            pf.apply_fill(Fill(occ_symbol=f"S{i}", quantity=1, price=1.0,
+                               fees=0.0, filled_at=at), fill_key=f"k{i}")
+
+    def read():
+        try:
+            for _ in range(2000):
+                _ = pf.open_positions
+                _ = pf.unpriceable({})
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            stop.set()
+
+    w = threading.Thread(target=write)
+    r = threading.Thread(target=read)
+    w.start()
+    r.start()
+    w.join()
+    r.join()
+    assert not errors, f"reading raced the writer: {errors[0]!r}"

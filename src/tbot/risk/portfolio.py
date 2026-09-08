@@ -166,7 +166,15 @@ class Portfolio:
     # ------------------------------------------------------------------ views
     @property
     def open_positions(self) -> list[Position]:
-        return [p for p in self.positions.values() if p.is_open]
+        # `list(...)` first, deliberately. The dashboard serves from a separate
+        # thread while the trading loop calls `apply_fill`, which does a
+        # `setdefault` on this dict -- so iterating it live raises
+        # "dictionary changed size during iteration" and 500s the positions
+        # panel at the exact moment a fill lands, which is when someone is most
+        # likely to be looking at it. Copying the values under one bytecode
+        # operation is enough: the reader wants a consistent snapshot, not a
+        # lock the writer would have to wait on.
+        return [p for p in list(self.positions.values()) if p.is_open]
 
     def friction_spent(self, day: dt.date) -> float:
         return self.friction_by_day.get(day, 0.0)
