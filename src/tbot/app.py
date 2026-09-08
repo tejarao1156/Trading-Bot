@@ -346,6 +346,19 @@ class Application:
             closer()
 
 
+STALE_BAR_LIMIT_S = 900.0
+"""How old the intraday series may be before the chart reads as absent.
+
+Fifteen minutes, on five-minute bars. At that age the series is missing three of
+its 390 and still describes the market; at an hour it is missing twelve and the
+RSI it produces is about a market that has moved on.
+
+Absent rather than stale is the important half. The conviction model treats an
+absent chart as no evidence and a stale one as evidence, so a confident number
+computed from old bars is worse than no number at all.
+"""
+
+
 def _register_sources(registry: SourceRegistry) -> None:
     """Register every source, and never let a disabled one count as critical.
 
@@ -873,8 +886,29 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
         if dashboard is not None:
             dashboard.daily_closes = bar_cache["daily"]
 
+        # A cached series is kept when a fetch fails, which is right -- one bad
+        # response must not erase the chart. Measured live: this vendor returned
+        # 400 for a single cycle at 04:19 and 200 again minutes later, with no
+        # header or path change involved.
+        #
+        # But it is bounded. These are five-minute bars, so a series fifteen
+        # minutes old is missing three of its 390 and still describes the
+        # market; an hour old it is missing twelve, and the RSI it produces is
+        # about a market that has moved on. Past the bound the chart becomes
+        # *absent* rather than stale, because the conviction model treats an
+        # absent chart as no evidence and a stale one as evidence -- and a
+        # confident number computed from old bars is worse than no number.
         series = bar_cache["series"]
-        return read_regime(series) if series is not None else None
+        at = bar_cache["at"]
+        if series is None or at is None:
+            return None
+        age_s = (now_ - at).total_seconds()
+        if age_s > STALE_BAR_LIMIT_S:
+            log.warning("five-minute bars are %.0f minutes old, past the "
+                        "%.0f-minute limit; the chart reads as absent rather "
+                        "than stale", age_s / 60, STALE_BAR_LIMIT_S / 60)
+            return None
+        return read_regime(series)
 
     def get_marks() -> dict[str, float]:
         """Current mid for every contract in the latest snapshot.
