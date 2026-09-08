@@ -162,6 +162,17 @@ class LearningLoop:
                 # different and much less useful thing.
                 "greeks": greeks or {},
             }
+            # Written now rather than when something else happens to settle.
+            # `save` used to be reached only from the calibration branch, which
+            # runs only when a lesson resolved in the same cycle -- and in an
+            # ordinary session nothing resolves for the length of the holding
+            # window. So every decision made inside that window lived in memory
+            # alone: measured on 2026-09-08, three fills at 10:26 ET were
+            # recorded, the service restarted at 12:21, and the three real round
+            # trips of that session produced no lesson at all while the loop
+            # reported "no resolved trades yet" and looked healthy.
+            self.save()
+
         return stored
 
     # ---------------------------------------------------------------- settle

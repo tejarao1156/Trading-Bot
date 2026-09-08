@@ -112,3 +112,49 @@ def test_size_scales_every_term_together():
     four = _t(spot_out=356.0, quantity=4, net=400.0)
     assert four.delta_pnl == pytest.approx(one.delta_pnl * 4)
     assert four.theta_pnl == pytest.approx(one.theta_pnl * 4)
+
+
+def test_a_winning_lesson_never_states_arithmetic_that_does_not_add_up():
+    """The sentence asserted an identity the numbers do not satisfy.
+
+    "the move earned $181 and costs took $1 of it (1%), leaving $196" is what
+    the live loop wrote on 2026-09-08. It reads as $181 - $1 = $196, which is
+    false, because `net` is the realised profit and loss while the delta term is
+    only one component of it: vega, the second-order remainder and anything the
+    recorded greeks do not explain all sit between them.
+
+    A lesson is the record the learning loop is judged on. One whose own numbers
+    contradict each other is worse than no lesson, because it is specific,
+    plausible and wrong -- and it teaches a reader that the delta term explains
+    the outcome when it does not.
+    """
+    import re
+
+    # A trade that made money on direction and rather more overall, because
+    # implied volatility rose while it was held.
+    a = _t(spot_out=356.0, iv_out=0.52, net=196.0, entry_price=1.94,
+           exit_price=3.90, holding_days=0.04)
+    assert a.primary_cause == "direction"
+
+    figures = [float(x.replace(",", ""))
+               for x in re.findall(r"\$(-?[\d,]+)", a.lesson)]
+    assert len(figures) >= 3, a.lesson
+    earned, costs, net = figures[0], figures[1], figures[-1]
+    if abs(round(earned - costs) - round(net)) >= 1.0:
+        # They do not reconcile, so the lesson must say so rather than imply
+        # a subtraction the reader can check and find wrong.
+        assert "unexplained" in a.lesson or "residual" in a.lesson, (
+            f"the lesson implies {earned} - {costs} = {net}, which is false, "
+            f"and names no residual: {a.lesson!r}")
+
+
+def test_a_lesson_that_does_reconcile_stays_plain():
+    """No residual clause where there is no residual to report."""
+    # Chosen so the components actually sum: delta $70.00, theta -$0.26,
+    # friction $1.00, no volatility change, so net is exactly $68.74 and there
+    # is nothing left over to report.
+    a = _t(spot_out=352.0, net=68.74, entry_price=3.00, exit_price=3.6874,
+           holding_days=0.01, friction=1.0, iv_out=0.45)
+    assert a.primary_cause == "direction"
+    assert abs(a.unexplained) < 0.01, a.unexplained
+    assert "residual" not in a.lesson, a.lesson

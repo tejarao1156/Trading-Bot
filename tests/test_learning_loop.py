@@ -565,3 +565,44 @@ def test_what_was_learned_survives_a_restart(tmp_path):
     path = tmp_path / "calibration.json"
     Calibration(source_weights={"electrek": 0.31}, observations=44).save(path)
     assert Calibration.load(path).source_weights["electrek"] == 0.31
+
+
+def test_a_recorded_belief_is_on_disk_before_anything_settles(tmp_path):
+    """`save()` was called only inside `if lessons:`.
+
+    So a belief recorded this cycle reached disk only as a side effect of some
+    *other* decision maturing in the same cycle -- and in an ordinary session
+    nothing matures for the length of the holding window. Every decision made in
+    that window lived in memory alone.
+
+    Measured on the live run of 2026-09-08: three fills at 10:26 ET were
+    recorded, the service restarted at 12:21, and `lessons.json` still carried
+    only the entries written at 10:46. The three real round trips of the session
+    produced no lesson at all, while the loop reported "no resolved trades yet"
+    and looked healthy. The learning-durability work made the *format* survive a
+    restart; the caller never wrote it.
+
+    A loop that only persists what it has already graded cannot learn across the
+    restart that interrupts the grading.
+    """
+    import datetime as dt
+
+    from tbot.learning.loop import LearningLoop
+
+    path = tmp_path / "lessons.json"
+    loop = LearningLoop(path=path)
+    now = dt.datetime(2026, 9, 8, 14, 26, tzinfo=dt.UTC)
+    assert loop.record(
+        decision_id="d1", now=now, occ_symbol="TSLA260918C00385000",
+        direction="up", confidence=0.62, event_class="structural",
+        sources=("chart",), level="L4", entry_price=3.45, spot=356.55)
+
+    assert path.exists(), "nothing settled, so nothing was written"
+
+    # What a replacement process sees.
+    revived = LearningLoop(path=path)
+    revived.load()
+    assert "d1" in revived.reflections.pending, \
+        "the belief did not survive the restart that interrupted its window"
+    assert "d1" in revived._entry, \
+        "the entry conditions went with it, so it can never be graded"

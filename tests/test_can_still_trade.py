@@ -222,14 +222,27 @@ def test_the_test_suite_can_never_write_into_the_live_book():
     destroy the thing the run exists to produce.
     """
     import os
+    from pathlib import Path
 
     from tbot.config import load_config
 
     live = os.path.expanduser("~/.trading-bot")
     cfg = load_config(env={"TBOT_DATA_DIR": "/tmp/tbot-isolated-check"})
-    assert not str(cfg["sqlite_path"]).startswith(live), (
-        "config resolved to the live database despite an explicit data dir"
-    )
+
+    # Every path, not just the ledger. Checking `sqlite_path` alone was how the
+    # *second* half of this leaked: the same run left three resolved lessons in
+    # ~/.trading-bot/lessons.json, from contracts the venue never filled, and
+    # they sat there teaching the calibrator from a test process for most of a
+    # session while the ledger itself was already clean.
+    paths = {k: v for k, v in cfg.items()
+             if isinstance(v, (str, Path)) and ("path" in k or "dir" in k)
+             and str(v).startswith("/")}
+    assert paths, "no paths in the config to check"
+    for key, value in paths.items():
+        assert not str(value).startswith(live), (
+            f"{key} resolved to the live data directory despite an explicit "
+            f"TBOT_DATA_DIR; a test that can reach the operator's real book is "
+            f"a test that can destroy the thing the run exists to produce")
     assert "/tmp/tbot-isolated-check" in str(cfg["sqlite_path"])
 
 

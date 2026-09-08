@@ -108,13 +108,14 @@ def attribute(
 
     cause, lesson = _read(net=net, d=d_pnl, t=t_pnl, v=v_pnl, f=fric,
                           holding_days=holding_days, entry_price=entry_price,
-                          quantity=quantity)
+                          quantity=quantity, unexplained=unexplained)
     return Attribution(net=net, delta_pnl=d_pnl, theta_pnl=t_pnl, vega_pnl=v_pnl,
                        friction=fric, unexplained=unexplained,
                        primary_cause=cause, lesson=lesson)
 
 
-def _read(*, net, d, t, v, f, holding_days, entry_price, quantity) -> tuple[str, str]:
+def _read(*, net, d, t, v, f, holding_days, entry_price, quantity,
+          unexplained=None) -> tuple[str, str]:
     """Name the dominant cause and write the lesson it implies.
 
     Written by code rather than by a language model. The record itself has to be
@@ -133,9 +134,23 @@ def _read(*, net, d, t, v, f, holding_days, entry_price, quantity) -> tuple[str,
 
     if net > 0 and d > 0:
         share = cost_total / (d if d else 1.0)
+        # The residual is stated rather than buried. `net` is the realised
+        # profit and loss; `d` is one component of it, and vega plus everything
+        # the recorded greeks do not explain sits between them. Written as a
+        # bare "earned X, costs took Y, leaving Z" the sentence reads as a
+        # subtraction, and on the live loop of 2026-09-08 that subtraction was
+        # visibly false: "$181 earned, $1 of costs, leaving $196". A lesson
+        # whose own arithmetic a reader can check and find wrong is worse than
+        # no lesson, because it is specific and plausible.
+        rest = net - (d - cost_total)
+        word = "added" if rest > 0 else "took back"
+        tail = (f" Volatility and what the entry greeks do not explain "
+                f"{word} a residual ${abs(rest):,.0f}."
+                if abs(rest) >= 1.0 else "")
         return "direction", (
             f"right on direction: the move earned ${d:,.0f} and costs took "
-            f"${cost_total:,.0f} of it ({share:.0%}), leaving ${net:,.0f}."
+            f"${cost_total:,.0f} of it ({share:.0%}); the trade netted "
+            f"${net:,.0f}.{tail}"
         )
     if net > 0 and d <= 0:
         return "volatility" if (v or 0) > 0 else "other", (
