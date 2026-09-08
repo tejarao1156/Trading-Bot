@@ -382,11 +382,15 @@ def _exit_limit(quote, urgency: str) -> float:
     """A sell limit that actually fills.
 
     Rounded **down** to the tick, because a sell rounded to nearest can land a
-    cent above the bid and rest there. On an immediate exit the whole bid is
-    taken; otherwise the mid is offered and the spread is split.
+    cent above the bid and rest there. The bid is taken on every exit, urgent or
+    not. Offering the mid to split the spread landed a cent above the bid on
+    both positions in the end-to-end fixture, 0.71 against a 0.70 bid and 0.91
+    against a 0.90 bid, and a limit inside the quote does not fill: once the
+    simulator stopped filling every sell unconditionally, two exits of two
+    rested while the positions rode on, which is the failure exits exist to
+    prevent. ``urgency`` is kept because the caller still distinguishes the
+    cases and a venue model may one day sweep below the bid to get out.
     """
     from tbot.compute.repricer import round_to_tick
 
-    if urgency == "immediate" or quote.mid is None:
-        return round_to_tick(max(quote.bid, 0.01), "down")
-    return round_to_tick(max(quote.mid, quote.bid), "down")
+    return round_to_tick(max(quote.bid, 0.01), "down")

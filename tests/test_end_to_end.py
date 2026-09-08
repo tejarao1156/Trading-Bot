@@ -215,9 +215,14 @@ def test_a_fill_becomes_a_recorded_belief(app, monkeypatch):
         EventClass.ANALYST_RATING,
         "Morgan Stanley upgrades Tesla, raises price target to $500"))
     result = app.run_once(NOW)
-    if not result.orders:
+    filled = [o for o in result.orders if o.fills]
+    if not filled:
         pytest.skip("nothing filled on this fixture")
-    assert len(app.learning.reflections.pending) == len(result.orders)
+    # A *fill* is the belief, not a submission. These counts were only ever
+    # equal because the simulator filled every order it was handed; on this
+    # fixture the 1.20/1.24 contract is proposed at 1.23 and rests, which is a
+    # correct outcome and must not be recorded as a decision with an entry price.
+    assert len(app.learning.reflections.pending) == len(filled)
 
 
 def test_lessons_survive_a_restart(app, monkeypatch, tmp_path):

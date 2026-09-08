@@ -6,14 +6,25 @@ produces a strategy that dies on contact with a venue.
 
 Specifically:
 
-* Fills cross half the spread by default, never the mid.
+* Fills cross half the spread, never the mid: a buy pays the displayed ask and a
+  sell receives the displayed bid, and nothing fills inside the quote.
 * An order that would exceed the quoted size is capped, because a $2,000 account
   does not get to fill 500 contracts against a 3-lot offer.
 * Partial fills happen, since the paper venue produces them and code that has
   never seen one will mishandle it.
-* Fees are deducted even though a paper venue charges none.
-* A limit that does not reach the market does not fill. There is no "close
-  enough".
+* Fees are deducted even though a paper venue charges none, commission included.
+* A limit that does not reach the market does not fill, in either direction.
+  There is no "close enough".
+
+``crossing`` multiplies the *half* spread, so 1.0 is one half spread of
+concession per side and the docstring line above is literally true. It defaulted
+to 0.5, a quarter spread, which on a 1.38/1.42 quote filled a buy at 1.41 and a
+sell at 1.39: $1 a contract of unearned price improvement on each side, invented
+by the one component whose job is to assume the worst. It also put the fill model
+exactly 2x out of step with ``OptionQuote.round_trip_friction()``, which charges
+the full $4.00 spread on that quote, so every cost gate was calibrated against a
+cost the simulator half-rebated. At 1.0 the two agree. Above 1.0 is the stress
+case where the displayed book is not the book that fills.
 """
 
 from __future__ import annotations
@@ -28,22 +39,59 @@ from tbot.risk.order import OrderIntent, Side
 __all__ = ["SimulatedBroker"]
 
 
+def _signed_net(values: list[float], intent: OrderIntent) -> float:
+    """Combine per-leg prices the way the account experiences them.
+
+    Positive is a debit the account pays, negative a credit it receives.
+    """
+    return sum(
+        v * leg.ratio * (1 if leg.side is Side.BUY else -1)
+        for v, leg in zip(values, intent.legs, strict=True)
+    )
+
+
+def _limit_is_reached(net: float, mid_net: float, limit: float) -> bool:
+    """Does this net price satisfy the order's limit?
+
+    ``limit_price`` is positive in both directions: a maximum debit on an order
+    the account pays for, a minimum credit on one it is paid for. Comparing the
+    signed net straight against it, as this did, filled every exit
+    unconditionally: a lone sell leg on a 1.38/1.42 quote nets about -1.38, and
+    -1.38 is never greater than a limit of 1.40, so the reject branch was
+    unreachable for any single-leg sell. Exits are the only sells the engine
+    builds, which made simulated exit fill probability 100% whatever limit was
+    asked for, and every exit rule measured against it was measured against a
+    number the simulator had invented.
+
+    Direction is read from the net at the mids rather than at the fill prices,
+    so widening the crossing concession cannot reclassify a debit order as a
+    credit one at the boundary.
+    """
+    if mid_net < 0.0:
+        return -net >= limit - 1e-9
+    return net <= limit + 1e-9
+
+
 class SimulatedBroker(Broker):
     """A deliberately pessimistic paper venue."""
 
     def __init__(
         self,
         *,
-        crossing: float = 0.5,
+        crossing: float = 1.0,
         respect_quote_size: bool = True,
         partial_fill_ratio: float | None = None,
         assumed_size_when_unknown: int = 1,
+        commission_per_contract: float | None = None,
         clock: dt.datetime | None = None,
     ):
         self.crossing = crossing
         self.respect_quote_size = respect_quote_size
         self.partial_fill_ratio = partial_fill_ratio
         self.assumed_size_when_unknown = assumed_size_when_unknown
+        # ``None`` means this venue charges whatever config says. A number
+        # prices one venue under its own agreement without moving the default.
+        self.commission_per_contract = commission_per_contract
         self._clock = clock
         self._orders: dict[str, PlacedOrder] = {}
         self._by_key: dict[str, str] = {}
@@ -96,8 +144,10 @@ class SimulatedBroker(Broker):
         ts = intent.submitted_at or self.now()
 
         prices: list[float] = []
+        mids: list[float] = []
         for leg in intent.legs:
-            px = self._fill_price(leg.quote, leg.side)
+            mid = leg.quote.mid
+            px = None if mid is None else self._fill_price(leg.quote, leg.side)
             if px is None:
                 order = PlacedOrder(
                     order_id=order_id, idempotency_key=idempotency_key,
@@ -107,13 +157,12 @@ class SimulatedBroker(Broker):
                 self._record(order)
                 return order
             prices.append(px)
+            mids.append(mid)   # mid is not None here: _fill_price returned a price
 
-        # Net debit the venue would charge, signed by side.
-        net = sum(
-            px * leg.ratio * (1 if leg.side is Side.BUY else -1)
-            for px, leg in zip(prices, intent.legs, strict=True)
-        )
-        if net > intent.limit_price + 1e-9:
+        # Net the venue would charge, signed by side: positive is a debit the
+        # account pays, negative a credit it receives.
+        net = _signed_net(prices, intent)
+        if not _limit_is_reached(net, _signed_net(mids, intent), intent.limit_price):
             order = PlacedOrder(
                 order_id=order_id, idempotency_key=idempotency_key,
                 status=OrderStatus.ACCEPTED, intent=intent, submitted_at=ts,
@@ -135,7 +184,7 @@ class SimulatedBroker(Broker):
         if self.partial_fill_ratio is not None and qty > 1:
             qty = max(1, int(qty * self.partial_fill_ratio))
 
-        sched = schedule_for(ts.date())
+        sched = schedule_for(ts.date(), commission=self.commission_per_contract)
         fills = []
         for px, leg in zip(prices, intent.legs, strict=True):
             n = qty * leg.ratio

@@ -4,7 +4,13 @@ import datetime as dt
 import pytest
 
 from tbot.broker.base import OrderStatus
-from tbot.broker.fees import SCHEDULES, round_trip_fees, schedule_for
+from tbot.broker.fees import (
+    SCHEDULES,
+    commission_per_contract,
+    round_trip_fees,
+    schedule_for,
+    set_commission_per_contract,
+)
 from tbot.broker.simulator import SimulatedBroker
 from tbot.risk.order import Leg, OrderIntent, Side
 from tests.test_risk_rules import TRADING_TS, quote
@@ -22,6 +28,19 @@ def intent(**kw) -> OrderIntent:
 @pytest.fixture()
 def broker():
     return SimulatedBroker(clock=TRADING_TS)
+
+
+@pytest.fixture()
+def commission():
+    """Set the commission and put it back afterwards.
+
+    The default is process-wide, because it comes from config once at startup
+    rather than per order. A test that changed it and walked away would reprice
+    every later test in the session.
+    """
+    before = commission_per_contract()
+    yield set_commission_per_contract
+    set_commission_per_contract(before)
 
 
 # --------------------------------------------------------------------- fees
@@ -62,11 +81,25 @@ def test_fill_crosses_the_spread_against_us_never_the_mid(broker):
     assert order.fills[0].price > q.mid
 
 
-def test_crossing_can_be_stressed_to_full_spread():
+def test_crossing_one_pays_the_displayed_ask():
+    """This is now the default, not a stress setting: crossing multiplies the
+    half spread, so 1.0 is one half spread of concession, which is what
+    round_trip_friction charges each way.
+    """
     q = quote()
     b = SimulatedBroker(crossing=1.0, clock=TRADING_TS)
     order = b.submit(intent(limit_price=3.0), "k")
     assert order.fills[0].price == pytest.approx(q.ask)
+
+
+def test_crossing_can_be_stressed_beyond_the_displayed_quote():
+    """The knob still goes further, for the case where the displayed book is
+    not the book that fills.
+    """
+    q = quote()
+    b = SimulatedBroker(crossing=2.0, clock=TRADING_TS)
+    order = b.submit(intent(limit_price=3.0), "k-stress")
+    assert order.fills[0].price > q.ask
 
 
 def test_a_limit_that_does_not_reach_the_market_rests_unfilled(broker):
@@ -221,3 +254,137 @@ def test_a_quote_reports_whether_sizes_are_known():
 
     assert quote().sizes_known
     assert not dataclasses.replace(quote(), ask_size=None).sizes_known
+
+
+# ------------------------------------------------- limits in both directions
+def test_a_sell_below_its_limit_does_not_fill():
+    """Regression. The limit test compared a *signed* net against a positive
+    limit, and a lone sell leg nets about -1.38, which is never greater than a
+    limit of 1.40. Every exit therefore filled whatever limit the engine chose,
+    so exit fill probability was 100% by construction and every exit rule
+    downstream was measured against a number the simulator had invented. 1.40 is
+    exactly what ``engine._exit_limit`` offers on this quote when the exit is not
+    urgent: the mid, rounded down to the tick, a full cent above the bid.
+    """
+    b = SimulatedBroker(clock=TRADING_TS)
+    order = b.submit(
+        intent(legs=[Leg(quote=quote(), side=Side.SELL)], limit_price=1.40),
+        "sell-above-the-bid",
+    )
+    assert order.status is OrderStatus.ACCEPTED
+    assert order.fills == []
+
+
+def test_a_sell_at_the_bid_fills():
+    """The other half of the same rule: a limit the market does reach fills."""
+    b = SimulatedBroker(clock=TRADING_TS)
+    order = b.submit(
+        intent(legs=[Leg(quote=quote(), side=Side.SELL)], limit_price=1.38),
+        "sell-at-the-bid",
+    )
+    assert order.status is OrderStatus.FILLED
+    assert order.fills[0].price == pytest.approx(1.38)
+    assert order.fills[0].quantity == -1
+
+
+def test_a_buy_above_its_limit_does_not_fill():
+    """A limit one cent under the ask is not a fill, however close it looks."""
+    b = SimulatedBroker(clock=TRADING_TS)
+    order = b.submit(intent(limit_price=1.41), "buy-under-the-ask")
+    assert order.status is OrderStatus.ACCEPTED
+    assert order.fills == []
+
+
+def test_a_fill_never_beats_the_displayed_quote():
+    """On 1.38/1.42 the old default filled a buy at 1.41 and a sell at 1.39,
+    because ``crossing`` multiplies the *half* spread and defaulted to 0.5. That
+    is a quarter spread, $1 per contract of unearned price improvement on each
+    side, granted by the one component whose purpose is to assume the worst.
+    """
+    q = quote()
+    b = SimulatedBroker(clock=TRADING_TS)
+    buy = b.submit(intent(limit_price=2.00), "quote-buy")
+    sell = b.submit(intent(legs=[Leg(quote=q, side=Side.SELL)], limit_price=1.00),
+                    "quote-sell")
+    assert buy.fills[0].price >= q.ask
+    assert sell.fills[0].price <= q.bid
+
+
+def test_the_simulator_charges_what_round_trip_friction_reports():
+    """The fill model and the risk gate must price the same trade identically.
+
+    ``OptionQuote.round_trip_friction()`` charges the full 0.04 spread on this
+    quote, $4.00 a contract, and the cost gates are calibrated on it. At
+    crossing=0.5 the simulator took $2.00, exactly half, so every gate was set
+    against a cost the fill model quietly rebated.
+    """
+    q = quote()
+    b = SimulatedBroker(clock=TRADING_TS)
+    buy = b.submit(intent(limit_price=2.00), "friction-buy")
+    sell = b.submit(intent(legs=[Leg(quote=q, side=Side.SELL)], limit_price=1.00),
+                    "friction-sell")
+    conceded = (buy.fills[0].price - q.mid) + (q.mid - sell.fills[0].price)
+    assert conceded * 100.0 == pytest.approx(q.round_trip_friction())
+
+
+@pytest.mark.xfail(
+    reason="PlacedOrder.filled_quantity sums signed fill quantities, so a 1x1 "
+           "spread reports 0 of 1 filled while its own status says FILLED, and "
+           "leaves_quantity then claims the whole order is still working. The "
+           "fix belongs in broker/base.py, which this change does not own. Left "
+           "non-strict on purpose: whoever fixes base.py should see an XPASS and "
+           "delete this marker, not a red suite.",
+)
+def test_filled_quantity_does_not_cancel_out_on_a_spread(broker):
+    lo = quote(strike=380.0)
+    hi = quote(strike=400.0, occ_symbol="TSLA260918C00400000", bid=0.60, ask=0.62)
+    order = broker.submit(
+        intent(legs=[Leg(quote=lo, side=Side.BUY), Leg(quote=hi, side=Side.SELL)],
+               limit_price=2.0),
+        "spread-quantity",
+    )
+    assert order.status is OrderStatus.FILLED
+    assert order.filled_quantity == 1
+    assert order.leaves_quantity == 0
+
+
+# ------------------------------------------------------------- commission
+def test_commission_reaches_realised_pnl(commission):
+    """Regression. ``FeeSchedule.commission_per_contract`` existed and was wired
+    into buy_fees and sell_fees, but no row in SCHEDULES ever set it and the
+    config key of the same name was read nowhere, so it was always 0.0. A round
+    trip carried $0.09-0.12 of regulatory fees against the $1.30 a broker
+    charging $0.65 a contract takes, flattering every simulated result by about
+    $1.20 a trade.
+    """
+    b = SimulatedBroker(clock=TRADING_TS)
+    free = b.submit(intent(), "no-commission")
+    commission(0.65)
+    charged = b.submit(intent(), "with-commission")
+    assert charged.fills[0].price == free.fills[0].price, "same trade, same price"
+    assert charged.total_fees - free.total_fees == pytest.approx(0.65)
+    assert b.realised_cost(charged) == pytest.approx(b.realised_cost(free) - 0.65)
+
+
+def test_the_configured_commission_lands_in_round_trip_fees(commission):
+    """$0.65 a contract each way is $1.30, against $0.09-0.12 of regulatory fees."""
+    commission(0.65)
+    fees = round_trip_fees(contracts=1, legs=1, premium_per_contract=1.40,
+                           trade_date=dt.date(2026, 9, 3))
+    assert 1.35 < fees < 1.45
+
+
+def test_one_venues_commission_does_not_disturb_the_module_default(commission):
+    """A second venue with its own agreement must not reprice the first."""
+    commission(0.65)
+    b = SimulatedBroker(clock=TRADING_TS, commission_per_contract=0.0)
+    assert b.submit(intent(), "free-venue").total_fees < 0.10
+    assert commission_per_contract() == pytest.approx(0.65)
+
+
+def test_a_negative_commission_is_refused(commission):
+    """A rebate is a real arrangement somewhere, but a simulator that accepts a
+    negative cost is one bad config value away from paying itself to trade.
+    """
+    with pytest.raises(ValueError):
+        commission(-0.10)
