@@ -83,6 +83,7 @@ from tbot.compute.marketview import MarketView
 from tbot.compute.repricer import reprice
 from tbot.market_calendar import ET
 from tbot.research.lab_journal import LabJournal
+from tbot.research.lab_signals import reading_for
 from tbot.research.metrics import MIN_SAMPLE, Metrics, TradeResult, compute_metrics
 from tbot.research.readiness import Readiness, assess_readiness
 from tbot.research.strategy import Category, Evaluation, Horizon, StrategySpec, Verdict
@@ -161,6 +162,30 @@ class BookSpec:
     hypothesis: str
     capital: float = BOOK_CAPITAL
     act_threshold: float = 0.55
+    signal: str = "conviction"
+    """Which direction generator this book expresses, by name.
+
+    Until this existed every book took its direction from the desk's own
+    conviction model, so the three books answered "which contract should this
+    thesis buy" and could not answer "is this thesis worth anything" -- there
+    was only ever one thesis in the room. See `research/lab_signals.py` for the
+    rules and for what each one measured before it was written down.
+    """
+
+    invert: bool = False
+    """Express the opposite side at the same confidence, through the same gate.
+
+    The direct test of "if it reliably loses, do the opposite". A mirror trades
+    on exactly the cycles its parent trades, in the other direction, so the two
+    differ on one variable.
+
+    It is not free money and the arithmetic says so: both sides pay the spread
+    and both pay theta, and a round trip on this chain costs about 2.8% of
+    premium. The mirror of a book losing 2% is a book losing about 0.8%, not a
+    book making 2%. Inversion pays only where the parent's loss exceeds the
+    friction that produced it, which is what the readiness gate measures.
+    """
+
     dte_aware: bool = False
     """Whether contract *selection* is reordered by how reachable the target is.
 
@@ -216,6 +241,8 @@ class BookSpec:
             "target_fraction": self.target_fraction,
             "act_threshold": self.act_threshold,
             "dte_aware": self.dte_aware,
+            "signal": self.signal,
+            "invert": self.invert,
         }
 
     def strategy_spec(self) -> StrategySpec:
@@ -301,6 +328,113 @@ BOOKS: tuple[BookSpec, ...] = (
         hypothesis=("at a fifth of the decay rate a directional view has all day "
                     "to be right, and a 25% target is the largest one that stays "
                     "inside a single session's movement"),
+    ),
+    # ---------------------------------------------------------------------
+    # The strategy books. Every one of these runs the *middle* economics --
+    # C_middle's tenor, cap, hold and target, unchanged -- so the only thing
+    # separating any two of them is the rule that supplies the direction. A
+    # book that also varied its economics would be two experiments at once and
+    # the leaderboard could not say which half moved the number.
+    #
+    # Each is paired with its mirror. That is the direct test of "if it
+    # reliably loses, do the opposite", and the pair is what makes the answer
+    # interpretable: a rule and its inverse trade the same cycles in opposite
+    # directions, so the difference between their P&L is the direction, while
+    # the sum of their losses is the friction both of them paid.
+    #
+    # `conviction` has no mirror of its own economics here because C_middle
+    # already is it; `C_middle_inv` is that mirror.
+    # ---------------------------------------------------------------------
+    BookSpec(
+        book_id="C_middle_inv",
+        name="Middle tenor, inverted",
+        dte_min=8, dte_max=21, max_cost_per_contract=700.0,
+        max_hold_hours=3.5, target_fraction=0.35, dte_aware=True,
+        invert=True,
+        hypothesis=("the desk's own conviction model, taken from the other "
+                    "side: if the live path's direction is worse than a coin "
+                    "by more than the round trip costs, this is the book that "
+                    "shows it"),
+    ),
+    BookSpec(
+        book_id="D_momentum",
+        name="Chart momentum",
+        dte_min=8, dte_max=21, max_cost_per_contract=700.0,
+        max_hold_hours=3.5, target_fraction=0.35, dte_aware=True,
+        signal="momentum",
+        hypothesis=("an extended move that is still extending continues far "
+                    "enough, often enough, to pay for the spread; RSI>70 "
+                    "continuing higher was the one rule of 42 that cleared its "
+                    "interval, at 67.3% over 52 observations against a 48.7% "
+                    "base, and it did not survive out of sample"),
+    ),
+    BookSpec(
+        book_id="D_momentum_inv",
+        name="Chart momentum, inverted",
+        dte_min=8, dte_max=21, max_cost_per_contract=700.0,
+        max_hold_hours=3.5, target_fraction=0.35, dte_aware=True,
+        signal="momentum", invert=True,
+        hypothesis="fade the extended move instead of joining it",
+    ),
+    BookSpec(
+        book_id="E_meanrev",
+        name="RSI mean reversion",
+        dte_min=8, dte_max=21, max_cost_per_contract=700.0,
+        max_hold_hours=3.5, target_fraction=0.35, dte_aware=True,
+        signal="mean_reversion",
+        hypothesis=("the textbook rule -- buy at RSI 30, sell at RSI 70 -- "
+                    "which this repository's own bar study contradicts: buying "
+                    "oversold came back at a 40.0% up-rate over 140 five-minute "
+                    "observations against a 50.2% base"),
+    ),
+    BookSpec(
+        book_id="E_meanrev_inv",
+        name="RSI mean reversion, inverted",
+        dte_min=8, dte_max=21, max_cost_per_contract=700.0,
+        max_hold_hours=3.5, target_fraction=0.35, dte_aware=True,
+        signal="mean_reversion", invert=True,
+        hypothesis=("the bar study's own reading: sell RSI 30 and buy RSI 70. "
+                    "If the measurement holds out of sample this is the book "
+                    "that profits from the textbook being wrong"),
+    ),
+    BookSpec(
+        book_id="F_macd",
+        name="MACD crossover",
+        dte_min=8, dte_max=21, max_cost_per_contract=700.0,
+        max_hold_hours=3.5, target_fraction=0.35, dte_aware=True,
+        signal="macd_cross",
+        hypothesis=("the histogram turning marks the start of a leg long "
+                    "enough to pay for the spread; measured at 42.6% over 136 "
+                    "five-minute and 48.1% over 160 hourly observations, both "
+                    "below their base, which argues for the mirror"),
+    ),
+    BookSpec(
+        book_id="F_macd_inv",
+        name="MACD crossover, inverted",
+        dte_min=8, dte_max=21, max_cost_per_contract=700.0,
+        max_hold_hours=3.5, target_fraction=0.35, dte_aware=True,
+        signal="macd_cross", invert=True,
+        hypothesis="fade the crossover, which is the side the measurement took",
+    ),
+    BookSpec(
+        book_id="G_neggamma",
+        name="Momentum, only while dealers are short gamma",
+        dte_min=8, dte_max=21, max_cost_per_contract=700.0,
+        max_hold_hours=3.5, target_fraction=0.35, dte_aware=True,
+        signal="negative_gamma",
+        hypothesis=("below the zero-gamma level dealer hedging runs with the "
+                    "move rather than against it, so the same chart read has "
+                    "flow behind it; this is D_momentum with a regime filter "
+                    "and the pair measures whether the filter is worth "
+                    "anything"),
+    ),
+    BookSpec(
+        book_id="G_neggamma_inv",
+        name="Short-gamma momentum, inverted",
+        dte_min=8, dte_max=21, max_cost_per_contract=700.0,
+        max_hold_hours=3.5, target_fraction=0.35, dte_aware=True,
+        signal="negative_gamma", invert=True,
+        hypothesis="fade the move the amplifying regime is supposed to extend",
     ),
 )
 """The roster. Book A is the control; B and C vary tenor, hold and target together.
@@ -737,7 +871,7 @@ class StrategyLab:
         snapshot of account state once let six orders through on a budget with
         room for fewer.
         """
-        if view.reading is None:
+        if not view.rows:
             return []
         rules = book.spec.exit_rules()
         if too_late_to_open(at, rules):
@@ -754,7 +888,13 @@ class StrategyLab:
             delta_min=cfg["single_leg_delta_min"], delta_max=cfg["single_leg_delta_max"])
         if not rows:
             return []
-        signals = rank_contracts(rows, view.reading, regime=view.chart,
+        # This book's own direction, not the desk's. `conviction` is the
+        # control and returns exactly `view.reading`, so the control book is
+        # the live path unchanged rather than a reimplementation of it.
+        reading = reading_for(view, book.spec.signal, invert=book.spec.invert)
+        if reading is None:
+            return []
+        signals = rank_contracts(rows, reading, regime=view.chart,
                                  data=view.accuracy, chart_cap=self.chart_cap,
                                  act_threshold=book.spec.act_threshold)
         signals = apply_volatility(signals, view.vols,

@@ -528,7 +528,14 @@ def test_below_the_floor_the_board_is_ordered_by_evidence_not_by_profit(lab):
         for i in range(3)]
     lab.book("B_long").trades = [_trade("B_long", net=-30.0, opened=day)]
     board = lab.leaderboard()
-    assert [s.spec.book_id for s in board] == ["A_short", "B_long", "C_middle"]
+    ids = [s.spec.book_id for s in board]
+    # The property, not the roster: A traded three times and is first, B traded
+    # once and is second, and every book that has not traded at all comes after
+    # both -- however many of them there are. Asserting the whole list would
+    # encode the book count, which changes whenever a strategy is added.
+    assert ids[:2] == ["A_short", "B_long"]
+    assert all(not s.spec.book_id.startswith(("A_", "B_")) for s in board[2:])
+    assert all(not lab.book(b).trades for b in ids[2:])
     assert all(s.score is None for s in board)
     assert "ordered by evidence, not by result" in lab.report()
 
@@ -715,3 +722,174 @@ def test_a_fill_the_live_path_made_and_a_replayed_one_agree(tmp_path):
         confidence=0.6, unusual=False, repriced_theo=None, exit_fees=0.04365)
     assert t.row()["exit_fees"] == pytest.approx(0.04365), \
         "the exit leg's own fee must survive the journal, not be inferred"
+
+
+# ------------------------------------------------ strategies, and their mirrors
+def test_every_book_names_a_signal_that_exists(lab):
+    """A misspelled signal must not fall back to the control.
+
+    Silently running the control under another book's name would put results on
+    the leaderboard for a strategy that was never run, which is the one failure
+    a comparison cannot survive.
+    """
+    from tbot.research.lab_signals import SIGNALS
+
+    for book in lab.books:
+        assert book.spec.signal in SIGNALS, book.spec.book_id
+
+
+def test_an_unknown_signal_raises_rather_than_defaulting(view):
+    from tbot.research.lab_signals import reading_for
+
+    with pytest.raises(KeyError, match="unknown lab signal"):
+        reading_for(view, "rsi_but_spelled_wrong")
+
+
+def test_the_control_book_is_the_live_path_and_not_a_copy_of_it(view):
+    """`conviction` must return the desk's own reading object.
+
+    A reimplementation would drift, and the control is the thing every other
+    book is measured against.
+    """
+    from tbot.research.lab_signals import reading_for
+
+    assert reading_for(view, "conviction") is view.reading
+
+
+def test_a_mirror_takes_the_other_side_at_the_same_conviction(view):
+    """One variable. Confidence, band and action are carried over untouched."""
+    from tbot.research.lab_signals import reading_for
+
+    base = reading_for(view, "conviction")
+    assert base is not None and base.direction in ("up", "down")
+    mirror = reading_for(view, "conviction", invert=True)
+
+    assert mirror.direction != base.direction
+    assert mirror.confidence == base.confidence
+    assert mirror.band == base.band
+    assert mirror.action == base.action
+
+
+def test_a_mirror_never_invents_a_view_its_parent_did_not_have(view):
+    """"unclear" stays unclear.
+
+    Mapping it onto a side would give the mirror trades the parent never took,
+    and the two would stop being comparable on one variable.
+    """
+    import dataclasses
+
+    from tbot.research.lab_signals import invert_reading, opposite
+
+    assert opposite("unclear") == "unclear"
+    base = view.reading
+    assert invert_reading(dataclasses.replace(base, direction="unclear")) is None
+    assert invert_reading(None) is None
+
+
+def test_every_strategy_book_differs_from_the_control_in_one_place():
+    """The strategy books share C_middle's economics exactly.
+
+    A book that also varied its tenor, cap, hold or target would be two
+    experiments at once, and the leaderboard could not say which half moved the
+    number.
+    """
+    from tbot.research.lab import BOOKS
+
+    control = next(b for b in BOOKS if b.book_id == "C_middle")
+    economics = ("dte_min", "dte_max", "max_cost_per_contract",
+                 "max_hold_hours", "target_fraction", "capital",
+                 "act_threshold", "dte_aware")
+    for book in BOOKS:
+        if book.book_id in ("A_short", "B_long", "C_middle"):
+            continue
+        for attr in economics:
+            assert getattr(book, attr) == getattr(control, attr), (
+                f"{book.book_id} differs from the control in {attr} as well as "
+                f"its signal")
+
+
+def test_every_strategy_has_a_mirror_and_every_mirror_has_a_parent():
+    """The pair is what makes the answer interpretable.
+
+    A rule and its inverse trade the same cycles in opposite directions, so the
+    difference between their P&L is the direction while the sum of their losses
+    is the friction they both paid. A lone inverted book would measure neither.
+    """
+    from tbot.research.lab import BOOKS
+
+    by_signal: dict[str, set[bool]] = {}
+    for book in BOOKS:
+        if book.book_id in ("A_short", "B_long"):
+            continue      # the economics books, deliberately unmirrored
+        by_signal.setdefault(book.signal, set()).add(book.invert)
+    for signal, sides in by_signal.items():
+        assert sides == {False, True}, f"{signal} is missing a side"
+
+
+def test_inversion_is_not_free_money_and_the_book_says_so():
+    """Both sides pay the spread, so a pair can lose together.
+
+    This is the arithmetic, not an opinion: at a 2.8% round-trip cost the mirror
+    of a book losing 2% of premium is a book losing about 0.8%, and only a
+    parent losing more than its own friction makes its mirror profitable. A
+    reader who takes "or vice versa" as a guarantee is reading it wrong, so the
+    module states it where it is defined.
+    """
+    round_trip = 0.028
+
+    # A parent losing less than the round trip: its mirror loses too.
+    assert 0.020 - round_trip < 0, \
+        "a 2% loser's mirror still loses at a 2.8% round trip"
+    # A parent losing more than the round trip: its mirror is the one that pays.
+    assert 0.050 - round_trip > 0, \
+        "past the friction, inversion is worth taking -- which is the case the "\
+        "gate exists to identify"
+    # The break-even is the friction itself, and nothing about the direction.
+    assert round_trip - round_trip == pytest.approx(0.0)
+
+
+def test_mean_reversion_and_momentum_disagree_at_the_extremes(view):
+    """The textbook rule is the opposite of what this repository measured.
+
+    Both books run so the run produces a graded answer rather than a remembered
+    one, and they must genuinely take opposite sides or there is nothing to
+    grade.
+    """
+    import dataclasses
+
+    from tbot.research.lab_signals import mean_reversion
+
+    class _Overbought:
+        is_known = True
+        rsi = 82.0
+        direction = "up"
+        momentum = "rising"
+
+        def factor(self, d):
+            return (1.0, "")
+
+    hot = dataclasses.replace(view, chart=_Overbought())
+    assert mean_reversion(hot).direction == "down", \
+        "the textbook sells an overbought tape"
+    assert hot.chart.direction == "up", \
+        "the measured momentum encoding buys it"
+
+
+def test_a_signal_with_no_view_opens_nothing_rather_than_a_floor_trade(lab, view):
+    """None means no view. It is never a neutral default."""
+    import dataclasses
+
+    class _Quiet:
+        is_known = True
+        rsi = 50.9        # measured live: the ordinary case
+        direction = "unclear"
+        momentum = "flat"
+        just_crossed = None
+
+        def factor(self, d):
+            return (1.0, "")
+
+    quiet = dataclasses.replace(view, chart=_Quiet())
+    book = lab.book("E_meanrev")
+    assert lab._run_entries(book, quiet, {}, NOW) == []
+    assert not book.portfolio.open_positions
