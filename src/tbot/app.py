@@ -26,6 +26,7 @@ from tbot.broker.base import Broker
 from tbot.broker.simulator import SimulatedBroker
 from tbot.compute.confidence import assess_data, explain
 from tbot.compute.contracts import week_table
+from tbot.compute.conviction import CHART_CAP_WHEN_LIVE
 from tbot.compute.decision import ACT_THRESHOLD, rank_contracts
 from tbot.compute.gex import read_gamma_regime
 from tbot.compute.polarity import direction_for_cluster
@@ -353,10 +354,23 @@ def _structural_reading(snapshot, asof, vols, gamma, regime, accuracy, now):
 def _make_proposer(config: dict, state: DashboardState):
     """Turn the whole signal set into order intents.
 
-    Every component feeds this, and the score is a product so any weak one stops
-    the trade:
+    The score is::
 
-        news x flow x precedent x chart x data quality
+        conviction x flow x precedent x chart x data quality
+
+    where ``conviction`` is the strongest of the independent evidence paths --
+    a corroborated story, or a chart with momentum and extension agreeing.
+
+    News used to sit in that first slot directly, which made it a gate rather
+    than an input: a clear technical setup during a quiet news week scored 0.16
+    against a 0.75 threshold and could never trade. Tesla files an 8-K a median
+    of 21 days apart, so that was most days, and four days of live running
+    produced zero orders. See compute/conviction.py for the paths and for what
+    allowing more than one of them costs.
+
+    Everything after the conviction is a *quality* term -- can this contract be
+    traded, and is the data good enough to price it -- rather than another
+    independent opinion about direction.
 
     Nothing here is decorative. Before this was wired the engine filtered on
     liquidity alone and would have traded without consulting a single signal,
@@ -366,6 +380,8 @@ def _make_proposer(config: dict, state: DashboardState):
     A language model never enters this path. It classifies news upstream; the
     price, the size and the decision are all computed here.
     """
+    chart_cap = 1.0 if config.get("learning_mode", True) else CHART_CAP_WHEN_LIVE
+
     def propose(snapshot: ChainSnapshot, clusters: list[NewsCluster],
                 result: CycleResult) -> list[OrderIntent]:
         now = snapshot.ingest_ts
@@ -484,7 +500,8 @@ def _make_proposer(config: dict, state: DashboardState):
             result.errors.append(f"no contract at or under ${cap:.0f}")
             return []
         signals = rank_contracts(rows, best_reading, precedent=prec,
-                                 regime=regime, data=accuracy)
+                                 regime=regime, data=accuracy,
+                                 chart_cap=chart_cap)
 
         # The volatility reading applies per expiry, so it is folded in after
         # ranking rather than inside score_contract, which sees one contract at a

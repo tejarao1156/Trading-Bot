@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 
 from tbot.compute.confidence import Action, ConfidenceReading, DataAccuracy
 from tbot.compute.contracts import ContractRow
+from tbot.compute.conviction import chart_path, combine_paths, news_path
 from tbot.compute.regime import Regime
 from tbot.learning.precedent import Precedent
 
@@ -98,8 +99,27 @@ class ContractSignal:
     data_factor: float
     action: str
     quantity: int
+    conviction_factor: float = 1.0
+    """The strongest evidence path's score -- what actually entered the product.
+
+    Distinct from ``news_factor``, which stays the raw news reading. When the
+    chart carries a trade the two differ sharply (0.78 against 0.19), and
+    recording only the news would make the decision unreadable afterwards.
+    """
+
     reasons: list[str] = field(default_factory=list)
     blockers: list[str] = field(default_factory=list)
+    carried_by: str = "news"
+    """Which evidence path produced the conviction: news, chart, or both.
+
+    Recorded on every signal and carried into the reflection, so the learning
+    loop grades the paths separately. Without it they average into one number and
+    a path that never works cannot be told from one that always does -- which is
+    the whole cost of allowing more than one route to the threshold.
+    """
+
+    agreement: str = "single"
+    """Whether the paths agreed, conflicted, or only one had a view."""
 
     @property
     def is_actionable(self) -> bool:
@@ -122,14 +142,29 @@ def score_contract(
     regime: Regime | None = None,
     data: DataAccuracy | None = None,
     act_threshold: float = ACT_THRESHOLD,
+    chart_cap: float = 1.0,
 ) -> ContractSignal:
-    """Score one contract against a news reading."""
-    direction = reading.direction
+    """Score one contract against every evidence path that has a view.
+
+    ``chart_cap`` bounds what the chart path may contribute. It is 1.0 in
+    learning mode, where the point is to find out whether the chart works, and
+    ``CHART_CAP_WHEN_LIVE`` once money is real, where the measured evidence says
+    it may act as a tiebreaker and must not open a position alone.
+    """
     reasons: list[str] = []
     blockers: list[str] = list(reading.blockers)
 
+    # News is evidence, not a gate. It used to enter the product as a multiplier,
+    # so a clear technical setup during a quiet news week scored 0.16 against a
+    # 0.75 threshold and could never trade -- and Tesla files an 8-K a median of
+    # 21 days apart, so that was most days. See compute/conviction.py.
     news = reading.confidence
-    reasons.append(f"news confidence {news:.0%} ({reading.band})")
+    paths = [news_path(news, reading.direction, reading.band)]
+    if regime is not None:
+        paths.append(chart_path(regime, cap=chart_cap))
+    conviction = combine_paths(paths)
+    direction = conviction.direction
+    reasons.append(conviction.why)
 
     flow, flow_why = _flow_factor(row, direction)
     reasons.append(flow_why)
@@ -137,10 +172,22 @@ def score_contract(
     prec, prec_why = _precedent_factor(precedent, direction)
     reasons.append(prec_why)
 
-    if regime is not None:
-        reg, reg_why = regime.factor(direction)
-    else:
+    if regime is None:
         reg, reg_why = 1.0, "no chart read available"
+    elif "chart" in conviction.carried_by:
+        # The chart is already the evidence carrying this trade; applying
+        # `regime.factor` on top counts it twice, and worse, counts it against
+        # itself. Measured on a live example: the chart supplied "RSI 82,
+        # momentum and extension agree" for a conviction of 0.78, and the same
+        # chart then multiplied by 0.85 for "already overbought, so the move may
+        # be late". One reading both raising and lowering one score.
+        #
+        # `regime.factor` asks "the direction came from somewhere else -- does
+        # the chart agree?", which is a question with no meaning when the chart
+        # is where the direction came from.
+        reg, reg_why = 1.0, "chart already counted as the conviction"
+    else:
+        reg, reg_why = regime.factor(direction)
     reasons.append(reg_why)
 
     data_factor = data.score if data is not None else 0.5
@@ -151,7 +198,10 @@ def score_contract(
         if not data.is_tradeable:
             blockers.append(f"data accuracy {data.score:.0%} is too low to price a trade")
 
-    confidence = min(1.0, news * flow * prec * reg * data_factor)
+    # The conviction replaces news in the product. Everything after it is a
+    # *quality* term -- can this contract be traded, and is the data good enough
+    # -- rather than another independent opinion about direction.
+    confidence = min(1.0, conviction.score * flow * prec * reg * data_factor)
 
     if direction not in ("up", "down"):
         blockers.append("no clear direction")
@@ -175,10 +225,13 @@ def score_contract(
 
     return ContractSignal(
         row=row, direction=direction, confidence=round(confidence, 4),
-        news_factor=round(news, 4), flow_factor=round(flow, 4),
+        news_factor=round(news, 4),
+        conviction_factor=round(conviction.score, 4),
+        flow_factor=round(flow, 4),
         precedent_factor=round(prec, 4), regime_factor=round(reg, 4),
         data_factor=round(data_factor, 4),
         action=action, quantity=quantity, reasons=reasons, blockers=blockers,
+        carried_by=conviction.carried_by, agreement=conviction.agreement,
     )
 
 
@@ -191,11 +244,12 @@ def rank_contracts(
     data: DataAccuracy | None = None,
     act_threshold: float = ACT_THRESHOLD,
     show_threshold: float = SHOW_THRESHOLD,
+    chart_cap: float = 1.0,
 ) -> list[ContractSignal]:
     """Score every contract, best first, dropping the hopeless ones."""
     signals = [
         score_contract(r, reading, precedent=precedent, regime=regime, data=data,
-                       act_threshold=act_threshold)
+                       act_threshold=act_threshold, chart_cap=chart_cap)
         for r in rows
     ]
     signals = [s for s in signals if s.confidence >= show_threshold or s.is_actionable]

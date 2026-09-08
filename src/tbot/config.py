@@ -119,6 +119,14 @@ DEFAULTS: dict[str, Any] = {
     "news_poll_seconds": 60,
     # --- safety ---
     "dry_run": True,                    # never places an order until explicitly disabled
+    # Learning mode risks no money and exists to find out which evidence paths
+    # work. The chart path has no measured standalone edge -- 1 of 42 indicator
+    # rules survived over 4,626 five-minute bars, which is chance -- so outside
+    # learning mode it is capped below the action threshold and may only act as
+    # a tiebreaker. Inside it, the cap is lifted so the path can accumulate the
+    # thirty graded outcomes the readiness gate needs in order to rule on it.
+    # Refusing to measure it would be as dishonest as trusting it.
+    "learning_mode": True,
     "kill_switch_daily_loss_fraction": 0.05,
     # --- storage ---
     "data_dir": os.path.join(os.path.expanduser("~"), ".trading-bot"),
