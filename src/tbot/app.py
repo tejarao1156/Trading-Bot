@@ -398,6 +398,35 @@ def _structural_reading(snapshot, asof, vols, gamma, regime, accuracy, now):
     )
 
 
+def _sized_for_level(quantity: int, level) -> int:
+    """Apply the capability ladder's size multiplier to a proposed quantity.
+
+    `Level.size_multiplier` promises that "position sizing is halved in a
+    degraded state rather than unchanged", and until now it was referenced only
+    in tests -- so a degraded system sized exactly like a healthy one.
+
+    There is a tension here worth naming rather than resolving silently. The
+    smallest tradeable size is one contract, so halving one gives zero, and
+    taking that literally would turn L3_REDUCED into a no-trade state -- which
+    contradicts `may_open`, which explicitly admits L3. So the multiplier scales
+    the quantity and the floor holds at one *for levels that may open at all*.
+    A level that may not open is refused earlier, by the ladder, not here.
+
+    The effect today is small because quantity is still hardcoded to one
+    upstream, and it becomes real the moment sizing responds to conviction.
+    Wiring it now means that change does not silently arrive without its
+    safeguard.
+    """
+    try:
+        multiplier = float(level.size_multiplier)
+        may_open = bool(level.may_open)
+    except AttributeError:
+        return quantity
+    if not may_open or multiplier <= 0:
+        return 0
+    return max(1, int(quantity * multiplier))
+
+
 def _make_proposer(config: dict, state: DashboardState):
     """Turn the whole signal set into order intents.
 
@@ -584,9 +613,12 @@ def _make_proposer(config: dict, state: DashboardState):
             friction = quote.round_trip_friction()
             if friction is None:
                 continue
+            qty = _sized_for_level(sig.quantity, result.level)
+            if qty <= 0:
+                continue
             intents.append(OrderIntent(
                 legs=[Leg(quote=quote, side=Side.BUY)],
-                quantity=sig.quantity,
+                quantity=qty,
                 limit_price=limit,
                 submitted_at=now,
                 profit_target=friction * config["target_friction_multiple"],

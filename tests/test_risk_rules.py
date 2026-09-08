@@ -553,3 +553,33 @@ def test_an_engaged_kill_switch_halts_the_ladder():
                              has_unpriceable_position=False, kill_switch=True)
     assert halted is Level.L0_HALTED
     assert not halted.may_open
+
+
+def test_a_degraded_level_sizes_smaller_than_a_healthy_one():
+    """`Level.size_multiplier` promised that "position sizing is halved in a
+    degraded state rather than unchanged", and was referenced only in tests --
+    so a degraded system sized exactly like a healthy one."""
+    from tbot.app import _sized_for_level
+    from tbot.ops.health import Level
+
+    assert _sized_for_level(4, Level.L4_FULL) == 4
+    assert _sized_for_level(4, Level.L3_REDUCED) == 2
+
+
+def test_a_level_that_may_not_open_sizes_to_nothing():
+    from tbot.app import _sized_for_level
+    from tbot.ops.health import Level
+
+    assert _sized_for_level(4, Level.L2_DEFENSIVE) == 0
+    assert _sized_for_level(4, Level.L0_HALTED) == 0
+
+
+def test_halving_the_minimum_size_does_not_silently_forbid_trading():
+    """The smallest tradeable size is one contract, so halving one gives zero.
+    Taking that literally would turn L3_REDUCED into a no-trade state, which
+    contradicts `may_open` -- which explicitly admits L3."""
+    from tbot.app import _sized_for_level
+    from tbot.ops.health import Level
+
+    assert Level.L3_REDUCED.may_open
+    assert _sized_for_level(1, Level.L3_REDUCED) == 1
