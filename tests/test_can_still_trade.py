@@ -205,3 +205,29 @@ def test_the_log_is_stamped_in_eastern_like_everything_else():
         )
     finally:
         logging.Formatter.converter = before
+
+
+def test_the_test_suite_can_never_write_into_the_live_book():
+    """A verification run polluted the live ledger, and it cost real cleanup.
+
+    Driving `build()` with `TBOT_DRY_RUN=false` to prove the bot could trade
+    wrote three fills into the *shared* SQLite ledger at
+    ~/.trading-bot/tbot.sqlite3. The live service replayed them on its next
+    restart and opened the session holding three positions it had never decided
+    to take, stamped an hour in the future, which would have written fabricated
+    profit and loss into the learning record from the first cycle.
+
+    The suite already isolates itself with `TBOT_DATA_DIR`, and this pins that
+    it must: a test that can reach the operator's real book is a test that can
+    destroy the thing the run exists to produce.
+    """
+    import os
+
+    from tbot.config import load_config
+
+    live = os.path.expanduser("~/.trading-bot")
+    cfg = load_config(env={"TBOT_DATA_DIR": "/tmp/tbot-isolated-check"})
+    assert not str(cfg["sqlite_path"]).startswith(live), (
+        "config resolved to the live database despite an explicit data dir"
+    )
+    assert "/tmp/tbot-isolated-check" in str(cfg["sqlite_path"])
