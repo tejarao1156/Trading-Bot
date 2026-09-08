@@ -30,6 +30,13 @@ mixing the two corrupts both.
 
 **Nothing is learned from a sample too small to mean anything.** The calibrator
 enforces its own minimums and this module never works around them.
+
+**A lesson that is not on disk is not a lesson.** The file is written
+atomically, the previous good copy is kept beside it, and decisions still in
+their holding window are persisted with the conditions they were entered on.
+Without all three, four days of live trading came back as
+``{"resolved": [], "observations": []}``: one truncated write discarded the
+history, and every decision still open at a restart was never settled at all.
 """
 
 from __future__ import annotations
@@ -37,6 +44,8 @@ from __future__ import annotations
 import datetime as dt
 import json
 import logging
+import os
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -58,6 +67,27 @@ __all__ = ["LearningLoop"]
 # mistaken for the outcome.
 DEFAULT_HORIZON_MIN = 60
 
+# Where a contract's ledger stands before anything in it has been graded. Read
+# only, never mutated in place.
+_NOTHING_CLAIMED = {"realised": 0.0, "fees": 0.0}
+
+
+def _friction_of(entry: dict, *, closed: bool) -> float | None:
+    """Dollars of bid-ask this decision crossed, or ``None`` if unmeasured.
+
+    Only the caller can measure the entry leg: ``Portfolio`` accumulates
+    friction by day across every contract, so attributing a day's total to one
+    decision would be inventing the split. When the entry leg was measured and
+    the position is now flat, the trade crossed the book on the way out as well,
+    which is the convention ``round_trip_friction`` already uses to price a
+    trade before it is placed. An unmeasured entry stays ``None``: the 0.0 that
+    used to sit here is what had every lesson claim costs took 0% of the move.
+    """
+    entered = entry.get("friction")
+    if entered is None:
+        return None
+    return entered * 2.0 if closed else entered
+
 
 @dataclass
 class LearningLoop:
@@ -68,19 +98,38 @@ class LearningLoop:
     calibration: Calibration | None = None
     horizon_min: int = DEFAULT_HORIZON_MIN
     path: Path | None = None
-    # Entry conditions, kept per decision so an outcome can be attributed.
+    # Entry conditions, kept per decision so an outcome can be attributed. Never
+    # discarded after a decision settles: `recalibrate` reads the confidence a
+    # lesson was taken at from here.
     _entry: dict[str, dict] = field(default_factory=dict)
+    # The ledger totals already claimed by earlier lessons, per contract. The
+    # position's own counters run for the life of the contract, so this is the
+    # line between what has been graded and what has not.
+    _attributed: dict[str, dict[str, float]] = field(default_factory=dict)
 
     # ---------------------------------------------------------------- record
     def record(self, *, decision_id: str, now: dt.datetime, occ_symbol: str,
                direction: str, confidence: float, event_class: str,
                sources: tuple[str, ...], level: str, entry_price: float,
-               spot: float) -> bool:
+               spot: float, quantity: int = 1,
+               entry_friction: float | None = None, portfolio=None) -> bool:
         """Store what the bot believed, before the outcome is known.
 
         Returns False if this decision was already recorded. Idempotency matters
         here as much as in order placement: a retried cycle must not double-count
         one trade as two pieces of evidence.
+
+        ``quantity`` is the number of contracts filled. A caller that does not
+        state one is taken to have bought a single contract, the smallest size
+        that trades, so an unstated size understates a lesson rather than
+        inflating it. ``entry_friction`` is the dollars of bid-ask crossed
+        entering, which only the caller can measure: the portfolio accumulates
+        friction by day across every contract, and splitting a day's total
+        between contracts would be inventing the number.
+
+        ``portfolio`` is optional and read only to note where the contract's
+        ledger stood before this trade, so a second round trip in the same
+        contract is graded on its own profit and loss.
         """
         stored = self.reflections.store(PendingDecision(
             decision_id=decision_id, made_at=now, direction=direction,
@@ -89,9 +138,20 @@ class LearningLoop:
             resolve_after=now + dt.timedelta(minutes=self.horizon_min),
         ))
         if stored:
+            claimed = self._attributed.get(occ_symbol, _NOTHING_CLAIMED)
+            pos = (portfolio.positions.get(occ_symbol)
+                   if portfolio is not None else None)
             self._entry[decision_id] = {
                 "price": entry_price, "spot": spot, "at": now,
                 "confidence": confidence, "occ": occ_symbol,
+                "quantity": int(quantity), "friction": entry_friction,
+                "realised_at_entry": (pos.realised if pos is not None
+                                      else claimed["realised"]),
+                # Not the position's current fee total: a decision is recorded
+                # from a fill the portfolio has already applied, so reading it
+                # here would drop the entry leg from the trade's cost. What
+                # earlier lessons already claimed is the line instead.
+                "fees_at_entry": claimed["fees"],
             }
         return stored
 
@@ -104,27 +164,50 @@ class LearningLoop:
         not skipped. Refusing to learn from open positions would mean the bot
         only ever learned from trades it had already exited, which is a biased
         sample: the ones it held are exactly the ones that went against it.
+
+        The cost travels with the outcome: fees come from the position's own
+        ledger, friction from what the caller measured on the way in. Neither
+        is ever defaulted to zero. A lesson that says the trade was free is
+        worse than one that says the cost was not measured.
         """
         out: list[Reflection] = []
         for pending in self.reflections.resolvable(now):
             entry = self._entry.get(pending.decision_id)
             if entry is None:
+                # A decision with no entry conditions has nothing to be judged
+                # against and never will have. Leaving it pending would grow the
+                # pending count forever while nothing resolved, which is the
+                # silent kind of failure this loop exists to break.
+                log.warning("no entry conditions for %s; it cannot be judged",
+                            pending.decision_id)
+                self.reflections.pending.pop(pending.decision_id, None)
                 continue
             exit_price = marks.get(pending.occ_symbol)
-            friction = fees = 0.0
-            if portfolio is not None:
-                pos = portfolio.positions.get(pending.occ_symbol)
-                if pos is not None and pos.closed_at is not None:
-                    exit_price = None       # realised, so use the ledger
-                    realised = pos.realised
-                elif exit_price is None:
-                    continue
-                else:
-                    realised = (exit_price - entry["price"]) * 100.0
+            pos = (portfolio.positions.get(pending.occ_symbol)
+                   if portfolio is not None else None)
+            closed = pos is not None and pos.closed_at is not None
+
+            if closed and entry.get("realised_at_entry") is not None:
+                # The ledger is authoritative once the position is flat, but
+                # Position.realised runs for the life of the contract: trading
+                # the same contract twice made the second lesson report the sum
+                # of both round trips, so only the part since entry is this
+                # decision's.
+                realised = pos.realised - entry["realised_at_entry"]
             elif exit_price is None:
                 continue
             else:
-                realised = (exit_price - entry["price"]) * 100.0
+                realised = ((exit_price - entry["price"]) * 100.0
+                            * entry.get("quantity", 1))
+
+            # With no ledger to read, what the trade cost stays unknown rather
+            # than becoming zero.
+            fees = None
+            if pos is not None and entry.get("fees_at_entry") is not None:
+                # Position.fees_paid is cumulative as well, so only what has
+                # been paid since this decision opened belongs to it.
+                fees = pos.fees_paid - entry["fees_at_entry"]
+            friction = _friction_of(entry, closed=closed)
 
             move = ((spot - entry["spot"]) / entry["spot"]
                     if spot and entry["spot"] else 0.0)
@@ -138,6 +221,11 @@ class LearningLoop:
             if reflection is None:
                 continue
             out.append(reflection)
+            if pos is not None:
+                # Everything the ledger shows for this contract has now been
+                # graded, so the next decision in it starts from here.
+                self._attributed[pending.occ_symbol] = {
+                    "realised": pos.realised, "fees": pos.fees_paid}
             # Remember the move itself, so the next trade of this class is
             # judged against a slightly larger history than this one was.
             self.precedent.record(MoveObservation(
@@ -172,11 +260,32 @@ class LearningLoop:
         return cal
 
     # ------------------------------------------------------------- durability
+    @property
+    def backup_path(self) -> Path | None:
+        """The last file that was known to parse."""
+        return None if self.path is None else self.path.with_name(self.path.name + ".bak")
+
     def save(self) -> bool:
         """Lessons must outlive the process that learned them.
 
         A restart that forgets everything would mean the bot relearns the same
         thing every time it crashes, which is the same as never learning.
+
+        The write is atomic for the reason ``ops.supervisor.Checkpoint`` is: a
+        file half-written when the process is killed looks valid and is not, and
+        :meth:`load` treats an unreadable file as absent, so one truncated write
+        discarded every lesson while the run carried on looking healthy. On the
+        live machine four days of trading came back as
+        ``{"resolved": [], "observations": []}``. The payload goes to a
+        temporary file in the same directory, is flushed and fsynced, and is
+        renamed over the target; a rename within one filesystem is atomic, so a
+        reader sees either the whole old file or the whole new one. The previous
+        good file is kept beside it as ``.bak``, so even a damaged current file
+        has something to recover from.
+
+        Pending decisions and their entry conditions are written alongside the
+        resolved lessons. Without them a restart lost every decision still in
+        its holding window, so nothing recorded before the restart ever settled.
         """
         if self.path is None:
             return False
@@ -202,21 +311,72 @@ class LearningLoop:
                      "observed": o.observed, "note": o.note}
                     for o in self.precedent.observations
                 ],
+                "pending": [
+                    {"decision_id": p.decision_id, "made_at": p.made_at.isoformat(),
+                     "direction": p.direction, "confidence": p.confidence,
+                     "event_class": p.event_class, "sources": list(p.sources),
+                     "occ_symbol": p.occ_symbol,
+                     "capability_level": p.capability_level,
+                     "resolve_after": p.resolve_after.isoformat()}
+                    for p in self.reflections.pending.values()
+                ],
+                "entry": {
+                    did: {**e, "at": e["at"].isoformat()}
+                    for did, e in self._entry.items()
+                },
+                "attributed": self._attributed,
             }
-            self.path.write_text(json.dumps(payload, indent=2))
+            body = json.dumps(payload, indent=2)
+            self._keep_previous()
+            self._write_atomically(self.path, body)
             return True
         except Exception as exc:
             log.warning("could not save lessons: %s", exc)
             return False
 
-    def load(self) -> int:
-        """Restore prior lessons. A damaged file starts empty rather than fails."""
-        if self.path is None or not self.path.exists():
-            return 0
+    @staticmethod
+    def _write_atomically(path: Path, body: str) -> None:
+        """Whole file or old file, never a truncated one."""
+        fd, tmp = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
         try:
-            payload = json.loads(self.path.read_text())
+            with os.fdopen(fd, "w") as fh:
+                fh.write(body)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)   # a half-written temp helps nobody
+            raise
+
+    def _keep_previous(self) -> None:
+        """Copy the current file aside before it is replaced.
+
+        A failed backup must not stop the save: losing the recovery path is
+        worse than losing this cycle's lessons, but losing both is worse still.
+        """
+        if self.path is None or self.backup_path is None or not self.path.exists():
+            return
+        try:
+            self._write_atomically(self.backup_path, self.path.read_text())
         except Exception as exc:
-            log.warning("lessons unreadable, starting fresh: %s", exc)
+            log.warning("could not back up lessons: %s", exc)
+
+    def load(self) -> int:
+        """Restore prior lessons, pending decisions and their entry conditions.
+
+        A damaged file falls back to the ``.bak`` kept before the last save, and
+        only then starts empty. Refusing to start because the memory of the last
+        run is damaged would be the durability layer causing the outage it
+        exists to prevent.
+        """
+        if self.path is None:
+            return 0
+        payload = self._read(self.path)
+        if payload is None and self.backup_path is not None:
+            payload = self._read(self.backup_path)
+            if payload is not None:
+                log.warning("lessons unreadable; recovered %s", self.backup_path.name)
+        if payload is None:
             return 0
         for row in payload.get("resolved", []):
             o = row["outcome"]
@@ -235,7 +395,32 @@ class LearningLoop:
                 horizon_minutes=row["horizon_minutes"],
                 observed=row.get("observed", True), note=row.get("note", ""),
             ))
+        for row in payload.get("pending", []):
+            self.reflections.store(PendingDecision(
+                decision_id=row["decision_id"],
+                made_at=dt.datetime.fromisoformat(row["made_at"]),
+                direction=row["direction"], confidence=row["confidence"],
+                event_class=row["event_class"], sources=tuple(row["sources"]),
+                occ_symbol=row["occ_symbol"],
+                capability_level=row["capability_level"],
+                resolve_after=dt.datetime.fromisoformat(row["resolve_after"]),
+            ))
+        for did, row in payload.get("entry", {}).items():
+            self._entry[did] = {**row,
+                                "at": dt.datetime.fromisoformat(row["at"])}
+        self._attributed.update(payload.get("attributed", {}))
         return len(self.reflections.resolved)
+
+    @staticmethod
+    def _read(path: Path) -> dict | None:
+        """The parsed file, or ``None`` if it is absent or damaged."""
+        if not path.exists():
+            return None
+        try:
+            return json.loads(path.read_text())
+        except Exception as exc:
+            log.warning("%s unreadable: %s", path.name, exc)
+            return None
 
     # ------------------------------------------------------------------ view
     def summary(self) -> dict:

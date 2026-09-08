@@ -25,32 +25,57 @@ __all__ = ["Outcome", "PendingDecision", "Reflection", "ReflectionLog"]
 
 @dataclass(frozen=True, slots=True)
 class Outcome:
-    """What actually happened, measured rather than described."""
+    """What actually happened, measured rather than described.
+
+    ``friction`` and ``fees`` are ``None`` when the cost of the trade was not
+    measured, never 0.0. The writer used to pass zero for both, which made the
+    gross move identical to the net one, reduced the directional verdict to
+    "did it make money", and had every lesson claim costs took 0% of the gross
+    move on a system whose thesis is that a $15-46 round trip decides more
+    outcomes than direction does.
+    """
 
     realised_pnl: float
-    friction: float
-    fees: float
+    friction: float | None
+    fees: float | None
     holding_s: float
     benchmark_move: float = 0.0     # underlying move over the same window
 
     @property
-    def gross_pnl(self) -> float:
-        return self.realised_pnl + self.friction + self.fees
+    def costs_known(self) -> bool:
+        return self.friction is not None and self.fees is not None
+
+    @property
+    def total_cost(self) -> float | None:
+        if self.friction is None or self.fees is None:
+            return None
+        return self.friction + self.fees
+
+    @property
+    def gross_pnl(self) -> float | None:
+        """The move before costs, or ``None`` when a cost was not measured."""
+        cost = self.total_cost
+        return None if cost is None else self.realised_pnl + cost
 
     @property
     def was_right_directionally(self) -> bool:
         """Whether the view was correct before costs.
 
         Kept separate from profitability on purpose: a correct call that lost to
-        friction is a different lesson from a wrong call.
+        friction is a different lesson from a wrong call. With an unmeasured
+        cost the gross move is unknown, and costs are never negative, so a net
+        win was certainly right before costs; a net loss is left as wrong rather
+        than credited to friction the bot cannot show it paid.
         """
-        return self.gross_pnl > 0
+        gross = self.gross_pnl
+        return (self.realised_pnl if gross is None else gross) > 0
 
     @property
     def cost_share(self) -> float | None:
-        if self.gross_pnl == 0:
+        gross, cost = self.gross_pnl, self.total_cost
+        if gross is None or cost is None or gross == 0:
             return None
-        return (self.friction + self.fees) / abs(self.gross_pnl)
+        return cost / abs(gross)
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,9 +166,14 @@ class ReflectionLog:
         """
         verdict = "right" if outcome.was_right_directionally else "wrong"
         cost = outcome.cost_share
-        cost_note = (
-            f", costs took {cost:.0%} of the gross move" if cost is not None else ""
-        )
+        if cost is not None:
+            cost_note = f", costs took {cost:.0%} of the gross move"
+        elif not outcome.costs_known:
+            # Saying nothing here would read as a free trade, which is the
+            # reading that hid friction and fees being hardcoded to zero.
+            cost_note = ", costs were not measured"
+        else:
+            cost_note = ""
         return (
             f"{decision.event_class} {decision.direction} at confidence "
             f"{decision.confidence:.2f} was directionally {verdict}; "

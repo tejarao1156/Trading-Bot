@@ -4,10 +4,14 @@ Before this existed, `ReflectionLog` had no writer and `calibrate` had no
 caller. Every test here guards a way that loop can silently reopen.
 """
 import datetime as dt
+import json
 
 import pytest
 
+from tbot.broker.base import Fill
+from tbot.learning import loop as loop_module
 from tbot.learning.loop import LearningLoop
+from tbot.risk.portfolio import Portfolio
 
 NOW = dt.datetime(2026, 9, 4, 14, 0, tzinfo=dt.UTC)
 SYM = "TSLA260918P00350000"
@@ -18,10 +22,15 @@ def loop(**kw):
 
 
 def record(lp, did="d1", *, conf=0.85, price=1.20, spot=356.0, level="L4",
-           cls="recall", at=NOW):
+           cls="recall", at=NOW, **kw):
     return lp.record(decision_id=did, now=at, occ_symbol=SYM, direction="down",
                      confidence=conf, event_class=cls, sources=("cnbc", "sec_edgar"),
-                     level=level, entry_price=price, spot=spot)
+                     level=level, entry_price=price, spot=spot, **kw)
+
+
+def fill(qty, price, *, fees=0.65, spread=0.20, ts=NOW) -> Fill:
+    return Fill(occ_symbol=SYM, quantity=qty, price=price, fees=fees,
+                filled_at=ts, spread_at_fill=spread)
 
 
 # -------------------------------------------------------------------- record
@@ -156,3 +165,193 @@ def test_the_summary_reports_the_hit_rate_it_has_earned():
 def test_the_summary_reports_no_hit_rate_before_any_outcome():
     """A statistic with no sample behind it is worse than none."""
     assert loop().summary()["hit_rate"] is None
+
+
+# ------------------------------------------------------------------ the cost
+def test_a_lesson_records_what_the_trade_actually_cost():
+    """EC: friction and fees were hardcoded 0.0 and never reassigned.
+
+    Every persisted outcome had gross equal to net, so the written lesson read
+    "costs took 0% of the gross move" on a system whose thesis is that a $15-46
+    round trip decides more outcomes than direction does.
+    """
+    pf = Portfolio(starting_cash=25_000.0)
+    pf.apply_fill(fill(1, 1.20, fees=0.65))
+    lp = loop()
+    record(lp, price=1.20, entry_friction=10.0, portfolio=pf)
+    pf.apply_fill(fill(-1, 2.20, fees=0.65, ts=NOW + dt.timedelta(minutes=30)))
+
+    out = lp.settle(NOW + dt.timedelta(minutes=61), marks={}, spot=360.0,
+                    portfolio=pf)
+    o = out[0].outcome
+    assert o.fees == pytest.approx(1.30), "both legs, taken from the ledger"
+    assert o.friction == pytest.approx(20.0), "a closed round trip crossed twice"
+    assert o.realised_pnl == pytest.approx(100.0)
+    assert o.gross_pnl == pytest.approx(121.30)
+    assert o.cost_share == pytest.approx(21.30 / 121.30)
+    assert "0% of the gross move" not in out[0].lesson
+
+
+def test_an_unmeasured_cost_is_recorded_as_unknown_rather_than_zero():
+    """Unknown is not zero: a silent 0.0 claimed the trade was free."""
+    lp = loop()
+    record(lp, price=1.20)
+    out = lp.settle(NOW + dt.timedelta(minutes=61), marks={SYM: 2.20}, spot=360.0)
+    o = out[0].outcome
+    assert o.friction is None and o.fees is None
+    assert o.gross_pnl is None and o.cost_share is None
+    assert not o.costs_known
+    assert o.was_right_directionally, "a net win was a win before costs too"
+    assert "not measured" in out[0].lesson
+
+
+def test_a_lesson_is_sized_by_the_contracts_actually_bought():
+    """EC: the mark path multiplied by 100 and ignored the quantity."""
+    lp = loop()
+    record(lp, price=1.20, quantity=3)
+    out = lp.settle(NOW + dt.timedelta(minutes=61), marks={SYM: 2.20}, spot=360.0)
+    assert out[0].outcome.realised_pnl == pytest.approx(300.0)
+
+
+def test_two_round_trips_in_one_contract_are_graded_separately():
+    """EC: Position.realised accumulates for the life of the contract.
+
+    Trading the same contract twice made the second lesson report the sum of
+    both trades: +$100 then -$50 was graded as a $50 win.
+    """
+    pf = Portfolio(starting_cash=25_000.0)
+    lp = loop()
+
+    pf.apply_fill(fill(1, 1.20))
+    record(lp, "d1", price=1.20, portfolio=pf)
+    pf.apply_fill(fill(-1, 2.20, ts=NOW + dt.timedelta(minutes=30)))
+    first = lp.settle(NOW + dt.timedelta(minutes=61), marks={}, spot=360.0,
+                      portfolio=pf)
+
+    reopen = NOW + dt.timedelta(minutes=70)
+    pf.apply_fill(fill(1, 2.00, ts=reopen))
+    record(lp, "d2", price=2.00, at=reopen, portfolio=pf)
+    pf.apply_fill(fill(-1, 1.50, ts=reopen + dt.timedelta(minutes=30)))
+    second = lp.settle(reopen + dt.timedelta(minutes=61), marks={}, spot=360.0,
+                       portfolio=pf)
+
+    assert first[0].outcome.realised_pnl == pytest.approx(100.0)
+    assert second[0].outcome.realised_pnl == pytest.approx(-50.0)
+    assert pf.positions[SYM].realised == pytest.approx(50.0), "the ledger is cumulative"
+
+
+def test_the_second_trade_in_a_contract_is_graded_without_a_ledger_at_entry():
+    """The live caller has no portfolio at record time, only at settle time."""
+    pf = Portfolio(starting_cash=25_000.0)
+    lp = loop()
+
+    pf.apply_fill(fill(1, 1.20))
+    record(lp, "d1", price=1.20)
+    pf.apply_fill(fill(-1, 2.20, ts=NOW + dt.timedelta(minutes=30)))
+    lp.settle(NOW + dt.timedelta(minutes=61), marks={}, spot=360.0, portfolio=pf)
+
+    reopen = NOW + dt.timedelta(minutes=70)
+    pf.apply_fill(fill(1, 2.00, ts=reopen))
+    record(lp, "d2", price=2.00, at=reopen)
+    pf.apply_fill(fill(-1, 1.50, ts=reopen + dt.timedelta(minutes=30)))
+    second = lp.settle(reopen + dt.timedelta(minutes=61), marks={}, spot=360.0,
+                       portfolio=pf)
+    assert second[0].outcome.realised_pnl == pytest.approx(-50.0)
+
+
+# ------------------------------------------------------------ atomic writes
+def test_a_crash_mid_write_does_not_destroy_the_lesson_history(tmp_path, monkeypatch):
+    """EC: a bare write_text truncated lessons.json when the process was killed.
+
+    load() then caught the JSONDecodeError, logged "lessons unreadable, starting
+    fresh" and returned 0, so four days of live trading resolved to
+    {"resolved": [], "observations": []} while the run still looked healthy.
+    """
+    path = tmp_path / "lessons.json"
+    lp = loop(path=path)
+    record(lp, spot=350.0)
+    lp.settle(NOW + dt.timedelta(minutes=61), marks={SYM: 2.0}, spot=357.0)
+    assert lp.save()
+
+    def killed(*a, **kw):
+        raise OSError("killed mid-write")
+
+    monkeypatch.setattr(loop_module.os, "replace", killed)
+    assert lp.save() is False
+    monkeypatch.undo()
+
+    assert json.loads(path.read_text())["resolved"], "the old file is untouched"
+    assert loop(path=path).load() == 1
+    assert not list(tmp_path.glob("*.tmp")), "no half-written temp left behind"
+
+
+def test_a_truncated_lesson_file_is_recovered_from_the_backup(tmp_path):
+    """The .bak kept before each replace is the recovery path."""
+    path = tmp_path / "lessons.json"
+    lp = loop(path=path)
+    record(lp, spot=350.0)
+    lp.settle(NOW + dt.timedelta(minutes=61), marks={SYM: 2.0}, spot=357.0)
+    assert lp.save()
+    assert lp.save(), "the second save leaves the previous good file as .bak"
+
+    path.write_text('{"resolved": [{"decision_id')          # truncated by a kill
+    fresh = loop(path=path)
+    assert fresh.load() == 1
+    assert "recall" in fresh.precedent.classes()
+
+
+# --------------------------------------------------- durability of the open
+def test_a_pending_decision_survives_a_restart_and_still_settles(tmp_path):
+    """EC: save() wrote only resolved lessons, so an open decision was lost.
+
+    Nothing recorded before a restart ever settled, which is the other half of
+    why the live file held no lessons: every decision was still pending when
+    the process was replaced.
+    """
+    path = tmp_path / "lessons.json"
+    lp = loop(path=path)
+    record(lp, spot=350.0, price=1.20)
+    assert lp.save()
+
+    fresh = loop(path=path)
+    fresh.load()
+    assert len(fresh.reflections.pending) == 1
+
+    out = fresh.settle(NOW + dt.timedelta(minutes=61), marks={SYM: 2.20},
+                       spot=357.0)
+    assert len(out) == 1
+    assert out[0].outcome.realised_pnl == pytest.approx(100.0)
+    assert out[0].outcome.holding_s == pytest.approx(3660.0), "entry time survived"
+
+
+def test_a_restored_lesson_still_counts_toward_band_calibration(tmp_path):
+    """EC: confidence_of was built from _entry, which no restart restored.
+
+    Every pre-restart lesson was invisible to band calibration, so the
+    thirty-observation floor started again from zero on every restart.
+    """
+    path = tmp_path / "lessons.json"
+    lp = loop(path=path)
+    for i in range(30):
+        record(lp, f"d{i}", conf=0.85, price=1.20)
+    lp.settle(NOW + dt.timedelta(minutes=61), marks={SYM: 0.40}, spot=362.0)
+    assert lp.save()
+
+    fresh = loop(path=path)
+    assert fresh.load() == 30
+    cal = fresh.recalibrate(NOW + dt.timedelta(minutes=61),
+                            band_floors={"act": 0.75}, source_weights={},
+                            class_direction={})
+    learned = {a.key: a for a in cal.adjustments}
+    assert "band:act" in learned, "restored lessons are still evidence"
+    assert learned["band:act"].sample == 30
+
+
+def test_a_pending_decision_with_no_entry_conditions_is_not_pending_forever():
+    """A decision that can never be judged must not wait in silence."""
+    lp = loop()
+    record(lp)
+    lp._entry.clear()                     # an older file, or a lost pairing
+    assert lp.settle(NOW + dt.timedelta(minutes=61), marks={SYM: 2.0},
+                     spot=357.0) == []
+    assert lp.reflections.pending == {}
