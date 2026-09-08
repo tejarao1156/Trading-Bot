@@ -451,6 +451,32 @@ def _structural_reading(snapshot, asof, vols, gamma, regime, accuracy, now):
     )
 
 
+def _chart_only_reading(regime, accuracy):
+    """A reading carried by the chart alone, for the quiet-news case.
+
+    Deliberately thin. It supplies a *direction* and a low confidence, and the
+    real scoring happens in `score_contract`, where the conviction model weighs
+    the chart against whatever else has a view and the capability ceiling and
+    the learning-mode cap both apply.
+
+    Returns None unless the chart genuinely has a view. `Regime.direction` is
+    strict -- momentum and extension must agree -- so an ordinary session
+    produces nothing here, which is correct: measured live at RSI 50.9 the
+    chart says "unclear", and a bot that traded on that would be trading on
+    noise with a number attached.
+    """
+    if accuracy is None or not accuracy.is_tradeable:
+        return None
+    direction = getattr(regime, "direction", None) if regime is not None else None
+    if direction not in ("up", "down"):
+        return None
+    return explain(
+        0.20,      # a floor, not a forecast: score_contract does the work
+        direction=direction, timing="unscheduled", components={},
+        sources=["chart"], data=accuracy,
+    )
+
+
 def _sized_for_level(quantity: int, level) -> int:
     """Apply the capability ladder's size multiplier to a proposed quantity.
 
@@ -594,10 +620,33 @@ def _make_proposer(config: dict, state: DashboardState):
         if best_reading is None:
             best_reading = _structural_reading(
                 snapshot, asof, vols, gamma, state.regime, accuracy, now)
-            if best_reading is None:
-                result.errors.append(
-                    "no news cluster above the 40% floor and no structural thesis")
-                return []
+        if best_reading is None:
+            # No news and no structural thesis, but the chart may still have a
+            # view -- and since the conviction model landed, the chart is an
+            # evidence path in its own right rather than a modifier on someone
+            # else's direction.
+            #
+            # Without this the chart path could never originate anything. It
+            # was wired into `score_contract`, and `propose` returned before
+            # reaching it, so the whole change was unreachable from the entry
+            # point. That is the failure this repository keeps having: a
+            # subsystem built, tested, and never called.
+            #
+            # `_structural_reading` requires the front expiry to be CHEAP, on
+            # the sound argument that "a buyer paying a premium needs a reason,
+            # and no news is not one". The conviction model supplies a different
+            # reason, so richness stops being a veto here and stays what it
+            # already is elsewhere -- a multiplier, applied by
+            # `_apply_volatility` after ranking. Measured on the live chain, a
+            # rich front expiry carries a 0.84 buyer factor, so an expensive
+            # option still has to clear the threshold while paying for being
+            # expensive.
+            best_reading = _chart_only_reading(state.regime, accuracy)
+        if best_reading is None:
+            result.errors.append(
+                "no news cluster above the 40% floor, no structural thesis, "
+                "and no chart direction")
+            return []
 
         # 4. What this kind of news has done before.
         book = state.precedent

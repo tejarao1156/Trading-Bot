@@ -94,7 +94,7 @@ def test_operator_limits_are_present():
     had been decided and never applied, which is why this test now pins it.
     """
     cfg = load_config(env={})
-    assert cfg["daily_trading_budget"] == 500.0
+    assert cfg["daily_trading_budget"] == 1600.0
     assert cfg["max_trades_per_day"] == 30
     assert cfg["max_cost_per_contract"] == 800.0
 
@@ -271,3 +271,28 @@ def test_the_learning_threshold_is_below_the_operator_number_and_only_applies_wh
     assert cfg["learning_act_threshold"] >= 0.5, (
         "below a coin flip it is not a threshold, it is noise"
     )
+
+
+def test_the_daily_budget_can_afford_at_least_one_contract_at_the_cap():
+    """These two limits are coupled and were left contradicting each other.
+
+    A $500 daily budget with an $800 per-contract cap means no trade at the cap
+    can ever be placed: R16 checks both, and the first contract exhausts a
+    budget it was individually allowed to exceed. Measured on the live chain,
+    that alone rejected 14 of 27 candidates -- and it is silent, because it
+    looks like discipline and is actually prevention.
+    """
+    cfg = load_config(env={})
+    assert cfg["daily_trading_budget"] >= cfg["max_cost_per_contract"], (
+        f"a ${cfg['max_cost_per_contract']:,.0f} contract cannot be bought "
+        f"inside a ${cfg['daily_trading_budget']:,.0f} daily budget"
+    )
+
+
+def test_the_position_cap_can_also_afford_a_contract_at_the_cap():
+    """The same coupling one level up: 25% of $5,000 is $1,250, so an $800
+    contract fits. A cap above the per-position limit would be unreachable for
+    the same reason and just as quietly."""
+    cfg = load_config(env={})
+    per_position = cfg["capital"] * cfg["max_position_fraction"]
+    assert per_position >= cfg["max_cost_per_contract"]

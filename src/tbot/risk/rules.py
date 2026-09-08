@@ -470,16 +470,31 @@ def r17_no_premium_across_earnings(intent: OrderIntent, ctx: RuleContext) -> Ver
     the kink has not appeared yet, and it covers any contract whose life spans
     the announcement rather than only the front expiry.
     """
+    # Two strengths of evidence, so two strengths of rule.
+    #
+    # The blackout window applies to any scheduled catalyst, earnings and
+    # deliveries alike: opening premium in the days immediately before one is
+    # the case the measurement is most directly about.
     event = is_in_event_window(ctx.now)
     if event is not None and event.kind in ("earnings", "deliveries"):
         return Verdict.fail(
             "R17", f"inside the blackout for {event.name}: buying premium into a "
                    f"scheduled announcement measured -11% at t=19.55"
         )
-    # A contract that expires after the announcement is held through it, which is
-    # the same exposure arriving by a different route.
+
+    # Refusing every contract whose *life* spans the event is a much larger
+    # restriction, and it is applied only to **earnings**, where the evidence
+    # actually is. de Silva, Smith and So measured earnings announcements --
+    # 32,758 of them -- and extending that to delivery numbers is a mechanism
+    # analogy, not a measurement. Analogies do not get t = 19.55.
+    #
+    # The cost of over-extending it was concrete rather than theoretical: with
+    # Q3 deliveries on 2026-10-02, spanning-blocked deliveries cut the tradeable
+    # expiry window from 45 days to about three weeks, and rejected 11 of 13
+    # otherwise-actionable candidates in a live simulated session. That is a
+    # large amount of the strategy given up for an analogy.
     for ev in TSLA_SCHEDULE:
-        if ev.kind not in ("earnings", "deliveries") or ev.when <= ctx.now:
+        if ev.kind != "earnings" or ev.when <= ctx.now:
             continue
         if any(leg.quote.expiry >= ev.when.date() for leg in intent.legs):
             return Verdict.fail(

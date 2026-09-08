@@ -372,14 +372,32 @@ def test_r15_allows_an_empty_account():
 
 # ------------------------------------------------- R16 operator limits
 def test_r16_rejects_a_contract_over_the_per_contract_cap():
-    """The operator's stated limit: $150 per contract."""
-    dear = quote(bid=5.50, ask=5.70, last=5.60)
-    d = evaluate(single_leg(quote=dear, limit_price=5.70), ctx())
+    """Derived from config rather than hardcoded.
+
+    This test asserted a $5.70 ask against a $150 cap. The cap has since been
+    raised twice on measured evidence, and each time the literal quietly stopped
+    testing anything -- $570 is comfortably inside an $800 limit. A limit test
+    written in absolute numbers stops being a limit test the first time the
+    limit moves.
+    """
+    cap = load_config(env={})["max_cost_per_contract"]
+    over = (cap / 100.0) + 1.0
+    dear = quote(bid=over - 0.10, ask=over, last=over - 0.05)
+    d = evaluate(single_leg(quote=dear, limit_price=over), ctx())
     assert "R16" in d.reason_codes
+
+    inside = (cap / 100.0) - 1.0
+    ok = quote(bid=inside - 0.10, ask=inside, last=inside - 0.05)
+    assert "R16" not in evaluate(
+        single_leg(quote=ok, limit_price=inside), ctx()).reason_codes
 
 
 def test_r16_rejects_once_the_daily_budget_is_deployed():
-    spent = account(equity=5000.0, cash=4500.0, buying_power=5000.0,
+    """Also derived: the budget moved from $500 to $1,600 when it turned out
+    $500 could not afford a single contract at the raised per-contract cap."""
+    cfg = load_config(env={})
+    budget = cfg["daily_trading_budget"]
+    spent = account(equity=5000.0, cash=5000.0 - budget, buying_power=5000.0,
                     maintenance_excess=5000.0)
     d = evaluate(single_leg(), ctx(account=spent))
     assert "R16" in d.reason_codes
@@ -420,7 +438,7 @@ def test_r17_refuses_premium_held_through_a_scheduled_earnings():
     from tbot.data.events import TSLA_SCHEDULE
     from tbot.risk.rules import r17_no_premium_across_earnings
 
-    nxt = next(e for e in TSLA_SCHEDULE if e.kind in ("earnings", "deliveries"))
+    nxt = next(e for e in TSLA_SCHEDULE if e.kind == "earnings")
     spanning = single_leg(quote=quote(expiry=nxt.when.date() + dt.timedelta(days=2)))
     v = r17_no_premium_across_earnings(spanning, ctx())
     assert not v.passed
@@ -432,7 +450,7 @@ def test_r17_allows_a_contract_that_expires_before_the_announcement():
     from tbot.data.events import TSLA_SCHEDULE
     from tbot.risk.rules import r17_no_premium_across_earnings
 
-    nxt = next(e for e in TSLA_SCHEDULE if e.kind in ("earnings", "deliveries"))
+    nxt = next(e for e in TSLA_SCHEDULE if e.kind == "earnings")
     before = single_leg(quote=quote(expiry=nxt.when.date() - dt.timedelta(days=5)))
     assert r17_no_premium_across_earnings(before, ctx()).passed
 
@@ -635,3 +653,47 @@ def test_r16_is_unchanged_for_the_single_leg_the_bot_actually_builds():
     dear = single_leg(quote=quote(bid=cap / 100.0 + 1.0, ask=cap / 100.0 + 1.2))
     assert not r16_operator_limits(dear, ctx()).passed
     assert r16_operator_limits(single_leg(), ctx()).passed
+
+
+def test_r17_blackout_covers_deliveries_but_spanning_does_not():
+    """Two strengths of evidence, so two strengths of rule.
+
+    de Silva, Smith and So measured 32,758 *earnings* announcements. Extending
+    that to delivery numbers is a mechanism analogy, not a measurement, and
+    analogies do not get t = 19.55.
+
+    The cost of over-extending was concrete: with Q3 deliveries on 2026-10-02,
+    blocking every contract whose life spanned them cut the tradeable window
+    from 45 days to about three weeks and rejected 11 of 13 otherwise-actionable
+    candidates in a live simulated session.
+    """
+    from tbot.data.events import TSLA_SCHEDULE
+    from tbot.risk.rules import r17_no_premium_across_earnings
+
+    deliveries = next(e for e in TSLA_SCHEDULE if e.kind == "deliveries")
+    earnings = next(e for e in TSLA_SCHEDULE if e.kind == "earnings")
+    assert deliveries.when < earnings.when, "the fixture this test relies on"
+
+    # Spans deliveries but not earnings: allowed.
+    spans_deliveries = single_leg(
+        quote=quote(expiry=deliveries.when.date() + dt.timedelta(days=3)))
+    assert r17_no_premium_across_earnings(spans_deliveries, ctx()).passed
+
+    # Spans earnings: still refused.
+    spans_earnings = single_leg(
+        quote=quote(expiry=earnings.when.date() + dt.timedelta(days=2)))
+    assert not r17_no_premium_across_earnings(spans_earnings, ctx()).passed
+
+
+def test_r17_still_refuses_opening_inside_a_deliveries_blackout():
+    """The window itself covers any scheduled catalyst: opening premium in the
+    days immediately before one is what the measurement is most directly about."""
+    from tbot.data.events import TSLA_SCHEDULE
+    from tbot.risk.rules import r17_no_premium_across_earnings
+
+    deliveries = next(e for e in TSLA_SCHEDULE if e.kind == "deliveries")
+    inside = deliveries.when - dt.timedelta(days=1)
+    v = r17_no_premium_across_earnings(
+        single_leg(quote=quote(expiry=inside.date())), ctx(now=inside))
+    assert not v.passed
+    assert "blackout" in v.detail

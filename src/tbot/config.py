@@ -73,7 +73,18 @@ DEFAULTS: dict[str, Any] = {
     # one without the other makes the target roughly eight times harder to hit.
     # Flagged here rather than silently adjusted, because the right hold length
     # is a measurement this run has not made yet.
-    "daily_trading_budget": 500.0,
+    # These two are coupled and were left contradicting each other when the
+    # per-contract cap was raised. A $500 daily budget with an $800 contract cap
+    # means no trade at the cap can ever be placed: R16 checks both, and the
+    # first contract exhausts a budget it was individually allowed to exceed.
+    # Measured on the live chain, that alone rejected 14 of 27 candidates.
+    #
+    # $1,600 is two contracts at the cap, which is what "at most three
+    # concurrent positions" already implies is acceptable. A test now fails if
+    # the daily budget ever drops below the per-contract cap again, because the
+    # inconsistency is silent: it looks like the bot is being disciplined and it
+    # is being prevented.
+    "daily_trading_budget": 1600.0,
     "max_trades_per_day": 30,
     "max_cost_per_contract": 800.0,
     "max_position_fraction": 0.25,
