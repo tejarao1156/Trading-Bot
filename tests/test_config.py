@@ -199,11 +199,20 @@ def _keys_named_outside_config() -> set[str]:
     Exact string constants read out of the AST, not a grep. A key mentioned
     inside a longer sentence is not a reader: sources.py tells the operator in
     prose that ``TBOT_SOURCE_CBOE_ENABLED`` turns Cboe off, and nothing reads it.
+
+    ``config_table.py`` is skipped for the same reason, and it is worth naming
+    because the exclusion looks like a loophole and is the opposite. Every key
+    there appears in one of two tables: `BOUNDS`, which says what range a key
+    may be *set* to, and `NEVER_SHARED`, which says a key may never be read from
+    the settings table at all. `supabase_url` and `parquet_dir` are listed there
+    precisely so that nothing reads them. Counting those mentions as readers
+    would let a key be marked wired by forbidding it, which is exactly backwards.
     """
     src = pathlib.Path(tbot.__file__).parent
+    skip = {"config.py", "config_table.py"}
     named: set[str] = set()
     for path in sorted(src.rglob("*.py")):
-        if path.name == "config.py":
+        if path.name in skip:
             continue
         for node in ast.walk(ast.parse(path.read_text())):
             if (isinstance(node, ast.Constant) and isinstance(node.value, str)

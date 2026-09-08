@@ -57,6 +57,7 @@ from tbot.ops.health import CapabilityLadder, SourceRegistry
 from tbot.ops.supervisor import Checkpoint, Restart, Supervisor, Watchdog
 from tbot.risk.order import Leg, OrderIntent, Side
 from tbot.risk.rules import passes_liquidity
+from tbot.storage.config_table import ConfigTable
 from tbot.storage.db import connect, migrate, utcnow_iso
 from tbot.storage.history import record_snapshot
 from tbot.storage.postgres import PostgresMirror, load_dotenv, to_postgres_schema
@@ -652,11 +653,22 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
     load_dotenv()
     mirror = PostgresMirror(
         queue_path=Path(config["data_dir"]) / "mirror_queue.db")
+    settings = ConfigTable(
+        mirror=mirror, cache_path=Path(config["data_dir"]) / "config_cache.json")
     if mirror.enabled and mirror.connect():
         mirror.apply_schema(to_postgres_schema(
             (Path(__file__).parent / "storage" / "schema.sql").read_text()))
         log.info("Postgres mirror connected; %d rows queued locally",
                  mirror.pending())
+        settings.seed(config, now=utcnow_iso())
+
+    # Editable settings, overlaid on the built-in defaults. Every row is checked
+    # for type and against a hard bound before it is believed: a settings table
+    # feeds the risk engine rather than bypassing it, and a bad value there does
+    # not look like an order -- it looks like a policy, and is obeyed silently.
+    overlay = settings.load(config)
+    if overlay:
+        config = {**config, **overlay}
 
     registry = SourceRegistry()
     _register_sources(registry)

@@ -1,0 +1,303 @@
+"""Configuration as editable rows, with bounds that a row cannot argue with.
+
+The operator asked for the settings to live in Postgres tables rather than in
+Python, so they can be changed without a deploy. They can. What follows is the
+part that makes that safe.
+
+**A config table is a second path to changing trading behaviour.** The dashboard
+is deliberately read-only for exactly this reason -- an interface that can act on
+the bot bypasses the risk engine. A settings table does not bypass the risk
+engine, it *feeds* it, which is different and in one way more dangerous: a bad
+value there does not look like an order, it looks like a policy, and it is
+obeyed silently on the next cycle.
+
+So every row is checked before it is believed:
+
+**Type.** A value whose type does not match the built-in default is refused.
+``max_cost_per_contract`` arriving as the string ``"800"`` is a bug in whatever
+wrote it, and coercing it quietly would hide that bug until something divided by
+it.
+
+**Bounds.** Every safety-relevant key has a hard range that no row can leave.
+These are not preferences; they are the limits the risk engine was designed
+around, and a row that exceeds one is rejected and logged rather than clamped.
+Clamping would let a request for 100% of the account read, in the log, as
+though 25% had been asked for.
+
+**Unknown keys are refused.** A key that no built-in default declares cannot
+change any behaviour -- nothing reads it -- so accepting one would create a table
+full of settings that appear to work and do nothing. That is the failure this
+project has already had in the other direction, where twenty declared keys were
+read nowhere.
+
+**Local last-known-good.** The overlay is cached on disk, so an unreachable
+Supabase means the previous configuration, not the built-in defaults. Silently
+reverting to defaults during an outage would change position sizing and risk
+limits at the exact moment the operator has least visibility.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+log = logging.getLogger(__name__)
+
+__all__ = ["BOUNDS", "NEVER_SHARED", "ConfigTable", "validate_overlay"]
+
+NEVER_SHARED: frozenset[str] = frozenset({
+    # Machine-specific paths. A shared table is the wrong home for these by
+    # definition, and the consequence is not theoretical: seeding every key
+    # meant one process's temporary directory was served back to another as
+    # policy, so a second run wrote into the first one's database. Caught by a
+    # test that had two runs share a table.
+    "data_dir", "sqlite_path", "parquet_dir",
+    # Credentials. They belong in .env at mode 600, never in a table that
+    # anyone with read access to the project's database can select from.
+    "supabase_url", "supabase_db_url", "supabase_service_key",
+    "openrouter_api_key", "alpaca_api_key", "alpaca_api_secret", "fred_api_key",
+    # Identity and mode. Changing what the bot trades, or whether it is in
+    # learning mode, from a row is a bigger decision than a settings table
+    # should be able to make on its own.
+    "symbol", "dry_run", "learning_mode",
+})
+"""Keys that never travel through the settings table, in either direction.
+
+Two different reasons, and both are absolute. Paths are properties of a machine
+and a shared table cannot hold them coherently. Credentials belong in a
+mode-600 file rather than in a database that anyone with read access can query.
+Mode flags are excluded because flipping `dry_run` from a row is a larger
+decision than a settings table should be able to make by itself.
+"""
+
+BOUNDS: dict[str, tuple[float, float]] = {
+    # Money at risk. The upper bounds are the limits the risk engine was built
+    # around, not opinions -- R2 sizes against `max_position_fraction`, and the
+    # exit rules were derived for a book bounded by `max_cost_per_contract`.
+    "capital": (100.0, 1_000_000.0),
+    "max_cost_per_contract": (10.0, 5_000.0),
+    "max_position_fraction": (0.01, 0.50),
+    "max_total_exposure_fraction": (0.05, 0.95),
+    "max_concurrent_positions": (1, 20),
+    "daily_trading_budget": (10.0, 100_000.0),
+    "max_trades_per_day": (1, 500),
+    "daily_friction_budget_fraction": (0.001, 0.25),
+    "kill_switch_daily_loss_fraction": (0.005, 0.50),
+    # Decision quality. A threshold at or below a coin flip is not a threshold.
+    "learning_act_threshold": (0.50, 0.99),
+    "min_premium": (0.05, 50.0),
+    "max_spread_fraction": (0.005, 0.50),
+    "max_dte": (0, 365),
+    "single_leg_delta_min": (0.01, 0.95),
+    # Freshness. Beyond these the data is not what the gates assume it is.
+    "max_chain_staleness_s": (30, 7_200),
+    "max_underlying_staleness_s": (5, 3_600),
+    "cycle_seconds": (5, 3_600),
+    "expiry_close_before_end_min": (1.0, 240.0),
+}
+"""Hard ranges no configuration row may leave.
+
+A value outside one is refused and logged, never clamped: clamping would let a
+request for half the account appear in the log as though a quarter had been
+asked for, which is the sort of quiet accommodation that makes a limit
+meaningless.
+"""
+
+
+def validate_overlay(overlay: dict[str, Any], defaults: dict[str, Any],
+                     ) -> tuple[dict[str, Any], list[str]]:
+    """Keep the rows that are safe to believe. Report the rest.
+
+    Returns ``(accepted, complaints)``. Nothing raises: a malformed settings
+    table must degrade to the previous configuration, not stop the bot.
+    """
+    accepted: dict[str, Any] = {}
+    complaints: list[str] = []
+
+    for key, value in overlay.items():
+        if key in NEVER_SHARED:
+            complaints.append(
+                f"{key}: never read from the settings table -- it is a path, a "
+                f"credential, or a mode flag")
+            continue
+        if key not in defaults:
+            complaints.append(
+                f"{key}: no such setting; nothing reads it, so it would appear "
+                f"to work and do nothing")
+            continue
+
+        want = type(defaults[key])
+        # bool before int: bool is a subclass of int, and a True arriving for a
+        # numeric setting would otherwise pass as 1.
+        if isinstance(defaults[key], bool):
+            if not isinstance(value, bool):
+                complaints.append(f"{key}: expected a boolean, got {type(value).__name__}")
+                continue
+        elif isinstance(defaults[key], (int, float)):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                complaints.append(
+                    f"{key}: expected a number, got {type(value).__name__} "
+                    f"({value!r})")
+                continue
+        elif not isinstance(value, want):
+            complaints.append(
+                f"{key}: expected {want.__name__}, got {type(value).__name__}")
+            continue
+
+        if key in BOUNDS:
+            lo, hi = BOUNDS[key]
+            if not (lo <= value <= hi):
+                complaints.append(
+                    f"{key}: {value} is outside the safe range {lo} to {hi}; "
+                    f"refused rather than clamped")
+                continue
+
+        accepted[key] = value
+
+    return accepted, complaints
+
+
+@dataclass
+class ConfigTable:
+    """Settings read from Postgres, cached locally, checked before use."""
+
+    mirror: Any = None
+    cache_path: Path | None = None
+    complaints: list[str] = field(default_factory=list)
+
+    TABLE = "bot_config"
+    DDL = """
+        CREATE TABLE IF NOT EXISTS bot_config (
+            key         TEXT PRIMARY KEY,
+            value_json  TEXT NOT NULL,
+            category    TEXT NOT NULL DEFAULT 'general',
+            note        TEXT,
+            updated_at  TEXT NOT NULL
+        )
+    """
+
+    def ensure(self) -> bool:
+        if self.mirror is None or not getattr(self.mirror, "enabled", False):
+            return False
+        if not self.mirror.apply_schema(self.DDL):
+            return False
+        self.purge_excluded()
+        return True
+
+    def purge_excluded(self) -> int:
+        """Delete any excluded key that an older version already wrote.
+
+        Refusing to *read* a path or a credential leaves it inert but still
+        sitting in the table, and for a credential inert is not the same as
+        gone. This ran for real: an earlier build seeded every key, so
+        `sqlite_path`, `data_dir` and `dry_run` were in the table before the
+        exclusion existed. Cleaning up on each start means a version that
+        predates a new exclusion cannot leave its rows behind indefinitely.
+        """
+        if self.mirror is None or not self.mirror.connect():
+            return 0
+        try:
+            with self.mirror._conn.cursor() as cur:
+                cur.execute(f'DELETE FROM "{self.TABLE}" WHERE key = ANY(%s)',
+                            (list(NEVER_SHARED),))
+                removed = cur.rowcount or 0
+        except Exception as exc:
+            log.info("could not purge excluded settings: %s", type(exc).__name__)
+            return 0
+        if removed:
+            log.warning("removed %d excluded setting(s) left by an earlier "
+                        "version", removed)
+        return removed
+
+    def seed(self, defaults: dict[str, Any], *, now: str,
+             categories: dict[str, str] | None = None) -> int:
+        """Write the built-in defaults as rows, without overwriting edits.
+
+        ``ON CONFLICT DO NOTHING``, so seeding is safe to run at every start and
+        an operator's change is never reverted by a redeploy.
+        """
+        if not self.ensure():
+            return 0
+        cats = categories or {}
+        written = 0
+        for key, value in defaults.items():
+            if key in NEVER_SHARED:
+                continue
+            ok = self.mirror.write(self.TABLE, {
+                "key": key, "value_json": json.dumps(value),
+                "category": cats.get(key, "general"),
+                "note": None, "updated_at": now,
+            }, conflict_key="key")
+            written += int(bool(ok))
+        return written
+
+    def load(self, defaults: dict[str, Any]) -> dict[str, Any]:
+        """The accepted overlay: Postgres if reachable, else the last good one.
+
+        An unreachable database yields the previous configuration rather than
+        the built-in defaults. Silently reverting during an outage would change
+        position sizing and risk limits at the moment the operator has least
+        visibility into why.
+        """
+        raw = self._from_postgres()
+        source = "postgres"
+        if raw is None:
+            raw = self._from_cache()
+            source = "local cache"
+        if raw is None:
+            return {}
+
+        accepted, complaints = validate_overlay(raw, defaults)
+        self.complaints = complaints
+        for c in complaints:
+            log.warning("config row refused (%s): %s", source, c)
+        if accepted and source == "postgres":
+            self._to_cache(raw)
+        if accepted:
+            log.info("%d settings loaded from %s%s", len(accepted), source,
+                     f", {len(complaints)} refused" if complaints else "")
+        return accepted
+
+    # ------------------------------------------------------------- internals
+    def _from_postgres(self) -> dict[str, Any] | None:
+        if self.mirror is None or not self.mirror.connect():
+            return None
+        try:
+            with self.mirror._conn.cursor() as cur:
+                cur.execute(f'SELECT key, value_json FROM "{self.TABLE}"')
+                rows = cur.fetchall()
+        except Exception as exc:
+            log.info("could not read the settings table: %s", type(exc).__name__)
+            return None
+        out: dict[str, Any] = {}
+        for key, blob in rows:
+            try:
+                out[key] = json.loads(blob)
+            except (TypeError, ValueError):
+                # A single unparseable row must not discard the rest of the
+                # table; it is refused individually and named.
+                log.warning("config row %r holds unparseable JSON", key)
+        return out
+
+    def _from_cache(self) -> dict[str, Any] | None:
+        if self.cache_path is None or not self.cache_path.exists():
+            return None
+        try:
+            return json.loads(self.cache_path.read_text())
+        except (OSError, ValueError) as exc:
+            log.warning("last-known-good settings unreadable: %s", exc)
+            return None
+
+    def _to_cache(self, raw: dict[str, Any]) -> None:
+        if self.cache_path is None:
+            return
+        try:
+            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.cache_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(raw, indent=1, default=str))
+            tmp.replace(self.cache_path)
+        except OSError as exc:
+            log.warning("could not cache the settings: %s", exc)
