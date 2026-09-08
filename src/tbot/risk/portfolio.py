@@ -12,10 +12,13 @@ by cost needs somewhere authoritative to read from.
 from __future__ import annotations
 
 import datetime as dt
+import logging
 from dataclasses import dataclass, field
 
 from tbot.broker.base import Fill, PlacedOrder
 from tbot.market_calendar import ET
+
+log = logging.getLogger(__name__)
 
 __all__ = ["Portfolio", "Position"]
 
@@ -90,6 +93,21 @@ class Portfolio:
         pos = self.positions.setdefault(fill.occ_symbol, Position(occ_symbol=fill.occ_symbol))
         qty, price = fill.quantity, fill.price
 
+        if pos.quantity == 0 and qty < 0:
+            # Selling something not held. This bot only ever buys to open and
+            # sells to close, so it means a duplicate exit or a bug upstream --
+            # and taking the "opening" branch would credit the proceeds to cash
+            # and record an uncovered short, which is the exact position R12
+            # exists to forbid and which has unbounded loss.
+            #
+            # Refused rather than recorded, so the book keeps agreeing with what
+            # the risk engine approved, and logged as an error because a silent
+            # version of this is indistinguishable from a normal exit.
+            log.error("refused a sell of %s with no position open: %d @ %.2f",
+                      fill.occ_symbol, qty, price)
+            self._seen_fills.discard(key)
+            return False
+
         if pos.quantity == 0:
             # Opening a new position.
             pos.avg_cost = price
@@ -109,6 +127,16 @@ class Portfolio:
             self.realised_pnl += gain
             day = fill.filled_at.date()
             self.realised_by_day[day] = self.realised_by_day.get(day, 0.0) + gain
+            if abs(qty) > abs(pos.quantity):
+                # The fill closed the position and kept going, so what remains
+                # is a *new* position on the other side, opened at this fill's
+                # price. Leaving `avg_cost` at the old side's figure priced the
+                # new position at the cost of the one it replaced -- long 2 at
+                # $3.00 sold 5 at $1.00 became short 3 still marked at $3.00,
+                # and every later close computed its gain from a number that
+                # described a position no longer held.
+                pos.avg_cost = price
+                pos.opened_at = fill.filled_at
 
         pos.quantity += qty
         if pos.quantity == 0:

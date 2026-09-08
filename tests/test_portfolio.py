@@ -146,3 +146,92 @@ def test_unrealised_needs_a_mark(pf):
     pos = pf.positions[SYM]
     assert pos.unrealised(None) is None
     assert pos.unrealised(6.00) == pytest.approx(100.0)
+
+
+# ================================ two ways the book could quietly become wrong
+def test_selling_what_is_not_held_is_refused_rather_than_shorted():
+    """This bot only ever buys to open and sells to close, so a sell with no
+    position means a duplicate exit or a bug upstream.
+
+    The old code took the "opening" branch: it credited the proceeds to cash and
+    recorded an uncovered short -- the exact position R12 exists to forbid, and
+    one with unbounded loss. Refused instead, so the book keeps agreeing with
+    what the risk engine approved.
+    """
+    import datetime as dt
+
+    from tbot.broker.base import Fill
+    from tbot.risk.portfolio import Portfolio
+
+    pf = Portfolio(starting_cash=5000.0)
+    before = pf.cash
+    applied = pf.apply_fill(
+        Fill(occ_symbol="TSLA260918C00380000", quantity=-1, price=2.00,
+             fees=0.08, filled_at=dt.datetime(2026, 9, 8, 14, tzinfo=dt.UTC)),
+        fill_key="phantom")
+
+    assert applied is False
+    assert pf.cash == before, "the proceeds of a sale that never happened"
+    assert not [p for p in pf.positions.values() if p.quantity != 0]
+
+
+def test_a_refused_fill_can_still_be_applied_later_when_it_is_legitimate():
+    """The idempotency key must not be consumed by the refusal, or a genuine
+    later fill carrying the same key would be silently dropped."""
+    import datetime as dt
+
+    from tbot.broker.base import Fill
+    from tbot.risk.portfolio import Portfolio
+
+    at = dt.datetime(2026, 9, 8, 14, tzinfo=dt.UTC)
+    pf = Portfolio(starting_cash=5000.0)
+    assert pf.apply_fill(Fill(occ_symbol="X", quantity=-1, price=2.0, fees=0.0,
+                              filled_at=at), fill_key="k") is False
+    pf.apply_fill(Fill(occ_symbol="X", quantity=1, price=2.0, fees=0.0,
+                       filled_at=at), fill_key="open")
+    assert pf.apply_fill(Fill(occ_symbol="X", quantity=-1, price=3.0, fees=0.0,
+                              filled_at=at), fill_key="k") is True
+
+
+def test_a_fill_that_flips_through_zero_reprices_the_new_side():
+    """Long 2 at $3.00 sold 5 at $1.00 leaves a short 3 -- opened at $1.00, not
+    at the $3.00 the long cost.
+
+    Leaving avg_cost alone priced the new position at the cost of the one it
+    replaced, so every later close computed its gain from a number describing a
+    position no longer held.
+    """
+    import datetime as dt
+
+    from tbot.broker.base import Fill
+    from tbot.risk.portfolio import Portfolio
+
+    at = dt.datetime(2026, 9, 8, 14, tzinfo=dt.UTC)
+    pf = Portfolio(starting_cash=20_000.0)
+    pf.apply_fill(Fill(occ_symbol="X", quantity=2, price=3.00, fees=0.0,
+                       filled_at=at), fill_key="a")
+    pf.apply_fill(Fill(occ_symbol="X", quantity=-5, price=1.00, fees=0.0,
+                       filled_at=at), fill_key="b")
+
+    pos = pf.positions["X"]
+    assert pos.quantity == -3
+    assert pos.avg_cost == 1.00, "the new side is priced at the fill that opened it"
+    assert pf.realised_pnl == pytest.approx(-400.0), "the long's loss, unchanged"
+
+
+def test_reducing_without_flipping_leaves_the_cost_basis_alone():
+    """The repricing must fire only when the position actually changes side."""
+    import datetime as dt
+
+    from tbot.broker.base import Fill
+    from tbot.risk.portfolio import Portfolio
+
+    at = dt.datetime(2026, 9, 8, 14, tzinfo=dt.UTC)
+    pf = Portfolio(starting_cash=20_000.0)
+    pf.apply_fill(Fill(occ_symbol="X", quantity=4, price=3.00, fees=0.0,
+                       filled_at=at), fill_key="a")
+    pf.apply_fill(Fill(occ_symbol="X", quantity=-1, price=5.00, fees=0.0,
+                       filled_at=at), fill_key="b")
+    pos = pf.positions["X"]
+    assert pos.quantity == 3
+    assert pos.avg_cost == 3.00
