@@ -351,14 +351,34 @@ def r16_operator_limits(intent: OrderIntent, ctx: RuleContext) -> Verdict:
     """
     max_contract = ctx.config.get("max_cost_per_contract")
     if max_contract:
-        for leg in intent.legs:
-            cost = leg.quote.ask * 100.0
-            if not leg.is_short and cost > max_contract:
+        # What the operator's limit means is what the position costs, and for a
+        # spread that is the net debit, not the long leg's sticker price. Testing
+        # each leg separately rejected every debit spread on its long leg even
+        # when the short leg paid most of it back -- so no spread could ever be
+        # built, and R1, R5 and R12, which exist to govern spreads, were dead
+        # paths behind it.
+        #
+        # Latent rather than live: the proposer only ever builds single legs
+        # today, so R16 has never actually seen a multi-leg intent. It is fixed
+        # now so that the first spread is not rejected by a rule nobody thought
+        # to re-check.
+        if len(intent.legs) > 1:
+            cost = abs(intent.net_debit) / max(1, intent.quantity)
+            if cost > max_contract:
                 return Verdict.fail(
                     "R16",
-                    f"{leg.quote.occ_symbol} costs ${cost:,.0f}, over the "
+                    f"the spread costs ${cost:,.0f} net, over the "
                     f"${max_contract:,.0f} per-contract limit",
                 )
+        else:
+            for leg in intent.legs:
+                cost = leg.quote.ask * 100.0
+                if not leg.is_short and cost > max_contract:
+                    return Verdict.fail(
+                        "R16",
+                        f"{leg.quote.occ_symbol} costs ${cost:,.0f}, over the "
+                        f"${max_contract:,.0f} per-contract limit",
+                    )
 
     budget = ctx.config.get("daily_trading_budget")
     if budget:

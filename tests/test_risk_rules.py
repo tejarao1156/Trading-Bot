@@ -583,3 +583,55 @@ def test_halving_the_minimum_size_does_not_silently_forbid_trading():
 
     assert Level.L3_REDUCED.may_open
     assert _sized_for_level(1, Level.L3_REDUCED) == 1
+
+
+def test_r16_prices_a_spread_by_its_net_debit_not_its_long_leg():
+    """Testing each leg separately rejected every debit spread on its long leg,
+    even when the short leg paid most of it back -- so no spread could ever be
+    built, and R1, R5 and R12, which exist to govern spreads, sat behind it as
+    dead paths.
+
+    Latent rather than live: the proposer only ever builds single legs today, so
+    R16 has never seen a multi-leg intent. Fixed so the first spread is not
+    rejected by a rule nobody thought to re-check.
+    """
+    from tbot.risk.rules import r16_operator_limits
+
+    cap = load_config(env={})["max_cost_per_contract"]
+    long_leg = quote(strike=350.0, bid=cap / 100.0 + 4.0, ask=cap / 100.0 + 4.2)
+    short_leg = quote(occ_symbol="TSLA260918C00370000", strike=370.0,
+                      bid=cap / 100.0 + 2.0, ask=cap / 100.0 + 2.2)
+
+    assert long_leg.ask * 100.0 > cap, "the long leg alone exceeds the cap"
+    spread = OrderIntent(
+        legs=[Leg(quote=long_leg, side=Side.BUY),
+              Leg(quote=short_leg, side=Side.SELL)],
+        quantity=1, limit_price=2.10, submitted_at=TRADING_TS,
+        profit_target=1000.0, quote_age_s=60.0, underlying_age_s=5.0)
+
+    assert abs(spread.net_debit) <= cap, "but the net debit is well inside it"
+    assert r16_operator_limits(spread, ctx()).passed
+
+
+def test_r16_still_refuses_a_spread_whose_net_debit_is_too_large():
+    from tbot.risk.rules import r16_operator_limits
+
+    cap = load_config(env={})["max_cost_per_contract"]
+    spread = OrderIntent(
+        legs=[Leg(quote=quote(strike=350.0), side=Side.BUY),
+              Leg(quote=quote(occ_symbol="TSLA260918C00370000", strike=370.0),
+                  side=Side.SELL)],
+        quantity=1, limit_price=cap / 100.0 + 5.0, submitted_at=TRADING_TS,
+        profit_target=1000.0, quote_age_s=60.0, underlying_age_s=5.0)
+    v = r16_operator_limits(spread, ctx())
+    assert not v.passed
+    assert "net" in v.detail
+
+
+def test_r16_is_unchanged_for_the_single_leg_the_bot_actually_builds():
+    from tbot.risk.rules import r16_operator_limits
+
+    cap = load_config(env={})["max_cost_per_contract"]
+    dear = single_leg(quote=quote(bid=cap / 100.0 + 1.0, ask=cap / 100.0 + 1.2))
+    assert not r16_operator_limits(dear, ctx()).passed
+    assert r16_operator_limits(single_leg(), ctx()).passed
