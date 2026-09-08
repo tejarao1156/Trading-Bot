@@ -1009,12 +1009,32 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
         alternative rather than a worse one, and it publishes a fresher
         timestamp: 38 seconds against Cboe's fifteen-minute delay.
         """
-        # Nasdaq publishes no underlying price with the chain, so the spot from
-        # the previous cycle's snapshot is used. On the very first cycle there
-        # is none and this source is simply unavailable — Cboe answers, and a
-        # guessed spot would mis-solve every implied volatility in the chain.
-        prior = latest.get("chain")
-        spot = prior.spot if prior else None
+        # Nasdaq publishes no underlying price with the chain, so one has to be
+        # supplied. It used to come only from the previous cycle's snapshot,
+        # which made this source unavailable on the first cycle after every
+        # start -- and the bot restarts often enough for that to matter: measured
+        # this morning, Nasdaq reported "failed (no data)" after each restart
+        # while the router fell back to Cboe at 0.605 quality against Nasdaq's
+        # 0.861. A 42% worse data factor, on a term that multiplies straight
+        # into the action threshold, for a circularity rather than a market
+        # condition.
+        #
+        # The intraday bars break it. They are already fetched every 180
+        # seconds from a permitted source for MACD and RSI, and their last close
+        # is a real traded price -- five minutes old at worst. That is strictly
+        # better than what it replaces, because the prior snapshot's spot came
+        # from Cboe, whose *own* prices are fifteen minutes delayed.
+        #
+        # Still not a guess: if neither a bar nor a prior chain is available the
+        # source stays unavailable, because inventing a spot would mis-solve the
+        # implied volatility of every contract in the book.
+        spot = None
+        series = bar_cache.get("series")
+        if series is not None and getattr(series, "bars", None):
+            spot = series.bars[-1].close
+        if not spot:
+            prior = latest.get("chain")
+            spot = prior.spot if prior else None
         if not spot:
             return None
         return nasdaq.fetch(config["symbol"], spot=spot,

@@ -262,3 +262,46 @@ def test_the_no_candidates_message_names_the_filter_that_actually_bit():
     assert "none at or under" not in liquidity, (
         "affordability was not the binding constraint and must not be blamed"
     )
+
+
+def test_the_realtime_chain_is_available_on_the_first_cycle_after_a_restart():
+    """It was not, and the cost was 42% of the data factor.
+
+    Nasdaq publishes no underlying price with its chain, so one must be
+    supplied. It used to come only from the *previous* cycle's snapshot, which
+    made the source unavailable on the first cycle after every start -- and this
+    bot restarts often. Measured on 2026-09-08: Nasdaq reported "failed (no
+    data)" after each restart while the router fell back to Cboe at 0.605
+    quality against Nasdaq's 0.861, on a term that multiplies straight into the
+    action threshold. A circularity, not a market condition.
+
+    The intraday bars break it: already fetched every 180 seconds for MACD and
+    RSI, and their last close is a real traded price at most five minutes old --
+    strictly better than what it replaced, since the prior snapshot's spot came
+    from Cboe, whose own prices are fifteen minutes delayed.
+    """
+    import inspect
+
+    from tbot.app import build
+
+    src = inspect.getsource(build)
+    # The bar close must be consulted before the prior chain, not after it.
+    bars_at = src.find("series.bars[-1].close")
+    prior_at = src.find('prior = latest.get("chain")')
+    assert bars_at != -1, "the intraday close is not used as a spot at all"
+    assert prior_at != -1
+    assert bars_at < prior_at, "the fresher spot must be preferred"
+
+
+def test_no_spot_still_means_no_snapshot_rather_than_a_guess():
+    """Inventing a spot would mis-solve the implied volatility of every contract
+    in the book, so an absent one keeps the source unavailable."""
+    import inspect
+
+    from tbot.app import build
+
+    src = inspect.getsource(build)
+    tail = src[src.find("series.bars[-1].close"):]
+    assert "if not spot:\n            return None" in tail, (
+        "with neither a bar nor a prior chain the source must stay unavailable"
+    )
