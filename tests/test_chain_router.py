@@ -1,0 +1,89 @@
+"""Chain source selection, and the cross-source agreement that was never measured."""
+import dataclasses
+import datetime as dt
+
+import pytest
+
+from tbot.compute.confidence import assess_data
+from tbot.data.chain_router import ChainRouter, compare_snapshots
+
+
+@pytest.fixture()
+def snap(snapshot):
+    return snapshot
+
+
+# ------------------------------------------------- cross-source agreement
+def test_identical_sources_agree_exactly(snap):
+    """The measurement that was available all along and never taken."""
+    snap = snap
+    error, compared = compare_snapshots(snap, snap)
+    assert error == 0.0
+    assert compared > 0
+
+
+def test_a_one_percent_disagreement_reads_as_one_percent(snap):
+    a = snap
+    b = dataclasses.replace(a, quotes=[
+        dataclasses.replace(q, bid=q.bid * 1.01, ask=q.ask * 1.01) for q in a.quotes])
+    error, _ = compare_snapshots(a, b)
+    assert error == pytest.approx(0.01, abs=0.001)
+
+
+def test_no_overlap_is_unknown_not_agreement(snap):
+    """Unknown is not zero. Two sources that share no contracts have not agreed."""
+    a = snap
+    error, compared = compare_snapshots(a, dataclasses.replace(a, quotes=[]))
+    assert error is None
+    assert compared == 0
+
+
+def test_a_single_source_never_counts_as_two(snap):
+    """`sources_agreeing` gates a 15% penalty on a fifth of the data score, and
+    the data score multiplies a confidence that must clear 0.75. Claiming
+    agreement that was never measured would buy back that penalty with nothing.
+    """
+    snap = snap
+    sel = ChainRouter(fetchers=[("only", lambda n: snap)]).fetch(
+        dt.datetime(2026, 9, 8, 15, 0, tzinfo=dt.UTC))
+    assert sel.sources_agreeing == 1
+    assert sel.agreement is None or sel.agreement.error is None
+
+
+def test_two_agreeing_sources_raise_the_data_score(snap):
+    """The defect: `assess_data` has always accepted these arguments and nothing
+    ever passed them, so the agreement term sat at its single-source default of
+    0.85 on every cycle while the bot placed zero orders in four days.
+    """
+    snap = snap
+    sel = ChainRouter(fetchers=[("a", lambda n: snap), ("b", lambda n: snap)]).fetch(
+        dt.datetime(2026, 9, 8, 15, 0, tzinfo=dt.UTC))
+    assert sel.sources_agreeing == 2
+
+    alone = assess_data(snap)
+    checked = assess_data(snap, cross_source_error=sel.agreement.error,
+                          sources_agreeing=sel.sources_agreeing)
+    assert checked.score > alone.score
+    assert checked.score - alone.score == pytest.approx(0.20 * 0.15, abs=0.002)
+
+
+def test_the_cross_check_is_not_run_every_cycle(snap):
+    """A second source is fetched to answer a stable question, not to price from.
+    Asking every 60 seconds would double the load on providers whose terms we are
+    already careful about, to refresh a number measured at 0.00%.
+    """
+    snap = snap
+    calls = {"b": 0}
+
+    def second(_now):
+        calls["b"] += 1
+        return snap
+
+    r = ChainRouter(fetchers=[("a", lambda n: snap), ("b", second)])
+    t0 = dt.datetime(2026, 9, 8, 15, 0, tzinfo=dt.UTC)
+    r.fetch(t0)
+    r.fetch(t0 + dt.timedelta(seconds=60))
+    r.fetch(t0 + dt.timedelta(seconds=120))
+    assert calls["b"] == 1, "cross-check should not repeat inside its interval"
+    r.fetch(t0 + dt.timedelta(seconds=700))
+    assert calls["b"] == 2, "and should refresh once the interval elapses"

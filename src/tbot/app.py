@@ -369,7 +369,20 @@ def _make_proposer(config: dict, state: DashboardState):
         asof = market_date(snapshot.snapshot_ts)
 
         # 1. Data quality. A product term, so poor data stops everything.
-        accuracy = assess_data(snapshot)
+        # The router's cross-check, if it has one. Passing this is the whole
+        # point: `assess_data` has always accepted these two arguments and
+        # nothing ever supplied them, so the agreement term sat at its
+        # single-source default of 0.85 forever. Data quality multiplies a
+        # confidence that must clear 0.75, so that permanent haircut cost about
+        # 0.03 of the reachable ceiling — while the bot placed zero orders in
+        # four days and two sources sat there agreeing to $0.000.
+        selection = state.chain_router.last if state.chain_router else None
+        agreement = selection.agreement if selection else None
+        accuracy = assess_data(
+            snapshot,
+            cross_source_error=agreement.error if agreement else None,
+            sources_agreeing=selection.sources_agreeing if selection else 1,
+        )
 
         # 2. The chart, as a filter on direction rather than a signal.
         regime = state.regime
@@ -660,9 +673,16 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
 
     # Ordered by expected quality, but the router measures rather than trusts
     # the order: a source that answers is not a source that is usable.
-    chain_router = ChainRouter(fetchers=[("cboe_delayed", _cboe),
-                                         ("nasdaq_chain", _nasdaq),
-                                         ("yahoo_chain", _yahoo)])
+    def _publish(snap: ChainSnapshot) -> None:
+        """Make the winning snapshot's spot available to the cross-check source."""
+        latest["chain"] = snap
+
+    chain_router = ChainRouter(
+        fetchers=[("cboe_delayed", _cboe),
+                  ("nasdaq_chain", _nasdaq),
+                  ("yahoo_chain", _yahoo)],
+        publish_chosen=_publish,
+    )
 
     def get_chain(now: dt.datetime) -> ChainSnapshot | None:
         """Best available source this cycle. Sources are never blended."""
