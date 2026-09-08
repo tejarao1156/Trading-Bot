@@ -21,6 +21,7 @@ PANELS = [
     ("market level",        "c-level",      False),
     ("session",             "c-session",    False),
     ("Breaking news",       "news-unsched", True),
+    ("Put/call balance",    "pcboxes",      False),
     ("This week contracts", "week",         False),
     ("Account",             "account",      False),
     ("Forward view",        "forward",      False),
