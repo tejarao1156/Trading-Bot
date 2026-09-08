@@ -46,6 +46,13 @@ MIN_BAND_SAMPLE = 30
 MIN_SOURCE_SAMPLE = 20
 MIN_CLASS_SAMPLE = 30
 MIN_FILL_SAMPLE = 20
+MIN_PATH_SAMPLE = 30
+"""Observations before an evidence path's win rate is reported as a finding.
+
+Thirty, the standing floor. A path is a hypothesis about where an edge comes
+from, and reporting one on eleven trades is how a lucky fortnight becomes a
+permanent belief.
+"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,6 +86,19 @@ class Calibration:
     band_floors: dict[str, float] = field(default_factory=dict)
     source_weights: dict[str, float] = field(default_factory=dict)
     class_direction: dict[str, str] = field(default_factory=dict)
+    path_performance: dict[str, dict] = field(default_factory=dict)
+    """Per evidence path: n, win rate, and a Wilson 95% lower bound.
+
+    This is what pays for letting more than one path reach the action threshold.
+    Two routes to one bar roughly doubles the false-positive rate, and the only
+    honest answer to that is to grade the routes separately -- so a path that
+    does not work can be found and stopped rather than being averaged into a
+    single number that hides it.
+
+    Below the sample floor a path reports ``"insufficient"`` and no rate. That
+    is a finding in itself: it says the question is still open, which is
+    different from saying the answer is zero.
+    """
     model_error_abs: float | None = None
     adjustments: list[Adjustment] = field(default_factory=list)
     updated_at: str | None = None
@@ -162,6 +182,44 @@ def calibrate(
         updated_at=now.isoformat(),
     )
     adjustments: list[Adjustment] = []
+
+    # --- how each evidence path is actually doing --------------------------
+    # Grouped by the route that produced the belief, not by anything inferred
+    # afterwards. A Wilson lower bound rather than a raw rate, because 7 wins
+    # from 10 and 700 from 1000 are the same rate and not the same evidence.
+    from tbot.research.metrics import wilson_interval
+
+    by_path: dict[str, list[Reflection]] = {}
+    for r in usable:
+        by_path.setdefault(r.carried_by, []).append(r)
+    for path, rows in by_path.items():
+        wins = sum(1 for r in rows if r.outcome.was_right_directionally)
+        # Costs are None when they were not measured, and a None must not be
+        # read as a zero: "this trade cost nothing" and "nobody measured what
+        # this trade cost" are opposite claims, and only one of them is ever
+        # true. A path whose costs are incomplete reports its net as unknown.
+        priced = [r for r in rows if r.outcome.friction is not None
+                  and r.outcome.fees is not None]
+        net = (round(sum(r.outcome.realised_pnl - r.outcome.friction
+                         - r.outcome.fees for r in priced), 2)
+               if len(priced) == len(rows) else None)
+        entry = {"n": len(rows), "wins": wins, "net_after_costs": net,
+                 "priced": len(priced)}
+        if len(rows) < MIN_PATH_SAMPLE:
+            entry["verdict"] = "insufficient"
+            entry["needs"] = MIN_PATH_SAMPLE - len(rows)
+        else:
+            lo, hi = wilson_interval(wins, len(rows))
+            # "positive" requires beating chance *and* being net positive after
+            # costs. A path that is right more often than not and still loses
+            # money to friction has not earned anything, and on this universe
+            # -- $15-46 a round trip -- that is the common case.
+            entry.update(win_rate=round(wins / len(rows), 4),
+                         ci_low=round(lo, 4), ci_high=round(hi, 4),
+                         verdict=("unproven" if net is None
+                                  else "positive" if lo > 0.5 and net > 0
+                                  else "unproven"))
+        cal.path_performance[path] = entry
 
     # --- source reliability, from whether a source's news preceded a move -----
     by_source: dict[str, list[Reflection]] = {}

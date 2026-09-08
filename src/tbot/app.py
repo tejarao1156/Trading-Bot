@@ -234,6 +234,7 @@ class Application:
                 level=str(result.level).split("_")[0],
                 entry_price=fill.price,
                 spot=self.engine.last_snapshot.spot if self.engine.last_snapshot else 0.0,
+                carried_by=str(meta.get("carried_by", "news")),
             )
 
         # 2. Settle everything whose window has fully elapsed.
@@ -543,6 +544,14 @@ def _make_proposer(config: dict, state: DashboardState):
                 underlying_age_s=0.0,
                 meta={"repriced": {quote.occ_symbol: rp.theo},
                       "confidence": sig.confidence,
+                      # Which evidence path produced this belief, carried so the
+                      # reflection can grade the paths separately. Recorded at
+                      # the moment the belief is formed; inferring it afterwards
+                      # from the factor values would be a reconstruction, and a
+                      # reconstruction of the thing being measured is not a
+                      # measurement.
+                      "carried_by": sig.carried_by,
+                      "agreement": sig.agreement,
                       # There may be no cluster at all: the structural thesis
                       # exists precisely for the quiet-news case. Dereferencing
                       # it unconditionally raised AttributeError, which the

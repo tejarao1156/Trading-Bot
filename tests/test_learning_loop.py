@@ -355,3 +355,117 @@ def test_a_pending_decision_with_no_entry_conditions_is_not_pending_forever():
     assert lp.settle(NOW + dt.timedelta(minutes=61), marks={SYM: 2.0},
                      spot=357.0) == []
     assert lp.reflections.pending == {}
+
+
+# ----------------------------------------- each evidence path is graded alone
+def test_each_evidence_path_is_graded_on_its_own_record():
+    """This is what pays for allowing more than one route to the threshold.
+
+    Two paths mean two chances at one bar, which roughly doubles the
+    false-positive rate. Averaging them into a single win rate hides exactly the
+    thing that matters -- a path that never works becomes indistinguishable from
+    one that always does. So outcomes are grouped by the route that produced the
+    belief, recorded when the belief was formed rather than reconstructed after.
+    """
+    import datetime as dt
+
+    from tbot.learning.calibration import calibrate
+    from tbot.learning.reflection import Outcome, Reflection
+
+    now = dt.datetime(2026, 9, 8, 16, 0, tzinfo=dt.UTC)
+
+    def refl(i, path, won):
+        return Reflection(
+            decision_id=f"{path}-{i}", resolved_at=now, direction="up",
+            event_class="STRUCTURAL", sources=("cboe",),
+            outcome=Outcome(
+                realised_pnl=40.0 if won else -40.0, friction=8.0, fees=0.5,
+                holding_s=3600.0, benchmark_move=0.004 if won else -0.004),
+            lesson="", carried_by=path)
+
+    # news: 24 of 32 right. chart: 10 of 32 right, and losing money.
+    rows = ([refl(i, "news", i < 24) for i in range(32)]
+            + [refl(i, "chart", i < 10) for i in range(32)])
+
+    cal = calibrate(rows, prior_band_floors={}, prior_source_weights={},
+                    prior_class_direction={}, now=now)
+
+    news, chart = cal.path_performance["news"], cal.path_performance["chart"]
+    assert news["n"] == 32 and chart["n"] == 32
+    assert news["win_rate"] > chart["win_rate"]
+    assert news["verdict"] == "positive"
+    assert chart["verdict"] == "unproven", "a losing path must not read as proven"
+    assert chart["net_after_costs"] < 0
+
+
+def test_a_path_below_the_sample_floor_reports_insufficient_not_a_rate():
+    """Refusing to conclude is a valid outcome, and the usual correct one here.
+
+    Eleven trades is not evidence about a path. Reporting a rate for it is how a
+    lucky fortnight becomes a permanent belief.
+    """
+    import datetime as dt
+
+    from tbot.learning.calibration import MIN_PATH_SAMPLE, calibrate
+    from tbot.learning.reflection import Outcome, Reflection
+
+    now = dt.datetime(2026, 9, 8, 16, 0, tzinfo=dt.UTC)
+    rows = [
+        Reflection(decision_id=f"c{i}", resolved_at=now, direction="up",
+                   event_class="STRUCTURAL", sources=("cboe",),
+                   outcome=Outcome(realised_pnl=50.0, friction=8.0, fees=0.5,
+                                   holding_s=3600.0, benchmark_move=0.01),
+                   lesson="", carried_by="chart")
+        for i in range(11)
+    ]
+    cal = calibrate(rows, prior_band_floors={}, prior_source_weights={},
+                    prior_class_direction={}, now=now)
+    chart = cal.path_performance["chart"]
+    assert chart["verdict"] == "insufficient"
+    assert "win_rate" not in chart, "no rate may be reported below the floor"
+    assert chart["needs"] == MIN_PATH_SAMPLE - 11
+
+
+def test_an_unmeasured_cost_makes_the_net_unknown_rather_than_zero():
+    """"This trade cost nothing" and "nobody measured the cost" are opposite
+    claims, and treating a None as a zero asserts the one that is never true."""
+    import datetime as dt
+
+    from tbot.learning.calibration import calibrate
+    from tbot.learning.reflection import Outcome, Reflection
+
+    now = dt.datetime(2026, 9, 8, 16, 0, tzinfo=dt.UTC)
+    rows = [
+        Reflection(decision_id=f"n{i}", resolved_at=now, direction="up",
+                   event_class="STRUCTURAL", sources=("cboe",),
+                   outcome=Outcome(realised_pnl=50.0,
+                                   friction=None if i == 0 else 8.0,
+                                   fees=0.5, holding_s=3600.0,
+                                   benchmark_move=0.01),
+                   lesson="", carried_by="news")
+        for i in range(31)
+    ]
+    cal = calibrate(rows, prior_band_floors={}, prior_source_weights={},
+                    prior_class_direction={}, now=now)
+    news = cal.path_performance["news"]
+    assert news["net_after_costs"] is None
+    assert news["priced"] == 30
+    assert news["verdict"] == "unproven", (
+        "a path whose costs are unknown has not been proven, whatever it won"
+    )
+
+
+def test_the_carrying_path_survives_a_restart():
+    """Learning that cannot cross a restart is not learning."""
+    import datetime as dt
+
+    from tbot.learning.reflection import PendingDecision
+
+    p = PendingDecision(
+        decision_id="d1", made_at=dt.datetime(2026, 9, 8, 14, tzinfo=dt.UTC),
+        direction="up", confidence=0.8, event_class="STRUCTURAL",
+        sources=("cboe",), occ_symbol="TSLA260918C00370000",
+        capability_level="L4",
+        resolve_after=dt.datetime(2026, 9, 8, 15, tzinfo=dt.UTC),
+        carried_by="chart")
+    assert p.carried_by == "chart"

@@ -112,7 +112,8 @@ class LearningLoop:
                direction: str, confidence: float, event_class: str,
                sources: tuple[str, ...], level: str, entry_price: float,
                spot: float, quantity: int = 1,
-               entry_friction: float | None = None, portfolio=None) -> bool:
+               entry_friction: float | None = None, portfolio=None,
+               carried_by: str = "news") -> bool:
         """Store what the bot believed, before the outcome is known.
 
         Returns False if this decision was already recorded. Idempotency matters
@@ -136,6 +137,7 @@ class LearningLoop:
             confidence=confidence, event_class=event_class, sources=sources,
             occ_symbol=occ_symbol, capability_level=level,
             resolve_after=now + dt.timedelta(minutes=self.horizon_min),
+            carried_by=carried_by,
         ))
         if stored:
             claimed = self._attributed.get(occ_symbol, _NOTHING_CLAIMED)
@@ -297,7 +299,7 @@ class LearningLoop:
                      "resolved_at": r.resolved_at.isoformat(),
                      "direction": r.direction, "event_class": r.event_class,
                      "sources": list(r.sources), "lesson": r.lesson,
-                     "impaired": r.impaired,
+                     "impaired": r.impaired, "carried_by": r.carried_by,
                      "outcome": {"realised_pnl": r.outcome.realised_pnl,
                                  "friction": r.outcome.friction,
                                  "fees": r.outcome.fees,
@@ -317,7 +319,8 @@ class LearningLoop:
                      "event_class": p.event_class, "sources": list(p.sources),
                      "occ_symbol": p.occ_symbol,
                      "capability_level": p.capability_level,
-                     "resolve_after": p.resolve_after.isoformat()}
+                     "resolve_after": p.resolve_after.isoformat(),
+                     "carried_by": p.carried_by}
                     for p in self.reflections.pending.values()
                 ],
                 "entry": {
@@ -387,6 +390,9 @@ class LearningLoop:
                 sources=tuple(row["sources"]),
                 outcome=Outcome(**o), lesson=row["lesson"],
                 impaired=row.get("impaired", False),
+                # Older logs predate the field; they were all news-path trades,
+                # because that was the only path there was.
+                carried_by=row.get("carried_by", "news"),
             ))
         for row in payload.get("observations", []):
             self.precedent.record(MoveObservation(
@@ -404,6 +410,7 @@ class LearningLoop:
                 occ_symbol=row["occ_symbol"],
                 capability_level=row["capability_level"],
                 resolve_after=dt.datetime.fromisoformat(row["resolve_after"]),
+                carried_by=row.get("carried_by", "news"),
             ))
         for did, row in payload.get("entry", {}).items():
             self._entry[did] = {**row,

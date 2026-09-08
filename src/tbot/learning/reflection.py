@@ -91,6 +91,16 @@ class PendingDecision:
     occ_symbol: str
     capability_level: str
     resolve_after: dt.datetime
+    carried_by: str = "news"
+    """Which evidence path produced this decision: news, chart, or both.
+
+    Allowing more than one route to the action threshold roughly doubles the
+    false-positive rate -- two chances at one bar. The only honest way to pay for
+    that is to grade the routes separately, which needs the route recorded at
+    the moment the belief is formed rather than inferred later. Without it the
+    paths average into a single win rate, and a path that never works cannot be
+    told from one that always does.
+    """
 
     def is_resolvable(self, now: dt.datetime) -> bool:
         return now >= self.resolve_after
@@ -108,6 +118,8 @@ class Reflection:
     outcome: Outcome
     lesson: str
     impaired: bool = False
+    carried_by: str = "news"
+    """The evidence path that produced the belief this reflection grades."""
 
     @property
     def usable_for_learning(self) -> bool:
@@ -154,6 +166,7 @@ class ReflectionLog:
             outcome=outcome,
             lesson=lesson or self._describe(decision, outcome),
             impaired=decision.capability_level not in ("L4", "L3"),
+            carried_by=decision.carried_by,
         )
         self.resolved.append(reflection)
         return reflection
