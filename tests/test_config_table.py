@@ -168,3 +168,67 @@ def test_nothing_excluded_is_also_seeded():
     ConfigTable(mirror=spy).seed(DEFAULTS, now="2026-09-08T00:00:00Z")
     assert not (set(spy.written) & NEVER_SHARED)
     assert "max_cost_per_contract" in spy.written
+
+
+def test_a_setting_that_no_longer_exists_is_removed_not_merely_refused():
+    """A renamed or deleted key leaves a row nothing reads, and every start then
+    logs it refused -- which trains the reader to ignore a warning that exists to
+    be read.
+
+    Seen live: `llm_cycle_budget_s` was refused on every cycle long after the
+    key had gone. The project's own config audit already refuses to let a
+    *pending* list keep stale entries, for exactly this reason.
+    """
+    class _Spy:
+        enabled = True
+
+        def __init__(self):
+            self.rows = ["max_cost_per_contract", "llm_cycle_budget_s"]
+            self.deleted: list[str] = []
+            self.written: list[str] = []
+
+        def apply_schema(self, sql):
+            return True
+
+        def connect(self):
+            return True
+
+        def write(self, table, row, conflict_key=None):
+            self.written.append(row["key"])
+            return True
+
+        class _Cur:
+            def __init__(self, outer):
+                self.o = outer
+                self.rowcount = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def execute(self, sql, params=None):
+                if sql.strip().upper().startswith("SELECT KEY"):
+                    self._rows = [(k,) for k in self.o.rows]
+                elif "DELETE" in sql.upper():
+                    doomed = set(params[0])
+                    self.o.deleted = sorted(doomed & set(self.o.rows))
+                    self.rowcount = len(self.o.deleted)
+
+            def fetchall(self):
+                return getattr(self, "_rows", [])
+
+        @property
+        def _conn(self):
+            spy = self
+
+            class _C:
+                def cursor(self_inner):
+                    return spy._Cur(spy)
+            return _C()
+
+    spy = _Spy()
+    ConfigTable(mirror=spy).seed(DEFAULTS, now="2026-09-08T00:00:00Z")
+    assert "llm_cycle_budget_s" in spy.deleted, "a dead key must not survive"
+    assert "max_cost_per_contract" not in spy.deleted, "a live key must"

@@ -867,7 +867,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
             (Path(__file__).parent / "storage" / "schema.sql").read_text()))
         log.info("Postgres mirror connected; %d rows queued locally",
                  mirror.pending())
-        settings.seed(config, now=utcnow_iso())
+        settings.seed(config, now=utcnow_iso())   # also purges dead rows
 
     # Editable settings, overlaid on the built-in defaults. Every row is checked
     # for type and against a hard bound before it is believed: a settings table

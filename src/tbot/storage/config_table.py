@@ -179,32 +179,43 @@ class ConfigTable:
         )
     """
 
-    def ensure(self) -> bool:
+    def ensure(self, defaults: dict[str, Any] | None = None) -> bool:
         if self.mirror is None or not getattr(self.mirror, "enabled", False):
             return False
         if not self.mirror.apply_schema(self.DDL):
             return False
-        self.purge_excluded()
+        self.purge_excluded(defaults)
         return True
 
-    def purge_excluded(self) -> int:
-        """Delete any excluded key that an older version already wrote.
+    def purge_excluded(self, defaults: dict[str, Any] | None = None) -> int:
+        """Delete rows an older version left behind: excluded keys, and dead ones.
 
         Refusing to *read* a path or a credential leaves it inert but still
         sitting in the table, and for a credential inert is not the same as
         gone. This ran for real: an earlier build seeded every key, so
         `sqlite_path`, `data_dir` and `dry_run` were in the table before the
-        exclusion existed. Cleaning up on each start means a version that
-        predates a new exclusion cannot leave its rows behind indefinitely.
+        exclusion existed.
+
+        Keys that no longer exist in ``defaults`` go too. A setting that was
+        renamed or removed leaves a row nothing reads, and every start then logs
+        it refused -- which trains the reader to ignore a warning that exists to
+        be read. Seen live: `llm_cycle_budget_s` was refused on every cycle long
+        after the key had gone. The project's own config audit already refuses to
+        let a *pending* list keep stale entries, for exactly this reason; the
+        table deserves the same.
         """
         if self.mirror is None or not getattr(self.mirror, "connect", None):
             return 0
         if not self.mirror.connect():
             return 0
+        doomed = set(NEVER_SHARED)
         try:
             with self.mirror._conn.cursor() as cur:
+                if defaults is not None:
+                    cur.execute(f'SELECT key FROM "{self.TABLE}"')
+                    doomed |= {k for (k,) in cur.fetchall() if k not in defaults}
                 cur.execute(f'DELETE FROM "{self.TABLE}" WHERE key = ANY(%s)',
-                            (list(NEVER_SHARED),))
+                            (list(doomed),))
                 removed = cur.rowcount or 0
         except Exception as exc:
             log.info("could not purge excluded settings: %s", type(exc).__name__)
@@ -221,7 +232,7 @@ class ConfigTable:
         ``ON CONFLICT DO NOTHING``, so seeding is safe to run at every start and
         an operator's change is never reverted by a redeploy.
         """
-        if not self.ensure():
+        if not self.ensure(defaults):
             return 0
         cats = categories or {}
         written = 0
