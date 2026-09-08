@@ -178,3 +178,30 @@ def test_every_reason_the_exit_rules_can_give_is_reachable():
     assert fire(mark=1.21, expiry=dt.date(2026, 9, 8),
                 now=dt.datetime(2026, 9, 8, 15, 31, tzinfo=ET)) == "EXPIRY"
     assert fire(mark=None) == "UNPRICEABLE"
+
+
+def test_the_log_is_stamped_in_eastern_like_everything_else():
+    """The default stamps the machine's local zone, so on a CDT machine the log
+    read 08:21 beside a cycle summary saying 09:21 -- the same instant, an hour
+    apart, on adjacent lines. It cost real minutes to diagnose a "stopped" log
+    that was perfectly current.
+
+    The standing rule is that the market's clock is Eastern and never the
+    machine's, and the log is where that rule is read most often.
+    """
+    import logging
+    import time
+
+    from tbot.app import configure_logging
+    from tbot.market_calendar import ET
+
+    before = logging.Formatter.converter
+    try:
+        configure_logging()
+        stamped = logging.Formatter.converter(time.time())
+        eastern = dt.datetime.now(ET)
+        assert stamped.tm_hour == eastern.hour, (
+            "the log clock is not the market's clock"
+        )
+    finally:
+        logging.Formatter.converter = before

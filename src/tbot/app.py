@@ -364,6 +364,26 @@ computed from old bars is worse than no number at all.
 """
 
 
+def configure_logging(level: int = logging.INFO) -> None:
+    """Stamp the log in Eastern, like every other time in this system.
+
+    The default stamps the machine's local zone. On a CDT machine that put
+    ``08:21`` beside a cycle summary reading ``09:21`` -- the same instant, an
+    hour apart, on adjacent lines -- and it cost real minutes to diagnose a log
+    that had "stopped" and was perfectly current.
+
+    The standing rule is that the market's clock is Eastern and never the
+    machine's, and the log is where that rule is read most often.
+    """
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s ET %(levelname)-7s %(message)s",
+        datefmt="%H:%M:%S",
+        force=True,
+    )
+    logging.Formatter.converter = lambda *_: dt.datetime.now(ET).timetuple()
+
+
 def _register_sources(registry: SourceRegistry) -> None:
     """Register every source, and never let a disabled one count as critical.
 
@@ -791,11 +811,7 @@ def _make_proposer(config: dict, state: DashboardState):
 def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) -> Application:
     """Assemble the application from configuration."""
     config = load_config(env)
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)-7s %(message)s",
-        datefmt="%H:%M:%S",
-    )
+    configure_logging()
 
     conn = connect(config["sqlite_path"])
     migrate(conn)
