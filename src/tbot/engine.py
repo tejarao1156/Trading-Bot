@@ -22,6 +22,7 @@ truncated rather than allowed to run into the next tick (EC-92).
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -35,6 +36,8 @@ from tbot.risk.exits import ExitRules, should_exit
 from tbot.risk.order import AccountState, Leg, OrderIntent, Side
 from tbot.risk.portfolio import Portfolio
 from tbot.risk.rules import RiskDecision, RuleContext, evaluate
+
+log = logging.getLogger(__name__)
 
 __all__ = ["CycleResult", "Engine"]
 
@@ -111,6 +114,14 @@ class Engine:
     last_snapshot: ChainSnapshot | None = None
     last_clusters: list[NewsCluster] = field(default_factory=list)
     exit_rules: ExitRules | None = field(default_factory=ExitRules)
+    on_order: Callable[[PlacedOrder], None] | None = None
+    """Called after every successful submit, entry and exit alike.
+
+    The ledger has to see exits as well as entries or the replayed book would
+    show every position still open. Kept as a hook rather than a direct storage
+    call so the engine stays free of a persistence dependency and remains
+    testable offline.
+    """
 
     # ------------------------------------------------------------------ tick
     def tick(self, now: dt.datetime) -> CycleResult:
@@ -236,6 +247,7 @@ class Engine:
                 order = self.broker.submit(intent, self._idempotency_key(intent, now))
                 result.orders.append(order)
                 self.portfolio.apply_order(order)
+                self._record(order)
             except Exception as exc:
                 result.errors.append(f"submit: {type(exc).__name__}: {exc}")
 
@@ -292,11 +304,21 @@ class Engine:
                 order = self.broker.submit(
                     intent, f"exit|{self._idempotency_key(intent, now)}")
                 self.portfolio.apply_order(order)
+                self._record(order)
                 self._log_exit(closed, pos, decision, "closed")
             except Exception as exc:
                 self._log_exit(closed, pos, decision,
                                f"submit failed: {type(exc).__name__}")
         return closed
+
+    def _record(self, order: PlacedOrder) -> None:
+        """Hand the order to the ledger. A bookkeeping failure never stops a cycle."""
+        if self.on_order is None:
+            return
+        try:
+            self.on_order(order)
+        except Exception:
+            log.exception("order not recorded; trading unaffected")
 
     @staticmethod
     def _log_exit(sink: list[str], pos, decision, outcome: str) -> None:

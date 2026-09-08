@@ -54,10 +54,13 @@ from tbot.market_calendar import ET, session_for
 from tbot.ops.health import CapabilityLadder, SourceRegistry
 from tbot.ops.supervisor import Checkpoint, Restart, Supervisor, Watchdog
 from tbot.risk.order import Leg, OrderIntent, Side
-from tbot.risk.portfolio import Portfolio
 from tbot.risk.rules import passes_liquidity
 from tbot.storage.db import connect, migrate
 from tbot.storage.history import record_snapshot
+from tbot.storage.trades import (
+    rebuild_portfolio,
+    record_order,
+)
 from tbot.web.api import DashboardState
 
 __all__ = ["Application", "build", "main"]
@@ -708,12 +711,14 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
 
     engine = Engine(
         ladder=CapabilityLadder(registry),
-        portfolio=Portfolio(starting_cash=float(config["capital"])),
+        portfolio=rebuild_portfolio(conn, float(config["capital"])),
         broker=broker or SimulatedBroker(),
         config=config,
         fetch_news=get_news,
         fetch_chain=get_chain,
         propose=_make_proposer(config, dashboard),
+        on_order=lambda order: record_order(conn, order,
+                                            underlying=config["symbol"]),
         marks=get_marks,
         dry_run=bool(config["dry_run"]),
     )
