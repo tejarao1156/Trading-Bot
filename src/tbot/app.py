@@ -292,19 +292,51 @@ class Application:
         # 3. Recalibrate only when something new was learned, and persist.
         if lessons:
             from tbot.compute.confidence import BANDS
-            from tbot.data.news import SOURCE_RELIABILITY
+            from tbot.data.news import (
+                SOURCE_RELIABILITY,
+                set_learned_reliability,
+            )
 
-            loop.recalibrate(
+            # Always from the frozen priors plus the whole observation history,
+            # never from the previous learned value. Compounding would move a
+            # source all the way to its recent evidence over enough cycles, and
+            # the rule is that learning moves *part way*: one unusual month must
+            # not erase a prior built over years.
+            cal = loop.recalibrate(
                 now,
                 band_floors={str(b.band): b.floor for b in BANDS},
                 source_weights=dict(SOURCE_RELIABILITY),
                 class_direction={},
             )
             loop.save()
+
+            # The step that makes this a loop rather than a mirror. Until now
+            # `calibrate()` ran every cycle, was rendered on the dashboard, and
+            # changed no decision the bot ever made.
+            changed = set_learned_reliability(getattr(cal, "source_weights", None))
+            if changed:
+                log.info("learning applied: %d source weight(s) now differ from "
+                         "their prior", changed)
+            self._save_calibration(cal)
             if self.dashboard is not None:
                 self.dashboard.precedent = loop.precedent
                 self.dashboard.calibration = loop.calibration
                 self.dashboard.learning = loop.summary()
+
+    def _save_calibration(self, cal) -> None:
+        """Persist what was learned, so a restart does not discard it.
+
+        `Calibration.save` has existed since the first version and had no
+        caller, so every learned weight was lost on exit -- which on a bot that
+        restarted six times in four days means learning could never accumulate
+        at all.
+        """
+        if cal is None:
+            return
+        try:
+            cal.save(Path(self.config["data_dir"]) / "calibration.json")
+        except Exception as exc:
+            log.warning("could not persist the calibration: %s", exc)
 
     def close(self) -> None:
         if self.learning is not None:

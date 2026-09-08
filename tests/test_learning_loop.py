@@ -469,3 +469,99 @@ def test_the_carrying_path_survives_a_restart():
         resolve_after=dt.datetime(2026, 9, 8, 15, tzinfo=dt.UTC),
         carried_by="chart")
     assert p.carried_by == "chart"
+
+
+# =============================== the feedback arrow: a mirror becomes a loop
+def test_a_learned_source_weight_actually_changes_the_next_score():
+    """The defect this closes: `calibrate()` ran every cycle, was rendered on
+    the dashboard, and changed no decision the bot ever made. It measured itself
+    and adapted nothing -- a mirror, not a loop.
+    """
+    from tbot.data.news import (
+        SOURCE_RELIABILITY,
+        learned_reliability,
+        set_learned_reliability,
+    )
+
+    prior = SOURCE_RELIABILITY["electrek"]
+    assert learned_reliability("electrek") == prior
+
+    set_learned_reliability({"electrek": prior / 2})
+    try:
+        assert learned_reliability("electrek") == prior / 2, (
+            "the measured weight must reach the scorer"
+        )
+    finally:
+        set_learned_reliability(None)
+    assert learned_reliability("electrek") == prior
+
+
+def test_a_source_with_no_learned_weight_keeps_its_prior():
+    """An unproven source must not be scored on a handful of trades."""
+    from tbot.data.news import SOURCE_RELIABILITY, learned_reliability, set_learned_reliability
+
+    set_learned_reliability({"electrek": 0.2})
+    try:
+        assert learned_reliability("cnbc") == SOURCE_RELIABILITY["cnbc"]
+    finally:
+        set_learned_reliability(None)
+
+
+def test_a_weight_outside_zero_to_one_is_refused():
+    """It is not a reliability, whatever produced it."""
+    from tbot.data.news import SOURCE_RELIABILITY, learned_reliability, set_learned_reliability
+
+    set_learned_reliability({"electrek": 4.2, "cnbc": -1.0})
+    try:
+        assert learned_reliability("electrek") == SOURCE_RELIABILITY["electrek"]
+        assert learned_reliability("cnbc") == SOURCE_RELIABILITY["cnbc"]
+    finally:
+        set_learned_reliability(None)
+
+
+def test_learning_is_derived_from_the_frozen_prior_not_the_last_learned_value():
+    """Compounding would move a source all the way to its recent evidence over
+    enough cycles. The standing rule is that learning moves *part way*: one
+    unusual month must not erase a prior built over years.
+
+    So calibrating twice from the same evidence gives the same answer -- the
+    operation is idempotent, which is exactly what "always from the prior" means.
+    """
+    import datetime as dt
+
+    from tbot.data.news import SOURCE_RELIABILITY
+    from tbot.learning.calibration import calibrate
+    from tbot.learning.reflection import Outcome, Reflection
+
+    now = dt.datetime(2026, 9, 8, 16, 0, tzinfo=dt.UTC)
+    rows = [
+        Reflection(decision_id=f"d{i}", resolved_at=now, direction="up",
+                   event_class="RECALL", sources=("electrek",),
+                   outcome=Outcome(realised_pnl=-40.0, friction=8.0, fees=0.5,
+                                   holding_s=3600.0, benchmark_move=-0.01),
+                   lesson="", carried_by="news")
+        for i in range(40)
+    ]
+    priors = dict(SOURCE_RELIABILITY)
+    first = calibrate(rows, prior_band_floors={}, prior_source_weights=priors,
+                      prior_class_direction={}, now=now)
+    second = calibrate(rows, prior_band_floors={}, prior_source_weights=priors,
+                       prior_class_direction={}, now=now)
+    assert first.source_weights["electrek"] == second.source_weights["electrek"]
+    assert first.source_weights["electrek"] < priors["electrek"], (
+        "forty losing trades should lower the weight"
+    )
+    assert first.source_weights["electrek"] > 0.0, (
+        "and move part way, not all the way to zero"
+    )
+
+
+def test_what_was_learned_survives_a_restart(tmp_path):
+    """`Calibration.save` existed from the first version with no caller, so
+    every learned weight was lost on exit -- and on a bot that restarted six
+    times in four days, learning could never accumulate at all."""
+    from tbot.learning.calibration import Calibration
+
+    path = tmp_path / "calibration.json"
+    Calibration(source_weights={"electrek": 0.31}, observations=44).save(path)
+    assert Calibration.load(path).source_weights["electrek"] == 0.31

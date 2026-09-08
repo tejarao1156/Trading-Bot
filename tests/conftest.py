@@ -28,3 +28,21 @@ def snapshot(chain_bytes):
     from tbot.data.chain import parse_cboe
 
     return parse_cboe(chain_bytes, ingest_ts=SNAP_INGEST, asof=SNAP_ASOF)
+
+
+@pytest.fixture(autouse=True)
+def _reset_learned_state():
+    """Clear learned source weights between tests.
+
+    They are process-global by design -- one bot, one set of learned weights --
+    and that is right in production and wrong in a test suite, where one test
+    running the learning loop would otherwise change what every later test
+    measures. This was found rather than anticipated: after the calibrator was
+    wired into news scoring, a test asserting a source's *prior* began seeing a
+    learned weight of 0.144 instead of 0.30.
+    """
+    from tbot.data.news import set_learned_reliability
+
+    set_learned_reliability(None)
+    yield
+    set_learned_reliability(None)

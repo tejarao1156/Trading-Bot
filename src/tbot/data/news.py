@@ -82,6 +82,40 @@ class EventClass(StrEnum):
 
 
 # Priors from the source catalogue in docs/PRD.md section 5.2.
+_LEARNED_RELIABILITY: dict[str, float] = {}
+"""Measured source weights from the calibrator, when it has enough evidence.
+
+Empty until a source clears the sample floor, so an unproven source keeps its
+prior rather than being scored on a handful of trades.
+"""
+
+
+def set_learned_reliability(weights: dict[str, float] | None) -> int:
+    """Install the calibrator's measured weights. Returns how many changed.
+
+    Only weights that actually differ from the prior are counted, so the log
+    line says what was learned rather than how many sources exist.
+    """
+    _LEARNED_RELIABILITY.clear()
+    if not weights:
+        return 0
+    changed = 0
+    for source, weight in weights.items():
+        if not isinstance(weight, (int, float)) or not 0.0 <= weight <= 1.0:
+            continue          # a weight outside [0,1] is not a reliability
+        _LEARNED_RELIABILITY[source] = float(weight)
+        if abs(float(weight) - SOURCE_RELIABILITY.get(source, 0.30)) > 1e-9:
+            changed += 1
+    return changed
+
+
+def learned_reliability(source: str) -> float:
+    """The learned weight for a source, falling back to its prior."""
+    if source in _LEARNED_RELIABILITY:
+        return _LEARNED_RELIABILITY[source]
+    return SOURCE_RELIABILITY.get(source, 0.30)
+
+
 SOURCE_RELIABILITY: dict[str, float] = {
     "reuters_business": 0.80,
     "investing_com": 0.60,
@@ -351,7 +385,22 @@ class NewsItem:
 
     @property
     def reliability(self) -> float:
-        return SOURCE_RELIABILITY.get(self.source, 0.30)
+        """How much this source has earned, learned weight first.
+
+        `SOURCE_RELIABILITY` is the prior -- a judgement made before any outcome
+        was observed. Once a source has produced enough resolved trades to clear
+        the sample floor, the calibrator's measured weight replaces it, and that
+        weight is what makes this a loop rather than a mirror: until it was read
+        here, `calibrate()` ran every cycle, was rendered on the dashboard, and
+        changed no decision the bot ever made.
+
+        The learned value is always derived from the frozen prior plus the whole
+        observation history, never from the previous learned value. Compounding
+        it would move a source all the way to its recent evidence over enough
+        cycles, and the standing rule is that learning moves *part way* -- one
+        unusual month must not erase a prior built over years.
+        """
+        return learned_reliability(self.source)
 
     @property
     def is_tier1(self) -> bool:
