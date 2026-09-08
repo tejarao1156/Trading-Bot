@@ -1,0 +1,214 @@
+"""Option chain from Nasdaq. No API key, and a third independent source.
+
+This exists because the bot was down to **one** chain provider. Yahoo began
+returning 429 on every request on 2026-09-04 — chain, quote and search alike —
+so the router had Cboe and nothing else. A system whose standing rule is "no
+single point of failure" cannot depend on one vendor for the data every trade is
+priced from.
+
+Nasdaq gives bid, ask, last, volume and open interest, and **no greeks and no
+implied volatility at all**. Those are solved here: implied volatility from the
+quoted mid, then delta, gamma and theta from that. This is the same choice the
+Yahoo client makes and for the same reason — a vendor's greeks carry whatever
+rate, dividend and day-count conventions it happened to use, and computing them
+keeps one convention across every source, so two sources can actually be
+compared.
+
+Three things this source demands care about:
+
+* **Browser headers are required.** Without a real User-Agent, an Accept header
+  and a Referer, the endpoint times out rather than refusing, which reads as a
+  network fault instead of a rejection.
+* **`--` means unknown, not zero.** Nasdaq writes `--` for the volume and open
+  interest of untraded strikes. Reading that as zero would mark liquid contracts
+  illiquid; it becomes ``None``.
+* **The whole chain arrives in one call.** Measured 2026-09-04: 1,288 rows in
+  514 KB with `limit=1500`. Paging at the default 20 would be 65 requests for
+  one snapshot, which is neither polite nor fast enough for a cycle.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import re
+
+import httpx
+
+from tbot.compute.greeks import bs_delta, bs_gamma, bs_price, implied_vol
+from tbot.compute.timeto import years_to_expiry
+from tbot.data.chain import ChainSnapshot, OptionQuote
+from tbot.market_calendar import ET
+
+__all__ = ["ASSUMED_DELAY_S", "NasdaqChainClient", "parse_nasdaq"]
+
+_URL = "https://api.nasdaq.com/api/quote/{symbol}/option-chain"
+
+# Nasdaq stamps its own "AS OF" time on the last trade, so the age is measured
+# rather than assumed whenever that parses. This is the fallback when it does not.
+ASSUMED_DELAY_S = 900.0
+
+_HEADERS = {
+    "User-Agent": ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                   "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"),
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Referer": "https://www.nasdaq.com/market-activity/stocks/tsla/option-chain",
+}
+
+_AS_OF = re.compile(r"AS OF\s+([A-Z][a-z]{2}\s+\d{1,2},\s+\d{4}\s+\d{1,2}:\d{2}\s*[AP]M)",
+                    re.I)
+
+
+def _num(value) -> float | None:
+    """Nasdaq's numbers, with its own placeholders treated as unknown.
+
+    ``--`` marks a strike that has not traded. Reading it as zero would report a
+    liquid contract as having no open interest and fail it at the liquidity gate.
+    """
+    if value in (None, "", "--", "N/A"):
+        return None
+    try:
+        return float(str(value).replace(",", "").replace("$", ""))
+    except ValueError:
+        return None
+
+
+def _as_of(last_trade: str | None, fallback: dt.datetime) -> tuple[dt.datetime, bool]:
+    """The publisher's own timestamp, and whether it was actually found."""
+    if not last_trade:
+        return fallback - dt.timedelta(seconds=ASSUMED_DELAY_S), False
+    m = _AS_OF.search(last_trade)
+    if not m:
+        return fallback - dt.timedelta(seconds=ASSUMED_DELAY_S), False
+    try:
+        naive = dt.datetime.strptime(m.group(1).replace("  ", " "), "%b %d, %Y %I:%M %p")
+    except ValueError:
+        return fallback - dt.timedelta(seconds=ASSUMED_DELAY_S), False
+    return naive.replace(tzinfo=ET).astimezone(dt.UTC), True
+
+
+def _occ(root: str, expiry: dt.date, right: str, strike: float) -> str:
+    return f"{root}{expiry:%y%m%d}{right}{round(strike * 1000):08d}"
+
+
+def _build(root: str, expiry: dt.date, right: str, strike: float, bid: float | None,
+           ask: float | None, last: float | None, volume: float | None,
+           oi: float | None, spot: float, now: dt.datetime,
+           r: float) -> OptionQuote | None:
+    """One contract, with greeks solved locally from the quoted mid."""
+    if bid is None or ask is None or bid <= 0 or ask <= 0 or ask < bid:
+        return None
+    mid = (bid + ask) / 2.0
+    t = years_to_expiry(now, expiry)
+    iv = implied_vol(mid, spot, strike, t, right, r) or 0.0
+    if iv > 0:
+        delta = bs_delta(spot, strike, t, iv, right, r)
+        gamma = bs_gamma(spot, strike, t, iv, r)
+        # Theta by a one-day finite difference on the same model, which keeps it
+        # consistent with the delta and gamma above rather than mixing sources.
+        t2 = max(t - 1.0 / 365.0, 1e-6)
+        theta = bs_price(spot, strike, t2, iv, right, r) - bs_price(
+            spot, strike, t, iv, right, r)
+    else:
+        delta = gamma = theta = 0.0
+    return OptionQuote(
+        occ_symbol=_occ(root, expiry, right, strike), root=root, expiry=expiry,
+        right=right, strike=strike, bid=bid, ask=ask,
+        # Nasdaq publishes no sizes at all. Unknown is not zero: reading it as
+        # zero once made every order look unfillable.
+        bid_size=None, ask_size=None,
+        last=last if last is not None else mid,
+        volume=volume if volume is not None else 0.0,
+        open_interest=oi if oi is not None else 0.0,
+        iv=iv, delta=delta, gamma=gamma, theta=theta, vega=0.0,
+    )
+
+
+def parse_nasdaq(payload: dict, *, symbol: str, ingest_ts: dt.datetime,
+                 spot: float, asof: dt.date, r: float = 0.04) -> ChainSnapshot:
+    """Turn one Nasdaq response into a snapshot.
+
+    ``spot`` is supplied by the caller rather than taken from the payload, so a
+    live underlying price can be used with a delayed chain — the same separation
+    the repricer depends on.
+    """
+    data = payload.get("data") or {}
+    table = data.get("table") or {}
+    rows = table.get("rows") or []
+    snapshot_ts, stamped = _as_of(data.get("lastTrade"), ingest_ts)
+
+    quotes: list[OptionQuote] = []
+    year = asof.year
+    for row in rows:
+        strike = _num(row.get("strike"))
+        raw_expiry = row.get("expiryDate")
+        if strike is None or not raw_expiry:
+            continue
+        try:
+            # "Sep 4" carries no year; roll forward when the month is behind us.
+            parsed = dt.datetime.strptime(f"{raw_expiry} {year}", "%b %d %Y").date()
+            if (parsed - asof).days < -180:
+                parsed = parsed.replace(year=year + 1)
+        except ValueError:
+            continue
+        if parsed < asof:
+            continue
+        for right, prefix in (("C", "c_"), ("P", "p_")):
+            q = _build(
+                symbol, parsed, right, strike,
+                _num(row.get(f"{prefix}Bid")), _num(row.get(f"{prefix}Ask")),
+                _num(row.get(f"{prefix}Last")), _num(row.get(f"{prefix}Volume")),
+                _num(row.get(f"{prefix}Openinterest")), spot, snapshot_ts, r,
+            )
+            if q is not None:
+                quotes.append(q)
+
+    return ChainSnapshot(
+        source="nasdaq_chain", snapshot_ts=snapshot_ts, ingest_ts=ingest_ts,
+        spot=spot, quotes=quotes, publisher_stamped=stamped,
+        assumed_delay_s=ASSUMED_DELAY_S,
+    )
+
+
+class NasdaqChainClient:
+    """Fetches the whole chain in one request."""
+
+    def __init__(self, *, timeout_s: float = 40.0,
+                 client: httpx.Client | None = None):
+        self._client = client or httpx.Client(
+            timeout=timeout_s, follow_redirects=True, headers=_HEADERS)
+
+    def close(self) -> None:
+        self._client.close()
+
+    def fetch(self, symbol: str = "TSLA", *, spot: float, asof: dt.date,
+              ingest_ts: dt.datetime | None = None,
+              max_dte: int = 90) -> ChainSnapshot | None:
+        """Fetch and parse, or ``None`` on any failure.
+
+        Never raises: a dead alternative source must not take down the cycle
+        that was only consulting it for redundancy.
+        """
+        now = ingest_ts or dt.datetime.now(dt.UTC)
+        try:
+            resp = self._client.get(
+                _URL.format(symbol=symbol),
+                params={
+                    "assetclass": "stocks", "limit": "1500",
+                    "fromdate": asof.isoformat(),
+                    "todate": (asof + dt.timedelta(days=max_dte)).isoformat(),
+                    "excode": "oprac", "callput": "callput",
+                    "money": "all", "type": "all",
+                },
+            )
+        except httpx.HTTPError:
+            return None
+        if resp.status_code != 200:
+            return None
+        try:
+            payload = resp.json()
+        except ValueError:
+            return None
+        snap = parse_nasdaq(payload, symbol=symbol, ingest_ts=now, spot=spot,
+                            asof=asof)
+        return snap if snap.quotes else None

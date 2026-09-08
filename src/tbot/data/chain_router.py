@@ -1,0 +1,280 @@
+"""Chain source selection by measured quality, not by preference order.
+
+The problem this solves was measured live, six minutes into a session: Yahoo
+returned 1,005 contracts of which **52 had a two-sided quote**, while Cboe
+returned 4,854 of which 4,516 did. Same instrument, same minute, an 87-fold
+difference in usable rows. A fixed source order would have run the bot on the
+worse one all day.
+
+So sources are tried in order and the first that clears a quality bar wins. If
+none does, the best available is returned and clearly marked poor rather than
+being silently trusted.
+
+Sources are never blended. Two providers disagreed on the same day's volume by a
+factor of three, so a snapshot carries exactly one source.
+
+**Comparing is not blending.** The router also cross-checks a second source
+periodically, and that distinction matters: the snapshot handed downstream still
+comes from exactly one provider, but we now know whether an independent one
+agrees with it.
+
+That check was missing and it was expensive. ``assess_data`` has always accepted
+``sources_agreeing`` and ``cross_source_error``, and nothing ever passed them, so
+the agreement term sat at its single-source default of 0.85 on every cycle
+forever. Since data quality is a **multiplier** on a confidence score that must
+clear 0.75, that permanent 15% haircut on a fifth of the score cost about 0.03 of
+the achievable ceiling — and the bot placed **zero orders in four days**. The
+agreement was measurable the whole time: Cboe and Nasdaq were compared by hand
+over 2,348 shared contracts and differed by a median of **$0.000**.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+from collections.abc import Callable
+from dataclasses import dataclass, field
+
+from tbot.compute.confidence import assess_data
+from tbot.data.chain import ChainSnapshot
+
+__all__ = ["Agreement", "ChainAttempt", "ChainRouter", "ChainSelection", "compare_snapshots"]
+
+
+@dataclass(frozen=True, slots=True)
+class ChainAttempt:
+    """What one source gave us, and how good it was."""
+
+    name: str
+    ok: bool
+    contracts: int = 0
+    quotable: int = 0
+    quality: float = 0.0
+    age_s: float | None = None
+    age_measured: bool = False
+    error: str = ""
+
+    @property
+    def quotable_share(self) -> float:
+        return self.quotable / self.contracts if self.contracts else 0.0
+
+    def describe(self) -> str:
+        if not self.ok:
+            return f"{self.name}: failed ({self.error})"
+        return (
+            f"{self.name}: {self.contracts} contracts, "
+            f"{self.quotable_share:.0%} two-sided, quality {self.quality:.0%}"
+            + ("" if self.age_measured else ", age assumed")
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class Agreement:
+    """How closely an independent source agreed, and when we last asked.
+
+    ``error`` is the median relative difference in mid price across contracts
+    both sources quote. ``None`` means no comparison has succeeded yet, which is
+    reported as unknown rather than as agreement.
+    """
+
+    error: float | None
+    compared: int = 0
+    against: str = ""
+    at: dt.datetime | None = None
+
+    def age_s(self, now: dt.datetime) -> float | None:
+        return None if self.at is None else (now - self.at).total_seconds()
+
+    def is_fresh(self, now: dt.datetime, max_age_s: float) -> bool:
+        age = self.age_s(now)
+        return age is not None and age <= max_age_s
+
+    def describe(self) -> str:
+        if self.error is None:
+            return "no cross-check yet"
+        return (f"{self.against} agrees to {self.error:.2%} "
+                f"across {self.compared} shared contracts")
+
+
+@dataclass(frozen=True, slots=True)
+class ChainSelection:
+    """The chosen snapshot, plus every source that was tried."""
+
+    snapshot: ChainSnapshot | None
+    chosen: str | None
+    quality: float
+    attempts: list[ChainAttempt] = field(default_factory=list)
+    below_bar: bool = False
+    agreement: Agreement | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.snapshot is not None
+
+    @property
+    def sources_agreeing(self) -> int:
+        """How many independent sources back this snapshot.
+
+        Two only when a comparison actually succeeded. An unknown cross-check is
+        one source, never two — unknown is not agreement.
+        """
+        if self.agreement is None or self.agreement.error is None:
+            return 1
+        return 2
+
+    def summary(self) -> str:
+        if not self.ok:
+            return "no chain source answered: " + "; ".join(
+                a.describe() for a in self.attempts
+            )
+        note = " (below the quality bar, used anyway)" if self.below_bar else ""
+        cross = f"; {self.agreement.describe()}" if self.agreement else ""
+        return f"using {self.chosen} at {self.quality:.0%} quality{note}{cross}"
+
+
+def compare_snapshots(
+    a: ChainSnapshot, b: ChainSnapshot, *, min_mid: float = 0.20,
+) -> tuple[float | None, int]:
+    """Median relative mid difference across contracts both sources quote.
+
+    Returns ``(None, 0)`` when there is nothing comparable, rather than a
+    flattering zero — no overlap is not agreement.
+
+    Contracts cheaper than ``min_mid`` are excluded. A one-cent difference on a
+    five-cent quote is a 20% "disagreement" that says nothing about whether the
+    sources are consistent; it is the tick size, not an error. The exclusion
+    keeps the measure about the contracts the bot would actually trade.
+    """
+    by_symbol = {q.occ_symbol: q for q in b.quotable()}
+    errors: list[float] = []
+    for q in a.quotable():
+        other = by_symbol.get(q.occ_symbol)
+        if other is None or q.mid is None or other.mid is None:
+            continue
+        if q.mid < min_mid or other.mid < min_mid:
+            continue
+        errors.append(abs(q.mid - other.mid) / q.mid)
+    if not errors:
+        return None, 0
+    errors.sort()
+    return errors[len(errors) // 2], len(errors)
+
+
+@dataclass
+class ChainRouter:
+    """Picks the best available chain source each cycle."""
+
+    fetchers: list[tuple[str, Callable[[dt.datetime], ChainSnapshot | None]]]
+    min_quality: float = 0.70
+    min_quotable_share: float = 0.30
+    last: ChainSelection | None = None
+
+    cross_check_every_s: float = 600.0
+    """How often to ask a second source purely to cross-check.
+
+    Ten minutes, not every cycle. The chosen source is fetched every 60 seconds
+    because the bot prices from it; a second source is fetched only to answer
+    "does an independent provider agree", and that answer is stable — measured
+    at a $0.000 median difference. Asking every cycle would double the request
+    load on providers whose terms we are already careful about, to refresh a
+    number that barely moves.
+    """
+
+    agreement: Agreement | None = None
+    """The most recent successful cross-check, carried forward between checks."""
+
+    publish_chosen: Callable[[ChainSnapshot], None] | None = None
+    """Called with the winning snapshot *before* the cross-check runs.
+
+    Some sources need a spot price to parse at all — Nasdaq publishes no
+    underlying price with its chain, so its client takes one from the caller.
+    Without this hook that source could never be the cross-check partner on the
+    first cycle after a restart, because the only spot available came from a
+    snapshot that did not exist yet. Publishing the winner first breaks that
+    circularity honestly: the comparison uses a real spot from a real snapshot
+    taken moments earlier, not a guess.
+    """
+
+    def fetch(self, now: dt.datetime) -> ChainSelection:
+        """Try each source until one is good enough.
+
+        A source that answers but is unusable does not stop the search: at the
+        open, one provider had 5% two-sided quotes while another had 93%.
+        """
+        attempts: list[ChainAttempt] = []
+        best: tuple[float, ChainSnapshot, str] | None = None
+
+        for name, fetch in self.fetchers:
+            try:
+                snap = fetch(now)
+            except Exception as exc:
+                attempts.append(ChainAttempt(name, False, error=f"{type(exc).__name__}"))
+                continue
+            if snap is None or not snap.quotes:
+                attempts.append(ChainAttempt(name, False, error="no data"))
+                continue
+
+            accuracy = assess_data(snap)
+            attempt = ChainAttempt(
+                name=name, ok=True, contracts=len(snap.quotes),
+                quotable=len(snap.quotable()), quality=accuracy.score,
+                age_s=snap.data_age_s, age_measured=snap.age_is_measured,
+            )
+            attempts.append(attempt)
+
+            if best is None or accuracy.score > best[0]:
+                best = (accuracy.score, snap, name)
+
+            if (accuracy.score >= self.min_quality
+                    and attempt.quotable_share >= self.min_quotable_share):
+                self._cross_check(snap, name, now)
+                self.last = ChainSelection(snap, name, accuracy.score, attempts,
+                                           agreement=self.agreement)
+                return self.last
+
+        if best is None:
+            self.last = ChainSelection(None, None, 0.0, attempts)
+            return self.last
+
+        # Nothing cleared the bar. Return the best anyway, flagged, so the
+        # capability ladder and the confidence score can react rather than the
+        # bot silently trading on the worst available data.
+        score, snap, name = best
+        self._cross_check(snap, name, now)
+        self.last = ChainSelection(snap, name, score, attempts, below_bar=True,
+                                   agreement=self.agreement)
+        return self.last
+
+    # ----------------------------------------------------------------- cross-check
+    def _cross_check(self, chosen: ChainSnapshot, chosen_name: str,
+                     now: dt.datetime) -> None:
+        """Ask a different source whether it agrees, at most every ten minutes.
+
+        Never raises and never changes the chosen snapshot. A cross-check that
+        fails leaves the previous measurement in place with its own timestamp, so
+        a stale agreement can be recognised as stale rather than mistaken for a
+        fresh one.
+        """
+        if self.agreement is not None and self.agreement.is_fresh(
+            now, self.cross_check_every_s
+        ):
+            return
+        if self.publish_chosen is not None:
+            try:
+                self.publish_chosen(chosen)
+            except Exception:
+                return          # a hook must never break the cycle
+        for name, fetch in self.fetchers:
+            if name == chosen_name:
+                continue
+            try:
+                other = fetch(now)
+            except Exception:
+                continue
+            if other is None or not other.quotes:
+                continue
+            error, compared = compare_snapshots(chosen, other)
+            if error is None:
+                continue
+            self.agreement = Agreement(error=error, compared=compared,
+                                       against=name, at=now)
+            return

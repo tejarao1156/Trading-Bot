@@ -6,14 +6,17 @@
 # python
 __pycache__/
 *.py[cod]
-.venv/
+.venv
 venv/
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
 
-# data (large, regenerable)
-data/
+# data (large, regenerable) -- anchored to the repo root on purpose.
+# Unanchored, this also matched src/tbot/data/, so the entire ingest layer
+# (chain, news, fetch, rates, bars, events, routers) was untracked for the
+# life of the project. One fresh clone would have had no data layer at all.
+/data/
 *.parquet
 *.db
 *.sqlite3

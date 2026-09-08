@@ -1,0 +1,240 @@
+"""Option chain from Yahoo Finance. No API key required.
+
+This exists so the whole system can run **fully virtually**, with no broker
+account and no credentials at all. Execution is simulated, and now the data is
+available too.
+
+Yahoo returns bid, ask, implied volatility, open interest and volume, but **no
+greeks**. Those are computed here with Black-Scholes from the quoted implied
+volatility. That is an improvement rather than a compromise: a vendor's greeks
+carry whatever rate, dividend and day-count conventions it happened to use,
+whereas computing them keeps one convention across every source.
+
+Two limits to respect:
+
+* **One request per expiry.** Fetching all nineteen would be nineteen calls, so
+  the caller asks for the nearest few. The bot trades 1 to 45 days out, so four
+  to six expiries covers everything it can act on.
+* **Yahoo throttles hard.** A handful of rapid calls returns 429. The fetcher's
+  per-host rate limit and circuit breaker apply, and the terms are personal use,
+  which this is.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+
+import httpx
+
+from tbot.compute.greeks import bs_delta, bs_gamma, bs_price
+from tbot.compute.timeto import market_date, years_to_expiry
+from tbot.data.chain import ChainSnapshot, OptionQuote
+
+__all__ = ["ASSUMED_DELAY_S", "YahooChainClient", "build_quote", "parse_yahoo_expiry"]
+
+_CRUMB_URL = "https://query1.finance.yahoo.com/v1/test/getcrumb"
+_COOKIE_URL = "https://fc.yahoo.com"
+_CHAIN_URL = "https://query1.finance.yahoo.com/v7/finance/options/{symbol}"
+
+# Free web option quotes are conventionally 15 minutes behind the market. Yahoo
+# does not say, so this is assumed rather than measured, and is labelled as such
+# everywhere it is used.
+ASSUMED_DELAY_S = 900.0
+
+
+def _theta(s: float, k: float, t: float, sigma: float, right: str, r: float) -> float:
+    """Daily theta by finite difference. Simple, and consistent across sources."""
+    day = 1.0 / 365.0
+    if t <= day:
+        return -bs_price(s, k, t, sigma, right, r)
+    return bs_price(s, k, t - day, sigma, right, r) - bs_price(s, k, t, sigma, right, r)
+
+
+def build_quote(
+    row: dict, *, spot: float, asof: dt.date, right: str, r: float = 0.04,
+    now: dt.datetime | None = None
+) -> OptionQuote | None:
+    """Turn one Yahoo row into a quote with computed greeks."""
+    symbol = row.get("contractSymbol")
+    if not symbol:
+        return None
+    strike = float(row.get("strike") or 0.0)
+    if strike <= 0:
+        return None
+    expiry_ts = row.get("expiration")
+    if not expiry_ts:
+        return None
+    expiry = dt.datetime.fromtimestamp(int(expiry_ts), dt.UTC).date()
+
+    bid = float(row.get("bid") or 0.0)
+    ask = float(row.get("ask") or 0.0)
+    iv = float(row.get("impliedVolatility") or 0.0)
+
+    instant = now or dt.datetime.combine(asof, dt.time(12), tzinfo=dt.UTC)
+    years = years_to_expiry(instant, expiry)
+    delta = gamma = theta = 0.0
+    if iv > 0 and spot > 0:
+        try:
+            delta = bs_delta(spot, strike, years, iv, right, r)
+            gamma = bs_gamma(spot, strike, years, iv, r)
+            theta = _theta(spot, strike, years, iv, right, r)
+        except ValueError:
+            pass
+
+    return OptionQuote(
+        occ_symbol=symbol,
+        root=symbol[: len(symbol) - 15] if len(symbol) > 15 else symbol,
+        expiry=expiry,
+        right=right,
+        strike=strike,
+        bid=bid,
+        ask=ask,
+        bid_size=None,       # Yahoo publishes no sizes; None, never zero
+        ask_size=None,
+        last=float(row.get("lastPrice") or 0.0),
+        volume=float(row.get("volume") or 0.0),
+        open_interest=float(row.get("openInterest") or 0.0),
+        iv=iv,
+        delta=delta,
+        gamma=gamma,
+        theta=theta,
+        vega=0.0,            # not needed downstream; left explicit rather than faked
+    )
+
+
+def parse_yahoo_expiry(
+    payload: dict | bytes | str, *, asof: dt.date, ingest_ts: dt.datetime, r: float = 0.04
+) -> tuple[list[OptionQuote], float, list[int]]:
+    """Parse one expiry's response. Returns ``(quotes, spot, all_expiry_epochs)``."""
+    if isinstance(payload, (bytes, str)):
+        payload = json.loads(payload)
+    results = payload.get("optionChain", {}).get("result") or []
+    if not results:
+        return [], 0.0, []
+    result = results[0]
+    spot = float(result.get("quote", {}).get("regularMarketPrice") or 0.0)
+    expiries = [int(e) for e in result.get("expirationDates", [])]
+
+    quotes: list[OptionQuote] = []
+    for block in result.get("options", []):
+        for right, key in (("C", "calls"), ("P", "puts")):
+            for row in block.get(key, []):
+                q = build_quote(row, spot=spot, asof=asof, right=right, r=r,
+                                now=ingest_ts)
+                if q is not None and q.expiry >= asof:
+                    quotes.append(q)
+    return quotes, spot, expiries
+
+
+class YahooChainClient:
+    """Fetches TSLA option chains without credentials.
+
+    Yahoo requires a cookie and crumb handshake before the chain endpoint will
+    answer. That is done once and reused; a 401 or 403 triggers exactly one
+    refresh, never a loop.
+    """
+
+    def __init__(self, *, timeout_s: float = 20.0, client: httpx.Client | None = None):
+        self._client = client or httpx.Client(
+            timeout=timeout_s,
+            follow_redirects=True,
+            headers={"User-Agent": "Mozilla/5.0 (Macintosh) TSLA-PaperBot/0.1"},
+        )
+        self._crumb: str | None = None
+
+    def close(self) -> None:
+        self._client.close()
+
+    def _ensure_crumb(self, force: bool = False) -> str | None:
+        if self._crumb and not force:
+            return self._crumb
+        try:
+            self._client.get(_COOKIE_URL)
+        except httpx.HTTPError:
+            pass          # the cookie is often set by the redirect chain anyway
+        try:
+            resp = self._client.get(_CRUMB_URL)
+        except httpx.HTTPError:
+            return None
+        if resp.status_code != 200 or not resp.text.strip():
+            return None
+        self._crumb = resp.text.strip()
+        return self._crumb
+
+    def _get(self, symbol: str, epoch: int | None) -> dict | None:
+        crumb = self._ensure_crumb()
+        params: dict[str, str | int] = {}
+        if crumb:
+            params["crumb"] = crumb
+        if epoch is not None:
+            params["date"] = epoch
+        try:
+            resp = self._client.get(_CHAIN_URL.format(symbol=symbol), params=params)
+        except httpx.HTTPError:
+            return None
+        if resp.status_code in (401, 403):
+            if self._ensure_crumb(force=True) is None:
+                return None
+            try:
+                resp = self._client.get(
+                    _CHAIN_URL.format(symbol=symbol),
+                    params={**params, "crumb": self._crumb},
+                )
+            except httpx.HTTPError:
+                return None
+        if resp.status_code != 200:
+            return None
+        try:
+            return resp.json()
+        except ValueError:
+            return None
+
+    def fetch(
+        self,
+        symbol: str = "TSLA",
+        *,
+        asof: dt.date | None = None,
+        now: dt.datetime | None = None,
+        n_expiries: int = 5,
+    ) -> ChainSnapshot | None:
+        """Fetch the nearest ``n_expiries`` expiries as one snapshot.
+
+        Returns ``None`` rather than a partial snapshot if the first call fails,
+        because a chain missing its front expiry would silently distort gamma
+        and flow aggregates.
+        """
+        now = now or dt.datetime.now(dt.UTC)
+        # The market's date is Eastern. Using the UTC date makes an option one
+        # session short for several hours every evening.
+        asof = asof or market_date(now)
+
+        first = self._get(symbol, None)
+        if first is None:
+            return None
+        quotes, spot, expiries = parse_yahoo_expiry(first, asof=asof, ingest_ts=now)
+        if spot <= 0:
+            return None
+
+        cutoff = int(dt.datetime.combine(asof, dt.time()).replace(tzinfo=dt.UTC).timestamp())
+        upcoming = [e for e in expiries if e >= cutoff][:n_expiries]
+        for epoch in upcoming[1:]:
+            payload = self._get(symbol, epoch)
+            if payload is None:
+                continue       # one missing later expiry degrades resolution, not the run
+            more, _, _ = parse_yahoo_expiry(payload, asof=asof, ingest_ts=now)
+            quotes.extend(more)
+
+        # Yahoo publishes no snapshot timestamp. Rather than report age zero,
+        # which would claim a freshness nobody verified, the snapshot is marked
+        # unstamped and carries the conventional 15-minute delay for a free web
+        # quote. Downstream staleness rules then treat it correctly.
+        return ChainSnapshot(
+            source="yahoo_chain",
+            snapshot_ts=now,
+            ingest_ts=now,
+            spot=spot,
+            quotes=quotes,
+            publisher_stamped=False,
+            assumed_delay_s=ASSUMED_DELAY_S,
+        )
