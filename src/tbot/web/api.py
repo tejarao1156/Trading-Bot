@@ -147,6 +147,18 @@ class DashboardState:
     trigger_outcomes: dict = field(default_factory=dict)
     gamma: object | None = None
     vols: dict = field(default_factory=dict)
+    market_view: object | None = None
+    """The whole reading of the latest snapshot, written by the proposer.
+
+    Published here because it is what the Strategy Lab scores its books
+    against. Sharing the object is the difference between one experiment run
+    several ways and several experiments: books that recomputed the gamma flip
+    and the volatility surface for themselves would differ by more than their
+    rules.
+    """
+
+    lab: object | None = None
+    """The Strategy Lab, for the leaderboard the readiness gate grades."""
 
     def record_cycle(self, result: CycleResult, *, keep: int = 200) -> None:
         self.cycles.append(result)
@@ -1219,6 +1231,47 @@ def create_app(state: DashboardState) -> FastAPI:
     @app.get("/api/router")
     def router() -> dict[str, Any]:
         return state.router_status or {"available": False}
+
+    @app.get("/api/lab")
+    def lab() -> dict[str, Any]:
+        """The Strategy Lab leaderboard. Read-only, like everything here.
+
+        Reports the readiness verdict beside every row rather than under it. A
+        leaderboard whose top line reads as a winner while the qualification
+        sits in a field nobody opens is how a book with eleven trades gets
+        quoted as a result.
+        """
+        board = getattr(state, "lab", None)
+        if board is None:
+            return {"available": False, "note": "the strategy lab is not running"}
+        marks = state.marks or {}
+        return {
+            "available": True,
+            "cycles": board.cycles,
+            "n_trials": board.n_trials,
+            "books": [
+                {
+                    "book": s.spec.book_id,
+                    "name": s.spec.name,
+                    "dte": [s.spec.dte_min, s.spec.dte_max],
+                    "max_cost_per_contract": s.spec.max_cost_per_contract,
+                    "capital": s.spec.capital,
+                    "hold_hours": s.spec.max_hold_hours,
+                    "target": s.spec.target_fraction,
+                    "trades": s.metrics.n_trades,
+                    "net": round(s.metrics.total_pnl, 2),
+                    "equity": round(s.equity, 2),
+                    "open_positions": s.open_positions,
+                    "provenance": s.metrics.provenance,
+                    "verdict": str(s.verdict),
+                    "score": s.score,
+                    "ready": s.readiness.ready,
+                    "readiness": s.readiness.summary(),
+                    "failures": s.readiness.failures,
+                }
+                for s in board.leaderboard(marks=marks)
+            ],
+        }
 
     @app.get("/api/features")
     def features() -> dict[str, Any]:

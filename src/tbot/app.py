@@ -24,11 +24,9 @@ from pathlib import Path
 
 from tbot.broker.base import Broker
 from tbot.broker.simulator import SimulatedBroker
-from tbot.compute.confidence import assess_data, explain
-from tbot.compute.contracts import week_table
 from tbot.compute.conviction import CHART_CAP_WHEN_LIVE
-from tbot.compute.decision import ACT_THRESHOLD, rank_contracts
-from tbot.compute.gex import read_gamma_regime
+from tbot.compute.decision import ACT_THRESHOLD, apply_volatility, rank_contracts
+from tbot.compute.marketview import build_view
 from tbot.compute.opening_drive import (
     OPENING_DRIVE_CONFIDENCE,
     OpeningDriveLog,
@@ -36,11 +34,9 @@ from tbot.compute.opening_drive import (
     select_contract,
 )
 from tbot.compute.opening_drive import STRATEGY as OPENING_DRIVE
-from tbot.compute.polarity import direction_for_cluster
 from tbot.compute.regime import read_regime
-from tbot.compute.repricer import build_surface, reprice
+from tbot.compute.repricer import reprice
 from tbot.compute.timeto import market_date
-from tbot.compute.volatility import Richness, assess_volatility
 from tbot.config import load_config
 from tbot.data.bars import (
     StockAnalysisBarClient,
@@ -50,10 +46,9 @@ from tbot.data.bars import (
 )
 from tbot.data.chain import ChainSnapshot
 from tbot.data.chain_router import ChainRouter
-from tbot.data.events import classify_timing, is_in_event_window
 from tbot.data.fetch import Fetcher
 from tbot.data.nasdaq_chain import NasdaqChainClient
-from tbot.data.news import NewsCluster, NewsItem, score_cluster
+from tbot.data.news import NewsCluster, NewsItem
 from tbot.data.sources import CHAIN_SOURCES, NEWS_SOURCES, fetch_chain, fetch_news
 from tbot.data.yahoo_chain import YahooChainClient
 from tbot.engine import CycleResult, Engine
@@ -62,6 +57,7 @@ from tbot.learning.precedent import PrecedentBook
 from tbot.market_calendar import ET, session_for
 from tbot.ops.health import CapabilityLadder, SourceRegistry
 from tbot.ops.supervisor import Checkpoint, Restart, Supervisor, Watchdog
+from tbot.research.lab import StrategyLab
 from tbot.research.trials import TrialRegistry
 from tbot.risk.order import Leg, OrderIntent, Side
 from tbot.risk.rules import passes_liquidity
@@ -93,6 +89,16 @@ class Application:
     checkpoint: Checkpoint | None = None
     restarts: list[Restart] = field(default_factory=list)
     learning: LearningLoop | None = None
+    lab: StrategyLab | None = None
+    """The Strategy Lab, run after the cycle and never inside it.
+
+    It has no way to reach a venue -- its broker is the internal simulator and
+    its money is invented -- but it is still kept downstream of the trading
+    decision on the same principle as learning: a failure to run the experiment
+    must not stop the bot trading, and a failure to trade must not stop the
+    experiment.
+    """
+
     conn: object | None = None
     mirror: object | None = None
     """Postgres mirror. Optional by design -- the bot runs indefinitely without
@@ -110,6 +116,16 @@ class Application:
     for that half second every observer was told the wrong thing.
     """
     _closers: list = field(default_factory=list)
+    _last_lab_snapshot: object | None = None
+    """The chain the lab has already traded.
+
+    The snapshot rather than the view, because the view can now be built in two
+    places -- by the proposer, and by the lab when the desk did not propose --
+    and two views of one instant are distinct objects, so identity would stop
+    refusing a repeat. A cycle that fetched no chain leaves the previous
+    snapshot in place, and a lab that re-ran on it would open a second position
+    against the same instant: two entries the market never offered twice.
+    """
 
     # ------------------------------------------------------------ persistence
     def save_checkpoint(self) -> None:
@@ -197,6 +213,16 @@ class Application:
         # What was considered and what stopped it. On a session with no fills
         # this is the only evidence the run produces.
         self._record_refusals(at, result)
+
+        # The Strategy Lab, fanned out from the view the proposer already built.
+        # It runs here rather than inside the engine for the same reason
+        # learning does: the experiment must not be able to delay or fail a
+        # trading decision, and it reads the cycle's own view rather than
+        # fetching anything of its own.
+        try:
+            self._run_lab(at)
+        except Exception:
+            log.exception("strategy lab failed; trading unaffected")
 
         # Learning runs after the cycle and can never affect it. A failure to
         # learn must not stop the bot trading, and a failure to trade must not
@@ -309,6 +335,52 @@ class Application:
                     underlying=self.config["symbol"])
         except Exception as exc:
             log.debug("refusals not recorded: %s", type(exc).__name__)
+
+    def _run_lab(self, now: dt.datetime) -> None:
+        """Fan the cycle's view out to every book.
+
+        The books read the view the proposer already built, so one fetch is read
+        once and every book scores the same instant. But the lab must not
+        *depend* on the desk having proposed, and it used to: the view was
+        published inside ``propose``, and ``Engine.tick`` returns before
+        ``propose`` both inside the session-end flatten window and below
+        ``may_open``. So for the last twenty minutes of every session no book
+        ran at all -- and those are the only twenty minutes in which a book can
+        fire ``SESSION_END``. Every position would have been carried overnight,
+        in books whose own rule is that this universe is never held overnight,
+        and every trade the run recorded would have carried a gap its rules
+        forbid. Nothing raised. The lab simply had nothing to do, once a day.
+
+        So when the desk did not propose, the view is built here from the
+        snapshot the cycle already fetched. It costs no request. It is gated on
+        ``may_close`` rather than ``may_open``, which is the standing rule
+        applied consistently: closing is how risk is reduced, so it is never
+        gated on the permission to take new risk. Lab *entries* keep their own
+        flatten-window gate, in ``_run_entries``.
+
+        Running the books against a stale view from a previous cycle would date
+        every decision to a market that has moved on, so a repeat is refused on
+        identity.
+        """
+        if self.lab is None or self.dashboard is None:
+            return
+        snapshot = self.engine.last_snapshot
+        if snapshot is None or snapshot is self._last_lab_snapshot:
+            # No chain this cycle, or the same chain the books have already
+            # traded. The staleness test is the *snapshot* rather than the view:
+            # once the view can be rebuilt here, two views of one instant are
+            # distinct objects and identity would no longer refuse the repeat.
+            return
+        view = getattr(self.dashboard, "market_view", None)
+        if view is None or view.snapshot is not snapshot:
+            if not self.engine.ladder.level.may_close:
+                return
+            view = publish_view(
+                self.dashboard, snapshot, self.engine.last_clusters or [],
+                config=self.config,
+                confidence_ceiling=self.engine.ladder.level.confidence_ceiling)
+        self._last_lab_snapshot = snapshot
+        self.lab.run_cycle(view, now=now)
 
     def _record_history(self) -> None:
         snap = self.engine.last_snapshot
@@ -507,89 +579,37 @@ def _register_sources(registry: SourceRegistry) -> None:
                           expected_gap_s=spec.expected_gap_s, sparse=spec.sparse)
 
 
-def _apply_volatility(signals, vols, act_threshold: float = ACT_THRESHOLD):
-    """Re-weight ranked signals by how the option is priced against realised.
+def publish_view(state, snapshot, clusters, *, config: dict,
+                 confidence_ceiling: float = 1.0):
+    """Read one snapshot completely, once, and publish it.
 
-    Returns a new list, re-sorted, with the volatility factor recorded on each
-    signal's reasons so a decision can still be explained afterwards.
+    Two callers, one implementation, deliberately. The proposer reads the view
+    to decide, and the Strategy Lab reads the same object so that the difference
+    between two books is their rules and not their arithmetic. A second
+    construction would make the lab stop being an experiment.
 
-    ``act_threshold`` must be the one the caller actually decided with. It used
-    to be the module-level 0.75 unconditionally, so in learning mode every
-    signal was ranked at 0.44, re-tested here at 0.75, and downgraded to "hold"
-    -- silently undoing the threshold the operator's run is configured with, at
-    the last step before the risk engine. A second copy of a decision boundary
-    is a second decision boundary.
+    The router's cross-check is passed through here and nowhere else.
+    ``assess_data`` has always accepted these two arguments and nothing ever
+    supplied them, so the agreement term sat at its single-source default of
+    0.85 forever while two sources sat there agreeing to $0.000.
+
+    The capability level caps news confidence: at L3 the ceiling is 0.75,
+    exactly the act threshold, so a reduced bot needs everything else perfect
+    before it acts at all.
     """
-    import dataclasses
-
-    out = []
-    for sig in signals:
-        vol = vols.get(sig.row.expiry) if vols else None
-        if vol is None:
-            out.append(sig)
-            continue
-        f = vol.buyer_factor
-        if f == 1.0:
-            out.append(sig)
-            continue
-        conf = round(min(1.0, sig.confidence * f), 4)
-        # ``action`` is a stored field, not a property, so it has to be
-        # recomputed alongside the confidence that produced it. Replacing one
-        # without the other leaves a downgraded signal still saying "buy",
-        # which is the worst possible direction for that error.
-        if sig.blockers or conf < act_threshold:
-            action, quantity = "hold", 0
-        else:
-            action, quantity = sig.action, sig.quantity
-        out.append(dataclasses.replace(
-            sig, confidence=conf, action=action, quantity=quantity,
-            reasons=[*sig.reasons, f"volatility {vol.richness} ({f:.2f}x)"],
-        ))
-    out.sort(key=lambda s: -s.confidence)
-    return out
-
-
-def _direction_for(cluster: NewsCluster) -> str:
-    """Delegates to the shared resolver so the dashboard cannot diverge."""
-    return direction_for_cluster(cluster)
-
-
-def _structural_reading(snapshot, asof, vols, gamma, regime, accuracy, now):
-    """A thesis built from market structure alone, when there is no news.
-
-    Deliberately hard to satisfy, and capped well below what news can reach.
-    Three conditions must all hold, which follows the Arena guide's shape — a
-    stack of gates, not a blended score — rather than letting a weak reading
-    accumulate its way into a trade:
-
-    1. The front expiry must be **cheap** against realised volatility. A buyer
-       paying a premium needs a reason, and "no news" is not one.
-    2. The chart must give a direction. It may not originate a trade on its own —
-       measured over 4,626 five-minute and 5,085 hourly bars, 42 rules produced
-       exactly one survivor once overlapping windows were removed, which is what
-       chance alone predicts — but it is the only directional input available
-       here, so without it there is nothing to express.
-    3. The data must be good enough to trust at all.
-
-    The ceiling is 0.80. That is not a tuned value: it is below the 0.90 STRONG
-    band, so a structural thesis can never reach full size, and above the 0.75
-    act threshold, so it can trade when everything aligns.
-    """
-    if accuracy is None or not accuracy.is_tradeable:
-        return None
-    if regime is None:
-        return None
-    direction = regime.direction if hasattr(regime, "direction") else None
-    if direction not in ("up", "down"):
-        return None
-    front = next(iter(vols.values()), None) if vols else None
-    if front is None or front.richness is not Richness.CHEAP:
-        return None
-    return explain(
-        min(0.80, 0.80 * front.buyer_factor / 1.10),
-        direction=direction, timing="unscheduled", components={},
-        sources=["market structure"], data=accuracy,
+    selection = state.chain_router.last if state.chain_router else None
+    agreement = selection.agreement if selection else None
+    view = build_view(
+        snapshot, clusters,
+        max_dte=config.get("max_dte", 45),
+        chart=state.regime,
+        daily_closes=state.daily_closes,
+        confidence_ceiling=confidence_ceiling,
+        cross_source_error=agreement.error if agreement else None,
+        sources_agreeing=selection.sources_agreeing if selection else 1,
     )
+    state.market_view = view
+    return view
 
 
 def describe_empty_universe(*, near: int, affordable: int, quoted: int,
@@ -621,34 +641,6 @@ def describe_empty_universe(*, near: int, affordable: int, quoted: int,
             f"(min premium ${config['min_premium']:.2f}, max spread "
             f"{config['max_spread_fraction']:.0%}, min open interest "
             f"{config.get('min_open_interest', 0)})")
-
-
-def _chart_only_reading(regime, accuracy):
-    """A reading carried by the chart alone, for the quiet-news case.
-
-    Deliberately thin. It supplies a *direction* and a low confidence, and the
-    real scoring happens in `score_contract`, where the conviction model weighs
-    the chart against whatever else has a view and the capability ceiling and
-    the learning-mode cap both apply.
-
-    Returns None unless the chart genuinely has a view. `Regime.direction` is
-    strict -- momentum and extension must agree -- so an ordinary session
-    produces nothing here, which is correct: measured live at RSI 50.9 the
-    chart says "unclear", and a bot that traded on that would be trading on
-    noise with a number attached.
-    """
-    if accuracy is None or not accuracy.is_tradeable:
-        return None
-    direction = getattr(regime, "direction", None) if regime is not None else None
-    if direction not in ("up", "down"):
-        return None
-    return explain(
-        0.20,      # a floor, not a forecast: score_contract does the work
-        direction=direction, timing="unscheduled", components={},
-        sources=["chart"], data=accuracy,
-    )
-
-
 def _sized_for_level(quantity: int, level) -> int:
     """Apply the capability ladder's size multiplier to a proposed quantity.
 
@@ -838,135 +830,52 @@ def _make_proposer(config: dict, state: DashboardState,
 
     def propose(snapshot: ChainSnapshot, clusters: list[NewsCluster],
                 result: CycleResult) -> list[OrderIntent]:
-        now = snapshot.ingest_ts
-        asof = market_date(snapshot.snapshot_ts)
+        # The whole reading of this snapshot happens once, in `build_view`, and
+        # is published on the dashboard state so the Strategy Lab scores its
+        # books against the same instant rather than recomputing the gamma flip,
+        # the volatility surface and the news resolution once per book. That is
+        # the design: one fetch, one view, fanned out. It also removes the way
+        # the lab could have quietly stopped being an experiment -- two books
+        # scoring from separately-computed readings are not running the same
+        # test, and the difference between them stops being the strategy.
+        #
+        # The router's cross-check is passed through: `assess_data` has always
+        # accepted these two arguments and nothing ever supplied them, so the
+        # agreement term sat at its single-source default of 0.85 forever.
+        view = publish_view(state, snapshot, clusters, config=config,
+                            confidence_ceiling=result.level.confidence_ceiling)
 
-        # Built once and shared. Both the news path and the Opening Drive price
-        # against it, and extracting the surface twice a cycle would be the same
-        # work done twice against a 30-second deadline.
+        now, asof = view.now, view.asof
+        accuracy, regime, vols = view.accuracy, view.chart, view.vols
+        best_reading, best_cluster = view.reading, view.cluster
 
-        # Built once and shared. Both the news path and the Opening Drive price
-        # against it, and extracting the surface twice a cycle would be the same
-        # work done twice against a 30-second deadline.
-        surface = build_surface(snapshot, asof)
-
-        # 0. The Opening Drive (F23), first because it is the one path that
-        #    does not depend on anything below it. It fires on a clock, and the
-        #    sessions it exists to cover are the ones where the news path clears
-        #    nothing -- so every early return after this point returns the
-        #    drive's intent rather than an empty list. A strategy reachable only
-        #    once another one has already succeeded is not reachable.
+        # The Opening Drive (F23), read before anything below it can return.
+        #
+        # It is the one path that depends on nothing else: it fires on a clock,
+        # and the sessions it exists to cover are precisely the ones where the
+        # news path clears nothing. So every early return after this point
+        # returns the drive's intent rather than an empty list -- a strategy
+        # reachable only once another one has already succeeded is not
+        # reachable, which is how this repository has lost subsystems before.
+        #
+        # It prices against `view.surface` rather than fitting its own. The
+        # surface is one walk of the whole book solving implied volatilities,
+        # and the view exists so that walk happens once a cycle.
         drive_intents: list[OrderIntent] = []
         if drive_log is not None:
             drive_intents = _opening_drive_intents(
                 snapshot, result, config=config, state=state,
-                drive_log=drive_log, surface=surface, asof=asof)
-
-
-        # 1. Data quality. A product term, so poor data stops everything.
-        # The router's cross-check, if it has one. Passing this is the whole
-        # point: `assess_data` has always accepted these two arguments and
-        # nothing ever supplied them, so the agreement term sat at its
-        # single-source default of 0.85 forever. Data quality multiplies a
-        # confidence that must clear 0.75, so that permanent haircut cost about
-        # 0.03 of the reachable ceiling — while the bot placed zero orders in
-        # four days and two sources sat there agreeing to $0.000.
-        selection = state.chain_router.last if state.chain_router else None
-        agreement = selection.agreement if selection else None
-        accuracy = assess_data(
-            snapshot,
-            cross_source_error=agreement.error if agreement else None,
-            sources_agreeing=selection.sources_agreeing if selection else 1,
-        )
-
-        # 2. The chart, as a filter on direction rather than a signal.
-        regime = state.regime
-
-        # 3. What the option market says about price, independent of news.
-        #    This is a *volatility* reading, not a directional one, and it is the
-        #    first question a premium buyer should ask: measured 2026-09-04, the
-        #    zero-day contract carried a 13.5-point volatility premium over
-        #    realised while every expiry from five days out was priced below it.
-        vols = assess_volatility(snapshot, asof, daily_closes=state.daily_closes)
-
-        # 4. Where dealer hedging concentrates. A volatility and target reading,
-        #    never a directional one, and UNKNOWN when the flip estimate
-        #    straddles spot rather than a guess.
-        gamma = read_gamma_regime(snapshot, asof)
-
-        # 5. The strongest news cluster, if there is one.
-        #
-        #    News is a contributor here, not a gate. It used to be a gate: no
-        #    cluster above 40% and the proposer returned an empty list, so on a
-        #    quiet news day nothing could trade however strongly everything else
-        #    lined up. That is the wrong shape for a signal — in a product an
-        #    absent factor multiplies to zero and silently vetoes, when the
-        #    honest reading of "no news" is "no information from news", which is
-        #    neutral.
-        # The capability level caps news confidence. A degraded system is meant
-        # to trade less, and the ceiling is how that is expressed: at L3 it is
-        # 0.75, exactly the act threshold, so a reduced bot needs everything
-        # else perfect before it acts at all. Hardcoding 1.0 here meant the
-        # ceiling was computed every cycle, written to the log, and had no
-        # effect on a single decision.
-        ceiling = result.level.confidence_ceiling
-        window = is_in_event_window(now)
-        best_reading = None
-        best_cluster = None
-        for cluster in clusters:
-            score = score_cluster(cluster, now, ceiling=ceiling)
-            if score.confidence < 0.40:
-                continue
-            direction = _direction_for(cluster)
-            if direction == "unclear":
-                continue
-            reading = explain(
-                score.confidence, direction=direction,
-                timing=classify_timing(cluster, now=now),
-                components=score.components, sources=sorted(cluster.origins),
-                data=accuracy, in_event_window=window.name if window else None,
-            )
-            if best_reading is None or reading.confidence > best_reading.confidence:
-                best_reading, best_cluster = reading, cluster
-
-        # 6. With no news, a trade can still be justified — at a lower ceiling.
-        #
-        #    The ceiling is the honest part. News has a mechanism, a corroboration
-        #    model and a precedent book behind it. A structure-only thesis has a
-        #    mechanism and no measured edge on this data, so it is allowed to
-        #    trade but never at full confidence.
+                drive_log=drive_log, surface=view.surface, asof=asof)
         if best_reading is None:
-            best_reading = _structural_reading(
-                snapshot, asof, vols, gamma, state.regime, accuracy, now)
-        if best_reading is None:
-            # No news and no structural thesis, but the chart may still have a
-            # view -- and since the conviction model landed, the chart is an
-            # evidence path in its own right rather than a modifier on someone
-            # else's direction.
-            #
-            # Without this the chart path could never originate anything. It
-            # was wired into `score_contract`, and `propose` returned before
-            # reaching it, so the whole change was unreachable from the entry
-            # point. That is the failure this repository keeps having: a
-            # subsystem built, tested, and never called.
-            #
-            # `_structural_reading` requires the front expiry to be CHEAP, on
-            # the sound argument that "a buyer paying a premium needs a reason,
-            # and no news is not one". The conviction model supplies a different
-            # reason, so richness stops being a veto here and stays what it
-            # already is elsewhere -- a multiplier, applied by
-            # `_apply_volatility` after ranking. Measured on the live chain, a
-            # rich front expiry carries a 0.84 buyer factor, so an expensive
-            # option still has to clear the threshold while paying for being
-            # expensive.
-            best_reading = _chart_only_reading(state.regime, accuracy)
-        if best_reading is None:
-            result.errors.append(
-                "no news cluster above the 40% floor, no structural thesis, "
-                "and no chart direction")
+            # `build_view` resolves all three paths -- a corroborated story,
+            # then a structural thesis, then the chart alone -- and records
+            # which one carried, so there is nothing left to fall back to here.
+            # The drive is still returned: it is a separate strategy, and a
+            # session with no thesis is precisely the session it exists for.
+            result.errors.extend(view.notes)
             return drive_intents
 
-        # 4. What this kind of news has done before.
+        # What this kind of news has done before.
         book = state.precedent
         prec = (book.lookup(str(best_cluster.event_class))
                 if book and best_cluster is not None else None)
@@ -982,29 +891,23 @@ def _make_proposer(config: dict, state: DashboardState,
         cap = min(config["capital"] * config["max_position_fraction"],
                   config.get("max_cost_per_contract", 1e9))
         # Both the affordability cap and the liquidity gate are applied here,
-        # before ranking. The liquidity gate is R3's own predicate rather than a
-        # copy of it: the two used to disagree, so the proposer would rank and
-        # propose a contract that R3 rejected on every cycle, burning the
-        # candidate budget against a 30-second deadline.
-        by_symbol = {q.occ_symbol: q for q in snapshot.quotes}
-        # Counted stage by stage so the failure can name the filter that
-        # actually bit. The message here used to be a flat "no contract at or
-        # under $X", which was wrong more often than right: measured at the
-        # 2026-09-08 open there were 115 contracts in the window and 51 under
-        # the cap, and the survivors were removed by the liquidity gate and the
-        # volume filter. Naming affordability sent the reader to the one
-        # constraint that was not binding, on the panel whose entire job is to
-        # say why the bot is not trading.
-        near = week_table(snapshot, asof, max_dte=config.get("max_dte", 45),
-                          limit=400, near_spot=0.25)
-        affordable = [r for r in near if r.cost <= cap]
-        quoted = [r for r in affordable if r.occ_symbol in by_symbol]
-        rows = [r for r in quoted
-                if passes_liquidity(by_symbol[r.occ_symbol], config)]
+        # before ranking, by the view's own filter -- the same one every lab
+        # book uses, so the live path and the experiment cannot drift apart.
+        # The liquidity gate is R3's own predicate rather than a copy of it: the
+        # two used to disagree, so the proposer would rank and propose a
+        # contract that R3 rejected on every cycle, burning the candidate budget
+        # against a 30-second deadline.
+        #
+        # The funnel comes back from the same loop that produced the survivors,
+        # so the message below names the filter that actually bit rather than
+        # guessing at affordability.
+        rows, funnel = view.affordable_funnel(
+            config=config, max_cost=cap,
+            dte_max=config.get("max_dte", 45), limit=400)
         if not rows:
             result.errors.append(describe_empty_universe(
-                near=len(near), affordable=len(affordable), quoted=len(quoted),
-                cap=cap, config=config))
+                near=funnel["in_tenor"], affordable=funnel["affordable"],
+                quoted=funnel["quoted"], cap=cap, config=config))
             return drive_intents
         signals = rank_contracts(rows, best_reading, precedent=prec,
                                  regime=regime, data=accuracy,
@@ -1019,9 +922,9 @@ def _make_proposer(config: dict, state: DashboardState,
         # volatility premium over realised while every expiry from five days out
         # was priced below it, and the $150 cap pushes the affordable set toward
         # exactly the short-dated contracts where the premium is richest.
-        signals = _apply_volatility(signals, vols, act_threshold)
+        signals = apply_volatility(signals, vols, act_threshold=act_threshold)
 
-
+        surface = view.surface
         intents: list[OrderIntent] = []
 
         for sig in signals:
@@ -1410,8 +1313,24 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
     # How many configurations this project has ever evaluated. The readiness
     # gate widens its interval by it, so a result selected from many attempts is
     # not read as though it were the only one tried.
-    dashboard.n_trials = max(1, TrialRegistry(
-        path=Path(config["data_dir"]) / "trials.json").n)
+    #
+    # Read after the lab has registered its books, not before: the lab adds one
+    # configuration per book, and a count taken first would report the run as a
+    # narrower search than it is.
+    trials = TrialRegistry(path=Path(config["data_dir"]) / "trials.json")
+    lab = None
+    if bool(config.get("lab_enabled", True)):
+        # The books trade against the same view the proposer builds, so the lab
+        # costs one chain fetch of nothing: it adds scoring and simulated fills,
+        # never a request.
+        lab = StrategyLab.build(
+            config, journal_path=Path(config["data_dir"]) / "lab_events.jsonl",
+            registry=trials,
+            chart_cap=1.0 if config.get("learning_mode", True) else CHART_CAP_WHEN_LIVE)
+        log.info("strategy lab: %d books, %d rows replayed from the journal",
+                 len(lab.books), len(lab.journal))
+    dashboard.lab = lab
+    dashboard.n_trials = max(1, trials.n)
 
     def _on_order(order) -> None:
         # The drive's day is written first. Both writes matter, but only this
@@ -1443,7 +1362,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
     dashboard.precedent = learning.precedent
 
     return Application(
-        checkpoint=ckpt, learning=learning, conn=conn, mirror=mirror,
+        checkpoint=ckpt, learning=learning, lab=lab, conn=conn, mirror=mirror,
                        config=config, engine=engine, fetcher=fetcher,
                        registry=registry, dashboard=dashboard,
                        _closers=[yahoo.close, bars_client.close,
@@ -1459,6 +1378,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cycles", type=int, default=None, help="stop after N cycles")
     parser.add_argument("--status", action="store_true",
                         help="print configuration and source health, then exit")
+    parser.add_argument("--lab", action="store_true",
+                        help="print the strategy lab leaderboard, then exit")
     parser.add_argument("--serve", action="store_true",
                         help="run the bot and serve the command centre")
     parser.add_argument("--port", type=int, default=8787)
@@ -1497,6 +1418,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.status:
             _print_status(app)
+            return 0
+        if args.lab:
+            _print_lab(app)
             return 0
         if args.once:
             app.run_once()
@@ -1566,6 +1490,30 @@ def _serve(app: Application, *, port: int, max_cycles: int | None) -> None:
     log.info("command centre on http://127.0.0.1:%d", port)
     uvicorn.run(create_app(app.dashboard), host="127.0.0.1", port=port,
                 log_level="warning")
+
+
+def _print_lab(app: Application) -> None:
+    """The leaderboard, rebuilt from the journal on disk.
+
+    Prints the readiness verdict on every row, including the books that have
+    done nothing. A leaderboard that lists only the books with trades makes a
+    book that never found a candidate look like a book that was never tried.
+    """
+    if app.lab is None:
+        print("the strategy lab is disabled (TBOT_LAB_ENABLED=false)")
+        return
+    marks = {}
+    snap = app.engine.last_snapshot
+    if snap is not None:
+        marks = {q.occ_symbol: q.mid for q in snap.quotes if q.mid is not None}
+    print(app.lab.report(marks=marks))
+    print(f"\n  journal            {len(app.lab.journal)} rows at "
+          f"{Path(app.config['data_dir']) / 'lab_events.jsonl'}")
+    for book in app.lab.books:
+        held = book.portfolio.open_positions
+        if held:
+            print(f"  {book.spec.book_id:<9} holding " +
+                  ", ".join(f"{p.occ_symbol} @ {p.avg_cost:.2f}" for p in held))
 
 
 def _print_status(app: Application) -> None:

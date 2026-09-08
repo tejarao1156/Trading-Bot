@@ -406,3 +406,37 @@ def test_the_rule_survives_a_half_day():
                     opened_at=dt.datetime(2026, 11, 27, 11, 0, tzinfo=ET),
                     expiry=half_day, theta=None)
     assert d.reason is ExitReason.EXPIRY
+
+
+# ---------------------------------------------- opening inside the flatten
+def test_nothing_opens_inside_the_session_end_flatten_window():
+    """The mistake: buy at 15:45, sell at 15:46 because the bell is coming.
+
+    Exits run before entries in the same cycle, so a position opened inside the
+    flatten window is closed by the very next tick for SESSION_END -- a full
+    round trip of spread, $9 to $15 on this chain, to hold a contract for under
+    twenty minutes with the outcome decided by the clock rather than the thesis.
+    """
+    from tbot.risk.exits import too_late_to_open
+
+    assert too_late_to_open(dt.datetime(2026, 9, 8, 15, 45, tzinfo=ET))
+    assert too_late_to_open(dt.datetime(2026, 9, 8, 15, 40, tzinfo=ET))
+    assert not too_late_to_open(dt.datetime(2026, 9, 8, 15, 39, tzinfo=ET))
+    assert not too_late_to_open(dt.datetime(2026, 9, 8, 10, 0, tzinfo=ET))
+
+
+def test_the_flatten_window_follows_an_early_close_rather_than_a_clock():
+    """2026-11-27 closes at 13:00, so the window is 12:40 to 13:00. A wall-clock
+    rule would put it two and a half hours after the bell."""
+    from tbot.risk.exits import too_late_to_open
+
+    assert too_late_to_open(dt.datetime(2026, 11, 27, 12, 45, tzinfo=ET))
+    assert not too_late_to_open(dt.datetime(2026, 11, 27, 12, 35, tzinfo=ET))
+
+
+def test_there_is_nothing_to_be_late_for_outside_a_session():
+    """R13 refuses those orders on its own; duplicating it here would make a
+    closed market look like a late one."""
+    from tbot.risk.exits import too_late_to_open
+
+    assert not too_late_to_open(dt.datetime(2026, 9, 5, 15, 45, tzinfo=ET))

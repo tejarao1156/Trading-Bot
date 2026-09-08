@@ -21,6 +21,8 @@ blocks rather than being skipped.
 
 from __future__ import annotations
 
+import dataclasses
+import datetime as dt
 from dataclasses import dataclass, field
 
 from tbot.compute.confidence import Action, ConfidenceReading, DataAccuracy
@@ -30,7 +32,8 @@ from tbot.compute.regime import Regime
 from tbot.learning.precedent import Precedent
 
 __all__ = ["ACT_THRESHOLD", "TYPICAL_VOL_OI_BY_DTE", "ContractSignal",
-           "rank_contracts", "score_contract", "typical_vol_oi"]
+           "apply_volatility", "rank_contracts", "score_contract",
+           "typical_vol_oi"]
 
 # The operator's number: at 75% the bot trades one contract.
 ACT_THRESHOLD = 0.75
@@ -303,3 +306,59 @@ def rank_contracts(
     signals = [s for s in signals if s.confidence >= show_threshold or s.is_actionable]
     signals.sort(key=lambda s: -s.confidence)
     return signals
+
+
+def apply_volatility(
+    signals: list[ContractSignal],
+    vols: dict[dt.date, object] | None,
+    *,
+    act_threshold: float = ACT_THRESHOLD,
+) -> list[ContractSignal]:
+    """Re-weight ranked signals by how the option is priced against realised.
+
+    Applied after ranking rather than inside :func:`score_contract`, which sees
+    one contract at a time and has no view of the term structure. Bounded
+    0.70-1.10 by ``VolReading.buyer_factor``, so it can discourage or mildly
+    encourage and never carry a trade alone. Measured 2026-09-04: the zero-day
+    contract carried a 13.5-point volatility premium over realised while every
+    expiry from five days out was priced below it.
+
+    ``act_threshold`` is a parameter, and it is the reason this function moved
+    here from the application wiring. ``action`` is a stored field rather than a
+    property, so it has to be recomputed alongside the confidence that produced
+    it — replacing one without the other leaves a downgraded signal still saying
+    "buy", the worst possible direction for that error. But the recompute was
+    hardcoded to the live ``ACT_THRESHOLD`` of 0.75 while ``rank_contracts`` had
+    been called at the learning threshold of 0.55, so the two disagreed by
+    exactly the range the learning run exists to explore: a signal scored 0.60,
+    ranked "buy", then re-weighted by a cheap expiry to 0.66 and silently turned
+    back to "hold". It only bit where a volatility factor actually applied,
+    which is precisely the CHEAP front expiry the structural thesis is built
+    around. One threshold, passed in by the caller that chose it.
+
+    The re-weighting can withdraw an action and never create one: a signal that
+    failed its own threshold on the evidence is not lifted over it by a
+    relative-value multiplier capped at 1.10. That asymmetry is deliberate and
+    unchanged.
+    """
+    out: list[ContractSignal] = []
+    for sig in signals:
+        vol = vols.get(sig.row.expiry) if vols else None
+        if vol is None:
+            out.append(sig)
+            continue
+        f = vol.buyer_factor
+        if f == 1.0:
+            out.append(sig)
+            continue
+        conf = round(min(1.0, sig.confidence * f), 4)
+        if sig.blockers or conf < act_threshold:
+            action, quantity = "hold", 0
+        else:
+            action, quantity = sig.action, sig.quantity
+        out.append(dataclasses.replace(
+            sig, confidence=conf, action=action, quantity=quantity,
+            reasons=[*sig.reasons, f"volatility {vol.richness} ({f:.2f}x)"],
+        ))
+    out.sort(key=lambda s: -s.confidence)
+    return out

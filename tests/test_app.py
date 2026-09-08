@@ -318,3 +318,93 @@ def test_a_restart_request_is_consumed_by_the_loop_it_was_aimed_at(app):
     assert app.run(max_cycles=3) == [], "the request breaks the loop"
     assert app._restart_loop is False, "and is spent, so the next run proceeds"
     assert len(app.run(max_cycles=1)) == 1
+
+
+# ------------------------------------- the lab must be able to close a book
+def test_the_lab_still_sees_the_market_inside_the_flatten_window(app,
+                                                                monkeypatch):
+    """The lab's data source was a side effect of the desk's proposer.
+
+    ``Engine.tick`` returns before ``propose`` inside the session-end flatten
+    window, and ``propose`` is the only thing that publishes ``market_view``.
+    ``_run_lab`` reads that view and returns when there is none -- so for the
+    last twenty minutes of every session no book ran at all.
+
+    Those are the only twenty minutes in which a book can fire ``SESSION_END``.
+    Every lab position would therefore be carried overnight, in books whose own
+    rule is "never hold this universe overnight", and every trade the two-week
+    run recorded would carry an overnight gap its rules forbid. Nothing raised:
+    the lab simply had nothing to do, once a day, silently.
+
+    The same gap opens below ``may_open`` -- L2_DEFENSIVE has a chain and
+    ``may_close`` but never proposes -- which is the standing rule the wrong way
+    round: closing is how risk is reduced, so it is never gated on the
+    permission to take new risk.
+    """
+    import datetime as dt
+
+    from tbot.market_calendar import ET
+
+    ran: list = []
+    app.lab = type("L", (), {"run_cycle": lambda self, view, now=None:
+                             ran.append(view)})()
+    app.engine.last_snapshot = _chain_for_lab()
+    app.engine.last_clusters = []
+    # Mid-session with a chain in hand: the desk is at full capability and is
+    # refusing to open only because of the clock.
+    app.engine.ladder._level = Level.L4_FULL
+
+    # 15:50 ET: inside the 20-minute flatten window, where the desk proposes
+    # nothing and the books must still be able to sell.
+    at = dt.datetime(2026, 9, 8, 15, 50, tzinfo=ET)
+    app._run_lab(at)
+
+    assert ran, "no book ran on the one cycle that can close a position"
+    assert ran[0].snapshot is app.engine.last_snapshot
+
+
+def test_the_lab_never_runs_the_same_view_twice(app):
+    """A repeat would date the decision to a market that has moved on."""
+    import datetime as dt
+
+    from tbot.market_calendar import ET
+
+    ran: list = []
+    app.lab = type("L", (), {"run_cycle": lambda self, view, now=None:
+                             ran.append(view)})()
+    app.engine.last_snapshot = _chain_for_lab()
+    app.engine.last_clusters = []
+    app.engine.ladder._level = Level.L4_FULL
+    at = dt.datetime(2026, 9, 8, 15, 50, tzinfo=ET)
+
+    app._run_lab(at)
+    app._run_lab(at)      # same snapshot, same instant
+
+    assert len(ran) == 1
+
+
+def _chain_for_lab():
+    """One tradeable chain, built rather than captured.
+
+    The end-to-end capture yields nothing tradeable under the current rules, so
+    a lab test on it would pass by doing nothing.
+    """
+    import datetime as dt
+
+    from tbot.data.chain import ChainSnapshot, OptionQuote
+    from tbot.market_calendar import ET
+
+    ts = dt.datetime(2026, 9, 8, 15, 50, tzinfo=ET)
+    expiry = dt.date(2026, 9, 18)
+    quotes = [
+        OptionQuote(
+            occ_symbol=f"TSLA260918{r}00{int(k * 1000):06d}", root="TSLA",
+            expiry=expiry, right=r, strike=k, bid=3.00, ask=3.05,
+            bid_size=50, ask_size=50, last=3.02, volume=9000.0,
+            open_interest=2000.0, iv=0.44,
+            delta=0.45 if r == "C" else -0.45,
+            gamma=0.010, theta=-0.20, vega=0.20)
+        for r, k in (("C", 360.0), ("P", 352.5))
+    ]
+    return ChainSnapshot(source="cboe_delayed", snapshot_ts=ts, ingest_ts=ts,
+                         spot=356.55, quotes=quotes, publisher_stamped=True)

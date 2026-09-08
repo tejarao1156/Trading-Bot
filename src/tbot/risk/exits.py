@@ -46,8 +46,8 @@ from enum import StrEnum
 from tbot.config import load_config
 from tbot.market_calendar import ET, session_for
 
-__all__ = ["ExitDecision", "ExitReason", "ExitRules", "should_exit",
-           "trading_hours_between"]
+__all__ = ["ExitDecision", "ExitReason", "ExitRules", "exit_limit",
+           "should_exit", "too_late_to_open", "trading_hours_between"]
 
 SESSION_HOURS = 6.5
 """The nominal regular session, 09:30 to 16:00 Eastern.
@@ -327,3 +327,54 @@ def should_exit(
 
     return ExitDecision(ExitReason.HOLD,
                         f"{change:+.0%}, held {held_h:.1f} trading hours")
+
+
+def exit_limit(quote, urgency: str = "normal") -> float:
+    """A sell limit that actually fills.
+
+    Rounded **down** to the tick, because a sell rounded to nearest can land a
+    cent above the bid and rest there. The bid is taken on every exit, urgent or
+    not. Offering the mid to split the spread landed a cent above the bid on
+    both positions in the end-to-end fixture, 0.71 against a 0.70 bid and 0.91
+    against a 0.90 bid, and a limit inside the quote does not fill: once the
+    simulator stopped filling every sell unconditionally, two exits of two
+    rested while the positions rode on, which is the failure exits exist to
+    prevent. ``urgency`` is kept because the caller still distinguishes the
+    cases and a venue model may one day sweep below the bid to get out.
+
+    It lives beside ``should_exit`` rather than in the engine because the
+    Strategy Lab closes its books through the same rules. Two copies of the
+    price an exit is offered at is exactly the parallel predicate this
+    repository has already paid for once.
+    """
+    from tbot.compute.repricer import round_to_tick
+
+    return round_to_tick(max(quote.bid, 0.01), "down")
+
+
+def too_late_to_open(now: dt.datetime, rules: ExitRules | None = None) -> bool:
+    """Whether a new position would be flattened before it could do anything.
+
+    Exits run before entries in the same cycle, so a position opened inside the
+    session-end window is closed by the very next tick for ``SESSION_END``: a
+    full round trip -- $9 to $15 of spread on this chain, and $20 to $45 on the
+    wider one the rules were calibrated against -- paid to hold a contract for
+    under twenty minutes. That is not a strategy taking a short-horizon view, it
+    is churn, and in the Strategy Lab it would fill the learning data with round
+    trips whose outcome is decided by the clock rather than by the thesis.
+
+    Deliberately *only* the flatten window, and not "enough time for a full
+    hold". Refusing to open at 14:00 because a two-hour hold no longer fits
+    before the bell would give up most of the afternoon, and the exit rules
+    already handle a position the bell arrives on. The claim here is narrower
+    and is arithmetic rather than judgement: inside this window the position
+    cannot survive to the next cycle.
+
+    Outside a session there is nothing to be late for; R13 refuses those orders
+    on its own and this returns ``False`` rather than duplicating it.
+    """
+    r = rules or ExitRules()
+    to_close = _hours_until_close(now)
+    if to_close is None:
+        return False
+    return 0.0 <= to_close * 60.0 <= r.close_before_end_min
