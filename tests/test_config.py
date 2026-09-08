@@ -177,10 +177,6 @@ _PENDING_KEYS = frozenset({
     "source_alpaca_enabled",
     "source_x_syndication_enabled",
     "source_google_news_enabled",
-    "llm_enabled",
-    "llm_daily_call_cap",
-    "llm_spend_ceiling_usd",
-    "llm_timeout_s",
 })
 
 # ``data_dir`` is named by no module, yet setting TBOT_DATA_DIR really does move

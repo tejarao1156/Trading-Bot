@@ -1,5 +1,6 @@
 """Quota ledger and model routing. All offline: no provider is ever called."""
 import datetime as dt
+import time
 
 import pytest
 
@@ -150,7 +151,7 @@ def test_a_missing_model_is_demoted_not_the_provider(ledger):
 
 def test_a_payment_error_stops_paid_calls_and_alerts(ledger):
     """Balance went negative: every call fails, free ones included."""
-    r = FreeFirstRouter(ledger=ledger)
+    r = FreeFirstRouter(ledger=ledger, allow_paid=True)
     with pytest.raises(RouterError):
         r.complete("hi", now=T0, call=failing(402, "Payment Required"))
     assert r.allow_paid is False
@@ -170,13 +171,23 @@ def test_paid_can_be_disabled_entirely(ledger):
     assert all(m.free for m in r.candidates(T0))
 
 
-def test_json_capability_can_be_required(ledger):
+def test_json_capability_neither_filters_nor_ranks(ledger):
+    """Measured 2026-09-08, twice, and it cost a whole rotation the second time.
+
+    Only 2 of the 16 free models OpenRouter listed advertise ``response_format``
+    and neither answered; three that do not advertise it returned clean JSON
+    because the prompt asks for it. Filtering on the flag left nothing to call.
+    *Ranking* on it was worse: it put the two that fail at the head of the
+    rotation, ahead of four with measured sub-seven-second answers, and the
+    stage degraded on every attempt. The flag is not evidence about whether a
+    model responds, so it decides nothing here.
+    """
     r = FreeFirstRouter(
         ledger=ledger,
         models=[ModelSpec("plain", "openrouter", supports_json=False),
                 ModelSpec("structured", "openrouter", supports_json=True)],
     )
-    assert [m.model_id for m in r.candidates(T0, need_json=True)] == ["structured"]
+    assert [m.model_id for m in r.candidates(T0)] == ["plain", "structured"]
 
 
 def test_exhaustion_raises_so_the_caller_can_degrade(ledger):
@@ -202,6 +213,13 @@ def test_status_reports_what_is_usable(ledger):
         (429, "Rate limit exceeded: free-models-per-day", "daily"),
         (429, "free-models-per-min", "minute"),
         (429, "too many requests", "minute"),
+        # Both bodies are real, captured from OpenRouter on 2026-09-08.
+        (429, "google/gemma-4-31b-it:free is temporarily rate-limited upstream",
+         "model_rate"),
+        (429, "Provider returned error limit_source: upstream_provider_shared_pool",
+         "model_rate"),
+        (403, "thinkingmachines/inkling:free is only available on agentic harnesses.",
+         "forbidden"),
         (402, "Payment Required", "payment"),
         (404, "No endpoints found matching your data policy", "model"),
         (500, "internal error", "transient"),
@@ -213,12 +231,138 @@ def test_errors_are_classified_by_message_not_status(status, message, expected):
     assert classify_error(status, message) == expected
 
 
-def test_the_default_roster_puts_the_paid_model_last():
-    assert DEFAULT_MODELS[-1].free is False
-    assert all(m.free for m in DEFAULT_MODELS[:-1])
+def test_the_default_roster_holds_no_paid_model():
+    """The paid tier is off, not last. The operator asked for free models only."""
+    assert all(m.free for m in DEFAULT_MODELS)
+    assert all(m.cost(1_000_000, 1_000_000) == 0.0 for m in DEFAULT_MODELS)
 
 
-def test_the_paid_fallback_is_the_cheap_one():
-    paid = DEFAULT_MODELS[-1]
-    assert "flash" in paid.model_id
-    assert paid.cost(1000, 250) < 0.001
+def test_paid_is_off_by_default(ledger):
+    r = FreeFirstRouter(ledger=ledger)
+    assert r.allow_paid is False
+    assert r.status(T0)["paid_enabled"] is False
+
+
+def test_a_paid_model_cannot_be_reached_with_the_default_switch(ledger):
+    """Even added by hand, a paid model is unreachable while the switch is off."""
+    r = FreeFirstRouter(
+        ledger=ledger,
+        models=[*DEFAULT_MODELS,
+                ModelSpec("vendor/expensive", "openrouter", free=False,
+                          cost_per_million_input=10.0)],
+    )
+    assert all(m.free for m in r.candidates(T0))
+
+
+# ------------------------------------------------- failures measured live
+def test_a_200_with_an_empty_body_is_not_an_answer(ledger):
+    """Measured 2026-09-08: two free models returned HTTP 200 with
+    ``content: null`` and ``finish_reason: "length"``, having spent the whole
+    completion budget on hidden reasoning. Booking that as served ended the
+    rotation on a model that answered nothing."""
+    calls = []
+
+    def call(model, prompt):
+        calls.append(model.model_id)
+        if len(calls) == 1:
+            return (200, "", 240, 800)
+        return (200, '{"direction":"down"}', 200, 60)
+
+    r = FreeFirstRouter(ledger=ledger)
+    result = r.complete("hi", now=T0, call=call)
+    assert len(calls) == 2
+    assert calls[0] in r.demoted
+    assert result.content == '{"direction":"down"}'
+
+
+def test_whitespace_is_as_empty_as_nothing(ledger):
+    r = FreeFirstRouter(ledger=ledger, models=[ModelSpec("only", "openrouter")])
+    with pytest.raises(RouterError):
+        r.complete("hi", now=T0, call=failing(200, "  \n "))
+
+
+def test_an_upstream_429_demotes_the_model_not_the_account(ledger):
+    """Measured 2026-09-08: four of sixteen free models answered
+
+        "<id> is temporarily rate-limited upstream ...
+         limit_source: upstream_provider_shared_pool"
+
+    Reading that as the account's own free-tier cap stopped every other free
+    model for a minute because one vendor's shared pool was busy."""
+    r = FreeFirstRouter(ledger=ledger, models=[ModelSpec("busy", "openrouter")])
+    with pytest.raises(RouterError):
+        r.complete("hi", now=T0, call=failing(
+            429, "busy is temporarily rate-limited upstream. Please retry shortly"))
+    assert "busy" in r.demoted
+    assert ledger.available("openrouter", T0)[0], "the account keeps its budget"
+
+
+def test_a_403_takes_the_model_out_for_the_session(ledger):
+    """Measured: both thinkingmachines free models answer 403 "only available
+    on agentic harnesses", which is a property of the model, not the budget."""
+    r = FreeFirstRouter(ledger=ledger, models=[ModelSpec("gated", "openrouter")])
+    with pytest.raises(RouterError):
+        r.complete("hi", now=T0, call=failing(
+            403, "gated is only available on agentic harnesses."))
+    assert ledger.available("openrouter", T0)[0]
+    assert not r.candidates(T0 + dt.timedelta(hours=5))
+    assert r.candidates(T0 + dt.timedelta(hours=7))
+
+
+def test_the_rotation_stops_at_its_deadline(ledger):
+    """One free model took 167 seconds inside a 60-second loop, so a
+    per-request timeout is not a bound on the stage."""
+    calls = []
+
+    def slow(model, prompt):
+        calls.append(model.model_id)
+        time.sleep(0.05)
+        return (500, "overloaded", 0, 0)
+
+    r = FreeFirstRouter(ledger=ledger)
+    with pytest.raises(RouterError, match="deadline"):
+        r.complete("hi", now=T0, call=slow, deadline_s=0.06)
+    assert len(calls) < len(DEFAULT_MODELS)
+
+
+def test_the_remaining_budget_is_handed_to_the_call(ledger):
+    """A deadline that only decides whether to *start* an attempt is not a bound.
+
+    Measured live: a 15-second stage ran 22.8 seconds because the last attempt
+    began at 14.9s and carried its own 10s timeout.
+    """
+    seen = []
+
+    def timed(model, prompt, timeout_s=None):
+        seen.append(timeout_s)
+        return (500, "overloaded", 0, 0)
+
+    r = FreeFirstRouter(ledger=ledger)
+    with pytest.raises(RouterError):
+        r.complete("hi", now=T0, call=timed, deadline_s=5.0)
+    assert seen and all(t is not None and t <= 5.0 for t in seen)
+    assert seen == sorted(seen, reverse=True), "the budget only shrinks"
+
+
+def test_a_two_argument_call_still_works(ledger):
+    """Test doubles take two arguments and are not made to grow a parameter."""
+    r = FreeFirstRouter(ledger=ledger)
+    assert r.complete("hi", now=T0, call=ok_call, deadline_s=5.0).content
+
+
+def test_a_proven_model_is_tried_before_an_untried_one(ledger):
+    """A source that answers is not a source that is usable: order by measured
+    quality, never by position in a list."""
+    models = [ModelSpec("first", "openrouter"), ModelSpec("second", "openrouter")]
+    r = FreeFirstRouter(ledger=ledger, models=models)
+    r.health("second").record(True, 1.5)
+    r.health("first").record(False, 0.1)
+    assert [m.model_id for m in r.candidates(T0)] == ["second", "first"]
+
+
+def test_the_faster_of_two_proven_models_goes_first(ledger):
+    models = [ModelSpec("slow", "openrouter"), ModelSpec("quick", "openrouter")]
+    r = FreeFirstRouter(ledger=ledger, models=models)
+    r.health("slow").record(True, 60.0)
+    r.health("quick").record(True, 2.0)
+    assert [m.model_id for m in r.candidates(T0)] == ["quick", "slow"]

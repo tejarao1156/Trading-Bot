@@ -129,6 +129,12 @@ class DashboardState:
     regime: object | None = None
     regime_reader: object | None = None
     chain_router: object | None = None
+    agents: object | None = None
+    """The model layer, held here because the proposer reads its state from here
+    like everything else it needs. ``None`` whenever the layer is off or has no
+    key, which is a supported configuration: the deterministic path is the floor
+    and does not need a model. Nothing in the API writes to it."""
+
     last_heartbeat: dt.datetime | None = None
     router_status: dict = field(default_factory=dict)
     restarts: list = field(default_factory=list)

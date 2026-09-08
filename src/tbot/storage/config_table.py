@@ -97,6 +97,14 @@ BOUNDS: dict[str, tuple[float, float]] = {
     "max_underlying_staleness_s": (5, 3_600),
     "cycle_seconds": (5, 3_600),
     "expiry_close_before_end_min": (1.0, 240.0),
+    # The model layer, bounded because the loop has to fit around it. A row
+    # setting the timeout to 600 would be obeyed silently and would stop the
+    # bot: measured 2026-09-08, one free model answered in 167 seconds inside a
+    # 60-second cycle. The upper bounds are below the cycle, not opinions.
+    "llm_timeout_s": (1, 30),
+    "llm_cycle_budget_s": (1.0, 45.0),
+    "llm_daily_call_cap": (0, 1_000),
+    "llm_spend_ceiling_usd": (0.0, 50.0),
 }
 """Hard ranges no configuration row may leave.
 

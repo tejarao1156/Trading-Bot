@@ -1,13 +1,21 @@
 """OpenRouter client: redaction, JSON extraction, and never raising."""
+import time
+
 import httpx
 import pytest
 import respx
 
-from tbot.llm.client import OpenRouterClient, extract_json, redact
+from tbot.llm.client import (
+    OpenRouterClient,
+    extract_json,
+    leaks_account_state,
+    redact,
+)
 from tbot.llm.router import ModelSpec
 
 ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
-FREE = ModelSpec("z-ai/glm-5.2:free", "openrouter", supports_json=True)
+FREE = ModelSpec("inclusionai/ling-3.0-flash-fin:free", "openrouter",
+                 supports_json=True)
 PAID = ModelSpec("deepseek/deepseek-v4-flash", "openrouter", free=False,
                  supports_json=True, cost_per_million_input=0.087)
 
@@ -54,6 +62,81 @@ def test_the_prompt_is_redacted_before_sending(client):
     sent = route.calls[0].request.content.decode()
     assert "sk-abcdef" not in sent
     assert "REDACTED" in sent
+
+
+def test_a_configured_credential_is_scrubbed_whatever_its_shape():
+    """An Alpaca secret and a Supabase key have no recognisable pattern, so the
+    guarantee only holds for them if the configured value itself is scrubbed."""
+    secret = "9xQv-notapattern-4471"
+    out = redact(f"context {secret} more", secrets=(secret,))
+    assert secret not in out and "REDACTED" in out
+
+
+def test_a_short_string_is_not_treated_as_a_secret():
+    """An empty or tiny configured value would otherwise redact the whole prompt."""
+    assert redact("Tesla up 3%", secrets=("", "a", "up")) == "Tesla up 3%"
+
+
+# ------------------------------------------------------- account-state leak
+@pytest.mark.parametrize("text", [
+    "account value $4,812.50",
+    "buying power 1200",
+    "net liquidation 5000",
+    "portfolio value $5,000",
+    "cash: 4812.50",
+    "open positions: 3",
+    "qty=2",
+    "limit_price: 3.15",
+    "day pnl -84.20",
+    "TSLA260918C00360000",
+])
+def test_account_state_is_detected(text):
+    """No position, size or account figure may leave. Every prompt is public."""
+    assert leaks_account_state(text)
+
+
+@pytest.mark.parametrize("headline", [
+    "Tesla's gross margin fell to 16% in the third quarter",
+    "Tesla cuts Model Y price by $2,000 in China",
+    "Tesla's cash pile grew to $37 billion",
+    "Tesla shares: 3% lower after the delivery report",
+    "Tesla to expand its position in energy storage",
+    "Tesla recalls 12,000 Model Y vehicles over a seat-belt defect",
+])
+def test_ordinary_headlines_are_not_mistaken_for_account_state(headline):
+    """A broad money filter would veto the news this layer exists to read.
+
+    Every one of these is material and every one puts a money word next to a
+    number. A guard that refuses them disables the thing it protects.
+    """
+    assert not leaks_account_state(headline)
+
+
+def test_the_real_prompts_do_not_trip_the_guard():
+    """Otherwise the layer would refuse every call it ever made."""
+    from tbot.agents.panel import PANEL_PROMPT, TRIAGE_PROMPT
+
+    triage = TRIAGE_PROMPT.format(
+        headlines="- Tesla recalls 12,000 Model Y vehicles over a seat-belt defect",
+        event_class="recall", sources="sec_edgar, nhtsa", confidence=0.82)
+    panel = PANEL_PROMPT.format(
+        headlines="- Tesla recalls 12,000 Model Y vehicles",
+        direction="down", conviction="high", rationale="a safety recall",
+        gex="short gamma", spot=356.12, iv=0.54)
+    assert not leaks_account_state(triage)
+    assert not leaks_account_state(panel)
+
+
+@respx.mock
+def test_a_prompt_carrying_account_state_is_never_sent(client):
+    """Refused, not redacted: a redacted balance still discloses there was one."""
+    route = respx.post(ENDPOINT).mock(
+        return_value=httpx.Response(200, json=ok_body()))
+    status, content, pt, ct = client.call(FREE, "buying power 1200; is TSLA up?")
+    assert route.call_count == 0, "nothing left the process"
+    assert status == 0 and "refused" in content
+    assert (pt, ct) == (0, 0)
+    assert client.refusals == ["buying power"]
 
 
 # ---------------------------------------------------------------- requests
@@ -126,6 +209,92 @@ def test_an_unparseable_body_does_not_raise(client):
     respx.post(ENDPOINT).mock(return_value=httpx.Response(200, text="not json"))
     status, _, _, _ = client.call(FREE, "hello")
     assert status == 0
+
+
+@respx.mock
+def test_a_null_content_comes_back_as_empty_not_a_crash(client):
+    """Measured 2026-09-08: a reasoning model spent the whole completion budget
+    thinking and returned ``"content": null`` with ``finish_reason: "length"``.
+    The old code indexed straight into it."""
+    respx.post(ENDPOINT).mock(return_value=httpx.Response(200, json={
+        "choices": [{"finish_reason": "length",
+                     "message": {"role": "assistant", "content": None,
+                                 "reasoning": "thinking out loud..."}}],
+        "usage": {"prompt_tokens": 241, "completion_tokens": 800}}))
+    status, content, pt, ct = client.call(FREE, "hello")
+    assert (status, content) == (200, "")
+    assert (pt, ct) == (241, 800), "the wasted budget is still booked"
+
+
+@respx.mock
+def test_the_upstream_reason_survives_into_the_message(client):
+    """The words that tell an account 429 from an upstream one live in
+    ``metadata.raw``; ``message`` reads "Provider returned error" for both."""
+    respx.post(ENDPOINT).mock(return_value=httpx.Response(200, json={"error": {
+        "code": 429, "message": "Provider returned error",
+        "metadata": {"raw": "gemma is temporarily rate-limited upstream",
+                     "limit_source": "upstream_provider_shared_pool"}}}))
+    status, content, _, _ = client.call(FREE, "hello")
+    assert status == 429
+    assert "upstream" in content
+
+
+def test_the_completion_budget_leaves_room_for_hidden_reasoning(client):
+    """300 tokens bought zero content from two free models: the reasoning ate
+    the whole budget and the API bills it as completion."""
+    assert client.max_tokens >= 800
+
+
+@respx.mock
+def test_a_stage_budget_can_only_shorten_a_request(client):
+    route = respx.post(ENDPOINT).mock(return_value=httpx.Response(200, json=ok_body()))
+    client.call(FREE, "hello", timeout_s=2.0)
+    client.call(FREE, "hello", timeout_s=600.0)
+    assert route.calls[0].request.extensions["timeout"]["read"] == 2.0
+    assert route.calls[1].request.extensions["timeout"]["read"] == client.timeout_s
+
+
+@respx.mock
+def test_no_budget_left_means_no_request(client):
+    route = respx.post(ENDPOINT).mock(return_value=httpx.Response(200, json=ok_body()))
+    status, content, _, _ = client.call(FREE, "hello", timeout_s=0.0)
+    assert route.call_count == 0
+    assert status == 0 and "no time left" in content
+
+
+@respx.mock
+def test_a_padded_wait_cannot_outlive_the_budget(client):
+    """The failure the wall clock exists for.
+
+    httpx's read timeout restarts on every byte, so a provider that pads the
+    wait with keep-alives is never timed out by it. Measured on the wired path:
+    a request with a 10-second read timeout ran 92 seconds and a stage with a
+    15-second budget ran 103. This simulates the padding with a slow handler and
+    asserts the caller gets its answer back on time regardless.
+    """
+    def never_finishes(request):
+        time.sleep(5.0)
+        return httpx.Response(200, json=ok_body())
+
+    respx.post(ENDPOINT).mock(side_effect=never_finishes)
+    started = time.monotonic()
+    status, content, _, _ = client.call(FREE, "hello", timeout_s=0.4)
+    elapsed = time.monotonic() - started
+    assert elapsed < 2.0, f"waited {elapsed:.1f}s on a 0.4s budget"
+    assert status == 0 and "stage deadline" in content
+
+
+def test_the_router_can_see_the_budget_parameter(client):
+    """The router inspects for it, so the name is part of the contract."""
+    import inspect
+
+    assert "timeout_s" in inspect.signature(client.as_callable()).parameters
+
+
+def test_the_timeout_fits_inside_a_cycle(client):
+    """The four models that answered usefully took 1.9-6.7s; the two that
+    answered outside that took 60s and 167s, inside a 60-second loop."""
+    assert client.timeout_s <= 12.0
 
 
 # ----------------------------------------------------------- json handling

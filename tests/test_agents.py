@@ -1,8 +1,13 @@
 """The agent layer: the model/code boundary, the REVIEW sentinel, and degradation."""
+import ast
+import dataclasses
 import datetime as dt
+import pathlib
+import time
 
 import pytest
 
+from tbot.agents import schemas
 from tbot.agents.panel import (
     DIRECTIONAL_PRIOR,
     AgentPanel,
@@ -11,8 +16,6 @@ from tbot.agents.panel import (
 from tbot.agents.schemas import (
     Conviction,
     Direction,
-    NewsView,
-    PanelView,
     parse_news_view,
     parse_panel_view,
 )
@@ -52,13 +55,79 @@ def responder(payloads):
 
 
 # ------------------------------------------------------- the model boundary
+def _schema_dataclasses():
+    """Every dataclass the schema module exposes, found rather than listed.
+
+    The previous version of this test named ``NewsView`` and ``PanelView``, so a
+    third schema with a ``strike`` field on it would have been added, tested,
+    merged and never noticed. Enumerating the module closes that: a new schema
+    is covered the moment it exists.
+    """
+    found = [obj for obj in vars(schemas).values()
+             if dataclasses.is_dataclass(obj) and isinstance(obj, type)]
+    assert {c.__name__ for c in found} >= {"NewsView", "PanelView"}
+    return found
+
+
 def test_a_model_cannot_express_a_price_or_a_size():
-    """The most important boundary in the system."""
-    for cls in (NewsView, PanelView):
-        fields = set(cls.__slots__)
-        for forbidden in ("price", "limit", "quantity", "size", "strike",
-                          "contract", "target"):
-            assert not any(forbidden in f for f in fields), f"{cls.__name__}.{forbidden}"
+    """The most important boundary in the system.
+
+    Read through ``dataclasses.fields`` rather than ``__slots__``: slots list
+    only what a class declares itself, so a field inherited from a base class
+    was invisible to the old check.
+    """
+    forbidden = ("price", "limit", "quantity", "qty", "size", "strike",
+                 "contract", "target", "occ", "symbol", "notional", "shares",
+                 "amount", "usd", "dollar", "cost", "premium", "delta",
+                 "expiry", "strikes", "leg", "order")
+    for cls in _schema_dataclasses():
+        names = {f.name for f in dataclasses.fields(cls)}
+        for word in forbidden:
+            offenders = [n for n in names if word in n]
+            assert not offenders, f"{cls.__name__}: {offenders}"
+
+
+def test_no_schema_field_can_hold_a_number_at_all():
+    """The structural form of the rule, and the one a rename cannot evade.
+
+    A field called ``magnitude`` passes every name check and is a price with a
+    different label. So no schema field may be numeric: the only types allowed
+    are the closed enums, free text, and a boolean flag. ``bool`` is admitted
+    explicitly -- it subclasses ``int`` in Python, and a flag is not a quantity.
+    """
+    allowed = {"str", "bool", "Direction", "Conviction"}
+    for cls in _schema_dataclasses():
+        for f in dataclasses.fields(cls):
+            annotation = f.type if isinstance(f.type, str) else f.type.__name__
+            assert annotation in allowed, f"{cls.__name__}.{f.name}: {annotation}"
+
+
+def test_the_parsers_never_coerce_anything_to_a_number():
+    """No number a model emits is ever treated as a measurement.
+
+    Checked in the source rather than by example, because an example only
+    proves the inputs it was given. A single ``float(payload["x"])`` anywhere in
+    this module would turn model text into arithmetic, and a test that calls
+    the parser with two payloads would not see it.
+    """
+    source = pathlib.Path(schemas.__file__).read_text()
+    tree = ast.parse(source)
+    numeric = {"int", "float", "complex", "Decimal", "eval", "literal_eval"}
+    called = {node.func.id for node in ast.walk(tree)
+              if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
+    assert not (called & numeric), sorted(called & numeric)
+
+
+def test_a_numeric_string_from_a_model_stays_a_string():
+    """The behavioural companion: a model answering with a price gets nowhere."""
+    view = parse_news_view({"direction": "up", "conviction": "high",
+                            "event_class": 362.5,
+                            "rationale": {"limit_price": 3.15}})
+    assert isinstance(view.event_class, str)
+    assert isinstance(view.rationale, str)
+    assert not any(isinstance(getattr(view, f.name), (int, float))
+                   and not isinstance(getattr(view, f.name), bool)
+                   for f in dataclasses.fields(view))
 
 
 def test_the_triage_prompt_forbids_prices():
@@ -218,3 +287,69 @@ def test_json_embedded_in_prose_is_still_accepted(router):
         'Sure!\n{"direction":"down","conviction":"medium"}\nHope that helps.']))
     result = panel.evaluate(cluster(), T0)
     assert result.view.direction is Direction.DOWN
+
+
+def test_a_fenced_json_block_is_accepted(router):
+    """Measured 2026-09-08: three of the four free models that answered wrapped
+    the object in a ```json fence."""
+    panel = AgentPanel(router=router, call=responder([
+        '```json\n{"direction": "down", "conviction": "medium", '
+        '"event_class": "recall", "rationale": "a safety defect"}\n```']))
+    result = panel.evaluate(cluster(), T0)
+    assert result.view.direction is Direction.DOWN
+    assert result.view.conviction is Conviction.MEDIUM
+
+
+# ----------------------------------------------------------- the wall clock
+def test_the_stage_stops_at_its_budget(router):
+    """The trading loop never waits on a model. One free model took 167s."""
+    def slow(model, prompt):
+        time.sleep(0.05)
+        return (500, "overloaded", 0, 0)
+
+    panel = AgentPanel(router=router, call=slow, budget_s=0.06)
+    started = time.monotonic()
+    result = panel.evaluate(cluster(), T0)
+    assert time.monotonic() - started < 1.0
+    assert result.degraded
+    assert result.view.direction is Direction.DOWN, "the deterministic view stands"
+
+
+def test_an_exhausted_budget_spends_no_call(router):
+    calls = []
+
+    def counted(model, prompt):
+        calls.append(model.model_id)
+        return (200, '{"direction":"down","conviction":"medium"}', 10, 5)
+
+    panel = AgentPanel(router=router, call=counted, budget_s=0.0)
+    result = panel.evaluate(cluster(), T0)
+    assert calls == []
+    assert result.degraded
+
+
+# ----------------------------------------------------------- prompt hygiene
+def test_a_prompt_carrying_account_state_never_reaches_the_router(router):
+    """Every prompt is public. The check runs before the router because the
+    router books a request against the daily quota whether or not it succeeds."""
+    calls = []
+
+    def counted(model, prompt):
+        calls.append(prompt)
+        return (200, '{"direction":"up","conviction":"high"}', 10, 5)
+
+    panel = AgentPanel(router=router, call=counted)
+    leaky = cluster(title="buying power 1200 and a recall")
+    result = panel.evaluate(leaky, T0)
+    assert calls == [], "nothing left the process"
+    assert panel.refusals == 1
+    assert result.degraded
+    assert router.ledger.usage("openrouter", T0)[0] == 0, "no quota was spent"
+
+
+def test_the_status_is_readable_and_holds_no_control(router):
+    panel = AgentPanel(router=router, call=responder([]))
+    status = panel.status(T0)
+    assert status["enabled"] is True
+    assert status["router"]["paid_enabled"] is False
+    assert not any(callable(v) for v in status.values())

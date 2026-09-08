@@ -196,7 +196,18 @@ DEFAULTS: dict[str, Any] = {
     "llm_enabled": True,
     "llm_daily_call_cap": 45,
     "llm_spend_ceiling_usd": 5.0,
-    "llm_timeout_s": 25,
+    # Ten seconds, measured rather than chosen. Against OpenRouter's whole free
+    # roster on 2026-09-08, the four models that returned a usable verdict
+    # answered in 1.9s, 3.5s, 5.6s and 6.7s. The two that answered outside that
+    # window took 60s and 167s -- inside a loop with a 60-second budget and a
+    # 30-second cycle deadline, so waiting longer does not buy an answer, it
+    # buys a missed cycle. The previous 25 could put four attempts at 100s
+    # inside that 60s loop.
+    "llm_timeout_s": 10,
+    # The wall clock for all model work in one cycle, across every attempt. A
+    # per-request timeout bounds one request; this bounds the stage, which is
+    # the thing the trading loop actually has to fit inside.
+    "llm_cycle_budget_s": 15.0,
 }
 
 # Environment variable -> config key. Adding a row is the only step needed to
