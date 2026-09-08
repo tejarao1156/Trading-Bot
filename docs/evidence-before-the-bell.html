@@ -592,6 +592,68 @@
 </section>
 
 <section class="col">
+  <div class="kicker">The finding that mattered most</div>
+  <h2>It could not have traded at all</h2>
+  <p class="lede">Found by driving a full cycle with the clock inside the session, not by
+  reading code. Four blockers in series, each of which looked like discipline and was
+  prevention.</p>
+
+  <div class="find kill">
+    <span class="tag">The one nobody would guess</span>
+    <h4>A compliance decision was silently disabling trading</h4>
+    <p><em class="term">yahoo_chain</em> is marked a <strong>critical</strong> source and is
+    deliberately switched off, because Yahoo publishes a blanket
+    <em class="term">User-agent: * / Disallow: /</em>. The live registry showed it dead with five
+    consecutive failures. A dead critical source holds the capability ladder at L2_DEFENSIVE,
+    and <em class="term">L2.may_open</em> is <strong>False</strong>.</p>
+    <p>So the ladder was working exactly as designed on an input that was wrong. A source we
+    chose not to use is not evidence that the system is degraded &mdash; its absence is a
+    decision, not a failure, and a health signal must only carry things that could have gone
+    otherwise. Nothing else built overnight would have mattered.</p>
+  </div>
+
+  <div class="find kill">
+    <span class="tag">Same shape, different mechanism</span>
+    <h4>A rate-limited skip counted as a failure</h4>
+    <p><em class="term">FetchResult.not_due</em> exists precisely to prevent this and says so in
+    its own docstring: "nothing was asked, so the source has neither answered nor failed". The
+    chain path ignored it, so a perfectly healthy Cboe accumulated a failure history it never
+    earned, and the same dead-critical-source mechanism pinned the ladder again.</p>
+  </div>
+
+  <div class="find gate">
+    <span class="tag">My own errors, found by testing</span>
+    <h4>Two limits that contradicted each other</h4>
+    <p>Raising the per-contract cap to $800 while the daily budget stayed at $500 means no trade
+    at the cap can ever be placed &mdash; the first contract exhausts a budget it was individually
+    allowed to exceed. It rejected 14 of 27 candidates.</p>
+    <p>And the earnings gate was extended to delivery numbers, which is a mechanism analogy
+    rather than a measurement &mdash; analogies do not earn t&nbsp;=&nbsp;19.55. It cut the tradeable
+    expiry window from 45 days to about three weeks and rejected 11 of 13 remaining candidates.</p>
+  </div>
+
+  <h3>Verified end to end, on the live chain</h3>
+  <div class="scroll">
+    <table>
+      <caption>A full cycle at 10:45 ET with real contracts and real prices, dry-run off.
+      The pessimistic simulator rested every order whose limit did not reach the market.</caption>
+      <thead><tr><th>Stage</th><th>Result</th></tr></thead>
+      <tbody>
+        <tr><td>Candidates &rarr; orders</td><td>38 &rarr; 12</td></tr>
+        <tr><td>Filled</td><td>3 &mdash; at $1.27, $1.94, $7.05</td></tr>
+        <tr><td>Rested (limit unmet)</td><td>9</td></tr>
+        <tr><td>Cash</td><td>$5,000.00 &rarr; $3,973.89</td></tr>
+        <tr><td>Next cycle</td><td>R15 rejects all 38 &mdash; three positions open, cap is three</td></tr>
+        <tr><td>Beliefs recorded</td><td>3</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>A regression test now asks the question directly &mdash; can this system still open a
+  position at all &mdash; rather than one test per cause. Four defects in series produced no
+  exception, no error log and no failing test between them.</p>
+</section>
+
+<section class="col">
   <div class="kicker">Shipped after this page was first written</div>
   <h2>Seven controls that existed only on paper</h2>
   <p class="lede">Each had a config key, a docstring, or a function signature, and no caller.
