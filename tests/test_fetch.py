@@ -4,11 +4,13 @@ All offline. Network calls are mocked, so the suite runs anywhere and cannot be
 made flaky by a third party.
 """
 import datetime as dt
+import logging
 
 import httpx
 import pytest
 import respx
 
+from tbot.data.chain import parse_cboe
 from tbot.data.fetch import DEFAULT_USER_AGENT, SEC_USER_AGENT, Fetcher
 from tbot.data.sources import (
     CHAIN_SOURCES,
@@ -38,6 +40,19 @@ ATOM = b"""<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom">
 <link href="https://sec.gov/x"/><id>urn:x</id></entry></feed>"""
 
 TWITS = b'{"messages":[{"id":1,"created_at":"2026-09-03T13:50:00Z","body":"$TSLA looks strong"}]}'
+
+# One Nasdaq option-chain row, shaped exactly like the live response: the whole
+# book sits under data.table.rows, the underlying price is only in the prose of
+# ``lastTrade``, and there is no top-level ``timestamp`` at all. The Cboe file
+# has the opposite shape, which is why one parser cannot read the other.
+NASDAQ_CHAIN = (
+    b'{"data":{"symbol":"TSLA",'
+    b'"lastTrade":"TSLA $356.29 -1.11 (-0.31%) AS OF Sep 3, 2026 4:00 PM ET",'
+    b'"table":{"rows":[{"strike":"350.00","expiryDate":"Sep 11",'
+    b'"c_Bid":"12.10","c_Ask":"12.40","c_Last":"12.25","c_Volume":"1,204",'
+    b'"c_Openinterest":"3,880","p_Bid":"5.60","p_Ask":"5.85","p_Last":"5.70",'
+    b'"p_Volume":"--","p_Openinterest":"2,140"}]}},"status":{"rCode":200}}'
+)
 
 
 @pytest.fixture()
@@ -218,14 +233,18 @@ def test_cboe_is_polled_at_most_once_a_minute():
     assert spec.min_interval_s >= 60.0
 
 
+# The fixture is a Cboe capture, so the spec is chosen by name. Indexing into
+# CHAIN_SOURCES picked yahoo_chain and only passed because fetch_chain called
+# parse_cboe on whatever it was given, which is the defect below.
+CBOE = next(s for s in CHAIN_SOURCES if s.name == "cboe_delayed")
+NASDAQ = next(s for s in CHAIN_SOURCES if s.name == "nasdaq_chain")
+
+
 @respx.mock
 def test_chain_fetch_parses_a_real_payload(registry, chain_bytes):
-    import dataclasses
-
-    spec = dataclasses.replace(CHAIN_SOURCES[0], enabled=True)
-    respx.get(spec.url).mock(return_value=httpx.Response(200, content=chain_bytes))
+    respx.get(CBOE.url).mock(return_value=httpx.Response(200, content=chain_bytes))
     f = Fetcher(registry=registry, max_retries=0)
-    snap = fetch_chain(f, spec, asof=dt.date(2026, 9, 3), now=T0)
+    snap = fetch_chain(f, CBOE, asof=dt.date(2026, 9, 3), now=T0)
     f.close()
     assert snap is not None
     assert len(snap.quotes) == 4720
@@ -234,13 +253,76 @@ def test_chain_fetch_parses_a_real_payload(registry, chain_bytes):
 
 @respx.mock
 def test_chain_fetch_returns_none_on_failure(registry):
-    import dataclasses
-
-    spec = dataclasses.replace(CHAIN_SOURCES[0], enabled=True)
-    respx.get(spec.url).mock(return_value=httpx.Response(503))
+    respx.get(CBOE.url).mock(return_value=httpx.Response(503))
     f = Fetcher(registry=registry, max_retries=0)
-    assert fetch_chain(f, spec, now=T0) is None
+    assert fetch_chain(f, CBOE, now=T0) is None
     f.close()
+
+
+def test_the_cboe_parser_cannot_read_a_nasdaq_body():
+    """Why dispatch matters: the two files share no shape at all.
+
+    Cboe keys the snapshot time off a top-level ``timestamp`` and Nasdaq has no
+    such field, so handing one to the other is not a degraded parse, it is a
+    KeyError inside the fetch stage of a cycle.
+    """
+    with pytest.raises(KeyError):
+        parse_cboe(NASDAQ_CHAIN, ingest_ts=T0, asof=dt.date(2026, 9, 3))
+
+
+@respx.mock
+def test_a_nasdaq_spec_is_never_handed_to_the_cboe_parser(registry, caplog):
+    """The mistake: fetch_chain ignored spec.parser and always called parse_cboe.
+
+    ``nasdaq_chain`` carries ``parser="nasdaq_chain"`` as a string that nothing
+    ever dispatched on, and app.py's fallback walks every enabled chain spec in
+    turn. So the first time Cboe failed, Nasdaq's JSON went to the Cboe parser
+    and the cycle got a KeyError instead of a snapshot — from the source that
+    exists precisely so Cboe is not a single point of failure.
+
+    ``parse_nasdaq`` needs a spot price, which fetch_chain has no way to obtain;
+    Nasdaq publishes none with the chain and a guessed one mis-solves every
+    implied volatility in the book. So the honest answer is None with a reason,
+    and the caller falls through to NasdaqChainClient, which does have the spot.
+    """
+    route = respx.get(NASDAQ.url).mock(
+        return_value=httpx.Response(200, content=NASDAQ_CHAIN))
+    f = Fetcher(registry=registry, max_retries=0)
+    with caplog.at_level(logging.WARNING, logger="tbot.data.sources"):
+        snap = fetch_chain(f, NASDAQ, asof=dt.date(2026, 9, 3), now=T0)
+    f.close()
+
+    assert snap is None
+    assert "nasdaq_chain" in caplog.text, "a source that produces nothing must say why"
+    assert len(route.calls) == 0, (
+        "no point spending a request, and a slot in the host's crawl budget, on a "
+        "body this function cannot parse"
+    )
+
+
+@respx.mock
+def test_a_source_that_never_produced_a_snapshot_is_not_marked_healthy(registry):
+    """Health is a snapshot delivered, not a spec skipped.
+
+    Recording a success for a source this function deliberately does not fetch
+    would put a green light on the health panel next to a chain the bot has
+    never once received.
+    """
+    respx.get(NASDAQ.url).mock(return_value=httpx.Response(200, content=NASDAQ_CHAIN))
+    f = Fetcher(registry=registry, max_retries=0)
+    assert fetch_chain(f, NASDAQ, now=T0) is None
+    f.close()
+    assert registry.get("nasdaq_chain").last_success is None
+
+
+def test_every_chain_source_names_its_parser():
+    """``parser=None`` on a chain spec is how the dispatch bug hid.
+
+    A spec that declares nothing looks identical to one whose parser is the
+    default, so the wrong default was invisible.
+    """
+    for spec in CHAIN_SOURCES:
+        assert isinstance(spec.parser, str) and spec.parser, spec.name
 
 
 def test_every_source_declares_a_measured_cadence():
@@ -265,6 +347,25 @@ def test_the_filing_feed_is_marked_sparse():
     sec = next(s for s in NEWS_SOURCES if s.name == "sec_edgar")
     assert sec.sparse
     assert not next(s for s in NEWS_SOURCES if s.name == "yahoo_finance").sparse
+
+
+def test_pr_newswire_keeps_the_bare_url_because_the_redirect_target_is_dead():
+    """The trap: about a third of requests 301 to a URL that always 404s.
+
+    Measured 2026-09-08 over 54 requests from one client, unchanged user agent:
+    36 returned the feed and 18 answered 301 to the same path with a trailing
+    slash. That target was then requested 16 times and returned 404 every time.
+    Cloudflare fronts the host and only some origins redirect, so the split is
+    per-request rather than per-client.
+
+    The obvious repair is to follow the redirect once and adopt the URL it
+    names, which would take a wire that works two thirds of the time and break
+    it completely. The feed itself is healthy: 20 items, all timestamped, newest
+    seven minutes old, p90 inter-item gap 960s against the 1800s declared here.
+    """
+    prn = next(s for s in NEWS_SOURCES if s.name == "pr_newswire")
+    assert prn.enabled, "a wire that answers two requests in three is not a dead feed"
+    assert not prn.url.endswith("/"), "the trailing-slash form 404s, 16 times out of 16"
 
 
 # ------------------------------------------- crawl delays must not stop trading

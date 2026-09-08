@@ -4,8 +4,12 @@ Pattern borrowed from TradingAgents default_config.py:10-69 — a single overrid
 table, coercion driven by the type of the existing default, and a loud failure
 on a malformed value rather than a silent fallback.
 """
+import ast
+import pathlib
+
 import pytest
 
+import tbot
 from tbot.config import DEFAULTS, ConfigError, load_config
 
 
@@ -108,4 +112,112 @@ def test_capital_admits_a_usable_delta_band():
     max_position = cfg["capital"] * cfg["max_position_fraction"]
     assert max_position >= cfg["max_cost_per_contract"], (
         "the position cap must at least allow one contract at the operator's limit"
+    )
+
+
+def test_max_dte_is_overridable_and_not_a_hardcoded_ceiling():
+    """Regression: the key was read but never declared, so it could not move.
+
+    ``app.py`` proposes from ``week_table(..., max_dte=config.get("max_dte", 45))``
+    and the dashboard's candidate table hardcodes 45 of its own. ENV_OVERRIDES is
+    built from the DEFAULTS keys, so with ``max_dte`` missing from the table
+    ``TBOT_MAX_DTE`` mapped to nothing and was dropped in silence: the operator
+    could set it, see no error, and still get 45.
+    """
+    assert "max_dte" in DEFAULTS, "a key app.py reads must be declared here"
+    assert load_config(env={})["max_dte"] == 45
+    assert load_config(env={"TBOT_MAX_DTE": "30"})["max_dte"] == 30
+
+    with pytest.raises(ConfigError):
+        load_config(env={"TBOT_MAX_DTE": "six weeks"})
+
+
+# ------------------------------------------------------- the unread-key ledger
+# Keys that live in DEFAULTS and that nothing outside config.py reads. Every one
+# is a promise not yet kept: the operator sets it, the value is coerced, stored
+# and handed to the system, and no part of the system ever looks at it. Setting
+# it appears to work and changes nothing, which is worse than the key not
+# existing, because a missing key at least fails visibly.
+#
+# They are listed rather than deleted because the work to honour several of them
+# is under way — the fee schedule, the per-contract commission and the daily
+# loss kill switch all have owners — and this list is how that progress is
+# measured. Wiring a key up means deleting its line here; adding a key with no
+# reader fails this test.
+_PENDING_KEYS = frozenset({
+    "day_trade_policy",
+    "expiry_force_close_at",
+    "fee_occ_per_contract",
+    "fee_orf_per_contract",
+    "fee_taf_per_contract_sell",
+    "fee_sec_per_million_sell",
+    "commission_per_contract",
+    "chain_poll_seconds",
+    "news_poll_seconds",
+    "kill_switch_daily_loss_fraction",
+    "supabase_url",
+    "parquet_dir",
+    "source_cboe_enabled",
+    "source_alpaca_enabled",
+    "source_x_syndication_enabled",
+    "source_google_news_enabled",
+    "llm_enabled",
+    "llm_daily_call_cap",
+    "llm_spend_ceiling_usd",
+    "llm_timeout_s",
+})
+
+# ``data_dir`` is named by no module, yet setting TBOT_DATA_DIR really does move
+# the database: load_config turns it into ``sqlite_path``, and app.py opens that.
+# Derivation inside load_config is not counted as a read in general, because a
+# key can be turned into another key without either ever reaching the system —
+# which is exactly how ``parquet_dir`` came to look wired while nothing has ever
+# written a parquet file.
+_LIVE_BY_DERIVATION = frozenset({"data_dir"})
+
+
+def _keys_named_outside_config() -> set[str]:
+    """Every DEFAULTS key that appears as a string constant elsewhere in src.
+
+    Exact string constants read out of the AST, not a grep. A key mentioned
+    inside a longer sentence is not a reader: sources.py tells the operator in
+    prose that ``TBOT_SOURCE_CBOE_ENABLED`` turns Cboe off, and nothing reads it.
+    """
+    src = pathlib.Path(tbot.__file__).parent
+    named: set[str] = set()
+    for path in sorted(src.rglob("*.py")):
+        if path.name == "config.py":
+            continue
+        for node in ast.walk(ast.parse(path.read_text())):
+            if (isinstance(node, ast.Constant) and isinstance(node.value, str)
+                    and node.value in DEFAULTS):
+                named.add(node.value)
+    return named
+
+
+def test_every_config_key_is_either_read_or_listed_as_pending():
+    """A config key that nothing reads is a lie to the operator.
+
+    ``max_dte`` was the reverse mistake, read but not declared. This is the other
+    half of the same audit: declared but not read. Twenty of the forty-seven
+    keys were in that state when this test was written.
+    """
+    named = _keys_named_outside_config()
+    unread = {key for key in DEFAULTS if key not in named} - _LIVE_BY_DERIVATION
+
+    undeclared = unread - _PENDING_KEYS
+    assert not undeclared, (
+        f"{sorted(undeclared)}: in DEFAULTS and read nowhere. Wire the key up, or "
+        f"add it to _PENDING_KEYS with the reason it is not honoured yet."
+    )
+
+    stale = _PENDING_KEYS - set(DEFAULTS)
+    assert not stale, (
+        f"{sorted(stale)}: no longer in DEFAULTS. Delete from _PENDING_KEYS."
+    )
+
+    honoured = (_PENDING_KEYS & set(DEFAULTS)) - unread
+    assert not honoured, (
+        f"{sorted(honoured)}: now read by the system. Delete from _PENDING_KEYS in "
+        f"the same change that wired it up — the list only earns its keep by shrinking."
     )

@@ -71,6 +71,13 @@ DEFAULTS: dict[str, Any] = {
     "single_leg_delta_max": 0.65,
     "spread_width_min": 15.0,
     "spread_width_max": 30.0,
+    # The days-to-expiry ceiling on the candidate universe: the proposer ranks
+    # only contracts expiring within this many days, and the dashboard's
+    # candidate table shows the same window. Declared here because app.py was
+    # already reading it. ENV_OVERRIDES is built from these keys, so while the
+    # key was missing TBOT_MAX_DTE mapped to nothing and was dropped without a
+    # word, which left 45 as a ceiling no operator could move.
+    "max_dte": 45,
     # --- profit target and cost budget (PRD 7.2 R6/R7) ---
     "target_friction_multiple": 10.0,
     # 2.5%, not 1%. Measured: two single legs cost 1.5% of a $2,000 account in
