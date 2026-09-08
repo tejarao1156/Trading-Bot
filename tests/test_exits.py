@@ -6,8 +6,16 @@ out of the money, expiry means zero.
 """
 import datetime as dt
 
-from tbot.market_calendar import ET
-from tbot.risk.exits import ExitReason, ExitRules, should_exit
+import pytest
+
+from tbot.market_calendar import ET, session_for
+from tbot.risk.exits import (
+    SESSION_HOURS,
+    ExitReason,
+    ExitRules,
+    should_exit,
+    trading_hours_between,
+)
 
 # Mid-session on a normal trading Friday, well clear of the close.
 NOW = dt.datetime(2026, 9, 4, 11, 0, tzinfo=ET)
@@ -56,14 +64,27 @@ def test_decay_closes_a_position_before_price_does():
 
     Not one affordable contract decays slower than 9% a day; the median at 1-7
     days is 27%. A position can be flat on price and still be losing.
+
+    The inputs used to be theta=-0.35 held for eight *calendar* hours, which
+    only cleared the old budget because eight hours before 11:00 is 03:00 and
+    the arithmetic read that as 8/6.5 = 1.23 sessions of decay. The real figure
+    is 1.5 trading hours. This now uses the fastest bucket the repo has
+    measured, the 0DTE median of 94% a day, which on a $1.20 premium is $1.128.
     """
-    d = decide(theta=-0.35, opened_at=NOW - dt.timedelta(hours=8), mark=1.15)
+    d = decide(theta=-1.128, opened_at=dt.datetime(2026, 9, 4, 9, 30, tzinfo=ET),
+               mark=1.15)
     assert d.reason is ExitReason.THETA
     assert "decay has taken" in d.detail
 
 
 def test_the_hard_time_limit_closes_a_position_that_is_going_nowhere():
-    d = decide(opened_at=NOW - dt.timedelta(hours=3))
+    """Three trading hours, both stamps inside the same session.
+
+    The stamps used to be 08:00 to 11:00, which is three hours on a wall clock
+    and 1.5 in a session that does not open until 09:30.
+    """
+    d = decide(now=dt.datetime(2026, 9, 4, 13, 0, tzinfo=ET),
+               opened_at=dt.datetime(2026, 9, 4, 10, 0, tzinfo=ET))
     assert d.reason is ExitReason.TIME
 
 
@@ -116,3 +137,209 @@ def test_expiry_outranks_a_profitable_target():
 def test_the_stop_outranks_the_clock():
     d = decide(mark=0.50, opened_at=NOW - dt.timedelta(hours=5), theta=-0.9)
     assert d.reason is ExitReason.STOP
+
+
+# ------------------------------------------------- a guard that cannot fire
+def test_theta_budget_was_unreachable_within_the_hold_window():
+    """The budget was 0.35 and nothing could ever spend it.
+
+    Decay is charged as a fraction of one day's theta: the hold is capped at
+    ``max_hold_hours`` against a 6.5-hour session, so the most any position can
+    spend is 2.0/6.5 = 30.77% of a day's decay. Reaching 0.35 needed a rate of
+    0.35 * 6.5 / 2.0 = 113.75% a day. The fastest bucket ever measured here is
+    the 0DTE median at 94%, which tops out at 0.94 * 0.3077 = 28.9%. THETA had
+    never fired and could not.
+    """
+    r = ExitRules()
+    fastest_measured_daily_decay = 0.94
+    most_that_can_ever_be_spent = fastest_measured_daily_decay * (
+        r.max_hold_hours / SESSION_HOURS)
+    assert most_that_can_ever_be_spent == pytest.approx(0.2892, abs=1e-4)
+    assert r.theta_budget < most_that_can_ever_be_spent, (
+        "theta_budget must be reachable inside max_hold_hours at a decay rate "
+        "this universe has actually shown"
+    )
+
+
+def test_the_affordable_universe_can_actually_spend_the_budget(snapshot):
+    """The same question asked of the captured chain instead of the arithmetic.
+
+    The derivation and the capture disagree on the worst rate — 94% a day
+    against 118.8% — so the guard is settled empirically. Of the 918 affordable
+    contracts in the 2026-09-03 Cboe capture that publish a theta, exactly one
+    could have cleared the old 0.35 budget inside the two-hour window, and only
+    in its last seconds. 64 can clear 0.20.
+    """
+    r = ExitRules()
+    share_of_a_session = r.max_hold_hours / SESSION_HOURS
+    rates = [abs(q.theta) / q.mid for q in snapshot.quotes
+             if q.mid and q.theta is not None and q.mid * 100 <= 150]
+    assert len(rates) == 918
+    assert sum(1 for x in rates if x * share_of_a_session >= 0.35) == 1
+    assert sum(1 for x in rates if x * share_of_a_session >= r.theta_budget) == 64
+
+
+def test_theta_fires_on_the_fastest_measured_bucket_inside_the_window():
+    """0DTE at the measured 94% a day reaches the budget at 1.38 trading hours.
+
+    0.20 * 6.5 / 0.94 = 1.383 hours, 37 minutes inside the two-hour clock, so
+    the guard cuts the position short rather than being pre-empted by TIME.
+    """
+    entry = 1.20
+    theta = -0.94 * entry                    # the 0DTE median, in dollars a day
+    opened = dt.datetime(2026, 9, 4, 9, 30, tzinfo=ET)
+    at_1h = should_exit(now=opened + dt.timedelta(hours=1), entry_price=entry,
+                        mark=entry, opened_at=opened, expiry=EXPIRY, theta=theta)
+    assert at_1h.reason is ExitReason.HOLD   # 0.94 * 1/6.5 = 14.5%, under budget
+
+    later = opened + dt.timedelta(hours=1, minutes=30)
+    at_1h30 = should_exit(now=later, entry_price=entry, mark=entry,
+                          opened_at=opened, expiry=EXPIRY, theta=theta)
+    assert at_1h30.reason is ExitReason.THETA
+    assert trading_hours_between(opened, later) < ExitRules().max_hold_hours
+
+
+# --------------------------------------------- held time is not a wall clock
+def test_held_time_was_wall_clock_divided_by_a_session():
+    """15:00 Monday to 10:00 Tuesday is 1.5 trading hours, not 19 calendar ones.
+
+    One hour to Monday's close plus half an hour from Tuesday's open. The old
+    code took the 19-hour difference and divided it by 6.5, charging the
+    position 2.9 sessions of decay and putting it 9.5x past a two-hour clock it
+    had barely started.
+    """
+    opened = dt.datetime(2026, 9, 14, 15, 0, tzinfo=ET)     # Monday
+    now = dt.datetime(2026, 9, 15, 10, 0, tzinfo=ET)        # Tuesday
+    assert (now - opened).total_seconds() / 3600.0 == 19.0
+    assert trading_hours_between(opened, now) == pytest.approx(1.5)
+
+    d = should_exit(now=now, entry_price=1.20, mark=1.20, opened_at=opened,
+                    expiry=dt.date(2026, 9, 18), theta=None)
+    assert d.reason is ExitReason.HOLD
+    assert "1.5 trading hours" in d.detail
+
+
+def test_a_weekend_contributes_no_trading_hours():
+    opened = dt.datetime(2026, 9, 11, 15, 0, tzinfo=ET)     # Friday
+    now = dt.datetime(2026, 9, 14, 10, 0, tzinfo=ET)        # Monday
+    assert (now - opened).total_seconds() / 3600.0 == 67.0
+    assert trading_hours_between(opened, now) == pytest.approx(1.5)
+
+
+def test_a_holiday_contributes_no_trading_hours():
+    """Labor Day 2026 falls on 7 September, and the calendar is what says so."""
+    assert session_for(dt.date(2026, 9, 7)) is None
+    opened = dt.datetime(2026, 9, 4, 15, 0, tzinfo=ET)      # Friday
+    now = dt.datetime(2026, 9, 8, 10, 0, tzinfo=ET)         # Tuesday
+    assert (now - opened).total_seconds() / 3600.0 == 91.0
+    assert trading_hours_between(opened, now) == pytest.approx(1.5)
+
+
+def test_an_early_close_is_not_a_full_session():
+    """2026 has exactly two 13:00 closes; a nominal 6.5 hours would overcount."""
+    early = [d for d in (dt.date(2026, 11, 27), dt.date(2026, 12, 24))
+             if (s := session_for(d)) is not None and s.is_early_close]
+    assert len(early) == 2
+    day = early[0]
+    opened = dt.datetime(day.year, day.month, day.day, 12, 0, tzinfo=ET)
+    now = dt.datetime(day.year, day.month, day.day, 15, 0, tzinfo=ET)
+    assert trading_hours_between(opened, now) == pytest.approx(1.0)
+
+
+def test_time_never_runs_backwards():
+    now = dt.datetime(2026, 9, 4, 11, 0, tzinfo=ET)
+    assert trading_hours_between(now, now) == 0.0
+    assert trading_hours_between(now + dt.timedelta(hours=1), now) == 0.0
+
+
+def test_a_naive_timestamp_is_an_error_not_a_guess():
+    """Guessing a zone is how sessions end up an hour wrong."""
+    with pytest.raises(ValueError):
+        trading_hours_between(dt.datetime(2026, 9, 4, 10, 0), NOW)
+
+
+# ------------------------------------------------------------- the DTE floor
+def test_min_dte_to_hold_was_declared_and_never_read():
+    """The field existed, had a docstring, and changed nothing.
+
+    Raising the floor to three days must make a contract with two days left
+    close for EXPIRY at the session cutoff instead of riding the generic
+    session-end flatten. Under the default floor of one day the same contract
+    is only flattened for SESSION_END, which is the distinction the field
+    exists to draw.
+    """
+    late = dt.datetime(2026, 9, 4, 15, 45, tzinfo=ET)
+    common = dict(now=late, entry_price=1.20, mark=1.25, opened_at=late,
+                  expiry=dt.date(2026, 9, 6), theta=None)
+
+    assert should_exit(**common).reason is ExitReason.SESSION_END
+    strict = should_exit(**common, rules=ExitRules(min_dte_to_hold=3))
+    assert strict.reason is ExitReason.EXPIRY
+    assert strict.urgency == "immediate"
+    assert "3d floor" in strict.detail
+
+
+def test_the_dte_floor_does_not_churn_a_position_mid_session():
+    """The floor is a carry policy, not a reason to sell what was just bought.
+
+    Round-trip friction is $15-46, so a rule that closed a fresh position the
+    moment it could no longer complete a full two-hour hold before the bell
+    would pay that twice for nothing. R11 already refuses to open a 0DTE after
+    15:00 ET, so the carry decision belongs at the cutoff and nowhere earlier.
+    """
+    mid = dt.datetime(2026, 9, 4, 14, 0, tzinfo=ET)
+    d = should_exit(now=mid, entry_price=1.20, mark=1.20, opened_at=mid,
+                    expiry=dt.date(2026, 9, 4), theta=None,
+                    rules=ExitRules(min_dte_to_hold=5))
+    assert d.reason is ExitReason.HOLD
+
+
+# ---------------------------------------------------------- every guard fires
+def test_every_exit_reason_can_actually_fire():
+    """A guard that cannot fire is not a guard.
+
+    THETA was provably unreachable for the life of this module and nothing
+    noticed, because a guard that never fires looks exactly like a guard whose
+    condition never arose.
+    """
+    late = dt.datetime(2026, 9, 4, 15, 45, tzinfo=ET)
+    open_bell = dt.datetime(2026, 9, 4, 9, 30, tzinfo=ET)
+    cases = {
+        ExitReason.UNPRICEABLE: decide(mark=None),
+        ExitReason.EXPIRY: decide(expiry=dt.date(2026, 9, 3)),
+        ExitReason.SESSION_END: should_exit(
+            now=late, entry_price=1.20, mark=1.20, opened_at=late,
+            expiry=EXPIRY, theta=None),
+        ExitReason.TARGET: decide(mark=1.80),
+        ExitReason.STOP: decide(mark=0.60),
+        ExitReason.THETA: should_exit(
+            now=dt.datetime(2026, 9, 4, 11, 0, tzinfo=ET), entry_price=1.20,
+            mark=1.20, opened_at=open_bell, expiry=EXPIRY, theta=-1.128),
+        ExitReason.TIME: should_exit(
+            now=dt.datetime(2026, 9, 4, 13, 0, tzinfo=ET), entry_price=1.20,
+            mark=1.20, opened_at=open_bell, expiry=EXPIRY, theta=-0.01),
+        ExitReason.HOLD: decide(),
+    }
+    assert set(cases) == set(ExitReason), "a reason with no worked example"
+    for reason, decision in cases.items():
+        assert decision.reason is reason, (
+            f"{reason} did not fire on an input built to trigger it; "
+            f"got {decision.reason}: {decision.detail}"
+        )
+
+
+@pytest.mark.xfail(strict=True, reason=(
+    "UNPRICEABLE is unreachable through the engine. An open position with no "
+    "mark drives CapabilityLadder to L1_FROZEN, whose may_close is False, and "
+    "engine._run_exits is gated on may_close, so exits are skipped for exactly "
+    "the case this reason exists for. The fix belongs in health.py and "
+    "engine.py, which this module does not own. When L1_FROZEN can close this "
+    "XPASSes under strict xfail and must be un-xfailed."
+))
+def test_unpriceable_is_unreachable_through_the_engine():
+    from tbot.ops.health import Level
+
+    assert Level.L1_FROZEN.may_close, (
+        "an unpriceable position freezes the ladder below the level at which "
+        "the engine runs exits, so should_exit is never asked about it"
+    )

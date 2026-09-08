@@ -28,6 +28,13 @@ are not.
 
 So the exit rules below are built around time first and price second, which is
 the opposite of the usual ordering and follows directly from the numbers.
+
+Every hold in this module is measured in **trading** hours, summed from the
+exchange calendar. Wall-clock time was used for both the decay charge and the
+hard clock, and the two agree only while a position opens and closes inside one
+session, which today's session-end flatten happens to guarantee. The first hold
+that spans a night would have been charged 24/6.5 = 3.7 sessions of decay for
+one night, and a Friday-to-Monday hold 10.5 for a weekend.
 """
 
 from __future__ import annotations
@@ -38,9 +45,26 @@ from enum import StrEnum
 
 from tbot.market_calendar import ET, session_for
 
-__all__ = ["ExitDecision", "ExitReason", "ExitRules", "should_exit"]
+__all__ = ["ExitDecision", "ExitReason", "ExitRules", "should_exit",
+           "trading_hours_between"]
 
 SESSION_HOURS = 6.5
+"""The nominal regular session, 09:30 to 16:00 Eastern.
+
+Theta is quoted per calendar day, so this is only the divisor that turns hours
+held into a fraction of a day's decay. It is deliberately not the length of the
+session in progress: a 13:00 early close shortens the hold without slowing the
+decay, and the shorter hold is already counted by ``trading_hours_between``.
+"""
+
+_WALK_LIMIT_DAYS = 400
+"""How far back ``trading_hours_between`` will walk the calendar.
+
+A reconcile that hands back a garbage ``opened_at`` must not make the exit stage
+iterate over years of sessions inside a 60-second cycle budget. 400 calendar
+days is about 275 sessions, roughly 1,790 trading hours, and every caller here
+compares the result against a threshold of two.
+"""
 
 
 class ExitReason(StrEnum):
@@ -81,11 +105,38 @@ class ExitRules:
     second day, decay alone has taken half the premium on most of this universe.
     """
 
-    theta_budget: float = 0.35
+    theta_budget: float = 0.20
     """Abandon once cumulative decay has eaten this share of the premium.
 
-    A position that has lost a third of its value to time has to make that back
+    A position that has lost a fifth of its value to time has to make that back
     before it makes anything, and on a decaying asset the odds only worsen.
+
+    The number is 0.20 rather than the 0.35 it started at because 0.35 could not
+    be reached, and the arithmetic says so in one line. Decay is charged as
+    ``|theta| / entry_price`` per day scaled by the share of a session held, and
+    the hold is capped at ``max_hold_hours`` of 2.0 against a 6.5-hour session,
+    so the most any position can ever spend is ``2.0 / 6.5 = 30.77%`` of one
+    day's decay. Clearing 0.35 therefore required a rate of
+    ``0.35 * 6.5 / 2.0 = 113.75%`` a day. The fastest bucket this repository has
+    measured is the 0DTE median at 94%, which spends at most
+    ``0.94 * 0.3077 = 28.9%``. THETA had never fired and could not.
+
+    Checked against the captured Cboe chain rather than against those figures
+    alone, because they disagree: the 2026-09-03 capture holds 918 affordable
+    contracts publishing a theta, its fastest is 118.8% a day rather than 94%,
+    and exactly one of the 918 could have cleared 0.35 — in the final seconds of
+    the window, where TIME was about to close it anyway. "Unreachable" is
+    therefore one contract in 918, which is the same thing in practice. At 0.20
+    it is 64 of the 918.
+
+    0.20 needs ``0.20 * 6.5 / 2.0 = 65%`` a day. The 0DTE bucket at 94% clears
+    it and reaches the budget after ``0.20 * 6.5 / 0.94 = 1.38`` trading hours,
+    37 minutes inside the hard clock, so the guard does real work rather than
+    being pre-empted by TIME. The 1-7 day bucket at a 27% median spends at most
+    ``0.27 * 0.3077 = 8.3%`` over a full window and is left to the clock and the
+    price limits, which is the intent: this guard exists to cut short the
+    contracts that decay faster than the window was sized for, not to become a
+    second time limit for the whole book.
     """
 
     close_before_end_min: float = 20.0
@@ -96,7 +147,22 @@ class ExitRules:
     """
 
     min_dte_to_hold: int = 1
-    """Never hold a contract into its expiry day beyond the session cutoff."""
+    """Days to expiry a contract must still have to be carried past the cutoff.
+
+    Read by the expiry guard in ``should_exit``, which is the point of the
+    field: it was declared with this docstring and never referenced, so the
+    policy it describes had no effect on any decision. At the default floor of
+    one day the set below the floor is exactly the contracts expiring today,
+    which is the behaviour that was hard-coded as ``days_left == 0``. Raising it
+    is how a configuration refuses to carry anything short-dated into the last
+    minutes of a session, and the exit is then recorded as EXPIRY rather than
+    the generic SESSION_END, so the log says which policy closed the position.
+
+    It is checked only at the cutoff, never mid-session. Round-trip friction is
+    $15-46, so closing a fresh position because it can no longer complete a full
+    two-hour hold before the bell pays that friction twice for nothing; R11
+    already refuses to open a 0DTE after 15:00 ET.
+    """
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,6 +177,43 @@ class ExitDecision:
 
     def describe(self) -> str:
         return f"{self.reason}: {self.detail}"
+
+
+def trading_hours_between(start: dt.datetime, end: dt.datetime) -> float:
+    """Regular-session hours from ``start`` to ``end``, summed across sessions.
+
+    The hold used to be ``(now - opened_at).total_seconds() / 3600``, which is
+    calendar time, and it was then divided by ``SESSION_HOURS`` as though it
+    were trading time. The two coincide only inside one session. A position
+    opened 15:00 Monday and marked 10:00 Tuesday is 1.5 trading hours old — one
+    hour to Monday's close plus half an hour from Tuesday's open — and the old
+    arithmetic called it 19, charged it 2.9 sessions of decay and put it 9.5x
+    past a two-hour clock it had barely started. Friday to Monday is the same
+    1.5 hours against 67 on a wall clock, and across Labor Day 2026 the same 1.5
+    against 91.
+
+    Weekends, holidays and the two 13:00 early closes in 2026 all come from the
+    exchange calendar, never a nominal day length. Time never runs backwards: an
+    ``end`` at or before ``start`` is zero, not a negative hold.
+    """
+    if start.tzinfo is None or end.tzinfo is None:
+        raise ValueError("timestamps must be timezone-aware")
+    a, b = start.astimezone(ET), end.astimezone(ET)
+    if b <= a:
+        return 0.0
+
+    total = 0.0
+    day, last = a.date(), b.date()
+    walked = 0
+    while day <= last and walked < _WALK_LIMIT_DAYS:
+        session = session_for(day)
+        if session is not None:
+            lo, hi = max(session.open, a), min(session.close, b)
+            if hi > lo:
+                total += (hi - lo).total_seconds() / 3600.0
+        day += dt.timedelta(days=1)
+        walked += 1
+    return total
 
 
 def _hours_until_close(now: dt.datetime) -> float | None:
@@ -144,14 +247,23 @@ def should_exit(
         return ExitDecision(ExitReason.UNPRICEABLE, "no mark available",
                             urgency="immediate")
 
-    # 2. Expiry. A contract must never be allowed to expire in the book.
+    # 2. Expiry and the DTE floor. A contract must never be allowed to expire in
+    #    the book, and ``min_dte_to_hold`` says how many days one must still
+    #    have to be carried past the cutoff at all. These are one guard, not
+    #    two: at the default floor of one day, "below the floor" is exactly the
+    #    set that used to be hard-coded here as ``days_left == 0``. The field
+    #    had been declared and never read, so a configuration that wanted to
+    #    refuse anything shorter-dated had no way to say so.
     days_left = (expiry - now.astimezone(ET).date()).days
     to_close = _hours_until_close(now)
     if days_left < 0:
         return ExitDecision(ExitReason.EXPIRY, "already expired", urgency="immediate")
-    if days_left == 0 and to_close is not None and to_close * 60 <= r.close_before_end_min:
+    if (days_left < r.min_dte_to_hold and to_close is not None
+            and to_close * 60 <= r.close_before_end_min):
         return ExitDecision(ExitReason.EXPIRY,
-                            f"expires today, {to_close * 60:.0f} min to close",
+                            f"{days_left}d to expiry is under the "
+                            f"{r.min_dte_to_hold}d floor, "
+                            f"{to_close * 60:.0f} min to close",
                             urgency="immediate")
 
     # 3. Session end. Nothing in this universe is carried overnight.
@@ -169,18 +281,24 @@ def should_exit(
                                              f"-{r.stop_fraction:.0%} stop")
 
     # 5. Decay. The reason this module leads with time rather than price.
-    held_h = (now - opened_at).total_seconds() / 3600.0
+    #
+    #    ``held_h`` counts sessions, not nights: a position is only decaying
+    #    while the market is open to it, and theta is quoted per day, so the
+    #    charge is the day's decay scaled by the share of a session held.
+    held_h = trading_hours_between(opened_at, now)
     if theta:
         spent = abs(theta) * (held_h / SESSION_HOURS) / entry_price
         if spent >= r.theta_budget:
             return ExitDecision(
                 ExitReason.THETA,
-                f"decay has taken {spent:.0%} of the premium in {held_h:.1f}h")
+                f"decay has taken {spent:.0%} of the premium in "
+                f"{held_h:.1f} trading hours")
 
     # 6. The hard clock.
     if held_h >= r.max_hold_hours:
         return ExitDecision(ExitReason.TIME,
-                            f"held {held_h:.1f}h against a {r.max_hold_hours:.1f}h limit")
+                            f"held {held_h:.1f} trading hours against a "
+                            f"{r.max_hold_hours:.1f}h limit")
 
     return ExitDecision(ExitReason.HOLD,
-                        f"{change:+.0%}, held {held_h:.1f}h")
+                        f"{change:+.0%}, held {held_h:.1f} trading hours")
