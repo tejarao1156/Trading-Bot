@@ -305,3 +305,40 @@ def test_no_spot_still_means_no_snapshot_rather_than_a_guess():
     assert "if not spot:\n            return None" in tail, (
         "with neither a bar nor a prior chain the source must stay unavailable"
     )
+
+
+def test_the_reasons_for_not_trading_are_written_down():
+    """`record_decision` and `record_rejection` existed from the first version
+    with **no caller**, so the `decision` and `rejection` tables stayed empty
+    while the bot declined to trade on every cycle of every session.
+
+    Their own module says why that matters: "The refusals matter as much as the
+    trades. A dry run's most informative artefact is the record of what it would
+    have done and what stopped it." On a run whose product is the collected
+    data, and on a morning that produced no fills at all, the refusals are not
+    merely informative -- they are the entire dataset.
+    """
+    import sqlite3
+    import tempfile
+
+    from tbot.app import build
+
+    app = build({"TBOT_DATA_DIR": tempfile.mkdtemp()})
+    try:
+        # Several cycles, because the capability ladder climbs from L0 and
+        # nothing is considered until it can open. A first cycle recording
+        # nothing is correct, not a gap: there was no candidate to refuse.
+        for _ in range(4):
+            app.run_once(dt.datetime.now(dt.UTC))
+        conn = sqlite3.connect(app.config["sqlite_path"])
+        n = conn.execute("SELECT count(*) FROM rejection").fetchone()[0]
+        codes = [r[0] for r in conn.execute(
+            "SELECT DISTINCT rule_code FROM rejection")]
+        conn.close()
+    finally:
+        app.close()
+
+    assert n > 0, (
+        "cycles that declined to trade recorded no reason for declining"
+    )
+    assert codes, "a refusal must carry the rule that caused it"

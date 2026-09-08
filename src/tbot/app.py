@@ -64,7 +64,9 @@ from tbot.storage.history import record_snapshot
 from tbot.storage.postgres import PostgresMirror, load_dotenv, to_postgres_schema
 from tbot.storage.trades import (
     rebuild_portfolio,
+    record_decision,
     record_order,
+    record_rejection,
 )
 from tbot.web.api import DashboardState
 
@@ -161,6 +163,10 @@ class Application:
         except Exception:
             log.exception("history write failed; cycle unaffected")
 
+        # What was considered and what stopped it. On a session with no fills
+        # this is the only evidence the run produces.
+        self._record_refusals(at, result)
+
         # Learning runs after the cycle and can never affect it. A failure to
         # learn must not stop the bot trading, and a failure to trade must not
         # stop it learning, so this is guarded and separate.
@@ -213,6 +219,59 @@ class Application:
                 break
             time.sleep(max(0.0, interval - (time.monotonic() - started)))
         return results
+
+    def _record_refusals(self, now: dt.datetime, result) -> None:
+        """Write down what the bot considered and what stopped it.
+
+        `record_decision` and `record_rejection` have existed since the first
+        version with **no caller**, so the `decision` and `rejection` tables were
+        empty while the bot declined to trade on every cycle of every session.
+
+        Their own module says why that matters: "The refusals matter as much as
+        the trades. A dry run's most informative artefact is the record of what
+        it would have done and what stopped it." On a two-week run whose product
+        is the collected data, and on a morning that has produced no fills at
+        all, the refusals are not merely informative -- they are the entire
+        dataset.
+
+        Never raises. A bookkeeping failure must not cost the cycle.
+        """
+        if self.conn is None:
+            return
+        try:
+            level = str(result.level).split("_")[0]
+            # Without the contract, deliberately. `RiskDecision` carries only
+            # `allowed` and `verdicts`, so the symbol is not reachable from here
+            # and pairing decisions to intents by position would be a guess that
+            # looked like a fact. The rule code and its detail are the part that
+            # answers "why is it not trading"; the contract can be added when
+            # the decision carries it, and not by inference.
+            for d in result.decisions:
+                for v in d.failures:
+                    record_rejection(self.conn, as_of=now, rule_code=v.rule,
+                                     detail=v.detail[:400],
+                                     underlying=self.config["symbol"])
+            # A cycle that produced no candidate at all is a refusal too, and
+            # the one the "why not trading" panel is really about. Recorded
+            # against a synthetic rule code so it can be counted alongside the
+            # rest rather than living only in a log line.
+            for err in result.errors:
+                record_rejection(self.conn, as_of=now, rule_code="NO_CANDIDATE",
+                                 detail=err[:400],
+                                 underlying=self.config["symbol"])
+            for order in result.orders:
+                meta = order.intent.meta or {}
+                record_decision(
+                    self.conn, decision_id=order.idempotency_key, as_of=now,
+                    action="buy", capability_level=level,
+                    occ_symbol=order.intent.legs[0].quote.occ_symbol,
+                    qty=order.intent.quantity,
+                    limit_price=order.intent.limit_price,
+                    confidence=float(meta.get("confidence", 0.0)),
+                    rationale=str(meta.get("headline", ""))[:400],
+                    underlying=self.config["symbol"])
+        except Exception as exc:
+            log.debug("refusals not recorded: %s", type(exc).__name__)
 
     def _record_history(self) -> None:
         snap = self.engine.last_snapshot
