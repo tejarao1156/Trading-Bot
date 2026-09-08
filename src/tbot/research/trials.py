@@ -1,0 +1,201 @@
+"""A permanent count of every configuration ever evaluated.
+
+A backtest result that does not say how many configurations were tried before it
+is uninterpretable, and the arithmetic showing why is not subtle. Bailey,
+Borwein, Lopez de Prado and Zhu (*Notices of the AMS* 61(5), 2014) give the
+expected **maximum** in-sample Sharpe obtainable from strategies whose true
+Sharpe is exactly zero:
+
+    N = 2 configurations   ->  expected best in-sample Sharpe  2.61
+    N = 10                 ->  7.90
+    N = 100                ->  12.70
+
+Those are annualised figures over a ten-day window. Over two weeks you cannot
+honestly evaluate even two variants: inverting the same expression for a noise
+Sharpe of 1.0 gives N < 1.02. A number that looks like an edge at N = 10 is what
+pure noise produces at N = 10.
+
+The rule this enforces is theirs, quoted: *"a backtest which does not report the
+number of trials N used to identify the selected configuration makes it
+impossible to assess the risk of overfitting."* So N is counted here, in a file
+that outlives the process, and it counts **abandoned** configurations too --
+those are exactly the ones a selective memory drops, and dropping them is what
+turns a search into a discovery.
+
+The counter only ever grows. There is no reset, deliberately: a reset is
+indistinguishable from having tried fewer things, which is the misreport this
+module exists to prevent.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+import logging
+import math
+import os
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+
+__all__ = [
+    "TrialRegistry",
+    "deflated_sharpe",
+    "expected_max_sharpe_from_noise",
+    "minimum_backtest_length",
+]
+
+log = logging.getLogger(__name__)
+
+_EULER = 0.5772156649015329
+
+
+def expected_max_sharpe_from_noise(n_trials: int, *,
+                                   variance: float = 1.0) -> float:
+    """Best in-sample Sharpe expected from ``n_trials`` worthless strategies.
+
+    The benchmark an observed Sharpe has to beat before it means anything.
+    Bailey et al.'s expression, using the expected maximum of N independent
+    standard normals::
+
+        E[max] ~ (1 - g) * z(1 - 1/N) + g * z(1 - 1/(N*e))
+
+    with ``g`` the Euler-Mascheroni constant. Reproduces their published anchors:
+    N=10 gives 1.57 in Sharpe units before annualisation, which is the figure
+    they quote for strategies whose true Sharpe is zero.
+    """
+    if n_trials < 2:
+        return 0.0
+    from tbot.research.option_backtest import _normal_quantile
+
+    a = _normal_quantile(1.0 - 1.0 / n_trials)
+    b = _normal_quantile(1.0 - 1.0 / (n_trials * math.e))
+    return math.sqrt(variance) * ((1.0 - _EULER) * a + _EULER * b)
+
+
+def minimum_backtest_length(n_trials: int, target_sharpe: float = 1.0) -> float:
+    """Years of data needed before a claimed Sharpe can be distinguished from noise.
+
+    ``MinBTL ~ 2 * ln(N) / SR^2``. At a target Sharpe of 1.0, ten configurations
+    need about 4.6 years and a hundred need 9.2. A two-week run supports well
+    under one.
+    """
+    if n_trials < 2 or target_sharpe <= 0:
+        return 0.0
+    return 2.0 * math.log(n_trials) / (target_sharpe ** 2)
+
+
+def deflated_sharpe(observed: float, n_trials: int, n_observations: int, *,
+                    skew: float = 0.0, kurtosis: float = 3.0) -> float:
+    """Probability the observed Sharpe beats what the search alone would produce.
+
+    Below 0.95 the result is not evidence of skill, whatever the raw number says.
+    Non-normality is included because option returns are strongly right-skewed
+    and fat-tailed -- assuming normality flatters exactly the payoff shape this
+    account trades.
+    """
+    if n_observations < 2 or n_trials < 1:
+        return 0.0
+
+    benchmark = expected_max_sharpe_from_noise(n_trials)
+    denom = math.sqrt(max(1e-12,
+                          1.0 - skew * observed
+                          + ((kurtosis - 1.0) / 4.0) * observed ** 2))
+    z = (observed - benchmark) * math.sqrt(n_observations - 1) / denom
+    # Standard normal CDF from the quantile function's own approximation family.
+    return 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
+
+
+@dataclass
+class TrialRegistry:
+    """Every configuration this project has ever evaluated, on disk.
+
+    Writes atomically through a temporary file and a rename, because the whole
+    value of this record is that it survives -- and a record of what was tried
+    that a crash can truncate is worse than none, since a shortened list reads as
+    a smaller search.
+    """
+
+    path: Path | None = None
+    trials: dict[str, dict] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.path is not None:
+            self.load()
+
+    @property
+    def n(self) -> int:
+        """Distinct configurations ever evaluated. Only ever grows."""
+        return len(self.trials)
+
+    @staticmethod
+    def _key(config: dict) -> str:
+        return hashlib.sha256(
+            json.dumps(config, sort_keys=True, default=str).encode()
+        ).hexdigest()[:16]
+
+    def record(self, config: dict, *, now: dt.datetime,
+               outcome: str = "evaluated") -> str:
+        """Register one configuration. Idempotent on its content.
+
+        ``outcome`` is free text and records abandonment as readily as adoption.
+        A configuration tried and dropped still counts toward N: it is precisely
+        the one a selective memory forgets.
+        """
+        key = self._key(config)
+        row = self.trials.get(key)
+        if row is None:
+            self.trials[key] = {
+                "config": config, "first_seen": now.isoformat(),
+                "times": 1, "outcome": outcome,
+            }
+        else:
+            row["times"] += 1
+            row["outcome"] = outcome
+            row["last_seen"] = now.isoformat()
+        self.save()
+        return key
+
+    def verdict(self, observed_sharpe: float, n_observations: int) -> dict:
+        """What the count does to a claimed result."""
+        bench = expected_max_sharpe_from_noise(self.n)
+        return {
+            "n_trials": self.n,
+            "noise_benchmark_sharpe": round(bench, 3),
+            "observed_sharpe": round(observed_sharpe, 3),
+            "deflated_sharpe": round(
+                deflated_sharpe(observed_sharpe, self.n, n_observations), 4),
+            "min_backtest_years": round(minimum_backtest_length(self.n), 2),
+            "beats_noise": observed_sharpe > bench,
+        }
+
+    # ------------------------------------------------------------- durability
+    def load(self) -> bool:
+        if self.path is None or not self.path.exists():
+            return False
+        try:
+            self.trials = json.loads(self.path.read_text())
+            return True
+        except (OSError, ValueError) as exc:
+            # Never silently start a fresh count: an empty registry claims
+            # nothing was ever tried, which is the exact misreport this exists
+            # to prevent.
+            log.error("trial registry unreadable, N is understated: %s", exc)
+            return False
+
+    def save(self) -> bool:
+        if self.path is None:
+            return False
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=str(self.path.parent), suffix=".tmp")
+            with os.fdopen(fd, "w") as fh:
+                json.dump(self.trials, fh, indent=1, default=str)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, self.path)
+            return True
+        except OSError as exc:
+            log.error("could not persist the trial registry: %s", exc)
+            return False
