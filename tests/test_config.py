@@ -88,16 +88,35 @@ def test_thresholds_permit_the_intended_trade_profile():
 
 
 def test_operator_limits_are_present():
-    """Stated by the operator: $500 a day, 30 trades, $150 per contract."""
+    """Stated by the operator: $500 a day, 30 trades, $400 per contract.
+
+    The per-contract cap was $150 and the operator raised it to $400. The change
+    had been decided and never applied, which is why this test now pins it.
+    """
     cfg = load_config(env={})
     assert cfg["daily_trading_budget"] == 500.0
     assert cfg["max_trades_per_day"] == 30
-    assert cfg["max_cost_per_contract"] == 150.0
+    assert cfg["max_cost_per_contract"] == 400.0
 
 
 def test_the_delta_band_reaches_what_the_contract_cap_allows():
-    """Measured: the highest delta affordable under a $150 cap was 0.12. A band
-    starting at 0.40 would exclude everything the operator permits buying."""
+    """The delta floor must admit something the cap can actually buy.
+
+    Measured on the live 2026-09-08 chain, over contracts with volume inside 45
+    days to expiry:
+
+        cap $150 -- 539 affordable, max |delta| 0.184, and *nothing* at 0.20
+        cap $400 -- 621 affordable, max |delta| 0.407, 23 at 0.20, 5 at 0.30
+
+    So the $150 cap made every band from 0.20 up an empty set, and a floor of
+    0.40 would have excluded the entire purchasable universe. Raising the cap to
+    $400 is what makes a real delta band reachable at all.
+
+    The floor stays low deliberately. Even at $400 the median affordable |delta|
+    is 0.017: the purchasable universe is still dominated by far out-of-the-money
+    contracts, and a floor set where the operator would like it to be would
+    simply stop the bot proposing anything.
+    """
     cfg = load_config(env={})
     assert cfg["single_leg_delta_min"] <= 0.12
 

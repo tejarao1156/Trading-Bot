@@ -40,10 +40,21 @@ DEFAULTS: dict[str, Any] = {
     "day_trade_policy": "intraday_margin",  # intraday_margin | legacy_pdt | cash_account
     # --- position sizing ---
     # Operator's stated limits (2026-09-04): $500 of capital deployed per day,
-    # at most 30 trades, at most $150 per contract.
+    # at most 30 trades. The per-contract cap was $150 and the operator raised it
+    # to $400 on 2026-09-07; the change had not been applied.
+    #
+    # It is not a cosmetic loosening. At $150 the affordable universe is almost
+    # entirely short-dated -- the contracts that decay fastest -- and the exit
+    # rules were derived for those. At $400 the reachable set includes 22-45 day
+    # contracts whose target move is far harder inside the same two-hour hold:
+    # +50% needs 0.94 sigma on a 2-day contract and 2.02 sigma on a 25-day one,
+    # which is 34.7% against 4.3%. The cap and the hold are coupled, and raising
+    # one without the other makes the target roughly eight times harder to hit.
+    # Flagged here rather than silently adjusted, because the right hold length
+    # is a measurement this run has not made yet.
     "daily_trading_budget": 500.0,
     "max_trades_per_day": 30,
-    "max_cost_per_contract": 150.0,
+    "max_cost_per_contract": 400.0,
     "max_position_fraction": 0.25,
     "max_concurrent_positions": 3,
     # Measured need: four positions each inside the 25% per-position cap

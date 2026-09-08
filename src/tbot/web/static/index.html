@@ -45,6 +45,17 @@
   .dot{display:inline-block;width:6px;height:6px;border-radius:50%;margin-right:6px}
   .dot.healthy{background:var(--good)}.dot.degraded{background:var(--warn)}.dot.dead{background:var(--bad)}
   .empty{color:var(--dim);padding:12px 0;text-align:center;letter-spacing:.1em;font-size:10.5px}
+  /* Put/call balance: two boxes side by side, stacking on a narrow window. */
+  .pcwrap{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px}
+  .pcbox{border:1px solid var(--line);border-radius:4px;padding:10px 12px;background:rgba(255,255,255,.015)}
+  .pctitle{font-size:11px;letter-spacing:.16em;text-transform:uppercase;color:var(--accent)}
+  .pcnote{color:var(--dim);font-size:10px;margin:1px 0 7px}
+  .pcrow{display:flex;align-items:baseline;gap:8px;margin:3px 0;font-size:12px}
+  .pcrow>span:first-child{width:52px;font-size:10px;letter-spacing:.13em}
+  .pcrow>b{font-size:15px;min-width:74px}
+  .pcrow>.muted{font-size:10px}
+  .pcfoot{margin-top:7px;padding-top:6px;border-top:1px solid var(--line);font-size:10.5px;color:var(--dim)}
+  .buy{color:var(--good)}
   .news{border-left:2px solid var(--line);padding:3px 0 3px 8px;margin-bottom:5px}
   .scroll{max-height:230px;overflow-y:auto;padding-right:5px}
   .scroll::-webkit-scrollbar{width:6px}
@@ -103,6 +114,11 @@
     </div>
   </section>
 
+  <section class="s12">
+    <h2>Put / call balance <span class="tag">by traded volume, refreshed every cycle</span></h2>
+    <div id="pcboxes" class="pcwrap"></div>
+  </section>
+
   <section class="s8">
     <h2>This week's contracts <span class="tag" id="t-week"></span></h2>
     <table>
@@ -125,7 +141,7 @@
   <section class="s6">
     <h2>Forward view <span class="tag">by expiry, to two months</span></h2>
     <table>
-      <thead><tr><th>Expiry</th><th>DTE</th><th>Call OI</th><th>Put OI</th>
+      <thead><tr><th>Expiry</th><th>DTE</th><th>Busiest you can buy</th><th>Cost</th>
       <th>Call vol</th><th>Put vol</th><th>P/C</th><th>Net GEX</th><th>ATM IV</th><th>Lean</th></tr></thead>
       <tbody id="forward"></tbody>
     </table>
@@ -431,6 +447,31 @@ async function refresh(){
     if(nw.event_window)up.innerHTML+=`<div class="block">⚠ inside the blackout window for ${nw.event_window.name}</div>`;
   }
 
+  // ---- put/call balance, two boxes
+  function renderPutCall(sm){
+    const el=$("pcboxes"); if(!el) return;
+    if(!sm){el.innerHTML='<div class="empty">no chain yet</div>';return;}
+    const box=(title,b,note)=>{
+      if(!b) return "";
+      const pc = b.put_call_ratio==null ? "—" : b.put_call_ratio.toFixed(2);
+      // Undefined is shown as a dash, never as 0.00: with no call volume the
+      // ratio has no value, and a zero would read as "no put interest".
+      return `<div class="pcbox">
+        <div class="pctitle">${title}</div>
+        <div class="pcnote">${note}</div>
+        <div class="pcrow"><span class="up">CALLS</span>
+          <b>${k(b.call_volume)}</b><span class="muted">${b.calls} strikes</span></div>
+        <div class="pcrow"><span class="down">PUTS</span>
+          <b>${k(b.put_volume)}</b><span class="muted">${b.puts} strikes</span></div>
+        <div class="pcfoot">P/C <b>${pc}</b> · leaning
+          <span class="${b.lean==='calls'?'up':(b.lean==='puts'?'down':'muted')}">${b.lean}</span>
+          · <b>${b.affordable}</b> inside ${money(sm.budget)}</div>
+      </div>`;
+    };
+    el.innerHTML = box("This week", sm.this_week, "0-7 days to expiry")
+                 + box("Longer dated", sm.long_term, "8-65 days to expiry");
+  }
+
   // ---- contracts this week
   if(ct&&ct.available){
     $("t-week").textContent=`spot ${money(ct.spot)} · ${ct.asof}`;
@@ -446,11 +487,19 @@ async function refresh(){
     }
     if(!ct.week.length)b.innerHTML='<tr><td colspan="11" class="empty">no volume near spot</td></tr>';
 
+    renderPutCall(ct.summary);
+
     const f=$("forward");f.innerHTML="";
     for(const e of ct.forward){
       const tr=document.createElement("tr");
-      tr.innerHTML=`<td>${e.expiry.slice(5)}</td><td>${e.dte}</td><td>${k(e.call_oi)}</td>`
-        +`<td>${k(e.put_oi)}</td><td>${k(e.call_volume)}</td><td>${k(e.put_volume)}</td>`
+      // The expiry alone was information with no action attached: it said how
+      // busy a date was and never which contract, or what it cost.
+      const top = e.top_symbol
+        ? `<td><b>${n(e.top_strike,1)}${e.top_right}</b> <span class="muted">${k(e.top_volume)} vol</span></td>`
+          +`<td class="buy">${money(e.top_cost)}</td>`
+        : `<td class="empty" colspan="2">${e.top_note||"—"}</td>`;
+      tr.innerHTML=`<td>${e.expiry.slice(5)}</td><td>${e.dte}</td>${top}`
+        +`<td>${k(e.call_volume)}</td><td>${k(e.put_volume)}</td>`
         +`<td>${e.put_call_volume==null?"—":e.put_call_volume.toFixed(2)}</td>`
         +`<td>${mm(e.net_gex)}</td><td>${pct(e.atm_iv)}</td><td class="${e.lean}">${e.lean}</td>`;
       f.appendChild(tr);

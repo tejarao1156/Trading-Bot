@@ -284,6 +284,64 @@ def _blocker_flow(state: DashboardState) -> tuple[float | None, str]:
     return factor, f"{best.occ_symbol}: {why} (best of {len(rows)} candidates)"
 
 
+def _busiest_contract(snap, expiry, budget: float) -> dict[str, Any]:
+    """The most-traded contract this account could actually buy at one expiry.
+
+    The forward table gave an expiry, its open interest and its net gamma and
+    stopped there. That answers "how busy is this expiry" and leaves the
+    operator's actual question -- *which contract, and what does it cost* --
+    unanswered, so every row was information with no action attached to it.
+
+    Affordability is applied before the ranking, never after. Ranking first and
+    filtering second is what once put contracts the account could never buy at
+    the top of every list while affordable ones went unexamined.
+    """
+    affordable = [
+        q for q in snap.quotes
+        if q.expiry == expiry and q.volume > 0 and q.mid is not None
+        and q.mid * 100 <= budget
+    ]
+    if not affordable:
+        # Say so, rather than showing the cheapest unaffordable one -- which
+        # would read as a suggestion.
+        return {"top_symbol": None, "top_note": "nothing inside the budget"}
+    best = max(affordable, key=lambda q: q.volume)
+    return {
+        "top_symbol": best.occ_symbol, "top_right": best.right,
+        "top_strike": best.strike, "top_premium": best.mid,
+        "top_cost": round(best.mid * 100, 2), "top_volume": best.volume,
+        "top_open_interest": best.open_interest, "top_delta": best.delta,
+        "top_note": None,
+    }
+
+
+def _put_call_summary(snap, asof: dt.date, budget: float) -> dict[str, Any]:
+    """Put and call counts for this week and for the longer-dated book.
+
+    Two boxes, because they answer two different questions: what is being traded
+    right now, and what is being positioned for. Only contracts with volume are
+    counted -- a strike nobody traded is not a vote.
+    """
+    def box(lo: int, hi: int) -> dict[str, Any]:
+        rows = [q for q in snap.quotes
+                if lo <= (q.expiry - asof).days <= hi and q.volume > 0]
+        calls = [q for q in rows if q.right == "C"]
+        puts = [q for q in rows if q.right == "P"]
+        cv = sum(q.volume for q in calls)
+        pv = sum(q.volume for q in puts)
+        buyable = [q for q in rows if q.mid is not None and q.mid * 100 <= budget]
+        return {
+            "calls": len(calls), "puts": len(puts),
+            "call_volume": cv, "put_volume": pv,
+            # None rather than 0.0: with no call volume the ratio is undefined,
+            # and a zero would read as "no put interest", the opposite of true.
+            "put_call_ratio": (pv / cv) if cv > 0 else None,
+            "affordable": len(buyable),
+            "lean": "calls" if cv > pv else ("puts" if pv > cv else "even"),
+        }
+    return {"this_week": box(0, 7), "long_term": box(8, 65), "budget": budget}
+
+
 def create_app(state: DashboardState) -> FastAPI:
     app = FastAPI(title="Trading-Bot command centre", docs_url="/api/docs")
 
@@ -598,6 +656,7 @@ def create_app(state: DashboardState) -> FastAPI:
         if snap is None:
             return {"available": False}
         asof = market_date(snap.snapshot_ts)
+        budget = float(state.config.get("max_cost_per_contract", 400.0))
         week = week_table(snap, asof)
         forward = forward_table(snap, asof)
         return {
@@ -635,9 +694,11 @@ def create_app(state: DashboardState) -> FastAPI:
                  "call_oi": e.call_oi, "put_oi": e.put_oi,
                  "call_volume": e.call_volume, "put_volume": e.put_volume,
                  "put_call_volume": e.put_call_volume,
-                 "net_gex": e.net_gex, "atm_iv": e.atm_iv, "lean": e.lean}
+                 "net_gex": e.net_gex, "atm_iv": e.atm_iv, "lean": e.lean,
+                 **_busiest_contract(snap, e.expiry, budget)}
                 for e in forward
             ],
+            "summary": _put_call_summary(snap, asof, budget),
         }
 
     @app.get("/api/signals")
