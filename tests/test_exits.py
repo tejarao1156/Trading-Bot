@@ -440,3 +440,19 @@ def test_there_is_nothing_to_be_late_for_outside_a_session():
     from tbot.risk.exits import too_late_to_open
 
     assert not too_late_to_open(dt.datetime(2026, 9, 5, 15, 45, tzinfo=ET))
+
+
+def test_unpriceable_is_unreachable_through_the_engine():
+    """`ExitReason.UNPRICEABLE` could never fire.
+
+    An unpriceable position is what drives the ladder to L1_FROZEN, and
+    `_run_exits` is gated on `may_close` -- which L1 used to refuse. So the rule
+    written to close a position that cannot be priced was unreachable from the
+    only state that produces one, and a single contract losing its mark froze
+    exits across the whole book.
+    """
+    from tbot.ops.health import Level
+
+    assert Level.L1_FROZEN.may_close, (
+        "an unpriceable position freezes the ladder below the level at which "
+        "the engine runs exits, so should_exit is never asked about it")
