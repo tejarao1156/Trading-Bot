@@ -392,7 +392,10 @@ def _make_proposer(config: dict, state: DashboardState):
     A language model never enters this path. It classifies news upstream; the
     price, the size and the decision are all computed here.
     """
-    chart_cap = 1.0 if config.get("learning_mode", True) else CHART_CAP_WHEN_LIVE
+    learning = bool(config.get("learning_mode", True))
+    chart_cap = 1.0 if learning else CHART_CAP_WHEN_LIVE
+    act_threshold = (float(config.get("learning_act_threshold", 0.55)) if learning
+                     else ACT_THRESHOLD)
 
     def propose(snapshot: ChainSnapshot, clusters: list[NewsCluster],
                 result: CycleResult) -> list[OrderIntent]:
@@ -513,7 +516,8 @@ def _make_proposer(config: dict, state: DashboardState):
             return []
         signals = rank_contracts(rows, best_reading, precedent=prec,
                                  regime=regime, data=accuracy,
-                                 chart_cap=chart_cap)
+                                 chart_cap=chart_cap,
+                                 act_threshold=act_threshold)
 
         # The volatility reading applies per expiry, so it is folded in after
         # ranking rather than inside score_contract, which sees one contract at a

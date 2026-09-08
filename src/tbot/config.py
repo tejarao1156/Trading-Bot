@@ -148,6 +148,28 @@ DEFAULTS: dict[str, Any] = {
     # thirty graded outcomes the readiness gate needs in order to rule on it.
     # Refusing to measure it would be as dishonest as trusting it.
     "learning_mode": True,
+    # The action threshold while learning, deliberately below the operator's
+    # 0.75. This is a data-collection setting and not a claim that 0.55 of
+    # conviction is a tradeable edge.
+    #
+    # Measured on the live chain at open-quality data: the chart path only
+    # reaches 0.75 at an RSI around 88 on five-minute bars, which is rare enough
+    # that the bot would sit idle for days. That is the correct bar for real
+    # money -- the chart has no measured standalone edge, 1 of 42 rules survived
+    # over 4,626 bars -- and the wrong bar for a run whose entire purpose is to
+    # exercise the machinery with no capital at risk.
+    #
+    # What two weeks can actually measure is engineering: realised against
+    # modelled slippage, fill rate on resting limits, cost per round trip,
+    # whether the book survives a restart, whether every stage of the loop ran.
+    # Those need trades to happen. What two weeks *cannot* measure is edge --
+    # distinguishing a 55% hit rate from a coin flip takes about 780 trades, and
+    # at thirty observations there is an 86.5% chance of missing a real edge
+    # entirely. So a lower bar here costs no statistical honesty: no conclusion
+    # about profitability was available at either setting.
+    #
+    # Ignored entirely once learning_mode is false.
+    "learning_act_threshold": 0.55,
     "kill_switch_daily_loss_fraction": 0.05,
     # --- storage ---
     "data_dir": os.path.join(os.path.expanduser("~"), ".trading-bot"),

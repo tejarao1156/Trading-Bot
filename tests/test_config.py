@@ -238,3 +238,28 @@ def test_every_config_key_is_either_read_or_listed_as_pending():
         f"{sorted(honoured)}: now read by the system. Delete from _PENDING_KEYS in "
         f"the same change that wired it up — the list only earns its keep by shrinking."
     )
+
+
+def test_the_learning_threshold_is_below_the_operator_number_and_only_applies_while_learning():
+    """A data-collection setting, not a claim that 0.55 is a tradeable edge.
+
+    Measured at open-quality data, the chart path only reaches the operator's
+    0.75 at an RSI near 88 on five-minute bars, so at that bar the bot sits idle
+    for days and the run collects nothing. That is the right bar for real money
+    -- the chart's measured standalone edge is nil, 1 of 42 rules surviving over
+    4,626 bars -- and the wrong bar for a run with no capital at risk whose whole
+    purpose is exercising the machinery.
+
+    It costs no statistical honesty, which is the part worth being explicit
+    about: distinguishing a 55% hit rate from a coin flip takes roughly 780
+    trades, so no conclusion about profitability was available at *either*
+    setting over two weeks.
+    """
+    from tbot.compute.decision import ACT_THRESHOLD
+
+    cfg = load_config(env={})
+    assert cfg["learning_mode"] is True
+    assert cfg["learning_act_threshold"] < ACT_THRESHOLD
+    assert cfg["learning_act_threshold"] >= 0.5, (
+        "below a coin flip it is not a threshold, it is noise"
+    )
