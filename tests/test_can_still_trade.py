@@ -231,3 +231,34 @@ def test_the_test_suite_can_never_write_into_the_live_book():
         "config resolved to the live database despite an explicit data dir"
     )
     assert "/tmp/tbot-isolated-check" in str(cfg["sqlite_path"])
+
+
+def test_the_no_candidates_message_names_the_filter_that_actually_bit():
+    """"Why not trading" is the one panel whose entire job is naming the true
+    constraint, and it was naming the wrong one.
+
+    The message was a flat "no contract at or under $X" whatever the cause.
+    Measured at the 2026-09-08 open there were 115 contracts in the window and
+    **51 under the cap** -- affordability was not binding at all. The liquidity
+    gate and the volume filter had removed the rest, and the message sent the
+    reader to the single constraint that was fine. On this panel that is worse
+    than saying nothing: it is specific, plausible and wrong.
+    """
+    from tbot.app import describe_empty_universe
+    from tbot.config import load_config
+
+    cfg = load_config(env={})
+    call = lambda **kw: describe_empty_universe(cap=800.0, config=cfg, **kw)  # noqa: E731
+
+    assert "near spot" in call(near=0, affordable=0, quoted=0)
+    assert "none at or under $800" in call(near=115, affordable=0, quoted=0)
+    assert "usable quote" in call(near=115, affordable=51, quoted=0)
+
+    # The case that actually occurred, and the one the old message misreported.
+    liquidity = call(near=115, affordable=51, quoted=51)
+    assert "liquidity gate" in liquidity
+    assert "51 affordable" in liquidity
+    assert "min premium" in liquidity, "quote the thresholds so it can be checked"
+    assert "none at or under" not in liquidity, (
+        "affordability was not the binding constraint and must not be blamed"
+    )

@@ -489,6 +489,37 @@ def _structural_reading(snapshot, asof, vols, gamma, regime, accuracy, now):
     )
 
 
+def describe_empty_universe(*, near: int, affordable: int, quoted: int,
+                            cap: float, config: dict) -> str:
+    """Name the filter that actually emptied the candidate list.
+
+    "Why not trading" is the one panel whose entire job is naming the true
+    constraint, and it was naming the wrong one: a flat "no contract at or under
+    $X" whatever the cause. Measured at the 2026-09-08 open, on the chain the
+    bot was holding, there were 115 contracts in the window and **51 under the
+    cap** -- affordability was not binding at all. The liquidity gate and the
+    volume filter had removed the rest, and the message sent the reader to the
+    single constraint that was fine.
+
+    On this panel that is worse than saying nothing, because it is specific,
+    plausible and wrong.
+
+    A function rather than an expression inline, so the wording can be tested
+    without standing up a proposer and a chain.
+    """
+    if near == 0:
+        return (f"no contract near spot with volume in the "
+                f"{config.get('max_dte', 45)}-day window")
+    if affordable == 0:
+        return f"{near} contracts near spot, none at or under ${cap:,.0f}"
+    if quoted == 0:
+        return f"{affordable} affordable, none with a usable quote"
+    return (f"{quoted} affordable and quoted, none passing the liquidity gate "
+            f"(min premium ${config['min_premium']:.2f}, max spread "
+            f"{config['max_spread_fraction']:.0%}, min open interest "
+            f"{config.get('min_open_interest', 0)})")
+
+
 def _chart_only_reading(regime, accuracy):
     """A reading carried by the chart alone, for the quiet-news case.
 
@@ -707,16 +738,24 @@ def _make_proposer(config: dict, state: DashboardState):
         # propose a contract that R3 rejected on every cycle, burning the
         # candidate budget against a 30-second deadline.
         by_symbol = {q.occ_symbol: q for q in snapshot.quotes}
-        rows = [
-            r for r in week_table(snapshot, asof,
-                                  max_dte=config.get("max_dte", 45),
-                                  limit=400, near_spot=0.25)
-            if r.cost <= cap
-            and r.occ_symbol in by_symbol
-            and passes_liquidity(by_symbol[r.occ_symbol], config)
-        ]
+        # Counted stage by stage so the failure can name the filter that
+        # actually bit. The message here used to be a flat "no contract at or
+        # under $X", which was wrong more often than right: measured at the
+        # 2026-09-08 open there were 115 contracts in the window and 51 under
+        # the cap, and the survivors were removed by the liquidity gate and the
+        # volume filter. Naming affordability sent the reader to the one
+        # constraint that was not binding, on the panel whose entire job is to
+        # say why the bot is not trading.
+        near = week_table(snapshot, asof, max_dte=config.get("max_dte", 45),
+                          limit=400, near_spot=0.25)
+        affordable = [r for r in near if r.cost <= cap]
+        quoted = [r for r in affordable if r.occ_symbol in by_symbol]
+        rows = [r for r in quoted
+                if passes_liquidity(by_symbol[r.occ_symbol], config)]
         if not rows:
-            result.errors.append(f"no contract at or under ${cap:.0f}")
+            result.errors.append(describe_empty_universe(
+                near=len(near), affordable=len(affordable), quoted=len(quoted),
+                cap=cap, config=config))
             return []
         signals = rank_contracts(rows, best_reading, precedent=prec,
                                  regime=regime, data=accuracy,
