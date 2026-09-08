@@ -39,6 +39,13 @@
   td{padding:3px 5px;border-bottom:1px solid #0d0f13;text-align:right}
   tbody tr:hover{background:#141821}
   .pos{color:var(--good)}.neg{color:var(--bad)}.muted{color:var(--dim)}
+  tr.trade{cursor:pointer}
+  tr.trade:hover td{background:#161a20}
+  tr.why td{background:#12151a;font-size:10.5px;color:var(--dim);padding:8px 10px}
+  tr.why dl{display:grid;grid-template-columns:auto 1fr;gap:2px 10px;margin:0}
+  tr.why dt{color:var(--dim)}
+  tr.why dd{margin:0;color:var(--fg)}
+  .caret{display:inline-block;width:9px;color:var(--dim)}
   .up{color:var(--good)}.down{color:var(--bad)}.neutral{color:var(--dim)}
   .bar{height:8px;background:#0c0e12;border:1px solid var(--line);overflow:hidden}
   .bar>i{display:block;height:100%;background:var(--accent)}
@@ -94,6 +101,9 @@
   <span class="chip" id="c-mode">—</span>
   <span class="chip" id="c-spot">—</span>
   <span class="chip" id="c-acc">—</span>
+  <span class="chip" id="c-pnl-day">day —</span>
+  <span class="chip" id="c-pnl-week">week —</span>
+  <span class="chip" id="c-pnl-all">all —</span>
   <span class="chip" id="c-updated">—</span>
 </header>
 
@@ -216,6 +226,35 @@
       <table><thead><tr><th>Feature</th><th>State</th><th>Since</th></tr></thead>
         <tbody id="features"></tbody></table>
     </div>
+  </section>
+
+  <section class="s6">
+    <h2>Trading days <span class="tag" id="t-days"></span></h2>
+    <table><thead><tr><th>Day</th><th>Trades</th><th>Won</th><th>Gross</th>
+      <th>Fees</th><th>Net</th></tr></thead>
+      <tbody id="days"></tbody></table>
+    <div class="muted" style="font-size:10px;margin-top:6px" id="daysnote"></div>
+  </section>
+
+  <section class="s6">
+    <h2>Every trade <span class="tag" id="t-trades">click a row for why</span></h2>
+    <div class="scroll" style="max-height:340px">
+      <table><thead><tr><th></th><th>Contract</th><th>In</th><th>Out</th>
+        <th>Held</th><th>Net</th><th>Closed by</th></tr></thead>
+        <tbody id="trades"></tbody></table>
+    </div>
+    <div class="muted" style="font-size:10px;margin-top:6px" id="tradesnote"></div>
+  </section>
+
+  <section>
+    <h2>Strategy lab <span class="tag" id="t-lab"></span></h2>
+    <div class="muted" style="font-size:10.5px;margin-bottom:6px" id="labnote"></div>
+    <div class="scroll" style="max-height:300px">
+      <table><thead><tr><th>Book</th><th>Signal</th><th>Trades</th><th>Net</th>
+        <th>Open</th><th>Equity</th><th>Verdict</th></tr></thead>
+        <tbody id="lab"></tbody></table>
+    </div>
+    <div class="muted" style="font-size:10px;margin-top:6px" id="labgate"></div>
   </section>
 
   <section class="s6">
@@ -343,6 +382,165 @@ function renderResilience(rs){
 // three subsystems — the reflection log, the calibrator, the news clusters the
 // proposer ignored — that were built, tested and never called.
 const FEATURE_COLOUR={LIVE:"#5fd97a",BUILDING:"#ff9d3d"};
+// Not `money`: that already exists at the top of this script and formats an
+// unsigned amount. A second `function money` in the same scope is a redeclare,
+// which is a parse error that blanks every panel -- the exact failure a
+// duplicate `const rs` caused here once already, undetected for days while all
+// nineteen endpoints answered 200.
+function signed(v){
+  const n=Number(v||0);
+  return (n>=0?"+$":"-$")+Math.abs(n).toFixed(2);
+}
+
+function renderPnl(d){
+  const set=(id,label,w)=>{
+    const el=$(id); if(!el) return;
+    if(!w||!w.trades){el.textContent=`${label} —`;el.className="chip";return}
+    el.textContent=`${label} ${signed(w.net)} · ${w.trades}t`;
+    el.className="chip "+(w.net>0?"live":w.net<0?"dead":"");
+  };
+  if(!d||!d.available){
+    for(const id of ["c-pnl-day","c-pnl-week","c-pnl-all"]){
+      const el=$(id); if(el){el.textContent="—";el.className="chip"}}
+    return;
+  }
+  set("c-pnl-day","day",d.today); set("c-pnl-week","week",d.week);
+  set("c-pnl-all","all",d.all_time);
+
+  const tb=$("days"); if(!tb) return;
+  const days=d.by_day||[];
+  if(!days.length){
+    tb.innerHTML='<tr><td colspan="6" class="empty">no closed trades yet</td></tr>';
+    $("t-days").textContent=""; $("daysnote").textContent=""; return;
+  }
+  $("t-days").textContent=`${days.length} session${days.length===1?"":"s"}`;
+  tb.innerHTML=days.map(x=>{
+    const c=x.net>0?"pos":x.net<0?"neg":"muted";
+    return `<tr><td>${x.day}</td><td>${x.trades}</td><td>${x.wins}</td>`
+      +`<td class="muted">${signed(x.gross)}</td>`
+      +`<td class="muted">-$${(x.fees||0).toFixed(2)}</td>`
+      +`<td class="${c}">${signed(x.net)}</td></tr>`;
+  }).join("");
+  // Realised, and it says so. A headline that moved with a quote would read as
+  // performance while nothing had happened.
+  const n=(d.all_time&&d.all_time.trades)||0;
+  $("daysnote").textContent=
+    `Realised only -- open positions are not counted. Net is after fees. `
+    +(n<d.sample_floor
+      ? `${n} closed trade${n===1?"":"s"} against a floor of ${d.sample_floor}: `
+        +`below that a win rate is a fact about ${n} trade${n===1?"":"s"}, not a finding.`
+      : `${n} closed trades.`);
+  if(d.unmatched_sells&&d.unmatched_sells.length){
+    $("daysnote").textContent+=
+      ` WARNING: ${d.unmatched_sells.length} sell(s) with no recorded buy -- `
+      +`the ledger and the venue disagree about what was open.`;
+  }
+}
+
+// Not `kv`: there is already a `function kv(el, rows)` further down that writes
+// into a DOM node. Duplicate *function* declarations are legal JavaScript -- the
+// later one silently wins -- so `node --check` passes and the call here would
+// have reached the DOM helper with an array, thrown, and left this panel blank
+// with nothing in the log. That is the same silent-blank failure as the
+// duplicate `const rs`, minus the parse error that made it findable.
+function whyList(pairs){
+  return "<dl>"+pairs.filter(p=>p[1]!=null&&p[1]!==""&&p[1]!=="—")
+    .map(p=>`<dt>${p[0]}</dt><dd>${p[1]}</dd>`).join("")+"</dl>";
+}
+
+function renderTrades(d){
+  const tb=$("trades"); if(!tb) return;
+  const rows=(d&&d.trades)||null;
+  if(!rows||!rows.length){
+    tb.innerHTML='<tr><td colspan="7" class="empty">no closed trades yet</td></tr>';
+    $("tradesnote").textContent=""; return;
+  }
+  $("tradesnote").textContent=
+    "Both halves come from the record the engine wrote at the time: the belief "
+    +"the entry was made on, and the exit rule that fired with its own numbers. "
+    +"Neither is reconstructed here.";
+  tb.innerHTML=rows.map((t,i)=>{
+    const c=t.net>0?"pos":t.net<0?"neg":"muted";
+    const b=t.why_bought||{}, sold=t.why_sold||{};
+    const held=t.held_minutes<90 ? `${Math.round(t.held_minutes)}m`
+      : `${(t.held_minutes/60).toFixed(1)}h`;
+    const conf=b.confidence==null?null:Number(b.confidence).toFixed(3);
+    const why=whyList([
+      ["why bought", b.headline||"—"],
+      ["carried by", b.carried_by],
+      ["confidence", conf],
+      ["event class", b.event_class],
+      ["corroboration", b.agreement],
+      ["strategy", b.strategy],
+      ["factors", Object.keys(b.factors||{}).length
+        ? Object.entries(b.factors).map(([k,v])=>
+            `${k} ${typeof v==="number"?v.toFixed(2):v}`).join(" · ") : null],
+      ["greeks at entry", Object.keys(b.greeks||{}).length
+        ? Object.entries(b.greeks).map(([k,v])=>
+            `${k} ${v==null?"—":Number(v).toFixed(3)}`).join(" · ") : null],
+      ["why sold", sold.reason||"—"],
+      ["exit detail", sold.detail],
+      ["opened", t.opened_at], ["closed", t.closed_at],
+      ["gross / fees", `${signed(t.gross)} / -$${Number(t.fees).toFixed(3)}`],
+    ]);
+    return `<tr class="trade" data-i="${i}"><td class="caret">+</td>`
+      +`<td>${t.occ_symbol}</td><td>$${t.entry_price.toFixed(2)}</td>`
+      +`<td>$${t.exit_price.toFixed(2)}</td><td class="muted">${held}</td>`
+      +`<td class="${c}">${signed(t.net)}</td>`
+      +`<td class="muted">${sold.reason||"—"}</td></tr>`
+      +`<tr class="why" id="why-${i}" hidden><td colspan="7">${why}</td></tr>`;
+  }).join("");
+  // Delegated, so it survives every refresh without accumulating listeners.
+  tb.onclick=(ev)=>{
+    const row=ev.target.closest("tr.trade"); if(!row) return;
+    const panel=$("why-"+row.dataset.i); if(!panel) return;
+    panel.hidden=!panel.hidden;
+    const caret=row.querySelector(".caret");
+    if(caret) caret.textContent=panel.hidden?"+":"−";
+  };
+}
+
+function renderLab(d){
+  const tb=$("lab"); if(!tb) return;
+  const books=(d&&d.books)||null;
+  if(!books||!books.length){
+    tb.innerHTML='<tr><td colspan="7" class="empty">the lab is not running</td></tr>';
+    $("t-lab").textContent=""; $("labnote").textContent=""; return;
+  }
+  const traded=books.filter(b=>b.trades>0).length;
+  $("t-lab").textContent=`${books.length} books · ${traded} have traded · `
+    +`${d.cycles||0} cycles`;
+  // N is stated beside the result, always. The benchmark a Sharpe has to beat
+  // grows with the number of configurations tried, so a leaderboard that does
+  // not report its own trial count cannot be read.
+  $("labnote").textContent=
+    `Every book trades the same view under its own rules. N = ${d.n_trials||0} `
+    +`configurations ever evaluated: the more that were tried, the higher the `
+    +`bar any one of them has to clear. Prices are modelled, never recorded.`;
+  tb.innerHTML=books.map(b=>{
+    const net=b.net||0;
+    const col=net>0?"var(--good)":net<0?"var(--bad)":"";
+    const sig=(b.signal||"conviction")+(b.invert?" (inverted)":"");
+    const v=(b.verdict||"review").toUpperCase();
+    // Below the sample floor nothing is scored, and the panel must not imply
+    // otherwise: a book on $0.00 with no trades is not leading anything.
+    const verdict=b.trades>=30
+      ? `<span style="color:${b.ready?"var(--good)":"var(--warn)"}">${v}</span>`
+      : `<span class="muted">n=${b.trades}/30</span>`;
+    return `<tr><td>${b.book}</td><td class="muted">${sig}</td>`
+      +`<td>${b.trades}</td>`
+      +`<td style="color:${col}">${net>=0?"+":""}$${Math.abs(net).toFixed(2)}</td>`
+      +`<td>${b.open_positions}</td><td>$${(b.equity||0).toFixed(0)}</td>`
+      +`<td>${verdict}</td></tr>`;
+  }).join("");
+  const ready=books.filter(b=>b.ready).length;
+  $("labgate").textContent = ready>=2
+    ? `${ready} books meet the readiness gate.`
+    : `No book is ready. The gate needs two, each with 30+ trades over 15+ `
+      +`trading days, net positive after costs, with a Wilson lower bound above `
+      +`breakeven. Below that floor a statistic is insufficient, not a finding.`;
+}
+
 function renderFeatures(f){
   const tb=$("features"); if(!tb) return;
   // /api/features may not exist yet; get() turns a 404 into null. Absent is not
@@ -396,10 +594,12 @@ async function refresh(){
     get("/api/market"),get("/api/cycles?limit=30"),get("/api/rejections"),
     get("/api/news"),get("/api/contracts"),get("/api/confidence"),get("/api/learning"),
     get("/api/closed"),get("/api/regime")]);
-  const [bl,rs,wl,ft]=await Promise.all([get("/api/blockers"),get("/api/resilience"),
-    get("/api/watchlist"),get("/api/features")]);
+  const [bl,rs,wl,ft,lb,pl,tr]=await Promise.all([get("/api/blockers"),
+    get("/api/resilience"),get("/api/watchlist"),get("/api/features"),
+    get("/api/lab"),get("/api/pnl"),get("/api/trades")]);
 
   renderBlockers(bl); renderResilience(rs); renderWatchlist(wl); renderFeatures(ft);
+  renderLab(lb); renderPnl(pl); renderTrades(tr);
   if(!st){chip($("c-live"),"api unreachable","dead");return}
   // Three states, not two. "Bot not running" used to appear during an ordinary
   // startup, before the first cycle had finished, which is exactly when the

@@ -1,0 +1,162 @@
+"""Closed round trips, and the reasoning at both ends of each one."""
+import datetime as dt
+import json
+import sqlite3
+
+import pytest
+
+from tbot.market_calendar import ET
+from tbot.storage.roundtrips import load_round_trips, pnl_summary
+
+
+def _db():
+    conn = sqlite3.connect(":memory:")
+    conn.executescript("""
+        CREATE TABLE option_contract (contract_id INTEGER PRIMARY KEY,
+                                      occ_symbol TEXT);
+        CREATE TABLE fill (fill_id INTEGER PRIMARY KEY, order_id TEXT,
+                           contract_id INTEGER, qty INTEGER, price REAL,
+                           fees REAL, filled_at TEXT);
+        CREATE TABLE order_events (event_id INTEGER PRIMARY KEY, order_id TEXT,
+                                   payload_json TEXT);
+    """)
+    conn.execute("INSERT INTO option_contract VALUES (1, 'TSLA260918C00385000')")
+    return conn
+
+
+def _fill(conn, order_id, qty, price, fees, at, meta=None):
+    conn.execute("INSERT INTO fill (order_id, contract_id, qty, price, fees, "
+                 "filled_at) VALUES (?,1,?,?,?,?)",
+                 (order_id, qty, price, fees, at.isoformat()))
+    conn.execute("INSERT INTO order_events (order_id, payload_json) VALUES (?,?)",
+                 (order_id, json.dumps({"meta": meta or {}})))
+
+
+def test_a_round_trip_carries_why_it_was_opened_and_why_it_was_closed():
+    """Both halves were already on the order events and nothing read them back.
+
+    A trade is only a lesson if you can say what you believed when you opened it
+    and what made you close it. The entry rationale and the exit rule were both
+    recorded from the first live fill; there was no way to see either.
+    """
+    conn = _db()
+    t0 = dt.datetime(2026, 9, 8, 14, 26, tzinfo=dt.UTC)
+    _fill(conn, "o1", 1, 3.45, 0.0375, t0,
+          {"headline": "market structure, no news", "carried_by": "news+chart",
+           "confidence": 0.5264, "event_class": "structural"})
+    _fill(conn, "o2", -1, 4.55, 0.0502, t0 + dt.timedelta(hours=2),
+          {"exit": True, "reason": "time",
+           "detail": "held 2.0 trading hours against a 2.0h limit"})
+
+    trips, orphans = load_round_trips(conn)
+    assert not orphans
+    assert len(trips) == 1
+    t = trips[0]
+    assert t.why_bought["headline"] == "market structure, no news"
+    assert t.why_bought["carried_by"] == "news+chart"
+    assert t.why_sold["reason"] == "time"
+    assert "2.0h limit" in t.why_sold["detail"]
+    assert t.gross == pytest.approx(110.0)
+    assert t.net == pytest.approx(110.0 - 0.0877)
+    assert t.won
+
+
+def test_a_trade_that_made_money_gross_and_lost_it_to_fees_is_a_loss():
+    """Net of every cost is the only definition that means anything.
+
+    Counting a $9 gain that paid $10 of friction as a win is how a strategy with
+    no edge reports one.
+    """
+    conn = _db()
+    t0 = dt.datetime(2026, 9, 8, 14, 0, tzinfo=dt.UTC)
+    _fill(conn, "o1", 1, 3.00, 6.0, t0)
+    _fill(conn, "o2", -1, 3.09, 6.0, t0 + dt.timedelta(hours=1))
+    trips, _ = load_round_trips(conn)
+    assert trips[0].gross == pytest.approx(9.0)
+    assert not trips[0].won
+
+
+def test_two_lots_of_one_contract_are_two_round_trips():
+    """Not one averaged position.
+
+    The repository has already paid for the blended version: `open_meta` keyed
+    by symbol was overwritten by the second entry, so the closed trade carried
+    the first entry's price beside the second entry's confidence.
+    """
+    conn = _db()
+    t0 = dt.datetime(2026, 9, 8, 14, 0, tzinfo=dt.UTC)
+    _fill(conn, "a", 1, 3.00, 0.04, t0, {"headline": "first"})
+    _fill(conn, "b", 1, 4.00, 0.04, t0 + dt.timedelta(minutes=5), {"headline": "second"})
+    _fill(conn, "c", -1, 5.00, 0.04, t0 + dt.timedelta(hours=1), {"reason": "target"})
+    _fill(conn, "d", -1, 5.00, 0.04, t0 + dt.timedelta(hours=2), {"reason": "time"})
+
+    trips, _ = load_round_trips(conn)
+    assert len(trips) == 2
+    # First in, first out: the $3.00 lot is closed first and keeps its own belief.
+    assert trips[0].entry_price == 3.00
+    assert trips[0].why_bought["headline"] == "first"
+    assert trips[1].entry_price == 4.00
+    assert trips[1].why_bought["headline"] == "second"
+
+
+def test_a_sell_with_no_recorded_buy_is_reported_not_dropped():
+    """It means the ledger and the venue disagree about what was open.
+
+    Silently discarding the row hides exactly the thing reconciliation exists
+    to find.
+    """
+    conn = _db()
+    t0 = dt.datetime(2026, 9, 8, 14, 0, tzinfo=dt.UTC)
+    _fill(conn, "only", -1, 5.00, 0.04, t0, {"reason": "target"})
+    trips, orphans = load_round_trips(conn)
+    assert trips == []
+    assert len(orphans) == 1
+    assert "no recorded buy" in orphans[0]["note"]
+
+
+def test_the_windows_are_measured_on_the_markets_date():
+    """Eastern, never UTC.
+
+    At 21:34 Eastern the UTC date is already tomorrow, so a UTC "today" shows
+    an empty day beside a session that has just closed.
+    """
+    conn = _db()
+    # 20:30 Eastern on 8 September is 00:30 UTC on the 9th.
+    entry = dt.datetime(2026, 9, 8, 19, 0, tzinfo=ET)
+    exit_ = dt.datetime(2026, 9, 8, 20, 30, tzinfo=ET)
+    _fill(conn, "o1", 1, 3.00, 0.04, entry)
+    _fill(conn, "o2", -1, 4.00, 0.04, exit_, {"reason": "target"})
+    trips, _ = load_round_trips(conn)
+    assert trips[0].closed_on == dt.date(2026, 9, 8)
+    assert trips[0].closed_at.astimezone(dt.UTC).date() == dt.date(2026, 9, 9)
+
+    s = pnl_summary(trips, now=exit_)
+    assert s["today"]["trades"] == 1, "the UTC date would have shown an empty day"
+
+
+def test_the_week_runs_from_monday():
+    """A rolling seven days moves the boundary under the reader every time they
+    look."""
+    conn = _db()
+    tue = dt.datetime(2026, 9, 8, 12, 0, tzinfo=ET)          # a Tuesday
+    _fill(conn, "o1", 1, 3.00, 0.04, tue - dt.timedelta(days=1))
+    _fill(conn, "o2", -1, 4.00, 0.04, tue - dt.timedelta(days=1, hours=-1),
+          {"reason": "target"})
+    trips, _ = load_round_trips(conn)
+    s = pnl_summary(trips, now=tue)
+    assert s["week_starts"] == "2026-09-07"
+    assert s["week"]["trades"] == 1, "Monday's trade is in this week"
+    assert s["today"]["trades"] == 0
+
+
+def test_the_summary_states_the_sample_floor_beside_the_win_rate():
+    """A win rate over three trades is a fact about three trades."""
+    conn = _db()
+    t0 = dt.datetime(2026, 9, 8, 14, 0, tzinfo=dt.UTC)
+    _fill(conn, "o1", 1, 3.00, 0.04, t0)
+    _fill(conn, "o2", -1, 4.00, 0.04, t0 + dt.timedelta(hours=1), {"reason": "target"})
+    trips, _ = load_round_trips(conn)
+    s = pnl_summary(trips, now=t0)
+    assert s["sample_floor"] == 30
+    assert s["all_time"]["win_rate"] == 1.0
+    assert s["all_time"]["trades"] == 1

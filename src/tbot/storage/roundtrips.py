@@ -1,0 +1,284 @@
+"""Closed round trips, each carrying why it was opened and why it was closed.
+
+The ledger already holds all of this and nothing read it back. ``fill`` has the
+prices and the fees; ``order_events.payload_json`` has the belief the entry was
+made on -- the headline, which evidence path carried it, the confidence, the
+greeks at entry -- and, on the exit, the rule that fired and the sentence it
+wrote. Six live fills carried it before this module existed, and there was no
+way to see any of it.
+
+A trade is only a lesson if you can say what you thought when you opened it and
+what made you close it. This is the read model for that question.
+
+**Paired first-in-first-out, per contract.** Two lots of one contract closed at
+different prices are two round trips, not one averaged position: the repository
+has already paid for the blended version, where ``open_meta`` keyed by symbol
+was overwritten by the second entry and the closed trade carried the first
+entry's price beside the second entry's confidence.
+
+**An unmatched sell is reported, never dropped.** It means the ledger is missing
+the buy that opened it -- a real disagreement with the venue -- and silently
+discarding the row would hide exactly the thing reconciliation exists to find.
+
+**Nothing here is derived twice.** Realised profit and loss is computed from the
+recorded fill prices and the recorded fees, so it reconciles with the portfolio
+by construction rather than by coincidence.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import logging
+import sqlite3
+from dataclasses import dataclass, field
+
+from tbot.market_calendar import ET
+
+log = logging.getLogger(__name__)
+
+__all__ = ["RoundTrip", "load_round_trips", "pnl_summary"]
+
+
+@dataclass(frozen=True, slots=True)
+class RoundTrip:
+    """One buy matched to one sell, with the reasoning at both ends."""
+
+    occ_symbol: str
+    quantity: int
+    entry_price: float
+    exit_price: float
+    entry_fees: float
+    exit_fees: float
+    opened_at: dt.datetime
+    closed_at: dt.datetime
+    why_bought: dict = field(default_factory=dict)
+    why_sold: dict = field(default_factory=dict)
+
+    @property
+    def opened_on(self) -> dt.date:
+        """The market's date, which is Eastern and never UTC."""
+        return self.opened_at.astimezone(ET).date()
+
+    @property
+    def closed_on(self) -> dt.date:
+        return self.closed_at.astimezone(ET).date()
+
+    @property
+    def gross(self) -> float:
+        """Before fees. The spread is already inside the fill prices."""
+        return (self.exit_price - self.entry_price) * 100.0 * self.quantity
+
+    @property
+    def fees(self) -> float:
+        return self.entry_fees + self.exit_fees
+
+    @property
+    def net(self) -> float:
+        return self.gross - self.fees
+
+    @property
+    def held_minutes(self) -> float:
+        return (self.closed_at - self.opened_at).total_seconds() / 60.0
+
+    @property
+    def won(self) -> bool:
+        """Net of every cost, which is the only definition that means anything.
+
+        A trade that made $9 gross and paid $10 of friction is a loss, and
+        counting it as a win is how a strategy with no edge reports one.
+        """
+        return self.net > 0
+
+    def as_row(self) -> dict:
+        return {
+            "occ_symbol": self.occ_symbol,
+            "quantity": self.quantity,
+            "opened_at": self.opened_at.astimezone(ET).isoformat(),
+            "closed_at": self.closed_at.astimezone(ET).isoformat(),
+            "opened_on": self.opened_on.isoformat(),
+            "closed_on": self.closed_on.isoformat(),
+            "entry_price": round(self.entry_price, 4),
+            "exit_price": round(self.exit_price, 4),
+            "gross": round(self.gross, 2),
+            "fees": round(self.fees, 4),
+            "net": round(self.net, 2),
+            "won": self.won,
+            "held_minutes": round(self.held_minutes, 1),
+            "why_bought": self.why_bought,
+            "why_sold": self.why_sold,
+        }
+
+
+def _meta_by_order(conn: sqlite3.Connection) -> dict[str, dict]:
+    """The intent metadata recorded against each order, by order id.
+
+    Read from the newest event per order. An order that was accepted and later
+    filled has two rows and the later one is the one that describes what
+    happened.
+    """
+    out: dict[str, dict] = {}
+    try:
+        rows = conn.execute(
+            "SELECT order_id, payload_json FROM order_events ORDER BY event_id"
+        ).fetchall()
+    except sqlite3.Error as exc:
+        log.warning("could not read order events: %s", exc)
+        return out
+    for order_id, payload in rows:
+        try:
+            meta = (json.loads(payload) or {}).get("meta") or {}
+        except (TypeError, ValueError):
+            continue
+        if meta:
+            out[order_id] = meta
+    return out
+
+
+def _why_bought(meta: dict) -> dict:
+    """The belief the entry was made on, in the words it was recorded in.
+
+    Every field is passed through rather than summarised. A summary written here
+    would be a second opinion about a decision the engine already explained, and
+    the two would drift.
+    """
+    return {
+        "headline": meta.get("headline") or "—",
+        "carried_by": meta.get("carried_by") or "unknown",
+        "confidence": meta.get("confidence"),
+        "event_class": meta.get("event_class"),
+        "agreement": meta.get("agreement"),
+        "strategy": meta.get("strategy"),
+        "factors": meta.get("factors") or {},
+        "greeks": meta.get("greeks") or {},
+        "repriced": meta.get("repriced") or {},
+        "drive": meta.get("drive"),
+        "agent": meta.get("agent"),
+    }
+
+
+def _why_sold(meta: dict) -> dict:
+    """The exit rule that fired and the sentence it wrote.
+
+    ``reason`` is the rule -- target, stop, time, theta, expiry, session end --
+    and ``detail`` is that rule's own account of the numbers it fired on, such
+    as "+52% against a +50% target". Both come from the exit engine; neither is
+    reconstructed here.
+    """
+    return {
+        "reason": meta.get("reason") or "unknown",
+        "detail": meta.get("detail") or "",
+    }
+
+
+def load_round_trips(conn: sqlite3.Connection) -> tuple[list[RoundTrip], list[dict]]:
+    """Every closed round trip, oldest first, and any unmatched sells.
+
+    Returns ``(trips, orphans)``. An orphan is a sell with no recorded buy: the
+    ledger disagrees with the venue about what was open, which is a finding
+    rather than a row to drop.
+    """
+    try:
+        rows = conn.execute(
+            """SELECT f.order_id, f.qty, f.price, f.fees, f.filled_at,
+                      c.occ_symbol
+                 FROM fill f
+                 JOIN option_contract c ON c.contract_id = f.contract_id
+             ORDER BY f.filled_at, f.fill_id"""
+        ).fetchall()
+    except sqlite3.Error as exc:
+        log.warning("could not read the trade ledger: %s", exc)
+        return [], []
+
+    meta = _meta_by_order(conn)
+    open_lots: dict[str, list[tuple]] = {}
+    trips: list[RoundTrip] = []
+    orphans: list[dict] = []
+
+    for order_id, qty, price, fees, filled_at, occ in rows:
+        at = dt.datetime.fromisoformat(filled_at)
+        qty = int(qty)
+        if qty > 0:
+            # One lot per contract, so a two-lot fill is two lots and each is
+            # matched separately. The fees are split evenly across them: the
+            # venue charges per contract, so an even split is the charge and
+            # not an allocation.
+            for _ in range(qty):
+                open_lots.setdefault(occ, []).append(
+                    (price, fees / qty, at, meta.get(order_id, {})))
+            continue
+        for _ in range(abs(qty)):
+            lots = open_lots.get(occ) or []
+            if not lots:
+                orphans.append({
+                    "occ_symbol": occ, "order_id": order_id,
+                    "closed_at": at.astimezone(ET).isoformat(),
+                    "price": price,
+                    "note": "a sell with no recorded buy; the ledger and the "
+                            "venue disagree about what was open",
+                })
+                continue
+            e_price, e_fees, e_at, e_meta = lots.pop(0)
+            trips.append(RoundTrip(
+                occ_symbol=occ, quantity=1,
+                entry_price=e_price, exit_price=price,
+                entry_fees=e_fees, exit_fees=fees / abs(qty),
+                opened_at=e_at, closed_at=at,
+                why_bought=_why_bought(e_meta),
+                why_sold=_why_sold(meta.get(order_id, {})),
+            ))
+    return trips, orphans
+
+
+def pnl_summary(trips: list[RoundTrip], *, now: dt.datetime) -> dict:
+    """Realised profit and loss today, this week, and over the whole record.
+
+    Every window is measured on the **market's** date. At 21:34 Eastern the UTC
+    date is already tomorrow, so a UTC "today" would show an empty day beside a
+    session that had just closed.
+
+    The week runs from Monday, because that is the trading week; a rolling seven
+    days would move the boundary under the reader every time they looked.
+
+    Open positions are deliberately absent. This is *realised* -- what the venue
+    has actually paid -- and mixing it with marks would make the headline number
+    move with a quote rather than with a decision.
+    """
+    today = now.astimezone(ET).date()
+    monday = today - dt.timedelta(days=today.weekday())
+
+    def window(since: dt.date | None) -> dict:
+        rows = [t for t in trips if since is None or t.closed_on >= since]
+        wins = [t for t in rows if t.won]
+        return {
+            "trades": len(rows),
+            "wins": len(wins),
+            "losses": len(rows) - len(wins),
+            "win_rate": round(len(wins) / len(rows), 4) if rows else None,
+            "gross": round(sum(t.gross for t in rows), 2),
+            "fees": round(sum(t.fees for t in rows), 4),
+            "net": round(sum(t.net for t in rows), 2),
+        }
+
+    by_day: dict[str, dict] = {}
+    for trip in trips:
+        day = by_day.setdefault(trip.closed_on.isoformat(),
+                                {"trades": 0, "wins": 0, "net": 0.0,
+                                 "fees": 0.0, "gross": 0.0})
+        day["trades"] += 1
+        day["wins"] += int(trip.won)
+        day["net"] = round(day["net"] + trip.net, 2)
+        day["gross"] = round(day["gross"] + trip.gross, 2)
+        day["fees"] = round(day["fees"] + trip.fees, 4)
+
+    return {
+        "asof": today.isoformat(),
+        "today": window(today),
+        "week": window(monday),
+        "all_time": window(None),
+        "week_starts": monday.isoformat(),
+        "by_day": [{"day": d, **v} for d, v in sorted(by_day.items(), reverse=True)],
+        # Stated, not implied. A win rate over three trades is a fact about
+        # three trades, and the readiness gate will not report one below thirty.
+        "sample_floor": 30,
+    }

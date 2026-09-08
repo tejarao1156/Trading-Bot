@@ -247,3 +247,16 @@ def test_the_lab_endpoint_carries_the_verdict_beside_every_row(client, state):
         assert "NOT READY" in row["readiness"]
         assert row["provenance"] == "M"     # modelled; nobody crossed these spreads
         assert row["score"] is None         # nothing is ranked below the floor
+
+
+def test_the_lab_endpoint_says_which_strategy_each_book_runs():
+    """Twelve rows that differ only by an opaque id cannot be read.
+
+    The books are paired -- a rule and its mirror -- and the pair is the whole
+    comparison. A payload that does not name the signal or say which side it
+    takes leaves the reader unable to tell one from the other.
+    """
+    from tbot.research.lab import BOOKS
+
+    for spec in BOOKS:
+        assert spec.signal and spec.hypothesis, spec.book_id

@@ -44,6 +44,7 @@ from tbot.ops.health import SourceRegistry
 from tbot.risk.exits import ExitRules
 from tbot.risk.portfolio import Portfolio
 from tbot.risk.rules import passes_liquidity
+from tbot.storage.roundtrips import load_round_trips, pnl_summary
 
 __all__ = ["FEATURES", "DashboardState", "create_app"]
 
@@ -138,6 +139,12 @@ class DashboardState:
     regime: object | None = None
     regime_reader: object | None = None
     chain_router: object | None = None
+    agents: object | None = None
+    """The model layer, held here because the proposer reads its state from here
+    like everything else it needs. ``None`` whenever the layer is off or has no
+    key, which is a supported configuration: the deterministic path is the floor
+    and does not need a model. Nothing in the API writes to it."""
+
     last_heartbeat: dt.datetime | None = None
     router_status: dict = field(default_factory=dict)
     restarts: list = field(default_factory=list)
@@ -163,6 +170,17 @@ class DashboardState:
     gamma: object | None = None
     vols: dict = field(default_factory=dict)
     market_view: object | None = None
+    conn: object | None = None
+    """The trade ledger, read-only from here.
+
+    The dashboard is read-only and this does not change that: nothing served
+    from this object writes, and there is no route that can. It is the same
+    connection the loop uses, which is safe because it is opened with
+    ``check_same_thread=False`` and the database is in WAL mode, so a reader
+    never blocks the writer. The alternative -- a second connection per request
+    -- was what made every history write from the trading loop fail silently
+    for 44 cycles the last time this repository guessed at SQLite threading.
+    """
     """The whole reading of the latest snapshot, written by the proposer.
 
     Published here because it is what the Strategy Lab scores its books
@@ -592,6 +610,44 @@ def create_app(state: DashboardState) -> FastAPI:
         ]
         rows.sort(key=lambda r: r["closed_at"] or "", reverse=True)
         return rows[:limit]
+
+    @app.get("/api/pnl")
+    def pnl() -> dict[str, Any]:
+        """Realised profit and loss: today, this week, and the whole record.
+
+        Realised only. Open positions are marked, and a headline number that
+        moves with a quote rather than with a decision is a number that reads
+        as performance while nothing has happened.
+
+        Every window is on the market's date, which is Eastern. At 21:34 the
+        UTC date is already tomorrow, so a UTC "today" shows an empty day
+        beside a session that has just closed.
+        """
+        if state.conn is None:
+            return {"available": False, "note": "no ledger"}
+        trips, orphans = load_round_trips(state.conn)
+        out = pnl_summary(trips, now=dt.datetime.now(dt.UTC))
+        out["available"] = True
+        # Surfaced rather than dropped: a sell with no recorded buy means the
+        # ledger and the venue disagree about what was open.
+        out["unmatched_sells"] = orphans
+        return out
+
+    @app.get("/api/trades")
+    def trades(limit: int = 100) -> dict[str, Any]:
+        """Every closed round trip, newest first, with both halves of the why.
+
+        The entry rationale and the exit rule were both already recorded on the
+        order events and nothing read them back. A trade is only a lesson if
+        you can say what you believed when you opened it and what made you
+        close it.
+        """
+        if state.conn is None:
+            return {"available": False, "trades": [], "note": "no ledger"}
+        trips, orphans = load_round_trips(state.conn)
+        rows = [t.as_row() for t in reversed(trips)][:limit]
+        return {"available": True, "trades": rows,
+                "count": len(trips), "unmatched_sells": orphans}
 
     @app.get("/api/health")
     def health() -> list[dict[str, Any]]:
@@ -1268,6 +1324,13 @@ def create_app(state: DashboardState) -> FastAPI:
                 {
                     "book": s.spec.book_id,
                     "name": s.spec.name,
+                    # What separates this book from the others. Without it the
+                    # panel shows twelve rows that differ only by an opaque id,
+                    # and the reader cannot tell a strategy from its mirror --
+                    # which is the whole comparison the pairs exist to make.
+                    "signal": s.spec.signal,
+                    "invert": s.spec.invert,
+                    "hypothesis": s.spec.hypothesis,
                     "dte": [s.spec.dte_min, s.spec.dte_max],
                     "max_cost_per_contract": s.spec.max_cost_per_contract,
                     "capital": s.spec.capital,

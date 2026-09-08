@@ -18,6 +18,8 @@ produces a view, at lower conviction, and the bot keeps trading.
 from __future__ import annotations
 
 import datetime as dt
+import logging
+import time
 from dataclasses import dataclass, field
 
 from tbot.agents.schemas import (
@@ -29,8 +31,10 @@ from tbot.agents.schemas import (
     parse_panel_view,
 )
 from tbot.data.news import EventClass, NewsCluster, score_cluster
-from tbot.llm.client import extract_json
+from tbot.llm.client import extract_json, leaks_account_state
 from tbot.llm.router import FreeFirstRouter, RouterError
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "DIRECTIONAL_PRIOR",
@@ -153,7 +157,25 @@ class AgentPanel:
     triage_threshold: float = 0.60
     panel_threshold: float = 0.75
     max_calls_per_day: int = 45
+    budget_s: float = 15.0
+    """Wall clock for all model work in one ``evaluate``, not one request.
+
+    A per-request timeout is not a bound on the stage. Measured 2026-09-08, the
+    rotation can hold four models and one free model took 167 seconds to answer,
+    inside a loop with a 60-second budget and a 30-second cycle deadline. The
+    four models that answered usefully took 1.9-6.7 seconds, so 15 seconds
+    covers two of them and stops well short of the cycle.
+    """
+
+    catalog: object | None = None
+    """The live free-model roster, held only so ``status`` can report its age.
+    The panel never reads it; the router owns model choice."""
+
     calls_today: int = 0
+    refusals: int = 0
+    """Prompts refused for carrying account state. A caller defect, counted so
+    it is visible instead of looking like an ordinary degradation."""
+
     _day: dt.date | None = None
 
     def _budget_ok(self, now: dt.datetime) -> bool:
@@ -162,12 +184,27 @@ class AgentPanel:
             self._day, self.calls_today = day, 0
         return self.calls_today < self.max_calls_per_day
 
-    def _ask(self, prompt: str, now: dt.datetime) -> tuple[dict | None, str, bool]:
-        """One model call. Returns ``(payload, raw, degraded)``."""
+    def _ask(self, prompt: str, now: dt.datetime,
+             remaining_s: float) -> tuple[dict | None, str, bool]:
+        """One model call. Returns ``(payload, raw, degraded)``.
+
+        The account-state check runs here as well as in the client, and it runs
+        *first*. The router books a request against the daily quota whether or
+        not the call succeeds, so letting a doomed prompt reach it would spend
+        budget to be refused.
+        """
         if self.router is None or self.call is None or not self._budget_ok(now):
             return None, "", True
+        if remaining_s <= 0:
+            return None, "", True
+        leak = leaks_account_state(prompt)
+        if leak:
+            log.error("agent prompt refused before dispatch: account state (%r)", leak)
+            self.refusals += 1
+            return None, "", True
         try:
-            result = self.router.complete(prompt, now=now, call=self.call, need_json=True)
+            result = self.router.complete(prompt, now=now, call=self.call,
+                                          deadline_s=remaining_s)
         except RouterError:
             return None, "", True
         self.calls_today += 1
@@ -177,6 +214,7 @@ class AgentPanel:
                  *, ceiling: float = 1.0, context: dict | None = None) -> PanelResult:
         """Read one cluster, spending model calls only where they can matter."""
         context = context or {}
+        started = time.monotonic()
         score = score_cluster(cluster, now, ceiling=ceiling)
         confidence = score.confidence
         notes: list[str] = []
@@ -198,6 +236,7 @@ class AgentPanel:
                 confidence=confidence,
             ),
             now,
+            self.budget_s - (time.monotonic() - started),
         )
         if degraded:
             notes.append("no model available; deterministic view used")
@@ -231,6 +270,7 @@ class AgentPanel:
                 iv=context.get("iv", "unknown"),
             ),
             now,
+            self.budget_s - (time.monotonic() - started),
         )
         if degraded2:
             notes.append("panel unavailable; triage view stands")
@@ -243,3 +283,24 @@ class AgentPanel:
             notes.append("panel response unparseable; REVIEW")
         return PanelResult(cluster_id=cluster.cluster_id, confidence=confidence,
                            view=view, panel=panel, model_calls=calls, notes=notes)
+
+    # ----------------------------------------------------------------- status
+    def status(self, now: dt.datetime) -> dict:
+        """What the operator needs to see, and nothing the operator can press.
+
+        Read-only by construction: the dashboard renders this dict and has no
+        route that reaches the panel. An interface that could switch the agent
+        layer on would be a second path into the decision loop.
+        """
+        out: dict = {
+            "enabled": self.router is not None and self.call is not None,
+            "calls_today": self.calls_today,
+            "call_cap": self.max_calls_per_day,
+            "budget_s": self.budget_s,
+            "prompt_refusals": self.refusals,
+        }
+        if self.router is not None:
+            out["router"] = self.router.status(now)
+        if self.catalog is not None:
+            out["catalog"] = self.catalog.status(now)
+        return out

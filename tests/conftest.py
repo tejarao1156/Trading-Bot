@@ -13,6 +13,20 @@ SNAP_ASOF = dt.date(2026, 9, 3)
 SNAP_INGEST = dt.datetime(2026, 9, 3, 13, 50, 0, tzinfo=dt.UTC)
 
 
+@pytest.fixture(autouse=True)
+def _agent_layer_off_unless_a_test_asks(monkeypatch):
+    """No test reaches OpenRouter, and no test depends on this machine's ``.env``.
+
+    Set to an empty string rather than deleted: ``build`` calls ``load_dotenv``,
+    which fills in any key that is *absent* from the environment, so a delete is
+    undone from the operator's own ``.env`` and the suite would then behave
+    differently on the one machine that has credentials -- constructing a live
+    client, fetching the model catalogue, and putting a network call inside
+    ``build``. A present-but-empty key is the switch that stays off.
+    """
+    monkeypatch.setenv("OPENROUTER_API_KEY", "")
+
+
 @pytest.fixture(scope="session")
 def chain_bytes() -> bytes:
     return gzip.open(CHAIN_GZ, "rb").read()

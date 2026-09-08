@@ -192,7 +192,12 @@ def test_a_setting_that_no_longer_exists_is_removed_not_merely_refused():
         enabled = True
 
         def __init__(self):
-            self.rows = ["max_cost_per_contract", "llm_cycle_budget_s"]
+            # A key that is genuinely gone. `llm_cycle_budget_s` stood here
+            # until the agent layer was wired in and made it real again, at
+            # which point this test was asserting that a live setting be
+            # deleted -- a test encoding a fact about the config rather than
+            # the behaviour it is named for.
+            self.rows = ["max_cost_per_contract", "retired_setting_from_2025"]
             self.deleted: list[str] = []
             self.written: list[str] = []
 
@@ -239,5 +244,6 @@ def test_a_setting_that_no_longer_exists_is_removed_not_merely_refused():
 
     spy = _Spy()
     ConfigTable(mirror=spy).seed(DEFAULTS, now="2026-09-08T00:00:00Z")
-    assert "llm_cycle_budget_s" in spy.deleted, "a dead key must not survive"
+    assert "retired_setting_from_2025" in spy.deleted, \
+        "a dead key must not survive"
     assert "max_cost_per_contract" not in spy.deleted, "a live key must"
