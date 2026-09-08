@@ -91,7 +91,11 @@ DEFAULTS: dict[str, Any] = {
     "max_chain_staleness_s": 1200,
     # --- expiry discipline (PRD 7.2 R11) ---
     "expiry_no_open_after": "15:00",
-    "expiry_force_close_at": "15:30",
+    # Minutes before the close, not a wall-clock time. The rule is "same-day
+    # expiry is out at 15:30", and 16:00 minus 30 is 15:30 -- but on a 13:00 half
+    # day a literal "15:30" is two and a half hours after the bell. Read by
+    # ExitRules.expiry_close_before_end_min.
+    "expiry_close_before_end_min": 30.0,
     # --- fees, keyed by effective date (PRD 7.4) ---
     "fee_occ_per_contract": 0.025,
     "fee_orf_per_contract": 0.0125,

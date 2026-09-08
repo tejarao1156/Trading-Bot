@@ -20,13 +20,20 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from tbot.data.chain import ChainSnapshot, parse_cboe
-from tbot.data.fetch import SEC_USER_AGENT, FetchResult, Fetcher
+from tbot.data.fetch import SEC_USER_AGENT, Fetcher, FetchResult
 from tbot.data.news import NewsItem, TimestampKind, TimestampPrecision
 
 log = logging.getLogger(__name__)
 
-__all__ = ["SourceSpec", "NEWS_SOURCES", "CHAIN_SOURCES", "parse_rss", "parse_stocktwits",
-           "fetch_news", "fetch_chain"]
+__all__ = [
+    "CHAIN_SOURCES",
+    "NEWS_SOURCES",
+    "SourceSpec",
+    "fetch_chain",
+    "fetch_news",
+    "parse_rss",
+    "parse_stocktwits",
+]
 
 
 def _parse_rfc822(value: str) -> dt.datetime | None:

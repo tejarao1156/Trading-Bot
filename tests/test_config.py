@@ -146,12 +146,10 @@ def test_max_dte_is_overridable_and_not_a_hardcoded_ceiling():
 # reader fails this test.
 _PENDING_KEYS = frozenset({
     "day_trade_policy",
-    "expiry_force_close_at",
     "fee_occ_per_contract",
     "fee_orf_per_contract",
     "fee_taf_per_contract_sell",
     "fee_sec_per_million_sell",
-    "commission_per_contract",
     "chain_poll_seconds",
     "news_poll_seconds",
     "kill_switch_daily_loss_fraction",

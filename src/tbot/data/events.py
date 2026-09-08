@@ -30,15 +30,15 @@ from enum import StrEnum
 from tbot.data.news import EventClass, NewsCluster
 
 __all__ = [
-    "Timing",
-    "ScheduledEvent",
-    "TSLA_SCHEDULE",
     "SCHEDULED_CLASSES",
+    "TSLA_SCHEDULE",
     "UNSCHEDULED_CLASSES",
+    "ScheduledEvent",
+    "Timing",
     "classify_timing",
-    "upcoming_events",
-    "next_scheduled",
     "is_in_event_window",
+    "next_scheduled",
+    "upcoming_events",
 ]
 
 
@@ -128,11 +128,13 @@ def classify_timing(cluster: NewsCluster, *, now: dt.datetime | None = None,
     if _FORWARD_LOOKING.search(titles):
         return Timing.SCHEDULED
 
-    if any(e.contains(now) for e in schedule):
-        # Inside a known window, even an unusual-looking headline is coloured by
-        # the event everyone is waiting for.
-        if cluster.event_class in SCHEDULED_CLASSES:
-            return Timing.SCHEDULED
+    # Inside a known window, even an unusual-looking headline is coloured by the
+    # event everyone is waiting for. Class first: it is a set membership, while
+    # the window test walks the whole schedule.
+    if cluster.event_class in SCHEDULED_CLASSES and any(
+        e.contains(now) for e in schedule
+    ):
+        return Timing.SCHEDULED
 
     if cluster.event_class in SCHEDULED_CLASSES:
         return Timing.SCHEDULED

@@ -18,7 +18,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-__all__ = ["OptionQuote", "ChainSnapshot", "parse_occ_symbol", "parse_cboe"]
+__all__ = ["ChainSnapshot", "OptionQuote", "parse_cboe", "parse_occ_symbol"]
 
 # OCC 21-character symbol: root(6, space-padded) + YYMMDD + C/P + strike(8, x1000)
 _OCC_RE = re.compile(r"^(?P<root>[A-Z0-9]{1,6})(?P<yy>\d{2})(?P<mm>\d{2})(?P<dd>\d{2})(?P<right>[CP])(?P<strike>\d{8})$")
@@ -202,7 +202,7 @@ def parse_cboe(
     *,
     ingest_ts: dt.datetime,
     asof: dt.date | None = None,
-    tz: dt.timezone = dt.timezone.utc,
+    tz: dt.timezone = dt.UTC,
 ) -> ChainSnapshot:
     """Parse the Cboe delayed-quotes JSON.
 

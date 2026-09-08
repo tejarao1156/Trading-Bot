@@ -28,22 +28,22 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 
 __all__ = [
-    "SYMBOL_SPECIFIC_SOURCES",
-    "title_similarity",
-    "title_tokens",
-    "TimestampKind",
-    "TimestampPrecision",
-    "EventClass",
-    "SOURCE_RELIABILITY",
     "HALF_LIFE_S",
     "SOCIAL_SOURCES",
-    "NewsItem",
+    "SOURCE_RELIABILITY",
+    "SYMBOL_SPECIFIC_SOURCES",
+    "EventClass",
     "NewsCluster",
-    "normalise_title",
-    "title_hash",
+    "NewsItem",
+    "TimestampKind",
+    "TimestampPrecision",
     "classify",
     "cluster_items",
+    "normalise_title",
     "score_cluster",
+    "title_hash",
+    "title_similarity",
+    "title_tokens",
 ]
 
 
@@ -427,12 +427,11 @@ def score_cluster(
     raw = r * c * d
     conf = min(raw, 1.0)
     capped_by = None
-    if cluster.is_social_only:
-        # Belt and braces. Social priors are already 0.20, so this rarely binds,
-        # but the cap must hold even if a prior is later raised: a message-board
-        # surge must never on its own clear the action threshold.
-        if conf > SOCIAL_CONFIDENCE_CAP:
-            conf, capped_by = SOCIAL_CONFIDENCE_CAP, "social_only"
+    # Belt and braces. Social priors are already 0.20, so this rarely binds, but
+    # the cap must hold even if a prior is later raised: a message-board surge
+    # must never on its own clear the action threshold.
+    if cluster.is_social_only and conf > SOCIAL_CONFIDENCE_CAP:
+        conf, capped_by = SOCIAL_CONFIDENCE_CAP, "social_only"
     if conf > ceiling:
         conf, capped_by = ceiling, "capability_level"
     return ConfidenceBreakdown(r=r, c=c, d=d, raw=raw, confidence=conf, capped_by=capped_by)

@@ -27,7 +27,7 @@ import httpx
 
 from tbot.ops.health import CircuitBreaker, SourceRegistry
 
-__all__ = ["FetchResult", "Fetcher", "DEFAULT_USER_AGENT", "SEC_USER_AGENT"]
+__all__ = ["DEFAULT_USER_AGENT", "SEC_USER_AGENT", "FetchResult", "Fetcher"]
 
 # One identifying agent for every host. Spoofing a browser is both dishonest and,
 # on some sources, an explicit terms violation.
@@ -152,7 +152,7 @@ class Fetcher:
             started = time.monotonic()
             try:
                 resp = self._client.get(url, headers=req_headers)
-            except Exception as exc:                     # noqa: BLE001 - any transport failure
+            except Exception as exc:
                 last_error = f"{type(exc).__name__}: {exc}"
                 if attempt < self.max_retries:
                     self._sleep_backoff(attempt)

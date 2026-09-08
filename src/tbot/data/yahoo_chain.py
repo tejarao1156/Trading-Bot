@@ -22,6 +22,7 @@ Two limits to respect:
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import json
 
@@ -149,10 +150,10 @@ class YahooChainClient:
     def _ensure_crumb(self, force: bool = False) -> str | None:
         if self._crumb and not force:
             return self._crumb
-        try:
+        with contextlib.suppress(httpx.HTTPError):
+            # The cookie is often set by the redirect chain anyway, so a failure
+            # here is not worth abandoning the crumb fetch over.
             self._client.get(_COOKIE_URL)
-        except httpx.HTTPError:
-            pass          # the cookie is often set by the redirect chain anyway
         try:
             resp = self._client.get(_CRUMB_URL)
         except httpx.HTTPError:

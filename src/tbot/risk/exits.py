@@ -40,9 +40,10 @@ one night, and a Friday-to-Monday hold 10.5 for a weekend.
 from __future__ import annotations
 
 import datetime as dt
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 
+from tbot.config import load_config
 from tbot.market_calendar import ET, session_for
 
 __all__ = ["ExitDecision", "ExitReason", "ExitRules", "should_exit",
@@ -146,7 +147,9 @@ class ExitRules:
     worthless and a short-dated one gaps.
     """
 
-    expiry_close_before_end_min: float = 30.0
+    expiry_close_before_end_min: float = field(
+        default_factory=lambda: float(load_config()["expiry_close_before_end_min"])
+    )
     """How early a contract at or below the DTE floor is flattened.
 
     The operator's rule is that a same-day expiry is closed at **15:30 ET**,
@@ -154,7 +157,9 @@ class ExitRules:
     ``expiry_force_close_at`` said "15:30" and was read nowhere; the expiry
     branch used the general ``close_before_end_min`` instead, so a contract
     expiring today was carried to 15:40 — ten minutes past the rule, with
-    assignment risk rising the whole way.
+    assignment risk rising the whole way. That key is now
+    ``expiry_close_before_end_min`` and this field reads it, so changing the
+    policy in config changes the behaviour rather than only the documentation.
 
     Expressed as minutes before the close rather than a wall-clock time so it
     stays correct on a half day: 16:00 minus 30 is 15:30, and 13:00 minus 30 is
