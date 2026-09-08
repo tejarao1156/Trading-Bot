@@ -274,3 +274,69 @@ def test_under_the_live_cap_the_chart_can_never_open_a_position_alone():
     s = score_contract(_row(), _quiet_news(), regime=extreme, data=_Data(),
                        chart_cap=CHART_CAP_WHEN_LIVE)
     assert s.action == "hold"
+
+
+# ------------------------------------ the volatility re-weight and its threshold
+def _signal(confidence, action, *, expiry):
+    from tbot.compute.contracts import ContractRow
+    from tbot.compute.decision import ContractSignal
+
+    row = ContractRow(
+        occ_symbol="TSLA260911C00360000", strike=360.0, right="C", expiry=expiry,
+        dte=3, premium=3.0, cost=300.0, bid=2.95, ask=3.05, spread_fraction=0.033,
+        volume=9000.0, open_interest=2000.0, vol_oi=4.5, gex=0.0, delta=0.45,
+        iv=0.44, friction=10.0, unusual=True)
+    return ContractSignal(
+        row=row, direction="up", confidence=confidence, news_factor=0.2,
+        flow_factor=0.95, precedent_factor=1.0, regime_factor=1.0,
+        data_factor=0.9, action=action, quantity=1 if action == "buy" else 0)
+
+
+class _Cheap:
+    """A cheap expiry: the 1.10x case, and the only one that reaches the bug."""
+
+    richness = "cheap"
+    buyer_factor = 1.10
+
+
+def test_the_volatility_re_weight_does_not_re_impose_the_live_threshold():
+    """The mistake: ranked at 0.55 in learning mode, re-thresholded at 0.75.
+
+    `action` is a stored field, so it has to be recomputed when the volatility
+    factor changes the confidence -- but the recompute was hardcoded to the live
+    ACT_THRESHOLD of 0.75 while `rank_contracts` had been called at the learning
+    threshold of 0.55. A signal scored 0.60, ranked "buy", re-weighted upward by
+    a cheap expiry to 0.66, and silently turned back to "hold": the two
+    disagreed by exactly the range the learning run exists to explore. It bit
+    only where a volatility factor applied, which is precisely the CHEAP front
+    expiry the structural thesis is built around.
+    """
+    import datetime as dt
+
+    from tbot.compute.decision import ACT_THRESHOLD, apply_volatility
+
+    expiry = dt.date(2026, 9, 11)
+    sig = _signal(0.60, "buy", expiry=expiry)
+    out = apply_volatility([sig], {expiry: _Cheap()}, act_threshold=0.55)
+    assert out[0].confidence == pytest.approx(0.66)
+    assert out[0].action == "buy", "the learning threshold was overridden"
+    assert out[0].quantity == 1
+
+    # And the live threshold still governs when that is the one in force.
+    live = apply_volatility([sig], {expiry: _Cheap()}, act_threshold=ACT_THRESHOLD)
+    assert live[0].action == "hold"
+
+
+def test_the_re_weight_can_withdraw_an_action_but_never_create_one():
+    """Deliberate asymmetry: a signal that failed its own threshold on the
+    evidence is not lifted over it by a relative-value multiplier capped at
+    1.10."""
+    import datetime as dt
+
+    from tbot.compute.decision import apply_volatility
+
+    expiry = dt.date(2026, 9, 11)
+    held = _signal(0.52, "hold", expiry=expiry)
+    out = apply_volatility([held], {expiry: _Cheap()}, act_threshold=0.55)
+    assert out[0].confidence > 0.55
+    assert out[0].action == "hold"

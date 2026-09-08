@@ -73,7 +73,7 @@ def test_a_quiet_news_day_still_produces_a_direction_when_the_chart_has_one():
     """`propose` returned before reaching the conviction model whenever there
     was no news cluster and no structural thesis -- which is most sessions -- so
     the chart path was unreachable from the entry point."""
-    from tbot.app import _chart_only_reading
+    from tbot.compute.marketview import chart_only_reading
     from tbot.compute.regime import Extension, Momentum, Regime
 
     class _Acc:
@@ -84,7 +84,7 @@ def test_a_quiet_news_day_still_produces_a_direction_when_the_chart_has_one():
     hot = Regime(momentum=Momentum.RISING, extension=Extension.OVERBOUGHT,
                  rsi=84, macd_line=0.6, macd_signal=0.3, macd_histogram=0.3,
                  bars_used=390)
-    reading = _chart_only_reading(hot, _Acc())
+    reading = chart_only_reading(hot, _Acc())
     assert reading is not None
     assert reading.direction == "up"
 
@@ -92,7 +92,7 @@ def test_a_quiet_news_day_still_produces_a_direction_when_the_chart_has_one():
     dull = Regime(momentum=Momentum.RISING, extension=Extension.NEUTRAL, rsi=51,
                   macd_line=0.1, macd_signal=0.1, macd_histogram=0.0,
                   bars_used=390)
-    assert _chart_only_reading(dull, _Acc()) is None
+    assert chart_only_reading(dull, _Acc()) is None
 
 
 def test_data_good_enough_to_trade_is_actually_reachable():

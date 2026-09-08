@@ -14,6 +14,7 @@ from __future__ import annotations
 import datetime as dt
 from dataclasses import dataclass
 
+from tbot.compute.flow import is_unusual
 from tbot.compute.gex import contract_gex
 from tbot.data.chain import ChainSnapshot, OptionQuote
 
@@ -94,10 +95,11 @@ class ExpiryRow:
 
 def _row(q: OptionQuote, spot: float, asof: dt.date) -> ContractRow:
     vol_oi = (q.volume / q.open_interest) if q.open_interest > 0 else None
-    unusual = bool(
-        q.open_interest > 100 and q.volume > 500 and q.last > 0.10
-        and vol_oi is not None and vol_oi >= 1.25
-    )
+    # `is_unusual` rather than a copy of its four conditions. The two were
+    # written out separately here and in compute/flow.py, which is the parallel
+    # predicate this repository has already been bitten by once: the proposer's
+    # liquidity test and R3's drifted apart and proposed a contract the risk
+    # engine rejected on every cycle. One rule, one implementation.
     return ContractRow(
         occ_symbol=q.occ_symbol,
         strike=q.strike,
@@ -116,7 +118,7 @@ def _row(q: OptionQuote, spot: float, asof: dt.date) -> ContractRow:
         delta=q.delta,
         iv=q.iv,
         friction=q.round_trip_friction(),
-        unusual=unusual,
+        unusual=is_unusual(q),
     )
 
 

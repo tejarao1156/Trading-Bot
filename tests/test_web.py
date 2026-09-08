@@ -214,3 +214,36 @@ def test_a_beating_bot_reads_as_live():
     state.last_heartbeat = _dt.datetime.now(_dt.UTC)
     assert state.run_state == "live"
     assert state.is_live
+
+
+# --------------------------------------------------------------- strategy lab
+def test_the_lab_endpoint_reports_unavailable_rather_than_empty(client):
+    """A lab that is switched off must not render as a lab with nothing in it.
+
+    Three books all showing zero is a real reading -- it is what a quiet session
+    looks like -- and returning the same shape when the lab is not running would
+    make a disabled subsystem indistinguishable from a working one."""
+    body = client.get("/api/lab").json()
+    assert body["available"] is False
+    assert "not running" in body["note"]
+
+
+def test_the_lab_endpoint_carries_the_verdict_beside_every_row(client, state):
+    """A leaderboard whose top line reads as a winner while the qualification
+    sits in a field nobody opens is how a book with eleven trades gets quoted as
+    a result."""
+    import datetime as dt
+
+    from tbot.config import load_config
+    from tbot.research.lab import BOOKS, StrategyLab
+
+    state.lab = StrategyLab.build(load_config(), now=dt.datetime.now(dt.UTC))
+    body = client.get("/api/lab").json()
+    assert body["available"] is True
+    assert body["n_trials"] == len(BOOKS)
+    assert {b["book"] for b in body["books"]} == {s.book_id for s in BOOKS}
+    for row in body["books"]:
+        assert row["ready"] is False
+        assert "NOT READY" in row["readiness"]
+        assert row["provenance"] == "M"     # modelled; nobody crossed these spreads
+        assert row["score"] is None         # nothing is ranked below the floor

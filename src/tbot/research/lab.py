@@ -1,0 +1,1011 @@
+"""The Strategy Lab: several books, one market, one set of rules for judging them.
+
+The bot decides one way. That is a sample of one, and a two-week run produces
+perhaps thirty outcomes from it — which is exactly the sample floor, from a
+single configuration, with nothing to compare it against. The readiness gate can
+then only say "not yet", and it will still be saying it a month later, because
+nothing in the run distinguishes *this* configuration failing from *any*
+configuration failing.
+
+So the lab runs the same instant of market data through several books at once.
+Each has its own capital, its own economics and its own portfolio, and every one
+is graded by the same `assess_readiness`. What differs between them is the
+strategy; what does not differ is the data, the exit engine, the risk rules or
+the standard of proof.
+
+**The pipeline, and it is the PRD's:**
+
+    one chain fetch -> one shared MarketView -> fanned out to every book
+      -> per-book signal -> per-book Portfolio -> the shared should_exit
+      -> append-only event log -> leaderboard + readiness
+
+Three things about that shape are deliberate.
+
+*One fetch, one view.* The gamma flip reprices the book at 25 spot levels for
+each of four expiry floors and the volatility surface walks every quotable
+contract; doing that per book multiplies the expensive half of the cycle by the
+number of books. Worse, books reading separately-computed views are not running
+the same experiment. `MarketView` is built once and shared frozen.
+
+*One exit engine.* `should_exit` is shared and each book supplies its own
+`ExitRules`. A book with its own exit code would be testing its exit code.
+
+*Append-only rows.* See `lab_journal`; rewriting a whole JSON file each cycle is
+quadratic in a run measured in thousands of rows.
+
+**Why three books, and why these three.** Measured on the live Cboe chain,
+2026-09-08, spot $356.55 against 21-day realised volatility of 48.8%, which puts
+a one-sigma hourly move at $4.30:
+
+| Book | Tenor | Cap | Candidates | Median cost | Decay over its hold | Target needs |
+|---|---|---|---|---|---|---|
+| A short | 1-7d | $400 | 38 | $166 | 6.3% | 0.87 sigma |
+| C middle | 8-21d | $700 | 45 | $310 | 4.4% | 0.79 sigma |
+| B long | 22-45d | $1,000 | 55 | $418 | 3.7% | 0.66 sigma |
+
+Book A is the control: it is the live bot's economics, a two-hour hold against a
+symmetric 50% target and stop. The other two exist because of the row that made
+the per-contract cap worth raising in the first place — decay runs 11.6% of
+premium a day at 1-7 days and 2.3% at 22-45, a factor of five, while the
+round-trip spread only moves from $9 to $15. Time, not the spread, is what this
+book pays for, and the two-hour hold was derived for the fastest-decaying corner
+of it.
+
+The targets are not chosen to be equal; they are chosen so the *difficulty* is
+comparable. A +50% target on a 25-day contract needs 2.04 sigma inside two
+hours, against 0.87 on a 2-day one — the same rule meaning two completely
+different bets. Lengthening the hold and lowering the target brings all three to
+between 0.66 and 0.87 sigma, so what the leaderboard compares is which tenor
+delivers a reachable target, not which book was set an impossible one. Both
+targets stay symmetric with their stops, so break-even stays a fair coin at 50%
+rather than drifting to the 64-87% the earlier asymmetric geometry required.
+
+**Every book counts toward N.** Each distinct configuration is registered in
+`TrialRegistry`, and the readiness gate widens its interval by the count. A lab
+that tries twelve strategies and reports the best without saying it tried twelve
+is the overfitting this repository has already documented: at ten trials the
+expected best in-sample Sharpe from pure noise is 7.90.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import datetime as dt
+import logging
+import math
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from tbot.broker.base import Fill
+from tbot.broker.simulator import SimulatedBroker
+from tbot.compute.decision import ContractSignal, apply_volatility, rank_contracts
+from tbot.compute.marketview import MarketView
+from tbot.compute.repricer import reprice
+from tbot.market_calendar import ET
+from tbot.research.lab_journal import LabJournal
+from tbot.research.metrics import MIN_SAMPLE, Metrics, TradeResult, compute_metrics
+from tbot.research.readiness import Readiness, assess_readiness
+from tbot.research.strategy import Category, Evaluation, Horizon, StrategySpec, Verdict
+from tbot.research.strategy import eliminate as eliminate_weak
+from tbot.research.strategy import rank as rank_survivors
+from tbot.research.trials import TrialRegistry
+from tbot.risk.exits import (
+    ExitRules,
+    exit_limit,
+    should_exit,
+    too_late_to_open,
+    trading_hours_between,
+)
+from tbot.risk.order import AccountState, Leg, OrderIntent, Side
+from tbot.risk.portfolio import Portfolio
+from tbot.risk.rules import RuleContext, evaluate
+
+log = logging.getLogger(__name__)
+
+__all__ = [
+    "BOOKS",
+    "BookSpec",
+    "BookStanding",
+    "LabBook",
+    "LabTrade",
+    "StrategyLab",
+    "reachability",
+]
+
+BOOK_CAPITAL = 5_000.0
+"""Capital each book is given, and it is the same for every book on purpose.
+
+It has to clear R2 before anything else: no position may exceed 25% of equity,
+so a book holding a $400 contract needs $1,600 of equity and one holding an
+$800 contract needs $3,200. At $1,000 of capital the 25% ceiling is $250 and a
+$400 contract is refused before it is ever scored — the book would look
+disciplined and would in fact be prevented.
+
+$5,000 puts the ceiling at $1,250, which clears the most expensive book's
+$1,000 per-contract cap with room, so R2 binds on none of them. It is also the
+live account's own figure, which is what makes the control a control: the books
+differ in tenor and holding rules, and in nothing else that could explain a
+difference in outcome.
+"""
+
+
+def _budget_for(cap: float) -> float:
+    """The daily deployment budget R16 reads, derived rather than typed.
+
+    R16 rejects an order that would take the deployed total past this, so a
+    budget below the per-contract cap means no trade at the cap can ever be
+    placed — the inconsistency `config.py` already carries a warning about,
+    where the bot looks disciplined and is actually blocked. Three contracts at
+    the cap matches `max_concurrent_positions`, and stays inside R15's 60% of
+    $5,000 for every book here.
+    """
+    return 3.0 * cap
+
+
+@dataclass(frozen=True, slots=True)
+class BookSpec:
+    """One fully specified configuration. Declarative only.
+
+    It holds rules and economics and has nowhere to put a result, which is the
+    Arena guide's own most important rule enforced structurally: the model
+    writes rules, the engine computes results, and the two must not blur.
+    """
+
+    book_id: str
+    name: str
+    dte_min: int
+    dte_max: int
+    max_cost_per_contract: float
+    max_hold_hours: float
+    target_fraction: float
+    hypothesis: str
+    capital: float = BOOK_CAPITAL
+    act_threshold: float = 0.55
+    dte_aware: bool = False
+    """Whether contract *selection* is reordered by how reachable the target is.
+
+    Selection only. The factor never touches the confidence, so it cannot change
+    whether the book trades, only which contract it picks. That keeps the trade
+    counts comparable: a book that traded less often because of an extra
+    multiplier would look different from the control for a reason that is not
+    its tenor, and the leaderboard would be reading the multiplier.
+    """
+
+    @property
+    def stop_fraction(self) -> float:
+        """Symmetric with the target, always.
+
+        With a 50% stop against a 50% target the break-even win rate is 50%, a
+        fair coin. The measured alternative was the earlier geometry — a target
+        of ten times friction against a stop of half the premium — whose
+        break-even ran 64% to 87%, median 76%: the bot had to be right three
+        times in four merely to stand still.
+        """
+        return self.target_fraction
+
+    def exit_rules(self) -> ExitRules:
+        return ExitRules(
+            target_fraction=self.target_fraction,
+            stop_fraction=self.stop_fraction,
+            max_hold_hours=self.max_hold_hours,
+        )
+
+    def config(self, base: dict) -> dict:
+        """The risk engine's config, with this book's economics overlaid.
+
+        The rules are the live ones — R2 through R18, unchanged — reading this
+        book's capital and caps. A book with its own risk rules would be testing
+        its risk rules.
+        """
+        return {
+            **base,
+            "capital": self.capital,
+            "max_cost_per_contract": self.max_cost_per_contract,
+            "daily_trading_budget": _budget_for(self.max_cost_per_contract),
+        }
+
+    def trial(self) -> dict:
+        """What gets registered as one configuration in the trial registry."""
+        return {
+            "component": "strategy_lab",
+            "book": self.book_id,
+            "dte": [self.dte_min, self.dte_max],
+            "max_cost_per_contract": self.max_cost_per_contract,
+            "capital": self.capital,
+            "max_hold_hours": self.max_hold_hours,
+            "target_fraction": self.target_fraction,
+            "act_threshold": self.act_threshold,
+            "dte_aware": self.dte_aware,
+        }
+
+    def strategy_spec(self) -> StrategySpec:
+        """The same book, in the Arena guide's specification form.
+
+        Written out rather than summarised so `is_testable` can run the guide's
+        checklist over it: a rule that cannot be falsified must not consume
+        evaluation budget.
+        """
+        return StrategySpec(
+            strategy_id=self.book_id,
+            name=self.name,
+            category=Category.MULTI_FACTOR,
+            horizon=Horizon.INTRADAY,
+            entry_rule=(
+                f"buy one contract when the shared conviction, flow, precedent, "
+                f"chart and data-quality product reaches "
+                f"{self.act_threshold:.2f}, within {self.dte_min}-{self.dte_max} "
+                f"days to expiry and at or under ${self.max_cost_per_contract:.0f}"
+            ),
+            exit_rule=(
+                f"close at +{self.target_fraction:.0%} of premium, or after "
+                f"{self.max_hold_hours:.1f} trading hours, or 20 minutes before "
+                f"the close; never held overnight"
+            ),
+            stop_rule=f"close at -{self.stop_fraction:.0%} of premium",
+            take_profit_rule=f"close at +{self.target_fraction:.0%} of premium",
+            filters=("R3 liquidity: premium at or above $0.50, bid-ask at or "
+                     "under 5% of mid, open interest at or above 200"),
+            position_sizing=("one contract; size comes from the threshold being "
+                             "cleared, not from how far above it the score sits"),
+            when_not_to_trade=("outside the regular session, inside an earnings "
+                               "blackout, on a contract expiring today, or when "
+                               "data accuracy is under 60%"),
+            hypothesis=self.hypothesis,
+            why_edge=("decay runs 11.6% of premium a day at 1-7 days and 2.3% at "
+                      "22-45 while the round-trip spread only moves $9 to $15, so "
+                      "the tenor a directional view is expressed in should matter "
+                      "more than the spread paid for it"),
+            main_risk=("a longer hold buys a cheaper decay rate and pays for it "
+                       "with exposure to a move it cannot exit; at these sample "
+                       "sizes neither effect is separable from noise"),
+            delta_min=0.08,
+            delta_max=0.65,
+            dte_min=self.dte_min,
+            dte_max=self.dte_max,
+        )
+
+
+BOOKS: tuple[BookSpec, ...] = (
+    BookSpec(
+        book_id="A_short",
+        name="Short-dated control",
+        dte_min=1,
+        dte_max=7,
+        max_cost_per_contract=400.0,
+        max_hold_hours=2.0,
+        target_fraction=0.50,
+        hypothesis=("the live bot's own economics, run unchanged so every other "
+                    "book has something to be different from"),
+    ),
+    BookSpec(
+        book_id="C_middle",
+        name="Middle tenor, reachability-ranked",
+        dte_min=8,
+        dte_max=21,
+        max_cost_per_contract=700.0,
+        max_hold_hours=3.5,
+        target_fraction=0.35,
+        dte_aware=True,
+        hypothesis=("halving the decay rate is worth a smaller target if the "
+                    "target stays reachable inside the hold"),
+    ),
+    BookSpec(
+        book_id="B_long",
+        name="Longer-dated, DTE-aware",
+        dte_min=22,
+        dte_max=45,
+        max_cost_per_contract=1_000.0,
+        max_hold_hours=6.0,
+        target_fraction=0.25,
+        dte_aware=True,
+        hypothesis=("at a fifth of the decay rate a directional view has all day "
+                    "to be right, and a 25% target is the largest one that stays "
+                    "inside a single session's movement"),
+    ),
+)
+"""The roster. Book A is the control; B and C vary tenor, hold and target together.
+
+Book B's six-hour clock is longer than the session remaining at most opens, so
+`SESSION_END` rather than `TIME` is usually what closes it. That is the intended
+reading of "hold all day": nothing in this universe is carried overnight, and the
+clock exists to bound a position opened at the bell, not to invent a way around
+the flatten.
+"""
+
+_MIN_DTE_FLOOR = 1
+"""No book may reach a contract expiring today.
+
+R18 refuses to buy one — measured at -4.71% per trade against other option
+trades, t=-10.09 — so a book whose band included it would spend its candidate
+budget on contracts the risk engine rejects every cycle. That is the desync this
+repository has already paid for: the proposer and R3 disagreed about liquidity
+and proposed a rejected contract on every single tick.
+"""
+
+
+def reachability(
+    row,
+    quote,
+    *,
+    sigma_hourly: float | None,
+    hold_hours: float,
+    target_fraction: float,
+) -> tuple[float, str]:
+    """How many sigma of underlying movement this contract's target needs.
+
+    Returns a bounded factor and the sentence explaining it, in the shape every
+    other factor in this codebase uses.
+
+    The arithmetic is one line of option algebra and it is what makes a tenor
+    choice concrete. Over a hold of ``h`` trading hours the underlying moves one
+    sigma of ``sigma_hourly * sqrt(h)``; the contract captures ``delta`` of that
+    per share, so it gains ``delta * move * 100 / cost`` as a fraction of its own
+    premium. Meanwhile it loses ``|theta| * h / 6.5 / premium`` to time whether
+    or not the move happens. The target has to cover both.
+
+    Measured on the live chain 2026-09-08 at a $4.30 one-sigma hour: a +50%
+    target needs 0.87 sigma at 1-7 days, 1.40 at 8-21 and 2.04 at 22-45, inside
+    the same two-hour hold. The same rule is three different bets, and the
+    middle column is why the books do not share a target.
+
+    An unmeasurable reachability returns the floor, not the neutral value. That
+    is the conservative direction here and it is stated rather than silent: a
+    contract whose delta or theta the source did not publish is one this cannot
+    price the target of, and preferring it over one it can would be reading
+    absent data as favourable.
+    """
+    if sigma_hourly is None:
+        # All-or-nothing, so every contract in the book gets the same 1.0 and the
+        # ordering is simply unchanged. Neutral is correct here where the floor
+        # would not be: the missing input is the view's, not the contract's.
+        return 1.0, "no volatility baseline, so reachability is not measured"
+    delta, theta, premium = abs(quote.delta), abs(quote.theta), row.premium
+    if delta <= 0 or premium <= 0:
+        return 0.70, "no delta or premium published, so the target is unpriceable"
+    move = delta * sigma_hourly * math.sqrt(hold_hours) * 100.0 / (premium * 100.0)
+    if move <= 0:
+        return 0.70, "the contract captures no measurable move"
+    decay = theta * (hold_hours / 6.5) / premium if theta else 0.0
+    sigmas = (target_fraction + decay) / move
+    # Bounded 0.70 to 1.00, and never above 1.00: a selection preference must
+    # not be able to promote a contract past its own evidence.
+    factor = max(0.70, min(1.0, 1.0 - 0.15 * (sigmas - 1.0)))
+    return factor, (f"+{target_fraction:.0%} needs {sigmas:.2f} sigma in "
+                    f"{hold_hours:.1f}h, decay {decay:.1%}")
+
+
+def _reorder_by_reachability(
+    signals: list[ContractSignal], view: MarketView, spec: BookSpec
+) -> list[ContractSignal]:
+    """Prefer the contract whose target is reachable, without changing the score.
+
+    Deliberately not folded into the confidence. Every other factor here is a
+    multiplier on a number that then meets a threshold, and doing that would
+    make a DTE-aware book trade *less often* than the control for a reason that
+    is not its tenor — so a difference in trade count on the leaderboard would
+    be measuring this function rather than the strategy. It reorders and records
+    its reason; the threshold sees what it saw before.
+    """
+    scored: list[tuple[float, ContractSignal]] = []
+    for sig in signals:
+        quote = view.quote(sig.row.occ_symbol)
+        if quote is None:
+            scored.append((sig.confidence * 0.70, sig))
+            continue
+        factor, why = reachability(
+            sig.row, quote, sigma_hourly=view.sigma_hourly,
+            hold_hours=spec.max_hold_hours, target_fraction=spec.target_fraction)
+        scored.append((sig.confidence * factor,
+                       dataclasses.replace(sig, reasons=[*sig.reasons,
+                                                         f"reachability {factor:.2f}x: {why}"])))
+    scored.sort(key=lambda pair: -pair[0])
+    return [sig for _, sig in scored]
+
+
+@dataclass(frozen=True, slots=True)
+class LabTrade:
+    """One closed round trip in one book, net of every cost.
+
+    ``net``, ``opened`` and ``won`` are the three attributes `assess_readiness`
+    reads. They are named for it deliberately: the gate is the arbiter, and a
+    book that had to be reshaped before it could be graded would be a book
+    graded by something else.
+    """
+
+    book_id: str
+    occ_symbol: str
+    opened: dt.date
+    opened_at: dt.datetime
+    closed_at: dt.datetime
+    entry_price: float
+    exit_price: float
+    quantity: int
+    fees: float
+    friction: float
+    held_hours: float
+    exit_reason: str
+    dte: int
+    delta: float
+    carried_by: str
+    confidence: float
+    unusual: bool
+    repriced_theo: float | None
+    """What the repricer thought the contract was worth at entry.
+
+    Carried so the realised outcome can be read against the model that priced
+    it. `Fill.divergence` measures the same thing on the fill; this keeps it on
+    the trade, where the profit and loss is."""
+
+    @property
+    def gross(self) -> float:
+        """Before fees. The spread is already inside the fill prices."""
+        return (self.exit_price - self.entry_price) * 100.0 * self.quantity
+
+    @property
+    def net(self) -> float:
+        return self.gross - self.fees
+
+    @property
+    def won(self) -> bool:
+        return self.net > 0
+
+    def as_result(self) -> TradeResult:
+        """The metrics module's own record.
+
+        Provenance is ``M``, modelled, and that is the weakest tier on purpose.
+        The quotes are recorded and the fill is not: nobody crossed this spread.
+        `compute_metrics` reports the weakest tier present, so a lab result can
+        never be quoted as a recorded one.
+        """
+        return TradeResult(pnl=self.net, gross_pnl=self.gross,
+                           friction=self.friction, fees=self.fees,
+                           held_s=self.held_hours * 3600.0, provenance="M")
+
+    def row(self) -> dict:
+        return {
+            "key": f"{self.book_id}|close|{self.occ_symbol}|{self.closed_at:%Y%m%dT%H%M}",
+            "event": "close", "book": self.book_id, "ts": self.closed_at.isoformat(),
+            "occ": self.occ_symbol, "opened_at": self.opened_at.isoformat(),
+            "entry": self.entry_price, "exit": self.exit_price,
+            "quantity": self.quantity, "fees": round(self.fees, 4),
+            "friction": round(self.friction, 4), "net": round(self.net, 2),
+            "held_hours": round(self.held_hours, 3), "reason": self.exit_reason,
+            "dte": self.dte, "delta": self.delta, "carried_by": self.carried_by,
+            "confidence": self.confidence, "unusual": self.unusual,
+            "theo": self.repriced_theo,
+        }
+
+
+@dataclass
+class LabBook:
+    """One book: its rules, its money, its positions, its closed trades."""
+
+    spec: BookSpec
+    portfolio: Portfolio
+    broker: SimulatedBroker
+    trades: list[LabTrade] = field(default_factory=list)
+    open_meta: dict[str, dict] = field(default_factory=dict)
+    """What was believed when each open position was entered, kept until it
+    closes so the trade can be attributed rather than reconstructed."""
+
+    @classmethod
+    def build(cls, spec: BookSpec) -> LabBook:
+        return cls(spec=spec, portfolio=Portfolio(starting_cash=spec.capital),
+                   broker=SimulatedBroker())
+
+    def equity(self, marks: dict[str, float]) -> float:
+        return self.portfolio.equity(marks)
+
+    def metrics(self) -> Metrics:
+        return compute_metrics([t.as_result() for t in self.trades],
+                               starting_equity=self.spec.capital)
+
+    def readiness(self, *, n_trials: int) -> Readiness:
+        return assess_readiness(self.trades, n_trials=n_trials,
+                                starting_capital=self.spec.capital)
+
+
+@dataclass(frozen=True, slots=True)
+class BookStanding:
+    """One row of the leaderboard, with the reason behind every number."""
+
+    spec: BookSpec
+    metrics: Metrics
+    readiness: Readiness
+    verdict: Verdict
+    verdict_reasons: list[str]
+    equity: float
+    open_positions: int
+    score: float | None = None
+    """The Arena's weighted score, or ``None`` below the sample floor.
+
+    `rank` refuses to score a book with fewer than thirty trades, and that is
+    the right refusal: a leaderboard mixing a 200-trade record with an 8-trade
+    one is worse than no leaderboard, because the eye goes to the top row.
+    """
+
+    def summary(self) -> str:
+        head = (f"{self.spec.book_id:<9} {self.spec.dte_min:>2}-{self.spec.dte_max:<2}d "
+                f"${self.spec.max_cost_per_contract:>6,.0f} cap  "
+                f"{self.metrics.n_trades:>3} trades  "
+                f"net ${self.metrics.total_pnl:>9,.2f}  "
+                f"equity ${self.equity:>9,.2f}")
+        if self.score is not None:
+            head += f"  score {self.score:.3f}"
+        return f"{head}\n{'':11}{self.readiness.summary()}"
+
+
+@dataclass
+class StrategyLab:
+    """Runs every book against one shared view, and grades them the same way.
+
+    The lab always fills, unlike the engine, which defaults to ``dry_run``.
+    There is no venue to protect: the broker is the internal simulator and the
+    money is invented, so refusing to fill would produce a run in which nothing
+    was ever learned about anything.
+    """
+
+    config: dict
+    books: list[LabBook]
+    journal: LabJournal
+    registry: TrialRegistry | None = None
+    chart_cap: float = 1.0
+    cycles: int = 0
+
+    @classmethod
+    def build(cls, config: dict, *, specs: tuple[BookSpec, ...] = BOOKS,
+              journal_path: Path | None = None,
+              registry: TrialRegistry | None = None,
+              now: dt.datetime | None = None,
+              chart_cap: float = 1.0) -> StrategyLab:
+        """Assemble the lab and register every configuration it will try.
+
+        Registration happens here rather than when a book first trades, and the
+        difference matters: a configuration that is evaluated and produces
+        nothing still counts toward N. Those are exactly the ones a selective
+        memory drops, and dropping them turns a search into a discovery.
+        """
+        lab = cls(config=config, books=[LabBook.build(s) for s in specs],
+                  journal=LabJournal(path=journal_path), registry=registry,
+                  chart_cap=chart_cap)
+        if registry is not None:
+            at = now or dt.datetime.now(dt.UTC)
+            for spec in specs:
+                registry.record(spec.trial(), now=at, outcome="lab")
+        lab.replay()
+        return lab
+
+    # ------------------------------------------------------------------ state
+    @property
+    def n_trials(self) -> int:
+        """Configurations ever evaluated, never fewer than the books running."""
+        registered = self.registry.n if self.registry is not None else 0
+        return max(len(self.books), registered)
+
+    def book(self, book_id: str) -> LabBook | None:
+        return next((b for b in self.books if b.spec.book_id == book_id), None)
+
+    def replay(self) -> int:
+        """Rebuild every book from the journal. Pure: places nothing, calls nothing.
+
+        Without this a restart makes the lab forget its positions while the
+        journal still records them, and the leaderboard the readiness gate reads
+        would then be computed from whatever fraction of the run happened since
+        the last crash. The bot restarted six times in four days once, which is
+        how that stops being hypothetical.
+        """
+        applied = 0
+        for row in self.journal.rows:
+            book = self.book(row.get("book", ""))
+            if book is None:
+                continue
+            if row.get("event") == "open":
+                fill = Fill(occ_symbol=row["occ"], quantity=int(row["quantity"]),
+                            price=float(row["entry"]), fees=float(row["fees"]),
+                            filled_at=dt.datetime.fromisoformat(row["ts"]),
+                            spread_at_fill=row.get("spread"))
+                if book.portfolio.apply_fill(fill, fill_key=row["key"]):
+                    book.open_meta[row["occ"]] = dict(row)
+                    applied += 1
+            elif row.get("event") == "close":
+                fill = Fill(occ_symbol=row["occ"], quantity=-int(row["quantity"]),
+                            price=float(row["exit"]), fees=0.0,
+                            filled_at=dt.datetime.fromisoformat(row["ts"]),
+                            spread_at_fill=row.get("spread"))
+                if book.portfolio.apply_fill(fill, fill_key=row["key"]):
+                    applied += 1
+                book.trades.append(_trade_from_row(row))
+                book.open_meta.pop(row["occ"], None)
+        return applied
+
+    # ------------------------------------------------------------------ cycle
+    def run_cycle(self, view: MarketView, *, now: dt.datetime | None = None) -> dict:
+        """One tick of every book against one view.
+
+        Exits run before entries in every book, and they run whatever the
+        entries do, because a budget or a trade-count limit exists to restrain
+        *new* risk and closing is how risk is reduced. Refusing to close a
+        position because the day's limit was reached is how a small loss becomes
+        the whole position.
+
+        Never raises. A failing book is recorded and the others continue, for
+        the same reason a failing stage never stops the trading cycle.
+        """
+        at = now or view.now
+        self.cycles += 1
+        marks = {sym: q.mid for sym, q in view.quotes.items() if q.mid is not None}
+        report: dict = {"at": at, "books": {}}
+        for book in self.books:
+            try:
+                closed = self._run_exits(book, view, marks, at)
+                opened = self._run_entries(book, view, marks, at)
+            except Exception as exc:                       # never stops the lab
+                log.exception("lab book %s failed this cycle", book.spec.book_id)
+                report["books"][book.spec.book_id] = {"error": f"{type(exc).__name__}: {exc}"}
+                continue
+            report["books"][book.spec.book_id] = {
+                "opened": opened, "closed": closed,
+                "open_positions": len(book.portfolio.open_positions),
+                "equity": round(book.equity(marks), 2),
+            }
+        return report
+
+    def _run_exits(self, book: LabBook, view: MarketView,
+                   marks: dict[str, float], at: dt.datetime) -> list[str]:
+        """Close what the shared rules say to close, at this book's thresholds."""
+        rules = book.spec.exit_rules()
+        closed: list[str] = []
+        for pos in list(book.portfolio.open_positions):
+            quote = view.quote(pos.occ_symbol)
+            meta = book.open_meta.get(pos.occ_symbol, {})
+            expiry = _expiry_of(quote, pos.occ_symbol)
+            decision = should_exit(
+                now=at, entry_price=pos.avg_cost, mark=marks.get(pos.occ_symbol),
+                opened_at=pos.opened_at or at, expiry=expiry,
+                theta=quote.theta if quote else None, rules=rules)
+            if not decision.should_close:
+                continue
+            if quote is None:
+                # An unclosable position is a real problem, not a skip: the
+                # contracts that vanish from a snapshot first are the delisted
+                # and the deep out-of-the-money, which are exactly the ones most
+                # in need of an exit.
+                self.journal.append({
+                    "key": f"{book.spec.book_id}|stuck|{pos.occ_symbol}|{at:%Y%m%dT%H%M}",
+                    "event": "stuck", "book": book.spec.book_id,
+                    "ts": at.isoformat(), "occ": pos.occ_symbol,
+                    "reason": decision.describe()})
+                continue
+            intent = OrderIntent(
+                legs=[Leg(quote=quote, side=Side.SELL)], quantity=abs(pos.quantity),
+                limit_price=exit_limit(quote, decision.urgency), submitted_at=at,
+                meta={"exit": True, "reason": str(decision.reason)})
+            order = book.broker.submit(
+                intent, f"{book.spec.book_id}|exit|{pos.occ_symbol}|{at:%Y%m%dT%H%M}")
+            if not order.fills:
+                continue
+            entry_price, quantity = pos.avg_cost, abs(pos.quantity)
+            book.portfolio.apply_order(order)
+            fill = order.fills[0]
+            trade = LabTrade(
+                book_id=book.spec.book_id, occ_symbol=pos.occ_symbol,
+                opened=(pos.opened_at or at).astimezone(ET).date(),
+                opened_at=pos.opened_at or at, closed_at=at,
+                entry_price=entry_price, exit_price=fill.price, quantity=quantity,
+                fees=float(meta.get("fees", 0.0)) + order.total_fees,
+                friction=float(meta.get("friction", 0.0)),
+                held_hours=trading_hours_between(pos.opened_at or at, at),
+                exit_reason=str(decision.reason), dte=int(meta.get("dte", 0)),
+                delta=float(meta.get("delta", 0.0)),
+                carried_by=str(meta.get("carried_by", "unknown")),
+                confidence=float(meta.get("confidence", 0.0)),
+                unusual=bool(meta.get("unusual", False)),
+                repriced_theo=meta.get("theo"),
+            )
+            book.trades.append(trade)
+            book.open_meta.pop(pos.occ_symbol, None)
+            self.journal.append(trade.row())
+            closed.append(f"{pos.occ_symbol} {decision.describe()}")
+        return closed
+
+    def _run_entries(self, book: LabBook, view: MarketView,
+                     marks: dict[str, float], at: dt.datetime) -> list[str]:
+        """Score, gate and fill this book's candidates.
+
+        The hard constraints run first, in `MarketView.affordable`, and the
+        account state is rebuilt for every candidate rather than once for the
+        cycle: cash and the day's friction move as orders fill, and a single
+        snapshot of account state once let six orders through on a budget with
+        room for fewer.
+        """
+        if view.reading is None:
+            return []
+        rules = book.spec.exit_rules()
+        if too_late_to_open(at, rules):
+            # Exits ran first in this same cycle, so anything opened now is sold
+            # by the next tick for SESSION_END. A round trip of spread to hold a
+            # contract for under twenty minutes is churn, and it would fill the
+            # journal with outcomes the clock decided rather than the thesis.
+            return []
+        cfg = book.spec.config(self.config)
+        rows = view.affordable(
+            config=cfg, max_cost=min(book.spec.max_cost_per_contract,
+                                     book.spec.capital * cfg["max_position_fraction"]),
+            dte_min=max(book.spec.dte_min, _MIN_DTE_FLOOR), dte_max=book.spec.dte_max,
+            delta_min=cfg["single_leg_delta_min"], delta_max=cfg["single_leg_delta_max"])
+        if not rows:
+            return []
+        signals = rank_contracts(rows, view.reading, regime=view.chart,
+                                 data=view.accuracy, chart_cap=self.chart_cap,
+                                 act_threshold=book.spec.act_threshold)
+        signals = apply_volatility(signals, view.vols,
+                                   act_threshold=book.spec.act_threshold)
+        if book.spec.dte_aware:
+            signals = _reorder_by_reachability(signals, view, book.spec)
+
+        opened: list[str] = []
+        held = {p.occ_symbol for p in book.portfolio.open_positions}
+        for sig in signals:
+            if not sig.is_actionable:
+                continue
+            if sig.row.occ_symbol in held:
+                # One position per contract. Found on the live chain
+                # 2026-09-08: book B bought TSLA261009C00385000 at 14:19 and
+                # again at 14:20, giving a two-lot position whose `avg_cost` was
+                # a blend of two entries while `open_meta` -- keyed by symbol --
+                # had been overwritten by the second, so the closed trade
+                # carried the first entry's price beside the second entry's
+                # confidence, days to expiry and repriced value. That is not a
+                # trade record, it is two trades averaged into one and then
+                # labelled with half of each.
+                #
+                # R15 does not catch it: it counts distinct open positions, and
+                # adding to one does not create another. The lab refuses instead
+                # of averaging, because a book whose outcomes cannot be
+                # attributed to the belief that opened them has nothing the
+                # readiness gate can grade.
+                continue
+            quote = view.quote(sig.row.occ_symbol)
+            if quote is None or quote.mid is None:
+                continue
+            friction = quote.round_trip_friction()
+            if friction is None:
+                continue
+            # Priced exactly the way the live proposer prices: repriced against
+            # the volatility surface, then the limit that actually reaches the
+            # market. Taking the ask instead would have been more pessimistic on
+            # price and less faithful on fills -- measured on the live chain
+            # 2026-09-08, 54 of 60 candidates fill at the repriced limit and 6
+            # rest, so a lab paying the ask would trade six contracts the live
+            # bot never gets and would never record a resting order. The
+            # difference between a book and the bot has to be the strategy, not
+            # the plumbing.
+            repriced = reprice(quote, surface=view.surface, live_spot=view.snapshot.spot,
+                               asof=view.asof, staleness_s=view.snapshot.data_age_s,
+                               now=view.now)
+            limit = repriced.marketable_limit("buy") if repriced else None
+            if limit is None:
+                # The market is asking above fair value, or the surface has no
+                # volatility for this contract. Recorded rather than skipped
+                # silently: the veto is not rare and it is not evenly spread.
+                # Measured on the same chain at 09:45 ET, minutes after the open,
+                # it refused all 60 of the busiest candidates -- Cboe was
+                # publishing 32.03% implied volatility for a quote whose own mid
+                # implied 51.6%, so the theo came out at $3.20 against a
+                # $4.80/$4.85 market -- and by 10:10 the median gap was -1.1% and
+                # it refused none of 170. A book that goes quiet for the first
+                # half hour of every session should be readable as that, not as
+                # a book that had no candidates.
+                self._record_skip(book, sig, "repricer", at)
+                continue
+            # The target R6 gates on is the one the exit rules will actually
+            # take, not `friction * 10` restated as a target so the rule can
+            # pass itself. Written out, R6 then says
+            # ``target_fraction * mid >= 10 * spread``, which is
+            # ``spread_fraction <= target_fraction / 10``: at most 5% of mid for
+            # book A's 50% target, 3.5% for C's 35% and 2.5% for B's 25%. A
+            # book taking a smaller profit has to pay a proportionally smaller
+            # spread to reach it, which is the cost rule doing real work rather
+            # than agreeing with itself.
+            intent = OrderIntent(
+                legs=[Leg(quote=quote, side=Side.BUY)], quantity=1,
+                limit_price=limit, submitted_at=at,
+                profit_target=book.spec.target_fraction * limit * 100.0,
+                quote_age_s=view.snapshot.data_age_s,
+                meta={"confidence": sig.confidence, "carried_by": sig.carried_by,
+                      "repriced": {quote.occ_symbol: repriced.theo}})
+            account = self._account_state(book, marks, at)
+            decision = evaluate(intent, RuleContext(
+                account=account, config=cfg, now=at, asof=at.astimezone(ET).date()))
+            if not decision.allowed:
+                self._record_rejection(book, sig, decision, at)
+                continue
+            order = book.broker.submit(
+                intent,
+                f"{book.spec.book_id}|open|{sig.row.occ_symbol}|{at:%Y%m%dT%H%M}")
+            if not order.fills:
+                # A resting order, and it must be recorded. The repriced limit
+                # is the mid plus a quarter of the spread, rounded up a tick,
+                # while the simulator fills a buy at the ask -- so the limit
+                # lands short exactly when a quarter of the spread is a tick or
+                # more, which is a spread of four ticks or wider. Measured on
+                # the live chain 2026-09-08, 54 of 60 candidates filled and 6
+                # rested; one that rested was a $8.90/$9.10 quote whose limit
+                # came out at $9.05. A book whose orders all rest looks exactly
+                # like a book with no candidates, and the difference is the
+                # whole diagnosis.
+                self._record_skip(book, sig, "rested", at,
+                                  detail=f"limit {limit:.2f} vs ask {quote.ask:.2f}")
+                continue
+            if book.portfolio.apply_order(order) == 0:
+                # The broker returned an order it had already filled. The
+                # idempotency key is per minute and the lab can tick faster than
+                # that, so the same intent is resubmitted and correctly refused.
+                # The book is unchanged either way; without this the cycle report
+                # counted it as a second entry, which is the duplicate the key
+                # exists to keep out of the record.
+                continue
+            held.add(sig.row.occ_symbol)
+            fill = order.fills[0]
+            row = {
+                "key": f"{book.spec.book_id}|open|{sig.row.occ_symbol}|{at:%Y%m%dT%H%M}",
+                "event": "open", "book": book.spec.book_id, "ts": at.isoformat(),
+                "occ": sig.row.occ_symbol, "entry": fill.price,
+                "quantity": abs(fill.quantity), "fees": order.total_fees,
+                "friction": friction, "spread": fill.spread_at_fill,
+                "dte": sig.row.dte, "delta": quote.delta,
+                "confidence": sig.confidence, "carried_by": sig.carried_by,
+                "unusual": sig.row.occ_symbol in view.unusual,
+                "theo": repriced.theo, "limit": limit,
+                "spot": view.snapshot.spot,
+            }
+            book.open_meta[sig.row.occ_symbol] = row
+            self.journal.append(row)
+            opened.append(f"{sig.row.occ_symbol} @ {fill.price:.2f}")
+        return opened
+
+    def _account_state(self, book: LabBook, marks: dict[str, float],
+                       at: dt.datetime) -> AccountState:
+        """Rebuilt for every candidate, from marks built once for the cycle.
+
+        Recomputed per candidate because cash, exposure and the day's friction
+        all move as orders fill, and a single snapshot of account state once let
+        six orders through on a budget with room for fewer. The *marks* are the
+        part that does not change inside a cycle, and building that dictionary
+        out of 2,200 live quotes for each of a hundred candidates in each of
+        three books is the same waste `MarketView` exists to remove.
+        """
+        equity = book.portfolio.equity(marks)
+        day = at.astimezone(ET).date()
+        return AccountState(
+            equity=equity, cash=book.portfolio.cash,
+            buying_power=max(book.portfolio.cash, 0.0),
+            account_type=self.config.get("account_type", "margin"),
+            friction_spent_today=book.portfolio.friction_spent(day),
+            open_positions=len(book.portfolio.open_positions),
+            maintenance_excess=max(book.portfolio.cash, 0.0),
+            trades_today=sum(
+                1 for p in book.portfolio.positions.values()
+                if p.opened_at is not None
+                and p.opened_at.astimezone(ET).date() == day),
+        )
+
+    def _record_skip(self, book: LabBook, sig: ContractSignal, why: str,
+                     at: dt.datetime, *, detail: str = "") -> None:
+        """A candidate the book wanted and did not get. One row a minute.
+
+        One row rather than one per candidate for the same reason the rejection
+        log keeps one: a book can want two dozen contracts a cycle, and writing
+        every near-identical refusal would bury the entries in a journal the
+        leaderboard is rebuilt from.
+        """
+        self.journal.append({
+            "key": f"{book.spec.book_id}|skip|{why}|{at:%Y%m%dT%H%M}",
+            "event": "skip", "book": book.spec.book_id, "ts": at.isoformat(),
+            "occ": sig.row.occ_symbol, "confidence": sig.confidence, "why": why,
+            "detail": detail,
+        })
+
+    def _record_rejection(self, book: LabBook, sig: ContractSignal,
+                          decision, at: dt.datetime) -> None:
+        """Why a book did nothing, kept per minute rather than per candidate.
+
+        A book that never trades looks identical to a book that is never
+        offered anything, and the difference is the whole diagnosis. One row a
+        minute per book bounds the log: recording every rejected candidate would
+        write hundreds of near-identical rows a cycle.
+        """
+        self.journal.append({
+            "key": f"{book.spec.book_id}|reject|{at:%Y%m%dT%H%M}",
+            "event": "reject", "book": book.spec.book_id, "ts": at.isoformat(),
+            "occ": sig.row.occ_symbol, "confidence": sig.confidence,
+            "codes": sorted(set(decision.reason_codes)),
+        })
+
+    # ------------------------------------------------------------ leaderboard
+    def leaderboard(self, *, marks: dict[str, float] | None = None
+                    ) -> list[BookStanding]:
+        """Every book, graded by the same gate, best first.
+
+        Ordering is by the Arena's weighted score where there is enough evidence
+        to compute one, and by realised profit only as a fallback for books that
+        are all still below the sample floor — with `Readiness` carried on every
+        row so a leading position never reads as a verdict. At thirty trades
+        from a fortnight nothing here is a finding, and `assess_readiness` says
+        so in its own words rather than leaving it to a footnote.
+        """
+        marks = marks or {}
+        n = self.n_trials
+        evaluations: list[Evaluation] = []
+        standings: dict[str, BookStanding] = {}
+        for book in self.books:
+            metrics = book.metrics()
+            verdict, reasons = eliminate_weak(metrics)
+            spec = book.spec.strategy_spec()
+            evaluations.append(Evaluation(spec=spec, metrics=metrics,
+                                          verdict=verdict, reasons=reasons))
+            standings[book.spec.book_id] = BookStanding(
+                spec=book.spec, metrics=metrics,
+                readiness=book.readiness(n_trials=n), verdict=verdict,
+                verdict_reasons=reasons, equity=book.equity(marks),
+                open_positions=len(book.portfolio.open_positions))
+
+        ranked = rank_survivors(evaluations, min_sample=MIN_SAMPLE)
+        if ranked:
+            out = [dataclasses.replace(standings[e.spec.strategy_id], score=e.score)
+                   for e in ranked]
+            out += [s for k, s in standings.items()
+                    if k not in {e.spec.strategy_id for e in ranked}]
+            return out
+        # Nothing has cleared the sample floor, so nothing is ranked. Ordering
+        # by profit here would be the failure the sample floor exists to
+        # prevent, one row lower down: on the live run of 2026-09-08 the book
+        # that had not traded at all sat at the top on $0.00 while the two that
+        # had were below it on small losses, and the eye goes to the top row.
+        # Most evidence first instead, which is the only ordering that means
+        # anything before thirty trades, and `report` says so in words.
+        return sorted(standings.values(),
+                      key=lambda s: (-s.metrics.n_trades, -s.metrics.total_pnl))
+
+    def report(self, *, marks: dict[str, float] | None = None) -> str:
+        board = self.leaderboard(marks=marks)
+        lines = [f"Strategy Lab -- {len(self.books)} books, {self.cycles} cycles, "
+                 f"N={self.n_trials} configurations counted"]
+        if all(s.score is None for s in board):
+            lines.append(f"   no book has reached the {MIN_SAMPLE}-trade floor; "
+                         f"ordered by evidence, not by result")
+        for i, standing in enumerate(board, 1):
+            lines.append(f"{i}. {standing.summary()}")
+        return "\n".join(lines)
+
+
+def _expiry_of(quote, occ_symbol: str) -> dt.date:
+    """The contract's expiry, from the quote or from its own symbol.
+
+    A held contract can vanish from a snapshot, and it is the delisted and the
+    deep out-of-the-money that go first -- exactly the positions most in need of
+    an exit, so falling back to the symbol is what keeps them closable.
+    """
+    if quote is not None:
+        return quote.expiry
+    body = occ_symbol[-15:]
+    return dt.datetime.strptime(body[:6], "%y%m%d").date()
+
+
+def _trade_from_row(row: dict) -> LabTrade:
+    """Rebuild one closed trade from its journal row. Pure."""
+    opened_at = dt.datetime.fromisoformat(row["opened_at"])
+    closed_at = dt.datetime.fromisoformat(row["ts"])
+    return LabTrade(
+        book_id=row["book"], occ_symbol=row["occ"],
+        opened=opened_at.astimezone(ET).date(), opened_at=opened_at,
+        closed_at=closed_at, entry_price=float(row["entry"]),
+        exit_price=float(row["exit"]), quantity=int(row["quantity"]),
+        fees=float(row.get("fees", 0.0)), friction=float(row.get("friction", 0.0)),
+        held_hours=float(row.get("held_hours", 0.0)),
+        exit_reason=str(row.get("reason", "")), dte=int(row.get("dte", 0)),
+        delta=float(row.get("delta", 0.0)),
+        carried_by=str(row.get("carried_by", "unknown")),
+        confidence=float(row.get("confidence", 0.0)),
+        unusual=bool(row.get("unusual", False)), repriced_theo=row.get("theo"),
+    )

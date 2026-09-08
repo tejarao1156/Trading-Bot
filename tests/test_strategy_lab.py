@@ -1,0 +1,646 @@
+"""The Strategy Lab: several books, one view, one standard of proof.
+
+Every test here is named for something that would otherwise go wrong quietly —
+books drifting apart on separately-computed data, a book prevented by a capital
+floor while looking disciplined, a leaderboard that ranks eight trades, a
+journal that loses a restart's positions, or the lab existing and never being
+called at all.
+"""
+import datetime as dt
+import json
+
+import pytest
+
+from tbot.compute.marketview import build_view
+from tbot.config import load_config
+from tbot.data.chain import ChainSnapshot, OptionQuote
+from tbot.research.lab import (
+    BOOKS,
+    BookSpec,
+    LabTrade,
+    StrategyLab,
+    reachability,
+)
+from tbot.research.lab_journal import LabJournal
+from tbot.research.trials import TrialRegistry
+
+# Mid-session Eastern on a full trading day, so R13 admits an order and the
+# session-end flatten is still hours away.
+NOW = dt.datetime(2026, 9, 8, 14, 30, tzinfo=dt.UTC)      # 10:30 ET
+ASOF = dt.date(2026, 9, 8)
+
+# Expiries chosen one per book band and all before the 2026-10-21 earnings date,
+# because R17 refuses any contract whose life spans an announcement and a
+# fixture that tripped it would be testing R17 rather than the lab.
+SHORT, MIDDLE, LONG = (dt.date(2026, 9, 11), dt.date(2026, 9, 18),
+                       dt.date(2026, 10, 9))
+
+
+def _quote(expiry, strike, right, bid, ask, *, delta=0.45, theta=-0.20,
+           volume=9000.0, oi=2000.0):
+    return OptionQuote(
+        occ_symbol=f"TSLA{expiry:%y%m%d}{right}{int(strike * 1000):08d}",
+        root="TSLA", expiry=expiry, right=right, strike=strike, bid=bid, ask=ask,
+        bid_size=50, ask_size=50, last=(bid + ask) / 2, volume=volume,
+        open_interest=oi, iv=0.44, delta=delta if right == "C" else -delta,
+        gamma=0.010, theta=theta, vega=0.20)
+
+
+@pytest.fixture()
+def chain():
+    """A chain built to give every book something to buy.
+
+    Purpose-built rather than captured, for the reason the end-to-end fixture
+    already records: the real capture yields nothing tradeable under the current
+    rules, so a lab test on it would pass by doing nothing.
+
+    Every spread is exactly one tick, and that is load bearing. The repriced buy
+    limit is the mid plus a quarter of the spread rounded up a tick, while the
+    simulator fills a buy at the ask, so at four ticks or wider the limit lands
+    short and the order rests -- measured live, 6 of 60 candidates. A fixture
+    with wide spreads would therefore test the resting path and nothing else.
+    One tick also clears R6 at every book's own target: R6 reduces to
+    ``spread_fraction <= target_fraction / 10``, which is 5% for book A, 3.5%
+    for C and 2.5% for B, against 1.65%, 0.84% and 0.56% here.
+
+    Volume and open interest are one ratio across every expiry on purpose. The
+    flow factor is measured against a contract's own tenor — the median volume
+    over open interest is 2.10 at a week and 0.34 at a month — so a fixture with
+    one absolute ratio would score the short book 0.85 and the others 0.95, and
+    the short book would then fail to clear its threshold for a reason that is
+    the fixture rather than the strategy.
+    """
+    spot = 356.55
+    quotes = [
+        _quote(SHORT, 360.0, "C", 3.00, 3.05),
+        _quote(SHORT, 352.5, "P", 3.00, 3.05),
+        _quote(MIDDLE, 362.5, "C", 5.95, 6.00),
+        _quote(MIDDLE, 350.0, "P", 5.95, 6.00),
+        _quote(LONG, 370.0, "C", 8.95, 9.00),
+        _quote(LONG, 345.0, "P", 8.95, 9.00),
+    ]
+    return ChainSnapshot(source="cboe_delayed", snapshot_ts=NOW, ingest_ts=NOW,
+                         spot=spot, quotes=quotes, publisher_stamped=True)
+
+
+class _Chart:
+    """A chart with a clear upward view, so the lab has a direction to express."""
+
+    direction = "up"
+    momentum = "rising"
+    is_known = True
+
+    def factor(self, direction):
+        return (1.05, "momentum is rising, with the view")
+
+
+@pytest.fixture()
+def view(chain):
+    return build_view(chain, [], now=NOW, chart=_Chart())
+
+
+@pytest.fixture()
+def lab(tmp_path, view):
+    cfg = load_config({"TBOT_DATA_DIR": str(tmp_path)})
+    registry = TrialRegistry(path=tmp_path / "trials.json")
+    return StrategyLab.build(cfg, journal_path=tmp_path / "lab.jsonl",
+                             registry=registry, now=NOW)
+
+
+# --------------------------------------------------- one fetch, one view
+def test_every_book_scores_the_same_view_object(lab, view):
+    """Two books reading separately-computed gamma and volatility are not running
+    the same experiment, and the difference between them stops being the
+    strategy. The view is built once and handed round frozen."""
+    seen = []
+    original = lab._run_entries
+
+    def spy(book, v, marks, at):
+        seen.append(v)
+        return original(book, v, marks, at)
+
+    lab._run_entries = spy
+    lab.run_cycle(view, now=NOW)
+    assert len(seen) == len(lab.books)
+    assert all(v is view for v in seen)
+
+
+def test_the_view_is_frozen_so_a_book_cannot_edit_what_the_others_see(view):
+    with pytest.raises((AttributeError, TypeError)):
+        view.reading = None
+
+
+# ------------------------------------------------ hard constraints first
+def test_hard_constraints_run_before_the_limit_truncates(view):
+    """Rank only what you can buy. Truncating a universe by traded value and
+    *then* filtering for affordability is the same mistake as ranking first: the
+    contracts that survive the truncation are not the ones the account can
+    buy."""
+    cfg = load_config()
+    rows = view.affordable(config=cfg, max_cost=400.0, dte_min=1, dte_max=7,
+                           limit=1)
+    assert len(rows) == 1
+    assert rows[0].cost <= 400.0
+    assert rows[0].dte <= 7
+
+
+def test_a_book_never_reaches_a_contract_expiring_today(lab, chain):
+    """R18 refuses to buy an option expiring today, measured at -4.71% per trade
+    against other option trades, t=-10.09. A book whose band included one would
+    spend its candidate budget on contracts the risk engine rejects every cycle,
+    which is the proposer-versus-R3 desync in a new costume."""
+    today = _quote(ASOF, 357.5, "C", 1.00, 1.02)
+    snap = ChainSnapshot(source="cboe_delayed", snapshot_ts=NOW, ingest_ts=NOW,
+                         spot=chain.spot, quotes=[today, *chain.quotes],
+                         publisher_stamped=True)
+    v = build_view(snap, [], now=NOW, chart=_Chart())
+    short = lab.book("A_short")
+    rows = v.affordable(config=short.spec.config(lab.config), max_cost=400.0,
+                        dte_min=max(short.spec.dte_min, 1),
+                        dte_max=short.spec.dte_max)
+    assert all(r.dte >= 1 for r in rows)
+    assert today.occ_symbol not in {r.occ_symbol for r in rows}
+
+
+# ----------------------------------------------------- capital and rules
+def test_each_book_has_capital_enough_that_r2_rejects_nothing():
+    """At $1,000 of capital the 25% per-position ceiling is $250 and a $400
+    contract is refused before it is ever scored. The book would look
+    disciplined and would in fact be prevented."""
+    fraction = load_config()["max_position_fraction"]
+    for spec in BOOKS:
+        ceiling = spec.capital * fraction
+        assert ceiling > spec.max_cost_per_contract, (
+            f"{spec.book_id}: R2 ceiling ${ceiling:,.0f} does not clear its own "
+            f"${spec.max_cost_per_contract:,.0f} per-contract cap")
+
+
+def test_the_daily_budget_is_never_below_the_per_contract_cap():
+    """R16 checks both, so a budget under the cap means no trade at the cap can
+    ever be placed -- the silent inconsistency config.py already carries a
+    warning about."""
+    for spec in BOOKS:
+        cfg = spec.config(load_config())
+        assert cfg["daily_trading_budget"] >= cfg["max_cost_per_contract"]
+
+
+def test_each_book_keeps_its_own_portfolio(lab, view):
+    lab.run_cycle(view, now=NOW)
+    portfolios = [b.portfolio for b in lab.books]
+    assert len({id(p) for p in portfolios}) == len(portfolios)
+    assert {b.portfolio.starting_cash for b in lab.books} == {b.spec.capital
+                                                              for b in lab.books}
+
+
+def test_targets_and_stops_stay_symmetric_so_breakeven_is_a_fair_coin():
+    """The earlier geometry -- ten times friction as a target against half the
+    premium as a stop -- produced a measured break-even of 64% to 87%, median
+    76%. Symmetric puts it back at 50%."""
+    for spec in BOOKS:
+        assert spec.stop_fraction == spec.target_fraction
+        assert spec.exit_rules().target_fraction == spec.target_fraction
+        assert spec.exit_rules().stop_fraction == spec.target_fraction
+
+
+def test_every_book_is_a_testable_specification():
+    """The guide's checklist, enforced: a rule that cannot be falsified must not
+    consume evaluation budget."""
+    for spec in BOOKS:
+        ok, problems = spec.strategy_spec().is_testable()
+        assert ok, f"{spec.book_id}: {problems}"
+
+
+# ----------------------------------------------------------- trial count
+def test_every_configuration_is_registered_before_it_trades(tmp_path, view):
+    """A configuration evaluated and abandoned still counts toward N. Those are
+    exactly the ones a selective memory drops, and dropping them turns a search
+    into a discovery."""
+    registry = TrialRegistry(path=tmp_path / "trials.json")
+    cfg = load_config({"TBOT_DATA_DIR": str(tmp_path)})
+    lab = StrategyLab.build(cfg, journal_path=tmp_path / "lab.jsonl",
+                            registry=registry, now=NOW)
+    assert registry.n == len(BOOKS)
+    assert lab.n_trials == len(BOOKS)
+    # And it survives the process: the count is on disk, not in memory.
+    assert TrialRegistry(path=tmp_path / "trials.json").n == len(BOOKS)
+
+
+def test_the_trial_count_reaches_the_readiness_gate(lab):
+    """The gate widens its interval by N. A lab that tried three configurations
+    and reported the best as though it had tried one is the overfitting this
+    repository has already documented."""
+    book = lab.book("A_short")
+    day = dt.date(2026, 8, 3)
+    book.trades = [
+        _trade(book.spec.book_id, net=120.0 if i % 10 < 7 else -60.0,
+               opened=day + dt.timedelta(days=i % 20))
+        for i in range(40)]
+    single = book.readiness(n_trials=1)
+    widened = book.readiness(n_trials=lab.n_trials)
+    assert widened.n_trials == len(BOOKS)
+    assert widened.wilson_low < single.wilson_low
+    assert any("configurations" in note for note in widened.notes)
+
+
+def _trade(book_id, *, net, opened, occ="TSLA260911C00360000"):
+    entry = 3.00
+    return LabTrade(
+        book_id=book_id, occ_symbol=occ, opened=opened,
+        opened_at=dt.datetime.combine(opened, dt.time(14, 0), tzinfo=dt.UTC),
+        closed_at=dt.datetime.combine(opened, dt.time(15, 0), tzinfo=dt.UTC),
+        entry_price=entry, exit_price=entry + net / 100.0, quantity=1,
+        fees=0.0, friction=10.0, held_hours=1.0, exit_reason="target", dte=3,
+        delta=0.45, carried_by="chart", confidence=0.6, unusual=True,
+        repriced_theo=None)
+
+
+# ------------------------------------------------------- the shared exit
+def test_the_exit_engine_is_shared_and_the_thresholds_are_the_books(lab, view):
+    """One `should_exit`, three sets of `ExitRules`. A book with its own exit
+    code would be testing its exit code."""
+    lab.run_cycle(view, now=NOW)
+    holders = [b for b in lab.books if b.portfolio.open_positions]
+    assert holders, "no book opened anything, so the exit path is untested"
+
+    # 15:45 ET, inside the twenty-minute flatten. Book B's six-hour clock would
+    # not fire until after the bell, so SESSION_END is what closes it — which is
+    # the intended reading of "hold all day" rather than a way around the
+    # flatten.
+    later = NOW + dt.timedelta(hours=5, minutes=15)
+    lab.run_cycle(view, now=later)
+    for book in holders:
+        assert book.trades, f"{book.spec.book_id} never closed"
+        assert book.trades[-1].exit_reason in ("time", "session_end", "target",
+                                               "stop", "theta", "expiry")
+
+
+def test_a_book_holds_longer_when_its_own_rules_say_so(lab, view):
+    """The whole point of a per-book `ExitRules`: at 2.5 trading hours the
+    control's two-hour clock has run out and the longer book's six-hour one has
+    not."""
+    lab.run_cycle(view, now=NOW)
+    short, long = lab.book("A_short"), lab.book("B_long")
+    if not (short.portfolio.open_positions and long.portfolio.open_positions):
+        pytest.skip("both books need a position for the comparison to mean anything")
+    lab.run_cycle(view, now=NOW + dt.timedelta(hours=2, minutes=30))
+    assert short.trades, "the two-hour clock did not fire"
+    assert not long.trades, "the six-hour clock fired early"
+
+
+# ------------------------------------------------------------ the journal
+def test_the_journal_appends_and_never_rewrites(tmp_path):
+    path = tmp_path / "lab.jsonl"
+    journal = LabJournal(path=path)
+    assert journal.append({"key": "a", "event": "open"})
+    first = path.read_text()
+    assert journal.append({"key": "b", "event": "open"})
+    assert path.read_text().startswith(first)
+    assert len(path.read_text().splitlines()) == 2
+
+
+def test_a_repeated_row_is_refused_on_its_natural_key(tmp_path):
+    """A retried cycle or a restart mid-write must not double-count a fill,
+    because the leaderboard the readiness gate grades is computed from these
+    rows."""
+    journal = LabJournal(path=tmp_path / "lab.jsonl")
+    assert journal.append({"key": "x", "event": "open"})
+    assert not journal.append({"key": "x", "event": "open"})
+    assert len(journal) == 1
+    assert len(LabJournal(path=tmp_path / "lab.jsonl")) == 1
+
+
+def test_a_row_without_a_key_is_refused(tmp_path):
+    with pytest.raises(ValueError):
+        LabJournal(path=tmp_path / "lab.jsonl").append({"event": "open"})
+
+
+def test_a_half_written_final_line_does_not_lose_the_whole_log(tmp_path):
+    """Appending is not atomic against a crash mid-line, and a log that refuses
+    to load because its last row is truncated loses everything before it too."""
+    path = tmp_path / "lab.jsonl"
+    path.write_text(json.dumps({"key": "a", "event": "open"}) + "\n{\"key\": \"b\"")
+    journal = LabJournal(path=path)
+    assert len(journal) == 1
+    assert journal.rows[0]["key"] == "a"
+
+
+def test_replay_rebuilds_the_books_and_places_nothing(tmp_path, view):
+    """Replay is pure. Rebuilding state from the event log must not re-submit an
+    order, and a lab that forgot its positions on restart would compute the
+    leaderboard from whatever fraction of the run happened since the crash."""
+    cfg = load_config({"TBOT_DATA_DIR": str(tmp_path)})
+    path = tmp_path / "lab.jsonl"
+    first = StrategyLab.build(cfg, journal_path=path, now=NOW)
+    first.run_cycle(view, now=NOW)
+    opened = {b.spec.book_id: len(b.portfolio.open_positions) for b in first.books}
+    assert any(opened.values()), "nothing opened, so replay would prove nothing"
+
+    revived = StrategyLab.build(cfg, journal_path=path, now=NOW)
+    assert {b.spec.book_id: len(b.portfolio.open_positions)
+            for b in revived.books} == opened
+    for book in revived.books:
+        assert book.broker.reconcile() == [], "replay submitted an order"
+
+
+def test_an_open_records_the_price_the_model_put_on_it(lab, view):
+    """Carried so the realised outcome can be read against the model that priced
+    the entry. Measured on the live chain 2026-09-08 the repricer's theo sat a
+    median 1.1% under the Cboe mid and 0.0% under Nasdaq's, but minutes after
+    the open it was 34% under and refused every candidate -- so the gap is worth
+    keeping on every row rather than assumed small."""
+    lab.run_cycle(view, now=NOW)
+    opens = [r for r in lab.journal.rows if r["event"] == "open"]
+    assert opens
+    assert all(r["theo"] is not None and r["limit"] > 0 for r in opens)
+
+
+def test_a_resting_order_is_recorded_rather_than_swallowed(tmp_path, chain):
+    """The mistake: the order never filled and nothing said so.
+
+    `marketable_limit` asks for the mid plus a quarter of the spread and rounds
+    up a tick, while the simulator fills a buy at the ask -- so the limit lands
+    short exactly when a quarter of the spread is a tick or more, a spread of
+    four ticks or wider. Measured live on 2026-09-08, 54 of 60 candidates filled
+    and 6 rested; one that rested was a $8.90/$9.10 quote whose limit came out
+    at $9.05. Swallowing that with a bare continue makes a book whose orders all
+    rest look exactly like a book that was never offered anything, and those two
+    need completely different fixes.
+
+    The quote here is $1.97/$2.03: six one-cent ticks, and 3.0% of mid, so it
+    passes R3's 5% gate and R6 at book A's 50% target while still resting.
+    """
+    from tbot.data.chain import ChainSnapshot
+
+    wide = ChainSnapshot(
+        source="cboe_delayed", snapshot_ts=NOW, ingest_ts=NOW, spot=chain.spot,
+        quotes=[_quote(SHORT, 365.0, "C", 1.97, 2.03)], publisher_stamped=True)
+    v = build_view(wide, [], now=NOW, chart=_Chart())
+    cfg = load_config({"TBOT_DATA_DIR": str(tmp_path)})
+    lab = StrategyLab.build(cfg, journal_path=tmp_path / "lab.jsonl", now=NOW)
+    lab.run_cycle(v, now=NOW)
+    rested = [r for r in lab.journal.rows
+              if r["event"] == "skip" and r["why"] == "rested"]
+    assert rested, "an order rested and the journal did not say so"
+    assert "limit" in rested[0]["detail"]
+    assert not [r for r in lab.journal.rows if r["event"] == "open"]
+
+
+def test_a_contract_the_repricer_refuses_is_recorded_rather_than_skipped(lab, view,
+                                                                        monkeypatch):
+    """A book that goes quiet must be readable as quiet-because-vetoed rather
+    than as a book with no candidates."""
+    import tbot.research.lab as lab_mod
+
+    monkeypatch.setattr(lab_mod, "reprice", lambda *a, **k: None)
+    lab.run_cycle(view, now=NOW)
+    skips = [r for r in lab.journal.rows if r["event"] == "skip"]
+    assert skips and all(r["why"] == "repricer" for r in skips)
+    assert not [r for r in lab.journal.rows if r["event"] == "open"]
+
+
+# ---------------------------------------------------- one entry per contract
+def test_a_book_never_averages_a_second_lot_into_an_open_position(lab, view):
+    """The mistake, found on the live chain 2026-09-08.
+
+    Book B bought TSLA261009C00385000 at 14:19 and again at 14:20. R15 does not
+    catch it -- it counts distinct open positions and adding to one does not
+    create another -- so the book ended with a two-lot position whose `avg_cost`
+    blended two entries while `open_meta`, keyed by symbol, had been overwritten
+    by the second. The closed trade then carried the first entry's price beside
+    the second entry's confidence, days to expiry and repriced value: two trades
+    averaged into one and labelled with half of each, which the readiness gate
+    cannot grade.
+    """
+    lab.run_cycle(view, now=NOW)
+    holders = [b for b in lab.books if b.portfolio.open_positions]
+    assert holders, "nothing opened, so re-entry cannot be tested"
+    before = {b.spec.book_id: [(p.occ_symbol, p.quantity, p.avg_cost)
+                               for p in b.portfolio.open_positions]
+              for b in lab.books}
+    # A later minute, so the broker's idempotency key does not refuse it and the
+    # only thing standing in the way is the lab's own rule.
+    lab.run_cycle(view, now=NOW + dt.timedelta(minutes=5))
+    after = {b.spec.book_id: [(p.occ_symbol, p.quantity, p.avg_cost)
+                              for p in b.portfolio.open_positions]
+             for b in lab.books}
+    assert after == before
+    for book in lab.books:
+        for pos in book.portfolio.open_positions:
+            assert pos.quantity == 1, "a second lot was averaged in"
+
+
+def test_a_broker_retry_inside_one_minute_is_not_reported_as_a_second_entry(lab, view):
+    """The idempotency key is per minute and the lab can tick faster than that,
+    so the same intent is resubmitted and correctly refused. Counting the
+    returned order as an entry anyway puts the duplicate the key exists to
+    prevent straight back into the record."""
+    first = lab.run_cycle(view, now=NOW)
+    opened = sum(len(b.get("opened", [])) for b in first["books"].values())
+    assert opened, "nothing opened, so the retry path is untested"
+    # The same minute, so the broker hands back the order it already filled.
+    again = lab.run_cycle(view, now=NOW + dt.timedelta(seconds=20))
+    assert all(not b.get("opened") for b in again["books"].values())
+    assert len([r for r in lab.journal.rows if r["event"] == "open"]) == opened
+
+
+# -------------------------------------------------------- reachability
+def test_reachability_is_neutral_when_there_is_no_volatility_baseline(view):
+    """All-or-nothing: the missing input is the view's, not the contract's, so
+    every contract gets the same 1.0 and the ordering is simply unchanged."""
+    row = view.rows[0]
+    factor, why = reachability(row, view.quote(row.occ_symbol), sigma_hourly=None,
+                               hold_hours=2.0, target_fraction=0.50)
+    assert factor == 1.0
+    assert "not measured" in why
+
+
+def test_reachability_penalises_a_contract_it_cannot_price(view):
+    """Unknown is not favourable. A contract whose delta the source did not
+    publish is one whose target cannot be priced, and preferring it over one
+    that can would read absent data as good news."""
+    row = view.rows[0]
+    quote = view.quote(row.occ_symbol)
+    blind = _quote(row.expiry, row.strike, row.right, quote.bid, quote.ask,
+                   delta=0.0)
+    factor, why = reachability(row, blind, sigma_hourly=4.30, hold_hours=2.0,
+                               target_fraction=0.50)
+    assert factor == 0.70
+    assert "unpriceable" in why
+
+
+def test_a_longer_hold_makes_the_same_target_more_reachable(view):
+    """The measurement the books are built on: +50% needs 2.04 sigma on a 25-day
+    contract in two hours and far less over a session."""
+    row = next(r for r in view.rows if r.dte >= 22)
+    quote = view.quote(row.occ_symbol)
+    tight, _ = reachability(row, quote, sigma_hourly=4.30, hold_hours=2.0,
+                            target_fraction=0.50)
+    roomy, _ = reachability(row, quote, sigma_hourly=4.30, hold_hours=6.0,
+                            target_fraction=0.25)
+    assert roomy > tight
+
+
+def test_reachability_reorders_but_never_promotes_past_the_threshold(lab, view):
+    """It is a selection preference, not a multiplier on confidence. Folding it
+    into the score would make a DTE-aware book trade less often than the control
+    for a reason that is not its tenor, and the leaderboard would be reading
+    this function."""
+    from tbot.research.lab import _reorder_by_reachability
+
+    book = lab.book("B_long")
+    cfg = book.spec.config(lab.config)
+    rows = view.affordable(config=cfg, max_cost=book.spec.max_cost_per_contract,
+                           dte_min=22, dte_max=45)
+    from tbot.compute.decision import rank_contracts
+
+    signals = rank_contracts(rows, view.reading, regime=view.chart,
+                             data=view.accuracy, act_threshold=0.55)
+    reordered = _reorder_by_reachability(signals, view, book.spec)
+    assert {s.row.occ_symbol for s in reordered} == {s.row.occ_symbol for s in signals}
+    before = {s.row.occ_symbol: s.confidence for s in signals}
+    assert all(s.confidence == before[s.row.occ_symbol] for s in reordered)
+
+
+# ----------------------------------------------------------- leaderboard
+def test_the_leaderboard_refuses_to_score_below_the_sample_floor(lab, view):
+    """A leaderboard mixing a 200-trade record with an 8-trade one is worse than
+    no leaderboard, because the eye goes to the top row."""
+    lab.run_cycle(view, now=NOW)
+    lab.run_cycle(view, now=NOW + dt.timedelta(hours=5))
+    board = lab.leaderboard()
+    assert len(board) == len(BOOKS)
+    assert all(s.score is None for s in board)
+    assert all(not s.readiness.ready for s in board)
+    assert all("NOT READY" in s.readiness.summary() for s in board)
+
+
+def test_below_the_floor_the_board_is_ordered_by_evidence_not_by_profit(lab):
+    """A book that has not traded must not head the table on $0.00.
+
+    Seen on the live run of 2026-09-08: the book with no trades sat above the
+    two that had traded and lost a little, which is the sample floor's own
+    failure repeated one row lower down. Nothing is ranked below thirty trades,
+    so the only ordering that means anything is how much evidence each book has.
+    """
+    day = dt.date(2026, 8, 3)
+    lab.book("A_short").trades = [
+        _trade("A_short", net=-12.0, opened=day + dt.timedelta(days=i))
+        for i in range(3)]
+    lab.book("B_long").trades = [_trade("B_long", net=-30.0, opened=day)]
+    board = lab.leaderboard()
+    assert [s.spec.book_id for s in board] == ["A_short", "B_long", "C_middle"]
+    assert all(s.score is None for s in board)
+    assert "ordered by evidence, not by result" in lab.report()
+
+
+def test_a_book_with_a_real_record_is_graded_by_the_same_gate(lab):
+    book = lab.book("A_short")
+    day = dt.date(2026, 8, 3)
+    book.trades = [
+        _trade(book.spec.book_id, net=120.0 if i % 10 < 7 else -60.0,
+               opened=day + dt.timedelta(days=i % 20))
+        for i in range(40)]
+    standing = next(s for s in lab.leaderboard()
+                    if s.spec.book_id == "A_short")
+    assert standing.metrics.n_trades == 40
+    assert standing.readiness.trades == 40
+    assert standing.readiness.n_trials == len(BOOKS)
+    assert standing.score is not None
+
+
+def test_a_lab_result_is_never_reported_as_a_recorded_price(lab):
+    """Provenance travels with every result and tiers are never blended. Nobody
+    crossed these spreads."""
+    book = lab.book("A_short")
+    book.trades = [_trade(book.spec.book_id, net=10.0,
+                          opened=dt.date(2026, 8, 3) + dt.timedelta(days=i))
+                   for i in range(40)]
+    assert book.metrics().provenance == "M"
+
+
+def test_the_report_names_the_trial_count_it_was_selected_from(lab, view):
+    lab.run_cycle(view, now=NOW)
+    text = lab.report()
+    assert f"N={len(BOOKS)}" in text
+    for spec in BOOKS:
+        assert spec.book_id in text
+
+
+# ------------------------------------------------------------- resilience
+def test_one_failing_book_does_not_stop_the_others(lab, view, monkeypatch):
+    """A cycle never raises. A failing stage is recorded and the loop
+    continues."""
+    original = lab._run_entries
+
+    def explode(book, v, marks, at):
+        if book.spec.book_id == "A_short":
+            raise RuntimeError("boom")
+        return original(book, v, marks, at)
+
+    lab._run_entries = explode
+    report = lab.run_cycle(view, now=NOW)
+    assert "error" in report["books"]["A_short"]
+    assert "error" not in report["books"]["B_long"]
+
+
+def test_a_book_with_no_direction_opens_nothing(lab, chain):
+    """No news, no structural thesis and no chart direction is not a neutral
+    default to trade on."""
+    blind = build_view(chain, [], now=NOW, chart=None)
+    assert blind.reading is None
+    report = lab.run_cycle(blind, now=NOW)
+    assert all(not b.get("opened") for b in report["books"].values())
+
+
+# -------------------------------------------------- wired from the entry point
+def test_the_lab_runs_from_the_application_cycle(tmp_path, monkeypatch, chain):
+    """A component that is built, tested and never called is not a feature. This
+    starts at `run_once`, which is where the operator's process starts."""
+    from tbot.app import build
+
+    app = build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true"})
+    try:
+        app.engine.fetch_chain = lambda now: chain
+        app.engine.fetch_news = lambda now: []
+        app.engine.marks = lambda: {q.occ_symbol: q.mid for q in chain.quotable()}
+        app.engine.reconciled = True
+        app.dashboard.regime_reader = None
+        app.dashboard.regime = _Chart()
+        app.dashboard.daily_closes = []
+        assert app.lab is not None, "the lab was built and never wired in"
+        for i in range(3):
+            app.run_once(NOW - dt.timedelta(minutes=3 - i))
+        assert app.lab.cycles >= 1
+        assert app.dashboard.lab is app.lab
+    finally:
+        app.close()
+
+
+def test_a_lab_failure_never_stops_a_trading_cycle(tmp_path, chain):
+    from tbot.app import build
+
+    app = build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true"})
+    try:
+        app.engine.fetch_chain = lambda now: chain
+        app.engine.fetch_news = lambda now: []
+        app.engine.marks = lambda: {}
+        app.engine.reconciled = True
+        app.dashboard.regime_reader = None
+        app.dashboard.regime = _Chart()
+
+        def explode(view, now=None):
+            raise RuntimeError("lab is broken")
+
+        app.lab.run_cycle = explode
+        result = app.run_once(NOW)
+        assert result is not None
+    finally:
+        app.close()
+
+
+def test_a_spec_has_nowhere_to_record_a_result():
+    """The guide's own most important rule, enforced structurally: the rules and
+    the results are two separate jobs and must not blur together."""
+    fields = set(BookSpec.__dataclass_fields__)
+    assert not fields & {"pnl", "return", "win_rate", "sharpe", "score",
+                         "expectancy"}

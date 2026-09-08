@@ -32,7 +32,7 @@ from tbot.data.chain import ChainSnapshot
 from tbot.data.news import NewsCluster, NewsItem, cluster_items, score_cluster
 from tbot.market_calendar import ET, session_for
 from tbot.ops.health import CapabilityLadder, Level
-from tbot.risk.exits import ExitRules, should_exit
+from tbot.risk.exits import ExitRules, exit_limit, should_exit, too_late_to_open
 from tbot.risk.order import AccountState, Leg, OrderIntent, Side
 from tbot.risk.portfolio import Portfolio
 from tbot.risk.rules import RiskDecision, RuleContext, evaluate
@@ -220,6 +220,17 @@ class Engine:
             result.elapsed_s = time.monotonic() - started
             return result
 
+        # Nothing is opened inside the flatten window. Exits run before entries
+        # in this same tick, so a position bought here is sold by the next one
+        # for SESSION_END -- a full round trip of spread to hold a contract for
+        # under twenty minutes, with the outcome decided by the clock rather
+        # than by the thesis that bought it.
+        if too_late_to_open(now, self.exit_rules):
+            result.errors.append(
+                "inside the session-end flatten window; no new positions")
+            result.elapsed_s = time.monotonic() - started
+            return result
+
         # 6. Propose, gate, and only then submit.
         try:
             intents = self.propose(snapshot, clusters, result)
@@ -300,7 +311,7 @@ class Engine:
             intent = OrderIntent(
                 legs=[Leg(quote=quote, side=Side.SELL)],
                 quantity=abs(pos.quantity),
-                limit_price=_exit_limit(quote, decision.urgency),
+                limit_price=exit_limit(quote, decision.urgency),
                 submitted_at=now,
                 meta={"exit": True, "reason": str(decision.reason),
                       "detail": decision.detail},
@@ -406,21 +417,3 @@ def _expiry_from_occ(symbol: str) -> dt.date:
     """
     body = symbol[-15:]
     return dt.datetime.strptime(body[:6], "%y%m%d").date()
-
-
-def _exit_limit(quote, urgency: str) -> float:
-    """A sell limit that actually fills.
-
-    Rounded **down** to the tick, because a sell rounded to nearest can land a
-    cent above the bid and rest there. The bid is taken on every exit, urgent or
-    not. Offering the mid to split the spread landed a cent above the bid on
-    both positions in the end-to-end fixture, 0.71 against a 0.70 bid and 0.91
-    against a 0.90 bid, and a limit inside the quote does not fill: once the
-    simulator stopped filling every sell unconditionally, two exits of two
-    rested while the positions rode on, which is the failure exits exist to
-    prevent. ``urgency`` is kept because the caller still distinguishes the
-    cases and a venue model may one day sweep below the bid to get out.
-    """
-    from tbot.compute.repricer import round_to_tick
-
-    return round_to_tick(max(quote.bid, 0.01), "down")

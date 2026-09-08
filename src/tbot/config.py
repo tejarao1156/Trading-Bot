@@ -182,6 +182,17 @@ DEFAULTS: dict[str, Any] = {
     # Ignored entirely once learning_mode is false.
     "learning_act_threshold": 0.55,
     "kill_switch_daily_loss_fraction": 0.05,
+    # The Strategy Lab. On by default because it is the run's main generator of
+    # learning data: one configuration produces about thirty outcomes in a
+    # fortnight, which is exactly the sample floor with nothing to compare
+    # against, so the readiness gate could only ever say "not yet" and could not
+    # say whether it was this configuration failing or any configuration.
+    #
+    # It costs no request -- the books score the view the proposer already built
+    # -- and it can reach no venue, since its broker is the internal simulator
+    # and its money is invented. Switchable because a component that cannot be
+    # turned off is a component whose cost cannot be measured.
+    "lab_enabled": True,
     # --- storage ---
     "data_dir": os.path.join(os.path.expanduser("~"), ".trading-bot"),
     "sqlite_path": "",                  # derived from data_dir when empty
