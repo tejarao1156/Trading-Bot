@@ -86,8 +86,20 @@ BOUNDS: dict[str, tuple[float, float]] = {
     "max_trades_per_day": (1, 500),
     "daily_friction_budget_fraction": (0.001, 0.25),
     "kill_switch_daily_loss_fraction": (0.005, 0.50),
-    # Decision quality. A threshold at or below a coin flip is not a threshold.
-    "learning_act_threshold": (0.50, 0.99),
+    # Decision quality.
+    #
+    # The floor was 0.50, on the reasoning that "a threshold at or below a coin
+    # flip is not a threshold". That conflated two different quantities. This
+    # number is not a win rate: it is the product of five factors each at most
+    # 1.0 -- conviction, flow, precedent, chart and data quality -- so 0.45 of it
+    # does not mean a 45% chance of being right. With good data and flow the
+    # quality terms alone multiply to about 0.80, which caps the product well
+    # below any win-rate reading of it.
+    #
+    # 0.30 is the honest floor: below that the product can be cleared with no
+    # conviction at all, which would make it not a threshold. The upper bound is
+    # unchanged.
+    "learning_act_threshold": (0.30, 0.99),
     "min_premium": (0.05, 50.0),
     "max_spread_fraction": (0.005, 0.50),
     "max_dte": (0, 365),

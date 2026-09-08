@@ -268,8 +268,12 @@ def test_the_learning_threshold_is_below_the_operator_number_and_only_applies_wh
     cfg = load_config(env={})
     assert cfg["learning_mode"] is True
     assert cfg["learning_act_threshold"] < ACT_THRESHOLD
-    assert cfg["learning_act_threshold"] >= 0.5, (
-        "below a coin flip it is not a threshold, it is noise"
+    # Not compared against 0.5. This is the product of five factors each at
+    # most 1.0 -- conviction, flow, precedent, chart and data quality -- not a
+    # win rate, so a coin-flip comparison reads it as something it is not. With
+    # good data and flow the quality terms alone multiply to about 0.80.
+    assert cfg["learning_act_threshold"] >= 0.30, (
+        "below this the product clears with no conviction at all"
     )
 
 

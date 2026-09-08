@@ -31,12 +31,21 @@ def test_a_value_inside_the_range_is_accepted():
     assert complaints == []
 
 
-def test_a_threshold_at_or_below_a_coin_flip_is_refused():
-    """Below 0.5 it is not a threshold, it is noise."""
-    bad, _ = validate_overlay({"learning_act_threshold": 0.3}, DEFAULTS)
-    good, _ = validate_overlay({"learning_act_threshold": 0.62}, DEFAULTS)
+def test_a_threshold_low_enough_to_clear_without_conviction_is_refused():
+    """The floor was 0.50, on the reasoning that "at or below a coin flip is not
+    a threshold". That conflated two quantities.
+
+    This number is not a win rate. It is the product of five factors each at
+    most 1.0 -- conviction, flow, precedent, chart and data quality -- so 0.45 of
+    it does not mean a 45% chance of being right; with good data and flow the
+    quality terms alone multiply to about 0.80, capping the product well below
+    any win-rate reading. The honest floor is the point below which the product
+    clears with no conviction at all.
+    """
+    bad, _ = validate_overlay({"learning_act_threshold": 0.10}, DEFAULTS)
+    good, _ = validate_overlay({"learning_act_threshold": 0.44}, DEFAULTS)
     assert bad == {}
-    assert good == {"learning_act_threshold": 0.62}
+    assert good == {"learning_act_threshold": 0.44}
 
 
 def test_a_string_where_a_number_belongs_is_refused_not_coerced():

@@ -179,8 +179,29 @@ DEFAULTS: dict[str, Any] = {
     # entirely. So a lower bar here costs no statistical honesty: no conclusion
     # about profitability was available at either setting.
     #
-    # Ignored entirely once learning_mode is false.
-    "learning_act_threshold": 0.55,
+    # Lowered from 0.55 to 0.44 on a measured inconsistency, not to force
+    # trades. `Regime.direction` declares a direction from RSI 70, and under
+    # live conditions on 2026-09-08 -- flow 0.950, data 0.841, no precedent --
+    # the quality terms multiplied to 0.799, so:
+    #
+    #     RSI 70  direction up  conviction 0.560  confidence 0.447
+    #     RSI 74  direction up  conviction 0.632  confidence 0.505
+    #     RSI 78  direction up  conviction 0.704  confidence 0.562
+    #
+    # At 0.55 the system declared a clear direction across an eight-point RSI
+    # band and then declined to act on it. That band is far more common than
+    # RSI 78+, so the run was systematically missing the observations that would
+    # let the readiness gate judge the chart path at all -- and judging it is the
+    # entire purpose of learning mode.
+    #
+    # 0.44 is the point at which the chart's own minimum directional signal
+    # becomes actionable given good data. It does not open the news path to
+    # noise: today's best news cluster scores 0.275, which yields 0.220 against
+    # the same quality terms and still does not clear.
+    #
+    # Ignored entirely once learning_mode is false, where the operator's 0.75
+    # stands.
+    "learning_act_threshold": 0.44,
     "kill_switch_daily_loss_fraction": 0.05,
     # --- storage ---
     "data_dir": os.path.join(os.path.expanduser("~"), ".trading-bot"),
