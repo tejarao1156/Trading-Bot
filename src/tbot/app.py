@@ -1153,6 +1153,25 @@ def _make_proposer(config: dict, state: DashboardState,
         # exactly the short-dated contracts where the premium is richest.
         signals = apply_volatility(signals, vols, act_threshold=act_threshold)
 
+        # Published for the dashboard, exactly as the engine will use them.
+        #
+        # `/api/signals` used to re-derive this per request -- re-scoring every
+        # cluster and re-ranking the book with a fresh clock, `ceiling=1.0`
+        # instead of the level's, no `act_threshold`, and no volatility
+        # re-weighting. So the panel explaining a decision was computing a
+        # different one: it reported `threshold: 0.44` beside actions decided at
+        # the module default of 0.75, and confidences up to 30% above what the
+        # engine acted on. A contract could read 0.50 on the page and be 0.35 in
+        # the engine.
+        #
+        # One computation, published, read. The same rule that makes the
+        # proposer use R3's own liquidity predicate rather than a copy: a second
+        # implementation of a decision is a second decision.
+        state.signals = signals
+        state.signals_at = now
+        state.signals_threshold = act_threshold
+        state.signals_cap = cap
+
         surface = view.surface
         intents: list[OrderIntent] = []
 

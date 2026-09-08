@@ -90,6 +90,71 @@
   .band .name{color:var(--accent)}
   .learned{color:var(--blue)}
   footer{padding:9px 18px;border-top:1px solid var(--line);color:var(--dim);font-size:10.5px}
+  /* ---- Buy-intent scale -------------------------------------------------
+     How close the bot is to buying each contract. The operator asked for
+     "light for potential, dark for sure". This page's ground is #08090b, so
+     darker paint on a near-black row REMOVES signal -- the strongest state
+     would end up the least visible thing in the table. Read as colour depth
+     instead: a pale wash deepening to a saturated fill, which is light-to-dark
+     the way paint is and also gets brighter, which is what reads as emphasis
+     on a dark ground.
+
+     Paint goes on `td`, not `tr`: `tbody tr:hover` sets an opaque background
+     and would erase a tint on the row. Semi-transparent cells let hover show
+     through underneath.
+
+     Colour is never the only channel. Every row also carries a text label and
+     a glyph, so the scale survives greyscale and colour blindness. */
+  :root{
+    --b1:rgba(255,77,77,.05);   --b1e:rgba(255,77,77,.45);
+    --b2:rgba(255,176,32,.07);  --b2e:rgba(255,176,32,.5);
+    --b3:rgba(56,208,122,.13);  --b3e:rgba(56,208,122,.6);
+    --b4:rgba(56,208,122,.26);  --b4e:var(--good);
+    --bh:rgba(255,122,24,.16);  --bhe:var(--accent);
+  }
+  tr.bs-UNSCORED>td{}
+  tr.bs-NO>td{background:var(--b1)}
+  tr.bs-NO>td:first-child{box-shadow:inset 3px 0 0 var(--b1e)}
+  tr.bs-WAITING>td{background:var(--b2)}
+  tr.bs-WAITING>td:first-child{box-shadow:inset 3px 0 0 var(--b2e)}
+  tr.bs-CLOSE>td{background:var(--b3)}
+  tr.bs-CLOSE>td:first-child{box-shadow:inset 3px 0 0 var(--b3e)}
+  tr.bs-BUYING>td{background:var(--b4)}
+  tr.bs-BUYING>td:first-child{box-shadow:inset 3px 0 0 var(--b4e)}
+  /* HELD is bracketed on BOTH edges -- the only state that is. A structural
+     cue, so owning something never has to compete on the intensity axis with
+     wanting it. */
+  tr.bs-HELD>td{background:var(--bh)}
+  tr.bs-HELD>td:first-child{box-shadow:inset 3px 0 0 var(--bhe)}
+  tr.bs-HELD>td:last-child{box-shadow:inset -3px 0 0 var(--bhe)}
+  td.bstate{font-size:9.5px;letter-spacing:.12em;text-transform:uppercase;
+    white-space:nowrap;font-variant-numeric:tabular-nums}
+  .bs-UNSCORED td.bstate{color:var(--dim)}
+  .bs-NO td.bstate{color:var(--bad);opacity:.8}
+  .bs-WAITING td.bstate{color:var(--warn)}
+  .bs-CLOSE td.bstate{color:var(--good)}
+  .bs-BUYING td.bstate{color:var(--good);font-weight:700}
+  .bs-HELD td.bstate{color:var(--accent);font-weight:700}
+  .bs-WAITING td.bstate::before{content:"\25CB\00a0"}
+  .bs-CLOSE td.bstate::before{content:"\25D0\00a0"}
+  .bs-BUYING td.bstate::before{content:"\25CF\00a0"}
+  .bs-HELD td.bstate::before{content:"\25A0\00a0"}
+  tr.bs-stale>td{opacity:.45}
+  .blegend{margin-top:8px;padding-top:7px;border-top:1px solid var(--line);
+    font-size:10px;line-height:1.9;color:var(--dim);display:flex;
+    flex-wrap:wrap;gap:2px 16px}
+  .blegend span{white-space:nowrap}
+  .blegend b{font-weight:400;color:var(--fg)}
+  .blegend .sw{display:inline-block;width:20px;height:9px;margin-right:5px;
+    vertical-align:-1px;border:1px solid var(--line)}
+  .sw-UNSCORED{background:transparent}
+  .sw-NO{background:var(--b1);box-shadow:inset 3px 0 0 var(--b1e)}
+  .sw-WAITING{background:var(--b2);box-shadow:inset 3px 0 0 var(--b2e)}
+  .sw-CLOSE{background:var(--b3);box-shadow:inset 3px 0 0 var(--b3e)}
+  .sw-BUYING{background:var(--b4);box-shadow:inset 3px 0 0 var(--b4e)}
+  .sw-HELD{background:var(--bh);box-shadow:inset 3px 0 0 var(--bhe),
+    inset -3px 0 0 var(--bhe)}
+  .bnote{margin-top:6px;font-size:10px;color:var(--dim);line-height:1.6}
   @media(max-width:1100px){section,.s6,.s8{grid-column:span 12}}
 </style></head>
 <body>
@@ -130,12 +195,25 @@
   </section>
 
   <section class="s8">
+    <h2>What it is looking at <span class="tag" id="t-pot"></span></h2>
+    <div class="muted" style="font-size:10.5px;margin-bottom:6px" id="potnote"></div>
+    <div class="scroll" style="max-height:320px">
+      <table><thead><tr><th>Contract</th><th>Cost</th><th>Conf</th>
+        <th>Why</th><th>State</th></tr></thead>
+        <tbody id="potential"></tbody></table>
+    </div>
+    <div id="potlegend"></div>
+  </section>
+
+  <section class="s8">
     <h2>This week's contracts <span class="tag" id="t-week"></span></h2>
     <table>
       <thead><tr><th>Contract</th><th>Exp</th><th>DTE</th><th>Prem</th><th>Cost</th>
-      <th>Volume</th><th>Open int.</th><th>V/OI</th><th>GEX</th><th>IV</th><th>Bias</th></tr></thead>
+      <th>Volume</th><th>Open int.</th><th>V/OI</th><th>GEX</th><th>IV</th><th>Bias</th>
+      <th>Buy?</th></tr></thead>
       <tbody id="week"></tbody>
     </table>
+    <div id="weeklegend"></div>
   </section>
 
   <section>
@@ -500,6 +578,93 @@ function renderTrades(d){
   };
 }
 
+// ---- Buy-intent scale. The state is computed SERVER-SIDE, in one function,
+// from what the cycle actually ranked. Nothing here decides anything: it looks
+// up a class and prints a label. A second implementation of a decision is a
+// second decision, and this dashboard has already shipped one of those.
+const BS_GLYPH={HELD:"",BUYING:"",CLOSE:"",WAITING:"",NO:"",UNSCORED:""};
+
+function esc(t){
+  return String(t==null?"":t).replace(/[&<>"']/g,
+    c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+
+function buyCell(b){
+  if(!b) return '<td class="bstate muted">—</td>';
+  return `<td class="bstate" title="${esc(b.why)}">${esc(b.label)}</td>`;
+}
+
+function buyLegend(lim, stale){
+  if(!lim) return "";
+  const t = lim.threshold==null ? "the bar" : Math.round(lim.threshold*100)+"%";
+  const top = lim.dry_run ? "WOULD BUY" : "BUYING";
+  const rows = [
+    ["HELD",   "HELD",  "already owned — the quantity is on the row"],
+    ["BUYING",  top,    `scores ${t} or better right now, nothing blocking`],
+    ["CLOSE",  "CLOSE", `under ${t}, but within one volatility re-weight of it`],
+    ["WAITING","WAITING","potential — one thing outstanding, and the row names it"],
+    ["NO",     "NO",    "cannot be bought this cycle at any confidence"],
+    ["UNSCORED","—",    "not scored this cycle. Not scored is not the same as no"],
+  ];
+  const swatches = rows.map(([k,label,desc]) =>
+    `<span><i class="sw sw-${k}"></i><b>${esc(label)}</b> — ${esc(desc)}</span>`).join("");
+  // Every claim the colour makes, qualified once, where the colour is.
+  const bits = [`The bar is ${t}.`];
+  if(lim.dry_run) bits.push(
+    `Dry run is on, so nothing is submitted: <b>${esc(top)}</b> is what the `
+    +`proposer intends, not an order that exists.`);
+  if(lim.may_open===false) bits.push(
+    "<b>The capability level forbids opening right now, so nothing is scored.</b>");
+  bits.push("Eighteen risk rules run after the proposer, so a row can read "
+    +esc(top)+" and still be rejected — see Rejections.");
+  if(stale) bits.push("<b>These states are from a stale cycle.</b>");
+  return `<div class="blegend">${swatches}</div><div class="bnote">${bits.join(" ")}</div>`;
+}
+
+function renderPotential(d){
+  const tb=$("potential"); if(!tb) return;
+  if(!d||!d.available){
+    tb.innerHTML='<tr><td colspan="5" class="empty">'
+      +esc((d&&d.note)||"nothing to look at yet")+'</td></tr>';
+    $("t-pot").textContent=""; $("potnote").textContent="";
+    $("potlegend").innerHTML=""; return;
+  }
+  const rows=d.rows||[], c=d.counts||{};
+  const buying=(c.BUYING||0), close=(c.CLOSE||0), waiting=(c.WAITING||0);
+  $("t-pot").textContent =
+    `${buying} buying · ${close} close · ${waiting} waiting`;
+  // The count of what was NOT considered, stated. A short list must never read
+  // as "there is nothing out there" when most of the chain was never ranked.
+  $("potnote").textContent =
+    `${d.scored||0} contract${(d.scored||0)===1?"":"s"} scored by the engine this `
+    +`cycle. Counted but not listed: ${c.NO||0} that fail a rule outright and `
+    +`${c.UNSCORED||0} never ranked — not scored is not the same as no. `
+    +`Cost cap $${Math.round(d.cap||0).toLocaleString()} per contract.`;
+  if(!rows.length){
+    tb.innerHTML='<tr><td colspan="5" class="empty">nothing is under '
+      +'consideration this cycle</td></tr>';
+  } else {
+    tb.innerHTML=rows.map(r=>{
+      const b=r.buy||{};
+      const conf=b.confidence==null
+        ? '<span class="muted">—</span>'
+        : Math.round(b.confidence*100)+"%";
+      // CALL/PUT from `right`, never from `action`: a "sell" signal buys a put,
+      // it does not short, and the proposer builds Side.BUY unconditionally.
+      const side=r.right==="C"
+        ? '<span class="up">CALL</span>' : '<span class="down">PUT</span>';
+      return `<tr class="bs-${esc(b.state||"UNSCORED")}">`
+        +`<td>${n(r.strike,1)}${r.right} ${side} `
+        +`<span class="muted">${r.dte}d</span></td>`
+        +`<td>${money(r.cost)}</td><td>${conf}</td>`
+        +`<td style="font-size:10.5px" class="muted">${esc(b.why||"")}</td>`
+        +buyCell(b)+`</tr>`;
+    }).join("");
+  }
+  $("potlegend").innerHTML=buyLegend({
+    threshold:d.threshold, dry_run:d.dry_run, may_open:d.may_open}, false);
+}
+
 function renderLab(d){
   const tb=$("lab"); if(!tb) return;
   const books=(d&&d.books)||null;
@@ -594,12 +759,12 @@ async function refresh(){
     get("/api/market"),get("/api/cycles?limit=30"),get("/api/rejections"),
     get("/api/news"),get("/api/contracts"),get("/api/confidence"),get("/api/learning"),
     get("/api/closed"),get("/api/regime")]);
-  const [bl,rs,wl,ft,lb,pl,tr]=await Promise.all([get("/api/blockers"),
+  const [bl,rs,wl,ft,lb,pl,tr,pt]=await Promise.all([get("/api/blockers"),
     get("/api/resilience"),get("/api/watchlist"),get("/api/features"),
-    get("/api/lab"),get("/api/pnl"),get("/api/trades")]);
+    get("/api/lab"),get("/api/pnl"),get("/api/trades"),get("/api/potential")]);
 
   renderBlockers(bl); renderResilience(rs); renderWatchlist(wl); renderFeatures(ft);
-  renderLab(lb); renderPnl(pl); renderTrades(tr);
+  renderLab(lb); renderPnl(pl); renderTrades(tr); renderPotential(pt);
   if(!st){chip($("c-live"),"api unreachable","dead");return}
   // Three states, not two. "Bot not running" used to appear during an ordinary
   // startup, before the first cycle had finished, which is exactly when the
@@ -678,14 +843,18 @@ async function refresh(){
     const b=$("week");b.innerHTML="";
     for(const r of ct.week){
       const tr=document.createElement("tr");
+      const bs=(r.buy&&r.buy.state)||"UNSCORED";
+      tr.className="bs-"+bs;
       tr.innerHTML=`<td>${n(r.strike,1)}${r.right}${r.unusual?' <span style="color:var(--accent)">•</span>':''}</td>`
         +`<td class="muted">${r.expiry.slice(5)}</td><td>${r.dte}</td><td>${money(r.premium)}</td>`
         +`<td>${money(r.cost)}</td><td>${k(r.volume)}</td><td>${k(r.open_interest)}</td>`
         +`<td>${r.vol_oi==null?"—":r.vol_oi.toFixed(1)}</td><td>${mm(r.gex)}</td>`
-        +`<td>${pct(r.iv)}</td><td class="${r.bias}">${r.bias}</td>`;
+        +`<td>${pct(r.iv)}</td><td class="${r.bias}">${r.bias}</td>`
+        +buyCell(r.buy);
       b.appendChild(tr);
     }
-    if(!ct.week.length)b.innerHTML='<tr><td colspan="11" class="empty">no volume near spot</td></tr>';
+    if(!ct.week.length)b.innerHTML='<tr><td colspan="12" class="empty">no volume near spot</td></tr>';
+    $("weeklegend").innerHTML=buyLegend(ct.limits, false);
 
     renderPutCall(ct.summary);
 

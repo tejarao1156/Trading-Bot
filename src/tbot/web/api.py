@@ -12,6 +12,7 @@ its last known state as though it were current.
 from __future__ import annotations
 
 import datetime as dt
+import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -45,6 +46,14 @@ from tbot.risk.exits import ExitRules
 from tbot.risk.portfolio import Portfolio
 from tbot.risk.rules import passes_liquidity
 from tbot.storage.roundtrips import load_round_trips, pnl_summary
+from tbot.web.buystate import (
+    CONSIDERED,
+    ORDER,
+    buy_state,
+    index_signals,
+)
+
+log = logging.getLogger(__name__)
 
 __all__ = ["FEATURES", "DashboardState", "create_app"]
 
@@ -170,6 +179,28 @@ class DashboardState:
     gamma: object | None = None
     vols: dict = field(default_factory=dict)
     market_view: object | None = None
+    signals: list = field(default_factory=list)
+    """The cycle's own ranked signals, post-volatility, exactly as it used them.
+
+    Published by the proposer rather than re-derived here. `/api/signals` used
+    to re-score every cluster and re-rank the book at request time with a fresh
+    clock, `ceiling=1.0` in place of the level's, no `act_threshold` and no
+    volatility re-weighting -- so the panel that explains a decision was
+    computing a different one, and reported `threshold: 0.44` beside actions
+    decided at the module default of 0.75.
+    """
+
+    signals_at: object | None = None
+    signals_threshold: float | None = None
+    signals_cap: float | None = None
+    """The clock, bar and per-contract cap the signals above were judged with.
+
+    Carried with them because all three move: the threshold differs between
+    learning and live mode, and the cap is `min(capital x max_position_fraction,
+    max_cost_per_contract)`. A panel that re-read them from config could show a
+    state computed against a different bar than the one that produced it.
+    """
+
     conn: object | None = None
     """The trade ledger, read-only from here.
 
@@ -350,6 +381,75 @@ def _blocker_flow(state: DashboardState) -> tuple[float | None, str]:
     best = max(rows, key=lambda r: _flow_factor(r, "up")[0])
     factor, why = _flow_factor(best, "up")
     return factor, f"{best.occ_symbol}: {why} (best of {len(rows)} candidates)"
+
+
+def _week_row(r, quote, ctx: dict) -> dict:
+    """One week-table row, with how close the bot is to buying it.
+
+    ``ask_cost`` is carried because the proposer tests the **ask** against the
+    cap while the affordability funnel tested the mid. A contract at mid $7.90
+    and ask $8.20 clears the first and is dropped by the second, so a row
+    without it would render BUYING for something that is never proposed.
+    """
+    state = buy_state(
+        occ_symbol=r.occ_symbol, dte=r.dte, cost=r.cost,
+        ask_cost=(r.ask * 100.0 if r.ask else None),
+        friction=r.friction, quote=quote,
+        signal=ctx["signals"].get(r.occ_symbol),
+        watch=ctx.get("watches", {}).get(r.occ_symbol),
+        held_quantity=ctx["held"].get(r.occ_symbol, 0),
+        threshold=ctx["threshold"], cap=ctx["cap"], config=ctx["config"],
+        dry_run=ctx["dry_run"], may_open=ctx["may_open"],
+    )
+    return {
+        "symbol": r.occ_symbol, "strike": r.strike, "right": r.right,
+        "expiry": r.expiry.isoformat(), "dte": r.dte,
+        "premium": r.premium, "cost": r.cost,
+        "ask_cost": (r.ask * 100.0 if r.ask else None),
+        "spread_fraction": r.spread_fraction,
+        "volume": r.volume, "open_interest": r.open_interest,
+        "vol_oi": r.vol_oi, "gex": r.gex, "delta": r.delta,
+        "iv": r.iv, "friction": r.friction,
+        "unusual": r.unusual, "bias": r.bias,
+        "buy": state.as_dict(),
+    }
+
+
+def _buy_context(state) -> dict:
+    """Everything `buy_state` needs, gathered once per request.
+
+    Read from what the cycle published rather than recomputed. The threshold,
+    the cap and the signals all travel together for the same reason: a state
+    computed against a different bar than the one that produced it is a state
+    the engine never held.
+    """
+    cfg = getattr(state, "config", None) or {}
+    pf = state.portfolio
+    held: dict[str, int] = {}
+    if pf is not None:
+        # Snapshot before iterating: the trading loop mutates this dict.
+        for pos in list(getattr(pf, "positions", {}).values()):
+            if getattr(pos, "quantity", 0):
+                held[pos.occ_symbol] = pos.quantity
+    level = None
+    if state.cycles:
+        level = getattr(state.cycles[-1], "level", None)
+    return {
+        "signals": index_signals(getattr(state, "signals", None) or []),
+        "threshold": (state.signals_threshold
+                      if state.signals_threshold is not None
+                      else _threshold_in_force(state)),
+        "cap": (state.signals_cap if state.signals_cap is not None
+                else min(cfg.get("capital", 0.0) * cfg.get("max_position_fraction", 1.0),
+                         cfg.get("max_cost_per_contract", 1e9))),
+        "held": held,
+        "config": cfg,
+        "dry_run": bool(cfg.get("dry_run", True)),
+        # Absent a cycle, assume opening is allowed rather than painting every
+        # row as forbidden: a fresh process has not yet decided anything, and
+        # "the ladder forbids it" would be a claim about a level nobody set.
+        "may_open": bool(getattr(level, "may_open", True)) if level else True,
+    }
 
 
 def _threshold_in_force(state: DashboardState) -> float:
@@ -611,6 +711,77 @@ def create_app(state: DashboardState) -> FastAPI:
         rows.sort(key=lambda r: r["closed_at"] or "", reverse=True)
         return rows[:limit]
 
+    @app.get("/api/potential")
+    def potential(limit: int = 60) -> dict[str, Any]:
+        """Everything the bot is currently looking at, strongest intent first.
+
+        One box, so the answer to "what is it considering?" is a place rather
+        than a scan across three tables. Rows are deduplicated by contract and
+        ordered HELD, BUYING, CLOSE, WAITING, NO -- then by the engine's own
+        confidence within each state.
+
+        Only what is actually under consideration is listed: held, buying,
+        close, waiting. ``NO`` and ``UNSCORED`` are **counted and not listed**,
+        which is the difference between this box and the week table.
+
+        That distinction is the whole point. Measured on the live chain, a
+        400-row week table produced 18 rows waiting on a trigger and 297 that
+        fail a rule unconditionally -- wrong tenor, under the premium floor,
+        over the cap. Listing those 297 would bury the 18 the operator actually
+        asked to see, and dropping the count entirely would make a short list
+        read as "there is nothing out there". Counted but not listed is the
+        honest middle, and the panel prints both numbers.
+        """
+        snap = state.snapshot
+        if snap is None:
+            return {"available": False, "note": "no chain yet",
+                    "rows": [], "counts": {}}
+        asof = market_date(snap.snapshot_ts)
+        ctx = _buy_context(state)
+        by_symbol = {q.occ_symbol: q for q in snap.quotes}
+
+        # The watchlist keyed by contract, so a row waiting on a trigger is
+        # reachable. Its `confidence_if_triggered` is deliberately NOT carried
+        # into `confidence`: it is what the score would be if the binding factor
+        # reached its best, and printing it in the same column as a live score
+        # would be the 40x-optimistic mistake this dashboard already made once.
+        watches: dict[str, dict] = {}
+        try:
+            # The watchlist endpoint's own rows, not a reimplementation of
+            # them. Two builders of the same list drift, and this one only
+            # needs the trigger and the sentence naming what is outstanding.
+            for w in (watchlist().get("watches") or []):
+                occ = w.get("contract")
+                if occ:
+                    watches[occ] = w
+        except Exception:
+            log.debug("watchlist unavailable for the potential box", exc_info=True)
+        ctx["watches"] = watches
+
+        rows: list[dict[str, Any]] = []
+        counts: dict[str, int] = {k: 0 for k in ORDER}
+        for r in week_table(snap, asof, max_dte=state.config.get("max_dte", 45),
+                            limit=400):
+            row = _week_row(r, by_symbol.get(r.occ_symbol), ctx)
+            counts[row["buy"]["state"]] = counts.get(row["buy"]["state"], 0) + 1
+            if row["buy"]["state"] in CONSIDERED:
+                rows.append(row)
+
+        rows.sort(key=lambda x: (ORDER.index(x["buy"]["state"]),
+                                 -(x["buy"]["confidence"] or 0.0)))
+        return {
+            "available": True,
+            "asof": asof.isoformat(),
+            "threshold": ctx["threshold"],
+            "cap": ctx["cap"],
+            "dry_run": ctx["dry_run"],
+            "may_open": ctx["may_open"],
+            "counts": counts,
+            "scored": len(ctx["signals"]),
+            "rows": rows[:limit],
+            "total": len(rows),
+        }
+
     @app.get("/api/pnl")
     def pnl() -> dict[str, Any]:
         """Realised profit and loss: today, this week, and the whole record.
@@ -829,18 +1000,32 @@ def create_app(state: DashboardState) -> FastAPI:
         budget = float(state.config.get("max_cost_per_contract", 400.0))
         week = week_table(snap, asof)
         forward = forward_table(snap, asof)
+        ctx = _buy_context(state)
+        by_symbol = {q.occ_symbol: q for q in snap.quotes}
+        cfg = state.config or {}
         return {
             "available": True,
             "spot": snap.spot,
             "asof": asof.isoformat(),
+            # The gates, shipped rather than hardcoded in the page. R4's own
+            # docstring says the delta band is 0.40-0.65 and the config says
+            # 0.08-0.65; the config is authoritative and the docstring is stale,
+            # so a client that typed either number in would be wrong about one
+            # of them.
+            "limits": {
+                "delta_min": cfg.get("single_leg_delta_min"),
+                "delta_max": cfg.get("single_leg_delta_max"),
+                "min_premium": cfg.get("min_premium"),
+                "max_spread_fraction": cfg.get("max_spread_fraction"),
+                "min_open_interest": cfg.get("min_open_interest"),
+                "max_dte": cfg.get("max_dte"),
+                "cap": ctx["cap"],
+                "threshold": ctx["threshold"],
+                "dry_run": ctx["dry_run"],
+                "may_open": ctx["may_open"],
+            },
             "week": [
-                {"symbol": r.occ_symbol, "strike": r.strike, "right": r.right,
-                 "expiry": r.expiry.isoformat(), "dte": r.dte,
-                 "premium": r.premium, "cost": r.cost,
-                 "volume": r.volume, "open_interest": r.open_interest,
-                 "vol_oi": r.vol_oi, "gex": r.gex, "delta": r.delta,
-                 "iv": r.iv, "friction": r.friction,
-                 "unusual": r.unusual, "bias": r.bias}
+                _week_row(r, by_symbol.get(r.occ_symbol), ctx)
                 for r in week
             ],
             "forward_contracts": [
@@ -872,70 +1057,71 @@ def create_app(state: DashboardState) -> FastAPI:
         }
 
     @app.get("/api/signals")
-    def signals(limit: int = 10) -> dict[str, Any]:
-        """Per-contract confidence: news, flow, precedent and data combined.
+    def signals(limit: int = 200) -> dict[str, Any]:
+        """The cycle's own ranked signals, exactly as the engine used them.
 
-        A product rather than an average, so any weak factor holds the whole
-        score down. Strong news on an untraded contract is not a trade, and
-        perfect flow on stale data is not a trade either.
+        This used to re-derive everything at request time: re-scoring each news
+        cluster with a fresh clock, ranking with ``ceiling=1.0`` where the
+        engine passes the capability level's, calling ``rank_contracts`` with no
+        ``act_threshold`` at all, and never applying ``apply_volatility``.
+
+        Four consequences, all of them the panel disagreeing with the decision
+        it exists to explain:
+
+        * every ``action`` was decided at the module default of 0.75 while the
+          same response reported ``threshold: 0.44``, so a 0.60 signal arrived
+          as "hold" beside a stated bar of 44%;
+        * confidences ran up to 30% above the engine's, because the volatility
+          re-weight is bounded 0.70-1.10 and was missing;
+        * degraded cycles scored higher here than in the engine;
+        * one contract appeared once per news cluster, with a different
+          confidence each time, so any join picked whichever came first.
+
+        None of that is fixable by patching the re-derivation, because a second
+        implementation of a decision is a second decision. The proposer
+        publishes what it ranked; this serves it.
         """
-        snap = state.snapshot
-        if snap is None or not state.clusters:
-            return {"available": False, "threshold": _threshold_in_force(state)}
-        now = dt.datetime.now(dt.UTC)
-        asof = market_date(snap.snapshot_ts)
-        accuracy = assess_data(snap)
-        rows = week_table(snap, asof)
-        window = is_in_event_window(now)
-
-        best: list[dict[str, Any]] = []
-        for cluster in state.clusters:
-            score = score_cluster(cluster, now, ceiling=1.0)
-            if score.confidence < 0.40:
-                continue
-            # Resolved exactly as the engine does. Reading DIRECTIONAL_PRIOR
-            # directly made the dashboard disagree with the decision it was
-            # supposed to be showing: the prior maps 6 of 14 event classes and
-            # none to UP, so every bullish story rendered as "unclear" and
-            # permanently blocked here while the engine traded it.
-            prior = direction_for_cluster(cluster)
-            reading = explain(
-                score.confidence, direction=prior,
-                timing=classify_timing(cluster, now=now),
-                components=score.components, sources=sorted(cluster.origins),
-                data=accuracy, in_event_window=window.name if window else None,
-            )
-            book = state.precedent
-            prec = book.lookup(str(cluster.event_class)) if book else None
-            for sig in rank_contracts(rows, reading, precedent=prec,
-                                      regime=state.regime, data=accuracy)[:3]:
-                best.append({
-                    "symbol": sig.row.occ_symbol, "strike": sig.row.strike,
-                    "right": sig.row.right, "expiry": sig.row.expiry.isoformat(),
-                    "dte": sig.row.dte, "cost": sig.row.cost,
-                    "direction": sig.direction, "confidence": sig.confidence,
-                    "news_factor": sig.news_factor, "flow_factor": sig.flow_factor,
-                    "precedent_factor": sig.precedent_factor,
-                    "regime_factor": sig.regime_factor,
-                    "data_factor": sig.data_factor,
-                    "action": sig.action, "quantity": sig.quantity,
-                    "reasons": sig.reasons, "blockers": sig.blockers,
-                    "headline": cluster.items[0].title if cluster.items else "",
-                    "event_class": str(cluster.event_class),
-                })
-        best.sort(key=lambda r: -r["confidence"])
-        actionable = [r for r in best if r["action"] in ("buy", "sell")]
+        sigs = getattr(state, "signals", None) or []
+        threshold = (state.signals_threshold if state.signals_threshold is not None
+                     else _threshold_in_force(state))
+        if not sigs:
+            return {
+                "available": False, "threshold": threshold, "signals": [],
+                "actionable": 0,
+                "note": ("the proposer has not ranked anything this cycle -- no "
+                         "chain, no reading, or nothing survived the "
+                         "affordability and liquidity funnel"),
+            }
+        rows = [
+            {
+                "symbol": sig.row.occ_symbol, "strike": sig.row.strike,
+                "right": sig.row.right, "expiry": sig.row.expiry.isoformat(),
+                "dte": sig.row.dte, "cost": sig.row.cost,
+                "direction": sig.direction, "confidence": sig.confidence,
+                "news_factor": sig.news_factor,
+                "conviction_factor": sig.conviction_factor,
+                "flow_factor": sig.flow_factor,
+                "precedent_factor": sig.precedent_factor,
+                "regime_factor": sig.regime_factor,
+                "data_factor": sig.data_factor,
+                "carried_by": sig.carried_by, "agreement": sig.agreement,
+                "action": sig.action, "quantity": sig.quantity,
+                "reasons": list(sig.reasons), "blockers": list(sig.blockers),
+                "actionable": sig.is_actionable,
+            }
+            for sig in index_signals(sigs).values()
+        ]
+        rows.sort(key=lambda r: -r["confidence"])
+        actionable = [r for r in rows if r["actionable"]]
         return {
             "available": True,
-            "threshold": _threshold_in_force(state),
-            "data_accuracy": accuracy.score,
-            "signals": best[:limit],
+            "threshold": threshold,
+            "at": (state.signals_at.isoformat()
+                   if getattr(state, "signals_at", None) else None),
+            "signals": rows[:limit],
             "actionable": len(actionable),
-            "note": (
-                "" if actionable else
-                f"nothing reaches {_threshold_in_force(state):.0%}. "
-                f"Data accuracy {accuracy.score:.0%} caps every score."
-            ),
+            "note": ("" if actionable else
+                     f"nothing reaches {threshold:.0%} this cycle"),
         }
 
     @app.get("/api/watchlist", response_model=None)
@@ -949,7 +1135,6 @@ def create_app(state: DashboardState) -> FastAPI:
 
         from tbot.compute.confidence import assess_data, explain
         from tbot.compute.contracts import week_table
-        from tbot.compute.decision import rank_contracts
         from tbot.compute.gex import walls_for_expiry
         from tbot.compute.timeto import market_date, years_to_expiry
         from tbot.compute.volatility import assess_volatility

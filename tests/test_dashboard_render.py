@@ -200,3 +200,121 @@ def test_the_pnl_panel_never_reports_a_win_rate_as_a_finding():
     src = script_source()
     fn = re.search(r"function renderPnl\(.*?\n\}\n", src, re.S)
     assert "sample_floor" in fn.group(0)
+
+
+# ---------------------------------------------------- the buy-intent scale
+def _ramp_vars() -> dict[str, tuple[float, float, float, float]]:
+    """The `--b1..--b4` fills, parsed out of the served stylesheet.
+
+    Parsed rather than restated, so this cannot pass against numbers the page
+    does not use.
+    """
+    import pathlib
+
+    import tbot.web.api as api_mod
+
+    html = (pathlib.Path(api_mod.__file__).parent / "static" / "index.html").read_text()
+    out = {}
+    for name in ("b1", "b2", "b3", "b4", "bh"):
+        m = re.search(rf"--{name}:\s*rgba\(([\d.,\s]+)\)", html)
+        assert m, f"--{name} is not defined in the stylesheet"
+        parts = [float(x) for x in m.group(1).split(",")]
+        out[name] = tuple(parts)
+    return out
+
+
+def _luma_over_panel(rgba, panel=(16, 18, 22)):
+    """Composite an rgba fill over the panel colour and return its luma."""
+    r, g, b, a = rgba
+    comp = [c * a + p * (1 - a) for c, p in zip((r, g, b), panel, strict=True)]
+    return 0.299 * comp[0] + 0.587 * comp[1] + 0.114 * comp[2]
+
+
+def test_the_buy_intent_ramp_is_monotonic_in_greyscale():
+    """Colour must never be the only channel carrying the meaning.
+
+    An operator who cannot separate red from green, or who is looking at a
+    washed-out screen, still has to be able to see which row is the strongest.
+    So the four ordinal fills must get monotonically lighter, composited over
+    the panel background they actually sit on.
+    """
+    v = _ramp_vars()
+    lumas = [_luma_over_panel(v[k]) for k in ("b1", "b2", "b3", "b4")]
+    assert lumas == sorted(lumas), f"the ramp is not monotonic: {lumas}"
+    assert lumas[-1] - lumas[0] > 20, \
+        f"the ramp is too flat to read in greyscale: {lumas}"
+
+
+def test_the_strongest_state_is_the_most_separated():
+    """The state an operator scans for should be the easiest to find."""
+    v = _ramp_vars()
+    l1, l2, l3, l4 = (_luma_over_panel(v[k]) for k in ("b1", "b2", "b3", "b4"))
+    assert (l4 - l3) > (l2 - l1), \
+        "the top of the ramp is not the biggest step"
+
+
+def test_held_is_off_the_intensity_axis_on_purpose():
+    """Owning a contract is not a stronger form of wanting one.
+
+    HELD must not sit at the bright end, where it would read as an even
+    stronger buy, nor at the dim end, where it would read as a weaker one.
+    """
+    v = _ramp_vars()
+    held = _luma_over_panel(v["bh"])
+    close, buying = _luma_over_panel(v["b3"]), _luma_over_panel(v["b4"])
+    assert close < held < buying, \
+        f"HELD at {held:.1f} is on the ramp with CLOSE {close:.1f} / BUYING {buying:.1f}"
+
+
+def test_every_state_carries_a_text_label_not_only_a_colour():
+    src = script_source()
+    fn = re.search(r"function buyLegend\(.*?\n\}", src, re.S)
+    assert fn, "buyLegend is gone"
+    for label in ("HELD", "CLOSE", "WAITING", "NO"):
+        assert label in fn.group(0), label
+    assert "buyCell" in src and 'class="bstate"' in src, \
+        "the per-row label cell is missing"
+
+
+def test_the_legend_says_the_label_is_an_intention_not_an_order():
+    """Eighteen risk rules run after the proposer, and dry run submits nothing."""
+    src = script_source()
+    fn = re.search(r"function buyLegend\(.*?\n\}", src, re.S).group(0)
+    assert "risk rules run after the proposer" in fn
+    assert "WOULD BUY" in fn, "dry run must change the word, not footnote it"
+
+
+def test_the_potential_box_states_what_it_did_not_list():
+    """A short list must not read as "there is nothing out there"."""
+    src = script_source()
+    fn = re.search(r"function renderPotential\(.*?\n\}\n", src, re.S).group(0)
+    # Both exclusions, separately. Measured on the live chain a 400-row week
+    # table gave 18 waiting, 297 failing a rule outright and 85 never ranked --
+    # collapsing those two into one number would hide that "no" and "not
+    # scored" are different answers.
+    assert "never ranked" in fn
+    assert "fail a rule outright" in fn
+    assert "not scored is not the same as no" in fn.lower()
+
+
+def test_the_potential_box_renders_the_side_from_the_right_not_the_action():
+    """A "sell" signal buys a put; the proposer builds Side.BUY unconditionally.
+
+    Rendering `action` would put the word "sell" on a row that is a long put.
+    """
+    src = script_source()
+    fn = re.search(r"function renderPotential\(.*?\n\}\n", src, re.S).group(0)
+    assert 'r.right==="C"' in fn.replace(" ", "")
+    assert "PUT" in fn and "CALL" in fn
+    assert ".action" not in fn
+
+
+def test_server_authored_strings_are_escaped_before_reaching_the_page():
+    """`why` and `needs` are the first server-authored strings in these tables.
+
+    Everything the week table interpolated before was a number.
+    """
+    src = script_source()
+    assert "function esc(" in src
+    fn = re.search(r"function buyCell\(.*?\n\}", src, re.S).group(0)
+    assert "esc(b.why)" in fn and "esc(b.label)" in fn

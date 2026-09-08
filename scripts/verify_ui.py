@@ -43,6 +43,7 @@ PANELS = [
     # Added 2026-09-08 with the panels themselves. A panel this script does not
     # know about is a panel that can go blank without anyone finding out, which
     # is the exact failure this script exists to catch.
+    ("What it is looking at","potential",   False),
     ("Strategy lab",        "lab",          False),
     ("Trading days",        "days",         True),
     ("Every trade",         "trades",       True),

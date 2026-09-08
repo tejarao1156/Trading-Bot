@@ -335,14 +335,23 @@ def test_the_reasons_for_not_trading_are_written_down():
     import tempfile
 
     from tbot.app import build
+    from tbot.market_calendar import ET
+
+    # A fixed mid-session instant, not the wall clock. This asserted against
+    # `datetime.now()`, so it only passed while the market happened to be open:
+    # after 16:00 the ladder is L0_HALTED, the engine returns before the
+    # proposer, and there is correctly nothing to refuse. A test that passes all
+    # day and fails every night is measuring the clock, not the code -- and it
+    # would have failed in CI or on any overnight run.
+    at = dt.datetime(2026, 9, 8, 15, 0, tzinfo=ET)     # a Tuesday, mid-session
 
     app = build({"TBOT_DATA_DIR": tempfile.mkdtemp()})
     try:
         # Several cycles, because the capability ladder climbs from L0 and
         # nothing is considered until it can open. A first cycle recording
         # nothing is correct, not a gap: there was no candidate to refuse.
-        for _ in range(4):
-            app.run_once(dt.datetime.now(dt.UTC))
+        for i in range(6):
+            app.run_once(at + dt.timedelta(seconds=60 * i))
         conn = sqlite3.connect(app.config["sqlite_path"])
         n = conn.execute("SELECT count(*) FROM rejection").fetchone()[0]
         codes = [r[0] for r in conn.execute(

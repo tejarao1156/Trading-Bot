@@ -4,6 +4,7 @@ import datetime as dt
 import pytest
 from fastapi.testclient import TestClient
 
+from tbot.broker.base import Fill
 from tbot.engine import CycleResult
 from tbot.market_calendar import ET
 from tbot.ops.health import Level, SourceRegistry
@@ -260,3 +261,134 @@ def test_the_lab_endpoint_says_which_strategy_each_book_runs():
 
     for spec in BOOKS:
         assert spec.signal and spec.hypothesis, spec.book_id
+
+
+# ------------------------------------------- the buy-intent scale, end to end
+@pytest.fixture()
+def buy_state_app(snapshot):
+    """A dashboard carrying a chain, a published signal and an open position.
+
+    The live market cannot exercise the populated path on demand -- outside the
+    session the ladder is L0, `may_open` is false and every row correctly
+    collapses to unscored -- so the states that matter are driven here.
+    """
+    from tbot.compute.contracts import week_table
+    from tbot.compute.decision import ContractSignal
+    from tbot.compute.timeto import market_date
+    from tbot.config import load_config
+
+    asof = market_date(snapshot.snapshot_ts)
+    rows = list(week_table(snapshot, asof))
+    assert rows, "the fixture chain yields no week rows"
+
+    cfg = load_config(env={})
+    cfg["dry_run"] = False
+    st = DashboardState(config=cfg, portfolio=Portfolio(starting_cash=5000.0),
+                        snapshot=snapshot)
+    st.cycles = [CycleResult(at=NOW, level=Level.L4_FULL, market_open=True)]
+
+    strong, weak = rows[0], rows[1]
+
+    def sig(row, confidence, blockers=()):
+        return ContractSignal(
+            row=row, direction="up", confidence=confidence, news_factor=1.0,
+            flow_factor=0.95, precedent_factor=1.0, regime_factor=1.0,
+            data_factor=0.9, action="buy" if not blockers else "hold",
+            quantity=1 if not blockers else 0, reasons=[],
+            blockers=list(blockers))
+
+    st.signals = [sig(strong, 0.80), sig(weak, 0.42)]
+    st.signals_threshold = 0.44
+    st.signals_cap = 1e9          # so the fixture's costs never bind
+    st.signals_at = NOW
+    return TestClient(create_app(st)), strong, weak, st
+
+
+def test_a_contract_over_the_bar_renders_as_buying(buy_state_app):
+    client, strong, _, _st = buy_state_app
+    rows = {r["symbol"]: r["buy"] for r in client.get("/api/contracts").json()["week"]}
+    assert rows[strong.occ_symbol]["state"] == "BUYING"
+    assert rows[strong.occ_symbol]["label"] == "BUYING"
+    assert rows[strong.occ_symbol]["confidence"] == pytest.approx(0.80)
+
+
+def test_a_contract_just_under_the_bar_renders_as_close(buy_state_app):
+    client, _, weak, _st = buy_state_app
+    rows = {r["symbol"]: r["buy"] for r in client.get("/api/contracts").json()["week"]}
+    assert rows[weak.occ_symbol]["state"] == "CLOSE"
+
+
+def test_the_potential_box_lists_only_what_is_under_consideration(buy_state_app):
+    """`NO` and `UNSCORED` are counted, never listed.
+
+    Measured on the live chain, a 400-row week table gave 18 waiting against 297
+    failing a rule outright; listing those would bury the ones the box exists to
+    show.
+    """
+    client, strong, weak, _st = buy_state_app
+    d = client.get("/api/potential").json()
+    assert d["available"]
+    listed = {r["symbol"]: r["buy"]["state"] for r in d["rows"]}
+    assert listed[strong.occ_symbol] == "BUYING"
+    assert listed[weak.occ_symbol] == "CLOSE"
+    assert not {s for s in listed.values()} - {"HELD", "BUYING", "CLOSE", "WAITING"}
+    # And the exclusions are counted rather than silently dropped.
+    assert set(d["counts"]) >= {"NO", "UNSCORED"}
+    assert d["counts"]["UNSCORED"] + d["counts"]["NO"] + len(d["rows"]) >= len(
+        client.get("/api/contracts").json()["week"])
+
+
+def test_the_box_puts_the_strongest_intent_first(buy_state_app):
+    client, strong, weak, _st = buy_state_app
+    rows = client.get("/api/potential").json()["rows"]
+    order = [r["symbol"] for r in rows]
+    assert order.index(strong.occ_symbol) < order.index(weak.occ_symbol)
+
+
+def test_a_held_contract_never_renders_as_a_buy_through_the_api(buy_state_app):
+    """The one row that must never be green, however strongly it scores.
+
+    Owning a contract is not a stronger form of wanting one, so `held` is tested
+    before anything else. The same contract carries an 0.80 signal here, which
+    would otherwise be the strongest state on the page.
+    """
+    client, strong, _weak, st = buy_state_app
+    st.portfolio.apply_fill(
+        Fill(occ_symbol=strong.occ_symbol, quantity=2, price=1.00, fees=0.04,
+             filled_at=NOW), fill_key="held-1")
+
+    rows = {r["symbol"]: r["buy"] for r in client.get("/api/contracts").json()["week"]}
+    held = rows[strong.occ_symbol]
+    assert held["state"] == "HELD", "a held contract rendered as a buy"
+    assert held["label"] == "HELD x2", "the quantity is the greyscale channel"
+
+    listed = {r["symbol"]: r["buy"]["state"]
+              for r in client.get("/api/potential").json()["rows"]}
+    assert listed[strong.occ_symbol] == "HELD"
+
+
+def test_the_signals_endpoint_serves_the_cycle_and_not_a_re_derivation(buy_state_app):
+    """It used to re-score every cluster at request time.
+
+    With no `act_threshold`, no volatility re-weight and `ceiling=1.0`, it
+    reported `threshold: 0.44` beside actions decided at the module default of
+    0.75.
+    """
+    client, strong, _, _st = buy_state_app
+    d = client.get("/api/signals").json()
+    assert d["available"] and d["threshold"] == pytest.approx(0.44)
+    by = {s["symbol"]: s for s in d["signals"]}
+    assert by[strong.occ_symbol]["confidence"] == pytest.approx(0.80)
+    assert by[strong.occ_symbol]["actionable"] is True
+
+
+def test_the_contracts_payload_ships_the_gates_rather_than_the_page_typing_them():
+    """R4's docstring says the delta band is 0.40-0.65; the config says 0.08.
+
+    A client that hardcoded either number would be wrong about one of them.
+    """
+    from tbot.config import load_config
+
+    cfg = load_config(env={})
+    assert cfg["single_leg_delta_min"] == 0.08, \
+        "the config moved; the payload must still be the source of truth"
