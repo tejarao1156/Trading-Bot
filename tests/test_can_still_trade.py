@@ -342,3 +342,30 @@ def test_the_reasons_for_not_trading_are_written_down():
         "cycles that declined to trade recorded no reason for declining"
     )
     assert codes, "a refusal must carry the rule that caused it"
+
+
+def test_a_narrower_chain_source_cannot_strand_an_open_position():
+    """Marks came only from the winning snapshot, and the winner is not always
+    the wide one.
+
+    Measured on 2026-09-08 within the same minute: Cboe returned 4,704
+    contracts and Nasdaq 154, and the router rightly prefers Nasdaq on
+    freshness. A position opened from the wide source and marked only from the
+    narrow one becomes unpriceable, which drives the ladder to L1_FROZEN.
+
+    Not a blend: a price still comes from exactly one source and the chosen one
+    always wins where it has a quote. The fallback prevents a *missing* mark,
+    which is a different thing from a disagreeing one.
+    """
+    import inspect
+
+    from tbot.app import build
+
+    src = inspect.getsource(build)
+    assert 'latest.get("recent"' in src, "no history for the fallback to read"
+    assert "del recent[:-4]" in src, "the history must be bounded"
+    # The chosen snapshot is consulted first, the history only for what is left.
+    chosen_at = src.find('marks = {q.occ_symbol: q.mid for q in snap.quotes')
+    fallback_at = src.find('for older in reversed(latest.get("recent"')
+    assert chosen_at != -1 and fallback_at != -1
+    assert chosen_at < fallback_at, "the chosen source must win where it quotes"

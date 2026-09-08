@@ -307,6 +307,25 @@ def _blocker_flow(state: DashboardState) -> tuple[float | None, str]:
     return factor, f"{best.occ_symbol}: {why} (best of {len(rows)} candidates)"
 
 
+def _threshold_in_force(state: DashboardState) -> float:
+    """The threshold the engine is actually deciding with, not the module default.
+
+    `/api/blockers` and `/api/signals` judged reachability against the operator's
+    0.75 while learning mode decides at `learning_act_threshold`. So the panel
+    whose whole job is explaining why the bot is not trading was measuring
+    against a bar the bot was not using -- reporting "not reachable" for signals
+    that would in fact have traded, and quoting a percentage nothing in the
+    system compares to.
+    """
+    cfg = getattr(state, "config", None) or {}
+    if cfg.get("learning_mode", True):
+        try:
+            return float(cfg.get("learning_act_threshold", ACT_THRESHOLD))
+        except (TypeError, ValueError):
+            return ACT_THRESHOLD
+    return ACT_THRESHOLD
+
+
 def _readiness_view(state: DashboardState) -> dict[str, Any]:
     """Whether any strategy has earned real money yet. Usually not, and it says why.
 
@@ -779,7 +798,7 @@ def create_app(state: DashboardState) -> FastAPI:
         """
         snap = state.snapshot
         if snap is None or not state.clusters:
-            return {"available": False, "threshold": ACT_THRESHOLD}
+            return {"available": False, "threshold": _threshold_in_force(state)}
         now = dt.datetime.now(dt.UTC)
         asof = market_date(snap.snapshot_ts)
         accuracy = assess_data(snap)
@@ -825,13 +844,13 @@ def create_app(state: DashboardState) -> FastAPI:
         actionable = [r for r in best if r["action"] in ("buy", "sell")]
         return {
             "available": True,
-            "threshold": ACT_THRESHOLD,
+            "threshold": _threshold_in_force(state),
             "data_accuracy": accuracy.score,
             "signals": best[:limit],
             "actionable": len(actionable),
             "note": (
                 "" if actionable else
-                f"nothing reaches {ACT_THRESHOLD:.0%}. "
+                f"nothing reaches {_threshold_in_force(state):.0%}. "
                 f"Data accuracy {accuracy.score:.0%} caps every score."
             ),
         }
@@ -1038,15 +1057,15 @@ def create_app(state: DashboardState) -> FastAPI:
             "market_open": bool(last.market_open) if last else False,
             "run_state": state.run_state,
             "level": str(last.level) if last else None,
-            "threshold": ACT_THRESHOLD,
+            "threshold": _threshold_in_force(state),
             "current_best": round(product, 3),
             "ceiling_with_perfect_news": round(ceiling, 3),
-            "reachable": ceiling >= ACT_THRESHOLD,
+            "reachable": ceiling >= _threshold_in_force(state),
             "factors": factors,
             "binding_factor": binding_name,
             "verdict": (
                 "reachable: waiting for a strong enough story"
-                if ceiling >= ACT_THRESHOLD else
+                if ceiling >= _threshold_in_force(state) else
                 f"NOT reachable: even perfect news gives {ceiling:.0%}. "
                 f"The {binding_name} factor is the constraint."
             ),

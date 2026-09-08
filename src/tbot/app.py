@@ -477,11 +477,18 @@ def _register_sources(registry: SourceRegistry) -> None:
                           expected_gap_s=spec.expected_gap_s, sparse=spec.sparse)
 
 
-def _apply_volatility(signals, vols):
+def _apply_volatility(signals, vols, act_threshold: float = ACT_THRESHOLD):
     """Re-weight ranked signals by how the option is priced against realised.
 
     Returns a new list, re-sorted, with the volatility factor recorded on each
     signal's reasons so a decision can still be explained afterwards.
+
+    ``act_threshold`` must be the one the caller actually decided with. It used
+    to be the module-level 0.75 unconditionally, so in learning mode every
+    signal was ranked at 0.44, re-tested here at 0.75, and downgraded to "hold"
+    -- silently undoing the threshold the operator's run is configured with, at
+    the last step before the risk engine. A second copy of a decision boundary
+    is a second decision boundary.
     """
     import dataclasses
 
@@ -500,7 +507,7 @@ def _apply_volatility(signals, vols):
         # recomputed alongside the confidence that produced it. Replacing one
         # without the other leaves a downgraded signal still saying "buy",
         # which is the worst possible direction for that error.
-        if sig.blockers or conf < ACT_THRESHOLD:
+        if sig.blockers or conf < act_threshold:
             action, quantity = "hold", 0
         else:
             action, quantity = sig.action, sig.quantity
@@ -973,7 +980,7 @@ def _make_proposer(config: dict, state: DashboardState,
         # volatility premium over realised while every expiry from five days out
         # was priced below it, and the $150 cap pushes the affordable set toward
         # exactly the short-dated contracts where the premium is richest.
-        signals = _apply_volatility(signals, vols)
+        signals = _apply_volatility(signals, vols, act_threshold)
 
 
         intents: list[OrderIntent] = []
@@ -1177,16 +1184,47 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
         return read_regime(series)
 
     def get_marks() -> dict[str, float]:
-        """Current mid for every contract in the latest snapshot.
+        """Current mid for every held contract, from the chosen source first.
 
         Without this the bot holds positions it cannot price and freezes, which
         is the correct response to missing marks but the wrong outcome when the
         marks are sitting in the snapshot it just fetched.
+
+        The chosen source is not always the wide one. Measured this morning, the
+        two chain sources differed enormously in coverage within the same
+        minute: Cboe 4,704 contracts against Nasdaq's 154 just after the open,
+        and the router rightly prefers Nasdaq on freshness. A position opened
+        from the wide source and marked only from the narrow one becomes
+        unpriceable -- which drives the ladder to L1_FROZEN and, until this
+        morning's fix, froze exits on the whole book.
+        
+        So the chosen snapshot supplies the marks, and any contract it does not
+        quote falls back to the most recent snapshot that did. Not a blend: a
+        price is taken from exactly one source, and the chosen source always
+        wins where it has one. What the fallback prevents is a *missing* mark,
+        which is a different thing from a disagreeing one.
         """
+        marks: dict[str, float] = {}
         snap = latest.get("chain")
-        if snap is None:
-            return {}
-        return {q.occ_symbol: q.mid for q in snap.quotes if q.mid is not None}
+        if snap is not None:
+            marks = {q.occ_symbol: q.mid for q in snap.quotes if q.mid is not None}
+
+        held = [p.occ_symbol for p in dashboard.portfolio.open_positions] \
+            if dashboard is not None and dashboard.portfolio is not None else []
+        missing = [occ for occ in held if occ not in marks]
+        if not missing:
+            return marks
+
+        for older in reversed(latest.get("recent", [])):
+            for q in older.quotes:
+                if q.occ_symbol in missing and q.mid is not None:
+                    marks[q.occ_symbol] = q.mid
+            missing = [occ for occ in missing if occ not in marks]
+            if not missing:
+                break
+        if missing:
+            log.info("no mark for %s in any recent snapshot", ", ".join(missing))
+        return marks
 
     def _cboe(now: dt.datetime) -> ChainSnapshot | None:
         for spec in enabled_chain:
@@ -1248,6 +1286,13 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
     def _publish(snap: ChainSnapshot) -> None:
         """Make the winning snapshot's spot available to the cross-check source."""
         latest["chain"] = snap
+        # A short history, so a contract the current source does not quote can
+        # still be marked. Bounded at four: enough to cross a source switch,
+        # small enough that a mark can never be minutes old without anyone
+        # noticing.
+        recent = latest.setdefault("recent", [])
+        recent.append(snap)
+        del recent[:-4]
 
     def _count_tradeable(snap: ChainSnapshot) -> int:
         """Contracts in this snapshot the account could actually buy.
@@ -1302,7 +1347,11 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
             else:
                 health.record_failure(now, attempt.error)
         if selection.snapshot is not None:
-            latest["chain"] = selection.snapshot
+            # Through _publish, so the snapshot also joins the short history
+            # the mark fallback reads. Assigning latest["chain"] directly here
+            # bypassed that and left the history holding only cross-check
+            # snapshots.
+            _publish(selection.snapshot)
         return selection.snapshot
 
     dashboard = DashboardState(
