@@ -49,6 +49,7 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from tbot.learning.attribution import attribute
 from tbot.learning.calibration import Calibration, calibrate
 from tbot.learning.precedent import MoveObservation, PrecedentBook
 from tbot.learning.reflection import (
@@ -113,7 +114,8 @@ class LearningLoop:
                sources: tuple[str, ...], level: str, entry_price: float,
                spot: float, quantity: int = 1,
                entry_friction: float | None = None, portfolio=None,
-               carried_by: str = "news") -> bool:
+               carried_by: str = "news",
+               greeks: dict | None = None) -> bool:
         """Store what the bot believed, before the outcome is known.
 
         Returns False if this decision was already recorded. Idempotency matters
@@ -154,6 +156,11 @@ class LearningLoop:
                 # here would drop the entry leg from the trade's cost. What
                 # earlier lessons already claimed is the line instead.
                 "fees_at_entry": claimed["fees"],
+                # The greeks the decision was actually made on. Attribution
+                # built from these explains the decision; greeks read back
+                # afterwards would explain the market instead, which is a
+                # different and much less useful thing.
+                "greeks": greeks or {},
             }
         return stored
 
@@ -213,12 +220,36 @@ class LearningLoop:
 
             move = ((spot - entry["spot"]) / entry["spot"]
                     if spot and entry["spot"] else 0.0)
+            holding_s = (now - entry["at"]).total_seconds()
+            g = entry.get("greeks") or {}
+            split = attribute(
+                net=realised - (friction or 0.0) - (fees or 0.0),
+                entry_price=entry["price"],
+                exit_price=exit_price if exit_price is not None else entry["price"],
+                quantity=entry.get("quantity", 1),
+                spot_in=entry["spot"], spot_out=spot or entry["spot"],
+                delta_at_entry=g.get("delta"), theta_at_entry=g.get("theta"),
+                iv_in=g.get("iv"), iv_out=g.get("iv_now"),
+                vega_at_entry=g.get("vega"),
+                holding_days=holding_s / 86400.0,
+                friction=(friction or 0.0) + (fees or 0.0)
+                if friction is not None else None,
+            )
             reflection = self.reflections.resolve(
                 pending.decision_id,
                 Outcome(realised_pnl=realised, friction=friction, fees=fees,
-                        holding_s=(now - entry["at"]).total_seconds(),
-                        benchmark_move=move),
+                        holding_s=holding_s, benchmark_move=move),
                 now,
+                # Why, not merely whether. A win rate cannot separate "the setup
+                # was wrong" from "the setup was right and decay ate it", and
+                # those imply opposite corrections.
+                #
+                # Only when the split actually explained something. With no
+                # greeks recorded there is nothing to attribute, and the
+                # existing description -- which still reports the measured cost
+                # -- is more informative than saying the trade is a mystery.
+                lesson=(split.lesson if split.primary_cause != "unmeasured"
+                        else ""),
             )
             if reflection is None:
                 continue

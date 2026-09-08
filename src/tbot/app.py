@@ -245,6 +245,7 @@ class Application:
                 entry_price=fill.price,
                 spot=self.engine.last_snapshot.spot if self.engine.last_snapshot else 0.0,
                 carried_by=str(meta.get("carried_by", "news")),
+                greeks=meta.get("greeks"),
             )
 
         # 2. Settle everything whose window has fully elapsed.
@@ -562,6 +563,15 @@ def _make_proposer(config: dict, state: DashboardState):
                       # measurement.
                       "carried_by": sig.carried_by,
                       "agreement": sig.agreement,
+                      # The greeks the decision was made on, carried so the
+                      # reflection can say *why* the trade won or lost rather
+                      # than only whether it did. Measured on this chain, decay
+                      # runs 8.61% of premium a day against a 2.8% round-trip
+                      # spread -- three times the friction -- so "right and
+                      # eaten by theta" is the common loss, and it implies a
+                      # completely different correction from "wrong".
+                      "greeks": {"delta": quote.delta, "theta": quote.theta,
+                                 "vega": quote.vega, "iv": quote.iv},
                       # There may be no cluster at all: the structural thesis
                       # exists precisely for the quiet-news case. Dereferencing
                       # it unconditionally raised AttributeError, which the
