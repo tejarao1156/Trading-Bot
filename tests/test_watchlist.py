@@ -8,6 +8,7 @@ a blank screen could not show the difference.
 import datetime as dt
 
 import pytest
+from fastapi.testclient import TestClient
 
 from tbot.compute.contracts import ContractRow
 from tbot.compute.decision import ContractSignal
@@ -17,11 +18,17 @@ from tbot.compute.watchlist import (
     MIN_SAMPLE,
     Trigger,
     build_watchlist,
+    hold_horizon_years,
     touch_probability,
+    trading_hours_in_year,
 )
+from tbot.risk.exits import ExitRules
+from tbot.web.api import DashboardState, create_app
 
 EXPIRY = dt.date(2026, 9, 11)
 SPOT = 352.0
+ASOF = dt.date(2026, 9, 4)
+HOLD_HOURS = ExitRules().max_hold_hours
 
 
 def row(strike=370.0, right="C", cost=125.0, iv=0.40, dte=7):
@@ -199,3 +206,161 @@ def test_confidence_if_triggered_is_not_todays_confidence():
 def test_the_limit_is_respected():
     sigs = [signal(0.3 + i / 100, r=row(strike=350.0 + i)) for i in range(40)]
     assert len(build_watchlist(sigs, spot=SPOT, limit=5)) == 5
+
+
+# ------------------------------------------------ the horizon behind the odds
+def watch_at(years_to_expiry: float, *, iv: float = 0.40,
+             level: float = SPOT * 1.03):
+    """One watch on a call whose gamma wall sits at ``level``, with its odds."""
+    r = row(iv=iv)
+    walls = {EXPIRY: Walls(expiry=EXPIRY, spot=SPOT, call_wall=level,
+                           put_wall=SPOT * 0.90, net=1e7)}
+    return build_watchlist([signal(r=r)], spot=SPOT, walls=walls,
+                           years_to={r.occ_symbol: years_to_expiry}, asof=ASOF)[0]
+
+
+def test_the_probability_was_computed_to_expiry_not_to_the_hold_horizon():
+    """The most flattering number on the dashboard, and the least honest.
+
+    A 3% move at 40% implied is an 82% chance of being touched at some point
+    before a 39-day expiry, and the panel printed that. The engine closes every
+    position within ``ExitRules.max_hold_hours``, two trading hours, where the
+    same move is a 3.5% chance: the displayed odds were 23 times the odds of the
+    thing the bot would actually be holding for.
+    """
+    w = watch_at(39 / 365)
+    assert w.probability is not None
+    assert w.probability < 0.10, "single digit over the hold the engine allows"
+    assert w.probability == pytest.approx(0.035, abs=0.005)
+    assert w.probability_to_expiry == pytest.approx(0.82, abs=0.01)
+
+
+def test_a_one_day_and_a_thirty_nine_day_contract_share_one_hold_window():
+    """The same 3% move read 15% at 1 DTE and 82% at 39 DTE while the bot would
+    have held either of them for the same two hours."""
+    near, far = watch_at(1 / 365), watch_at(39 / 365)
+    assert near.probability == pytest.approx(far.probability)
+    assert near.probability_to_expiry == pytest.approx(0.158, abs=0.01)
+    assert far.probability_to_expiry == pytest.approx(0.821, abs=0.01)
+
+
+def test_an_expiry_inside_the_hold_window_shortens_the_horizon():
+    """A contract with half an hour of life left cannot be held for two hours, so
+    the shorter of the two is the horizon."""
+    thirty_minutes = watch_at(0.5 / (24 * 365))
+    assert thirty_minutes.probability < watch_at(39 / 365).probability
+
+
+def test_the_odds_name_the_horizon_they_were_computed_over():
+    """A probability with no horizon on it is what produced the 82%: the operator
+    had no way to see which question it answered."""
+    assert f"{HOLD_HOURS:.0f}h" in watch_at(39 / 365).target
+
+
+def test_the_hold_horizon_is_the_one_the_exit_rules_enforce():
+    """A horizon the exits do not enforce would be one the panel invented, and
+    the two would drift apart the first time the limit moved."""
+    assert hold_horizon_years(1.0, year=2026) == pytest.approx(
+        ExitRules().max_hold_hours / trading_hours_in_year(2026))
+
+
+def test_trading_hours_come_from_the_exchange_calendar_not_a_round_number():
+    """2026 has 251 sessions and exactly two 13:00 closes: 1,625.5 hours, not the
+    1,638 that 252 full sessions would give. At 40% implied that is a 0.99%
+    one-sigma hourly move, $3.50 on a $353 underlying, which is the $3.49
+    measured in risk/exits.py — the check that both modules keep one clock."""
+    assert trading_hours_in_year(2026) == pytest.approx(1625.5)
+
+
+# ------------------------------------------------------ served through the API
+def dashboard(snapshot=None, **kw) -> DashboardState:
+    return DashboardState(
+        config={"symbol": "TSLA", "capital": 5000.0,
+                "max_position_fraction": 0.25, "max_cost_per_contract": 150.0,
+                "max_chain_staleness_s": 1200},
+        snapshot=snapshot, **kw)
+
+
+def test_trigger_outcomes_were_read_by_the_watchlist_and_written_by_nothing(snapshot):
+    """``DashboardState.trigger_outcomes`` was read on every request and assigned
+    nowhere in the codebase, so every row reported sample 0 and no hit rate for
+    as long as the panel has existed."""
+    state = dashboard(snapshot)
+    state.learning = {"triggers": {"chart": {"sample": 41, "hit_rate": 0.58}}}
+    rows = TestClient(create_app(state)).get("/api/watchlist").json()["watches"]
+    chart = [r for r in rows if r["trigger"] == "chart"]
+    assert chart, "the capture has no chart read, so every row is chart-blocked"
+    assert chart[0]["sample"] == 41
+    assert chart[0]["hit_rate"] == 0.58
+    assert chart[0]["validated"] is True
+
+
+def test_a_trigger_below_the_sample_floor_keeps_its_count_and_loses_its_rate(snapshot):
+    """Thirty observations is the standing floor. Twelve is a count, not a rate."""
+    state = dashboard(snapshot)
+    state.learning = {"triggers": {"chart": {"sample": 12, "hit_rate": 0.83}}}
+    rows = TestClient(create_app(state)).get("/api/watchlist").json()["watches"]
+    assert rows[0]["sample"] == 12
+    assert rows[0]["hit_rate"] is None
+    assert rows[0]["validated"] is False
+
+
+def test_the_overall_win_rate_is_not_reported_as_a_per_trigger_hit_rate(snapshot):
+    """The loop's aggregate is a real number about the bot and says nothing about
+    watches waiting on volatility, so it contributes the count and no rate."""
+    state = dashboard(snapshot)
+    state.learning = {"usable": 44, "hit_rate": 0.61}
+    rows = TestClient(create_app(state)).get("/api/watchlist").json()["watches"]
+    assert rows[0]["sample"] == 44
+    assert rows[0]["hit_rate"] is None
+    assert rows[0]["validated"] is False
+
+
+def test_the_odds_served_to_the_dashboard_carry_their_horizon(snapshot):
+    """The panel renders ``probability``, so that field has to be the hold-window
+    number and the expiry number has to travel beside it, named."""
+    body = TestClient(create_app(dashboard(snapshot))).get("/api/watchlist").json()
+    assert body["hold_horizon_hours"] == HOLD_HOURS
+    first = body["watches"][0]
+    assert first["probability_horizon_hours"] == HOLD_HOURS
+    assert first["probability"] < first["probability_to_expiry"]
+
+
+def test_the_flow_factor_on_the_blockers_panel_was_a_hardcoded_constant(snapshot):
+    """0.95 was a literal on the one panel whose job is to explain why the bot is
+    not trading. Measured on the 2026-09-03 capture, the best of the 14 affordable
+    and liquid candidates carries 0.85, so the fabricated number overstated the
+    reachable ceiling by 12%."""
+    body = TestClient(create_app(dashboard(snapshot))).get("/api/blockers").json()
+    flow = next(f for f in body["factors"] if f["name"] == "flow")
+    assert flow["value"] == pytest.approx(0.85)
+    assert "1.8x open interest" in flow["why"]
+    assert "TSLA260904C00402500" in flow["why"]
+
+
+def test_an_unmeasurable_flow_factor_is_none_rather_than_an_optimistic_number():
+    """Unknown is not 0.95, and with no chain there is nothing to measure."""
+    body = TestClient(create_app(dashboard())).get("/api/blockers").json()
+    flow = next(f for f in body["factors"] if f["name"] == "flow")
+    assert flow["value"] is None
+    assert "no chain" in flow["why"]
+    assert body["binding_factor"] != "flow", "a factor with no value cannot bind"
+
+
+def test_the_feature_registry_states_what_is_running(snapshot):
+    """Every row carries a state the panel can render, and nothing is implied."""
+    body = TestClient(create_app(dashboard(snapshot))).get("/api/features").json()
+    rows = body["features"]
+    assert rows and all(r["state"] in {"LIVE", "BUILDING", "PLANNED"} for r in rows)
+    assert all(r["name"] and "since" in r for r in rows)
+    assert {"watchlist", "exits", "news ingestion"} <= {r["name"] for r in rows}
+    assert any(r["state"] == "PLANNED" for r in rows)
+
+
+def test_a_feature_with_no_call_site_is_not_reported_live(snapshot):
+    """This repository's recurring defect is correct code that nothing calls: the
+    reflection log had no writer and the LLM panel had zero call sites, and both
+    had passing tests. Built is not live."""
+    body = TestClient(create_app(dashboard(snapshot))).get("/api/features").json()
+    by_name = {r["name"]: r for r in body["features"]}
+    assert by_name["LLM rotation"]["state"] == "BUILDING"

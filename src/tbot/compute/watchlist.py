@@ -15,6 +15,13 @@ confidence that would release it, and the probability of that happening taken
 from the option's own implied volatility — never from a fitted model, so the
 list can never claim a move is likelier than the market prices it.
 
+That probability is measured over the window the exit rules allow the position
+to be held, which is two trading hours, and not over the life of the option. The
+distinction is the difference between a panel that is useful and one that is
+merely encouraging: a 3% move at 40% implied is 82% likely to be touched before
+a 39-day expiry and 3.5% likely inside the hold, and the panel used to print the
+82%.
+
 This module proposes nothing and places nothing. It is a reading, like the rest
 of the dashboard, and the risk engine remains the only route to an order.
 """
@@ -25,15 +32,67 @@ import datetime as dt
 import math
 from dataclasses import dataclass, field
 from enum import StrEnum
+from functools import lru_cache
 
 from tbot.compute.contracts import ContractRow
 from tbot.compute.decision import ACT_THRESHOLD, ContractSignal
 from tbot.compute.gex import Walls
+from tbot.compute.timeto import market_date
 from tbot.compute.volatility import Richness, VolReading
+from tbot.market_calendar import session_for
+from tbot.risk.exits import ExitRules
 
-__all__ = ["Trigger", "Watch", "build_watchlist", "touch_probability"]
+__all__ = [
+    "Trigger",
+    "Watch",
+    "build_watchlist",
+    "hold_horizon_years",
+    "touch_probability",
+    "trading_hours_in_year",
+]
 
 MIN_SAMPLE = 30          # the repository's standing floor for any statistic
+
+
+@lru_cache(maxsize=8)
+def trading_hours_in_year(year: int) -> float:
+    """Hours the market is open in ``year``, taken from the exchange calendar.
+
+    The underlying only moves while the market is open, so an hour of holding is
+    an hour of session and not an hour of wall clock. Counted from the calendar
+    rather than assumed: 2026 has 251 sessions and 1,625.5 hours, two of them
+    13:00 closes, where the usual 252 full sessions would give 1,638.
+
+    The figure is checkable against the exits module. At 40% implied, one hour is
+    a 0.99% one-sigma move, $3.50 on a $353 underlying, and risk/exits.py
+    measured the one-sigma hourly move at $3.49. Both modules are on one clock.
+    """
+    day = dt.date(year, 1, 1)
+    hours = 0.0
+    while day.year == year:
+        session = session_for(day)
+        if session is not None:
+            hours += session.minutes / 60.0
+        day += dt.timedelta(days=1)
+    return hours
+
+
+def hold_horizon_years(
+    years_to_expiry: float, *, hold_hours: float | None = None,
+    year: int | None = None,
+) -> float:
+    """How long this position will really be open, in years: the shorter of the
+    exit rules' hold limit and the life the contract has left.
+
+    The hold limit is read from :class:`ExitRules` rather than restated here.
+    Restating it would let the panel and the engine drift apart the first time
+    the limit moved, which is the same class of defect as quoting odds to expiry
+    for a position that is closed within two hours.
+    """
+    hours = ExitRules().max_hold_hours if hold_hours is None else hold_hours
+    if year is None:
+        year = market_date(dt.datetime.now(dt.UTC)).year
+    return min(years_to_expiry, hours / trading_hours_in_year(year))
 
 
 class Trigger(StrEnum):
@@ -53,7 +112,11 @@ class Trigger(StrEnum):
 
 
 def touch_probability(spot: float, level: float, iv: float, years: float) -> float | None:
-    """Probability the underlying touches ``level`` before expiry.
+    """Probability the underlying touches ``level`` within ``years``.
+
+    ``years`` is a horizon, not an expiry. Passing time to expiry answers "will
+    this level ever print before the contract dies", which is not the question a
+    trade held for two hours is asking.
 
     The reflection principle for a driftless barrier:
 
@@ -83,7 +146,9 @@ class Watch:
     confidence_if_triggered: float
     spot: float = 0.0
     level: float | None = None            # underlying price that releases it
-    probability: float | None = None      # of the trigger firing
+    probability: float | None = None      # of touching it inside the hold window
+    probability_to_expiry: float | None = None   # the same level, by expiry
+    horizon_hours: float = ExitRules().max_hold_hours
     wall: float | None = None             # nearest gamma wall, as a target
     vol_note: str = ""
     precedent_note: str = ""
@@ -165,11 +230,18 @@ class Watch:
 
     @property
     def target(self) -> str:
-        """The price level this trade is aiming at, with the odds of reaching it."""
+        """The price level this trade is aiming at, with the odds of reaching it.
+
+        The odds are over the window the engine will hold this for, and the
+        window is named in the string. Quoting them to expiry read 82% on a 3%
+        move at 39 days where the two-hour answer is 3.5%, so the headline
+        number on the panel was 23 times the odds of what the bot would do.
+        """
         if self.wall is None:
             return "no gamma wall in this expiry"
         move = (self.wall - self.spot) / self.spot if self.spot else 0.0
-        odds = f", P~{self.probability:.0%}" if self.probability is not None else ""
+        odds = (f", P~{self.probability:.0%} in {self.horizon_hours:.0f}h"
+                if self.probability is not None else "")
         return f"${self.wall:.0f} ({move:+.1%}{odds})"
 
     def describe(self) -> str:
@@ -253,12 +325,19 @@ def build_watchlist(
     thetas: dict[str, float] | None = None,
     outcomes: dict[str, tuple[int, float]] | None = None,
     limit: int = 25,
+    hold_hours: float | None = None,
+    asof: dt.date | None = None,
 ) -> list[Watch]:
     """Turn scored contracts into watches, ranked by what is actually known.
 
     ``signals`` must already have passed the affordability, liquidity and delta
     gates. A watchlist topped by contracts the account cannot buy is the same
     bug that cost a full trading session once already.
+
+    ``years_to`` is time to expiry per contract. It is the *cap* on the horizon,
+    not the horizon: the odds are computed over the window the exit rules allow,
+    which is the shorter of the two on everything except a contract in its final
+    hours.
 
     ``outcomes`` maps a trigger kind to ``(sample, hit_rate)`` from the learning
     loop. Below the 30-observation floor a kind is ranked by confidence and
@@ -269,6 +348,8 @@ def build_watchlist(
     years_to = years_to or {}
     thetas = thetas or {}
     outcomes = outcomes or {}
+    hold_hours = ExitRules().max_hold_hours if hold_hours is None else hold_hours
+    year = (asof or market_date(dt.datetime.now(dt.UTC))).year
 
     out: list[Watch] = []
     for sig in signals:
@@ -279,28 +360,36 @@ def build_watchlist(
         w = walls.get(row.expiry)
         wall = (w.call_wall if row.right == "C" else w.put_wall) if w else None
 
-        level = probability = None
+        level = probability = to_expiry = None
         if trigger is Trigger.PRICE and wall is not None:
             level = wall
-            t = years_to.get(row.occ_symbol)
-            if t and row.iv:
-                probability = touch_probability(spot, level, row.iv, t)
             detail = f"TSLA ${level:.2f} ({(level - spot) / spot:+.1%})"
 
         # The nearest wall is a price level for every row, not only for the
         # rows whose binding constraint happens to be price. The operator asked
         # for "if it reaches this price": that target is real regardless of what
         # else the trade is waiting on.
-        if wall is not None and probability is None:
+        #
+        # The headline probability is over the hold window, because that is the
+        # only question the bot can act on. To expiry, a 3% move at 40% implied
+        # reads 15% at one day and 82% at 39, and the engine would have closed
+        # either position after two trading hours, where the honest answer is
+        # 3.5%. The expiry figure is kept alongside rather than dropped: it is a
+        # real number about the contract, it is just not a number about this
+        # trade.
+        if wall is not None:
             t = years_to.get(row.occ_symbol)
             if t and row.iv:
-                probability = touch_probability(spot, wall, row.iv, t)
+                horizon = hold_horizon_years(t, hold_hours=hold_hours, year=year)
+                probability = touch_probability(spot, wall, row.iv, horizon)
+                to_expiry = touch_probability(spot, wall, row.iv, t)
 
         sample, hit = outcomes.get(str(trigger), (0, None))
         out.append(Watch(
             row=row, trigger=trigger, detail=detail,
             confidence_if_triggered=_releasable_confidence(sig, trigger), spot=spot,
-            level=level, probability=probability, wall=wall,
+            level=level, probability=probability, probability_to_expiry=to_expiry,
+            horizon_hours=hold_hours, wall=wall,
             vol_note=(vol.describe() if vol else ""),
             precedent_note="", sample=sample, hit_rate=hit,
             theta=thetas.get(row.occ_symbol),

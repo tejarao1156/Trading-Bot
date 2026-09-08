@@ -23,11 +23,13 @@ from fastapi.staticfiles import StaticFiles
 from tbot.agents.panel import DIRECTIONAL_PRIOR  # noqa: F401  (re-exported for tests)
 from tbot.compute.confidence import BANDS, assess_data, explain
 from tbot.compute.contracts import forward_table, week_table
-from tbot.compute.decision import ACT_THRESHOLD, rank_contracts
+from tbot.compute.decision import ACT_THRESHOLD, _flow_factor, rank_contracts
 from tbot.compute.flow import compute_flow
 from tbot.compute.gex import compute_gex, gamma_profile, zero_gamma_level
 from tbot.compute.polarity import direction_for_cluster
 from tbot.compute.timeto import market_date
+from tbot.compute.watchlist import MIN_SAMPLE, Trigger
+from tbot.config import DEFAULTS
 from tbot.data.chain import ChainSnapshot
 from tbot.data.events import (
     Timing,
@@ -39,12 +41,62 @@ from tbot.data.news import NewsCluster, score_cluster
 from tbot.engine import CycleResult
 from tbot.market_calendar import ET, session_for
 from tbot.ops.health import SourceRegistry
+from tbot.risk.exits import ExitRules
 from tbot.risk.portfolio import Portfolio
+from tbot.risk.rules import passes_liquidity
 
-__all__ = ["DashboardState", "create_app"]
+__all__ = ["FEATURES", "DashboardState", "create_app"]
 
 _STATIC = Path(__file__).parent / "static"
 _STALE_AFTER_S = 180.0
+
+# What each feature actually is, for the operator who has to decide whether to
+# trust it. Three states and nothing softer:
+#
+#   LIVE      the call path was traced from the entry point and the stage was
+#             read on a live run
+#   BUILDING  the code exists and is tested, and nothing calls it
+#   PLANNED   not built
+#
+# BUILDING is its own state because this repository's recurring defect is
+# correct code that nothing calls: the reflection log had no writer, the
+# calibrator had no caller and the LLM agent panel had zero call sites, and all
+# three had passing unit tests. Collapsing that into LIVE is exactly the claim
+# that kept costing sessions.
+#
+# ``since`` is the date the state was last verified against a running system,
+# not a launch date. The repository is two commits old and does not record when
+# each stage first worked, so a launch date here would be invented. The live
+# rows are the stage-by-stage verification in docs/PRD-feature-integration.md
+# section 5 (2026-09-04 16:48 UTC); the unbuilt rows are its section 6.
+FEATURES: list[tuple[str, str, str | None, str]] = [
+    ("news ingestion", "LIVE", "2026-09-04",
+     "164 items to 83 clusters, best cluster 27%"),
+    ("chain routing", "LIVE", "2026-09-04",
+     "cboe_delayed selected at 88% quality, measured every cycle rather than ranked"),
+    ("gamma exposure", "LIVE", "2026-09-04",
+     "positive, spot 1.0% above the $348.26 flip, walls per expiry"),
+    ("volatility", "LIVE", "2026-09-04",
+     "0DTE rich +9.8%, 5d cheap -15.8%, 7d cheap -11.5%"),
+    ("watchlist", "LIVE", "2026-09-04",
+     "20 watches, each with its binding constraint, decay and odds"),
+    ("exits", "LIVE", "2026-09-04",
+     "wired into Engine._run_exits and gated on may_close, time before price"),
+    ("resilience", "LIVE", "2026-09-04",
+     "capability ladder, watchdog and supervised restart, computed from live health"),
+    ("dashboard", "LIVE", "2026-09-04",
+     "read-only, separate process, every panel stamped with the age of its data"),
+    ("LLM rotation", "BUILDING", None,
+     "llm/router.py is built and tested with zero call sites; the deterministic "
+     "path decides everything today"),
+    ("LLM agent panel", "BUILDING", None,
+     "agents/panel.py is built and tested; only DIRECTIONAL_PRIOR is read from it"),
+    ("strategy lab", "PLANNED", None, "no module in src/tbot"),
+    ("opening drive", "PLANNED", None, "no module in src/tbot"),
+    ("readiness gate", "PLANNED", None, "no module in src/tbot"),
+    ("Postgres storage", "PLANNED", None,
+     "local SQLite only; Postgres stays a mirror by design and is not connected"),
+]
 
 
 @dataclass
@@ -132,6 +184,104 @@ def _precedent_json(state: DashboardState, event_class: str) -> dict | None:
         "sufficient": p.sufficient, "trustworthy": p.trustworthy,
         "horizon_minutes": p.horizon_minutes, "describe": p.describe(),
     }
+
+
+def _sample_and_rate(row: object) -> tuple[int, float | None]:
+    """One learning row as ``(sample, hit_rate)``, however it was written.
+
+    Tolerant of the shape rather than of the content: a row that cannot be read
+    contributes nothing, because a malformed statistic must not become a
+    confident one.
+    """
+    if isinstance(row, dict):
+        sample, rate = row.get("sample", 0), row.get("hit_rate")
+    elif isinstance(row, tuple | list) and len(row) == 2:
+        sample, rate = row
+    else:
+        return 0, None
+    if not isinstance(sample, int) or isinstance(sample, bool) or sample < 0:
+        return 0, None
+    return sample, float(rate) if isinstance(rate, int | float) else None
+
+
+def _trigger_outcomes(state: DashboardState) -> dict[str, tuple[int, float | None]]:
+    """Measured outcomes per watch trigger: ``{kind: (sample, hit_rate)}``.
+
+    ``build_watchlist`` has read this since it was written and nothing has ever
+    assigned it, so every row on the potential-buys panel reported a sample of
+    zero and no hit rate, ranked on confidence alone, and carried an
+    "unvalidated" tag that could never come off however much the bot learned.
+    This is the writer.
+
+    Two sources. The learning loop publishes a per-trigger breakdown under
+    ``triggers`` once decisions carry the constraint that was binding when they
+    were made; that is the only genuinely per-kind evidence and it wins wherever
+    it exists. Failing that, the loop's own aggregate over resolved decisions
+    supplies the count of outcomes behind the panel and no rate at all.
+
+    The aggregate deliberately carries no rate. The share of the bot's decisions
+    that made money is a real measurement and it is not the hit rate of watches
+    waiting on volatility; attaching it to a kind it was never measured against
+    would be inventing per-kind evidence out of a single number. Below the
+    30-observation floor a rate is dropped and the count kept, so the row reads
+    insufficient rather than confident.
+    """
+    out: dict[str, tuple[int, float | None]] = {}
+    learning = state.learning if isinstance(state.learning, dict) else {}
+
+    per_kind = learning.get("triggers")
+    if isinstance(per_kind, dict):
+        for kind, row in per_kind.items():
+            sample, rate = _sample_and_rate(row)
+            if sample:
+                out[str(kind)] = (sample, rate if sample >= MIN_SAMPLE else None)
+
+    resolved, _ = _sample_and_rate({"sample": learning.get("usable", 0)})
+    if resolved:
+        for kind in Trigger:
+            out.setdefault(str(kind), (resolved, None))
+    return out
+
+
+def _blocker_flow(state: DashboardState) -> tuple[float | None, str]:
+    """The flow factor of the best candidate the decision path would consider.
+
+    This was the literal ``0.95`` for as long as the panel existed, on the one
+    panel whose entire job is to explain why the bot is not trading. Measured on
+    the 2026-09-03 capture the real figure is 0.85, so the constant overstated
+    the reachable ceiling by 12% and named the wrong binding factor whenever the
+    truth sat between the two.
+
+    The candidate set is the decision path's own: affordable first and liquid by
+    R3's predicate, both applied before anything is scored. Skipping the
+    liquidity gate reads 0.95 off a contract with 5 open interest that R3
+    rejects on sight, which would be a fabricated number arrived at honestly.
+
+    Returns ``None`` when there is no candidate to measure. Unknown is not 0.95.
+    """
+    snap = state.snapshot
+    if snap is None:
+        return None, "no chain snapshot to measure volume against"
+    cfg = {**DEFAULTS, **state.config}
+    cap = min(cfg["capital"] * cfg["max_position_fraction"],
+              cfg["max_cost_per_contract"])
+    by_symbol = {q.occ_symbol: q for q in snap.quotes}
+    rows = [
+        r for r in week_table(snap, market_date(snap.snapshot_ts),
+                              max_dte=cfg.get("max_dte", 45), limit=400,
+                              near_spot=0.25)
+        if r.cost <= cap and r.occ_symbol in by_symbol
+        and passes_liquidity(by_symbol[r.occ_symbol], cfg)
+    ]
+    if not rows:
+        return None, f"no contract at or under ${cap:.0f} passes the liquidity gate"
+    # The other factors on this panel are identical across contracts, so the
+    # contract with the strongest flow is the best candidate, and it is scored
+    # for an up view because that is the direction the chart factor beside it
+    # reads.
+    best = max(rows, key=lambda r: _flow_factor(r, "up")[0])
+    factor, why = _flow_factor(best, "up")
+    return factor, f"{best.occ_symbol}: {why} (best of {len(rows)} candidates)"
 
 
 def create_app(state: DashboardState) -> FastAPI:
@@ -610,16 +760,35 @@ def create_app(state: DashboardState) -> FastAPI:
             walls={e: walls_for_expiry(snap, e) for e in {r.expiry for r in rows}},
             vols=assess_volatility(snap, asof, daily_closes=state.daily_closes),
             regime_direction=regime.direction if regime else "unclear",
+            # Time to expiry is the cap on the horizon, not the horizon. The
+            # watchlist computes the odds over the shorter of this and the hold
+            # the exit rules allow, because a probability to expiry describes a
+            # position the engine would have closed hours earlier.
             years_to={r.occ_symbol: years_to_expiry(snap.snapshot_ts, r.expiry)
                       for r in rows},
             thetas={q.occ_symbol: q.theta for q in snap.quotes if q.theta},
-            outcomes=state.trigger_outcomes,
+            # Derived from the learning data that exists; anything the bot
+            # writes to the state directly wins over it.
+            outcomes={**_trigger_outcomes(state), **(state.trigger_outcomes or {})},
+            asof=asof,
             limit=20,
         )
+        hold_hours = ExitRules().max_hold_hours
         return {
             "available": True,
             "spot": snap.spot,
             "news_now": round(best, 3),
+            "hold_horizon_hours": hold_hours,
+            "probability_note": (
+                f"odds of touching the target within the {hold_hours:.0f} trading "
+                f"hours the exit rules allow a position to be held, not by expiry"
+            ),
+            "outcomes_note": (
+                "sample and hit_rate come from the learning loop. A count with no "
+                "rate is its aggregate over resolved decisions: evidence about the "
+                "bot, not about this kind of trigger, and never enough to validate "
+                "a row"
+            ),
             "watches": [
                 {
                     "contract": w.row.occ_symbol,
@@ -631,6 +800,8 @@ def create_app(state: DashboardState) -> FastAPI:
                     "target": w.wall,
                     "target_move": w.move_required,
                     "probability": w.probability,
+                    "probability_to_expiry": w.probability_to_expiry,
+                    "probability_horizon_hours": w.horizon_hours,
                     "decay_per_day": w.decay_per_day,
                     "decay_fraction": w.decay_fraction,
                     "days_to_half": w.days_to_half,
@@ -698,9 +869,14 @@ def create_app(state: DashboardState) -> FastAPI:
             regime_factor, regime_why = state.regime.factor("up")
 
         data_factor = accuracy.score if accuracy else 0.0
-        flow_factor = 0.95
-        product = best_news * flow_factor * regime_factor * data_factor
-        ceiling = 1.0 * flow_factor * regime_factor * data_factor
+        flow_factor, flow_why = _blocker_flow(state)
+        # A flow factor that cannot be measured is carried through the product
+        # at the same 0.5 the decision path uses for a contract with no open
+        # interest to compare volume against. It is stated in the panel rather
+        # than hidden, and it is never the old optimistic 0.95.
+        assumed_flow = 0.5 if flow_factor is None else flow_factor
+        product = best_news * assumed_flow * regime_factor * data_factor
+        ceiling = 1.0 * assumed_flow * regime_factor * data_factor
 
         factors = [
             {"name": "news", "value": round(best_news, 3),
@@ -709,7 +885,12 @@ def create_app(state: DashboardState) -> FastAPI:
                      if best_headline else "no Tesla-relevant clusters"),
              "fix": ("needs a second independent outlet on one story"
                      if best_sources < 2 else "")},
-            {"name": "flow", "value": flow_factor, "why": "volume against open interest", "fix": ""},
+            {"name": "flow",
+             "value": round(flow_factor, 3) if flow_factor is not None else None,
+             "why": flow_why,
+             "assumed_for_product": None if flow_factor is not None else assumed_flow,
+             "fix": ("a chain with an affordable contract that passes the "
+                     "liquidity gate" if flow_factor is None else "")},
             {"name": "chart", "value": round(regime_factor, 3), "why": regime_why, "fix": ""},
             {"name": "data", "value": round(data_factor, 3),
              "why": (f"{state.chain_router.last.summary()}"
@@ -718,7 +899,12 @@ def create_app(state: DashboardState) -> FastAPI:
              "fix": ("a source with a published timestamp and two-sided quotes"
                      if data_factor < 0.70 else "")},
         ]
-        binding = min(factors, key=lambda f: f["value"])
+        # A factor with no measurement cannot be the binding one: naming it
+        # would tell the operator to fix the thing the panel simply could not
+        # read. It is reported as unmeasured instead.
+        measured = [f for f in factors if f["value"] is not None]
+        binding = min(measured, key=lambda f: f["value"]) if measured else None
+        binding_name = binding["name"] if binding else "unmeasured"
         return {
             "market_open": bool(last.market_open) if last else False,
             "run_state": state.run_state,
@@ -728,12 +914,12 @@ def create_app(state: DashboardState) -> FastAPI:
             "ceiling_with_perfect_news": round(ceiling, 3),
             "reachable": ceiling >= ACT_THRESHOLD,
             "factors": factors,
-            "binding_factor": binding["name"],
+            "binding_factor": binding_name,
             "verdict": (
                 "reachable: waiting for a strong enough story"
                 if ceiling >= ACT_THRESHOLD else
                 f"NOT reachable: even perfect news gives {ceiling:.0%}. "
-                f"The {binding['name']} factor is the constraint."
+                f"The {binding_name} factor is the constraint."
             ),
             "chain_attempts": [
                 a.describe() for a in
@@ -879,6 +1065,29 @@ def create_app(state: DashboardState) -> FastAPI:
     @app.get("/api/router")
     def router() -> dict[str, Any]:
         return state.router_status or {"available": False}
+
+    @app.get("/api/features")
+    def features() -> dict[str, Any]:
+        """What is running, what is built but unwired, and what is not built.
+
+        The panel exists because "it has tests" was repeatedly mistaken for "it
+        works": the reflection log, the calibrator and the LLM panel each had a
+        passing suite and no call site. Anything short of a traced call path
+        from the entry point is reported as BUILDING, and anything absent as
+        PLANNED, so the operator is never left inferring a gap from silence.
+        """
+        return {
+            "features": [
+                {"name": name, "state": status, "since": since, "evidence": why}
+                for name, status, since, why in FEATURES
+            ],
+            "states": ["LIVE", "BUILDING", "PLANNED"],
+            "live": sum(1 for f in FEATURES if f[1] == "LIVE"),
+            "note": ("LIVE means the call path was traced from the entry point "
+                     "and read on a live run; BUILDING means built and tested "
+                     "with nothing calling it. `since` is when the state was "
+                     "last verified, not a launch date."),
+        }
 
     @app.get("/", response_model=None)
     def index():
