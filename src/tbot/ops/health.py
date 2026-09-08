@@ -44,7 +44,7 @@ class Level(StrEnum):
     L4_FULL = "L4"        # everything live: normal size
     L3_REDUCED = "L3"     # a non-critical source down: trade, smaller, lower ceiling
     L2_DEFENSIVE = "L2"   # chain or underlying degraded: manage and exit only
-    L1_FROZEN = "L1"      # an open position cannot be priced: no orders at all
+    L1_FROZEN = "L1"      # an open position cannot be priced: no new risk, exits still run
     L0_HALTED = "L0"      # market closed, or the kill switch fired
 
     @property
@@ -53,7 +53,27 @@ class Level(StrEnum):
 
     @property
     def may_close(self) -> bool:
-        return self in (Level.L4_FULL, Level.L3_REDUCED, Level.L2_DEFENSIVE)
+        """Every level that is not the market being shut may close a position.
+
+        L1_FROZEN used to be excluded, and that was a deadlock. L1 is reached
+        when *one* open position cannot be priced -- and `_run_exits` is gated on
+        this property, so a single contract losing its mark froze exits on the
+        whole book. `ExitReason.UNPRICEABLE` exists precisely for that case and
+        could therefore never fire: the rule written to close an unpriceable
+        position was unreachable by the state that produces one.
+
+        The engine already states the principle in its own comment -- "a bot
+        that loses a data feed and can therefore no longer sell what it already
+        holds has the failure exactly backwards" -- and this property contradicted
+        it.
+
+        Allowing the close creates no unpriced order. The exit path needs a
+        quote to build a limit and already logs "no quote to sell against" and
+        skips when there is none, so the contract with no mark still cannot be
+        sold. What changes is that every *other* position can be.
+        """
+        return self in (Level.L4_FULL, Level.L3_REDUCED, Level.L2_DEFENSIVE,
+                        Level.L1_FROZEN)
 
     @property
     def size_multiplier(self) -> float:

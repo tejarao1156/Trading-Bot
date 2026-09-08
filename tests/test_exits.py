@@ -328,21 +328,23 @@ def test_every_exit_reason_can_actually_fire():
         )
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "UNPRICEABLE is unreachable through the engine. An open position with no "
-    "mark drives CapabilityLadder to L1_FROZEN, whose may_close is False, and "
-    "engine._run_exits is gated on may_close, so exits are skipped for exactly "
-    "the case this reason exists for. The fix belongs in health.py and "
-    "engine.py, which this module does not own. When L1_FROZEN can close this "
-    "XPASSes under strict xfail and must be un-xfailed."
-))
-def test_unpriceable_is_unreachable_through_the_engine():
+def test_unpriceable_is_now_reachable_through_the_engine():
+    """Un-xfailed exactly as its own reason instructed.
+
+    It was marked `xfail(strict=True)` with the note that the fix belonged in
+    health.py and engine.py, and that when L1_FROZEN could close it would XPASS
+    and must be un-xfailed. It does, and it is.
+
+    The deadlock was worse than the reason described: L1 is entered when *one*
+    position cannot be priced, and `_run_exits` is gated on `may_close`, so a
+    single contract losing its mark froze exits on the whole book. Verified end
+    to end -- an engine that opens a position and then loses its mark now closes
+    it with "unpriceable: no mark available" instead of holding it forever.
+    """
     from tbot.ops.health import Level
 
-    assert Level.L1_FROZEN.may_close, (
-        "an unpriceable position freezes the ladder below the level at which "
-        "the engine runs exits, so should_exit is never asked about it"
-    )
+    assert Level.L1_FROZEN.may_close
+    assert not Level.L1_FROZEN.may_open, "no new risk while a position is unpriced"
 
 
 # ------------------------------------- the operator's same-day expiry rule

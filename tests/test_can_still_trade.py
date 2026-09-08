@@ -126,3 +126,55 @@ def test_the_chart_goes_absent_rather_than_stale_when_bars_stop_arriving():
     )
     bars_missed = STALE_BAR_LIMIT_S / 300.0
     assert bars_missed <= 5, f"{bars_missed:.0f} five-minute bars is too many to miss"
+
+
+def test_one_unpriceable_contract_does_not_freeze_exits_on_the_whole_book():
+    """A deadlock, and the rule written for the case could not reach it.
+
+    L1_FROZEN is entered when *one* open position cannot be priced, and
+    `_run_exits` is gated on `may_close` -- which excluded L1. So a single
+    contract losing its mark froze exits on every other position, and
+    `ExitReason.UNPRICEABLE`, written precisely to close an unpriceable
+    position, was unreachable from the state that produces one.
+
+    Allowing the close creates no unpriced order: the exit path needs a quote to
+    build a limit and skips with "no quote to sell against" when there is none.
+    """
+    assert Level.L1_FROZEN.may_close, (
+        "losing a mark on one contract must not trap every other position"
+    )
+    assert not Level.L1_FROZEN.may_open, "but no new risk is taken there"
+
+    # The market being shut is the one case where nothing can be done at all.
+    assert not Level.L0_HALTED.may_close
+    assert not Level.L0_HALTED.may_open
+
+
+def test_every_reason_the_exit_rules_can_give_is_reachable():
+    """Measured by firing each one rather than by reading the code: a guard that
+    cannot fire is indistinguishable from one that never needed to."""
+    from tbot.market_calendar import ET
+    from tbot.risk.exits import ExitRules, should_exit
+
+    r = ExitRules()
+    opened = dt.datetime(2026, 9, 8, 10, 0, tzinfo=ET)
+    at = dt.datetime(2026, 9, 8, 11, 0, tzinfo=ET)
+    later = dt.date(2026, 9, 18)
+
+    def fire(**kw):
+        return should_exit(
+            now=kw.pop("now", at), entry_price=1.20, mark=kw.pop("mark"),
+            opened_at=opened, expiry=kw.pop("expiry", later),
+            theta=kw.pop("theta", -0.05), rules=r).reason.name
+
+    assert fire(mark=1.20 * (1 + r.target_fraction + 0.02)) == "TARGET"
+    assert fire(mark=1.20 * (1 - r.stop_fraction - 0.02)) == "STOP"
+    assert fire(mark=1.21,
+                now=opened + dt.timedelta(hours=r.max_hold_hours + 0.5)) == "TIME"
+    assert fire(mark=1.10, theta=-1.30,
+                now=opened + dt.timedelta(hours=1.6)) == "THETA"
+    assert fire(mark=1.21,
+                now=dt.datetime(2026, 9, 8, 15, 45, tzinfo=ET)) == "SESSION_END"
+    assert fire(mark=1.21, expiry=dt.date(2026, 9, 8),
+                now=dt.datetime(2026, 9, 8, 15, 31, tzinfo=ET)) == "EXPIRY"
+    assert fire(mark=None) == "UNPRICEABLE"

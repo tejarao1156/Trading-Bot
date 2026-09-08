@@ -115,10 +115,22 @@ def test_a_dead_chain_goes_defensive_not_dark(ladder, registry):
     assert ladder.level.may_close, "but existing ones can still be managed"
 
 
-def test_an_unpriceable_position_freezes_orders(ladder):
+def test_an_unpriceable_position_stops_new_risk_but_not_exits(ladder):
+    """It froze *both* until now, and that was a deadlock.
+
+    L1 is entered when one open position cannot be priced, and the engine gates
+    `_run_exits` on `may_close` -- so a single contract losing its mark froze
+    exits on the whole book, and `ExitReason.UNPRICEABLE`, written precisely for
+    that case, could never fire.
+
+    Allowing the close creates no unpriced order: the exit path needs a quote to
+    build a limit and skips with "no quote to sell against" when there is none.
+    What changes is that every *other* position can still be exited.
+    """
     lvl = ladder.evaluate(T0, has_unpriceable_position=True)
     assert lvl is Level.L1_FROZEN
-    assert not lvl.may_open and not lvl.may_close
+    assert not lvl.may_open, "no new risk while something cannot be priced"
+    assert lvl.may_close, "but the book must not be trapped"
 
 
 def test_market_closed_is_halted(ladder):

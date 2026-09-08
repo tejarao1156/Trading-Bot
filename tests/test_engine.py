@@ -217,12 +217,21 @@ def test_the_idempotency_key_changes_across_minutes(ladder, snapshot):
 
 
 def test_two_ticks_in_the_same_minute_do_not_double_position(ladder, snapshot):
-    """The cycle-level guarantee against duplicates."""
+    """The cycle-level guarantee against duplicates.
+
+    Counted on the *entries*, not on the net position. The second tick has no
+    mark for the contract the first one opened, which drives the ladder to
+    L1_FROZEN and now correctly closes it as unpriceable -- so the net position
+    is zero for a reason that has nothing to do with duplication. Asserting the
+    net would make this test fail whenever the exit rules work.
+    """
     eng = make_engine(ladder, snapshot, dry_run=False)
-    eng.tick(OPEN)
-    eng.tick(OPEN)
-    total = sum(abs(p.quantity) for p in eng.portfolio.positions.values())
-    assert total == 1
+    first = eng.tick(OPEN)
+    second = eng.tick(OPEN)
+    entries = [o for r in (first, second) for o in r.orders
+               if not (o.intent.meta or {}).get("exit")]
+    assert len(entries) == 1
+    assert sum(f.quantity for o in entries for f in o.fills) == 1
 
 
 # ---------------------------------------------------------------- reporting
