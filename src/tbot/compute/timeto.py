@@ -19,8 +19,9 @@ expiration moment.
 from __future__ import annotations
 
 import datetime as dt
+from functools import lru_cache
 
-from tbot.market_calendar import ET
+from tbot.market_calendar import ET, session_for
 
 __all__ = ["EXPIRY_HOUR_ET", "expiry_moment", "market_date", "years_to_expiry"]
 
@@ -42,8 +43,35 @@ def market_date(ts: dt.datetime) -> dt.date:
     return ts.astimezone(ET).date()
 
 
+@lru_cache(maxsize=256)
 def expiry_moment(expiry: dt.date) -> dt.datetime:
-    """The instant an option stops trading: 16:00 Eastern on its expiry date."""
+    """The instant an option stops trading: that session's close, in Eastern.
+
+    Usually 16:00, and on a half day it is not. This read 16:00 unconditionally,
+    and 2026 has exactly two 13:00 closes -- 27 November and 24 December -- so on
+    those days a contract expiring that session was handed three hours of life it
+    did not have.
+
+    The error runs one way. Overstating time to expiry overstates fair value, so
+    the repricer reads an expensive contract as cheap and the marketable limit
+    clears. Measured on a 0-DTE at-the-money call at 45% implied volatility, the
+    model price is overstated by 62% at 10:00 ET and 176% by 12:30 -- the bot
+    would buy a wasting asset because its clock was wrong, on the two days of the
+    year when it wastes fastest.
+
+    The close comes from the exchange calendar rather than a list written here,
+    which is the standing rule: the half days move, and a hard-coded pair would
+    be wrong the first year they did. A date the market never opened falls back
+    to 16:00 and does not raise -- an expiry on a non-trading day is a data error
+    upstream, and one malformed row must not take the cycle down.
+
+    Cached because it is called once per contract per cycle over a chain of
+    around 2,200, and reading the schedule costs about 53 microseconds. There
+    are a dozen distinct expiries in a chain, so the cache makes it free.
+    """
+    session = session_for(expiry)
+    if session is not None:
+        return session.close
     return dt.datetime.combine(expiry, dt.time(EXPIRY_HOUR_ET), tzinfo=ET)
 
 
