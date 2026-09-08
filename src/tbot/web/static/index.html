@@ -194,6 +194,14 @@
     <table><tbody id="health"></tbody></table>
   </section>
 
+  <section>
+    <h2>Feature status <span class="tag" id="t-features"></span></h2>
+    <div class="scroll" style="max-height:200px">
+      <table><thead><tr><th>Feature</th><th>State</th><th>Since</th></tr></thead>
+        <tbody id="features"></tbody></table>
+    </div>
+  </section>
+
   <section class="s6">
     <h2>Open positions <span class="tag">bought · now · planned exit</span></h2>
     <table><thead><tr><th>Contract</th><th>Qty</th><th>Bought</th><th>Now</th>
@@ -313,6 +321,35 @@ function renderResilience(rs){
     : '<div class="muted" style="font-size:10.5px">nothing has failed yet</div>';
 }
 
+// LIVE and BUILDING are the only states that earn a colour. PLANNED is left
+// muted deliberately: a roadmap row that renders like a shipped one is how a
+// planned feature gets read as working, and this repository has already shipped
+// three subsystems — the reflection log, the calibrator, the news clusters the
+// proposer ignored — that were built, tested and never called.
+const FEATURE_COLOUR={LIVE:"#5fd97a",BUILDING:"#ff9d3d"};
+function renderFeatures(f){
+  const tb=$("features"); if(!tb) return;
+  // /api/features may not exist yet; get() turns a 404 into null. Absent is not
+  // empty and neither is an error, so the panel says the registry is missing
+  // rather than throwing and taking the rest of refresh() down with it.
+  const rows=(f&&f.features)||null;
+  if(!rows||!rows.length){
+    tb.innerHTML='<tr><td colspan="3" class="empty">no feature registry yet</td></tr>';
+    $("t-features").textContent=""; return;
+  }
+  const counts={};
+  for(const x of rows){const s=(x.state||"PLANNED").toUpperCase();counts[s]=(counts[s]||0)+1}
+  $("t-features").textContent=`${counts.LIVE||0} live · ${counts.BUILDING||0} building `
+    +`· ${counts.PLANNED||0} planned`;
+  tb.innerHTML=rows.map(x=>{
+    const state=(x.state||"PLANNED").toUpperCase();
+    const c=FEATURE_COLOUR[state];
+    const cell=c?`<span style="color:${c}">${state}</span>`:`<span class="muted">${state}</span>`;
+    return `<tr><td>${x.name}</td><td>${cell}</td>`
+      +`<td class="muted">${x.since==null?"—":x.since}</td></tr>`;
+  }).join("");
+}
+
 async function get(p){try{const r=await fetch(p);return r.ok?await r.json():null}catch(e){return null}}
 function chip(el,t,c){el.textContent=t;el.className="chip"+(c?" "+c:"")}
 function kv(el,rows){el.innerHTML="";for(const[a,b]of rows){const dt=document.createElement("dt");dt.textContent=a;
@@ -343,21 +380,27 @@ async function refresh(){
     get("/api/market"),get("/api/cycles?limit=30"),get("/api/rejections"),
     get("/api/news"),get("/api/contracts"),get("/api/confidence"),get("/api/learning"),
     get("/api/closed"),get("/api/regime")]);
-  const [bl,rs,wl]=await Promise.all([get("/api/blockers"),get("/api/resilience"),
-    get("/api/watchlist")]);
+  const [bl,rs,wl,ft]=await Promise.all([get("/api/blockers"),get("/api/resilience"),
+    get("/api/watchlist"),get("/api/features")]);
 
-  renderBlockers(bl); renderResilience(rs); renderWatchlist(wl);
+  renderBlockers(bl); renderResilience(rs); renderWatchlist(wl); renderFeatures(ft);
   if(!st){chip($("c-live"),"api unreachable","dead");return}
   // Three states, not two. "Bot not running" used to appear during an ordinary
   // startup, before the first cycle had finished, which is exactly when the
   // operator is most likely to be looking.
-  const rs=st.run_state||(st.live?"live":"stale");
+  // Named runState, not rs: `rs` is already the resilience payload eight lines
+  // up, and a second `const` of it in the same function scope is a JavaScript
+  // early error that stopped the whole <script> block parsing. Every panel was
+  // blank for days while all nineteen API endpoints answered 200, so nothing
+  // server-side looked wrong. tests/test_dashboard_render.py now parses the
+  // served script with node so this cannot ship again.
+  const runState=st.run_state||(st.live?"live":"stale");
   const age=st.heartbeat_age_s;
   chip($("c-live"),
-       rs==="live" ? "live"
-     : rs==="starting" ? "starting up"
+       runState==="live" ? "live"
+     : runState==="starting" ? "starting up"
      : (age!=null ? `stale ${Math.round(age)}s` : "bot not running"),
-       rs==="live" ? "live" : rs==="starting" ? "warn" : "dead");
+       runState==="live" ? "live" : runState==="starting" ? "warn" : "dead");
   chip($("c-level"),st.level||"—",st.level==="L4"?"live":st.level==="L0"?"dead":"warn");
   chip($("c-session"),st.market_open?"market open":"market closed",st.market_open?"live":"");
   chip($("c-mode"),st.dry_run?"dry run":"simulated fills",st.dry_run?"":"warn");
