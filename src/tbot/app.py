@@ -737,19 +737,28 @@ def _opening_drive_intents(
 
 
 def _note_opening_drive(drive_log: OpeningDriveLog, order) -> None:
-    """Write the day to disk once the venue has actually taken the order.
+    """Write the day to disk once the order has actually become a position.
 
-    On the submission rather than on the proposal. A risk rejection is not a
-    fire, and burning the day on one would let a single stale quote or one cycle
-    over the friction budget silently retire the strategy for that session.
+    On the fill, not on the submission and not on the proposal. A risk rejection
+    is not a fire, and neither is a limit that rests and never trades: the
+    simulator returns ACCEPTED for an order whose limit did not reach the
+    market, and three of this morning's twelve orders rested. Burning the day on
+    one of those would retire the strategy for the session having taken no
+    position at all -- and the twelve-minute window would be long gone by the
+    time anyone noticed.
 
-    In dry run nothing is ever submitted, so nothing is ever recorded and the
-    drive re-proposes on each cycle inside the window. That is the same
-    behaviour every other path has in dry run, and it is the correct one: the
-    "once daily" rule is about positions, and in dry run there are none.
+    The docstring said "once the venue has actually taken the order" while the
+    code accepted a resting one, which is the gap this closes.
+
+    In dry run nothing fills, so nothing is recorded and the drive re-proposes
+    on each cycle inside the window. That is the same behaviour every other path
+    has in dry run, and it is the correct one: the "once daily" rule is about
+    positions, and in dry run there are none.
     """
     meta = order.intent.meta or {}
     if meta.get("strategy") != OPENING_DRIVE or meta.get("exit"):
+        return
+    if not order.fills:
         return
     at = order.intent.submitted_at or order.submitted_at
     drive = meta.get("drive", {})

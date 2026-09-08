@@ -698,3 +698,59 @@ def test_the_feature_ledger_no_longer_calls_it_planned():
 
     row = next(f for f in FEATURES if f[0] == "opening drive")
     assert row[1] != "PLANNED"
+
+
+def test_a_resting_order_does_not_burn_the_day():
+    """The once-a-day slot is about positions, not submissions.
+
+    The simulator returns ACCEPTED for an order whose limit did not reach the
+    market -- nine of this morning's twelve live orders rested that way.
+    Recording the day on one of those retires the strategy for the session
+    having taken no position at all, and the twelve-minute window is long gone
+    before anyone could notice.
+
+    The docstring already said "once the venue has actually taken the order"
+    while the code accepted a resting one.
+    """
+    import datetime as dt
+    import tempfile
+    from dataclasses import dataclass, field
+    from pathlib import Path
+    from typing import Any
+
+    from tbot.app import _note_opening_drive
+    from tbot.compute.opening_drive import STRATEGY, OpeningDriveLog
+
+    at = dt.datetime(2026, 9, 8, 13, 50, tzinfo=dt.UTC)
+
+    @dataclass
+    class _Quote:
+        occ_symbol: str = "TSLA260911C00365000"
+
+    @dataclass
+    class _Leg:
+        quote: Any = field(default_factory=_Quote)
+
+    @dataclass
+    class _Intent:
+        meta: dict = field(default_factory=lambda: {
+            "strategy": STRATEGY,
+            "drive": {"direction": "up", "move": 0.004}})
+        submitted_at: Any = at
+        legs: list = field(default_factory=lambda: [_Leg()])
+
+    @dataclass
+    class _Order:
+        intent: Any = field(default_factory=_Intent)
+        submitted_at: Any = at
+        fills: list = field(default_factory=list)
+
+    log = OpeningDriveLog(path=Path(tempfile.mkdtemp()) / "drive.json")
+
+    _note_opening_drive(log, _Order())          # rested, never filled
+    rested = log.path.read_text() if log.path.exists() else ""
+    assert "TSLA260911C00365000" not in rested, "a resting order burned the day"
+
+    _note_opening_drive(log, _Order(fills=[_Quote()]))   # actually filled
+    assert log.path.exists()
+    assert "TSLA260911C00365000" in log.path.read_text()
