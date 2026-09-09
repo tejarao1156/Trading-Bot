@@ -318,3 +318,42 @@ def test_server_authored_strings_are_escaped_before_reaching_the_page():
     assert "function esc(" in src
     fn = re.search(r"function buyCell\(.*?\n\}", src, re.S).group(0)
     assert "esc(b.why)" in fn and "esc(b.label)" in fn
+
+
+def test_the_unknown_news_bucket_has_a_panel():
+    """`classify_timing` returns three values and only two had a panel.
+
+    On 2026-09-08 a live session rendered "no unscheduled news in the window"
+    while twelve stories sat in the UNKNOWN bucket that nothing displayed. A
+    story the classifier could not place is still a story.
+    """
+    src = script_source()
+    assert 'id="news-unknown"' in _html(), "no element for the third bucket"
+    assert "nw.unknown" in src, "the renderer never reads the unknown bucket"
+    assert "could not place" in src, "the panel does not say what it is showing"
+
+
+def test_the_extended_session_price_is_rendered_and_says_when_it_is_stale():
+    """Options stop trading at the close, so the chain's spot freezes.
+
+    The header carries the underlying's own extended-session price instead, and
+    a print with nothing behind it for an hour must read as stale rather than
+    as current.
+    """
+    src = script_source()
+    fn = re.search(r"function renderQuote\(.*?\n\}", src, re.S)
+    assert fn, "renderQuote is gone"
+    body = fn.group(0)
+    assert "is_stale" in body and "warn" in body
+    assert "no trades" in body, \
+        "an absent extended session must say so, not show the close relabelled"
+    assert "renderQuote(" in src.split("async function refresh(")[1], \
+        "renderQuote is defined and never called"
+
+
+def _html():
+    import pathlib
+
+    import tbot.web.api as api_mod
+
+    return (pathlib.Path(api_mod.__file__).parent / "static" / "index.html").read_text()

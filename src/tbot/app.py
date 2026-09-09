@@ -54,6 +54,7 @@ from tbot.data.chain_router import ChainRouter
 from tbot.data.fetch import Fetcher
 from tbot.data.nasdaq_chain import NasdaqChainClient
 from tbot.data.news import NewsCluster, NewsItem
+from tbot.data.quote import StockAnalysisQuoteClient
 from tbot.data.sources import CHAIN_SOURCES, NEWS_SOURCES, fetch_chain, fetch_news
 from tbot.data.yahoo_chain import YahooChainClient
 from tbot.engine import CycleResult, Engine
@@ -98,6 +99,7 @@ class Application:
     checkpoint: Checkpoint | None = None
     restarts: list[Restart] = field(default_factory=list)
     learning: LearningLoop | None = None
+    quote_reader: object | None = None
     lab: StrategyLab | None = None
     """The Strategy Lab, run after the cycle and never inside it.
 
@@ -207,6 +209,19 @@ class Application:
                 self.dashboard.regime = self.dashboard.regime_reader()
             except Exception:
                 log.exception("chart read failed; the cycle continues without it")
+
+        # The underlying's own quote, including the extended session. Context
+        # only -- nothing decides on it, and it is never priced against, because
+        # the chain's greeks are solved from the chain's own spot and mixing a
+        # second provider into that book is what the never-mix-sources rule
+        # forbids. It answers the question the chain cannot: options stop
+        # trading at the close, so the parity spot is frozen from 16:00 until
+        # the next open while the stock keeps moving.
+        if self.dashboard is not None and self.quote_reader is not None:
+            try:
+                self.dashboard.quote = self.quote_reader()
+            except Exception:
+                log.exception("quote read failed; the cycle continues without it")
         result = self.engine.tick(at)
         log.info(result.summary())
         for err in result.errors:
@@ -1306,6 +1321,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
 
     latest: dict[str, ChainSnapshot | None] = {"chain": None}
     intraday_client = StockAnalysisIntradayClient()
+    quote_client = StockAnalysisQuoteClient()
     bars_client = YahooBarClient()
     daily_client = StockAnalysisBarClient()
     bars_allowed = yahoo_allowed()
@@ -1650,10 +1666,12 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
 
     return Application(
         checkpoint=ckpt, learning=learning, lab=lab, conn=conn, mirror=mirror,
+        quote_reader=lambda: quote_client.fetch(config["symbol"]),
                        config=config, engine=engine, fetcher=fetcher,
                        registry=registry, dashboard=dashboard,
                        _closers=[yahoo.close, bars_client.close,
                                  intraday_client.close, daily_client.close,
+                                 quote_client.close,
                                  nasdaq.close, mirror.close, *agent_closers])
 
 

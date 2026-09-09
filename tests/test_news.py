@@ -466,3 +466,93 @@ def test_two_unrelated_headlines_sharing_only_the_ticker_do_not_cluster():
     idf = build_idf(_tsla_corpus())
     a, b = "Tesla opens a Berlin factory", "Tesla names a chief financial officer"
     assert title_similarity(a, b, idf) < 0.12, "below the clustering threshold"
+
+
+# --------------------------------------------- every story reaches a bucket
+def test_every_event_class_has_a_timing():
+    """Four classes were in neither set and fell through to UNKNOWN.
+
+    UNKNOWN had no panel on the dashboard, so on 2026-09-08 a live session
+    showed "no unscheduled news in the window" while twelve stories sat in a
+    bucket nothing rendered: 7 FSD_ROBOTAXI, 4 UNCLASSIFIED, 1 ANALYST_RATING.
+
+    UNCLASSIFIED is the one legitimate exception -- it is the class for a
+    headline the classifier could not place, and asserting it arrived without
+    warning would be inventing a fact about it.
+    """
+    from tbot.data.events import SCHEDULED_CLASSES, UNSCHEDULED_CLASSES
+    from tbot.data.news import EventClass
+
+    placed = set(SCHEDULED_CLASSES) | set(UNSCHEDULED_CLASSES)
+    missing = sorted(c.value for c in set(EventClass) - placed)
+    assert missing == ["UNCLASSIFIED"], (
+        f"{missing} have no timing, so they fall through to UNKNOWN, and "
+        f"UNKNOWN is a bucket the operator may never see")
+
+
+def test_a_class_is_never_in_both_sets():
+    """Scheduled blocks a trade and unscheduled does not. Both is incoherent."""
+    from tbot.data.events import SCHEDULED_CLASSES, UNSCHEDULED_CLASSES
+
+    assert not (set(SCHEDULED_CLASSES) & set(UNSCHEDULED_CLASSES))
+
+
+def test_the_reclassified_classes_change_no_trading_behaviour():
+    """FSD, analyst ratings and production moved UNKNOWN -> UNSCHEDULED.
+
+    That is a labelling fix, and it must stay one: `explain` blocks only
+    SCHEDULED, and UNKNOWN and UNSCHEDULED both return an unblocked action. If
+    that ever stops being true, this reclassification silently becomes a change
+    to what the bot trades.
+    """
+    from tbot.compute.confidence import explain
+    from tbot.data.events import Timing
+
+    unsched = explain(0.8, direction="up", timing=Timing.UNSCHEDULED,
+                      components={}, sources=["x"], data=None)
+    unknown = explain(0.8, direction="up", timing=Timing.UNKNOWN,
+                      components={}, sources=["x"], data=None)
+    assert unsched.action == unknown.action
+    assert not unsched.blockers and not unknown.blockers
+
+    sched = explain(0.8, direction="up", timing=Timing.SCHEDULED,
+                    components={}, sources=["x"], data=None)
+    assert sched.blockers, "scheduled news must still be blocked"
+
+
+def test_an_fsd_release_is_unscheduled_news():
+    """Tesla ships a build when it ships one. There is no calendar for it.
+
+    The live headline this was written from: "Tesla FSD v14.2 Lite & FSD v14.3.9
+    Release Notes (Update 2026.27.6)".
+    """
+    import datetime as dt
+
+    from tbot.data.events import Timing, classify_timing
+    from tbot.data.news import EventClass, NewsCluster, NewsItem
+
+    now = dt.datetime(2026, 9, 8, 20, 0, tzinfo=dt.UTC)
+    item = NewsItem(news_id="g1", source="teslarati",
+                    title="Tesla FSD v14.2 Lite Release Notes",
+                    published_ts=now, ts_kind="published",
+                    origin_domain="teslarati.com", url="https://x")
+    cluster = NewsCluster(cluster_id="c1", items=[item],
+                          event_class=EventClass.FSD_ROBOTAXI)
+    assert classify_timing(cluster, now=now) is Timing.UNSCHEDULED
+
+
+def test_an_unplaceable_headline_stays_unknown():
+    """Inventing a timing for it would be asserting a fact we do not have."""
+    import datetime as dt
+
+    from tbot.data.events import Timing, classify_timing
+    from tbot.data.news import EventClass, NewsCluster, NewsItem
+
+    now = dt.datetime(2026, 9, 8, 20, 0, tzinfo=dt.UTC)
+    item = NewsItem(news_id="g2", source="x",
+                    title="Tesla: Still Far From A Convenient Investment",
+                    published_ts=now, ts_kind="published",
+                    origin_domain="example.com", url="https://x")
+    cluster = NewsCluster(cluster_id="c2", items=[item],
+                          event_class=EventClass.UNCLASSIFIED)
+    assert classify_timing(cluster, now=now) is Timing.UNKNOWN

@@ -91,7 +91,29 @@ UNSCHEDULED_CLASSES = frozenset({
     EventClass.EXEC_CHANGE,
     EventClass.MUSK_POST,
     EventClass.PRICE_CHANGE,
+    # Added 2026-09-08. These three were in neither set, so `classify_timing`
+    # fell through to UNKNOWN for every one of them -- and UNKNOWN has no panel
+    # on the dashboard, so a live session showed an empty "Breaking news" box
+    # while 12 stories sat in a bucket nothing rendered: 7 FSD_ROBOTAXI,
+    # 4 UNCLASSIFIED, 1 ANALYST_RATING.
+    #
+    # None of them is foreseeable, which is the whole test this function
+    # applies. Tesla ships an FSD build when it ships one; an analyst upgrade
+    # is not on a calendar; a line stoppage or a factory story is not either.
+    # The quarterly production *report* is scheduled, but that lands in
+    # DELIVERIES, which is already SCHEDULED and matched first.
+    #
+    # This changes no trading behaviour: `explain` blocks only SCHEDULED, and
+    # UNKNOWN and UNSCHEDULED both come back `action=normal` with no blockers.
+    # It changes what the operator is shown, which is the defect.
+    EventClass.FSD_ROBOTAXI,
+    EventClass.ANALYST_RATING,
+    EventClass.PRODUCTION,
 })
+
+# UNCLASSIFIED is deliberately in neither set. It is the class for a headline
+# the classifier could not place, and asserting it arrived without warning
+# would be inventing a fact about it. Unknown is not zero.
 
 # Headlines that announce a *future* event are scheduled news about it, not the
 # event itself. "Tesla will report earnings on the 22nd" is not an earnings move.

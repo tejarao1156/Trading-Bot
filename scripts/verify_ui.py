@@ -44,6 +44,7 @@ PANELS = [
     # know about is a panel that can go blank without anyone finding out, which
     # is the exact failure this script exists to catch.
     ("What it is looking at","potential",   False),
+    ("Unplaceable news",    "news-unknown", True),
     ("Strategy lab",        "lab",          False),
     ("Trading days",        "days",         True),
     ("Every trade",         "trades",       True),

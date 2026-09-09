@@ -165,6 +165,7 @@
   <span class="chip" id="c-session">—</span>
   <span class="chip" id="c-mode">—</span>
   <span class="chip" id="c-spot">—</span>
+  <span class="chip" id="c-ext">—</span>
   <span class="chip" id="c-acc">—</span>
   <span class="chip" id="c-pnl-day">day —</span>
   <span class="chip" id="c-pnl-week">week —</span>
@@ -179,6 +180,8 @@
       <div>
         <h4>Unscheduled &nbsp;<span class="muted" style="text-transform:none;letter-spacing:0">nothing priced in — this is where the reaction is</span></h4>
         <div id="news-unsched" class="scroll"></div>
+        <div class="muted" style="font-size:10px;margin-top:8px" id="t-unknown"></div>
+        <div id="news-unknown" class="scroll" style="max-height:150px"></div>
       </div>
       <div>
         <h4>Scheduled &nbsp;<span class="muted" style="text-transform:none;letter-spacing:0">uncertainty already priced — usually wait</span></h4>
@@ -621,6 +624,27 @@ function buyLegend(lim, stale){
   return `<div class="blegend">${swatches}</div><div class="bnote">${bits.join(" ")}</div>`;
 }
 
+function renderQuote(q){
+  const el=$("c-ext"); if(!el) return;
+  if(!q||!q.available){el.textContent="—";el.className="chip";return}
+  if(q.extended==null){
+    // No extended session at all -- between about 20:00 and 04:00 ET nothing
+    // quotes this. Say so, rather than showing the close wearing an
+    // after-hours label.
+    el.textContent=`${q.session||"closed"} · no trades`;
+    el.className="chip"; el.title=`regular close $${q.close.toFixed(2)}`;
+    return;
+  }
+  const up=(q.extended_change||0)>=0;
+  const pct=q.extended_change_pct==null?"":` ${up?"+":""}${q.extended_change_pct.toFixed(2)}%`;
+  const age=q.age_s==null?"":`, ${Math.round(q.age_s/60)}m ago`;
+  el.textContent=`${q.session} $${q.extended.toFixed(2)}${pct}`;
+  // Stale is always visibly stale. A price with no print behind it for an hour
+  // is context, not a quote.
+  el.className="chip "+(q.is_stale?"warn":(up?"live":"dead"));
+  el.title=`last extended trade${age}; regular close $${q.close.toFixed(2)}`;
+}
+
 function renderPotential(d){
   const tb=$("potential"); if(!tb) return;
   if(!d||!d.available){
@@ -759,12 +783,14 @@ async function refresh(){
     get("/api/market"),get("/api/cycles?limit=30"),get("/api/rejections"),
     get("/api/news"),get("/api/contracts"),get("/api/confidence"),get("/api/learning"),
     get("/api/closed"),get("/api/regime")]);
-  const [bl,rs,wl,ft,lb,pl,tr,pt]=await Promise.all([get("/api/blockers"),
+  const [bl,rs,wl,ft,lb,pl,tr,pt,qt]=await Promise.all([get("/api/blockers"),
     get("/api/resilience"),get("/api/watchlist"),get("/api/features"),
-    get("/api/lab"),get("/api/pnl"),get("/api/trades"),get("/api/potential")]);
+    get("/api/lab"),get("/api/pnl"),get("/api/trades"),get("/api/potential"),
+    get("/api/quote")]);
 
   renderBlockers(bl); renderResilience(rs); renderWatchlist(wl); renderFeatures(ft);
   renderLab(lb); renderPnl(pl); renderTrades(tr); renderPotential(pt);
+  renderQuote(qt);
   if(!st){chip($("c-live"),"api unreachable","dead");return}
   // Three states, not two. "Bot not running" used to appear during an ordinary
   // startup, before the first cycle had finished, which is exactly when the
@@ -792,12 +818,25 @@ async function refresh(){
   if(nw){
     $("t-news").textContent=`${nw.fresh_clusters} in last ${nw.window_hours}h `
       +`· ${nw.filtered_as_old} older hidden · ${nw.social_count} social`;
-    const u=$("news-unsched"),s=$("news-sched");
-    u.innerHTML="";s.innerHTML="";
+    const u=$("news-unsched"),s=$("news-sched"),k=$("news-unknown");
+    u.innerHTML="";s.innerHTML="";if(k)k.innerHTML="";
     for(const r of nw.unscheduled)u.appendChild(newsCard(r));
     for(const r of nw.scheduled)s.appendChild(newsCard(r));
     if(!nw.unscheduled.length)u.innerHTML='<div class="empty">no unscheduled news in the window</div>';
     if(!nw.scheduled.length)s.innerHTML='<div class="empty">no scheduled news in the window</div>';
+    // The third bucket. `classify_timing` returns SCHEDULED, UNSCHEDULED or
+    // UNKNOWN, and only the first two had a panel -- so on 2026-09-08 twelve
+    // live stories rendered nowhere while this box read "no unscheduled news".
+    // A story the classifier could not place is still a story, and dropping it
+    // silently is worse than showing it with an honest label.
+    const un=(nw.unknown)||[];
+    if(k){
+      for(const r of un)k.appendChild(newsCard(r));
+      $("t-unknown").textContent = un.length
+        ? `${un.length} ${un.length===1?"story":"stories"} the classifier could not place `
+          +`as scheduled or unscheduled — shown rather than dropped`
+        : "";
+    }
     const so=$("social");
     so.innerHTML=nw.social.length
       ? '<h4>Social chatter <span class="muted" style="text-transform:none;letter-spacing:0">'

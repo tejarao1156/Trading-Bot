@@ -179,6 +179,16 @@ class DashboardState:
     gamma: object | None = None
     vols: dict = field(default_factory=dict)
     market_view: object | None = None
+    quote: object | None = None
+    """The underlying's own quote, including the extended session.
+
+    Display and context only. It is never priced against: the chain's greeks
+    are solved from the chain's own spot, and mixing a second provider's price
+    into that book is exactly what the never-mix-sources rule forbids. What it
+    answers is the question the chain cannot -- what the stock has done since
+    the close, when the options that would tell you stopped trading.
+    """
+
     signals: list = field(default_factory=list)
     """The cycle's own ranked signals, post-volatility, exactly as it used them.
 
@@ -710,6 +720,22 @@ def create_app(state: DashboardState) -> FastAPI:
         ]
         rows.sort(key=lambda r: r["closed_at"] or "", reverse=True)
         return rows[:limit]
+
+    @app.get("/api/quote")
+    def quote() -> dict[str, Any]:
+        """The underlying, including the extended session.
+
+        Absent is absent. Between the after-hours close and the pre-market open
+        no venue quotes this, the vendor's own flag goes false, and `extended`
+        comes back None rather than the regular close wearing an extended
+        label. A stale price shown as current reads as information and is not,
+        so the age travels with it and the panel says when it is old.
+        """
+        q = getattr(state, "quote", None)
+        if q is None:
+            return {"available": False,
+                    "note": "no quote yet; the underlying is fetched each cycle"}
+        return {"available": True, **q.as_dict()}
 
     @app.get("/api/potential")
     def potential(limit: int = 60) -> dict[str, Any]:
