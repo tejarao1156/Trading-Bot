@@ -11,6 +11,32 @@ from tbot.compute.repricer import build_surface, reprice, round_to_tick
 from tests.conftest import SNAP_ASOF
 
 
+def _synthetic_quote(strike: float, expiry: dt.date, iv: float):
+    """A contract built to stated conditions rather than read off the fixture.
+
+    Used where the assertion is about a documented measurement: reading the
+    inputs out of the code under test would only restate it.
+    """
+    from tbot.data.chain import OptionQuote
+
+    return OptionQuote(
+        occ_symbol="TSLA260911C00375000", root="TSLA", expiry=expiry, right="C",
+        strike=strike, bid=9.20, ask=9.60, bid_size=10, ask_size=10, last=9.40,
+        volume=1000, open_interest=3000, iv=iv, delta=0.5, gamma=0.01,
+        theta=-0.6, vega=0.3,
+    )
+
+
+def _flat_surface(expiry: dt.date, right: str, iv: float):
+    from tbot.compute.repricer import SurfacePoint, VolSurface
+
+    return VolSurface(
+        [SurfacePoint(expiry=expiry, right=right, log_moneyness=m, iv=iv)
+         for m in (-0.2, 0.0, 0.2)],
+        SNAP_ASOF,
+    )
+
+
 @pytest.fixture(scope="module")
 def surface(snapshot):
     return build_surface(snapshot, SNAP_ASOF)
@@ -77,6 +103,79 @@ def test_buffer_widens_with_staleness(surface, atm_call, snapshot):
     stale = reprice(atm_call, surface=surface, live_spot=snapshot.spot,
                     asof=SNAP_ASOF, staleness_s=3600)
     assert stale.buffer > fresh.buffer
+
+
+def test_the_staleness_term_is_the_size_the_documentation_measured():
+    """The named mistake: the term was 37x smaller than every docstring claims.
+
+    The module docstring, PRD 6.6 and PRD-decision-loop 3.3 all state the same
+    measurement -- at 44.5% at-the-money implied volatility a one-sigma
+    15-minute TSLA move is $2.05, so a 15-minute-stale quote on a delta-0.50
+    contract is wrong by about $103, roughly three times the whole spread. That
+    is the uncertainty the staleness term exists to carry.
+
+    It carried $2.82. ``theo * 0.02 * age_min / 100.0`` reads 0.02 as a
+    percentage while naming the argument ``per_min``, and on the fixture's ATM
+    375 call (theo $9.39, delta 0.485) it produced $0.0282 a share against the
+    $1.031 the same page says the quote is wrong by.
+
+    No single fraction of theo can stand in for it either: across the 4,505
+    repriceable contracts in this capture the fraction the measurement implies
+    runs 0.0005 to 0.0094 per minute between the 10th and 90th percentiles, a
+    19-fold spread, because staleness scales with delta and not with premium.
+    """
+    import math
+
+    from tbot.market_calendar import ET
+
+    # Built to the docstring's own conditions rather than read off the fixture,
+    # so the test states the claim instead of restating the code.
+    spot, iv, strike = 375.0, 0.445, 375.0
+    expiry = dt.date(2026, 9, 11)
+    now = dt.datetime(2026, 9, 3, 11, 0, tzinfo=ET)
+    q = _synthetic_quote(strike, expiry, iv)
+    surf = _flat_surface(expiry, "C", iv)
+
+    fresh = reprice(q, surface=surf, live_spot=spot, asof=SNAP_ASOF,
+                    staleness_s=0, now=now)
+    stale = reprice(q, surface=surf, live_spot=spot, asof=SNAP_ASOF,
+                    staleness_s=900, now=now)
+    added = stale.buffer - fresh.buffer
+
+    one_sigma_15min = spot * iv * math.sqrt(15.0 / (390.0 * 252.0))
+    assert one_sigma_15min == pytest.approx(2.05, abs=0.05), "the documented move"
+    documented = abs(stale.delta) * one_sigma_15min
+    assert documented * 100 == pytest.approx(103, abs=8), "the documented $103"
+    assert added == pytest.approx(documented, rel=0.05)
+
+
+def test_the_staleness_term_grows_like_a_diffusion_not_a_straight_line(surface,
+                                                                      atm_call,
+                                                                      snapshot):
+    """Uncertainty about where the underlying went grows with the square root of
+    time. A term linear in age is roughly 2x too wide at an hour once it is
+    calibrated at fifteen minutes, and the trading loop runs on quotes whose age
+    spans both."""
+    import math
+
+    def added(age_s):
+        stale = reprice(atm_call, surface=surface, live_spot=snapshot.spot,
+                        asof=SNAP_ASOF, staleness_s=age_s)
+        fresh = reprice(atm_call, surface=surface, live_spot=snapshot.spot,
+                        asof=SNAP_ASOF, staleness_s=0)
+        return stale.buffer - fresh.buffer
+
+    assert added(3600) == pytest.approx(added(900) * math.sqrt(4.0), rel=1e-6)
+
+
+def test_a_negative_data_age_never_narrows_the_band(surface, atm_call, snapshot):
+    """Cboe stamped a snapshot 26 seconds ahead of this machine (feature
+    integration 2.7). A negative age must clamp, not subtract."""
+    ahead = reprice(atm_call, surface=surface, live_spot=snapshot.spot,
+                    asof=SNAP_ASOF, staleness_s=-26)
+    fresh = reprice(atm_call, surface=surface, live_spot=snapshot.spot,
+                    asof=SNAP_ASOF, staleness_s=0)
+    assert ahead.buffer == pytest.approx(fresh.buffer)
 
 
 def test_band_contains_the_theoretical_value(surface, atm_call, snapshot):
@@ -237,3 +336,30 @@ def test_model_error_defaults_match_what_was_measured():
     sig = inspect.signature(_reprice)
     assert sig.parameters["model_error_abs"].default == pytest.approx(0.20)
     assert sig.parameters["model_error_relative"].default == pytest.approx(0.02)
+
+
+def test_round_to_tick_does_not_move_a_price_that_is_already_on_a_tick():
+    """The float comparison bug: an on-tick price rounded a full tick away.
+
+    ``0.29 / 0.01`` is 28.999999999999996 in binary floating point, so
+    ``math.floor`` took it to 28 and a sell limit of $0.29 came back as $0.28 --
+    a whole tick, $1 a contract, 3.4% of the premium on a $0.29 contract, given
+    away by the one function whose docstring promises to round in the direction
+    that preserves executability. ``math.ceil`` fails the same way in the other
+    direction: a $0.28 buy limit came back as $0.29.
+
+    Swept over the valid grid: 145 of the 299 penny and nickel prices below $20
+    rounded a full tick down, and 10 rounded a full tick up.
+    """
+    assert round_to_tick(0.29, "down") == 0.29
+    assert round_to_tick(0.47, "down") == 0.47
+    assert round_to_tick(2.03, "down") == 2.03
+    assert round_to_tick(3.05, "down") == 3.05      # a nickel, $5 a contract
+    assert round_to_tick(0.28, "up") == 0.28
+    assert round_to_tick(1.11, "up") == 1.11
+
+    on_tick = [round(i * 0.01, 2) for i in range(1, 300)]
+    on_tick += [round(i * 0.05, 2) for i in range(60, 400)]
+    for p in on_tick:
+        assert round_to_tick(p, "down") == p, f"{p} rounded down off its own tick"
+        assert round_to_tick(p, "up") == p, f"{p} rounded up off its own tick"
