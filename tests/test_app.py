@@ -3,13 +3,14 @@
 No network: every source is mocked, so this runs anywhere.
 """
 import datetime as dt
+import threading
 import time
 
 import httpx
 import pytest
 import respx
 
-from tbot.app import _make_proposer, _print_status, build, main
+from tbot.app import Application, _make_proposer, _print_status, build, main
 from tbot.data.sources import CHAIN_SOURCES, NEWS_SOURCES
 from tbot.engine import CycleResult
 from tbot.market_calendar import ET
@@ -797,3 +798,261 @@ def test_the_drive_reads_no_series_rather_than_a_stale_one(app):
 
     assert DashboardState().intraday is None, \
         "absent, not an empty series that reads as 'no move'"
+
+
+# ------------------------------------------------- a skip is not a failure
+@respx.mock
+def test_a_source_we_chose_not_to_call_is_recorded_as_a_failure(app):
+    """`yahoo_chain` is switched off, and every cycle recorded it as failing.
+
+    Measured on the live bot at 2026-09-09 00:29 ET: `yahoo_chain` showed
+    `status: dead, consecutive_failures: 21, detail: "no data"` for a source
+    that had never been asked anything -- `_yahoo` returns `None` without a
+    request whenever the operator has not accepted Yahoo's terms. The router
+    recorded that as "no data" and `get_chain` turned it into a failure.
+
+    Three failures make a source DEAD, a dead source is impaired, and the
+    ladder's own rule is that any impaired source caps the system at
+    L3_REDUCED -- half size, and a 0.75 confidence ceiling that is exactly the
+    live act threshold. Every one of the three orders in the ledger is stamped
+    `capability_level: L3`.
+
+    `_register_sources` already fixed the *critical* half of this ("a source we
+    chose not to use is not evidence that the system is degraded"); this is the
+    same sentence applied to the health record itself. Nothing was asked, so
+    there is nothing to report.
+    """
+    from tbot.ops.health import Status
+
+    cboe = next(s for s in CHAIN_SOURCES if s.name == "cboe_delayed")
+    # 404 rather than 503: a 4xx breaks out of the retry loop at once, so the
+    # test does not pay for two jittered backoffs to prove a point about health.
+    respx.get(cboe.url).mock(return_value=httpx.Response(404))
+
+    now = dt.datetime(2026, 9, 3, 14, 0, tzinfo=dt.UTC)
+    assert not next(s for s in CHAIN_SOURCES if s.name == "yahoo_chain").enabled
+    for _ in range(3):
+        app.engine.fetch_chain(now)
+
+    yahoo = app.registry.sources["yahoo_chain"]
+    assert yahoo.consecutive_failures == 0, \
+        "a source that was never asked cannot have failed"
+    assert yahoo.status(now) is not Status.DEAD
+    attempt = next(a for a in app.dashboard.chain_router.last.attempts
+                   if a.name == "yahoo_chain")
+    assert attempt.skipped, "not asked, and the record has to say which"
+
+
+@respx.mock
+def test_an_open_breaker_is_recorded_as_a_source_failure(app):
+    """The breaker exists to stop calling a host; the skip then counted against it.
+
+    `Fetcher.get` records a failure when the breaker is open, and `get_chain`
+    records a second one for the same non-call, so a host in cooldown collects
+    two failures a cycle for requests nobody made. That is the mechanism that
+    already cost this bot its trading: a dead source pins the ladder at
+    L2_DEFENSIVE for the critical Cboe chain, and `L2.may_open` is False -- so
+    a breaker that opened for one bad minute would keep the bot out of the
+    market for the fifteen-minute cooldown and beyond, because the failure
+    count it accrues while skipped is what keeps it dead.
+
+    Asking the breaker before the fetcher does keeps the skip out of the health
+    record entirely: no request, no verdict.
+    """
+    from urllib.parse import urlsplit
+
+    cboe = next(s for s in CHAIN_SOURCES if s.name == "cboe_delayed")
+    host = urlsplit(cboe.url).netloc
+    now = dt.datetime(2026, 9, 3, 14, 0, tzinfo=dt.UTC)
+    for _ in range(app.fetcher.breaker.threshold):
+        app.fetcher.breaker.record_failure(host, now)
+    assert app.fetcher.breaker.is_open(host, now)
+
+    health = app.registry.sources["cboe_delayed"]
+    health.consecutive_failures = 0
+    app.engine.fetch_chain(now)
+
+    assert not respx.calls, "the breaker is open; nothing may be asked"
+    assert health.consecutive_failures == 0, (
+        "a host in cooldown was never called, so it neither answered nor "
+        "failed; counting the skip is what keeps it dead")
+    attempt = next(a for a in app.dashboard.chain_router.last.attempts
+                   if a.name == "cboe_delayed")
+    assert attempt.skipped
+
+
+# ------------------------------------------------------------- the chart read
+@respx.mock
+def test_a_failed_chart_read_leaves_the_previous_regime_standing(app):
+    """The read is guarded, and the guard kept the last good answer.
+
+    `run_once` reads the chart before the cycle because the proposer decides on
+    `state.regime`. When the read raises, the previous cycle's regime stays in
+    place and the proposer treats it as this cycle's, so a vendor outage does
+    not read as an outage -- it reads as a market that has stopped moving.
+    Measured live: this vendor returned 400 for a single cycle at 04:19 and 200
+    again minutes later.
+
+    `get_regime` already gets this right on its own paths, setting `intraday`
+    to None when the bars are absent or past the staleness bound, "because the
+    conviction model treats an absent chart as no evidence and a stale one as
+    evidence". An exception has to land in the same place.
+    """
+    for spec in NEWS_SOURCES:
+        if spec.enabled:
+            respx.get(spec.url).mock(return_value=httpx.Response(200, content=RSS))
+    for spec in CHAIN_SOURCES:
+        if spec.enabled:
+            respx.get(spec.url).mock(return_value=httpx.Response(404))
+
+    sentinel = object()
+    app.dashboard.regime = sentinel
+    app.dashboard.intraday = sentinel
+
+    def boom():
+        raise RuntimeError("chart vendor returned 400")
+
+    app.dashboard.regime_reader = boom
+    app.run_once(dt.datetime(2026, 9, 3, 20, 0, tzinfo=dt.UTC))
+
+    assert app.dashboard.regime is None, \
+        "a chart that could not be read is absent, never last cycle's"
+    assert app.dashboard.intraday is None, \
+        "the drive measures its move off this series; stale is worse than none"
+
+
+# ----------------------------------------------------- the opening drive (F23)
+def test_the_opening_drive_can_reach_an_order_the_risk_engine_allows(app, snapshot):
+    """F23 has produced no position on any session since it was built.
+
+    `~/.trading-bot/opening_drive.json` does not exist, and every order in the
+    ledger is `carried_by: news+chart`. That is consistent with two very
+    different stories -- the tape never cleared 0.30% inside the window, or the
+    path is unreachable -- and a strategy built, tested and never called is not
+    a feature. So this walks the whole call path from the proposer the entry
+    point actually builds, on the real Cboe chain fixture, at 09:47 Eastern,
+    and requires an intent the risk engine then allows.
+
+    Every gate on the way is real: the twelve-minute window off the calendar's
+    own open, the once-a-day log, the bar-age bound, the delta band, the
+    liquidity gate, the lab budget (half the desk's per-contract cap) and the
+    marketable limit from the repriced surface.
+    """
+    from tbot.compute.opening_drive import STRATEGY as OPENING_DRIVE
+    from tbot.data.bars import Bar, BarSeries
+    from tbot.market_calendar import session_for
+    from tbot.risk.rules import RuleContext, evaluate
+
+    day = dt.date(2026, 9, 3)                 # the day the chain fixture is from
+    session = session_for(day)
+    assert session is not None
+    at = dt.datetime(2026, 9, 3, 9, 47, tzinfo=ET)
+
+    # Bars stamped at their open, vendor convention. 400.00 at the official
+    # open, 402.00 newest: +0.50%, comfortably past the 0.30% threshold and
+    # two minutes old against the 13-minute bound.
+    bars = [Bar(ts=session.open + dt.timedelta(minutes=m), open=400.0,
+                high=402.0, low=400.0,
+                close=402.0 if m == 15 else 400.0, volume=500_000)
+            for m in (0, 5, 10, 15)]
+    app.dashboard.intraday = BarSeries("TSLA", "5m", bars)
+    app.dashboard.regime = None
+
+    propose = _make_proposer(app.config, app.dashboard,
+                             app.dashboard.opening_drive_log)
+    result = CycleResult(at=at, level=Level.L4_FULL, market_open=True)
+    intents = propose(snapshot, [], result)
+
+    drive = [i for i in intents
+             if (i.meta or {}).get("strategy") == OPENING_DRIVE]
+    assert drive, ("the drive produced no intent inside its own window; "
+                   f"the cycle said: {result.errors}")
+
+    intent = drive[0]
+    assert intent.quantity == 1
+    assert intent.limit_price * 100.0 <= (
+        min(app.config["capital"] * app.config["max_position_fraction"],
+            app.config["max_cost_per_contract"])
+        * app.config["opening_drive_max_cost_fraction"]), \
+        "a lab strategy cannot reach the desk's full size"
+
+    decision = evaluate(intent, RuleContext(
+        account=app.engine._account_state(at, {}), config=app.config,
+        now=at, asof=day))
+    assert decision.allowed, f"the risk engine refused the drive: {decision}"
+
+
+# ------------------------------------------------------- the entry point's flags
+def test_once_trades_the_live_account_with_no_flag_to_stop_it(tmp_path, monkeypatch):
+    """`tbot --once` ran a full cycle at whatever `dry_run` the config said.
+
+    The live bot reports `"dry_run": false` on /api/status, so an operator
+    typing `tbot --once` to see what the bot would do placed real orders
+    instead -- one cycle, unsupervised, straight into the market. There was no
+    flag in either direction: nothing to force a dry cycle, and nothing to say
+    a live one was intended.
+
+    The module's own header states the standard: "Safety defaults, all of which
+    must be turned off explicitly." A one-shot manual cycle is exactly where
+    that applies, so `--once` is dry unless `--live` is given, and `--dry-run`
+    forces it on any path.
+    """
+    monkeypatch.setenv("TBOT_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("TBOT_DRY_RUN", "false")
+
+    seen: list[bool] = []
+
+    def spy(self, now=None):
+        seen.append(self.engine.dry_run)
+        return CycleResult(at=dt.datetime(2026, 9, 3, 20, 0, tzinfo=ET),
+                           level=Level.L0_HALTED, market_open=False)
+
+    monkeypatch.setattr(Application, "run_once", spy)
+
+    assert main(["--once"]) == 0
+    assert seen == [True], \
+        "a single manual cycle places nothing unless the operator asks"
+
+    seen.clear()
+    assert main(["--once", "--live"]) == 0
+    assert seen == [False], "--live is the explicit opt-in, and it still works"
+
+    seen.clear()
+    with pytest.raises(SystemExit) as exit_code:
+        main(["--once", "--live", "--dry-run"])
+    assert exit_code.value.code != 0, \
+        "two flags that contradict each other are an error, not a coin toss"
+    assert seen == [], "and the contradiction is caught before a cycle runs"
+
+
+def test_only_the_serve_path_watches_the_loop_for_a_stall(tmp_path, monkeypatch):
+    """The watchdog observer thread was built inside `_serve` and nowhere else.
+
+    So `tbot` and `tbot --cycles N` -- the plain loop -- ran with no observer
+    and no supervisor at all. A stuck cycle raises nothing, which is the whole
+    reason `Watchdog` is a separate object with its own clock: "only something
+    outside the loop can notice that". And a loop that returns without being
+    asked is this repository's stated failure mode -- "a clean exit is a
+    failure" -- with nothing there to catch it.
+
+    Both now come from one place, so the plain loop and the served loop cannot
+    drift apart again.
+    """
+    monkeypatch.setenv("TBOT_DATA_DIR", str(tmp_path))
+    captured: dict = {}
+
+    def fake_run(self, *, max_cycles=None):
+        captured["supervisor"] = self.supervisor
+        captured["threads"] = {t.name for t in threading.enumerate()}
+        captured["max_cycles"] = max_cycles
+        self.engine.cycles = 1
+        return []
+
+    monkeypatch.setattr(Application, "run", fake_run)
+    assert main(["--cycles", "1"]) == 0
+
+    assert captured["supervisor"] is not None, \
+        "a loop that returns without being asked must be seen by something"
+    assert "tbot-watchdog" in captured["threads"], \
+        "a stalled cycle raises nothing; only an outside observer sees it"
+    assert captured["max_cycles"] == 1
