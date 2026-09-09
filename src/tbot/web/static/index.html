@@ -166,6 +166,7 @@
   <span class="chip" id="c-mode">—</span>
   <span class="chip" id="c-spot">—</span>
   <span class="chip" id="c-ext">—</span>
+  <span class="chip" id="c-drive">drive —</span>
   <span class="chip" id="c-chain">—</span>
   <span class="chip" id="c-acc">—</span>
   <span class="chip" id="c-pnl-day">day —</span>
@@ -893,6 +894,24 @@ function buyLegend(lim, stale){
   return `<div class="blegend">${swatches}</div><div class="bnote">${bits.join(" ")}</div>`;
 }
 
+function renderDrive(d){
+  // The Opening Drive fires 09:46-09:58 ET on a move from the official open.
+  // For most of the session the useful answer is why it did NOT fire, which
+  // was computed every cycle and shown nowhere: app.py wrote the reading, the
+  // state never declared it, and nothing read it back.
+  const el=$("c-drive"); if(!el) return;
+  if(!d||!d.available){el.textContent="drive —";el.className="chip";
+    el.title=(d&&d.why)||"no reading yet this session";return}
+  const mv=d.move==null?"":` ${d.move>=0?"+":""}${(d.move*100).toFixed(2)}%`;
+  el.textContent=d.fires?`drive ${d.direction}${mv}`
+    :(d.in_window?`drive: no${mv}`:"drive: outside window");
+  el.className="chip "+(d.fires?"live":"");
+  // Stale is always visibly stale: the move is measured off a five-minute bar,
+  // and a bar too old to trust is the difference between a signal and a guess.
+  const age=d.bar_age_s==null?"":` (bar ${Math.round(d.bar_age_s)}s old)`;
+  el.title=esc(d.why||"")+age;
+}
+
 function renderQuote(q){
   const el=$("c-ext"); if(!el) return;
   if(!q||!q.available){el.textContent="—";el.className="chip";return}
@@ -1070,13 +1089,14 @@ async function refresh(){
   // /api/signals, /api/precedent and /api/refusals were served on every request
   // and read by nothing; tests/test_dashboard_render.py now enumerates the
   // routes so a new one cannot quietly join them.
-  const [sg,pr,rf,rt]=await Promise.all([get("/api/signals"),
-    get("/api/precedent"),get("/api/refusals"),get("/api/router")]);
+  const [sg,pr,rf,rt,od]=await Promise.all([get("/api/signals"),
+    get("/api/precedent"),get("/api/refusals"),get("/api/router"),
+    get("/api/opening_drive")]);
 
   renderBlockers(bl); renderResilience(rs); renderWatchlist(wl); renderFeatures(ft);
   renderLab(lb); renderPnl(pl); renderTrades(tr); renderPotential(pt);
   renderQuote(qt); renderSignals(sg); renderPrecedent(pr); renderRefusals(rf);
-  renderRouter(rt);
+  renderRouter(rt); renderDrive(od);
   if(!st){chip($("c-live"),"api unreachable","dead");return}
   // Three states, not two. "Bot not running" used to appear during an ordinary
   // startup, before the first cycle had finished, which is exactly when the

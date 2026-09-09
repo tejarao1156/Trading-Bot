@@ -219,6 +219,20 @@ class DashboardState:
     watchdog: object | None = None
     learning: dict = field(default_factory=dict)
     daily_closes: list = field(default_factory=list)
+    opening_drive: object | None = None
+    """The last :class:`DriveReading`: whether the drive fired, and why not.
+
+    `app.py` has written this every cycle since the strategy was added and
+    nothing declared it or read it back -- a writer with no reader, which is
+    this repository's "built, tested and never called" rule inverted. It is also
+    the same shape as the defect that cost 128 cycles: an undeclared attribute
+    is fine to write and an AttributeError to read, so the trap only springs
+    when a panel finally asks.
+    """
+
+    opening_drive_log: object | None = None
+    """The persisted once-daily log, so the drive cannot fire twice in a day."""
+
     intraday: object | None = None
     """The five-minute series, as the chart reader last saw it.
 
@@ -1589,6 +1603,32 @@ def create_app(state: DashboardState) -> FastAPI:
             "source_weights": getattr(cal, "source_weights", {}),
             "class_direction": getattr(cal, "class_direction", {}),
             "model_error_abs": getattr(cal, "model_error_abs", None),
+        }
+
+    @app.get("/api/opening_drive")
+    def opening_drive() -> dict[str, Any]:
+        """What the clock and the tape said about the drive this cycle.
+
+        Read-only, like every route here. The drive fires between 09:46 and
+        09:58 Eastern on a move from the official open, so for most of the
+        session the useful answer is *why it did not* -- which was computed
+        every cycle and shown nowhere.
+        """
+        r = getattr(state, "opening_drive", None)
+        if r is None:
+            return {"available": False,
+                    "why": "no reading yet this session"}
+        return {
+            "available": True,
+            "at": getattr(r, "at", None).isoformat() if getattr(r, "at", None) else None,
+            "fires": getattr(r, "fires", None),
+            "in_window": getattr(r, "in_window", None),
+            "direction": getattr(r, "direction", None),
+            "move": getattr(r, "move", None),
+            "session_open": getattr(r, "session_open", None),
+            "last": getattr(r, "last", None),
+            "bar_age_s": getattr(r, "bar_age_s", None),
+            "why": getattr(r, "why", ""),
         }
 
     @app.get("/api/cycles")
