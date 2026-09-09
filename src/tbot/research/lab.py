@@ -33,9 +33,17 @@ the same experiment. `MarketView` is built once and shared frozen.
 *Append-only rows.* See `lab_journal`; rewriting a whole JSON file each cycle is
 quadratic in a run measured in thousands of rows.
 
-**Why three books, and why these three.** Measured on the live Cboe chain,
-2026-09-08, spot $356.55 against 21-day realised volatility of 48.8%, which puts
-a one-sigma hourly move at $4.30:
+**Twelve books: three economics and nine strategies.** The three below vary
+tenor, cost cap, hold and target together and all run the desk's own direction.
+The other nine hold `C_middle`'s economics fixed and vary the *rule* that
+supplies the direction, in mirror pairs -- see `BOOKS` and
+`research/lab_signals.py`. Splitting it that way is what lets the leaderboard
+say which half moved a number: a book that varied both would be two experiments
+at once.
+
+**Why these three economics.** Measured on the live Cboe chain, 2026-09-08,
+spot $356.55 against 21-day realised volatility of 48.8%, which puts a one-sigma
+hourly move at $4.30:
 
 | Book | Tenor | Cap | Candidates | Median cost | Hold | Decay over it | Target needs |
 |---|---|---|---|---|---|---|---|
@@ -135,8 +143,8 @@ disciplined and would in fact be prevented.
 $5,000 puts the ceiling at $1,250, which clears the most expensive book's
 $1,000 per-contract cap with room, so R2 binds on none of them. It is also the
 live account's own figure, which is what makes the control a control: the books
-differ in tenor and holding rules, and in nothing else that could explain a
-difference in outcome.
+differ in their tenor and holding rules or in their direction rule, and in
+nothing else that could explain a difference in outcome.
 """
 
 
@@ -208,9 +216,10 @@ class BookSpec:
     """Which direction generator this book expresses, by name.
 
     Until this existed every book took its direction from the desk's own
-    conviction model, so the three books answered "which contract should this
-    thesis buy" and could not answer "is this thesis worth anything" -- there
-    was only ever one thesis in the room. See `research/lab_signals.py` for the
+    conviction model, so the lab's three books answered "which contract should
+    this thesis buy" and could not answer "is this thesis worth anything" --
+    there was only ever one thesis in the room. Nine of the twelve books now
+    exist to answer the second question. See `research/lab_signals.py` for the
     rules and for what each one measured before it was written down.
     """
 
@@ -1275,7 +1284,7 @@ class StrategyLab:
         six orders through on a budget with room for fewer. The *marks* are the
         part that does not change inside a cycle, and building that dictionary
         out of 2,200 live quotes for each of a hundred candidates in each of
-        three books is the same waste `MarketView` exists to remove.
+        twelve books is the same waste `MarketView` exists to remove.
         """
         equity = book.portfolio.equity(marks)
         day = at.astimezone(ET).date()
