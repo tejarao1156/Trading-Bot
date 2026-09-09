@@ -36,6 +36,16 @@ class Status(StrEnum):
     HEALTHY = "healthy"
     DEGRADED = "degraded"
     DEAD = "dead"
+    UNKNOWN = "unknown"
+    """Nothing has been asked of this source, so nothing is known about it.
+
+    It used to report ``healthy``, which is the same mistake as reading an
+    absent bid size as zero: an optimistic reading of no evidence. Measured on
+    the live bot at 05:48 UTC on 2026-09-09, six of the twenty-four registered
+    sources had never been polled -- five are disabled for robots.txt reasons
+    and will never be polled -- and every one of them reported ``healthy``
+    beside a null staleness.
+    """
 
 
 class Level(StrEnum):
@@ -113,6 +123,12 @@ class SourceHealth:
         self.last_success = now
         self.consecutive_failures = 0
         self.attempts_1h += 1
+        # The error that has just been recovered from goes with it. It was
+        # written on failure and never cleared, so `pr_newswire` was reported
+        # live on 2026-09-09 with `consecutive_failures: 0` beside
+        # `detail: "HTTP 404"` -- answering again, while the dashboard still
+        # showed the error from an earlier attempt.
+        self.detail = ""
         if content_ts is not None:
             self.last_content_ts = content_ts
 
@@ -131,6 +147,11 @@ class SourceHealth:
     def status(self, now: dt.datetime, *, stale_multiple: float = 5.0,
                error_rate_limit: float = 0.20) -> Status:
         """Health from content freshness and error rate, never from a status code."""
+        # Nothing asked, nothing answered: there is no evidence either way, and
+        # reporting the optimistic reading of no evidence is the same mistake as
+        # reading an absent bid size as zero.
+        if self.last_success is None and self.last_failure is None:
+            return Status.UNKNOWN
         if self.last_success is None and self.consecutive_failures > 0:
             return Status.DEAD
         if self.consecutive_failures >= 3:
@@ -256,10 +277,23 @@ class CapabilityLadder:
             return Level.L2_DEFENSIVE, f"critical source down: {', '.join(sorted(critical_dead))}"
 
         statuses = self.registry.statuses(now)
-        impaired = sorted(n for n, s in statuses.items() if s is not Status.HEALTHY)
+        # A source nothing has asked is not an impairment. `_register_sources`
+        # registers every news and chain spec whether or not it is enabled, so
+        # five feeds disabled for robots.txt reasons sit in the registry that
+        # nothing will ever poll, and app.py already states the principle for
+        # the critical flag: "a source we chose not to use is not evidence that
+        # the system is degraded. Its absence is a decision, not a failure."
+        impaired = sorted(n for n, s in statuses.items()
+                          if s not in (Status.HEALTHY, Status.UNKNOWN))
         if impaired:
             return Level.L3_REDUCED, f"impaired: {', '.join(impaired)}"
-        return Level.L4_FULL, "all sources healthy"
+        # Deliberately *not* also refusing L4 while a critical source is
+        # unobserved. `Engine.tick` ingests in step 1 and evaluates the ladder in
+        # step 2 of the same cycle, so a critical source that is polled at all is
+        # never still unknown by the time this runs; the state exists only where
+        # a chain is injected past the fetcher, and a level derived from that
+        # would be reporting the harness rather than the system.
+        return Level.L4_FULL, "all observed sources healthy"
 
     def evaluate(self, now: dt.datetime, *, market_open: bool = True,
                  kill_switch: bool = False,

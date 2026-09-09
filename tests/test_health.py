@@ -11,6 +11,7 @@ from tbot.ops.health import (
     CapabilityLadder,
     CircuitBreaker,
     Level,
+    SourceHealth,
     SourceRegistry,
     Status,
 )
@@ -324,3 +325,70 @@ def test_the_kill_switch_outranks_a_degraded_source():
                             kill_switch=True, has_unpriceable_position=False)
     assert "kill switch" in why.lower()
     assert "source down" not in why
+
+
+# ------------------------------------------- what a source has not been asked
+def test_a_recovered_source_stops_reporting_the_error_it_recovered_from():
+    """`detail` was written on failure and never cleared on success.
+
+    Measured on the live bot at 05:48 UTC on 2026-09-09: `pr_newswire` reported
+    `consecutive_failures: 0` -- it was answering again -- beside
+    `detail: "HTTP 404"`, an error from an earlier attempt. The dashboard shows
+    that string, so a source that had recovered read as one still failing, and
+    an operator sent to chase it would find nothing wrong.
+    """
+    h = SourceHealth(name="pr_newswire", expected_gap_s=1800)
+    h.record_failure(T0, "HTTP 404")
+    assert h.detail == "HTTP 404"
+    h.record_success(T0 + dt.timedelta(seconds=60), content_ts=T0)
+    assert h.detail == "", "an error string that outlives its error is a lie"
+
+
+def test_a_source_that_was_never_polled_does_not_read_as_healthy():
+    """Unknown is not healthy, in either direction.
+
+    Six of the twenty-four sources registered on the live bot have never been
+    polled at all -- they are disabled by a robots.txt decision, or nothing has
+    reached them yet -- and every one reported `healthy` beside a null
+    staleness. Nothing had been asked and nothing had answered, so there was no
+    evidence of health to report.
+    """
+    h = SourceHealth(name="google_news")
+    assert h.status(T0) is Status.UNKNOWN
+    assert h.status(T0) is not Status.HEALTHY
+
+
+def test_an_unpolled_feed_is_reported_unknown_rather_than_named_as_impaired():
+    """Two halves of one rule, and they pull in opposite directions.
+
+    The operator must see `unknown`, because nothing was asked and nothing
+    answered. The ladder must not read that as degradation, because nothing was
+    lost either: `_register_sources` registers every news and chain spec whether
+    or not it is enabled, so five feeds disabled for robots.txt reasons sit in
+    the registry that nothing will ever poll. Counting them as impaired would
+    hold the system one rung down for the life of the process on the strength of
+    a compliance decision.
+    """
+    reg = SourceRegistry()
+    chain = reg.register("chain", critical=True, expected_gap_s=120)
+    chain.record_success(T0, content_ts=T0)
+    reg.register("google_news", expected_gap_s=13200)   # disabled, never polled
+    assert reg.statuses(T0)["google_news"] is Status.UNKNOWN
+    assert "google_news" not in reg.dead(T0)
+    lad = CapabilityLadder(reg)
+    lad.evaluate(T0, market_open=True)
+    assert lad.evaluate(T0, market_open=True) is Level.L4_FULL
+
+
+def test_a_source_that_has_only_ever_failed_is_still_dead_not_unknown():
+    """Unknown means nothing was asked, never that everything asked failed.
+
+    `yahoo_chain` is the live case: disabled for robots.txt reasons, yet walked
+    by the chain router every cycle, so it carried 15 consecutive failures and
+    no success at 05:48 UTC on 2026-09-09. That is a source that answered
+    badly, not one that was never asked, and it must keep reading dead.
+    """
+    h = SourceHealth(name="yahoo_chain", expected_gap_s=900)
+    for _ in range(15):
+        h.record_failure(T0, "no data")
+    assert h.status(T0) is Status.DEAD

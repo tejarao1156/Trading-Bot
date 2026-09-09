@@ -2,7 +2,12 @@
 import json
 
 from tbot.config import DEFAULTS
-from tbot.storage.config_table import BOUNDS, ConfigTable, validate_overlay
+from tbot.storage.config_table import (
+    BOUNDS,
+    NEVER_SHARED,
+    ConfigTable,
+    validate_overlay,
+)
 
 
 def test_a_row_cannot_raise_a_risk_limit_past_its_designed_bound():
@@ -247,3 +252,84 @@ def test_a_setting_that_no_longer_exists_is_removed_not_merely_refused():
     assert "retired_setting_from_2025" in spy.deleted, \
         "a dead key must not survive"
     assert "max_cost_per_contract" not in spy.deleted, "a live key must"
+
+
+# --------------------------------------------- settings that change nothing
+class _SeedSpy:
+    """A mirror that only records what `seed` asked it to write."""
+
+    enabled = True
+
+    def __init__(self):
+        self.written: list[str] = []
+
+    def apply_schema(self, sql):
+        return True
+
+    def connect(self):
+        return False            # nothing to purge from a stub
+
+    def write(self, table, row, conflict_key=None):
+        self.written.append(row["key"])
+        return True
+
+
+def test_a_key_nothing_reads_is_not_offered_as_an_editable_setting():
+    """The module's own docstring gives the reason, for the other direction.
+
+    An unknown key is refused because "nothing reads it, so it would appear to
+    work and do nothing" -- and then `seed` wrote eleven keys in exactly that
+    state into the table itself, where they appear in the operator's settings
+    list beside the ones that matter. `fee_occ_per_contract` and its four
+    siblings are named nowhere outside `config.py`; `tests/test_config.py`
+    keeps the ledger of them and calls each one "a promise not yet kept".
+
+    Offering a setting the system will ignore is worse than not offering it,
+    because a missing key at least fails visibly.
+    """
+    from tbot.storage.config_table import NOT_YET_READ
+
+    spy = _SeedSpy()
+    ConfigTable(mirror=spy).seed(DEFAULTS, now="2026-09-08T00:00:00Z")
+    assert not (set(spy.written) & NOT_YET_READ), (
+        f"seeded but read by nothing: "
+        f"{sorted(set(spy.written) & NOT_YET_READ)}")
+    assert "max_cost_per_contract" in spy.written, "a live key is still offered"
+
+
+def test_a_row_for_a_key_nothing_reads_is_refused_with_the_reason():
+    """An older build seeded them, so the rows exist. Accepting one would put a
+    value into the overlay that no part of the system will ever consult."""
+    accepted, complaints = validate_overlay(
+        {"fee_occ_per_contract": 0.05}, DEFAULTS)
+    assert accepted == {}
+    assert "nothing reads it" in complaints[0]
+
+
+def test_the_unread_list_only_holds_keys_that_are_really_unread():
+    """The list earns its keep by shrinking, and only if it cannot go stale.
+
+    Exact string constants out of the AST, not a grep, and `config.py` and this
+    module are skipped: a key named in `BOUNDS`, `NEVER_SHARED` or
+    `NOT_YET_READ` is being described, not read. Wiring a key up means deleting
+    its line, and this fails until it is deleted.
+    """
+    import ast
+    import pathlib
+
+    import tbot
+    from tbot.storage.config_table import NOT_YET_READ
+
+    src = pathlib.Path(tbot.__file__).parent
+    named: set[str] = set()
+    for path in sorted(src.rglob("*.py")):
+        if path.name in {"config.py", "config_table.py"}:
+            continue
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.Constant) and node.value in NOT_YET_READ:
+                named.add(node.value)
+    assert not named, (
+        f"{sorted(named)}: now read by the system. Delete from NOT_YET_READ in "
+        f"the same change that wired it up.")
+    assert set(DEFAULTS) >= NOT_YET_READ, "a key that is gone is not pending"
+    assert not (NOT_YET_READ & NEVER_SHARED), "one exclusion is enough"

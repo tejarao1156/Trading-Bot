@@ -31,6 +31,15 @@ authentication fails in a way that looks like a wrong password.
 **Every write is idempotent** on the same natural keys SQLite uses, so a replay
 after a restart cannot duplicate a row. That is what makes the queue safe to
 drain more than once, which it will be.
+
+**A dead endpoint is dialled on a breaker, not on every call.** ``connect``
+returned False without remembering, so one cycle that wrote a row and then
+drained the queue dialled twice, each attempt bounded only by
+``connect_timeout``. Measured with the driver stubbed: 20 dials across 10
+cycles, at 10 seconds apiece, which is 10-20 seconds of a 60-second budget spent
+on the one store this module's first paragraph says the bot runs indefinitely
+without. The standing rule asks for a timeout *and* a breaker; there was only a
+timeout.
 """
 
 from __future__ import annotations
@@ -42,6 +51,8 @@ import os
 import re
 import sqlite3
 import threading
+import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -142,6 +153,21 @@ class PostgresMirror:
     dropped: int = 0
     """Rows lost to the queue cap. Reported, never silently absorbed."""
 
+    clock: Callable[[], float] = time.monotonic
+    connect_timeout_s: float = 5.0
+    """Bounded well under the cycle. Measured from this machine, a live Supabase
+    session opens in 0.59s; the previous 10 was sixteen times that and a sixth of
+    the whole 60-second budget."""
+    retry_base_s: float = 60.0
+    """One cycle. Dialling a dead endpoint more often than the loop runs cannot
+    make the mirror catch up any sooner, and each attempt is paid for out of the
+    cycle that made it."""
+    retry_cap_s: float = 900.0
+    """Fifteen minutes. The queue holds weeks, so a long outage can be checked
+    rarely; the cap exists so recovery is still noticed without an operator."""
+    failed_connects: int = 0
+    _retry_at: float = 0.0
+
     def __post_init__(self) -> None:
         if self.dsn is None:
             self.dsn = os.environ.get("SUPABASE_DB_URL") or None
@@ -164,6 +190,11 @@ class PostgresMirror:
             return False
         if self._conn is not None and not getattr(self._conn, "closed", True):
             return True
+        if self.clock() < self._retry_at:
+            # Held off, not down: the last dial failed and the next is not due.
+            # Without this a cycle that wrote a row and then drained the queue
+            # dialled a dead host twice, and paid the connect timeout each time.
+            return False
         try:
             import psycopg
         except ImportError:
@@ -171,12 +202,19 @@ class PostgresMirror:
             self.enabled = False
             return False
         try:
-            self._conn = psycopg.connect(self.dsn, prepare_threshold=None,
-                                         connect_timeout=10, autocommit=True)
+            self._conn = psycopg.connect(
+                self.dsn, prepare_threshold=None,
+                connect_timeout=self.connect_timeout_s, autocommit=True)
+            self.failed_connects = 0
+            self._retry_at = 0.0
             return True
         except Exception as exc:
-            log.info("Postgres unreachable, queueing locally: %s",
-                     type(exc).__name__)
+            self.failed_connects += 1
+            wait = min(self.retry_base_s * (2 ** (self.failed_connects - 1)),
+                       self.retry_cap_s)
+            self._retry_at = self.clock() + wait
+            log.info("Postgres unreachable, queueing locally and holding off "
+                     "%.0fs: %s", wait, type(exc).__name__)
             self._conn = None
             return False
 
@@ -318,4 +356,7 @@ class PostgresMirror:
                          and not getattr(self._conn, "closed", True),
             "pending": self.pending(),
             "dropped": self.dropped,
+            # A mirror that has stopped dialling is not a mirror that is fine.
+            "failed_connects": self.failed_connects,
+            "retry_in_s": max(0.0, self._retry_at - self.clock()),
         }
