@@ -401,7 +401,7 @@ function renderWatchlist(w){
     return `<tr>
       <td>${x.strike}${x.right} <span class="muted">${x.dte}d</span></td>
       <td>${dir}</td><td>$${Math.round(x.cost)}</td>
-      <td style="font-size:10.5px">${x.needs}</td>
+      <td style="font-size:10.5px">${esc(x.needs)}</td>
       <td>${Math.round(x.confidence_if_triggered*100)}% ${badge}</td>
       <td>${tgt}</td><td>${odds}</td><td style="font-size:10.5px">${decay}</td></tr>`;
   }).join("") || '<tr><td colspan="8" class="muted">nothing close</td></tr>';
@@ -423,7 +423,7 @@ function renderBlockers(bl){
         <span style="width:74px;font-size:11px;${weak?'color:#ff9d3d':''}">${x.name}</span>
         <div class="bar" style="flex:1"><i style="width:${Math.min(pct,100)}%;${weak?'background:#ff9d3d':''}"></i></div>
         <span style="width:38px;text-align:right;font-size:11px">${pct}%</span></div>
-      ${x.why?`<div class="muted" style="font-size:10px;margin-left:81px">${x.why}</div>`:""}
+      ${x.why?`<div class="muted" style="font-size:10px;margin-left:81px">${esc(x.why)}</div>`:""}
       ${x.fix?`<div style="font-size:10px;margin-left:81px;color:#ff9d3d">${x.fix}</div>`:""}
     </div>`;
   }).join("");
@@ -453,7 +453,7 @@ function renderResilience(rs){
     ? rs.recent.slice().reverse().map(x=>
         `<div style="font-size:10.5px;padding:2px 0;border-bottom:1px solid #1c1c1c">
           <span class="muted">${new Date(x.at).toLocaleTimeString()}</span>
-          #${x.attempt} · ${x.reason}</div>`).join("")
+          #${x.attempt} · ${esc(x.reason)}</div>`).join("")
     : '<div class="muted" style="font-size:10.5px">nothing has failed yet</div>';
 }
 
@@ -547,7 +547,7 @@ function renderTrades(d){
       : `${(t.held_minutes/60).toFixed(1)}h`;
     const conf=b.confidence==null?null:Number(b.confidence).toFixed(3);
     const why=whyList([
-      ["why bought", b.headline||"—"],
+      ["why bought", esc(b.headline||"—")],
       ["carried by", b.carried_by],
       ["confidence", conf],
       ["event class", b.event_class],
@@ -568,7 +568,7 @@ function renderTrades(d){
       +`<td>${t.occ_symbol}</td><td>$${t.entry_price.toFixed(2)}</td>`
       +`<td>$${t.exit_price.toFixed(2)}</td><td class="muted">${held}</td>`
       +`<td class="${c}">${signed(t.net)}</td>`
-      +`<td class="muted">${sold.reason||"—"}</td></tr>`
+      +`<td class="muted">${esc(sold.reason||"—")}</td></tr>`
       +`<tr class="why" id="why-${i}" hidden><td colspan="7">${why}</td></tr>`;
   }).join("");
   // Delegated, so it survives every refresh without accumulating listeners.
@@ -761,19 +761,25 @@ function kv(el,rows){el.innerHTML="";for(const[a,b]of rows){const dt=document.cr
 function newsCard(r){
   const d=document.createElement("div");
   d.className="news "+(r.band==="act"||r.band==="strong"?"act":r.band==="lean"?"lean":"");
-  const conf=`<span class="conf ${r.band}">${(r.confidence*100).toFixed(0)}%</span>`;
+  const conf=`<span class="conf ${esc(r.band)}">${(r.confidence*100).toFixed(0)}%</span>`;
   const h=r.history;
   const hist = h && h.sample>0
     ? `<div class="hist"><span class="${h.median_move>0?'up':h.median_move<0?'down':'neutral'}">`
-      + `past ${h.event_class}: median ${(h.median_move*100).toFixed(1)}% `
+      + `past ${esc(h.event_class)}: median ${(h.median_move*100).toFixed(1)}% `
       + `· ${(h.up_rate*100).toFixed(0)}% went up</span> `
       + `<span class="n">n=${h.sample}${h.sufficient?"":" (too few to rely on)"}</span></div>`
     : `<div class="hist n">no historical precedent recorded yet</div>`;
-  d.innerHTML=`<h3>${r.headline}</h3>
-    <div class="meta">${conf} <span>${r.band}</span> <span>${r.event_class}</span>
-      <span>${r.source_count}src</span> <span>${ago(r.age_s)}</span> <span>${r.action}</span></div>
+  // Escaped, all of it. `headline`, `event_class`, `band`, `action` and
+  // `blockers` are strings this process did not author: the headline comes
+  // straight from sixteen external RSS feeds, so an upstream publisher chooses
+  // what lands in this innerHTML. On a loopback page that is self-XSS and
+  // barely matters; this page is served through a public tunnel, and the
+  // injecting party is any feed the bot subscribes to.
+  d.innerHTML=`<h3>${esc(r.headline)}</h3>
+    <div class="meta">${conf} <span>${esc(r.band)}</span> <span>${esc(r.event_class)}</span>
+      <span>${r.source_count}src</span> <span>${ago(r.age_s)}</span> <span>${esc(r.action)}</span></div>
     ${hist}
-    ${r.blockers.length?`<div class="block">⚠ ${r.blockers[0]}</div>`:""}`;
+    ${r.blockers.length?`<div class="block">⚠ ${esc(r.blockers[0])}</div>`:""}`;
   return d;
 }
 
@@ -843,7 +849,7 @@ async function refresh(){
         +'capped at 30% confidence — can never trigger a trade alone</span></h4>'
         +nw.social.map(r=>`<div class="meta" style="margin-bottom:2px">`
           +`<span class="conf none">${(r.confidence*100).toFixed(0)}%</span> `
-          +`<span>${ago(r.age_s)}</span> <span>${r.headline.slice(0,70)}</span></div>`).join("")
+          +`<span>${ago(r.age_s)}</span> <span>${esc(r.headline.slice(0,70))}</span></div>`).join("")
       : "";
     const up=$("upcoming");
     up.innerHTML=nw.upcoming.length?'<h4>Known ahead</h4>'+nw.upcoming.map(e=>
@@ -963,7 +969,7 @@ async function refresh(){
     const b=$("bands");b.innerHTML="";
     for(const s of cf.bands){
       const d=document.createElement("div");d.className="band";
-      d.innerHTML=`<span class="name">${s.band}</span>`
+      d.innerHTML=`<span class="name">${esc(s.band)}</span>`
         +`<span class="${s.learned?'learned':'muted'}">${(s.floor*100).toFixed(0)}%${s.learned?" ↺":""}</span>`
         +`<span class="muted">${s.meaning}</span>`;
       b.appendChild(d);
@@ -974,7 +980,7 @@ async function refresh(){
     const a=cf.data_accuracy;
     if(a){
       chip($("c-acc"),"data "+a.label,a.score>=.85?"live":a.score>=.6?"warn":"dead");
-      kv($("accuracy"),[["Score",`${(a.score*100).toFixed(0)}% (${a.label})`],
+      kv($("accuracy"),[["Score",`${(a.score*100).toFixed(0)}% (${esc(a.label)})`],
         ["Chain age",ago(a.staleness_s)],["Greeks coverage",pct(a.greek_coverage)],
         ["Two-sided quotes",pct(a.quotable_share)],["Sources agreeing",a.sources_agreeing],
         ["Tradeable",a.tradeable?"yes":"<span style='color:var(--bad)'>no</span>"]]);
@@ -993,8 +999,8 @@ async function refresh(){
       ["Just crossed",rg.just_crossed||"—"],
       ["Bars used",n(rg.bars_used)]]);
     $("regimeeffect").innerHTML=
-      `on an <b>up</b> view: x${rg.effect.up.factor.toFixed(2)} — ${rg.effect.up.why}<br>`
-      +`on a <b>down</b> view: x${rg.effect.down.factor.toFixed(2)} — ${rg.effect.down.why}<br>`
+      `on an <b>up</b> view: x${rg.effect.up.factor.toFixed(2)} — ${esc(rg.effect.up.why)}<br>`
+      +`on a <b>down</b> view: x${rg.effect.down.factor.toFixed(2)} — ${esc(rg.effect.down.why)}<br>`
       +`<i>${rg.note}</i>`;
   } else {
     $("regime").innerHTML='<dt class="empty" style="grid-column:1/-1">'

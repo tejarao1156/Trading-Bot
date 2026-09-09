@@ -769,18 +769,85 @@ def test_the_underlying_age_is_the_age_of_the_chain_that_carried_it():
     assert underlying_age_s(fresh, _S(), now) == pytest.approx(0.0, abs=1.0)
 
 
-def test_r9_refuses_an_underlying_older_than_its_limit():
-    """And the rule bites once it is given a real number."""
+def test_r9_refuses_an_underlying_older_than_the_book_it_prices():
+    """Superseded in substance by the three tests below, kept for the shape.
+
+    This asserted against the *absolute* underlying age, which is what rejected
+    every Cboe candidate. The rule now measures the lag between the spot and
+    the quotes it prices, so the intent has to be built with both.
+    """
     from dataclasses import replace
 
     from tbot.risk.rules import r9_quote_freshness
 
-    cfg = load_config(env={})
-    limit = cfg["max_underlying_staleness_s"]
-    base = single_leg()
     c = ctx()
+    lag = c.config["max_underlying_staleness_s"]
+    base = replace(single_leg(), quote_age_s=30.0)
 
-    assert r9_quote_freshness(replace(base, underlying_age_s=limit - 1.0),
-                              c).passed
-    bad = r9_quote_freshness(replace(base, underlying_age_s=limit + 1.0), c)
-    assert not bad.passed and "underlying" in bad.detail
+    assert r9_quote_freshness(
+        replace(base, underlying_age_s=30.0 + lag - 1.0), c).passed
+    bad = r9_quote_freshness(
+        replace(base, underlying_age_s=30.0 + lag + 1.0), c)
+    assert not bad.passed and "older than the book" in bad.detail
+
+
+def test_a_delayed_but_self_consistent_book_is_not_refused_by_the_underlying_check():
+    """R9's underlying half compared an absolute age against 120s.
+
+    Cboe's own quotes carry a 900s assumed delay, so `underlying_age_s` is 900
+    on every Cboe snapshot and **every Cboe candidate was rejected
+    unconditionally** the moment the age stopped being a hardcoded 0.0. It did
+    not bite on 2026-09-08 only because the router happened to pick Nasdaq at
+    46s; with Nasdaq down the bot would have stopped trading entirely and the
+    reason would have read as a rule, not an outage.
+
+    The absolute age is already policed, by R9's own chain half against
+    `max_chain_staleness_s`. What the underlying half can meaningfully police,
+    now that both sources carry a spot that arrives *with* their quotes, is
+    whether the two came from the same instant -- a spot from one moment pricing
+    a book from another is the mixed-sources failure, and it is what this check
+    is for.
+    """
+    from dataclasses import replace
+
+    from tbot.risk.rules import r9_quote_freshness
+
+    c = ctx()
+    delayed = replace(single_leg(), quote_age_s=900.0, underlying_age_s=900.0)
+    v = r9_quote_freshness(delayed, c)
+    assert v.passed, (
+        "a 15-minute-delayed chain whose spot came from the same snapshot is "
+        "self-consistent; the chain half of R9 is what bounds its age")
+
+
+def test_a_spot_from_a_different_instant_than_the_book_is_refused():
+    """The failure the underlying check exists for.
+
+    Before put-call parity the Nasdaq path was priced against a five-minute bar
+    close up to eight minutes older than the quotes it priced, and that spot
+    set every implied volatility and every greek in the snapshot.
+    """
+    from dataclasses import replace
+
+    from tbot.risk.rules import r9_quote_freshness
+
+    c = ctx()
+    lag = c.config["max_underlying_staleness_s"]
+    mixed = replace(single_leg(), quote_age_s=60.0,
+                    underlying_age_s=60.0 + lag + 1.0)
+    v = r9_quote_freshness(mixed, c)
+    assert not v.passed and "older than the book" in v.detail
+
+
+def test_the_chain_half_still_bounds_absolute_age():
+    """Nothing above is allowed to loosen the real staleness bound."""
+    from dataclasses import replace
+
+    from tbot.risk.rules import r9_quote_freshness
+
+    c = ctx()
+    limit = c.config["max_chain_staleness_s"]
+    old = replace(single_leg(), quote_age_s=limit + 1.0,
+                  underlying_age_s=limit + 1.0)
+    v = r9_quote_freshness(old, c)
+    assert not v.passed and "chain" in v.detail

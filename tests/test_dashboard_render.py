@@ -357,3 +357,47 @@ def _html():
     import tbot.web.api as api_mod
 
     return (pathlib.Path(api_mod.__file__).parent / "static" / "index.html").read_text()
+
+
+def test_no_server_authored_string_reaches_innerhtml_unescaped():
+    """A news headline is chosen by whichever feed published it.
+
+    `newsCard` interpolated `r.headline` straight into `innerHTML`. On a
+    loopback page that is self-XSS and barely matters; this dashboard is served
+    through a public tunnel, and the injecting party is any of sixteen external
+    RSS feeds.
+
+    The rule is the class, not the field: every string this process did not
+    author goes through `esc()` before it reaches the DOM as markup.
+    """
+    untrusted = ("headline", "event_class", "band", "action", "blockers[0]",
+                 "needs", "why", "label", "reason", "detail")
+    bad = []
+    for line in _without_comments(script_source()).splitlines():
+        # `textContent` never parses markup, so a string assigned to it cannot
+        # inject anything. Only the innerHTML path matters here.
+        if "textContent" in line:
+            continue
+        # `whyList(...)` returns a fragment whose every value has already been
+        # escaped inside it; escaping the fragment again would print the tags.
+        if "${why}" in line and "whyList" in _without_comments(script_source()):
+            continue
+        for m in re.finditer(r"\$\{([^}]{0,80})\}", line):
+            expr = m.group(1)
+            if "esc(" in expr or "toFixed" in expr:
+                continue
+            for field in untrusted:
+                if re.search(rf"\b{re.escape(field)}\b", expr):
+                    bad.append(expr.strip())
+    assert not bad, f"unescaped server-authored strings reach innerHTML: {bad}"
+
+
+def test_the_escaper_actually_neutralises_a_script_tag():
+    """The guard is only worth having if it works on the obvious payload."""
+    src = script_source()
+    fn = re.search(r"function esc\(.*?\n\}", src, re.S)
+    assert fn, "esc() is gone"
+    body = fn.group(0)
+    for ch in ("&", "<", ">", '"', "'"):
+        assert repr(ch).strip("'") in body or ch in body, f"esc does not handle {ch!r}"
+    assert "&amp;" in body and "&lt;" in body and "&gt;" in body

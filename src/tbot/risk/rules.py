@@ -261,15 +261,39 @@ def r8_limit_orders_only(intent: OrderIntent, ctx: RuleContext) -> Verdict:
 
 
 def r9_quote_freshness(intent: OrderIntent, ctx: RuleContext) -> Verdict:
-    """Refuse stale inputs.
+    """Refuse stale inputs, and inputs that disagree about when they are from.
 
-    Measured: a 15-minute-stale quote on a delta-0.50 contract is wrong by about
-    three times its entire bid-ask.
+    Two different questions, and they were both being asked as one.
+
+    **Absolute age** is the chain's, against ``max_chain_staleness_s``. That is
+    the real staleness bound: a limit derived from a book fifteen minutes old is
+    submitted into a market that has moved, and it fills mainly when the move
+    went against it. Measured: a 15-minute-stale quote on a delta-0.50 contract
+    is wrong by about three times its entire bid-ask.
+
+    **Relative lag** is the underlying's, against ``max_underlying_staleness_s``.
+    This is the mixed-sources check -- a spot from one instant pricing a book
+    from another. It matters because the spot is not a display value: it solves
+    every implied volatility and every greek in the snapshot. Before put-call
+    parity the Nasdaq path was priced against a five-minute bar close up to
+    eight minutes older than the quotes it priced.
+
+    The underlying half used to compare the **absolute** age against 120s.
+    Cboe's own quotes carry a 900s assumed delay, so `underlying_age_s` is 900
+    on every Cboe snapshot, and the moment that age stopped being a hardcoded
+    0.0 the rule rejected every Cboe candidate unconditionally. It did not bite
+    on 2026-09-08 only because the router happened to pick Nasdaq at 46s; with
+    Nasdaq down the bot would have gone silent and the reason would have read as
+    a rule rather than an outage. Two checks against one number, where one of
+    them was already doing the job.
     """
-    max_u = ctx.config["max_underlying_staleness_s"]
+    max_lag = ctx.config["max_underlying_staleness_s"]
     max_c = ctx.config["max_chain_staleness_s"]
-    if intent.underlying_age_s > max_u:
-        return Verdict.fail("R9", f"underlying {intent.underlying_age_s:.0f}s old, limit {max_u}s")
+    lag = intent.underlying_age_s - intent.quote_age_s
+    if lag > max_lag:
+        return Verdict.fail(
+            "R9", f"the spot is {lag:.0f}s older than the book it prices, "
+                  f"limit {max_lag}s")
     if intent.quote_age_s > max_c:
         return Verdict.fail("R9", f"chain {intent.quote_age_s:.0f}s old, limit {max_c}s")
     return Verdict.ok("R9")

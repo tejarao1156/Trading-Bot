@@ -137,8 +137,17 @@ def test_market_closed_is_halted(ladder):
     assert ladder.evaluate(T0, market_open=False) is Level.L0_HALTED
 
 
-def test_kill_switch_halts_regardless_of_health(ladder):
-    assert ladder.evaluate(T0, kill_switch=True) is Level.L0_HALTED
+def test_kill_switch_halts_new_risk_regardless_of_health(ladder):
+    """It stops opening whatever the sources say -- and it does not stop closing.
+
+    This asserted L0_HALTED, which is what stranded the book: `_run_exits` is
+    gated on `may_close`, and L0 refuses it. The kill switch is a ban on new
+    risk; closing is how risk is reduced. See
+    `test_the_kill_switch_stops_opening_and_never_stops_closing`.
+    """
+    level = ladder.evaluate(T0, kill_switch=True)
+    assert not level.may_open
+    assert level.may_close
 
 
 def test_downgrade_is_immediate(ladder, registry):
@@ -243,3 +252,75 @@ def test_a_dense_source_is_still_judged_on_content_age(registry):
     later = T0 + dt.timedelta(hours=2)
     h.record_success(later, content_ts=T0)
     assert h.status(later) is Status.DEAD
+
+
+# ------------------------------------------- the kill switch must not strand
+def test_the_kill_switch_stops_opening_and_never_stops_closing():
+    """It fired to protect the account and then stranded the positions.
+
+    `_target` returned L0_HALTED for the kill switch, sharing a level with
+    "market closed". `_run_exits` is gated on `may_close`, which L0 refuses --
+    so the daily-loss switch tripped, the ladder dropped to L0, and every open
+    position became unclosable for the rest of the session, at the exact moment
+    the account was already losing.
+
+    That is the inverse of a rule this codebase already learned and wrote down
+    in `Level.may_close`: "a bot that loses a data feed and can therefore no
+    longer sell what it already holds has the failure exactly backwards." The
+    same reasoning applies to a loss limit. A kill switch is a ban on new risk;
+    closing is how risk is reduced.
+    """
+    import datetime as dt
+
+    from tbot.ops.health import CapabilityLadder, SourceRegistry
+
+    reg = SourceRegistry()
+    ladder = CapabilityLadder(registry=reg)
+    now = dt.datetime.now(dt.UTC)
+
+    level, why = ladder._target(now, market_open=True, kill_switch=True,
+                                has_unpriceable_position=False)
+    assert not level.may_open, "the kill switch must stop new risk"
+    assert level.may_close, (
+        "the kill switch stranded the positions it fired to protect")
+    assert "kill switch" in why.lower()
+
+
+def test_a_closed_market_still_stops_everything():
+    """The other half of the level the kill switch used to share.
+
+    When the market is shut there is nothing to close *into*, so L0 is right
+    here and must not be loosened by the fix above.
+    """
+    import datetime as dt
+
+    from tbot.ops.health import CapabilityLadder, Level, SourceRegistry
+
+    ladder = CapabilityLadder(registry=SourceRegistry())
+    level, why = ladder._target(dt.datetime.now(dt.UTC), market_open=False,
+                                kill_switch=False,
+                                has_unpriceable_position=False)
+    assert level is Level.L0_HALTED
+    assert not level.may_open and not level.may_close
+    assert "closed" in why
+
+
+def test_the_kill_switch_outranks_a_degraded_source():
+    """Both land on the same level, so the reason must say which fired.
+
+    A kill switch and a dead feed produce the same capability -- manage and
+    exit only -- but they are not the same event, and an operator reading
+    "critical source down" while the account is halted for losses would go
+    looking in the wrong place.
+    """
+    import datetime as dt
+
+    from tbot.ops.health import CapabilityLadder, SourceRegistry
+
+    reg = SourceRegistry()
+    reg.register("cboe_delayed", critical=True, expected_gap_s=900)
+    ladder = CapabilityLadder(registry=reg)
+    _, why = ladder._target(dt.datetime.now(dt.UTC), market_open=True,
+                            kill_switch=True, has_unpriceable_position=False)
+    assert "kill switch" in why.lower()
+    assert "source down" not in why

@@ -43,9 +43,9 @@ class Level(StrEnum):
 
     L4_FULL = "L4"        # everything live: normal size
     L3_REDUCED = "L3"     # a non-critical source down: trade, smaller, lower ceiling
-    L2_DEFENSIVE = "L2"   # chain or underlying degraded: manage and exit only
+    L2_DEFENSIVE = "L2"   # degraded, or the kill switch fired: manage and exit only
     L1_FROZEN = "L1"      # an open position cannot be priced: no new risk, exits still run
-    L0_HALTED = "L0"      # market closed, or the kill switch fired
+    L0_HALTED = "L0"      # the market is shut: there is nothing to trade into
 
     @property
     def may_open(self) -> bool:
@@ -222,10 +222,32 @@ class CapabilityLadder:
 
     def _target(self, now: dt.datetime, *, market_open: bool,
                 kill_switch: bool, has_unpriceable_position: bool) -> tuple[Level, str]:
-        if kill_switch:
-            return Level.L0_HALTED, "kill switch engaged"
+        # The market being shut comes first, because when there is nothing to
+        # trade into there is nothing to close into either, and L0 is the only
+        # level that stops both.
         if not market_open:
             return Level.L0_HALTED, "market closed"
+        # The kill switch is a ban on *new risk*, not on closing.
+        #
+        # It used to return L0_HALTED, sharing a level with "market closed" --
+        # and `_run_exits` is gated on `may_close`, which L0 refuses. So the
+        # daily-loss switch tripped, the ladder dropped to L0, and every open
+        # position became unclosable for the rest of the session, at the exact
+        # moment the account was already losing. The protection stranded the
+        # positions it fired to protect.
+        #
+        # `may_close` already states the principle for the feed case: "a bot
+        # that loses a data feed and can therefore no longer sell what it
+        # already holds has the failure exactly backwards." A loss limit is the
+        # same shape, and the same reasoning was not applied to it.
+        #
+        # L2_DEFENSIVE, because the *capability* is identical to a degraded
+        # feed -- manage and exit only -- and adding a sixth level would
+        # renumber a ladder that other code orders by index. The reason string
+        # carries which event fired, so an operator is never sent looking for a
+        # dead source while the account is halted for losses.
+        if kill_switch:
+            return Level.L2_DEFENSIVE, "kill switch engaged: closing only"
         if has_unpriceable_position:
             return Level.L1_FROZEN, "an open position cannot be priced"
 
