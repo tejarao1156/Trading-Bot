@@ -35,7 +35,7 @@ from tbot.market_calendar import ET, session_for
 from tbot.ops.health import CapabilityLadder, Level
 from tbot.risk.exits import ExitRules, exit_limit, should_exit, too_late_to_open
 from tbot.risk.order import AccountState, Leg, OrderIntent, Side
-from tbot.risk.portfolio import Portfolio
+from tbot.risk.portfolio import Portfolio, Position
 from tbot.risk.rules import RiskDecision, RuleContext, Verdict, evaluate
 
 log = logging.getLogger(__name__)
@@ -147,6 +147,25 @@ class Engine:
     the date is part of what it counts.
     """
     _attempts_day: dt.date | None = None
+    _spend_by_day: dict[dt.date, float] = field(default_factory=dict)
+    """Premium paid to *open* positions, per Eastern market date.
+
+    Counted as it is spent, because this is the only place the day's entry
+    debits survive. The book cannot answer the question: ``avg_cost`` is zeroed
+    when a position closes, so a figure derived from positions would refund the
+    budget the moment a trade was exited. Measured on the live book for
+    2026-09-08 -- three entries at $3.45, $3.45 and $6.15, $1,305 of a $1,600
+    ``daily_trading_budget``, all closed by 12:27:58, after which
+    ``equity - cash`` was $0 and the budget looked untouched.
+
+    Fees are not in it. What R16 adds to this figure is ``intent.net_debit``,
+    which is premium; the cost of trading is R7's budget and is measured
+    separately.
+    """
+    _entries_by_day: dict[dt.date, int] = field(default_factory=dict)
+    """Entries this process filled, per market date. See :meth:`trades_today`."""
+    _unmeasured_days: set[dt.date] = field(default_factory=set)
+    """Days whose spend belongs to a process that is gone. See :meth:`_observe_day`."""
 
     # ------------------------------------------------------------------ tick
     def tick(self, now: dt.datetime) -> CycleResult:
@@ -335,6 +354,10 @@ class Engine:
                 order = self._cancel_remainder(order, result)
                 self._attempt_settled(key, order)
                 result.orders.append(order)
+                # Before the book is touched: what this order spent has to be
+                # counted while `_observe_day` can still tell an inherited
+                # position from the one about to be added.
+                self._record_entry(order, now)
                 self.portfolio.apply_order(order)
                 self._record(order)
             except Exception as exc:
@@ -547,26 +570,160 @@ class Engine:
             return {}
 
     def _account_state(self, now: dt.datetime, marks: dict[str, float]) -> AccountState:
+        day = market_date(now)
+        cash = self.portfolio.cash
         equity = self.portfolio.equity(marks)
-        spent = self.portfolio.friction_spent(now.astimezone(ET).date())
+
+        # Buying power and maintenance excess are two different broker facts,
+        # and they were one expression -- `max(cash, 0.0)` -- passed twice, so
+        # R14's second check could not fire unless its first already had.
+        #
+        # Derived apart now, and they still coincide, deliberately: a long
+        # option has no loan value (Reg T grants it none under nine months, and
+        # nothing here is held that long), so the maintenance requirement is
+        # 100% of its market value and `equity - held_at_market` reduces to
+        # cash. That is a property of a fully paid long-premium book, not an
+        # accident of the code, and it stops being true the moment the account
+        # holds anything on margin -- at which point both figures must come
+        # from the broker's own reported fields rather than from this book.
+        #
+        # The clamp is the part that was doing harm. Buying power keeps it:
+        # nothing can be bought with a negative balance, and no power is not
+        # negative power. Maintenance excess keeps its sign, because a deficit
+        # reported as zero is a deficit nobody can see.
+        held_at_market = sum(
+            (p.avg_cost if marks.get(p.occ_symbol) is None else marks[p.occ_symbol])
+            * 100.0 * p.quantity
+            for p in self.portfolio.open_positions
+        )
         return AccountState(
             equity=equity,
-            cash=self.portfolio.cash,
-            buying_power=max(self.portfolio.cash, 0.0),
+            cash=cash,
+            buying_power=max(cash, 0.0),
             account_type=self.config.get("account_type", "margin"),
-            friction_spent_today=spent,
+            friction_spent_today=self.portfolio.friction_spent(day),
             open_positions=len(self.portfolio.open_positions),
-            maintenance_excess=max(self.portfolio.cash, 0.0),
+            maintenance_excess=equity - held_at_market,
             trades_today=self.trades_today(now),
+            spent_today=self.spent_today(now),
         )
 
+    # ---------------------------------------------------------- the day's spend
+    def spent_today(self, now: dt.datetime) -> float | None:
+        """Premium paid to open positions on this Eastern market date.
+
+        What the operator's ``daily_trading_budget`` is about, and what R16 was
+        missing: with nothing supplying it the rule fell back to
+        ``equity - cash``, which is mark-to-market exposure. On the live book
+        for 2026-09-08 that read $0 an hour after $1,305 of a $1,600 budget had
+        been spent and closed, so the day's budget could be spent over again
+        every time the exits ran.
+
+        ``None`` when it cannot be measured -- see :meth:`_observe_day`. Unknown
+        is not zero, and a zero here would hand back a whole budget nobody
+        measured.
+        """
+        day = market_date(now)
+        self._observe_day(day)
+        if day in self._unmeasured_days:
+            return None
+        return self._spend_by_day.get(day, 0.0)
+
     def trades_today(self, now: dt.datetime) -> int:
-        """Round trips opened today, for the operator's trade-count limit."""
-        today = now.astimezone(ET).date()
-        return sum(
-            1 for p in self.portfolio.positions.values()
-            if p.opened_at is not None and p.opened_at.astimezone(ET).date() == today
-        )
+        """Entries opened today, for the operator's trade-count limit.
+
+        Two counts, and the larger, because neither is complete alone.
+
+        The **book** count is positions whose ``opened_at`` is today. It
+        survives a restart, since the book is replayed from the ledger, but
+        positions are keyed by contract: buy a contract, exit it on the
+        two-hour timer, buy it again, and the book still holds one position. On
+        one underlying with a handful of affordable, liquid, in-band contracts,
+        re-entering the same one the same session is ordinary, and counted that
+        way ten round trips are one trade and ``max_trades_per_day`` cannot
+        bind.
+
+        The **process** count is entries this engine has filled today. It counts
+        repeats correctly and knows nothing about what an earlier process did.
+
+        The larger of the two is the best lower bound available here. A count
+        that is right in both directions needs the day's entries in the store,
+        which is where the ledger already writes; this is not it, and it is
+        never smaller than what the book alone reported.
+
+        Exits are deliberately not counted. The limit restrains new risk, and
+        the exit path is not gated by it at all -- refusing to close a position
+        because the day's trade count was reached is how a small loss becomes
+        the whole position.
+        """
+        day = market_date(now)
+        self._observe_day(day)
+        return max(len(self._opened_on(day)), self._entries_by_day.get(day, 0))
+
+    def _opened_on(self, day: dt.date) -> list[Position]:
+        """Positions the book says were opened on ``day``, Eastern."""
+        out = []
+        for p in self.portfolio.positions.values():
+            at = p.opened_at
+            if at is None:
+                continue
+            if at.tzinfo is None:
+                # A naive stamp belongs to no session and cannot be assigned to
+                # one. Counted as today's rather than dropped: that makes the
+                # day's spend unknown and the trade count higher, and both are
+                # the direction that restrains trading rather than loosens it.
+                log.error("position %s has a naive opened_at (%s); counted "
+                          "against today", p.occ_symbol, at)
+                out.append(p)
+            elif market_date(at) == day:
+                out.append(p)
+        return out
+
+    def _observe_day(self, day: dt.date) -> None:
+        """Open the day's spend ledger, or mark the day unmeasurable.
+
+        The counter lives in memory, so it cannot see what an earlier process
+        spent. If the book already shows a position opened today the first time
+        this day is looked at, that money was spent by a process that is gone:
+        the day is recorded as unmeasured, ``spent_today`` returns ``None``, and
+        R16 keeps enforcing exposure while saying that is what it measured.
+
+        A restart therefore tightens the gate rather than resetting it, which is
+        the safe direction: the alternative is a fresh budget every crash.
+        """
+        if day in self._spend_by_day or day in self._unmeasured_days:
+            return
+        inherited = self._opened_on(day)
+        if inherited:
+            self._unmeasured_days.add(day)
+            log.warning(
+                "the book already holds %d position(s) opened on %s, from "
+                "before this process started: today's spend is unknown, so "
+                "R16 falls back to open exposure", len(inherited), day)
+        else:
+            self._spend_by_day[day] = 0.0
+
+    def _record_entry(self, order: PlacedOrder, now: dt.datetime) -> None:
+        """Charge a filled entry against the day, as it is spent.
+
+        Called before the book is touched, so the day is opened while the book
+        still shows what an earlier process left rather than what this order is
+        about to add.
+
+        An order that filled nothing spent nothing and is not a trade: an entry
+        that never reached the market is re-proposed next cycle through every
+        gate, and counting it would spend a budget on an order that does not
+        exist.
+        """
+        debit = sum(f.price * 100.0 * f.quantity for f in order.fills
+                    if f.quantity > 0)
+        if debit <= 0:
+            return
+        day = market_date(now)
+        self._observe_day(day)
+        self._entries_by_day[day] = self._entries_by_day.get(day, 0) + 1
+        if day not in self._unmeasured_days:
+            self._spend_by_day[day] = self._spend_by_day.get(day, 0.0) + debit
 
     def _idempotency_key(self, intent: OrderIntent, now: dt.datetime, *,
                          kind: str = "entry") -> str:
