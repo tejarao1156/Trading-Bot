@@ -1170,8 +1170,17 @@ def _make_proposer(config: dict, state: DashboardState,
                 near=funnel["in_tenor"], affordable=funnel["affordable"],
                 quoted=funnel["quoted"], cap=cap, config=config))
             return drive_intents
+        # `view.gamma` is the line that stops `read_gamma_regime` being computed
+        # every cycle and consumed by nothing. Its own docstring says where it
+        # belongs -- "whether buying premium makes sense", never which way to bet
+        # -- and `_gamma_factor` takes the regime read and nothing else, so
+        # there is no argument through which it could express a direction. It is
+        # capped at exactly 1.0: damped gamma discounts a marginal trade and a
+        # negative regime is recorded and priced at neutral, so gamma can
+        # withdraw a trade and can never create one.
         signals = rank_contracts(rows, best_reading, precedent=prec,
                                  regime=regime, data=accuracy,
+                                 gamma=view.gamma,
                                  chart_cap=chart_cap,
                                  act_threshold=act_threshold)
 
