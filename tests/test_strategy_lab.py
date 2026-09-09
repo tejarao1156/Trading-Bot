@@ -745,15 +745,52 @@ def test_an_unknown_signal_raises_rather_than_defaulting(view):
         reading_for(view, "rsi_but_spelled_wrong")
 
 
-def test_the_control_book_is_the_live_path_and_not_a_copy_of_it(view):
-    """`conviction` must return the desk's own reading object.
+def test_the_control_book_combines_exactly_as_the_desk_combines(chain):
+    """It returns the desk's **combined** conviction, not the raw reading.
 
-    A reimplementation would drift, and the control is the thing every other
-    book is measured against.
+    This used to assert object identity with `view.reading`, and that was the
+    shape of the defect. The desk's strength does not live in the reading:
+    `view.reading` supplies a direction and, when the chart carried it, only a
+    0.20 floor, while the real number comes from `score_contract` building
+    `news_path` beside `chart_path` and taking the stronger.
+
+    So a lab scoring each book on one path had two bad options -- give the chart
+    to every book, which let it out-vote every signal (twelve books, one
+    contract, mirrors on the same side), or give it to none, which left the
+    control unable to trade at all. Combining here removes the choice: every
+    book carries its own full conviction and `_run_entries` passes
+    `regime=None` for all of them.
     """
+
+    from tbot.compute.conviction import chart_path, combine_paths, news_path
+    from tbot.compute.marketview import build_view
     from tbot.research.lab_signals import reading_for
 
-    assert reading_for(view, "conviction") is view.reading
+    class _Chart:
+        is_known = True
+        direction = "up"
+        momentum = "rising"
+        extension = "overbought"
+        rsi = 82.0
+        macd_histogram = 0.4
+        just_crossed = None
+
+        def factor(self, d):
+            return (1.05, "")
+
+    view = build_view(chain, [], now=NOW, chart=_Chart())
+    got = reading_for(view, "conviction")
+    assert got is not None
+
+    expected = combine_paths([
+        news_path(view.reading.confidence, view.reading.direction,
+                  view.reading.band),
+        chart_path(view.chart),
+    ])
+    assert got.confidence == pytest.approx(round(expected.score, 4))
+    assert got.direction == expected.direction
+    assert got.confidence > view.reading.confidence, \
+        "the control must carry the desk's real strength, not the floor"
 
 
 def test_a_mirror_takes_the_other_side_at_the_same_conviction(view):
@@ -893,3 +930,97 @@ def test_a_signal_with_no_view_opens_nothing_rather_than_a_floor_trade(lab, view
     book = lab.book("E_meanrev")
     assert lab._run_entries(book, quiet, {}, NOW) == []
     assert not book.portfolio.open_positions
+
+
+# ------------------------------------- each book must run its OWN strategy
+class _Overbought:
+    """Rising and overbought: the chart says UP, strongly."""
+
+    is_known = True
+    direction = "up"
+    momentum = "rising"
+    extension = "overbought"
+    rsi = 90.0
+    macd_line = 1.0
+    macd_signal = 0.5
+    macd_histogram = -0.4
+    just_crossed = "down"
+
+    def factor(self, d):
+        return (1.05, "momentum is rising")
+
+
+def test_a_book_expresses_its_own_signal_and_not_the_desk_chart(tmp_path, chain):
+    """Every book bought the same call, and the mirrors agreed with each other.
+
+    Reproduced on 2026-09-08 through the real `run_cycle`: at RSI 90 with the
+    MACD histogram crossed down, all twelve books bought the same contract, all
+    four mirror pairs took the same side, and `E_meanrev` -- "sell overbought" --
+    bought a call.
+
+    The mechanism is a double count. `lab.py` passed `regime=view.chart`
+    alongside the book's own reading, so `score_contract` made the book's signal
+    the *news* path and appended the chart as a second, supposedly independent
+    one. `combine_paths` takes the stronger. The lab's signals emit a floor of
+    0.20 while `chart_path` scores at least 0.56 whenever the chart has a
+    direction at all -- so the chart won every time and every book expressed it.
+
+    Two readings of the same instrument are not two paths, and a comparison in
+    which every arm runs the same strategy measures nothing.
+    """
+    from tbot.compute.marketview import build_view
+    from tbot.research.lab import StrategyLab
+
+    cfg = load_config({"TBOT_DATA_DIR": str(tmp_path)})
+    view = build_view(chain, [], now=NOW, chart=_Overbought())
+    lab = StrategyLab.build(cfg, journal_path=tmp_path / "lab.jsonl",
+                            registry=TrialRegistry(path=tmp_path / "t.json"),
+                            now=NOW)
+    lab.run_cycle(view, now=NOW)
+
+    sides = {}
+    for book in lab.books:
+        for pos in book.portfolio.open_positions:
+            sides.setdefault(book.spec.book_id, set()).add(pos.occ_symbol[-9])
+
+    traded = {b: s for b, s in sides.items() if s}
+    assert traded, "no book opened anything; the fixture cannot show the defect"
+
+    # A rule and its mirror must never take the same side.
+    for book_id, s in traded.items():
+        if not book_id.endswith("_inv"):
+            continue
+        parent = book_id[:-4]
+        if parent in traded:
+            assert s != traded[parent], (
+                f"{book_id} took the same side as {parent}: the mirror is not "
+                f"mirroring, so the pair measures nothing")
+
+    # And at RSI 90 the textbook rule must disagree with momentum.
+    if "E_meanrev" in traded and "D_momentum" in traded:
+        assert traded["E_meanrev"] != traded["D_momentum"], (
+            "mean reversion and momentum bought the same side at RSI 90")
+
+
+def test_no_book_gets_the_chart_as_a_second_evidence_path():
+    """Not even the control, and for two reasons.
+
+    Giving it to every book let the chart out-score every signal and all twelve
+    books expressed it. Giving it to the control alone was tried and is worse:
+    `C_middle` and `C_middle_inv` would differ in two ways at once -- direction
+    and whether a chart path exists -- so they would not trade the same cycles
+    and the mirror would stop being interpretable. Measured: the inverted
+    control took the same side as its parent.
+
+    And `build_view` already resolves news, then structure, then the chart, so
+    `view.reading` may itself BE the chart read. Passing the chart again counts
+    one instrument twice even for the control.
+    """
+    import inspect
+
+    import tbot.research.lab as lab_mod
+
+    src = inspect.getsource(lab_mod.StrategyLab._run_entries)
+    assert "regime=None" in src, \
+        "a book is being scored against a chart path it did not ask for"
+    assert "regime=view.chart" not in src

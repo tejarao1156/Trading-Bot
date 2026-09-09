@@ -891,10 +891,52 @@ class StrategyLab:
         # This book's own direction, not the desk's. `conviction` is the
         # control and returns exactly `view.reading`, so the control book is
         # the live path unchanged rather than a reimplementation of it.
-        reading = reading_for(view, book.spec.signal, invert=book.spec.invert)
+        reading = reading_for(view, book.spec.signal, invert=book.spec.invert,
+                              chart_cap=self.chart_cap)
         if reading is None:
             return []
-        signals = rank_contracts(rows, reading, regime=view.chart,
+
+        # The chart is a second evidence path for the CONTROL book only.
+        #
+        # `score_contract` makes the reading it is given the news path and, when
+        # a regime is supplied, appends `chart_path` as a second independent
+        # one; `combine_paths` then takes the stronger. The lab's own signals
+        # emit a floor of 0.20 (`lab_signals._FLOOR`) while `chart_path` scores
+        # at least 0.56 whenever the chart has a direction at all -- so passing
+        # the chart to every book meant the chart won every time, and every book
+        # expressed it.
+        #
+        # Measured on 2026-09-08 through this method, at RSI 90 with the MACD
+        # histogram crossed down: all twelve books bought the same call, all
+        # four mirror pairs took the same side, and `E_meanrev` -- "sell
+        # overbought" -- bought a call. Twelve arms running one strategy is not
+        # a comparison, and a fortnight of it would have measured nothing.
+        #
+        # For a chart-derived signal it is worse than dilution: the book's
+        # reading and `chart_path` are two readings of the same instrument, so
+        # counting them as independent paths is the double count the conviction
+        # model exists to avoid.
+        #
+        # No book gets it, including the control, and that is deliberate on a
+        # second count: `build_view` already resolves news, then structure, then
+        # the chart, so `view.reading` may itself *be* the chart read. Passing
+        # the chart again would then count one instrument twice even for the
+        # control. The live desk has the same shape and guards only the
+        # *factor* (`"chart" in carried_by -> reg = 1.0`), not the path.
+        #
+        # Keeping it for the control alone was tried and is worse: `C_middle`
+        # and `C_middle_inv` would then differ in two ways at once -- direction
+        # and whether a chart path exists -- so they would not trade the same
+        # cycles and the mirror would stop being interpretable. Inverting the
+        # reading and then letting the chart override it back is not a mirror
+        # at all; measured, the inverted control took the same side as its
+        # parent.
+        #
+        # So the control book is "the desk's conviction reading, scored on its
+        # own evidence". That is the right control for comparing signals, and
+        # it is no longer bit-identical to the live desk, which is stated here
+        # rather than left to be discovered.
+        signals = rank_contracts(rows, reading, regime=None,
                                  data=view.accuracy, chart_cap=self.chart_cap,
                                  act_threshold=book.spec.act_threshold)
         signals = apply_volatility(signals, view.vols,

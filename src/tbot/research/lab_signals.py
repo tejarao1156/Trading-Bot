@@ -43,6 +43,7 @@ from __future__ import annotations
 import dataclasses
 
 from tbot.compute.confidence import ConfidenceReading, explain
+from tbot.compute.conviction import chart_path, combine_paths, news_path
 from tbot.compute.gex import GammaRegime
 from tbot.compute.marketview import MarketView, chart_only_reading
 
@@ -53,9 +54,18 @@ __all__ = [
     "reading_for",
 ]
 
-# A floor, not a forecast. The contract-level scoring in `score_contract` does
-# the real work; these paths supply a direction and the weakest confidence that
-# can still reach the book's threshold once the quality terms have multiplied.
+def _rsi_strength(rsi: float) -> float:
+    """How far RSI is into its extreme, on `chart_path`'s own scale.
+
+    Deliberately the same curve `compute/conviction.chart_path` uses --
+    ``min(0.90, 0.20 + |rsi-50|/50 * 0.90)`` -- so a lab signal reading the same
+    instrument produces a comparable number rather than a differently-shaped
+    one. A book competing against the desk on a scale of its own would be
+    measuring the scale.
+    """
+    return min(0.90, 0.20 + (abs(rsi - 50.0) / 50.0) * 0.90)
+
+
 _FLOOR = 0.20
 
 
@@ -89,13 +99,39 @@ def invert_reading(reading: ConfidenceReading | None) -> ConfidenceReading | Non
 
 
 # ------------------------------------------------------------------ signals
-def conviction(view: MarketView) -> ConfidenceReading | None:
-    """The desk's own reading: a corroborated story, else structure, else chart.
+def conviction(view: MarketView, *, chart_cap: float = 1.0) -> ConfidenceReading | None:
+    """The desk's own reading, combined exactly as the desk combines it.
 
-    The control. Every other book is measured against this one, so it must be
-    the live path unchanged rather than a reimplementation of it.
+    The control. It returns the **combined** conviction rather than the raw
+    `view.reading`, and that is the fix for the defect that made the whole lab
+    read as one strategy.
+
+    The desk's strength does not live in the reading. `view.reading` supplies a
+    direction and, when the chart carried it, only a 0.20 floor; the real number
+    comes from `score_contract` building `news_path(reading)` beside
+    `chart_path(regime)` and taking the stronger. So a lab that wanted each book
+    scored on its own single path had two bad choices: pass the chart to every
+    book, which let it out-vote every signal, or pass it to none, which left the
+    control unable to trade at all.
+
+    Doing the combination here removes the choice. Every book returns one
+    reading carrying its own full conviction, `_run_entries` passes
+    ``regime=None`` for all of them, and inversion then works uniformly --
+    including for this book's mirror, which previously had its direction flipped
+    and then flipped back by the chart path it was still being given.
     """
-    return view.reading
+    reading = view.reading
+    if reading is None:
+        return None
+    paths = [news_path(reading.confidence, reading.direction, reading.band)]
+    if view.chart is not None:
+        paths.append(chart_path(view.chart, cap=chart_cap))
+    c = combine_paths(paths)
+    if c.direction not in ("up", "down"):
+        return None
+    return dataclasses.replace(reading, confidence=round(c.score, 4),
+                               direction=c.direction,
+                               reasons=[*reading.reasons, c.why])
 
 
 def momentum(view: MarketView) -> ConfidenceReading | None:
@@ -112,8 +148,23 @@ def momentum(view: MarketView) -> ConfidenceReading | None:
     over 52 independent observations against a 48.7% base — and it did not
     survive out of sample, which is why this is a book and not a change to the
     desk.
+
+    Scored at `chart_path`'s own strength, not at the floor
+    `chart_only_reading` returns. The floor exists because on the desk the
+    strength arrives separately, from `chart_path`; a book given only the floor
+    would supply a direction and borrow its conviction from whatever else was
+    passed alongside -- which is precisely what let the desk's chart out-vote
+    every book in the lab.
     """
-    return chart_only_reading(view.chart, view.accuracy)
+    reading = chart_only_reading(view.chart, view.accuracy)
+    if reading is None:
+        return None
+    path = chart_path(view.chart)
+    if path.direction not in ("up", "down"):
+        return None
+    return dataclasses.replace(reading, confidence=round(path.score, 4),
+                               direction=path.direction,
+                               reasons=[*reading.reasons, path.why])
 
 
 def mean_reversion(view: MarketView) -> ConfidenceReading | None:
@@ -145,7 +196,11 @@ def mean_reversion(view: MarketView) -> ConfidenceReading | None:
         return None
     if view.accuracy is None or not view.accuracy.is_tradeable:
         return None
-    return explain(_FLOOR, direction=direction, timing="unscheduled",
+    # Its own strength, on `chart_path`'s scale. RSI 70 and RSI 90 are not the
+    # same claim, and a signal that returned one number for both would be
+    # supplying a direction and borrowing its conviction from somewhere else --
+    # which is exactly what let the desk's chart out-vote every book.
+    return explain(_rsi_strength(r), direction=direction, timing="unscheduled",
                    components={}, sources=[f"RSI {r:.0f}"], data=view.accuracy)
 
 
@@ -171,7 +226,14 @@ def macd_cross(view: MarketView) -> ConfidenceReading | None:
         return None
     if view.accuracy is None or not view.accuracy.is_tradeable:
         return None
-    return explain(_FLOOR, direction=crossed, timing="unscheduled",
+    # Strength from the size of the turn, not merely that one happened. The
+    # histogram is in price units, so it is scaled against a 1.0 reference and
+    # capped at the same 0.90 ceiling the chart path uses -- a crossover is a
+    # weaker claim than an extended RSI, and the measurement agrees: 42.6% over
+    # 136 five-minute observations against a 48.7% base.
+    hist = abs(float(getattr(chart, "macd_histogram", 0.0) or 0.0))
+    strength = min(0.75, _FLOOR + min(1.0, hist) * 0.55)
+    return explain(strength, direction=crossed, timing="unscheduled",
                    components={}, sources=["MACD crossover"], data=view.accuracy)
 
 
@@ -197,7 +259,7 @@ def negative_gamma(view: MarketView) -> ConfidenceReading | None:
         return None
     if gamma.regime is not GammaRegime.NEGATIVE:
         return None
-    return chart_only_reading(view.chart, view.accuracy)
+    return momentum(view)
 
 
 SIGNALS = {
@@ -217,13 +279,19 @@ it never ran.
 """
 
 
-def reading_for(view: MarketView, signal: str, *,
-                invert: bool = False) -> ConfidenceReading | None:
-    """One book's direction for this cycle, mirrored if the book is a mirror."""
+def reading_for(view: MarketView, signal: str, *, invert: bool = False,
+                chart_cap: float = 1.0) -> ConfidenceReading | None:
+    """One book's full conviction for this cycle, mirrored if it is a mirror.
+
+    Every signal returns a reading carrying its **own** strength, so the caller
+    scores it as a single evidence path. See :func:`conviction` for why that
+    matters.
+    """
     try:
         fn = SIGNALS[signal]
     except KeyError:
         raise KeyError(
             f"unknown lab signal {signal!r}; known: {sorted(SIGNALS)}") from None
-    reading = fn(view)
+    reading = (fn(view, chart_cap=chart_cap) if signal == "conviction"
+               else fn(view))
     return invert_reading(reading) if invert else reading
