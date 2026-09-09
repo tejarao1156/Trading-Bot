@@ -106,6 +106,23 @@ def test_the_realised_move_is_added_to_the_precedent_book():
     assert obs.observed, "a live outcome, not a labelled prior"
 
 
+def test_a_precedent_never_claims_a_horizon_none_of_its_rows_measured():
+    """The summary read the book's nominal horizon, not the rows in it.
+
+    Once a row says the window it actually measured -- twenty minutes for a
+    trade closed early, an hour for one that ran its window -- a summary that
+    still announces the nominal 60m is describing a book it does not have. The
+    dashboard prints this figure verbatim: "median move +2.0% over 60m".
+    """
+    lp = loop()
+    for i in range(8):                      # enough rows to be described at all
+        record(lp, f"d{i}", spot=350.0)
+    lp.settle(NOW + dt.timedelta(minutes=61), marks={SYM: 2.0}, spot=357.0)
+    p = lp.precedent.lookup("recall")
+    assert p.horizon_minutes == 61, "the window those rows measured"
+    assert "over 61m" in p.describe()
+
+
 # --------------------------------------------------------------- calibration
 def test_nothing_is_calibrated_from_a_sample_too_small_to_mean_anything():
     """Three trades is not evidence, and the loop must not pretend otherwise."""
@@ -238,6 +255,78 @@ def test_a_lesson_is_sized_by_the_contracts_actually_bought():
     record(lp, price=1.20, quantity=3)
     out = lp.settle(NOW + dt.timedelta(minutes=61), marks={SYM: 2.20}, spot=360.0)
     assert out[0].outcome.realised_pnl == pytest.approx(300.0)
+
+
+def test_a_closed_trade_is_graded_over_the_time_it_was_actually_held():
+    """EC: holding time ran to the settle instant instead of to the exit.
+
+    `settle` is driven by the cycle loop, so `now` is whenever the loop next
+    came round -- and after a restart that is hours. The three decisions in the
+    live `lessons.json.bak` were made at 14:46 with a 15:46 horizon and were
+    still pending when the process was replaced; whenever they finally settled,
+    every one would have been charged theta from 14:46 to that moment rather
+    than to the exit.
+
+    That is not a cosmetic field. It is the multiplier on the theta term, and
+    theta is the dominant cost in this book by a wide margin: measured on the
+    live chain, median decay is 8.61% of premium per day against a 2.8%
+    round-trip spread. Overstating the clock inflates the one cost the
+    attribution is most likely to blame, and "you held it too long" is then
+    written about a trade that was closed in twenty minutes.
+    """
+    pf = Portfolio(starting_cash=25_000.0)
+    lp = loop()
+    pf.apply_fill(fill(1, 1.20))
+    record(lp, price=1.20, portfolio=pf, spot=356.0,
+           greeks={"delta": 0.35, "theta": -0.30, "vega": 0.0,
+                   "iv": 0.45, "iv_now": 0.45})
+    pf.apply_fill(fill(-1, 1.10, ts=NOW + dt.timedelta(minutes=20)))
+
+    out = lp.settle(NOW + dt.timedelta(hours=5), marks={}, spot=358.0,
+                    portfolio=pf)
+    o = out[0].outcome
+    assert o.holding_s == pytest.approx(1200.0), (
+        "twenty minutes held, not the five hours until the loop came round"
+    )
+    assert "0.01 days" in out[0].lesson, out[0].lesson
+
+
+def test_the_move_is_measured_where_the_trade_ended_not_where_the_loop_caught_up():
+    """EC: the benchmark move ran from entry to the settle instant.
+
+    So a trade closed at 15:39 whose decision was not settled until the loop
+    came round hours later was credited with -- or blamed for -- every cent the
+    stock moved after it was flat. It is the same clock error as the holding
+    time, and it lands on the precedent book, which is the record the next trade
+    of this class is judged against. A move the position was not on for is not
+    evidence about that class of news; it is evidence about a later afternoon.
+
+    `settle` is handed the spot every cycle, so during a session the loop has a
+    minute-by-minute trail of the underlying and can read it at the moment the
+    trade actually ended.
+    """
+    pf = Portfolio(starting_cash=25_000.0)
+    lp = loop()
+    pf.apply_fill(fill(1, 1.20))
+    record(lp, price=1.20, spot=350.0, portfolio=pf)
+    exit_at = NOW + dt.timedelta(minutes=20)
+    pf.apply_fill(fill(-1, 1.10, ts=exit_at))
+
+    # The cycle the trade was closed on: nothing has matured, but the loop sees
+    # the stock and remembers it.
+    assert lp.settle(exit_at, marks={}, spot=357.0, portfolio=pf) == []
+    # Hours later the stock has run away without the position on.
+    out = lp.settle(NOW + dt.timedelta(hours=5), marks={}, spot=380.0,
+                    portfolio=pf)
+
+    assert out[0].outcome.benchmark_move == pytest.approx(0.02), (
+        "350 -> 357 over the twenty minutes held, not 350 -> 380"
+    )
+    obs = lp.precedent.observations[-1]
+    assert obs.move == pytest.approx(0.02)
+    assert obs.horizon_minutes == 20, (
+        "an observation must say the window it actually measures"
+    )
 
 
 def test_two_round_trips_in_one_contract_are_graded_separately():

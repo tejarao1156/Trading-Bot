@@ -72,6 +72,16 @@ DEFAULT_HORIZON_MIN = 60
 # only, never mutated in place.
 _NOTHING_CLAIMED = {"realised": 0.0, "fees": 0.0}
 
+# How many spots to keep, and how far from a moment a remembered spot may be
+# and still describe it. `settle` runs once a cycle on a 60-second budget, so
+# 1,440 is two full sessions of trail and five minutes is five cycles: close
+# enough that the stock is the same story, far enough to survive a few cycles
+# that overran. Beyond it the trail says nothing rather than guessing, because
+# a spot invented for a moment nobody observed is the kind of number this file
+# exists to keep out of the record.
+_SPOT_TRAIL_MAX = 1440
+_SPOT_TRAIL_TOLERANCE_S = 300.0
+
 
 def _friction_of(entry: dict) -> float | None:
     """Dollars of bid-ask this decision crossed, or ``None`` if unmeasured.
@@ -118,6 +128,13 @@ class LearningLoop:
     # position's own counters run for the life of the contract, so this is the
     # line between what has been graded and what has not.
     _attributed: dict[str, dict[str, float]] = field(default_factory=dict)
+    # Spots this loop has been shown, oldest first. `settle` is called every
+    # cycle, so within a session this is a minute-by-minute trail of the
+    # underlying -- enough to grade a trade against where the stock was when the
+    # trade ended rather than where it has got to by the time the loop came
+    # round. In memory only: after a restart it is empty and the fallback below
+    # is the old behaviour, which is a worse answer but never a fabricated one.
+    _spots: list[tuple[dt.datetime, float]] = field(default_factory=list)
 
     # ---------------------------------------------------------------- record
     def record(self, *, decision_id: str, now: dt.datetime, occ_symbol: str,
@@ -201,6 +218,7 @@ class LearningLoop:
         is ever defaulted to zero. A lesson that says the trade was free is
         worse than one that says the cost was not measured.
         """
+        self._remember_spot(now, spot)
         out: list[Reflection] = []
         for pending in self.reflections.resolvable(now):
             entry = self._entry.get(pending.decision_id)
@@ -240,16 +258,36 @@ class LearningLoop:
                 fees = pos.fees_paid - entry["fees_at_entry"]
             friction = _friction_of(entry)
 
-            move = ((spot - entry["spot"]) / entry["spot"]
-                    if spot and entry["spot"] else 0.0)
-            holding_s = (now - entry["at"]).total_seconds()
+            # To the exit when there was one, not to whenever the cycle loop
+            # next came round. `settle` is driven by that loop, so `now` runs
+            # past the exit by a cycle at best and by hours after a restart --
+            # the three decisions in the live lessons.json.bak were made at
+            # 14:46 with a 15:46 horizon and were still pending when the process
+            # was replaced. This is the multiplier on the theta term, and theta
+            # is the dominant cost in this book: 8.61% of premium per day
+            # measured on the live chain, against a 2.8% round-trip spread. An
+            # overstated clock inflates the cost the attribution is most likely
+            # to blame, so "you held it too long" gets written about a trade
+            # that was closed in twenty minutes.
+            ended_at = pos.closed_at if closed else now
+            holding_s = (ended_at - entry["at"]).total_seconds()
+            # And the same clock governs the underlying. Measuring to `now`
+            # credited the trade with -- or blamed it for -- every cent the stock
+            # moved after the position was flat, and that number goes into the
+            # precedent book, which is the record the next trade of this class
+            # is judged against. A move the position was not on for is not
+            # evidence about this class of news; it is evidence about a later
+            # afternoon.
+            spot_out = self._spot_at(ended_at, spot)
+            move = ((spot_out - entry["spot"]) / entry["spot"]
+                    if spot_out and entry["spot"] else 0.0)
             g = entry.get("greeks") or {}
             split = attribute(
                 net=realised - (friction or 0.0) - (fees or 0.0),
                 entry_price=entry["price"],
                 exit_price=exit_price if exit_price is not None else entry["price"],
                 quantity=entry.get("quantity", 1),
-                spot_in=entry["spot"], spot_out=spot or entry["spot"],
+                spot_in=entry["spot"], spot_out=spot_out or entry["spot"],
                 delta_at_entry=g.get("delta"), theta_at_entry=g.get("theta"),
                 iv_in=g.get("iv"), iv_out=g.get("iv_now"),
                 vega_at_entry=g.get("vega"),
@@ -284,12 +322,50 @@ class LearningLoop:
             # Remember the move itself, so the next trade of this class is
             # judged against a slightly larger history than this one was.
             self.precedent.record(MoveObservation(
-                at=now, event_class=pending.event_class, move=move,
-                horizon_minutes=self.horizon_min, observed=True,
+                at=ended_at, event_class=pending.event_class, move=move,
+                # The window this move was actually measured over, not the
+                # nominal horizon. Every row used to be stamped 60 whatever it
+                # measured, so a trade closed in twenty minutes and a decision
+                # settled five hours late after a restart were filed as the same
+                # kind of evidence. An observation has to say what it observed.
+                horizon_minutes=max(1, round(holding_s / 60.0)),
+                observed=True,
                 note=f"live {pending.direction} at {pending.confidence:.0%}",
             ))
             log.info("lesson: %s", reflection.lesson)
         return out
+
+    # ----------------------------------------------------------- the spot trail
+    def _remember_spot(self, now: dt.datetime, spot: float | None) -> None:
+        """Note where the underlying was on this cycle.
+
+        `settle` is called once a cycle whether or not anything matures, so this
+        accumulates a minute-by-minute trail for free. Trimmed from the front,
+        because an unbounded list in a process that runs for weeks is a leak.
+        """
+        if not spot:
+            return
+        self._spots.append((now, float(spot)))
+        del self._spots[:-_SPOT_TRAIL_MAX]
+
+    def _spot_at(self, when: dt.datetime, fallback: float | None) -> float | None:
+        """The remembered spot nearest ``when``, or ``fallback`` if none is near.
+
+        Never interpolated and never extended past the tolerance. Outside it the
+        trail has nothing to say, and the caller's current spot is a worse answer
+        than the right one but an honest one -- it is a real observed price, just
+        of the wrong moment, where an interpolated number would be a price that
+        never traded.
+        """
+        best: float | None = None
+        best_gap: float | None = None
+        for ts, px in self._spots:
+            gap = abs((ts - when).total_seconds())
+            if best_gap is None or gap < best_gap:
+                best, best_gap = px, gap
+        if best is None or best_gap > _SPOT_TRAIL_TOLERANCE_S:
+            return fallback
+        return best
 
     # ------------------------------------------------------------- calibrate
     def recalibrate(self, now: dt.datetime, *, band_floors: dict[str, float],

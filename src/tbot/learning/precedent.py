@@ -138,7 +138,13 @@ class PrecedentBook:
             mean_move=round(statistics.fmean(moves), 5),
             up_rate=round(sum(1 for m in moves if m > 0) / len(moves), 3),
             dispersion=round(statistics.pstdev(moves), 5) if len(moves) > 1 else 0.0,
-            horizon_minutes=self.horizon_minutes,
+            # The window these rows measured, not the book's nominal one. Each
+            # observation now carries the window it was actually taken over -- a
+            # trade closed in twenty minutes measures twenty -- and a summary
+            # that announced the nominal 60 would be describing a book it does
+            # not have. The dashboard prints this figure verbatim.
+            horizon_minutes=round(statistics.median(
+                [o.horizon_minutes for o in rows])),
         )
 
     def all(self) -> list[Precedent]:
