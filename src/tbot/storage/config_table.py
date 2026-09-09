@@ -46,7 +46,39 @@ from typing import Any
 
 log = logging.getLogger(__name__)
 
-__all__ = ["BOUNDS", "NEVER_SHARED", "ConfigTable", "validate_overlay"]
+__all__ = ["BOUNDS", "NEVER_SHARED", "NOT_YET_READ", "ConfigTable",
+           "validate_overlay"]
+
+NOT_YET_READ: frozenset[str] = frozenset({
+    # Fees. The schedule is declared and the simulator charges its own numbers;
+    # until it reads these, setting one changes nothing about what a trade costs.
+    "fee_occ_per_contract", "fee_orf_per_contract",
+    "fee_taf_per_contract_sell", "fee_sec_per_million_sell",
+    # Cadence. The loop runs on `cycle_seconds`; these two are read by nothing.
+    "chain_poll_seconds", "news_poll_seconds",
+    # Source switches. `sources.py` carries `enabled` on each spec and tells the
+    # operator in prose that TBOT_SOURCE_CBOE_ENABLED turns Cboe off. Nothing
+    # reads the config key, so the prose is wrong and the switch is inert.
+    "source_cboe_enabled", "source_alpaca_enabled",
+    "source_x_syndication_enabled", "source_google_news_enabled",
+    # Pattern-day-trade handling, declared and never consulted.
+    "day_trade_policy",
+})
+"""Declared in DEFAULTS and read by no part of the system, so not offered here.
+
+`seed` wrote 49 of the 57 built-in keys as editable rows, and eleven of them
+were these: settings an operator can change, that are stored, coerced, handed to
+the system and then consulted by nothing. This module already refuses an
+*unknown* key for exactly that reason -- "nothing reads it, so it would appear to
+work and do nothing" -- and then seeded eleven keys in that state itself.
+
+`tests/test_config.py` keeps the authoritative ledger of them, calls each one "a
+promise not yet kept", and fails if a key is added with no reader. This list is
+the same ledger seen from the settings table, held to the same rule by
+`test_the_unread_list_only_holds_keys_that_are_really_unread`: wiring a key up
+means deleting its line here, and until then the operator is not offered a
+control that does nothing.
+"""
 
 NEVER_SHARED: frozenset[str] = frozenset({
     # Machine-specific paths. A shared table is the wrong home for these by
@@ -150,6 +182,15 @@ def validate_overlay(overlay: dict[str, Any], defaults: dict[str, Any],
                 f"{key}: no such setting; nothing reads it, so it would appear "
                 f"to work and do nothing")
             continue
+        if key in NOT_YET_READ:
+            # Same reason as the line above, one step later: the key exists in
+            # DEFAULTS but no part of the system consults it, so a row here
+            # would put a value into the overlay that changes nothing. Rows
+            # written by an earlier build are refused rather than obeyed.
+            complaints.append(
+                f"{key}: declared but not yet honoured; nothing reads it, so "
+                f"setting it would appear to work and do nothing")
+            continue
 
         want = type(defaults[key])
         # bool before int: bool is a subclass of int, and a True arriving for a
@@ -230,7 +271,11 @@ class ConfigTable:
             return 0
         if not self.mirror.connect():
             return 0
-        doomed = set(NEVER_SHARED)
+        # `NOT_YET_READ` goes too: an earlier build seeded eleven keys nothing
+        # consults, and leaving them in the table means the operator keeps being
+        # shown controls that do nothing. They come back the moment one is
+        # wired up and its line here is deleted.
+        doomed = set(NEVER_SHARED) | set(NOT_YET_READ)
         try:
             with self.mirror._conn.cursor() as cur:
                 if defaults is not None:
@@ -259,7 +304,7 @@ class ConfigTable:
         cats = categories or {}
         written = 0
         for key, value in defaults.items():
-            if key in NEVER_SHARED:
+            if key in NEVER_SHARED or key in NOT_YET_READ:
                 continue
             ok = self.mirror.write(self.TABLE, {
                 "key": key, "value_json": json.dumps(value),
