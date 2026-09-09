@@ -117,14 +117,40 @@ class Reflection:
     sources: tuple[str, ...]
     outcome: Outcome
     lesson: str
+    provisional: bool = False
+    """True while the position it grades is still open.
+
+    A mark is not an outcome. The horizon is 60 minutes and the desk's hold cap
+    is two hours, so most decisions reach the horizon still open and used to be
+    graded there and never revisited -- `resolve` popped them from pending
+    permanently. The 2026-09-08 winner would have been judged on an unrealised
+    mark thirteen minutes before it closed at +$315.
+
+    Grading only closed trades is not the answer either: the positions held
+    longest are exactly the ones that went against it, so a closed-only sample
+    leans toward winners. Both, then -- provisional here, final at the exit, and
+    the final REPLACES this one so a trade is never counted twice.
+    """
+
     impaired: bool = False
     carried_by: str = "news"
     """The evidence path that produced the belief this reflection grades."""
 
     @property
     def usable_for_learning(self) -> bool:
-        """Trades made while the system was degraded teach nothing about markets."""
-        return not self.impaired
+        """Whether this grade may move a threshold, a weight or a prior.
+
+        Two disqualifications, and both are about the grade rather than the
+        trade. A trade made while the system was degraded teaches nothing about
+        markets -- an outage is not a market condition. And a *provisional*
+        grade is a mark on a position that is still open, so learning from it
+        means learning from a price nobody was paid: the 2026-09-08 winner read
+        as a loser at its horizon and closed at +$315 thirteen minutes later.
+
+        Both still appear in the record and on the dashboard. They are excluded
+        from adapting anything, not from being seen.
+        """
+        return not self.impaired and not self.provisional
 
 
 @dataclass
@@ -150,14 +176,31 @@ class ReflectionLog:
         return [d for d in self.pending.values() if d.is_resolvable(now)]
 
     def resolve(self, decision_id: str, outcome: Outcome, now: dt.datetime,
-                lesson: str = "") -> Reflection | None:
-        decision = self.pending.pop(decision_id, None)
+                lesson: str = "", *, provisional: bool = False) -> Reflection | None:
+        """Grade one decision. A provisional grade stays open for a final one.
+
+        ``provisional`` means the position is still open, so the outcome is a
+        mark rather than money. The decision is left pending, because a mark is
+        not the end of the trade -- this used to pop it permanently, so every
+        lesson was written at the halfway point of a two-hour hold and never
+        revisited.
+
+        When the final grade arrives it REPLACES the provisional one. Two
+        reflections for one decision would be two votes in every consumer that
+        counts them: the calibrator's hit rate, the readiness gate's sample, the
+        precedent book's history. One trade is one observation.
+        """
+        decision = self.pending.get(decision_id)
         if decision is None:
             return None
         if not decision.is_resolvable(now):
-            self.pending[decision_id] = decision
             return None
+        if not provisional:
+            self.pending.pop(decision_id, None)
+        # A final grade supersedes the provisional one rather than joining it.
+        self.resolved = [r for r in self.resolved if r.decision_id != decision_id]
         reflection = Reflection(
+            provisional=provisional,
             decision_id=decision_id,
             resolved_at=now,
             direction=decision.direction,

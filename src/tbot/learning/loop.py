@@ -300,6 +300,19 @@ class LearningLoop:
                 Outcome(realised_pnl=realised, friction=friction, fees=fees,
                         holding_s=holding_s, benchmark_move=move),
                 now,
+                # Provisional only when the position is KNOWN to be open.
+                #
+                # A mark is not money: the horizon is 60 minutes against a
+                # two-hour hold, so most decisions arrive here still open and
+                # used to be graded on that mark and never looked at again.
+                # The 2026-09-08 winner read as a loser at its horizon and
+                # closed at +$315 thirteen minutes later.
+                #
+                # `pos is None` is not "still open", it is "no portfolio was
+                # supplied to look in" -- unknown is not a state to act on, and
+                # marking those provisional would hold every such grade open
+                # for a close that nothing here can ever observe.
+                provisional=pos is not None and not closed,
                 # Why, not merely whether. A win rate cannot separate "the setup
                 # was wrong" from "the setup was right and decay ate it", and
                 # those imply opposite corrections.
@@ -319,6 +332,13 @@ class LearningLoop:
                 # graded, so the next decision in it starts from here.
                 self._attributed[pending.occ_symbol] = {
                     "realised": pos.realised, "fees": pos.fees_paid}
+            # Only a FINAL grade reaches the precedent book. A provisional one
+            # is revisited when the position closes, and recording both would
+            # file one trade as two pieces of evidence -- in a book whose whole
+            # purpose is counting how often a class of news preceded a move.
+            if reflection.provisional:
+                log.info("provisional: %s", reflection.lesson)
+                continue
             # Remember the move itself, so the next trade of this class is
             # judged against a slightly larger history than this one was.
             self.precedent.record(MoveObservation(
@@ -428,7 +448,8 @@ class LearningLoop:
                      "resolved_at": r.resolved_at.isoformat(),
                      "direction": r.direction, "event_class": r.event_class,
                      "sources": list(r.sources), "lesson": r.lesson,
-                     "impaired": r.impaired, "carried_by": r.carried_by,
+                     "impaired": r.impaired, "provisional": r.provisional,
+                     "carried_by": r.carried_by,
                      "outcome": {"realised_pnl": r.outcome.realised_pnl,
                                  "friction": r.outcome.friction,
                                  "fees": r.outcome.fees,
@@ -537,6 +558,10 @@ class LearningLoop:
                     sources=tuple(row["sources"]),
                     outcome=Outcome(**o), lesson=row["lesson"],
                     impaired=row.get("impaired", False),
+                    # Older files predate the field. Absent means final, which
+                    # is what every grade written before provisional existed
+                    # was: they were all popped from pending permanently.
+                    provisional=row.get("provisional", False),
                     # Older logs predate the field; they were all news-path
                     # trades, because that was the only path there was.
                     carried_by=row.get("carried_by", "news"),

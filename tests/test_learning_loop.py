@@ -863,3 +863,63 @@ def test_a_malformed_lessons_row_does_not_stop_the_bot_starting(tmp_path):
     loop = LearningLoop(path=path)
     n = loop.load()                       # must not raise
     assert n >= 1, "the good lesson was lost with the bad one"
+
+
+def test_an_open_position_is_graded_again_once_it_actually_closes(tmp_path):
+    """Every lesson was written at the halfway point and never revisited.
+
+    The horizon is 60 minutes and the desk's hold cap is 2 hours, so a position
+    still open at the horizon was graded on its mark and `resolve` popped it
+    from pending -- permanently. The 2026-09-08 winner would have been judged at
+    11:26 on an unrealised mark, thirteen minutes before it actually closed at
+    +$315.
+
+    That contradicts the standing rule directly: reflections resolve only after
+    the full outcome window, because judging early turns a lucky first hour into
+    a permanent lesson.
+
+    Grading only closed trades is not the answer either, and the loop already
+    says why: the positions it holds longest are exactly the ones that went
+    against it, so a closed-only sample is biased toward winners. So both --
+    provisional at the horizon, final at the exit, and the final replaces the
+    provisional rather than joining it.
+    """
+    import datetime as dt
+
+    from tbot.broker.base import Fill
+    from tbot.learning.loop import LearningLoop
+    from tbot.risk.portfolio import Portfolio
+
+    t0 = dt.datetime(2026, 9, 8, 14, 26, tzinfo=dt.UTC)
+    occ = "TSLA260911C00362500"
+    loop = LearningLoop(path=tmp_path / "lessons.json")
+    pf = Portfolio(starting_cash=5000.0)
+    pf.apply_fill(Fill(occ_symbol=occ, quantity=1, price=6.15, fees=0.04,
+                       filled_at=t0), fill_key="buy")
+    loop.record(decision_id="d1", now=t0, occ_symbol=occ, direction="up",
+                confidence=0.53, event_class="structural", sources=("chart",),
+                level="L3", entry_price=6.15, spot=356.55, quantity=1,
+                entry_friction=15.0, portfolio=pf, carried_by="chart",
+                greeks={"delta": 0.58, "theta": -0.84, "vega": 0.0, "iv": 0.36})
+
+    # The horizon passes while the position is still open and losing.
+    at_horizon = t0 + dt.timedelta(minutes=61)
+    first = loop.settle(at_horizon, marks={occ: 5.80}, spot=354.0, portfolio=pf)
+    assert len(first) == 1
+    assert first[0].provisional, "a mark is not an outcome"
+    assert first[0].outcome.realised_pnl < 0
+
+    # It then closes for a real gain.
+    pf.apply_fill(Fill(occ_symbol=occ, quantity=-1, price=9.30, fees=0.06,
+                       filled_at=t0 + dt.timedelta(minutes=73)), fill_key="sell")
+    final = loop.settle(t0 + dt.timedelta(minutes=80), marks={occ: 9.30},
+                        spot=362.0, portfolio=pf)
+
+    assert len(final) == 1 and not final[0].provisional
+    assert final[0].outcome.realised_pnl > 0, "the real outcome was a winner"
+
+    # One trade, one lesson. The provisional must be replaced, not joined.
+    graded = [r for r in loop.reflections.resolved if r.decision_id == "d1"]
+    assert len(graded) == 1 and not graded[0].provisional
+    assert len(loop.precedent.observations) == 1, \
+        "the same trade was recorded twice in the precedent book"
