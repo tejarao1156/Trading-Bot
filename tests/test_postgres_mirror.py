@@ -167,3 +167,102 @@ def test_the_percent_encoded_password_round_trips_to_the_right_value():
     assert parts.port == 6543
     assert unquote(parts.password) == "Pass@123"
     assert "%40" in encoded, "the '@' must not be sent raw"
+
+
+# ------------------------------------------- an outage inside a 60s cycle
+def _dead_connect(monkeypatch, attempts, *, delay=0.0, clock=None):
+    """psycopg.connect against a host that does not answer until it times out."""
+    import psycopg
+
+    def refuse(*_a, **kw):
+        attempts.append(kw)
+        if clock is not None:
+            clock["t"] += min(delay, kw.get("connect_timeout", delay))
+        raise psycopg.OperationalError("connection timeout expired")
+
+    monkeypatch.setattr(psycopg, "connect", refuse)
+
+
+def test_an_outage_is_not_dialled_again_on_every_write(tmp_path, monkeypatch):
+    """A dead Supabase was redialled from scratch by every call that touched it.
+
+    `connect()` returns False without remembering, so `write` dialled, failed,
+    queued -- and `_mirror_snapshot` then called `drain`, which dialled again.
+    Two connects per cycle, each bounded only by `connect_timeout=10`, is 10-20
+    seconds of a 60-second budget spent on a database the loop is explicitly
+    allowed to run without. The standing rule is that every network call has a
+    timeout *and* a breaker, and this one had only the timeout.
+    """
+    attempts: list[dict] = []
+    clock = {"t": 0.0}
+    _dead_connect(monkeypatch, attempts)
+    m = PostgresMirror(dsn=UNREACHABLE, queue_path=tmp_path / "q.db",
+                       clock=lambda: clock["t"])
+    for i in range(10):                      # ten cycles of a dead endpoint
+        m.write("rejection", _row(i))
+        m.drain()
+        clock["t"] += 60.0
+    assert m.pending() == 10, "every row is still safe on local disk"
+    assert len(attempts) <= 10, (
+        f"{len(attempts)} dials for 10 cycles: an outage must be dialled at "
+        f"most once a cycle, not twice")
+
+
+def test_a_dead_endpoint_costs_a_bounded_slice_of_the_cycle(tmp_path, monkeypatch):
+    """What the breaker is worth, in seconds of a 60-second cycle."""
+    attempts: list[dict] = []
+    clock = {"t": 0.0}
+    _dead_connect(monkeypatch, attempts, delay=30.0, clock=clock)
+    m = PostgresMirror(dsn=UNREACHABLE, queue_path=tmp_path / "q.db",
+                       clock=lambda: clock["t"])
+    spent_start = clock["t"]
+    for i in range(10):
+        m.write("rejection", _row(i))
+        m.drain()
+        clock["t"] += 60.0
+    hung_s = clock["t"] - spent_start - 600.0
+    assert hung_s <= 60.0, (
+        f"{hung_s:.0f}s waiting on a dead mirror across ten cycles")
+
+
+def test_the_connect_timeout_is_a_small_fraction_of_the_cycle(tmp_path,
+                                                              monkeypatch):
+    """Measured from this machine, a live Supabase session opens in 0.59s.
+
+    Ten seconds is sixteen times that and a sixth of the whole cycle budget,
+    spent on the store the design says the bot runs indefinitely without.
+    """
+    attempts: list[dict] = []
+    _dead_connect(monkeypatch, attempts)
+    PostgresMirror(dsn=UNREACHABLE, queue_path=tmp_path / "q.db").write(
+        "rejection", _row())
+    assert attempts[0]["connect_timeout"] <= 5
+
+
+def test_the_breaker_reopens_so_a_recovery_is_noticed(tmp_path, monkeypatch):
+    """A mirror that stops dialling for ever is a mirror that never comes back."""
+    attempts: list[dict] = []
+    clock = {"t": 0.0}
+    _dead_connect(monkeypatch, attempts)
+    m = PostgresMirror(dsn=UNREACHABLE, queue_path=tmp_path / "q.db",
+                       clock=lambda: clock["t"])
+    m.write("rejection", _row())
+    assert len(attempts) == 1
+    clock["t"] += 24 * 3600.0
+    m.write("rejection", _row(1))
+    assert len(attempts) == 2
+
+
+def test_the_status_says_it_is_holding_off_rather_than_looking_healthy(
+        tmp_path, monkeypatch):
+    """Stale is always visibly stale, including the mirror's own connection."""
+    attempts: list[dict] = []
+    clock = {"t": 0.0}
+    _dead_connect(monkeypatch, attempts)
+    m = PostgresMirror(dsn=UNREACHABLE, queue_path=tmp_path / "q.db",
+                       clock=lambda: clock["t"])
+    m.write("rejection", _row())
+    s = m.status()
+    assert s["connected"] is False
+    assert s["retry_in_s"] > 0
+    assert s["failed_connects"] == 1
