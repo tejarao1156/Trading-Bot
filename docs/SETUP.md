@@ -1,201 +1,248 @@
-# What I need from you
+# Setting it up, and where to run it
 
-**Fill this in and send it back, or paste it into a file called `.env` in the
-project root.** Everything is free. Partial is fine: Alpaca alone unblocks the
-most work.
+Rewritten 2026-09-09 against the code that exists. Every claim below was read
+out of `src/` rather than recalled, and the ones that turned out to be false are
+named as such — this file spent five days telling the operator that an Alpaca
+key would unlock five years of bars, the option chain and paper execution, and
+none of the three is true.
 
-```bash
-# ---- 1. ALPACA (most important) — alpaca.markets, "Paper Only Account", email only
-ALPACA_API_KEY=
-ALPACA_API_SECRET=
-
-# ---- 2. SUPABASE (optional) — supabase.com, free project
-SUPABASE_URL=
-SUPABASE_SERVICE_KEY=
-SUPABASE_DB_URL=
-
-# ---- 3. OPENROUTER (needed later, for the agent layer) — openrouter.ai
-OPENROUTER_API_KEY=
-
-# ---- 4. SMALL FREE KEYS (optional enrichment)
-FRED_API_KEY=
-REDDIT_CLIENT_ID=
-REDDIT_CLIENT_SECRET=
-```
-
-**Two questions, no keys needed:**
-
-1. Will this Mac stay awake and online 09:30 to 16:00 Eastern? (yes / no)
-2. Margin or cash account? (I recommend margin; cash cannot hold spreads)
+Everything is free. Partial is fine, and the honest headline is that the bot
+runs today with **no credentials at all**: the live process on
+`http://127.0.0.1:8787` reports capability level **L0** with none set.
 
 ---
 
-## Priority order
+## 1. Credentials: what each one actually does
 
-| Order | Item | Time to get | Unblocks |
-|---|---|---|---|
-| 1 | Alpaca paper keys | ~2 minutes | Five years of price history, the option chain, real-time prices, paper execution |
-| 2 | OpenRouter key | ~1 minute | The agent layer |
-| 3 | Supabase | ~3 minutes | Shared storage. Not required; local storage is primary |
-| 4 | FRED and Reddit | ~5 minutes | Macro context and sentiment. Neither is important |
-
----
-
-## Detail on each item
-
-Nothing here has a card requirement except one optional item, clearly marked.
-
-Work already done needs none of this: 251 tests pass today with no credentials
-at all. Each item unlocks the phase named beside it.
-
----
-
-## 1. Alpaca paper trading — unlocks Phase 1 and Phase 9
-
-**This is the single most valuable item.** It unlocks five years of 5-minute
-price history, the option chain from a legitimate source, real-time underlying
-prices for the repricer, and paper execution.
-
-1. Go to <https://alpaca.markets> and choose **Paper Only Account**. Email
-   address only; no funding, no card, available worldwide.
-2. In the dashboard, generate an **API key** and **secret**. The secret is shown
-   once, so copy it immediately.
-3. Confirm the account shows **options trading level 3**. Level 3 permits debit
-   spreads. If it shows lower, raise it in account settings.
-4. If the dashboard lets you set a custom starting balance, set **$2,000**. If
-   not, leave the default and tell me; the bot enforces its own budget.
-
-Give me:
-
-```
-ALPACA_API_KEY=
-ALPACA_API_SECRET=
-```
-
-**What breaks without it:** no historical bars, so no event study; no
-legitimate chain source, so gamma exposure would depend on an endpoint whose
-terms forbid automated access; no paper execution. The bot still runs on public
-feeds, but the ladder holds it in a defensive state.
-
----
-
-## 2. Supabase — unlocks Phase 1 mirroring
-
-1. Go to <https://supabase.com>, create a free project. Choose a region near you.
-2. Settings, then API: copy the **Project URL** and the **service key**.
-3. Settings, then Database: copy the **connection string** (use the pooler host,
-   not the direct one, since the direct host is IPv6-only on the free tier).
-
-Give me:
-
-```
-SUPABASE_URL=
-SUPABASE_SERVICE_KEY=
-SUPABASE_DB_URL=
-```
-
-**What breaks without it:** nothing stops. Local SQLite is the primary store by
-design, so the bot runs indefinitely without this. You lose the shared view and
-access from another machine.
-
-Two limits worth knowing now: the free tier is **500 MB** and pauses after seven
-days of inactivity. Both are handled. Raw option snapshots go to local Parquet
-because they would fill 500 MB in under two days, and the bot detects a paused
-project and keeps running.
-
----
-
-## 3. OpenRouter — unlocks Phase 6, the agent layer
-
-1. Go to <https://openrouter.ai>, sign in, create an API key.
-2. Leave it at the free tier for now.
-
-Give me:
-
-```
-OPENROUTER_API_KEY=
-```
-
-**What breaks without it:** the deterministic path still trades. Language models
-classify news and write reflections; they do not price or decide alone.
-
-On quota, honestly: free models allow 20 requests a minute and **50 a day**. A
-one-time purchase of about $10 in credits raises that to **1,000 a day**, and the
-credits are never spent because `:free` calls still cost nothing. Measured TSLA
-news volume is 25 to 40 items a day, so 50 is workable. Your call. Extra accounts
-do not help, because the quota is governed per person.
-
----
-
-## 4. Two small free keys — optional enrichment
-
-**FRED**, for macro context: request a key at
-<https://fred.stlouisfed.org/docs/api/api_key.html>. Instant and free.
-
-**Reddit**, for sentiment: create a script app at
-<https://www.reddit.com/prefs/apps>. Free for non-commercial use.
-
-```
-FRED_API_KEY=
-REDDIT_CLIENT_ID=
-REDDIT_CLIENT_SECRET=
-```
-
-**What breaks without them:** nothing important. Reddit is a sentiment source
-capped so it can never trigger a trade alone.
-
----
-
-## 5. Two decisions, not credentials
-
-**Will this Mac stay awake and online from 09:30 to 16:00 Eastern?** If not, the
-bot detects the gap, marks the session truncated, and excludes it from learning.
-It will not pretend the market was quiet.
-
-**Cash or margin?** Margin is the default and permits spreads, with a $2,000
-minimum. A cash account cannot hold spreads at all, so it would leave only single
-legs. I recommend margin.
-
----
-
-## How to give them to me
-
-Create a `.env` file in the repo root, copying `.env.example`, and fill in what
-you have. It is already in `.gitignore`, so it will never be committed.
+Copy the template and fill in what you have. It is already in `.gitignore`.
 
 ```bash
 cp .env.example .env
-# then edit .env
+chmod 600 .env
 ```
 
-Partial is fine. Send Alpaca first and I can start Phase 1 immediately.
+`.env` is read once at startup by `load_dotenv` (`src/tbot/storage/postgres.py:74`,
+called from `src/tbot/app.py:1300`) and never overwrites a variable already in
+the environment.
+
+| Key | State | What it really does |
+|---|---|---|
+| `OPENROUTER_API_KEY` | **live** | The only credential the bot spends. `src/tbot/app.py:738`. Without it the agent layer is skipped and the deterministic path decides alone — a supported configuration, not a degraded one. |
+| `SUPABASE_DB_URL` | **live** | The Postgres mirror's DSN, `src/tbot/storage/postgres.py:173`. Without it: "no SUPABASE_DB_URL; running on local storage only". |
+| `TBOT_ALLOW_YAHOO` | **live** | Not a credential, and the most consequential switch in the file. See below. |
+| `ALPACA_API_KEY`, `ALPACA_API_SECRET`, `SUPABASE_SERVICE_KEY` | **redaction only** | Read at `src/tbot/app.py:773-774` and passed to the model client as `secrets=`, so their literal values are scrubbed from every prompt. An Alpaca secret has no recognisable shape, so the patterns at `src/tbot/llm/client.py:52` would miss it. Nothing else reads them. |
+| `SUPABASE_URL`, `ALPACA_PAPER` | **dead** | No reader anywhere in `src/`. |
+| `FRED_API_KEY`, `REDDIT_CLIENT_ID`, `REDDIT_CLIENT_SECRET` | **dead** | `src/tbot/data/sources.py:7` says Reddit and FRED "are declared here but disabled until credentials arrive". No `SourceSpec` for either exists. There is nothing for a key to enable. |
+
+### Correcting what this file used to say about Alpaca
+
+It said Alpaca was "the single most valuable item" and unlocked five years of
+5-minute bars, the option chain, real-time underlying prices and paper
+execution. Measured against the source on 2026-09-09:
+
+- **No Alpaca client, fetcher or broker adapter exists.** `SimulatedBroker`
+  (`src/tbot/broker/simulator.py:76`) is the only concrete subclass of `Broker`
+  (`src/tbot/broker/base.py:97`), whose own docstring still promises "three
+  implementations". There is one.
+- **No `SourceSpec` points at an Alpaca host** (`src/tbot/data/sources.py`).
+  `"alpaca_news": 0.80` in `src/tbot/data/news.py:132` is a reliability prior
+  for items that never arrive.
+- Bars come from Yahoo (`src/tbot/data/bars.py`), the chain from Cboe and
+  Nasdaq (`CHAIN_SOURCES`), execution from the internal simulator.
+- The old claim that without Alpaca "the ladder holds it in a defensive state"
+  is false: the running bot is at L0 with no Alpaca key set.
+
+Send the keys anyway if you have them — a scrubbed value cannot leak into a
+free-tier prompt that trains on its input — but they unlock no feed today.
+Wiring an Alpaca adapter is real remaining work, and the historical event study
+is still blocked on it (`src/tbot/web/api.py:167`, the one `PLANNED` row).
+
+### The switch that matters: `TBOT_ALLOW_YAHOO`
+
+Yahoo's API and feed hosts both publish `User-agent: * / Disallow: /`, verified
+2026-09-04, so every Yahoo source ships **off** (`src/tbot/data/sources.py:74`,
+`src/tbot/data/bars.py:308`). Yahoo is currently the only source of five-minute
+bars, so with it off, MACD, RSI, the regime read, the opening drive and the
+realised-volatility baseline all go quiet. Turning it on is a terms-of-service
+decision the operator makes; the code states the position and does not make it.
+
+### OpenRouter quota, honestly
+
+Free models allow 20 requests a minute and **50 a day**. A one-time purchase of
+about $10 in credits raises that to 1,000 a day, and the credits are never spent
+because `:free` calls still cost nothing. Measured TSLA news volume is 25 to 40
+items a day, and the daily call cap ships at 45
+(`llm_daily_call_cap`, `src/tbot/config.py:283`), so 50 is workable. Extra
+accounts do not help; the quota is governed per person.
 
 ---
 
-## What happens when each arrives
+## 2. Where to run it
 
-| You send | I do next |
-|---|---|
-| Alpaca | Run the five day-one probes, backfill five years of 5-minute bars, start recording chain snapshots, then build Phase 3 |
-| Supabase | Add the mirror and the sync worker |
-| OpenRouter | Build the router with its quota ledger and spend ceiling, then the agent panel |
-| Nothing | Keep building phases 3, 4 and 7, none of which need credentials |
+The old version of this file asked one question — *"Will this Mac stay awake and
+online 09:30 to 16:00 Eastern?"* — and offered no alternative. There are now two
+paths, and the question is still the right one for the first.
+
+### Path A — on this Mac, under launchd
+
+`tbot --install-service` writes a LaunchAgent
+(`src/tbot/ops/service.py`, label `ai.wybe.tbot`). `RunAtLoad` starts it at
+login; `KeepAlive` with `SuccessfulExit` false restarts it whenever it exits
+non-zero; `ThrottleInterval` stops a job that fails instantly from spinning. It
+is a LaunchAgent and not a system daemon on purpose: it runs as the user, needs
+no root, and a bot that needed `sudo` to install would be the worse trade.
+
+The plist is written at mode 0600, because `--install-service` copies every
+`TBOT_`, `ALPACA_`, `OPENROUTER_` and `SUPABASE_` variable into
+`EnvironmentVariables` — launchd reads no shell profile — so the file holds the
+OpenRouter key and the Supabase password.
+
+**What this path does not survive:** the machine sleeping. launchd restarts a
+dead process, not a suspended one, and a laptop that sleeps at 11:00 Eastern
+simply has no cycles between then and when it wakes. So the question stands:
+
+> **Will this Mac stay awake and online 09:30 to 16:00 Eastern?**
+
+If the answer is no, `caffeinate -dimsu` for the session, or `pmset` on a
+schedule, or move to path B on a machine that does not sleep.
+
+Be precise about what a sleep costs, because this file used to overstate the
+handling. There is **no session-truncation detector.** What exists is:
+
+- an in-process watchdog and supervisor that catch a *stalled* loop and name it
+  a stall rather than reporting a clean exit (`src/tbot/ops/supervisor.py`);
+- `heartbeat_age_s` on `/api/status`, which is how anything outside the process
+  can tell the loop stopped;
+- impairment on the reflection, which excludes a lesson taken while the
+  capability ladder was below L3 (`src/tbot/learning/reflection.py:168`).
+
+A sleep produces no decisions, so there is nothing to mark impaired. It leaves a
+hole in the record, and the honest statement is that the hole is visible in the
+cycle count and the heartbeat, not labelled.
+
+### Path B — in Docker
+
+`Dockerfile` and `docker-compose.yml` are in the repo root.
+
+```bash
+docker compose build
+docker compose up -d
+docker compose logs -f
+```
+
+What it gets right, and why each is deliberate:
+
+- **`python:3.12-slim`, not alpine.** pandas, numpy, scipy, pyarrow and lxml all
+  ship manylinux wheels and none ships a musl wheel.
+- **`tzdata` reinstalled, and verified present in the base first.**
+  `ZoneInfo("America/New_York")` is on the path of every price, expiry and
+  session boundary in this system.
+- **`TZ=UTC` inside the container, on purpose.** The code names Eastern
+  explicitly wherever the market's date matters, so setting `TZ` to Eastern
+  would only hide any place that forgot to.
+- **`TBOT_DRY_RUN=true` baked into the image.** Live trading is a decision the
+  operator makes per deployment, never a property of the artefact.
+- **`TBOT_BIND_HOST=0.0.0.0` inside, published to `127.0.0.1:8787` outside.**
+  uvicorn otherwise binds the container's own loopback and `-p 8787:8787`
+  publishes a port nothing listens on — measured 2026-09-08: 000 from the host,
+  200 from inside the same container. The dashboard has no authentication, so it
+  is not published on every interface.
+- **A healthcheck that reads `heartbeat_age_s`, not the port.** A dashboard
+  answering 200 while the trading loop has stopped is a failure this repository
+  has already shipped once.
+- **`restart: unless-stopped`, not `always`.** `always` restarts on daemon start
+  even after you deliberately stopped it, which is how a bot you switched off
+  comes back trading on a reboot.
+- **A named volume, not a bind mount.** The ledger is SQLite in WAL mode, and
+  Docker Desktop's VirtioFS bind mounts are the one class where WAL is
+  unreliable — SQLite downgrades to `delete` mode silently rather than failing.
+
+#### What containerising does NOT solve
+
+Four things, stated plainly because the image looks like it solves all of them.
+
+1. **It does not keep the Mac awake.** Docker Desktop runs a Linux VM *on this
+   laptop*. The VM sleeps when the laptop sleeps. Path B answers the uptime
+   question only when the host is a machine that does not sleep. Running it in
+   Docker on the same Mac changes the supervisor, not the availability.
+
+2. **IP reputation from a datacentre address.** Moving to a VPS or a cloud host
+   changes the source address of every request, and this bot's entire data
+   supply is free public endpoints reached without a key: Cboe's delayed-quote
+   CDN, Nasdaq's chain API, StockTwits (rate-limited per IP, 200 requests an
+   hour, `src/tbot/data/sources.py:318`), and a dozen RSS feeds. Residential
+   addresses and datacentre ranges are not treated alike by CDNs, bot filters or
+   rate limiters. This has **not been measured from a datacentre address** —
+   nobody has run this image outside this Mac — so the correct statement is that
+   it is an untested risk, not a known cost. The failure mode to watch for is a
+   401/403/429 that a healthy source never returned here, and the health panel
+   will show it as a source going unhealthy on request success rather than on
+   content age.
+
+3. **Nothing enforces one instance.** There is no lock file, no `flock`, no
+   pidfile and no advisory lock anywhere in `src/` — grep for `fcntl`, `flock`,
+   `lockfile` and `pidfile` returns nothing. Two containers, or a container and
+   the launchd job, will both run the loop, both write to their own `/data`, and
+   both place orders once `TBOT_DRY_RUN=false`. Writes are idempotent on a
+   natural key *within one store*, which does not help across two stores. Run
+   one, and `launchctl unload` the LaunchAgent before you `docker compose up`.
+
+4. **A volume is not a backup.** `tbot-data` holds everything irreplaceable —
+   the trade ledger, the lessons, the trial registry, the lab journal, the LLM
+   spend ledger. `docker volume rm`, a stray `--rm`, or a host disk failure
+   loses all of it, and `lessons.json` has already been destroyed once on this
+   machine. Take an off-host copy on a schedule, with the container stopped
+   because a live WAL makes the tar inconsistent:
+
+   ```bash
+   docker compose stop tbot
+   docker run --rm -v tbot-data:/data:ro -v "$PWD":/out busybox \
+     tar czf /out/tbot-$(date +%Y%m%dT%H%M%S).tgz -C /data .
+   docker compose start tbot
+   ```
+
+One more, smaller: **Docker does nothing with an unhealthy container.** It marks
+it and moves on. The escalation is the process exiting non-zero, which the
+restart policy then acts on.
 
 ---
 
-## The day-one probes
+## 3. The one decision that is not a credential
 
-Five assumptions are load-bearing and each is settled by one request. I run these
-before writing any strategy code, because the documentation contradicts itself on
-the first one.
+**Cash or margin?** `account_type` defaults to `margin`
+(`src/tbot/config.py:39`). A cash account cannot hold spreads at all, which
+would leave only single legs; margin needs a $2,000 minimum, and the capital
+default of $5,000 clears it. Margin is recommended.
 
-1. Does a paper key return **consolidated** 5-minute bars with the end time 15
-   minutes back? The paper-trading page says IEX only; the FAQ and staff say
-   otherwise.
-2. Do free option snapshots carry usable greeks and implied volatility for TSLA?
-3. Does the Cboe endpoint still respond after a day of polite polling?
-4. Does a paper limit order fill near the repriced estimate or near the stale
-   quote?
-5. Do writes at the planned cadence stay inside the Supabase storage budget?
+Note that `day_trade_policy` is on the dead list — declared in `DEFAULTS` and
+consulted by nothing (`tests/test_config.py:167`). Setting it changes no
+behaviour today.
 
-I will report each result rather than assuming.
+---
+
+## 4. Storage
+
+Local SQLite is the primary store by design and the bot runs indefinitely
+without Supabase. What you lose without it is the shared view and access from
+another machine.
+
+Two Supabase limits worth knowing: the free tier is 500 MB and pauses after
+seven days of inactivity. Raw option snapshots were intended for local Parquet
+because they would fill 500 MB in under two days — but note that `parquet_dir`
+is also on the dead list (`tests/test_config.py:175`) and **no parquet file has
+ever been written**. Snapshot archival is unbuilt, not merely unconfigured.
+
+---
+
+## 5. The day-one probes, and how they came out
+
+Five assumptions were load-bearing. Recording the answers rather than leaving
+the questions is the point of this section.
+
+| # | Probe | Outcome |
+|---|---|---|
+| 1 | Do paper keys return consolidated 5-minute bars? | **Never run.** No Alpaca integration was built; bars come from Yahoo, capped at ~85 days of 5-minute history. |
+| 2 | Do free option snapshots carry usable greeks and IV? | **Answered elsewhere.** Nasdaq publishes neither; both are solved locally. Cross-checked against Cboe over 2,348 shared contracts: median mid difference $0.000, IV within 0.3 percentage points. |
+| 3 | Does the Cboe endpoint survive a day of polite polling? | **Yes.** It is the critical chain source, `critical=True`, polled at most once a minute, 93% two-sided quotes measured live. |
+| 4 | Does a paper limit order fill near the repriced estimate? | **Not yet answerable** — no venue is connected. The internal simulator is pessimistic by construction. |
+| 5 | Do writes stay inside the Supabase storage budget? | **Not measured**; the mirror runs behind a local queue and SQLite remains the system of record. |

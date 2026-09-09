@@ -47,7 +47,26 @@ genuinely different and collapsing them would hide the useful one.
 | `PRICE` | The underlying must move first | Spot reaches a level |
 | `NEWS` | The story is real but thin | A cluster reaches the needed confidence |
 | `VOLATILITY` | The option is too expensive | Implied falls to or below realised |
-| `CHART` | Direction is not confirmed | Momentum and extension agree |
+| `CHART` | Direction is not confirmed | Momentum rises into an overbought RSI |
+
+The `CHART` trigger fires on one side only, and that asymmetry is measured
+rather than an oversight. `Regime.direction` (`src/tbot/compute/regime.py:61`)
+returns `"up"` when momentum is rising and extension is overbought, and
+`"unclear"` in every other state. **There is no `"down"` leg.** Falling momentum
+with an oversold RSI used to read `"down"` on the strength of the
+`RSI < 25, 5m, overlapping` row — n=140 with overlapping windows, which is
+exactly the sample the study's own method discards, because overlapping forward
+returns count one move many times. The oversold row that survives the method
+says the opposite: 56.0% up over 50 independent observations against a 48.7%
+base. So the chart was originating a direction its own measurement contradicts,
+and `conviction.chart_path` turned that into a put at up to 0.90 strength. The
+leg was removed on 2026-09-09. A watch whose binding constraint is `CHART` is
+therefore waiting for one specific state, not for "the chart to make up its
+mind".
+
+Judging a direction and originating one remain different jobs, and only the
+second was unsupported: `Regime.factor` still penalises a `"down"` view arriving
+from the news path on an oversold, falling chart.
 
 The operator's phrasing — "if it reaches this price it might go up and I am
 planning to buy" — is the `PRICE` kind. The other three exist because the

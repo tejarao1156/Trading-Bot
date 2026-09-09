@@ -99,14 +99,40 @@ one. Tesla files 10 to 22 8-Ks a year, so no filing class will ever reach 30 on
 its own; the book is fed from the far larger news population and from the bot's
 own realised outcomes.
 
-### 2.4 Chart — a filter on direction, not a signal
+### 2.4 Chart — a filter on direction, and a capped path of its own
 
 MACD and RSI on 5-minute bars produce a regime reading, Momentum or Extension.
-The factor is bounded to 0.75 to 1.10.
+As a *filter*, `Regime.factor` is bounded to 0.75 to 1.10. Bounded
+deliberately: intraday indicator grids do not survive data-snooping correction
+once costs are included, so as a filter the chart may veto and nudge, never
+decide.
 
-Bounded deliberately. Intraday indicator grids do not survive data-snooping
-correction once costs are included, so the chart is allowed to veto and to
-nudge, never to originate a trade.
+Two things have changed since this was written, and both are in the code today.
+
+**The chart is also an evidence path**, `conviction.chart_path`
+(`src/tbot/compute/conviction.py:198`). It can originate a view, and it is
+capped rather than forbidden: `CHART_CAP_WHEN_LIVE = 0.60`
+(`src/tbot/compute/conviction.py:93`) sits below the operator's 0.75 action
+threshold on purpose, so with real money the chart cannot open a position alone
+and can only raise a trade the news path was already close on. In learning mode
+the cap is lifted, because the whole purpose of learning mode is to accumulate
+the thirty graded outcomes the readiness gate needs before it can rule on the
+chart at all. Refusing to measure it would be as dishonest as trusting it.
+
+**It has one direction, not two.** `Regime.direction`
+(`src/tbot/compute/regime.py:61`) returns `"up"` only when momentum is rising
+into an overbought RSI, and `"unclear"` otherwise. The `"down"` leg — falling
+momentum plus an oversold RSI — was removed on 2026-09-09. It had rested on the
+`RSI < 25, 5m` row measured with *overlapping* windows (n=140), which is the
+sample the study's own method discards; the row that survives the method reads
+the opposite way, 56.0% up over 50 independent observations against a 48.7%
+base. The chart was originating a direction its own measurement contradicts, at
+up to 0.90 strength. Judging a direction is a different job from originating
+one, so `factor()` still penalises a `"down"` view arriving from the news path
+on an oversold, falling chart.
+
+The measurement behind all of this is `docs/research/indicator-edge-measured.md`:
+one of 42 rules survived, which is what chance alone predicts.
 
 ### 2.5 Data quality — the factor that stopped everything
 
