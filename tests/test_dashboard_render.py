@@ -392,6 +392,192 @@ def test_no_server_authored_string_reaches_innerhtml_unescaped():
     assert not bad, f"unescaped server-authored strings reach innerHTML: {bad}"
 
 
+def _node_eval(names, expr):
+    """Evaluate an expression against named helpers lifted from the served page.
+
+    The whole script cannot be run here -- its last two lines call `refresh()`
+    and touch the DOM -- so the pure helpers are extracted by name and executed.
+    That is the difference between asserting a substring is present and
+    asserting the page produces the right answer: the checks below reproduce
+    each defect on the real function rather than on a grep of it.
+    """
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not on PATH; the served helpers cannot be run here")
+    src = script_source()
+    parts = []
+    for name in names:
+        m = (re.search(rf"function {name}\(.*?\n\}}", src, re.S)
+             or re.search(rf"^const {name}=.*$", src, re.M))
+        assert m, f"{name} is not a top-level helper in the dashboard script"
+        parts.append(m.group(0))
+    prog = "\n".join(parts) + f"\nconsole.log(JSON.stringify({expr}));\n"
+    proc = subprocess.run([node, "-e", prog], capture_output=True, text=True,
+                          timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    import json
+    return json.loads(proc.stdout)
+
+
+# ------------------------------------------------------- every endpoint read
+def test_every_endpoint_the_api_serves_has_a_reader_in_the_page():
+    """An endpoint with no panel is a subsystem nobody looks at.
+
+    `/api/signals`, `/api/precedent` and `/api/router` were served on every
+    request and fetched by nothing. `/api/router` was worse than unread: it was
+    a permanent stub, because `DashboardState.router_status` had no writer in
+    `src` or `tests` and the live process answered `{"available": false}` to
+    every call it ever received. Dead surface is removed; live surface gets a
+    panel, and this enumerates the routes so a new one cannot quietly join them.
+    """
+    from tbot.web.api import DashboardState, create_app
+
+    app = create_app(DashboardState())
+    src = script_source()
+    orphans = []
+    for route in app.routes:
+        path = getattr(route, "path", "")
+        if not path.startswith("/api/") or path in {"/api/docs"}:
+            continue
+        if path not in src:
+            orphans.append(path)
+    assert not orphans, f"served and never fetched by the page: {orphans}"
+
+
+# --------------------------------------------------------- unknown is not 0
+def test_an_unmeasured_factor_is_never_drawn_as_a_measured_zero():
+    """`(x.value||0)` turned "we could not measure this" into "this is 0%".
+
+    `/api/blockers` ships `value: null` for the flow factor whenever there is no
+    affordable, liquid contract to measure volume against -- deliberately, and
+    the endpoint's own comment says "Unknown is not 0.95". The page then printed
+    0%, gave it the amber "weak" treatment and sorted it to the top of the panel
+    whose entire job is naming the binding constraint.
+    """
+    assert _node_eval(["factorPct"], "factorPct(null)") is None
+    assert _node_eval(["factorPct"], "factorPct(0)") == 0
+    assert _node_eval(["factorPct"], "factorPct(0.527)") == 53
+    fn = re.search(r"function renderBlockers\(.*?\n\}", script_source(), re.S)
+    assert fn, "renderBlockers is gone"
+    body = fn.group(0).replace(" ", "")
+    assert "(x.value||0)" not in body, "an absent factor still defaults to zero"
+    assert "unmeasured" in fn.group(0), \
+        "an unmeasured factor is not labelled as one"
+
+
+# ------------------------------------------------------------ chain staleness
+def test_chain_staleness_reaches_the_page_and_says_whether_the_age_was_measured():
+    """Computed, shipped in `/api/market`, and displayed nowhere.
+
+    The live process on 2026-09-09 served `stale: true, data_age_s: 1800,
+    age_is_measured: false, assumed_delay_s: 900` -- a chain half an hour old
+    whose age is a vendor-policy assumption rather than a published timestamp --
+    and the page showed the spot from it with no mark at all. Stale data must be
+    visibly stale, and an assumed age must never render as a measured one.
+    """
+    live = ('{available:true,stale:true,data_age_s:1800,age_is_measured:false,'
+            'assumed_delay_s:900}')
+    stale = _node_eval(["chainChip", "ago"], f"chainChip({live})")
+    assert stale["cls"] == "dead", "a stale chain is not visibly stale"
+    assert "stale" in stale["text"].lower()
+    assert "assumed" in (stale["text"] + stale["title"]).lower(), \
+        "an assumed age is indistinguishable from a measured one"
+
+    fresh = _node_eval(
+        ["chainChip", "ago"],
+        "chainChip({available:true,stale:false,data_age_s:45,"
+        "age_is_measured:true,assumed_delay_s:null})")
+    assert fresh["cls"] != "dead"
+    assert "assumed" not in fresh["text"].lower()
+    assert _node_eval(["chainChip", "ago"], "chainChip(null)")["cls"] != "dead"
+
+
+# ------------------------------------------------------------- the half day
+def test_a_half_day_is_distinguishable_from_a_full_session():
+    """`/api/status` has always shipped `session.early_close`. Nothing read it.
+
+    2026 has exactly two 13:00 ET closes, 27 November and 24 December. On both
+    the header said "market open" in the same words it uses at 15:30 on a full
+    session, so the operator had no way to know the flatten window was three
+    hours early.
+    """
+    full = ('{open:"2026-09-09T09:30:00-04:00",close:"2026-09-09T16:00:00-04:00",'
+            'early_close:false}')
+    half = ('{open:"2026-11-27T09:30:00-05:00",close:"2026-11-27T13:00:00-05:00",'
+            'early_close:true}')
+    a = _node_eval(["sessionChip"], f"sessionChip({full},true)")
+    b = _node_eval(["sessionChip"], f"sessionChip({half},true)")
+    assert a["text"] != b["text"], "a half day reads exactly like a full one"
+    assert "half day" in b["text"].lower() or "early" in b["text"].lower()
+    assert "13:00" in b["text"], "the early close time is not stated"
+    assert "16:00" in a["text"], "the ordinary close time is not stated"
+
+
+# ------------------------------------------------- the flatten is not a fault
+def test_the_flatten_window_is_not_painted_as_an_error():
+    """The engine has one list, so normal behaviour arrived on `errors`.
+
+    "inside the session-end flatten window; no new positions" is the engine
+    doing exactly what the exit rules require for the last twenty minutes of
+    every session. The cycle log rendered it in `var(--bad)`, next to genuine
+    exceptions, on every one of those cycles. Red that fires on purpose is red
+    the operator learns to skip.
+    """
+    note = ('{errors:[],notes:["inside the session-end flatten window; no new '
+            'positions"],rejections:[]}')
+    real = ('{errors:["propose: AttributeError: intraday"],notes:[],'
+            'rejections:[]}')
+    n = _node_eval(["cycleDetail", "esc"], f"cycleDetail({note})")
+    r = _node_eval(["cycleDetail", "esc"], f"cycleDetail({real})")
+    assert n["kind"] == "note" and "flatten" in n["text"]
+    assert r["kind"] == "error"
+    assert n["kind"] != r["kind"], "a note and a failure render the same"
+    # And the colour follows the kind rather than the presence of any string:
+    # only the failure may reach the bad-news variable.
+    assert "var(--bad)" in r["html"] and "var(--bad)" not in n["html"], \
+        "normal behaviour is still painted as a failure"
+
+
+# ---------------------------------------------------------- the refusal log
+def test_the_refusal_log_is_read_by_the_page():
+    """The densest thing a session that did not trade produces.
+
+    `record_rejection` has written the `rejection` table since the ledger
+    existed and nothing in `src` ever read it back. `/api/rejections` counts
+    `state.cycles`, which is this process's last fifty ticks and is gone at the
+    next restart, so the durable record of every refusal had no reader at all.
+    """
+    src = script_source()
+    assert "/api/refusals" in src, "the page never asks for the refusal log"
+    assert "function renderRefusals(" in src
+    assert "renderRefusals(" in src.split("async function refresh(")[1], \
+        "renderRefusals is defined and never called from the refresh loop"
+    assert 'id="refusals"' in _html(), "no element for the refusal log"
+
+
+def test_the_ranked_signals_have_a_panel():
+    """`/api/signals` serves what the cycle actually ranked and nothing read it.
+
+    It is the only place the per-factor breakdown of a decision is visible, and
+    it was fetched by no page while the endpoint's own docstring explained four
+    bugs that had been fixed inside it.
+    """
+    src = script_source()
+    assert "/api/signals" in src
+    assert "function renderSignals(" in src
+    assert "renderSignals(" in src.split("async function refresh(")[1]
+    assert 'id="signals"' in _html()
+
+
+def test_the_precedent_book_has_a_panel():
+    """`/api/precedent` is what history says each news class has done before."""
+    src = script_source()
+    assert "/api/precedent" in src
+    assert "function renderPrecedent(" in src
+    assert "renderPrecedent(" in src.split("async function refresh(")[1]
+    assert 'id="precedent"' in _html()
+
+
 def test_the_escaper_actually_neutralises_a_script_tag():
     """The guard is only worth having if it works on the obvious payload."""
     src = script_source()
