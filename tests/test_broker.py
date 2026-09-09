@@ -327,6 +327,74 @@ def test_the_simulator_charges_what_round_trip_friction_reports():
     assert conceded * 100.0 == pytest.approx(q.round_trip_friction())
 
 
+def _repriced(q, theo, buffer=0.30):
+    """A repriced quote whose band is wide enough not to be the thing under test."""
+    from tbot.compute.repricer import RepricedQuote
+
+    return RepricedQuote(
+        occ_symbol=q.occ_symbol, theo=theo, delta=0.45, gamma=0.01, iv_used=0.45,
+        spot_used=380.0, stale_bid=q.bid, stale_ask=q.ask, staleness_s=900.0,
+        buffer=buffer,
+    )
+
+
+def test_the_repriced_limit_reaches_the_price_this_simulator_fills_at():
+    """The named mistake: the repricer crossed half of what the simulator charges.
+
+    ``marketable_limit`` promises "the limit needed to actually fill". It asked
+    for the mid plus *half* of the half-spread while ``_fill_price`` charges the
+    whole half-spread -- the displayed ask -- so the limit landed short and the
+    order rested. Both numbers are called ``crossing`` and they meant different
+    things.
+
+    Measured across the 4,505 repriceable contracts in the 2026-09-03 Cboe
+    capture: 4,369 were given a limit and only 113 of them, 2.6%, reached the
+    ask. The other 4,256 would have rested forever while the strategy believed
+    it was in the market -- so they never fill, never resolve, never become
+    lessons, and never reach the thirty-observation sample floor.
+
+    The simulator is not the side that moves. Its crossing of 1.0 is what
+    ``OptionQuote.round_trip_friction()`` charges and what every cost gate is
+    calibrated against; lowering it would hand back half the spread and is
+    exactly the flattery this module exists to refuse.
+    """
+    q = quote()                                   # 1.38 / 1.42
+    rp = _repriced(q, theo=1.40)
+    limit = rp.marketable_limit("buy")
+    assert limit is not None
+    b = SimulatedBroker(clock=TRADING_TS)
+    order = b.submit(intent(limit_price=limit), "repriced-buy")
+    assert order.status is OrderStatus.FILLED, (
+        f"limit {limit} did not reach the simulator's fill price {q.ask}")
+    assert order.fills[0].price == pytest.approx(q.ask)
+
+
+def test_a_repriced_limit_above_fair_value_is_still_refused():
+    """Crossing more must not become paying more than the contract is worth.
+
+    The band, not the crossing, is what stops the bot paying up: on a $0.30 band
+    the ask is inside it and the limit is issued, on a $0.005 band it is not and
+    ``None`` comes back. Refusing is a normal outcome and the bot does not trade
+    it (PRD 3.3).
+    """
+    q = quote()
+    assert _repriced(q, theo=1.40, buffer=0.30).marketable_limit("buy") == pytest.approx(1.42)
+    assert _repriced(q, theo=1.40, buffer=0.005).marketable_limit("buy") is None
+
+
+def test_a_repriced_sell_limit_reaches_the_bid():
+    """The exit side of the same mistake: a sell short of the bid rests too."""
+    q = quote()
+    rp = _repriced(q, theo=1.40)
+    limit = rp.marketable_limit("sell")
+    assert limit is not None
+    b = SimulatedBroker(clock=TRADING_TS)
+    order = b.submit(
+        intent(legs=[Leg(quote=q, side=Side.SELL)], limit_price=limit), "repriced-sell")
+    assert order.status is OrderStatus.FILLED
+    assert order.fills[0].price == pytest.approx(q.bid)
+
+
 @pytest.mark.xfail(
     reason="PlacedOrder.filled_quantity sums signed fill quantities, so a 1x1 "
            "spread reports 0 of 1 filled while its own status says FILLED, and "

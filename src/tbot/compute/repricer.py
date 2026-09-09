@@ -28,6 +28,11 @@ from tbot.data.chain import ChainSnapshot, OptionQuote
 
 __all__ = ["RepricedQuote", "SurfacePoint", "VolSurface", "build_surface", "reprice"]
 
+# 252 sessions of 390 minutes. Intraday moves are measured on trading time,
+# which is the clock on which the $2.05 one-sigma 15-minute TSLA move quoted
+# above reproduces from 44.5% implied volatility.
+_TRADING_MINUTES_PER_YEAR = 252.0 * 390.0
+
 
 @dataclass(frozen=True, slots=True)
 class SurfacePoint:
@@ -176,14 +181,30 @@ class RepricedQuote:
         px = lo + (hi - lo) * (aggression if side == "buy" else 1.0 - aggression)
         return round_to_tick(px)
 
-    def marketable_limit(self, side: str, *, crossing: float = 0.5) -> float | None:
+    def marketable_limit(self, side: str, *, crossing: float = 1.0) -> float | None:
         """The limit needed to actually fill, or ``None`` if that is above fair value.
 
-        This is where the model earns its keep. To buy, you must pay roughly the
-        mid plus part of the half-spread. If that price sits outside the
+        This is where the model earns its keep. To buy, you must pay the mid plus
+        the half-spread -- the displayed ask. If that price sits outside the
         repriced band, the market is asking more than the contract is worth and
         the honest answer is not to trade, rather than to pay up and call it a
         fill.
+
+        ``crossing`` multiplies the *half* spread, the same meaning it carries in
+        ``SimulatedBroker`` and in ``OptionQuote.round_trip_friction()``. It
+        defaulted to 0.5 here while the simulator charges 1.0, so the limit asked
+        for the mid plus a quarter of the spread against a fill at the ask and
+        landed short. Measured across the 4,505 repriceable contracts in the
+        2026-09-03 Cboe capture: 4,369 were issued a limit and 113 of them, 2.6%,
+        reached the ask. The other 4,256 rest forever while the strategy believes
+        it is in the market, so they never fill, never resolve, never become
+        lessons, and never reach the thirty-observation sample floor.
+
+        The simulator is not the side that moves. Its 1.0 is what every cost gate
+        is calibrated against; lowering it would rebate half the spread, which is
+        the flattery the simulator exists to refuse. Nor does crossing more mean
+        paying more than fair value: the band below is what stops that, and on
+        the same capture it turned away 337 contracts at 1.0 against 136 at 0.5.
 
         Returning ``None`` is a normal outcome, not an error. On a thin book it
         will happen often.
@@ -220,15 +241,25 @@ def round_to_tick(price: float, direction: str = "nearest") -> float:
     limit to the *nearest* tick can land it a cent below the price needed to
     fill, so the order rests forever while the strategy believes it is in the
     market. A buy rounds up and a sell rounds down.
-    """
-    import math
 
+    A price already on a tick is returned unchanged in every direction. That has
+    to be forced, because ``0.29 / 0.01`` is 28.999999999999996 in binary
+    floating point: ``math.floor`` took an on-tick $0.29 sell limit to $0.28, a
+    full tick and $1 a contract, and ``math.ceil`` took a $0.28 buy limit to
+    $0.29. Swept over the valid grid, 145 of the 299 penny and nickel prices
+    below $20 moved a full tick down and 10 moved a full tick up.
+    """
     t = tick_size(price)
+    n = price / t
+    # A thousandth of a tick: far tighter than anything an exchange can quote,
+    # far wider than the representation error above.
+    if abs(n - round(n)) < 1e-3:
+        n = float(round(n))
     if direction == "up":
-        return round(math.ceil(price / t) * t, 2)
+        return round(math.ceil(n) * t, 2)
     if direction == "down":
-        return round(math.floor(price / t) * t, 2)
-    return round(round(price / t) * t, 2)
+        return round(math.floor(n) * t, 2)
+    return round(round(n) * t, 2)
 
 
 def _as_datetime(day: dt.date) -> dt.datetime:
@@ -248,7 +279,7 @@ def reprice(
     now: dt.datetime | None = None,
     r: float = 0.04,
     buffer_floor: float = 0.02,
-    staleness_penalty_per_min: float = 0.02,
+    staleness_sigmas: float = 1.0,
     model_error_abs: float = 0.20,
     model_error_relative: float = 0.02,
     american_puts: bool = True,
@@ -267,6 +298,10 @@ def reprice(
     values, a $0.20 median absolute error or 2% of premium across 255 liquid TSLA
     contracts. These are the numbers the live calibration loop updates as real
     fills accumulate.
+
+    ``staleness_sigmas`` is how many standard deviations of underlying move the
+    band must carry for the age of the snapshot. One is the size this module,
+    PRD 6.6 and PRD-decision-loop 3.3 all measure and quote.
     """
     log_m = math.log(quote.strike / live_spot)
     iv = surface.iv_for(quote.expiry, log_m, quote.right)
@@ -279,26 +314,49 @@ def reprice(
     else:
         theo = bs_price(live_spot, quote.strike, t, iv, quote.right, r)
 
+    delta = bs_delta(live_spot, quote.strike, t, iv, quote.right, r)
+
     half_spread = (quote.ask - quote.bid) / 2.0 if quote.mid is not None else 0.0
+    # Clamped, because Cboe once stamped a snapshot 26 seconds ahead of this
+    # machine and a negative age would have *narrowed* the band on stale data.
     age_min = max(staleness_s, 0.0) / 60.0
     # Three sources of uncertainty, all of which must fit inside the band:
     #   1. the spread itself
-    #   2. staleness, which grows with the age of the snapshot
+    #   2. staleness: where the underlying went while the snapshot aged
     #   3. the model's own error against the market
     # Leaving out the third made the bot reject contracts it was mispricing by
     # less than its own measured accuracy. Measured on 255 liquid TSLA contracts:
     # median absolute error $0.21, 75th percentile $0.39, or about 2% of premium.
+    #
+    # The second is the contract's own exposure to a one-sigma move of the
+    # underlying over that age, which is the quantity this module's opening
+    # paragraph, PRD 6.6 and PRD-decision-loop 3.3 all measure: at 44.5%
+    # implied volatility a 15-minute TSLA move is $2.05, so a delta-0.50
+    # contract is wrong by about $103. It was written as
+    # `theo * 0.02 * age_min / 100`, which reads 0.02 as a percentage while
+    # naming the argument per-minute, and delivered $2.82 on the fixture's ATM
+    # 375 call -- 37x short of the $103 the same page claims. No fraction of
+    # premium can stand in for it either: across the 4,505 repriceable
+    # contracts in the 2026-09-03 capture the fraction this measurement implies
+    # runs 0.0005 to 0.0094 per minute between the 10th and 90th percentiles,
+    # because staleness scales with delta, not with premium.
+    #
+    # Trading minutes, 252 sessions of 390, not calendar minutes: that is the
+    # clock on which the documented $2.05 reproduces, and it is how intraday
+    # realised moves are measured. Time to expiry stays a calendar-year figure;
+    # the two clocks answer different questions.
+    sigma_move = live_spot * iv * math.sqrt(age_min / _TRADING_MINUTES_PER_YEAR)
     model_error = max(model_error_abs, theo * model_error_relative)
     buffer = (
         max(half_spread, buffer_floor)
-        + theo * staleness_penalty_per_min * age_min / 100.0
+        + abs(delta) * sigma_move * staleness_sigmas
         + model_error
     )
 
     return RepricedQuote(
         occ_symbol=quote.occ_symbol,
         theo=theo,
-        delta=bs_delta(live_spot, quote.strike, t, iv, quote.right, r),
+        delta=delta,
         gamma=bs_gamma(live_spot, quote.strike, t, iv, r),
         iv_used=iv,
         spot_used=live_spot,
