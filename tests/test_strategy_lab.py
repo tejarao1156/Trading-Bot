@@ -1024,3 +1024,44 @@ def test_no_book_gets_the_chart_as_a_second_evidence_path():
     assert "regime=None" in src, \
         "a book is being scored against a chart path it did not ask for"
     assert "regime=view.chart" not in src
+
+
+def test_one_malformed_journal_row_does_not_stop_the_lab_starting(tmp_path, view):
+    """`replay` is called from `build()`, so a raise here is a startup crash.
+
+    Under launchd's KeepAlive that is a crash-loop: the process dies, is
+    restarted, reads the same bad row, and dies again. The journal is
+    append-only and written from a live loop, so a truncated or half-written row
+    is exactly the artefact a crash produces -- and it would then prevent the
+    recovery.
+
+    A bad row is skipped and counted. Losing one row is a small, visible loss;
+    losing the whole history and the ability to start is not.
+    """
+    from tbot.research.lab import StrategyLab
+
+    cfg = load_config({"TBOT_DATA_DIR": str(tmp_path)})
+    jp = tmp_path / "lab.jsonl"
+    good = {"key": "A_short|open|TSLA260918C00380000|20260908T1000",
+            "event": "open", "book": "A_short", "ts": NOW.isoformat(),
+            "occ": "TSLA260918C00380000", "entry": 3.0, "quantity": 1,
+            "fees": 0.04, "friction": 5.0}
+    lab = StrategyLab.build(cfg, journal_path=jp,
+                            registry=TrialRegistry(path=tmp_path / "t.json"),
+                            now=NOW)
+    lab.journal.append(good)
+    # A row whose `ts` cannot be parsed -- the shape a half-written line takes.
+    lab.journal.append({**good, "key": "A_short|open|X|2", "occ": "X",
+                        "ts": "not-a-timestamp"})
+
+    # `build` replays on its own, so reaching this line at all is the point:
+    # the bad row used to raise here, before the process was up.
+    revived = StrategyLab.build(cfg, journal_path=jp,
+                                registry=TrialRegistry(path=tmp_path / "t2.json"),
+                                now=NOW)
+    held = {p.occ_symbol for b in revived.books for p in b.portfolio.open_positions}
+    assert "TSLA260918C00380000" in held, \
+        "the good row before the bad one was lost too"
+
+    # And a second replay is a no-op, because every fill key has been seen.
+    assert revived.replay() == 0

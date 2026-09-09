@@ -177,3 +177,60 @@ def test_a_counter_that_raises_costs_the_cycle_nothing(snap):
     sel = r.fetch(t0)
     assert sel.ok, "the snapshot must still be returned"
     assert sel.below_bar, "and flagged, because nothing could be counted"
+
+
+def test_chain_health_measures_content_age_not_request_recency():
+    """A 200 response is not health.
+
+    `app.py` recorded `content_ts=now` for every successful chain attempt, so a
+    source returning HTTP 200 with hour-old content read as perfectly fresh.
+    Proof it was happening on the live service: both chain sources reported
+    staleness identical to the microsecond, which cannot come from two
+    independent publisher stamps.
+
+    This is the rule the repository wrote after two feeds served valid XML over
+    a year old, and the DEAD branch in `health.py` -- whose own comment is "HTTP
+    200 with old content is the failure mode that looks healthy" -- could never
+    fire for a chain source, because 900s of expected gap times a stale multiple
+    of 5 needs 4500s of content age and the age was always zero.
+    """
+    import ast
+    import pathlib
+
+    import tbot.app
+
+    src = pathlib.Path(tbot.app.__file__).read_text()
+    tree = ast.parse(src)
+    bad = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if getattr(node.func, "attr", None) != "record_success":
+            continue
+        for kw in node.keywords:
+            if kw.arg == "content_ts" and isinstance(kw.value, ast.Name) \
+                    and kw.value.id == "now":
+                bad.append(node.lineno)
+    assert not bad, (
+        f"record_success is stamped with the wall clock at app.py:{bad}; a "
+        f"source that answers is not a source whose content is fresh")
+
+
+def test_the_dead_branch_can_fire_once_the_age_is_honest():
+    """The check exists precisely for a source that answers with old content."""
+    import datetime as dt
+
+    from tbot.ops.health import SourceRegistry, Status
+
+    reg = SourceRegistry()
+    reg.register("cboe_delayed", critical=True, expected_gap_s=900)
+    now = dt.datetime.now(dt.UTC)
+    h = reg.get("cboe_delayed")
+
+    h.record_success(now, content_ts=now - dt.timedelta(seconds=30))
+    assert reg.statuses(now)["cboe_delayed"] is Status.HEALTHY
+
+    # Content far past the stale multiple, delivered by a cheerful 200.
+    h.record_success(now, content_ts=now - dt.timedelta(seconds=6000))
+    assert reg.statuses(now)["cboe_delayed"] is not Status.HEALTHY, (
+        "a 200 carrying content 100 minutes old still reads as healthy")

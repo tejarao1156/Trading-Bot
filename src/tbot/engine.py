@@ -315,46 +315,64 @@ class Engine:
         by_symbol = ({q.occ_symbol: q for q in snapshot.quotes}
                      if snapshot is not None else {})
         for pos in list(self.portfolio.open_positions):
-            quote = by_symbol.get(pos.occ_symbol)
-            decision = should_exit(
-                now=now,
-                entry_price=pos.avg_cost,
-                mark=marks.get(pos.occ_symbol),
-                opened_at=pos.opened_at or now,
-                expiry=quote.expiry if quote else _expiry_from_occ(pos.occ_symbol),
-                theta=quote.theta if quote else None,
-                rules=self.exit_rules,
-            )
-            if not decision.should_close:
-                continue
-            if quote is None:
-                # Nothing to price the exit against. Recorded rather than
-                # silently skipped: an unclosable position is a real problem.
-                self._log_exit(closed, pos, decision, "no quote to sell against")
-                continue
-            intent = OrderIntent(
-                legs=[Leg(quote=quote, side=Side.SELL)],
-                quantity=abs(pos.quantity),
-                limit_price=exit_limit(quote, decision.urgency),
-                submitted_at=now,
-                meta={"exit": True, "reason": str(decision.reason),
-                      "detail": decision.detail},
-            )
-            if self.dry_run:
-                self._log_exit(closed, pos, decision, "dry run")
-                continue
-            key = self._idempotency_key(intent, now, kind="exit")
+            # Per position, not per stage.
+            #
+            # This loop was unguarded, so one position whose quote is malformed
+            # -- a non-finite bid, an OCC the parser cannot read -- raised out
+            # of it and `tick` caught the whole thing as "exits: ValueError".
+            # Every *other* position then went unmanaged for that cycle,
+            # including ones sitting on a stop.
+            #
+            # The engine already states this for the cycle as a whole: a failing
+            # stage is recorded and the loop continues. It has to hold per
+            # position too, because the exit stage exists precisely for when
+            # things are going wrong.
             try:
-                order = self.broker.submit(intent, key)
-                order = self._cancel_remainder(order)
-                self._attempt_settled(key, order)
-                self.portfolio.apply_order(order)
-                self._record(order)
-                self._log_exit(closed, pos, decision,
-                               "closed" if order.fills else "did not fill; cancelled")
+                quote = by_symbol.get(pos.occ_symbol)
+                decision = should_exit(
+                    now=now,
+                    entry_price=pos.avg_cost,
+                    mark=marks.get(pos.occ_symbol),
+                    opened_at=pos.opened_at or now,
+                    expiry=quote.expiry if quote else _expiry_from_occ(pos.occ_symbol),
+                    theta=quote.theta if quote else None,
+                    rules=self.exit_rules,
+                )
+                if not decision.should_close:
+                    continue
+                if quote is None:
+                    # Nothing to price the exit against. Recorded rather than
+                    # silently skipped: an unclosable position is a real problem.
+                    self._log_exit(closed, pos, decision, "no quote to sell against")
+                    continue
+                intent = OrderIntent(
+                    legs=[Leg(quote=quote, side=Side.SELL)],
+                    quantity=abs(pos.quantity),
+                    limit_price=exit_limit(quote, decision.urgency),
+                    submitted_at=now,
+                    meta={"exit": True, "reason": str(decision.reason),
+                          "detail": decision.detail},
+                )
+                if self.dry_run:
+                    self._log_exit(closed, pos, decision, "dry run")
+                    continue
+                key = self._idempotency_key(intent, now, kind="exit")
+                try:
+                    order = self.broker.submit(intent, key)
+                    order = self._cancel_remainder(order)
+                    self._attempt_settled(key, order)
+                    self.portfolio.apply_order(order)
+                    self._record(order)
+                    self._log_exit(closed, pos, decision,
+                                   "closed" if order.fills else "did not fill; cancelled")
+                except Exception as exc:
+                    self._log_exit(closed, pos, decision,
+                                   f"submit failed: {type(exc).__name__}")
             except Exception as exc:
-                self._log_exit(closed, pos, decision,
-                               f"submit failed: {type(exc).__name__}")
+                log.exception("exit check failed for %s; other positions "
+                              "continue", pos.occ_symbol)
+                self._log_exit(closed, pos, None,
+                               f"exit check raised: {type(exc).__name__}: {exc}")
         return closed
 
     def _cancel_remainder(self, order: PlacedOrder,
@@ -415,7 +433,12 @@ class Engine:
 
     @staticmethod
     def _log_exit(sink: list[str], pos, decision, outcome: str) -> None:
-        sink.append(f"{pos.occ_symbol} {decision.describe()} [{outcome}]")
+        # `decision` is None when the exit check itself raised, which is the
+        # one case where there is no decision to describe. The position still
+        # has to appear in the record: a position that could not be evaluated
+        # is exactly the one an operator needs to see.
+        what = decision.describe() if decision is not None else "not evaluated"
+        sink.append(f"{pos.occ_symbol} {what} [{outcome}]")
 
     # ----------------------------------------------------------------- utils
     def _kill_switch(self, day, marks) -> tuple[bool, str]:

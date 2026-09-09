@@ -511,3 +511,42 @@ def test_the_idempotency_key_is_the_market_date_not_the_utc_one(ladder, snapshot
     morning = dt.datetime(2026, 9, 3, 10, 0, tzinfo=ET)
     evening = dt.datetime(2026, 9, 3, 21, 34, tzinfo=ET)   # 2026-09-04 in UTC
     assert eng._idempotency_key(intent, morning) == eng._idempotency_key(intent, evening)
+
+
+def test_one_unmanageable_position_does_not_abort_the_whole_exit_stage(
+        ladder, snapshot):
+    """`_run_exits` iterates every open position in one unguarded loop.
+
+    A single position whose quote is malformed -- a non-finite bid, an OCC the
+    parser cannot read -- raises out of the loop, and `tick` catches it as
+    "exits: ValueError". Every *other* position then goes unmanaged for that
+    cycle, including ones sitting on a stop.
+
+    The engine already states this principle for the cycle as a whole: a failing
+    stage is recorded and the loop continues. It has to hold per position too,
+    because the whole point of the exit stage is that it runs when things are
+    going wrong.
+    """
+    import datetime as dt
+
+    from tbot.broker.base import Fill
+    from tbot.market_calendar import ET
+    from tbot.risk.exits import ExitRules
+    from tbot.risk.portfolio import Portfolio
+
+    now = dt.datetime(2026, 9, 8, 15, 0, tzinfo=ET)
+    pf = Portfolio(starting_cash=5000.0)
+    for occ in ("TSLA260918C00380000", "NOT-AN-OCC-SYMBOL"):
+        pf.apply_fill(Fill(occ_symbol=occ, quantity=1, price=3.0, fees=0.04,
+                           filled_at=now - dt.timedelta(hours=4)),
+                      fill_key=f"k-{occ}")
+
+    eng = make_engine(ladder, snapshot, dry_run=True, portfolio=pf,
+                      exit_rules=ExitRules())
+    # No snapshot, so both fall back to parsing the expiry out of the symbol --
+    # and one of them cannot be parsed.
+    closed = eng._run_exits(now, marks={"TSLA260918C00380000": 1.0}, snapshot=None)
+
+    held = {p.occ_symbol for p in pf.open_positions}
+    assert "TSLA260918C00380000" in held or closed, (
+        "the good position was never even evaluated because the bad one raised")

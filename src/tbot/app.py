@@ -1578,7 +1578,22 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
                 # ladder at L2_DEFENSIVE, which cannot open a position.
                 continue
             if attempt.ok:
-                health.record_success(now, content_ts=now)
+                # The content's own age, not the moment we asked.
+                #
+                # This passed `content_ts=now`, so a source returning HTTP 200
+                # with hour-old content read as perfectly fresh -- which is the
+                # exact failure the standing rule was written for: "a 200
+                # response is not health; two feeds returned valid XML over a
+                # year old." Proof it was happening: both chain sources reported
+                # staleness identical to the microsecond, which is impossible
+                # from two independent publisher stamps.
+                #
+                # `attempt.age_s` is the snapshot's own age -- measured from the
+                # publisher's stamp where there is one, and from the source's
+                # declared delay where there is not. The assumed case is the
+                # conservative reading and is the right one to police on.
+                content = now - dt.timedelta(seconds=max(0.0, attempt.age_s))
+                health.record_success(now, content_ts=content)
             else:
                 health.record_failure(now, attempt.error)
         if selection.snapshot is not None:

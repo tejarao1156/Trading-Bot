@@ -742,32 +742,52 @@ class StrategyLab:
         how that stops being hypothetical.
         """
         applied = 0
+        skipped = 0
         for row in self.journal.rows:
-            book = self.book(row.get("book", ""))
-            if book is None:
-                continue
-            if row.get("event") == "open":
-                fill = Fill(occ_symbol=row["occ"], quantity=int(row["quantity"]),
-                            price=float(row["entry"]), fees=float(row["fees"]),
-                            filled_at=dt.datetime.fromisoformat(row["ts"]),
-                            spread_at_fill=row.get("spread"))
-                if book.portfolio.apply_fill(fill, fill_key=row["key"]):
-                    book.open_meta[row["occ"]] = dict(row)
-                    applied += 1
-            elif row.get("event") == "close":
-                # The closing leg's own fee, not zero and not the round
-                # trip's total: the entry fee was already charged by the open
-                # row above, and charging it twice is the same error with the
-                # sign flipped.
-                fill = Fill(occ_symbol=row["occ"], quantity=-int(row["quantity"]),
-                            price=float(row["exit"]),
-                            fees=float(row.get("exit_fees", 0.0)),
-                            filled_at=dt.datetime.fromisoformat(row["ts"]),
-                            spread_at_fill=row.get("spread"))
-                if book.portfolio.apply_fill(fill, fill_key=row["key"]):
-                    applied += 1
-                book.trades.append(_trade_from_row(row))
-                book.open_meta.pop(row["occ"], None)
+            # One bad row must not stop the lab starting.
+            #
+            # `replay` is called from `build()`, so a raise here dies before the
+            # process is up -- and under launchd's KeepAlive that is a
+            # crash-loop: die, restart, read the same row, die. The journal is
+            # append-only and written from a live loop, so a truncated line is
+            # exactly the artefact a crash produces, and it would then prevent
+            # recovery from it.
+            #
+            # Losing one row is a small, visible loss. Losing the history and
+            # the ability to start is not.
+            try:
+                book = self.book(row.get("book", ""))
+                if book is None:
+                    continue
+                if row.get("event") == "open":
+                    fill = Fill(occ_symbol=row["occ"], quantity=int(row["quantity"]),
+                                price=float(row["entry"]), fees=float(row["fees"]),
+                                filled_at=dt.datetime.fromisoformat(row["ts"]),
+                                spread_at_fill=row.get("spread"))
+                    if book.portfolio.apply_fill(fill, fill_key=row["key"]):
+                        book.open_meta[row["occ"]] = dict(row)
+                        applied += 1
+                elif row.get("event") == "close":
+                    # The closing leg's own fee, not zero and not the round
+                    # trip's total: the entry fee was already charged by the open
+                    # row above, and charging it twice is the same error with the
+                    # sign flipped.
+                    fill = Fill(occ_symbol=row["occ"], quantity=-int(row["quantity"]),
+                                price=float(row["exit"]),
+                                fees=float(row.get("exit_fees", 0.0)),
+                                filled_at=dt.datetime.fromisoformat(row["ts"]),
+                                spread_at_fill=row.get("spread"))
+                    if book.portfolio.apply_fill(fill, fill_key=row["key"]):
+                        applied += 1
+                    book.trades.append(_trade_from_row(row))
+                    book.open_meta.pop(row["occ"], None)
+            except Exception as exc:
+                skipped += 1
+                log.warning("lab journal row skipped (%s): %s",
+                            type(exc).__name__, str(row)[:120])
+        if skipped:
+            log.error("%d journal row(s) could not be replayed and were "
+                      "skipped; the leaderboard is short by that much", skipped)
         return applied
 
     # ------------------------------------------------------------------ cycle

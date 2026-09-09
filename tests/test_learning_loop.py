@@ -606,3 +606,36 @@ def test_a_recorded_belief_is_on_disk_before_anything_settles(tmp_path):
         "the belief did not survive the restart that interrupted its window"
     assert "d1" in revived._entry, \
         "the entry conditions went with it, so it can never be graded"
+
+
+def test_a_malformed_lessons_row_does_not_stop_the_bot_starting(tmp_path):
+    """`load` runs inside `build()`, so a raise here is a startup crash-loop.
+
+    The file is JSON-valid; one row inside it is not the shape `load` expects.
+    That defeats the `.bak` fallback entirely, because the fallback triggers on
+    an unreadable *file* and this file reads fine.
+
+    Its own docstring already states the principle -- "refusing to start because
+    the memory of the last run is damaged would be the durability layer causing
+    the outage it exists to prevent" -- and the per-row path did not honour it.
+    """
+    import json
+
+    from tbot.learning.loop import LearningLoop
+
+    path = tmp_path / "lessons.json"
+    path.write_text(json.dumps({
+        "resolved": [
+            {"decision_id": "good", "resolved_at": "2026-09-08T14:00:00+00:00",
+             "direction": "up", "event_class": "structural", "sources": ["chart"],
+             "lesson": "fine", "impaired": False, "carried_by": "chart",
+             "outcome": {"realised_pnl": 10.0, "friction": None, "fees": None,
+                         "holding_s": 60.0, "benchmark_move": 0.0}},
+            {"decision_id": "bad", "resolved_at": "not-a-timestamp"},
+        ],
+        "observations": [], "pending": [], "entry": {}, "attributed": {},
+    }))
+
+    loop = LearningLoop(path=path)
+    n = loop.load()                       # must not raise
+    assert n >= 1, "the good lesson was lost with the bad one"

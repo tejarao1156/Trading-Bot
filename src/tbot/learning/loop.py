@@ -423,19 +423,37 @@ class LearningLoop:
                 log.warning("lessons unreadable; recovered %s", self.backup_path.name)
         if payload is None:
             return 0
+        skipped = 0
         for row in payload.get("resolved", []):
-            o = row["outcome"]
-            self.reflections.resolved.append(Reflection(
-                decision_id=row["decision_id"],
-                resolved_at=dt.datetime.fromisoformat(row["resolved_at"]),
-                direction=row["direction"], event_class=row["event_class"],
-                sources=tuple(row["sources"]),
-                outcome=Outcome(**o), lesson=row["lesson"],
-                impaired=row.get("impaired", False),
-                # Older logs predate the field; they were all news-path trades,
-                # because that was the only path there was.
-                carried_by=row.get("carried_by", "news"),
-            ))
+            # Per row, because `load` runs inside `build()` and a raise here
+            # dies before the process is up -- a crash-loop under KeepAlive.
+            #
+            # The `.bak` fallback above does not help: it triggers on an
+            # unreadable *file*, and a file with one malformed row inside it
+            # reads perfectly. This method's own docstring already states the
+            # principle -- "refusing to start because the memory of the last run
+            # is damaged would be the durability layer causing the outage it
+            # exists to prevent" -- and the per-row path did not honour it.
+            try:
+                o = row["outcome"]
+                self.reflections.resolved.append(Reflection(
+                    decision_id=row["decision_id"],
+                    resolved_at=dt.datetime.fromisoformat(row["resolved_at"]),
+                    direction=row["direction"], event_class=row["event_class"],
+                    sources=tuple(row["sources"]),
+                    outcome=Outcome(**o), lesson=row["lesson"],
+                    impaired=row.get("impaired", False),
+                    # Older logs predate the field; they were all news-path
+                    # trades, because that was the only path there was.
+                    carried_by=row.get("carried_by", "news"),
+                ))
+            except Exception as exc:
+                skipped += 1
+                log.warning("lesson row skipped (%s): %s",
+                            type(exc).__name__, str(row)[:120])
+        if skipped:
+            log.error("%d lesson(s) could not be read and were skipped; the "
+                      "graded history is short by that much", skipped)
         for row in payload.get("observations", []):
             self.precedent.record(MoveObservation(
                 at=dt.datetime.fromisoformat(row["at"]),
