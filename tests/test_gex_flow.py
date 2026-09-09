@@ -312,3 +312,110 @@ def test_an_expiry_with_no_gamma_reports_no_walls_rather_than_zero():
     w = walls_for_expiry(_snap_with([]), _dt.date(2026, 9, 4))
     assert w.call_wall is None and w.put_wall is None
     assert w.upside_room is None
+
+
+# ------------------------------------ the flip is a clock reading, not a date
+def test_the_flip_counted_whole_calendar_days_and_ignored_the_session_clock(snapshot):
+    """Whole days cannot express an option decaying through a session.
+
+    Measured on the recorded 2026-09-03 book, holding every quote fixed and
+    moving only the observation instant: with continuous time to the 16:00 ET
+    expiration moment the flip sits at $343.77 at 09:45 ET, $344.04 at 12:00 and
+    $344.53 at 15:55 -- 76 cents of drift inside one session, on a $372.81 spot.
+    Counting ``(expiry - asof).days`` reported one figure for the whole day, so
+    the regime read was six hours stale by the close. This is the standing rule
+    in CLAUDE.md 1: time to expiry is continuous, never whole days.
+    """
+    import dataclasses
+    import datetime as _dt
+
+    from tbot.compute.gex import read_gamma_regime
+    from tbot.compute.timeto import ET
+
+    morning = dataclasses.replace(
+        snapshot, snapshot_ts=_dt.datetime(2026, 9, 3, 9, 45, tzinfo=ET))
+    close = dataclasses.replace(
+        snapshot, snapshot_ts=_dt.datetime(2026, 9, 3, 15, 55, tzinfo=ET))
+
+    early = read_gamma_regime(morning, SNAP_ASOF).flip
+    late = read_gamma_regime(close, SNAP_ASOF).flip
+    assert early is not None and late is not None
+    assert late > early, "six hours of decay must move the flip"
+    assert late - early == pytest.approx(0.76, abs=0.05)
+
+
+# ------------------------------- the flip's uncertainty band must be published
+def test_a_determined_regime_publishes_the_band_it_was_determined_from():
+    """The band was computed on every read and only ever printed when UNKNOWN.
+
+    A reader told "positive gamma, flip at $350.00" cannot tell that figure from
+    one with a $2 modelling range behind it, and the range is the reason
+    ``flip_sensitivity`` exists. ``uncertainty`` had no caller at all.
+    """
+    from tbot.compute.gex import GammaRegime, RegimeRead
+
+    r = RegimeRead(GammaRegime.POSITIVE, spot=360.0, flip=350.0,
+                   flip_low=349.0, flip_high=351.0, net_gex=+7.2e8, coverage=0.8)
+    assert r.uncertainty == pytest.approx(2.0 / 360.0)
+    text = r.describe()
+    assert "349.00" in text and "351.00" in text, "the band must be published"
+    assert "0.6%" in text, "the band's width relative to spot must be published"
+
+
+# ----------------------------------------- unknown is not neutral, and not zero
+def test_an_expiry_with_no_call_volume_leans_unknown_rather_than_neutral():
+    """``put_call_volume`` is None with no calls traded, and None became "neutral".
+
+    Neutral is a measurement -- puts and calls traded in balance. No call volume
+    at all is the absence of one, and it is the opposite of balanced when puts
+    have traded: at the 09:30 open, before the first call prints, an expiry with
+    only put volume was reported to the dashboard as evenly balanced.
+    """
+    import datetime as _dt
+
+    from tbot.compute.contracts import ExpiryRow
+
+    row = ExpiryRow(
+        expiry=_dt.date(2026, 9, 18), dte=15, calls=40, puts=40,
+        call_oi=1000.0, put_oi=900.0, call_volume=0.0, put_volume=4200.0,
+        net_gex=0.0, atm_iv=0.45,
+    )
+    assert row.put_call_volume is None
+    assert row.lean == "unknown"
+
+
+def test_an_expiry_with_no_volume_at_all_leans_unknown():
+    import datetime as _dt
+
+    from tbot.compute.contracts import ExpiryRow
+
+    row = ExpiryRow(
+        expiry=_dt.date(2026, 9, 18), dte=15, calls=40, puts=40,
+        call_oi=1000.0, put_oi=900.0, call_volume=0.0, put_volume=0.0,
+        net_gex=0.0, atm_iv=None,
+    )
+    assert row.lean == "unknown"
+
+
+# ------------------------------------------ one wing must not move the ATM read
+def test_one_outlier_implied_vol_must_not_move_the_atm_reading():
+    """The forward table averaged; ``storage.history._atm_iv`` takes the median.
+
+    Two ATM readings on the same book by two rules is one too many, and the
+    written reason for the median -- "a single stale wing quote cannot move the
+    recorded value" -- applies identically here. On the live Cboe book the two
+    differ by at most 1.0% because that vendor's published volatilities are
+    well behaved; this test measures what happens when one is not.
+    """
+    import datetime as _dt
+
+    from tbot.compute.contracts import forward_table
+
+    expiry = _dt.date(2026, 9, 18)
+    ivs = [0.44, 0.45, 0.46, 0.47, 3.00]
+    quotes = [
+        _q(strike=strike, right="C", expiry=expiry, iv=iv)
+        for strike, iv in zip([350.0, 351.0, 352.0, 353.0, 354.0], ivs, strict=True)
+    ]
+    row = forward_table(_snap_with(quotes, spot=352.0), _dt.date(2026, 9, 4))[0]
+    assert row.atm_iv == pytest.approx(0.46), "the median, not the 0.964 mean"

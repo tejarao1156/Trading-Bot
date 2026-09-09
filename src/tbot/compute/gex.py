@@ -20,6 +20,7 @@ from enum import StrEnum
 from itertools import pairwise
 
 from tbot.compute.greeks import bs_gamma
+from tbot.compute.timeto import years_to_expiry
 from tbot.data.chain import ChainSnapshot, OptionQuote
 
 __all__ = [
@@ -138,6 +139,7 @@ def gamma_profile(
     points: int = 25,
     r: float = 0.04,
     min_dte_days: float = MIN_DTE_DAYS,
+    now: dt.datetime | None = None,
 ) -> list[tuple[float, float]]:
     """Net gamma exposure recomputed across a range of hypothetical spot levels.
 
@@ -152,17 +154,40 @@ def gamma_profile(
     decides how much of tomorrow's expiry is allowed to dominate. Use
     :func:`flip_sensitivity` to report the range rather than a false-precision
     single number.
+
+    ``now`` is the instant the profile is priced at, and supplying it is the
+    correct call. Time to expiry is then continuous to the 16:00 Eastern
+    expiration moment (CLAUDE.md 1), which is the only way the profile can
+    express an option decaying through a session. Measured on this same
+    2026-09-03 book with every quote held fixed and only the clock moved, the
+    flip runs $343.77 at 09:45 ET, $344.04 at 12:00 and $344.53 at 15:55 -- 76
+    cents of drift inside one session.
+
+    Omitting it falls back to whole calendar days, which reports one figure for
+    the whole session and is therefore up to six hours stale by the close. That
+    fallback exists only because ``web/api.py`` and ``storage/history.py`` still
+    call without a clock and one acceptance test pins the whole-day figure; it
+    is not a supported reading and it should go once those three are moved over.
+    :func:`read_gamma_regime` -- the read the trading loop actually consumes --
+    supplies the snapshot's own observation instant.
     """
     rows = [q for q in snap.usable_for_gex() if q.iv > 0]
     spot = snap.spot
+    # Time to expiry does not depend on the hypothetical spot, so it is solved
+    # once per contract rather than once per contract per grid point: 25 points
+    # over ~3,300 usable rows, times four floors in `flip_sensitivity`.
+    floor_years = min_dte_days / 365.0
+    priced = [
+        (q, max(years_to_expiry(now, q.expiry), floor_years) if now is not None
+            else max((q.expiry - asof).days, min_dte_days) / 365.0)
+        for q in rows
+    ]
     out: list[tuple[float, float]] = []
     for i in range(points):
         frac = -span + (2 * span) * i / (points - 1)
         s = spot * (1.0 + frac)
         total = 0.0
-        for q in rows:
-            days = max((q.expiry - asof).days, min_dte_days)
-            t = days / 365.0
+        for q, t in priced:
             g = bs_gamma(s, q.strike, t, q.iv, r)
             sign = 1.0 if q.right == "C" else -1.0
             total += sign * g * q.open_interest * 100.0 * s * s * 0.01
@@ -195,7 +220,9 @@ def flip_sensitivity(
     """Flip level under several near-expiry conventions.
 
     Reported alongside the headline flip so a reader sees the modelling
-    uncertainty instead of a number with false precision.
+    uncertainty instead of a number with false precision. ``kwargs`` reach
+    :func:`gamma_profile` unchanged, ``now`` among them, so the whole band is
+    priced on one clock.
     """
     return {
         floor: zero_gamma_level(gamma_profile(snap, asof, min_dte_days=floor, **kwargs))
@@ -283,8 +310,17 @@ class RegimeRead:
             return (f"gamma regime unknown: flip ${self.flip_low:.2f}-${self.flip_high:.2f} "
                     f"straddles spot ${self.spot:.2f}")
         side = "above" if self.regime is GammaRegime.POSITIVE else "below"
+        # The band goes out with every reading, not only when it straddles spot.
+        # It was computed on every read and printed on none of them, so a
+        # determined regime published a bare "flip at $350.00" and a reader had
+        # no way to tell a tight estimate from one with a $2 modelling range
+        # behind it -- which is the whole reason `flip_sensitivity` exists.
+        band = ""
+        if self.flip_low is not None and self.flip_high is not None:
+            band = (f" [${self.flip_low:.2f}-${self.flip_high:.2f}"
+                    f", {self.uncertainty or 0:.1%} of spot]")
         base = (f"{self.regime} gamma: spot ${self.spot:.2f} is {side} the flip "
-                f"at ${self.flip:.2f} ({abs(self.distance or 0):.1%} away), "
+                f"at ${self.flip:.2f}{band} ({abs(self.distance or 0):.1%} away), "
                 f"dealers {'dampen' if self.regime is GammaRegime.POSITIVE else 'amplify'} moves")
         if not self.agrees:
             base += (f" — but net GEX is ${self.net_gex / 1e6:+.0f}M, which says the "
@@ -301,10 +337,20 @@ def read_gamma_regime(
     modelling choice rather than a market fact. ``flip_sensitivity`` measures how
     much. When the resulting range straddles spot the regime is genuinely
     undetermined and ``UNKNOWN`` is returned.
+
+    This is the canonical flip: one level, one band, priced at the instant the
+    quotes were observed rather than at a whole-day granularity. ``web/api.py``
+    and ``storage/history.py`` each still run their own ``zero_gamma_level``
+    call, on a different grid and a whole-day clock, so three different flip
+    numbers exist for one book; both should read this instead.
     """
     s = spot if spot is not None else snap.spot
     g = compute_gex(snap, s)
-    levels = [v for v in flip_sensitivity(snap, asof).values() if v is not None]
+    # The snapshot's own timestamp, not the wall clock: the profile has to be
+    # priced at the instant the quotes were observed, or a delayed feed is
+    # decayed by however long it took to arrive.
+    levels = [v for v in flip_sensitivity(snap, asof, now=snap.snapshot_ts).values()
+              if v is not None]
     if not levels:
         return RegimeRead(GammaRegime.UNKNOWN, s, None, None, None, g.total, g.coverage)
     lo, hi = min(levels), max(levels)

@@ -12,6 +12,7 @@ about 1,000 rows and no one can watch that.
 from __future__ import annotations
 
 import datetime as dt
+import statistics as st
 from dataclasses import dataclass
 
 from tbot.compute.flow import is_unusual
@@ -82,10 +83,19 @@ class ExpiryRow:
 
     @property
     def lean(self) -> str:
-        """Which way this expiry's activity leans."""
+        """Which way this expiry's activity leans, or that nothing is known.
+
+        ``"unknown"`` rather than ``"neutral"`` with no call volume to divide
+        by. Neutral is a measurement -- puts and calls traded in balance --
+        and the absence of one is not it. Worse, the two readings pointed
+        opposite ways in the case that actually occurs: at the open, before the
+        first call of an expiry prints, an expiry carrying only put volume is as
+        put-leaning as a book gets, and it was published to the dashboard as
+        evenly balanced.
+        """
         ratio = self.put_call_volume
         if ratio is None:
-            return "neutral"
+            return "unknown"
         if ratio < 0.7:
             return "up"
         if ratio > 1.3:
@@ -151,6 +161,14 @@ def forward_table(snap: ChainSnapshot, asof: dt.date, *, max_dte: int = 65
 
     out: list[ExpiryRow] = []
     for expiry, quotes in sorted(by_expiry.items()):
+        # The median, matching `storage.history._atm_iv` and for its written
+        # reason: one stale or crossed wing must not move the recorded value.
+        # Two ATM readings of the same book by two different rules is one too
+        # many. On the live Cboe book the two agree closely -- the largest
+        # mean-median gap across every expiry on 2026-09-08 was 0.99%, at the
+        # 0-day expiry where the near-spot smile is steepest -- so this is
+        # robustness against the quote that has not arrived yet, not a
+        # correction of a number that is currently wrong.
         atm = [
             q.iv for q in quotes
             if q.iv > 0 and abs(q.strike - snap.spot) / snap.spot <= 0.03
@@ -166,6 +184,6 @@ def forward_table(snap: ChainSnapshot, asof: dt.date, *, max_dte: int = 65
             put_volume=sum(q.volume for q in quotes if q.right == "P"),
             net_gex=sum(contract_gex(q, snap.spot) for q in quotes
                         if q.gamma > 0 and q.open_interest > 0),
-            atm_iv=(sum(atm) / len(atm)) if atm else None,
+            atm_iv=st.median(atm) if atm else None,
         ))
     return out
