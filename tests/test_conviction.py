@@ -86,27 +86,34 @@ def test_agreement_can_never_exceed_certainty():
 
 # ------------------------------------------------------------------- conflict
 def test_conflicting_paths_are_discounted_not_averaged():
-    """If the chart says down while the news says up, something is unresolved.
+    """If the chart says up while the news says down, something is unresolved.
 
     A penalty rather than a veto: disagreement is not proof the stronger evidence
     is wrong, but it is genuinely less informative than one clean signal.
+
+    The fixture used to make the chart disagree with a FALLING + OVERSOLD
+    regime. The chart no longer originates a "down" view at all -- that leg
+    rested on the overlapping-window sample the bar study discards, while the
+    independent sample says oversold goes *up* 56% of the time, so the chart was
+    declaring a direction its own measurement contradicts. Conflict is now built
+    the only way it can still occur: news down against an up chart.
     """
-    c = combine_paths([news_path(0.80, "up"),
-                       chart_path(_regime(Momentum.FALLING, Extension.OVERSOLD,
-                                          rsi=18))])
+    c = combine_paths([news_path(0.80, "down"),
+                       chart_path(_regime(Momentum.RISING, Extension.OVERBOUGHT,
+                                          rsi=82))])
     assert c.agreement == "conflicted"
-    assert c.direction == "up", "the stronger path still sets the direction"
+    assert c.direction == "down", "the stronger path still sets the direction"
     assert c.score < 0.80
     assert "conflicting" in c.why
 
 
 def test_a_conflict_records_both_sides():
     """A decision must be readable back to the evidence that made it."""
-    c = combine_paths([news_path(0.80, "up"),
-                       chart_path(_regime(Momentum.FALLING, Extension.OVERSOLD,
-                                          rsi=18))])
+    c = combine_paths([news_path(0.80, "down"),
+                       chart_path(_regime(Momentum.RISING, Extension.OVERBOUGHT,
+                                          rsi=82))])
     assert {p.name for p in c.paths} == {"news", "chart"}
-    assert "down" in c.why
+    assert "up" in c.why, "the losing side must still be readable in the why"
 
 
 # --------------------------------------------------------------------- the cap
@@ -146,8 +153,10 @@ def test_the_carrying_path_is_always_recorded():
     """Without this the paths average into one number and a path that never works
     is indistinguishable from one that always does."""
     assert combine_paths([news_path(0.9, "up")]).carried_by == "news"
+    # Rising + overbought, because that is the one side the chart still
+    # originates: the oversold leg rested on the sample the bar study discards.
     assert combine_paths([
-        chart_path(_regime(Momentum.FALLING, Extension.OVERSOLD, rsi=12))
+        chart_path(_regime(Momentum.RISING, Extension.OVERBOUGHT, rsi=88))
     ]).carried_by == "chart"
     both = combine_paths([news_path(0.5, "up"),
                           chart_path(_regime(Momentum.RISING,
@@ -397,13 +406,17 @@ def test_a_conflicting_chart_was_priced_once_in_the_conviction_and_again_as_a_fa
     from tbot.compute.decision import score_contract
     from tbot.compute.regime import Extension, Momentum, Regime
 
+    # News down against an up chart. The sides used to be the other way round,
+    # with a FALLING + OVERSOLD chart supplying "down" -- a leg the chart no
+    # longer has, because it rested on the overlapping-window sample the bar
+    # study discards while the independent sample says oversold goes *up*.
     news = ConfidenceReading(
-        confidence=0.90, band="strong", action=Action.NORMAL, direction="up",
+        confidence=0.90, band="strong", action=Action.NORMAL, direction="down",
         timing="unscheduled", size_multiplier=1.0, meaning="", reasons=[],
         blockers=[], data=None, suggestion=None)
-    against = Regime(momentum=Momentum.FALLING, extension=Extension.OVERSOLD,
-                     rsi=18, macd_line=-0.5, macd_signal=-0.3,
-                     macd_histogram=-0.2, bars_used=300)
+    against = Regime(momentum=Momentum.RISING, extension=Extension.OVERBOUGHT,
+                     rsi=82, macd_line=0.5, macd_signal=0.3,
+                     macd_histogram=0.2, bars_used=300)
     s = score_contract(_row(), news, regime=against, data=_Data(), chart_cap=1.0)
 
     assert s.agreement == "conflicted"
