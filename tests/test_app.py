@@ -3,13 +3,14 @@
 No network: every source is mocked, so this runs anywhere.
 """
 import datetime as dt
+import threading
 import time
 
 import httpx
 import pytest
 import respx
 
-from tbot.app import _make_proposer, _print_status, build, main
+from tbot.app import Application, _make_proposer, _print_status, build, main
 from tbot.data.sources import CHAIN_SOURCES, NEWS_SOURCES
 from tbot.engine import CycleResult
 from tbot.market_calendar import ET
@@ -918,3 +919,140 @@ def test_a_failed_chart_read_leaves_the_previous_regime_standing(app):
         "a chart that could not be read is absent, never last cycle's"
     assert app.dashboard.intraday is None, \
         "the drive measures its move off this series; stale is worse than none"
+
+
+# ----------------------------------------------------- the opening drive (F23)
+def test_the_opening_drive_can_reach_an_order_the_risk_engine_allows(app, snapshot):
+    """F23 has produced no position on any session since it was built.
+
+    `~/.trading-bot/opening_drive.json` does not exist, and every order in the
+    ledger is `carried_by: news+chart`. That is consistent with two very
+    different stories -- the tape never cleared 0.30% inside the window, or the
+    path is unreachable -- and a strategy built, tested and never called is not
+    a feature. So this walks the whole call path from the proposer the entry
+    point actually builds, on the real Cboe chain fixture, at 09:47 Eastern,
+    and requires an intent the risk engine then allows.
+
+    Every gate on the way is real: the twelve-minute window off the calendar's
+    own open, the once-a-day log, the bar-age bound, the delta band, the
+    liquidity gate, the lab budget (half the desk's per-contract cap) and the
+    marketable limit from the repriced surface.
+    """
+    from tbot.compute.opening_drive import STRATEGY as OPENING_DRIVE
+    from tbot.data.bars import Bar, BarSeries
+    from tbot.market_calendar import session_for
+    from tbot.risk.rules import RuleContext, evaluate
+
+    day = dt.date(2026, 9, 3)                 # the day the chain fixture is from
+    session = session_for(day)
+    assert session is not None
+    at = dt.datetime(2026, 9, 3, 9, 47, tzinfo=ET)
+
+    # Bars stamped at their open, vendor convention. 400.00 at the official
+    # open, 402.00 newest: +0.50%, comfortably past the 0.30% threshold and
+    # two minutes old against the 13-minute bound.
+    bars = [Bar(ts=session.open + dt.timedelta(minutes=m), open=400.0,
+                high=402.0, low=400.0,
+                close=402.0 if m == 15 else 400.0, volume=500_000)
+            for m in (0, 5, 10, 15)]
+    app.dashboard.intraday = BarSeries("TSLA", "5m", bars)
+    app.dashboard.regime = None
+
+    propose = _make_proposer(app.config, app.dashboard,
+                             app.dashboard.opening_drive_log)
+    result = CycleResult(at=at, level=Level.L4_FULL, market_open=True)
+    intents = propose(snapshot, [], result)
+
+    drive = [i for i in intents
+             if (i.meta or {}).get("strategy") == OPENING_DRIVE]
+    assert drive, ("the drive produced no intent inside its own window; "
+                   f"the cycle said: {result.errors}")
+
+    intent = drive[0]
+    assert intent.quantity == 1
+    assert intent.limit_price * 100.0 <= (
+        min(app.config["capital"] * app.config["max_position_fraction"],
+            app.config["max_cost_per_contract"])
+        * app.config["opening_drive_max_cost_fraction"]), \
+        "a lab strategy cannot reach the desk's full size"
+
+    decision = evaluate(intent, RuleContext(
+        account=app.engine._account_state(at, {}), config=app.config,
+        now=at, asof=day))
+    assert decision.allowed, f"the risk engine refused the drive: {decision}"
+
+
+# ------------------------------------------------------- the entry point's flags
+def test_once_trades_the_live_account_with_no_flag_to_stop_it(tmp_path, monkeypatch):
+    """`tbot --once` ran a full cycle at whatever `dry_run` the config said.
+
+    The live bot reports `"dry_run": false` on /api/status, so an operator
+    typing `tbot --once` to see what the bot would do placed real orders
+    instead -- one cycle, unsupervised, straight into the market. There was no
+    flag in either direction: nothing to force a dry cycle, and nothing to say
+    a live one was intended.
+
+    The module's own header states the standard: "Safety defaults, all of which
+    must be turned off explicitly." A one-shot manual cycle is exactly where
+    that applies, so `--once` is dry unless `--live` is given, and `--dry-run`
+    forces it on any path.
+    """
+    monkeypatch.setenv("TBOT_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("TBOT_DRY_RUN", "false")
+
+    seen: list[bool] = []
+
+    def spy(self, now=None):
+        seen.append(self.engine.dry_run)
+        return CycleResult(at=dt.datetime(2026, 9, 3, 20, 0, tzinfo=ET),
+                           level=Level.L0_HALTED, market_open=False)
+
+    monkeypatch.setattr(Application, "run_once", spy)
+
+    assert main(["--once"]) == 0
+    assert seen == [True], \
+        "a single manual cycle places nothing unless the operator asks"
+
+    seen.clear()
+    assert main(["--once", "--live"]) == 0
+    assert seen == [False], "--live is the explicit opt-in, and it still works"
+
+    seen.clear()
+    with pytest.raises(SystemExit) as exit_code:
+        main(["--once", "--live", "--dry-run"])
+    assert exit_code.value.code != 0, \
+        "two flags that contradict each other are an error, not a coin toss"
+    assert seen == [], "and the contradiction is caught before a cycle runs"
+
+
+def test_only_the_serve_path_watches_the_loop_for_a_stall(tmp_path, monkeypatch):
+    """The watchdog observer thread was built inside `_serve` and nowhere else.
+
+    So `tbot` and `tbot --cycles N` -- the plain loop -- ran with no observer
+    and no supervisor at all. A stuck cycle raises nothing, which is the whole
+    reason `Watchdog` is a separate object with its own clock: "only something
+    outside the loop can notice that". And a loop that returns without being
+    asked is this repository's stated failure mode -- "a clean exit is a
+    failure" -- with nothing there to catch it.
+
+    Both now come from one place, so the plain loop and the served loop cannot
+    drift apart again.
+    """
+    monkeypatch.setenv("TBOT_DATA_DIR", str(tmp_path))
+    captured: dict = {}
+
+    def fake_run(self, *, max_cycles=None):
+        captured["supervisor"] = self.supervisor
+        captured["threads"] = {t.name for t in threading.enumerate()}
+        captured["max_cycles"] = max_cycles
+        self.engine.cycles = 1
+        return []
+
+    monkeypatch.setattr(Application, "run", fake_run)
+    assert main(["--cycles", "1"]) == 0
+
+    assert captured["supervisor"] is not None, \
+        "a loop that returns without being asked must be seen by something"
+    assert "tbot-watchdog" in captured["threads"], \
+        "a stalled cycle raises nothing; only an outside observer sees it"
+    assert captured["max_cycles"] == 1

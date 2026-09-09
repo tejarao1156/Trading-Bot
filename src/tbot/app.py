@@ -1772,12 +1772,20 @@ def main(argv: list[str] | None = None) -> int:
                         help="print the strategy lab leaderboard, then exit")
     parser.add_argument("--serve", action="store_true",
                         help="run the bot and serve the command centre")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="evaluate and record but place nothing, whatever "
+                             "the configuration says")
+    parser.add_argument("--live", action="store_true",
+                        help="let --once place orders if the configuration "
+                             "permits; every other path already follows it")
     parser.add_argument("--port", type=int, default=8787)
     parser.add_argument("--install-service", action="store_true",
                         help="start automatically at login and after a crash")
     parser.add_argument("--uninstall-service", action="store_true")
     parser.add_argument("--service-status", action="store_true")
     args = parser.parse_args(argv)
+    if args.dry_run and args.live:
+        parser.error("--dry-run and --live contradict each other; pick one")
 
     if args.install_service or args.uninstall_service or args.service_status:
         from tbot.ops import service
@@ -1806,6 +1814,32 @@ def main(argv: list[str] | None = None) -> int:
 
     app = build()
     try:
+        # `--once` is dry unless the operator says otherwise.
+        #
+        # It used to run at whatever `dry_run` the configuration held, and the
+        # live bot reports `"dry_run": false` on /api/status -- so an operator
+        # typing `tbot --once` to see what the bot would do placed real orders
+        # instead: one cycle, straight into the market, with no flag in either
+        # direction. This module's own header sets the standard ("safety
+        # defaults, all of which must be turned off explicitly"), and a manual
+        # one-shot is where it matters most.
+        #
+        # The looping paths are untouched: they are the service, and the
+        # configuration is where that decision belongs. `--dry-run` still
+        # forces them dry for an invocation.
+        force_dry = args.dry_run or (args.once and not args.live)
+        if force_dry and not app.engine.dry_run:
+            log.warning(
+                "dry run forced for this invocation (%s): the cycle evaluates "
+                "and records, and places nothing",
+                "--dry-run" if args.dry_run
+                else "--once places nothing unless --live is given")
+        if force_dry:
+            # Both, so the dashboard and `--status` cannot report a live desk
+            # while the engine is dry. Stale or wrong state must be visible.
+            app.engine.dry_run = True
+            app.config["dry_run"] = True
+
         if args.status:
             _print_status(app)
             return 0
@@ -1818,10 +1852,103 @@ def main(argv: list[str] | None = None) -> int:
         if args.serve:
             _serve(app, port=args.port, max_cycles=args.cycles)
             return 0
-        app.run(max_cycles=args.cycles)
+        _run_loop(app, max_cycles=args.cycles)
         return 0
     finally:
         app.close()
+
+
+WATCHDOG_CHECK_S = 30.0
+"""How often the observer asks whether the loop has stalled."""
+
+_WATCHDOG_POLL_S = 1.0
+"""How often that observer wakes to notice a shutdown.
+
+Split from the check interval so a stop is acted on in about a second rather
+than up to thirty. The thread is a daemon, but one that outlives the process's
+decision to end by half a minute is one that can still force a loop restart
+after the operator has asked to stop.
+"""
+
+
+def _watch(app: Application) -> threading.Thread:
+    """Observe the loop from outside it, which is the only place a stall shows.
+
+    A stuck cycle raises nothing -- a hung read with no timeout, a deadlock, a
+    library spinning on its own retry -- so no handler fires and the only
+    evidence is a heartbeat that stops advancing. Without this the process sits
+    there looking healthy and trading nothing.
+
+    This used to be defined inside ``_serve``, so it existed on exactly one of
+    the four ways the bot can be started. ``tbot`` and ``tbot --cycles N`` ran
+    with no observer at all.
+    """
+    def watch() -> None:
+        waited = 0.0
+        while not app._stop:
+            time.sleep(_WATCHDOG_POLL_S)
+            waited += _WATCHDOG_POLL_S
+            if waited < WATCHDOG_CHECK_S:
+                continue
+            waited = 0.0
+            if app.watchdog.expired():
+                log.error("loop stalled for %.0fs; forcing a restart",
+                          app.watchdog.idle_s)
+                app.watchdog.beat()      # so it fires once, not every check
+                app.request_stop_loop()
+
+    thread = threading.Thread(target=watch, daemon=True, name="tbot-watchdog")
+    thread.start()
+    return thread
+
+
+def _supervised(app: Application, *, max_cycles: int | None) -> Supervisor:
+    """The supervisor every looping path shares.
+
+    One construction, because the plain loop and the served loop had drifted:
+    only the served one was supervised or watched, and "a clean exit is a
+    failure" applies to both.
+    """
+    def on_restart(record: Restart) -> None:
+        # Restarting is only safe because the engine reconciles with the venue
+        # before its first decision. Clearing the flag forces that to happen
+        # again, so a crash between placing an order and recording it cannot
+        # become a second position. A duplicate costs money; being down does not.
+        app.engine.reconciled = False
+        app.restarts.append(record)
+        if app.dashboard is not None:
+            app.dashboard.restarts = app.restarts
+        log.warning("recovered: %s", record.describe())
+
+    def run() -> None:
+        # Counted across restarts rather than per call. `--cycles 5` means five
+        # cycles, and a restart in the middle used to hand the loop a fresh
+        # budget of five.
+        remaining = (None if max_cycles is None
+                     else max(0, max_cycles - app.engine.cycles))
+        app.run(max_cycles=remaining)
+        if max_cycles is not None and app.engine.cycles >= max_cycles:
+            # A finite run that reached its count is the outcome the operator
+            # asked for, so it is a stop rather than the silent return the
+            # supervisor exists to catch. Without this the supervisor read it
+            # as a clean exit and restarted the loop for ever.
+            app.request_stop()
+
+    supervisor = Supervisor(run=run, watchdog=app.watchdog,
+                            on_restart=on_restart)
+    app.supervisor = supervisor
+    prior = app.resume()
+    if prior:
+        log.info("resuming after a previous run: %d cycles, %d restarts",
+                 prior.get("cycles", 0), prior.get("restarts", 0))
+    return supervisor
+
+
+def _run_loop(app: Application, *, max_cycles: int | None) -> None:
+    """The plain trading loop: supervised and watched, with no dashboard."""
+    supervisor = _supervised(app, max_cycles=max_cycles)
+    _watch(app)
+    supervisor.supervise()
 
 
 def _serve(app: Application, *, port: int, max_cycles: int | None) -> None:
@@ -1835,48 +1962,16 @@ def _serve(app: Application, *, port: int, max_cycles: int | None) -> None:
 
     from tbot.web.api import create_app
 
-    def on_restart(record: Restart) -> None:
-        # Restarting is only safe because the engine reconciles with the venue
-        # before its first decision. Clearing the flag forces that to happen
-        # again, so a crash between placing an order and recording it cannot
-        # become a second position. A duplicate costs money; being down does not.
-        app.engine.reconciled = False
-        app.restarts.append(record)
-        if app.dashboard is not None:
-            app.dashboard.restarts = app.restarts
-        log.warning("recovered: %s", record.describe())
-
-    supervisor = Supervisor(
-        run=lambda: app.run(max_cycles=max_cycles),
-        watchdog=app.watchdog,
-        on_restart=on_restart,
-    )
-    app.supervisor = supervisor
     if app.dashboard is not None:
         app.dashboard.watchdog = app.watchdog
-    prior = app.resume()
-    if prior:
-        log.info("resuming after a previous run: %d cycles, %d restarts",
-                 prior.get("cycles", 0), prior.get("restarts", 0))
+    supervisor = _supervised(app, max_cycles=max_cycles)
 
     worker = threading.Thread(
         target=supervisor.supervise, daemon=True, name="tbot-loop",
     )
     worker.start()
+    _watch(app)
 
-    # The watchdog observes from outside the loop, which is the only place a
-    # stall is visible. A stuck cycle raises nothing, so without this the
-    # process would sit there looking healthy and trading nothing.
-    def watch() -> None:
-        while not app._stop:
-            time.sleep(30.0)
-            if app.watchdog.expired():
-                log.error("loop stalled for %.0fs; forcing a restart",
-                          app.watchdog.idle_s)
-                app.watchdog.beat()          # so it fires once, not every 30s
-                app.request_stop_loop()
-
-    threading.Thread(target=watch, daemon=True, name="tbot-watchdog").start()
     host = str(app.config.get("bind_host", "127.0.0.1"))
     log.info("command centre on http://%s:%d", host, port)
     uvicorn.run(create_app(app.dashboard), host=host, port=port,
