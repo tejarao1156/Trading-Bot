@@ -797,3 +797,124 @@ def test_the_drive_reads_no_series_rather_than_a_stale_one(app):
 
     assert DashboardState().intraday is None, \
         "absent, not an empty series that reads as 'no move'"
+
+
+# ------------------------------------------------- a skip is not a failure
+@respx.mock
+def test_a_source_we_chose_not_to_call_is_recorded_as_a_failure(app):
+    """`yahoo_chain` is switched off, and every cycle recorded it as failing.
+
+    Measured on the live bot at 2026-09-09 00:29 ET: `yahoo_chain` showed
+    `status: dead, consecutive_failures: 21, detail: "no data"` for a source
+    that had never been asked anything -- `_yahoo` returns `None` without a
+    request whenever the operator has not accepted Yahoo's terms. The router
+    recorded that as "no data" and `get_chain` turned it into a failure.
+
+    Three failures make a source DEAD, a dead source is impaired, and the
+    ladder's own rule is that any impaired source caps the system at
+    L3_REDUCED -- half size, and a 0.75 confidence ceiling that is exactly the
+    live act threshold. Every one of the three orders in the ledger is stamped
+    `capability_level: L3`.
+
+    `_register_sources` already fixed the *critical* half of this ("a source we
+    chose not to use is not evidence that the system is degraded"); this is the
+    same sentence applied to the health record itself. Nothing was asked, so
+    there is nothing to report.
+    """
+    from tbot.ops.health import Status
+
+    cboe = next(s for s in CHAIN_SOURCES if s.name == "cboe_delayed")
+    # 404 rather than 503: a 4xx breaks out of the retry loop at once, so the
+    # test does not pay for two jittered backoffs to prove a point about health.
+    respx.get(cboe.url).mock(return_value=httpx.Response(404))
+
+    now = dt.datetime(2026, 9, 3, 14, 0, tzinfo=dt.UTC)
+    assert not next(s for s in CHAIN_SOURCES if s.name == "yahoo_chain").enabled
+    for _ in range(3):
+        app.engine.fetch_chain(now)
+
+    yahoo = app.registry.sources["yahoo_chain"]
+    assert yahoo.consecutive_failures == 0, \
+        "a source that was never asked cannot have failed"
+    assert yahoo.status(now) is not Status.DEAD
+    attempt = next(a for a in app.dashboard.chain_router.last.attempts
+                   if a.name == "yahoo_chain")
+    assert attempt.skipped, "not asked, and the record has to say which"
+
+
+@respx.mock
+def test_an_open_breaker_is_recorded_as_a_source_failure(app):
+    """The breaker exists to stop calling a host; the skip then counted against it.
+
+    `Fetcher.get` records a failure when the breaker is open, and `get_chain`
+    records a second one for the same non-call, so a host in cooldown collects
+    two failures a cycle for requests nobody made. That is the mechanism that
+    already cost this bot its trading: a dead source pins the ladder at
+    L2_DEFENSIVE for the critical Cboe chain, and `L2.may_open` is False -- so
+    a breaker that opened for one bad minute would keep the bot out of the
+    market for the fifteen-minute cooldown and beyond, because the failure
+    count it accrues while skipped is what keeps it dead.
+
+    Asking the breaker before the fetcher does keeps the skip out of the health
+    record entirely: no request, no verdict.
+    """
+    from urllib.parse import urlsplit
+
+    cboe = next(s for s in CHAIN_SOURCES if s.name == "cboe_delayed")
+    host = urlsplit(cboe.url).netloc
+    now = dt.datetime(2026, 9, 3, 14, 0, tzinfo=dt.UTC)
+    for _ in range(app.fetcher.breaker.threshold):
+        app.fetcher.breaker.record_failure(host, now)
+    assert app.fetcher.breaker.is_open(host, now)
+
+    health = app.registry.sources["cboe_delayed"]
+    health.consecutive_failures = 0
+    app.engine.fetch_chain(now)
+
+    assert not respx.calls, "the breaker is open; nothing may be asked"
+    assert health.consecutive_failures == 0, (
+        "a host in cooldown was never called, so it neither answered nor "
+        "failed; counting the skip is what keeps it dead")
+    attempt = next(a for a in app.dashboard.chain_router.last.attempts
+                   if a.name == "cboe_delayed")
+    assert attempt.skipped
+
+
+# ------------------------------------------------------------- the chart read
+@respx.mock
+def test_a_failed_chart_read_leaves_the_previous_regime_standing(app):
+    """The read is guarded, and the guard kept the last good answer.
+
+    `run_once` reads the chart before the cycle because the proposer decides on
+    `state.regime`. When the read raises, the previous cycle's regime stays in
+    place and the proposer treats it as this cycle's, so a vendor outage does
+    not read as an outage -- it reads as a market that has stopped moving.
+    Measured live: this vendor returned 400 for a single cycle at 04:19 and 200
+    again minutes later.
+
+    `get_regime` already gets this right on its own paths, setting `intraday`
+    to None when the bars are absent or past the staleness bound, "because the
+    conviction model treats an absent chart as no evidence and a stale one as
+    evidence". An exception has to land in the same place.
+    """
+    for spec in NEWS_SOURCES:
+        if spec.enabled:
+            respx.get(spec.url).mock(return_value=httpx.Response(200, content=RSS))
+    for spec in CHAIN_SOURCES:
+        if spec.enabled:
+            respx.get(spec.url).mock(return_value=httpx.Response(404))
+
+    sentinel = object()
+    app.dashboard.regime = sentinel
+    app.dashboard.intraday = sentinel
+
+    def boom():
+        raise RuntimeError("chart vendor returned 400")
+
+    app.dashboard.regime_reader = boom
+    app.run_once(dt.datetime(2026, 9, 3, 20, 0, tzinfo=dt.UTC))
+
+    assert app.dashboard.regime is None, \
+        "a chart that could not be read is absent, never last cycle's"
+    assert app.dashboard.intraday is None, \
+        "the drive measures its move off this series; stale is worse than none"

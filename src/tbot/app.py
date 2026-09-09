@@ -21,6 +21,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from tbot.agents.panel import AgentPanel
 from tbot.broker.base import Broker
@@ -50,7 +51,7 @@ from tbot.data.bars import (
     yahoo_allowed,
 )
 from tbot.data.chain import ChainSnapshot
-from tbot.data.chain_router import ChainRouter
+from tbot.data.chain_router import ChainRouter, SourceNotDue
 from tbot.data.fetch import Fetcher
 from tbot.data.nasdaq_chain import NasdaqChainClient
 from tbot.data.news import NewsCluster, NewsItem
@@ -208,7 +209,23 @@ class Application:
             try:
                 self.dashboard.regime = self.dashboard.regime_reader()
             except Exception:
-                log.exception("chart read failed; the cycle continues without it")
+                # Cleared, not left standing. The guard used to keep the
+                # previous cycle's answer, so a vendor outage did not read as
+                # an outage -- it read as a market that had stopped moving, and
+                # the proposer decided on it as this cycle's chart. Measured
+                # live: this vendor returned 400 for a single cycle at 04:19
+                # and 200 again minutes later.
+                #
+                # `get_regime` already does exactly this on its own paths, and
+                # for the reason stated there: the conviction model treats an
+                # absent chart as no evidence and a stale one as evidence, so a
+                # confident number computed from old bars is worse than none.
+                # `intraday` goes with it because the Opening Drive measures its
+                # move off that series.
+                self.dashboard.regime = None
+                self.dashboard.intraday = None
+                log.exception("chart read failed; the chart and the intraday "
+                              "series read as absent for this cycle")
 
         # The underlying's own quote, including the extended session. Context
         # only -- nothing decides on it, and it is never priced against, because
@@ -1307,10 +1324,17 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
     _register_sources(registry)
     fetcher = Fetcher(registry=registry)
     for spec in NEWS_SOURCES + CHAIN_SOURCES:
-        from urllib.parse import urlsplit
         fetcher.set_rate_limit(urlsplit(spec.url).netloc, spec.min_interval_s)
 
-    enabled_chain = [s for s in CHAIN_SOURCES if s.enabled and s.name != "yahoo_chain"]
+    # The router entry below is named ``cboe_delayed`` and ``get_chain`` writes
+    # every outcome from it into *that* source's health record, so this list
+    # must hold that source and nothing else. It used to be every enabled chain
+    # spec except Yahoo, which meant a Cboe outage sent the Nasdaq spec through
+    # ``fetch_chain`` -- a parser that function cannot drive, so a warning and a
+    # None every cycle -- and then recorded the miss against Cboe. Nasdaq has
+    # its own router entry and its own client, which is where it belongs.
+    enabled_chain = [s for s in CHAIN_SOURCES
+                     if s.enabled and s.name == "cboe_delayed"]
     yahoo = YahooChainClient()
     nasdaq = NasdaqChainClient()
     yahoo_enabled = any(s.name == "yahoo_chain" and s.enabled for s in CHAIN_SOURCES)
@@ -1462,14 +1486,60 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
         return marks
 
     def _cboe(now: dt.datetime) -> ChainSnapshot | None:
+        """Cboe, unless its breaker is open, in which case nothing is asked.
+
+        The breaker check happens **here**, before ``fetch_chain``, because a
+        skipped host must not acquire a failure history for requests nobody
+        made. It was acquiring two a cycle: ``Fetcher.get`` records one when it
+        finds the breaker open, and the router's "no data" attempt made
+        ``get_chain`` record a second.
+
+        That is not bookkeeping. Cboe is the critical chain source, three
+        failures make a source DEAD, and a dead critical source pins the ladder
+        at L2_DEFENSIVE whose ``may_open`` is False. So a breaker that opened
+        for one bad minute kept the bot out of the market for the whole
+        fifteen-minute cooldown and past it, because the count it accrued while
+        being skipped is what kept it dead. The breaker exists to protect the
+        cycle budget from a bad host, not to take the bot off the desk.
+
+        ``SourceNotDue`` is the router's existing word for "nothing was asked,
+        so this is not a verdict on the source" -- the same signal the crawl
+        delay already raises.
+        """
+        asked, why = False, []
         for spec in enabled_chain:
+            host = urlsplit(spec.url).netloc
+            if fetcher.breaker.is_open(host, now):
+                why.append(f"{host}: breaker open")
+                continue
+            asked = True
             snap = fetch_chain(fetcher, spec, now=now)
             if snap is not None:
                 return snap
+        if not asked:
+            raise SourceNotDue("; ".join(why) or "no Cboe chain source enabled")
         return None
 
     def _yahoo(now: dt.datetime) -> ChainSnapshot | None:
-        return yahoo.fetch(config["symbol"], now=now) if yahoo_enabled else None
+        """Yahoo's chain, when the operator has accepted its terms risk.
+
+        Switched off, this raises rather than returning ``None``. Returning
+        ``None`` made the router record "no data", and ``get_chain`` turned that
+        into a health failure for a source that was never asked anything.
+        Measured on the live bot at 2026-09-09 00:29 ET: ``yahoo_chain`` read
+        ``dead`` on 21 consecutive "failures" with the detail ``no data``, and
+        because any impaired source caps the ladder at L3_REDUCED, the bot ran
+        the whole project at half size under a 0.75 confidence ceiling -- every
+        order in the ledger is stamped ``capability_level: L3``.
+
+        ``_register_sources`` already made this point for the *critical* flag:
+        "a source we chose not to use is not evidence that the system is
+        degraded". The health record has to say the same thing.
+        """
+        if not yahoo_enabled:
+            raise SourceNotDue("switched off: Yahoo's robots.txt is a blanket "
+                               "disallow, so it is never asked")
+        return yahoo.fetch(config["symbol"], now=now)
 
     def _nasdaq(now: dt.datetime) -> ChainSnapshot | None:
         """A third, independent chain. Greeks solved locally, not vendor-supplied.
