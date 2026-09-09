@@ -615,3 +615,183 @@ def test_a_truncated_cycle_silently_drops_what_it_never_reached(ladder, snapshot
     assert r.rejections.count("TRUNCATED") == 3, (
         "every intent the deadline stopped the cycle reaching must leave a "
         "rejection behind; app._record_refusals writes one row per failure")
+
+
+# ------------------------------------------------- the operator's day limits
+def _priced(occ: str, *, bid: float, ask: float) -> OrderIntent:
+    """One affordable, liquid, in-band single leg at a given price."""
+    q = quote(occ_symbol=occ, bid=bid, ask=ask, last=(bid + ask) / 2)
+    return OrderIntent(
+        legs=[Leg(quote=q, side=Side.BUY)], quantity=1, limit_price=ask,
+        submitted_at=OPEN, profit_target=q.round_trip_friction() * 10,
+        quote_age_s=60.0, underlying_age_s=5.0,
+    )
+
+
+def _close_everything(pf, at):
+    """Sell every open position back at its cost, the way an exit does."""
+    for pos in list(pf.open_positions):
+        pf.apply_fill(
+            Fill(occ_symbol=pos.occ_symbol, quantity=-pos.quantity,
+                 price=pos.avg_cost, fees=0.05, filled_at=at),
+            fill_key=f"close-{pos.occ_symbol}-{at.isoformat()}")
+
+
+def test_the_daily_budget_counts_todays_spend_not_open_exposure(ladder, snapshot):
+    """Regression, measured on the live book for 2026-09-08.
+
+    Three positions were opened at 10:26:59 at $3.45, $3.45 and $6.15 -- $1,305
+    of premium against a $1,600 ``daily_trading_budget`` -- and all three were
+    closed by 12:27:58 on the two-hour time exit. `/api/account` then reported
+    cash $5,539.73 and equity $5,539.73, so ``equity - cash`` was $0.
+
+    R16 reads ``spent_today`` and nothing supplied it, so it fell back to that
+    $0 of open exposure: the whole day's budget was handed back the moment the
+    positions closed, and the loop could spend it again, and again, inside one
+    session. The budget is money *spent* today; closing a position does not
+    unspend it.
+    """
+    pf = Portfolio(starting_cash=5000.0)
+    eng = make_engine(
+        ladder, snapshot, dry_run=False, portfolio=pf,
+        propose=lambda snap, clusters, result: [
+            _priced(f"TSLA260918C0038{i:04d}", bid=4.30, ask=4.40)
+            for i in range(3)
+        ])
+    first = eng.tick(OPEN)
+    spent = sum(f.price * 100.0 * f.quantity
+                for o in first.orders for f in o.fills)
+    budget = eng.config["daily_trading_budget"]
+    assert spent > budget / 2, f"the day has to reach the budget: ${spent:.0f}"
+
+    # The exits the live session took at 12:28. Exposure is now zero again.
+    _close_everything(pf, OPEN)
+    assert pf.equity({}) == pytest.approx(pf.cash)
+
+    r = eng.tick(OPEN + dt.timedelta(minutes=1))
+    entries = [o for o in r.orders if not (o.intent.meta or {}).get("exit")]
+    assert not entries, (
+        f"${spent:.0f} of a ${budget:.0f} budget was already spent today")
+    assert "R16" in r.rejections
+
+
+def test_a_closed_position_does_not_give_back_the_days_budget(ladder, snapshot):
+    """The same defect stated as one number, without a whole cycle around it.
+
+    ``spent_today`` must not fall when a position is closed, and it must be
+    supplied at all: while it is ``None`` R16 measures mark-to-market exposure
+    under the name of the day's spend.
+    """
+    pf = Portfolio(starting_cash=5000.0)
+    eng = make_engine(ladder, snapshot, dry_run=False, portfolio=pf,
+                      propose=lambda snap, clusters, result: [
+                          _priced("TSLA260918C00380000", bid=4.30, ask=4.40)])
+    eng.tick(OPEN)
+    opened = eng._account_state(OPEN, {}).spent_today
+    assert opened == pytest.approx(440.0), "the entry debit, in dollars"
+
+    _close_everything(pf, OPEN)
+    assert eng._account_state(OPEN, {}).spent_today == pytest.approx(opened), (
+        "closing a position does not unspend the money it cost")
+
+
+def test_an_empty_day_has_spent_nothing_and_an_inherited_one_is_unknown(
+        ladder, snapshot):
+    """Unknown is not zero, and zero is not unknown.
+
+    A process that has been running all day and has bought nothing *knows* the
+    day's spend is zero. A process that started at noon and found positions
+    already opened today in the replayed book does not: that money was spent by
+    a process that is gone. Reporting zero there would hand back a whole budget
+    nobody measured, so it is ``None``, and R16 keeps enforcing exposure and
+    says that is what it measured.
+    """
+    fresh = make_engine(ladder, snapshot, portfolio=Portfolio(starting_cash=5000.0))
+    assert fresh._account_state(OPEN, {}).spent_today == 0.0
+
+    replayed = Portfolio(starting_cash=5000.0)
+    replayed.apply_fill(
+        Fill(occ_symbol="TSLA260918C00380000", quantity=1, price=4.40,
+             fees=0.05, filled_at=OPEN - dt.timedelta(hours=1)),
+        fill_key="from-the-ledger")
+    restarted = make_engine(ladder, snapshot, portfolio=replayed)
+    assert restarted._account_state(OPEN, {}).spent_today is None
+
+    # Yesterday's position says nothing about today.
+    old = Portfolio(starting_cash=5000.0)
+    old.apply_fill(
+        Fill(occ_symbol="TSLA260918C00380000", quantity=1, price=4.40,
+             fees=0.05, filled_at=OPEN - dt.timedelta(days=7)),
+        fill_key="last-week")
+    assert make_engine(ladder, snapshot,
+                       portfolio=old)._account_state(OPEN, {}).spent_today == 0.0
+
+
+def test_a_second_entry_in_the_same_contract_counts_as_a_second_trade(
+        ladder, snapshot):
+    """``trades_today`` counted positions, and positions are keyed by symbol.
+
+    This bot trades one underlying and the affordable, liquid, in-band universe
+    is a handful of contracts, so re-entering a contract the same session is
+    ordinary rather than exotic -- the live exits close on a two-hour timer and
+    hand the proposer back the same shortlist. Counted by symbol, ten round
+    trips in one contract are one trade, and ``max_trades_per_day`` cannot bind.
+
+    The second entry is proposed at a moved price, which is what makes it a
+    second *decision*: the idempotency key carries the limit, so re-proposing
+    the same contract at the same limit is the duplicate it exists to refuse.
+    """
+    pf = Portfolio(starting_cash=5000.0)
+    prices = iter([(4.30, 4.40), (4.50, 4.60)])
+
+    def same_contract(snap, clusters, result):
+        bid, ask = next(prices)
+        return [_priced("TSLA260918C00380000", bid=bid, ask=ask)]
+
+    eng = make_engine(ladder, snapshot, dry_run=False, portfolio=pf,
+                      propose=same_contract)
+    eng.tick(OPEN)
+    assert eng.trades_today(OPEN) == 1
+    _close_everything(pf, OPEN)
+
+    # The same contract again, a cycle later: a second trade by any reading.
+    later = OPEN + dt.timedelta(minutes=1)
+    r = eng.tick(later)
+    assert [o for o in r.orders if not (o.intent.meta or {}).get("exit")], (
+        "the second entry has to reach the market for the count to matter")
+    assert len(pf.positions) == 1, "one symbol, so the book holds one position"
+    assert eng.trades_today(later) == 2
+
+
+def test_buying_power_and_maintenance_excess_are_not_the_same_number(
+        ladder, snapshot):
+    """R14 asks two questions and was handed one answer twice.
+
+    Both fields were ``max(portfolio.cash, 0.0)``, so the maintenance check
+    could not fire unless the buying-power check already had. They coincide for
+    a fully paid long-premium book -- a long option has no loan value, so the
+    maintenance requirement is 100% of its market value and the excess reduces
+    to cash -- but they are not the same fact, and the clamp is where the
+    duplication did harm: an account already in deficit reported zero spare
+    rather than a deficit.
+    """
+    pf = Portfolio(starting_cash=5000.0)
+    pf.apply_fill(Fill(occ_symbol="TSLA260918C00380000", quantity=1, price=4.40,
+                       fees=0.05, filled_at=OPEN), fill_key="held")
+    eng = make_engine(ladder, snapshot, portfolio=pf)
+    acct = eng._account_state(OPEN, {"TSLA260918C00380000": 6.00})
+    assert acct.buying_power == pytest.approx(pf.cash)
+    assert acct.maintenance_excess == pytest.approx(pf.cash), (
+        "equity minus a 100% requirement on the long option is cash")
+
+    # A book carrying a debit: the two now say different things.
+    broke = Portfolio(starting_cash=100.0)
+    broke.apply_fill(Fill(occ_symbol="TSLA260918C00380000", quantity=1,
+                          price=4.40, fees=0.05, filled_at=OPEN),
+                     fill_key="on-credit")
+    assert broke.cash < 0
+    deficit = make_engine(ladder, snapshot,
+                          portfolio=broke)._account_state(OPEN, {})
+    assert deficit.buying_power == 0.0, "no power is not negative power"
+    assert deficit.maintenance_excess < 0, (
+        "a deficit reported as zero is a deficit nobody can see")
