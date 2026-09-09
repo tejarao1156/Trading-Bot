@@ -5,14 +5,18 @@ every position was held to expiry, and since the affordable universe is entirely
 out of the money, expiry means zero.
 """
 import datetime as dt
+import inspect
 
 import pytest
 
+from tbot.config import load_config
 from tbot.market_calendar import ET, session_for
+from tbot.risk import exits
 from tbot.risk.exits import (
     SESSION_HOURS,
     ExitReason,
     ExitRules,
+    exit_limit,
     should_exit,
     trading_hours_between,
 )
@@ -21,12 +25,49 @@ from tbot.risk.exits import (
 NOW = dt.datetime(2026, 9, 4, 11, 0, tzinfo=ET)
 EXPIRY = dt.date(2026, 9, 18)
 
+# The capture the cost measurements below are taken from.
+SNAP_ASOF = dt.date(2026, 9, 3)
+
 
 def decide(**kw):
     base = dict(now=NOW, entry_price=1.20, mark=1.20, opened_at=NOW,
                 expiry=EXPIRY, theta=None)
     base.update(kw)
     return should_exit(**base)
+
+
+def _tradable_under_the_cap(snapshot):
+    """Every hard constraint applied before anything is measured on it.
+
+    Rank only what you can buy: a cost or reachability figure taken over
+    contracts the risk engine would reject describes a universe this bot never
+    trades. These are R3-R5 and R11 plus the operator's $150 per-contract cap.
+    """
+    cfg = load_config(env={})
+    return [
+        q for q in snapshot.quotes
+        if q.mid is not None and q.is_standard and q.mid >= cfg["min_premium"]
+        and q.spread_fraction is not None
+        and q.spread_fraction <= cfg["max_spread_fraction"]
+        and q.open_interest >= cfg["min_open_interest"]
+        and cfg["single_leg_delta_min"] <= abs(q.delta) <= cfg["single_leg_delta_max"]
+        and 0 <= q.dte(SNAP_ASOF) <= cfg["max_dte"]
+        and q.mid * 100 <= 150
+    ]
+
+
+def _round_trip_cost(q) -> float:
+    """One full spread plus the fees a round trip actually pays, in dollars.
+
+    The SEC fee is levied on the sell side only and is $20.60 per million of
+    proceeds, which on a $150 contract is $0.003 -- below a tenth of a cent, so
+    it is left out rather than carried as false precision.
+    """
+    cfg = load_config(env={})
+    fees = (cfg["fee_occ_per_contract"] * 2 + cfg["fee_orf_per_contract"] * 2
+            + cfg["fee_taf_per_contract_sell"]
+            + cfg["commission_per_contract"] * 2)
+    return q.round_trip_friction() + fees
 
 
 # ------------------------------------------------------------------ the basics
@@ -44,18 +85,23 @@ def test_the_stop_closes_the_position():
     assert decide(mark=0.60).reason is ExitReason.STOP        # -50%
 
 
-def test_target_and_stop_are_symmetric_so_a_coin_flip_breaks_even():
+def test_target_and_stop_are_symmetric():
     """The geometry that was inverted.
 
     Measured on the live chain: target = 10x friction against a stop of half the
     premium gave a break-even win rate of 64% to 87%, median 76%, because the
     $150 cap forces contracts whose friction is $1-$5 while their premium is
     $70-$150. A rule calibrated for $15-46 friction inverts on this population.
+
+    What the symmetry buys is measured in
+    ``test_the_fair_coin_break_even_ignored_the_round_trip``, which replaces the
+    assertion that used to live here. That one computed
+    ``stop / (stop + target)`` from the fractions alone, got 0.50, and called it
+    a fair coin -- an arithmetic identity for any symmetric pair, true in a
+    world with no spread and no fees and in no other.
     """
     r = ExitRules()
     assert r.target_fraction == r.stop_fraction
-    break_even = r.stop_fraction / (r.stop_fraction + r.target_fraction)
-    assert break_even == 0.50
 
 
 # ------------------------------------------------------------------- the clock
@@ -82,9 +128,17 @@ def test_the_hard_time_limit_closes_a_position_that_is_going_nowhere():
 
     The stamps used to be 08:00 to 11:00, which is three hours on a wall clock
     and 1.5 in a session that does not open until 09:30.
+
+    ``theta`` is supplied rather than left None. It used to be left None, and
+    that reached the clock only because an absent theta was charged as no decay
+    at all -- so the test for the hard clock was passing on the strength of the
+    bug in the guard above it. -$0.20 on a $1.20 premium is 16.7% a day, the
+    measured 15-30 DTE median, which over three hours spends 7.7% of a 20%
+    budget and leaves the clock to do the closing.
     """
     d = decide(now=dt.datetime(2026, 9, 4, 13, 0, tzinfo=ET),
-               opened_at=dt.datetime(2026, 9, 4, 10, 0, tzinfo=ET))
+               opened_at=dt.datetime(2026, 9, 4, 10, 0, tzinfo=ET),
+               theta=-0.20)
     assert d.reason is ExitReason.TIME
 
 
@@ -213,8 +267,12 @@ def test_held_time_was_wall_clock_divided_by_a_session():
     assert (now - opened).total_seconds() / 3600.0 == 19.0
     assert trading_hours_between(opened, now) == pytest.approx(1.5)
 
+    # A published theta, not None: the point here is the hold arithmetic, and
+    # leaving it None used to reach HOLD only because an absent theta was
+    # charged as no decay. -$0.20 on $1.20 is 16.7% a day, the measured 15-30
+    # DTE median, which over 1.5 hours spends 3.8% of a 20% budget.
     d = should_exit(now=now, entry_price=1.20, mark=1.20, opened_at=opened,
-                    expiry=dt.date(2026, 9, 18), theta=None)
+                    expiry=dt.date(2026, 9, 18), theta=-0.20)
     assert d.reason is ExitReason.HOLD
     assert "1.5 trading hours" in d.detail
 
@@ -456,3 +514,262 @@ def test_unpriceable_is_unreachable_through_the_engine():
     assert Level.L1_FROZEN.may_close, (
         "an unpriceable position freezes the ladder below the level at which "
         "the engine runs exits, so should_exit is never asked about it")
+
+
+# ----------------------------------------------- unknown decay is not no decay
+def test_an_unknown_theta_was_read_as_no_decay_at_all():
+    """``if theta:`` could not tell an absent theta from a published zero.
+
+    Unknown is never zero. The engine passes ``quote.theta if quote else None``,
+    so every position whose contract had dropped out of the cycle's snapshot ran
+    with the decay guard silently off -- and a contract that has dropped out of
+    the chain is the one most in need of managing, not the least.
+
+    Measured on the 2026-09-03 Cboe capture, over the 918 affordable contracts
+    that publish a theta: median decay 11.3% of premium a day, p90 52.1%, p99
+    103.8%, worst 118.8%. "No decay at all" is not in that distribution; its
+    slowest member still loses 0.18% a day.
+    """
+    opened = dt.datetime(2026, 9, 4, 9, 30, tzinfo=ET)
+    now = dt.datetime(2026, 9, 4, 11, 25, tzinfo=ET)      # 1.9h, inside the clock
+    common = dict(now=now, entry_price=1.20, mark=1.20, opened_at=opened,
+                  expiry=EXPIRY)
+
+    published_zero = should_exit(**common, theta=0.0)
+    unknown = should_exit(**common, theta=None)
+
+    assert published_zero.reason is ExitReason.HOLD, "a published zero is data"
+    assert unknown.reason is ExitReason.THETA, (
+        "an absent theta was charged as no decay, which is the one rate the "
+        "measured distribution does not contain")
+    assert "assumed" in unknown.detail, "an assumed charge has to say so"
+
+
+def test_an_assumed_decay_charge_is_labelled_as_assumed():
+    """Provenance travels with the result.
+
+    A modelled number is never quoted as a recorded one, so an operator reading
+    the exit log can tell which THETA exits were measured and which were an
+    assumption standing in for a missing field.
+    """
+    opened = dt.datetime(2026, 9, 4, 9, 30, tzinfo=ET)
+    now = dt.datetime(2026, 9, 4, 11, 25, tzinfo=ET)
+    measured = should_exit(now=now, entry_price=1.20, mark=1.20,
+                           opened_at=opened, expiry=EXPIRY, theta=-1.128)
+    assumed = should_exit(now=now, entry_price=1.20, mark=1.20,
+                          opened_at=opened, expiry=EXPIRY, theta=None)
+    assert measured.reason is assumed.reason is ExitReason.THETA
+    assert "assumed" not in measured.detail
+    assert "assumed" in assumed.detail
+
+
+def test_the_assumed_decay_rate_can_only_shorten_a_hold():
+    """The assumption is a bound, not an estimate.
+
+    At the assumed rate the budget is reached after
+    ``0.20 * 6.5 / 1.188 = 1.09`` trading hours, inside the 2.0h clock, so a
+    position whose decay cannot be measured gets a shorter leash than one whose
+    decay can. It can never buy a position more time than the clock allows.
+    """
+    r = ExitRules()
+    hours_to_budget = r.theta_budget * SESSION_HOURS / r.assumed_daily_decay
+    assert hours_to_budget == pytest.approx(1.094, abs=0.01)
+    assert hours_to_budget < r.max_hold_hours
+
+
+def test_the_assumed_rate_is_the_measured_worst_case_not_a_percentile(snapshot):
+    """Why the worst case, and not the p90 this repository usually reaches for.
+
+    An assumption that under-charges is the guard being off again. Of the 918
+    affordable contracts in the 2026-09-03 capture the p90 decay rate is 52.1% a
+    day, which over a full two-hour window spends 16.0% of the premium and never
+    reaches the 20% budget: assuming the p90 would leave the unmeasured position
+    running to the clock, exactly as reading the absent theta as zero did. The
+    measured worst case bites, at 1.09 hours.
+    """
+    r = ExitRules()
+    rates = sorted(abs(q.theta) / q.mid for q in snapshot.quotes
+                   if q.mid and q.theta is not None and q.mid * 100 <= 150)
+    assert len(rates) == 918
+    share_of_a_session = r.max_hold_hours / SESSION_HOURS
+
+    p90 = rates[int(0.90 * len(rates)) - 1]
+    assert p90 == pytest.approx(0.521, abs=0.005)
+    assert p90 * share_of_a_session < r.theta_budget, "a p90 assumption is inert"
+
+    assert r.assumed_daily_decay == pytest.approx(max(rates), abs=1e-3)
+    assert r.assumed_daily_decay * share_of_a_session >= r.theta_budget
+
+
+# ------------------------------------- what a symmetric 50/50 actually costs
+def test_the_fair_coin_break_even_ignored_the_round_trip(snapshot):
+    """The docstring said 50%, a fair coin. It is not 50%, and costs are why.
+
+    A win pays ``0.5P - c`` and a loss costs ``0.5P + c`` for premium P and
+    round-trip friction c, so the break-even win rate is ``0.5 + c/P`` and can
+    only equal 0.5 in a world with no spread and no fees. Measured on the
+    2026-09-03 Cboe capture over the ten contracts that pass every risk filter
+    under the $150 cap: friction of $1.08-$5.08 (one full spread) plus $0.08 of
+    round-trip fees against premiums of $79.50-$148.00 puts the break-even at
+    **51.4% to 54.9%, median 52.9%**.
+
+    The geometry is still the right one -- the arrangement it replaced measured
+    64% to 87%, median 76% -- but "a fair coin" is a claim about a costless
+    world, and costs deciding the trade is this module's entire premise.
+
+    This replaces a test that asserted ``break_even == 0.50``, which encoded the
+    same omission it was meant to guard.
+    """
+    r = ExitRules()
+    assert r.target_fraction == r.stop_fraction, "the legs are symmetric"
+
+    universe = _tradable_under_the_cap(snapshot)
+    assert len(universe) == 10, "the universe the $150 cap actually reaches"
+    break_evens = sorted(r.stop_fraction + _round_trip_cost(q) / (q.mid * 100.0)
+                         for q in universe)
+    assert break_evens[0] == pytest.approx(0.5136, abs=1e-3)
+    assert break_evens[-1] == pytest.approx(0.5491, abs=1e-3)
+    assert min(break_evens) > 0.50, "a symmetric target is not a fair coin"
+
+    # And the claim has to be gone from where it was written down. An attribute
+    # docstring is not reachable at runtime, so this reads the source: a number
+    # nobody corrected is how the wrong one survives the fix that disproved it.
+    source = inspect.getsource(exits)
+    assert "fair coin" not in source, "the corrected claim is still contradicted"
+    assert "51.4% to 54.9%" in source, "the measured break-even is not recorded"
+
+
+# -------------------------------- the exit that could not be priced at all
+def test_a_non_finite_bid_made_the_unpriceable_exit_impossible_to_place():
+    """UNPRICEABLE fired and closed nothing.
+
+    A non-finite bid is exactly what makes ``mid`` None, and ``mid`` being None
+    is what fires UNPRICEABLE -- so the one decision written for a quote this
+    bad handed that same quote to ``exit_limit``, which did ``math.floor(nan)``
+    and raised ValueError. In the engine that lands in the per-position guard
+    and is recorded as "exit check raised", so the position stays open, the
+    ladder stays frozen on it, and the exit the rules just demanded is never
+    submitted.
+
+    Python's json module parses a bare ``NaN`` token by default, so one
+    malformed vendor field is enough; chain.py already carries that incident.
+    """
+    from tests.test_risk_rules import quote
+
+    q = quote(bid=float("nan"), ask=1.42)
+    assert q.mid is None
+    blind = should_exit(now=NOW, entry_price=1.20, mark=q.mid, opened_at=NOW,
+                        expiry=q.expiry, theta=q.theta)
+    assert blind.reason is ExitReason.UNPRICEABLE
+
+    assert exit_limit(q, urgency="immediate") == pytest.approx(0.01), (
+        "with no readable bid the exit is offered at the minimum tick, which is "
+        "marketable against any real bid; the venue decides the fill price")
+
+
+def test_an_infinite_bid_does_not_become_an_exit_limit():
+    from tests.test_risk_rules import quote
+
+    assert exit_limit(quote(bid=float("inf"), ask=1.42)) == pytest.approx(0.01)
+    assert exit_limit(quote(bid=float("-inf"), ask=1.42)) == pytest.approx(0.01)
+
+
+def test_an_unpriceable_position_is_actually_closed_by_the_engine():
+    """End to end, because the exit rule and the exit price live in one module.
+
+    The engine opens nothing here: it is handed a book holding one position
+    whose contract has gone to a NaN bid, and it has to act on it in the same
+    cycle. Before the fix the cycle recorded "exit check raised: ValueError" and
+    the position rode on.
+    """
+    from tbot.broker.base import Fill
+    from tbot.broker.simulator import SimulatedBroker
+    from tbot.config import load_config
+    from tbot.data.chain import ChainSnapshot
+    from tbot.engine import Engine
+    from tbot.ops.health import CapabilityLadder, SourceRegistry
+    from tbot.risk.portfolio import Portfolio
+    from tests.test_risk_rules import quote
+
+    at = dt.datetime(2026, 9, 4, 11, 0, tzinfo=ET)
+    bad = quote(bid=float("nan"), ask=1.42)
+    snap = ChainSnapshot(source="cboe", snapshot_ts=at, ingest_ts=at,
+                         spot=353.0, quotes=[bad])
+
+    registry = SourceRegistry()
+    registry.register("chain", critical=True, expected_gap_s=120)
+    for name in registry.sources:
+        registry.get(name).record_success(at.astimezone(dt.UTC),
+                                          content_ts=at.astimezone(dt.UTC))
+    ladder = CapabilityLadder(registry)
+    ladder.evaluate(at, market_open=True)
+    ladder.evaluate(at, market_open=True)
+
+    pf = Portfolio(starting_cash=2000.0)
+    pf.apply_fill(
+        Fill(occ_symbol=bad.occ_symbol, quantity=1, price=1.40, fees=0.05,
+             filled_at=at - dt.timedelta(minutes=30), spread_at_fill=0.04),
+        fill_key="opened-before-the-quote-went-bad")
+    assert pf.open_positions
+
+    eng = Engine(
+        ladder=ladder, portfolio=pf, broker=SimulatedBroker(clock=at),
+        config=load_config(env={}), fetch_news=lambda now: [],
+        fetch_chain=lambda now: snap,
+        propose=lambda snapshot_, clusters, result: [],
+        marks=dict, dry_run=False)
+    result = eng.tick(at)
+
+    assert result.exits, "the position was never even evaluated"
+    assert "unpriceable" in result.exits[0], result.exits
+    assert "raised" not in result.exits[0], result.exits
+
+
+# --------------------------------- the geometry has to be reachable at all
+def test_the_target_is_reachable_inside_the_hold_window(snapshot):
+    """A target nothing can reach is a stop with extra steps.
+
+    Measured here: one sigma of an hourly TSLA move is $3.49 at a spot of $353,
+    which is 0.99% and so $3.69 at the capture's spot of $372.81. On the ten
+    contracts that pass every risk filter under the $150 cap, a +50% move in the
+    premium needs a 0.77 to 1.28 sigma move over the two-hour window on a linear
+    delta, median 0.86. It has to be checked rather than assumed: the same
+    arithmetic is what proved the old 0.35 theta budget could never be spent.
+    """
+    r = ExitRules()
+    sigma_1h = 3.49 / 353.0 * snapshot.spot
+    sigma_hold = sigma_1h * (r.max_hold_hours ** 0.5)
+    sigmas = sorted(r.target_fraction * q.mid / abs(q.delta) / sigma_hold
+                    for q in _tradable_under_the_cap(snapshot))
+    assert sigmas[0] == pytest.approx(0.77, abs=0.02)
+    assert sigmas[-1] == pytest.approx(1.28, abs=0.02)
+    assert max(sigmas) < 2.0, (
+        "no contract needs a two-sigma move to reach the target inside the hold")
+
+
+def test_a_fifty_percent_target_only_just_clears_the_cost_cap(snapshot):
+    """The cost gate and the spread cap coincide exactly at this target.
+
+    R6 rejects a trade whose target is under ten times round-trip friction, and
+    friction is one full spread, so ``0.5 * P >= 10 * s * 100`` is the same
+    inequality as ``s / mid <= 0.05`` -- which is ``max_spread_fraction``. Every
+    contract inside the spread cap therefore clears the cost gate, with no
+    headroom at the boundary: dropping ``target_fraction`` below 0.50 would put
+    the widest permitted contract outside R6, and that is a rejection nobody
+    would connect back to this field.
+    """
+    from tbot.config import load_config
+
+    cfg = load_config(env={})
+    r = ExitRules()
+    assert r.target_fraction == pytest.approx(
+        cfg["target_friction_multiple"] * cfg["max_spread_fraction"])
+
+    inside_cap = [q for q in snapshot.quotes
+                  if q.mid is not None and q.spread_fraction is not None
+                  and q.spread_fraction <= cfg["max_spread_fraction"]
+                  and q.mid * 100 <= 150]
+    assert inside_cap, "nothing to check"
+    for q in inside_cap:
+        target = r.target_fraction * q.mid * 100.0
+        assert target >= cfg["target_friction_multiple"] * q.round_trip_friction()
