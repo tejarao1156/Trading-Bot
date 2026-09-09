@@ -229,8 +229,45 @@ class BookSpec:
             "daily_trading_budget": _budget_for(self.max_cost_per_contract),
         }
 
+    # The parameters that define the experiment. Anything not here -- the name,
+    # the hypothesis, whatever a later release adds to describe a book -- is a
+    # description of the configuration rather than part of it.
+    _IDENTITY = ("dte_min", "dte_max", "max_cost_per_contract", "max_hold_hours",
+                 "target_fraction", "capital", "act_threshold", "signal",
+                 "invert", "dte_aware")
+
+    def trial_key(self) -> str:
+        """The natural key this configuration is counted under in the registry.
+
+        Not a hash of the record, because that counts a schema change as a
+        search. Measured on the live registry, 2026-09-09: 45 rows for 42
+        configurations, because `signal` and `invert` were added to `trial()`
+        and the three books that already existed re-registered under a new
+        hash. Neither field changed what those books did -- both spell out the
+        behaviour they already had -- so N moved for a search nobody ran, and
+        the readiness gate widened every book's interval for it.
+
+        A parameter sitting at its declared default is therefore left out of the
+        key: it did not change the experiment, so it cannot change its identity.
+        A parameter that is actually set is included, so a changed hold, cap or
+        signal counts as the new configuration it is. The required economics
+        have no default and are always present, which is why raising a cap can
+        never ride in under an old book's name.
+        """
+        parts = []
+        for name in self._IDENTITY:
+            value = getattr(self, name)
+            if value == BookSpec.__dataclass_fields__[name].default:
+                continue
+            parts.append(f"{name}={value}")
+        return f"strategy_lab:{self.book_id}:" + ",".join(parts)
+
     def trial(self) -> dict:
-        """What gets registered as one configuration in the trial registry."""
+        """What gets registered as one configuration in the trial registry.
+
+        The description that travels with `trial_key`. It may gain fields; the
+        key may not gain them silently, which is the whole distinction.
+        """
         return {
             "component": "strategy_lab",
             "book": self.book_id,
@@ -718,7 +755,8 @@ class StrategyLab:
         if registry is not None:
             at = now or dt.datetime.now(dt.UTC)
             for spec in specs:
-                registry.record(spec.trial(), now=at, outcome="lab")
+                registry.record(spec.trial(), now=at, outcome="lab",
+                                key=spec.trial_key())
         lab.replay()
         return lab
 

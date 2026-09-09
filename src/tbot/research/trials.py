@@ -136,14 +136,31 @@ class TrialRegistry:
         ).hexdigest()[:16]
 
     def record(self, config: dict, *, now: dt.datetime,
-               outcome: str = "evaluated") -> str:
-        """Register one configuration. Idempotent on its content.
+               outcome: str = "evaluated", key: str | None = None) -> str:
+        """Register one configuration. Idempotent on ``key``, or on its content.
 
         ``outcome`` is free text and records abandonment as readily as adoption.
         A configuration tried and dropped still counts toward N: it is precisely
         the one a selective memory forgets.
+
+        ``key`` is the caller's own natural key for the configuration, and it
+        exists because hashing the whole dict counts a *schema* change as a
+        search. Measured on the live registry, 2026-09-09: 45 rows for 42
+        configurations, because adding ``signal`` and ``invert`` to what a lab
+        book records about itself re-registered every book that already existed
+        -- and those two fields only spelled out what those books were already
+        doing. Nothing was tried, and every book's readiness bound widened for
+        it. A caller that knows which of its parameters define the experiment
+        passes that identity here; one that does not keeps the content hash,
+        which is right for a sweep over a fixed schema.
+
+        Rows written before their caller had a natural key keep their hash
+        identity, so the three duplicated books in that live file stay counted.
+        Collapsing them would be a reset by another name, and overstating the
+        search is the direction this module errs in deliberately: it raises the
+        bar rather than lowering it.
         """
-        key = self._key(config)
+        key = key or self._key(config)
         row = self.trials.get(key)
         if row is None:
             self.trials[key] = {
@@ -154,6 +171,13 @@ class TrialRegistry:
             row["times"] += 1
             row["outcome"] = outcome
             row["last_seen"] = now.isoformat()
+            # The key is the identity; the dict is the description of it. Under
+            # a natural key the description can gain a field without the
+            # configuration having changed, and a row still describing the old
+            # schema would make the count auditable only against a release
+            # nobody is running. `first_seen` is untouched: when it was first
+            # tried is history and is not rewritten.
+            row["config"] = config
         self.save()
         return key
 

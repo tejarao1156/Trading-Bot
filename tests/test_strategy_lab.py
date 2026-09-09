@@ -1065,3 +1065,55 @@ def test_one_malformed_journal_row_does_not_stop_the_lab_starting(tmp_path, view
 
     # And a second replay is a no-op, because every fill key has been seen.
     assert revived.replay() == 0
+
+
+def test_a_schema_change_does_not_re_register_every_book(tmp_path, monkeypatch):
+    """N counts configurations tried, and a field added to the record tried none.
+
+    Measured on the live registry at ~/.trading-bot/trials.json on 2026-09-09:
+    45 rows for 42 configurations. `A_short`, `C_middle` and `B_long` each
+    appear twice -- once under the nine-key record they were written with, once
+    under the eleven-key record that followed `signal` and `invert` being added.
+    Those two fields spell out what those three books were already doing
+    (`conviction`, not inverted), so nothing about any of them changed. The
+    registry keyed on a hash of the whole dict, so every book that already
+    existed re-registered, and every book's readiness bound widened for a search
+    nobody ran.
+    """
+    cfg = load_config({"TBOT_DATA_DIR": str(tmp_path)})
+    registry = TrialRegistry(path=tmp_path / "trials.json")
+    StrategyLab.build(cfg, journal_path=tmp_path / "lab.jsonl",
+                      registry=registry, now=NOW)
+    assert registry.n == len(BOOKS)
+
+    original = BookSpec.trial
+    monkeypatch.setattr(
+        BookSpec, "trial",
+        lambda self: {**original(self), "stop_fraction": self.stop_fraction})
+    StrategyLab.build(cfg, journal_path=tmp_path / "lab.jsonl",
+                      registry=registry, now=NOW)
+    assert registry.n == len(BOOKS), (
+        f"{registry.n} configurations counted for {len(BOOKS)} books: a field "
+        f"added to the record re-registered every one of them")
+
+
+def test_a_parameter_left_at_its_default_is_not_a_new_configuration():
+    """The rule that makes the count survive a schema change.
+
+    A parameter that spells out what a book was already doing did not change the
+    experiment, so it must not change its identity. One that is actually set
+    does, and the count has to move for it -- otherwise a changed hold or cap
+    would ride in under an old book's name, which understates N instead of
+    overstating it.
+    """
+    import dataclasses
+
+    control = next(b for b in BOOKS if b.book_id == "A_short")
+    assert dataclasses.replace(control, signal="conviction",
+                               invert=False).trial_key() == control.trial_key()
+    assert dataclasses.replace(control,
+                               invert=True).trial_key() != control.trial_key()
+    assert dataclasses.replace(
+        control, max_hold_hours=4.0).trial_key() != control.trial_key()
+    assert len({b.trial_key() for b in BOOKS}) == len(BOOKS), \
+        "two books share a trial key, so one of them is not counted"
