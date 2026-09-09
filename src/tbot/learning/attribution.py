@@ -132,6 +132,18 @@ def _read(*, net, d, t, v, f, holding_days, entry_price, quantity,
     cost_total = sum(costs.values())
     stake = abs(entry_price) * 100.0 * max(1, abs(quantity))
 
+    # A spread nobody measured is not a spread of zero, and every sentence below
+    # states a cost total. `lessons.json.bak` on the live machine carries
+    # `"friction": null` on all three decisions of 2026-09-08, so every one of
+    # those totals omitted the largest cost in the system. The ledger prices one
+    # of those round trips exactly -- entry spread $0.15 and exit spread $0.10 on
+    # TSLA260916C00380000, $7.50 + $5.00 against a $115 move -- so the omission
+    # is 11% of the trade, not a rounding difference. The number that is known is
+    # still reported; what it is not allowed to do is pass itself off as the
+    # whole cost.
+    unpriced = (" The spread crossed was not measured, so the cost above is a "
+                "floor and the net is a ceiling." if f is None else "")
+
     if net > 0 and d > 0:
         share = cost_total / (d if d else 1.0)
         # The residual is stated rather than buried. `net` is the realised
@@ -150,7 +162,7 @@ def _read(*, net, d, t, v, f, holding_days, entry_price, quantity,
         return "direction", (
             f"right on direction: the move earned ${d:,.0f} and costs took "
             f"${cost_total:,.0f} of it ({share:.0%}); the trade netted "
-            f"${net:,.0f}.{tail}"
+            f"${net:,.0f}.{tail}{unpriced}"
         )
     if net > 0 and d <= 0:
         return "volatility" if (v or 0) > 0 else "other", (
@@ -164,7 +176,7 @@ def _read(*, net, d, t, v, f, holding_days, entry_price, quantity,
             f"the view was RIGHT -- the move earned ${d:,.0f} -- and the trade "
             f"still lost ${abs(net):,.0f}, because {biggest_cost} took "
             f"${costs[biggest_cost]:,.0f} over {holding_days:.2f} days. "
-            f"The setup is not the problem; the holding cost is."
+            f"The setup is not the problem; the holding cost is.{unpriced}"
         )
     if (v or 0) < 0 and abs(v or 0) > abs(d):
         return "volatility", (
@@ -175,5 +187,6 @@ def _read(*, net, d, t, v, f, holding_days, entry_price, quantity,
     return "direction", (
         f"wrong on direction: ${abs(d):,.0f} lost on the move itself, on a "
         f"${stake:,.0f} position. Costs of ${cost_total:,.0f} were the smaller "
-        f"part. This setup is what needs re-examining, not the holding time."
+        f"part. This setup is what needs re-examining, not the holding "
+        f"time.{unpriced}"
     )

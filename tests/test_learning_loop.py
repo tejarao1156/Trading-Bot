@@ -205,6 +205,33 @@ def test_an_unmeasured_cost_is_recorded_as_unknown_rather_than_zero():
     assert "not measured" in out[0].lesson
 
 
+def test_an_open_position_is_charged_the_exit_it_has_not_paid_yet():
+    """EC: a position still open was graded at the mid with no exit cost.
+
+    A mark is a mid, and a mid is not a price the book could be sold at. The
+    only way to turn that mark into the money the lesson claims is to cross the
+    spread again, so grading at it and charging one leg grades an exit that is
+    free. It flips the sign on everything near breakeven, which on this universe
+    is most of the book.
+
+    Measured from the live ledger of 2026-09-08: TSLA260916C00380000 was entered
+    on a $0.15 spread and exited on a $0.10 one, $7.50 + $5.00 = $12.50 of
+    crossing on a $345 contract. A $12 mark-to-mid gain on that position is a
+    $3 loss once the exit is paid for, and it was being recorded as a win.
+    """
+    lp = loop()
+    record(lp, price=3.45, entry_friction=7.50)
+    out = lp.settle(NOW + dt.timedelta(minutes=61), marks={SYM: 3.57}, spot=356.0)
+    o = out[0].outcome
+    assert o.realised_pnl == pytest.approx(12.0), "mark to mid, as before"
+    assert o.friction == pytest.approx(15.0), (
+        "a mid can only be realised by crossing, so both legs are charged"
+    )
+    assert o.realised_pnl - o.friction < 0, (
+        "a trade that cannot be exited at a profit must not be graded as a win"
+    )
+
+
 def test_a_lesson_is_sized_by_the_contracts_actually_bought():
     """EC: the mark path multiplied by 100 and ignored the quantity."""
     lp = loop()

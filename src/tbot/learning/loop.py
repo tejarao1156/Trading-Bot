@@ -73,21 +73,32 @@ DEFAULT_HORIZON_MIN = 60
 _NOTHING_CLAIMED = {"realised": 0.0, "fees": 0.0}
 
 
-def _friction_of(entry: dict, *, closed: bool) -> float | None:
+def _friction_of(entry: dict) -> float | None:
     """Dollars of bid-ask this decision crossed, or ``None`` if unmeasured.
 
     Only the caller can measure the entry leg: ``Portfolio`` accumulates
     friction by day across every contract, so attributing a day's total to one
-    decision would be inventing the split. When the entry leg was measured and
-    the position is now flat, the trade crossed the book on the way out as well,
-    which is the convention ``round_trip_friction`` already uses to price a
-    trade before it is placed. An unmeasured entry stays ``None``: the 0.0 that
-    used to sit here is what had every lesson claim costs took 0% of the move.
+    decision would be inventing the split. An unmeasured entry stays ``None``:
+    the 0.0 that used to sit here is what had every lesson claim costs took 0%
+    of the move.
+
+    Both legs are charged whether or not the position is flat, and for two
+    separate reasons that arrive at the same number. A closed trade really did
+    cross the book twice. An open one is being graded against a *mark*, and a
+    mark is a mid: the money the lesson credits it with exists only if the
+    position is sold, and selling means crossing again. Charging one leg graded
+    an exit that was free, which flips the sign on everything near breakeven --
+    and on this universe most of the book is near breakeven. Measured from the
+    live ledger of 2026-09-08, TSLA260916C00380000 was entered on a $0.15
+    spread and exited on a $0.10 one: $7.50 + $5.00 = $12.50 of crossing on a
+    $345 contract, so a $12 mark-to-mid gain is a $3 loss in fact. Doubling the
+    entry leg is the same conservative convention ``round_trip_friction`` uses
+    to price a trade before it is placed, and it is stated rather than silent.
     """
     entered = entry.get("friction")
     if entered is None:
         return None
-    return entered * 2.0 if closed else entered
+    return entered * 2.0
 
 
 @dataclass
@@ -227,7 +238,7 @@ class LearningLoop:
                 # Position.fees_paid is cumulative as well, so only what has
                 # been paid since this decision opened belongs to it.
                 fees = pos.fees_paid - entry["fees_at_entry"]
-            friction = _friction_of(entry, closed=closed)
+            friction = _friction_of(entry)
 
             move = ((spot - entry["spot"]) / entry["spot"]
                     if spot and entry["spot"] else 0.0)
