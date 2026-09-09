@@ -1,6 +1,21 @@
+"""Suite-wide isolation.
+
+Two jobs, both of them about the same thing: a test's result must depend on
+what that test does, and on nothing else.
+
+The first is that no test reaches a third party unless the operator asked for
+one. The second is that the process globals this system keeps on purpose -- one
+bot, one memory -- are put back between tests, because the suite is many bots
+in one process and a global that survives a test makes the next test's
+assertion a statement about test order.
+
+Every fixture below was written after a leak was measured, not in anticipation
+of one. The measurement is in each docstring.
+"""
 import datetime as dt
 import gzip
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -11,6 +26,39 @@ CHAIN_GZ = FIXTURES / "tsla_chain_20260903.json.gz"
 # The fixture is a real Cboe response captured 2026-09-03 13:48:11 UTC.
 SNAP_ASOF = dt.date(2026, 9, 3)
 SNAP_INGEST = dt.datetime(2026, 9, 3, 13, 50, 0, tzinfo=dt.UTC)
+
+
+# --------------------------------------------------- the network is opt-in
+def pytest_addoption(parser):
+    """``--network`` runs the tests that call a live third party."""
+    parser.addoption(
+        "--network", action="store_true", default=False,
+        help="run tests marked `network`, which call live third-party hosts")
+
+
+def pytest_collection_modifyitems(config, items):
+    """Skip every ``network`` test unless ``--network`` was given.
+
+    The marker was registered in ``pyproject.toml`` and acted on by nobody:
+    ``addopts`` does not deselect it, so a plain ``pytest tests/`` called a
+    live vendor. Measured by patching ``socket.socket.connect`` for the whole
+    suite: exactly one test connected out -- ``test_bars.py::
+    test_live_fetch_returns_a_readable_chart``, to 104.18.19.17:443 -- and it
+    fails whenever that vendor is slow, rate-limits, or publishes fewer bars
+    than the regime reader needs, which its own docstring records happening on
+    2026-09-08.
+
+    Deselecting rather than deleting: a live test is the only thing that proves
+    a live path, which is this repository's standing practice. It just has to
+    be asked for, so that a suite run answers a question about this code and
+    not about someone else's afternoon.
+    """
+    if config.getoption("--network"):
+        return
+    skip = pytest.mark.skip(reason="needs the network; run with --network")
+    for item in items:
+        if item.get_closest_marker("network"):
+            item.add_marker(skip)
 
 
 @pytest.fixture(autouse=True)
@@ -60,3 +108,87 @@ def _reset_learned_state():
     set_learned_reliability(None)
     yield
     set_learned_reliability(None)
+
+
+@pytest.fixture(autouse=True)
+def _empty_news_replay_cache():
+    """Start every test with no feed's news cached for replay.
+
+    ``data.sources._LAST_ITEMS`` holds what each feed last returned, replayed
+    while the feed answers 304 or is not due. That is process-global by design
+    -- one bot, one memory of what each source said -- and wrong in a suite,
+    where the previous test's items are still in it.
+
+    Measured: ``test_app.py::test_a_single_cycle_runs_with_every_feed_mocked``
+    leaves one story cached under each of the fifteen enabled feeds, and it
+    survives to the end of the session. The not-ok branch of ``fetch_news``
+    replays that cache rather than dropping a feed's news for the cycle, so a
+    feed mocked to 403 in a later test *delivered* stories, and the assertion
+    that was supposedly about the mock was really about test order.
+
+    ``test_fetch.py`` carries its own copy of this cleanup, written when the
+    leak was found there. This is the durable home: the leak crosses files, so
+    the containment has to as well.
+    """
+    from tbot.data.sources import _LAST_ITEMS
+
+    _LAST_ITEMS.clear()
+    yield
+    _LAST_ITEMS.clear()
+
+
+@pytest.fixture(autouse=True)
+def _pristine_environment():
+    """Put ``os.environ`` back exactly as the test found it.
+
+    ``monkeypatch`` covers what a test sets deliberately. This covers what the
+    *code under test* sets: ``build`` calls ``load_dotenv()``, which reads
+    ``.env`` from the working directory and writes every absent key straight
+    into ``os.environ``. Monkeypatch never saw that write and so cannot undo
+    it, and on the operator's own machine ``.env`` holds a real
+    ``SUPABASE_DB_URL`` -- so the first ``build`` in a session switches the
+    Postgres mirror on for every test that follows, in a suite whose whole
+    point is that the bot runs without it.
+
+    ``ENV_OVERRIDES`` is derived from every key in ``DEFAULTS``, so a ``.env``
+    line can reconfigure anything: capital, the delta band, the cost cap, the
+    commission. ``tests/test_postgres_mirror.py`` and ``tests/test_rates.py``
+    also write to ``os.environ`` outside monkeypatch, by calling ``load_dotenv``
+    on a fixture file and by setting ``TZ``.
+
+    Restored by difference rather than by ``clear()`` and ``update()``, so that
+    the environment object other threads may be reading is never momentarily
+    empty.
+    """
+    before = dict(os.environ)
+    yield
+    for key in set(os.environ) - set(before):
+        del os.environ[key]
+    for key, value in before.items():
+        if os.environ.get(key) != value:
+            os.environ[key] = value
+
+
+@pytest.fixture(autouse=True)
+def _unstamped_commission():
+    """Make every test re-read the commission rather than inherit one.
+
+    ``broker.fees._commission_per_contract`` is ``None`` until the first fee is
+    priced, at which point it is filled from ``load_config()`` -- the *process*
+    environment -- and never read again. Two globals therefore decide the
+    number: this one, and whatever ``os.environ`` held at the moment the very
+    first fee in the session was priced.
+
+    That makes the fee model order-dependent in a way nothing raises about.
+    $0.65 a contract is $1.30 on a simulated round trip, a third of the $4.00
+    of bid-ask on a 1.38/1.42 quote, and the simulator's job is to be
+    pessimistic for reasons that are the market's rather than the suite's.
+
+    Reset to ``None``, not to a number: ``None`` means "not yet read", which is
+    the only state that cannot be wrong.
+    """
+    from tbot.broker import fees
+
+    fees._commission_per_contract = None
+    yield
+    fees._commission_per_contract = None
