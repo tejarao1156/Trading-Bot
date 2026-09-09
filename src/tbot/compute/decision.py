@@ -27,7 +27,12 @@ from dataclasses import dataclass, field
 
 from tbot.compute.confidence import Action, ConfidenceReading, DataAccuracy
 from tbot.compute.contracts import ContractRow
-from tbot.compute.conviction import chart_path, combine_paths, news_path
+from tbot.compute.conviction import (
+    Conviction,
+    chart_path,
+    combine_paths,
+    reading_path,
+)
 from tbot.compute.regime import Regime
 from tbot.learning.precedent import Precedent
 
@@ -136,6 +141,24 @@ def _precedent_factor(p: Precedent | None, direction: str) -> tuple[float, str]:
     )
 
 
+def _capped(conviction: Conviction, ceiling: float) -> Conviction:
+    """Hold the conviction under the capability ladder's ceiling.
+
+    The ceiling used to be applied inside ``score_cluster`` alone, which scores
+    **news**. So on an L3_REDUCED cycle -- ceiling 0.75, the ladder's own
+    statement that this system is not fit to be confident -- the chart path was
+    uncapped and still reached 0.884 at RSI 88, and a degraded bot opened a
+    position on the one path that had no ceiling at all. Applied to the combined
+    score rather than per path, because two agreeing paths each at the ceiling
+    combine above it.
+    """
+    if ceiling >= 1.0 or conviction.score <= ceiling:
+        return conviction
+    return dataclasses.replace(
+        conviction, score=ceiling,
+        why=f"{conviction.why}; held at the {ceiling:.0%} capability ceiling")
+
+
 @dataclass(frozen=True, slots=True)
 class ContractSignal:
     """One contract, scored, with every factor visible."""
@@ -210,10 +233,18 @@ def score_contract(
     # 0.75 threshold and could never trade -- and Tesla files an 8-K a median of
     # 21 days apart, so that was most days. See compute/conviction.py.
     news = reading.confidence
-    paths = [news_path(news, reading.direction, reading.band)]
+    # The reading enters under its OWN provenance. It used to enter as "news"
+    # whatever produced it, so a structural thesis -- which has no headline at
+    # all, and takes its direction from the chart -- was scored as an
+    # independent news witness beside `chart_path` and recorded as
+    # `carried_by="news+chart"`. `combine_paths` now refuses to let two readings
+    # of one instrument corroborate each other.
+    paths = [reading_path(news, reading.direction, reading.band,
+                          name=getattr(reading, "carried_by", "news") or "news")]
     if regime is not None:
         paths.append(chart_path(regime, cap=chart_cap))
-    conviction = combine_paths(paths)
+    conviction = _capped(combine_paths(paths),
+                         getattr(reading, "ceiling", 1.0))
     direction = conviction.direction
     reasons.append(conviction.why)
 
@@ -225,18 +256,29 @@ def score_contract(
 
     if regime is None:
         reg, reg_why = 1.0, "no chart read available"
-    elif "chart" in conviction.carried_by:
-        # The chart is already the evidence carrying this trade; applying
-        # `regime.factor` on top counts it twice, and worse, counts it against
-        # itself. Measured on a live example: the chart supplied "RSI 82,
-        # momentum and extension agree" for a conviction of 0.78, and the same
-        # chart then multiplied by 0.85 for "already overbought, so the move may
-        # be late". One reading both raising and lowering one score.
+    elif conviction.counts_the_chart:
+        # The chart has already moved this score, so applying `regime.factor` on
+        # top counts one reading of one instrument twice. Measured on a live
+        # example: the chart supplied "RSI 82, momentum and extension agree" for
+        # a conviction of 0.78, and the same chart then multiplied by 0.85 for
+        # "already overbought, so the move may be late" -- one reading both
+        # raising and lowering one score.
         #
         # `regime.factor` asks "the direction came from somewhere else -- does
         # the chart agree?", which is a question with no meaning when the chart
         # is where the direction came from.
-        reg, reg_why = 1.0, "chart already counted as the conviction"
+        #
+        # The test is `counts_the_chart` rather than the carrying path's name,
+        # because a *disagreeing* chart is counted too and the name does not say
+        # so. Measured: news at 0.90 against a directional chart at RSI 18 was
+        # discounted to 0.63 by CONFLICT_PENALTY and then multiplied by 0.88
+        # again for "momentum is falling, against a up view" -- 0.616 of the
+        # news score from one observation of one instrument, priced twice.
+        reg = 1.0
+        reg_why = ("chart already counted as the conviction"
+                   if conviction.agreement != "conflicted" else
+                   "chart already counted: the conviction was discounted for "
+                   "the disagreement")
     else:
         reg, reg_why = regime.factor(direction)
     reasons.append(reg_why)

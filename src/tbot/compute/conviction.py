@@ -67,12 +67,28 @@ from dataclasses import dataclass, field
 
 __all__ = [
     "CHART_CAP_WHEN_LIVE",
+    "INSTRUMENT_READ_BY",
     "Conviction",
     "EvidencePath",
     "chart_path",
     "combine_paths",
     "news_path",
+    "reading_path",
 ]
+
+INSTRUMENT_READ_BY: dict[str, str] = {
+    "news": "news",
+    "chart": "chart",
+    "structure": "chart",
+}
+"""What each path name actually reads, for the independence test below.
+
+``structure`` is listed as a chart read because that is where its *direction*
+comes from: :func:`tbot.compute.marketview.structural_reading` requires
+``Regime.direction`` and returns ``None`` without it. Treating it as an
+independent witness let one chart read corroborate itself -- see
+:func:`combine_paths`.
+"""
 
 CHART_CAP_WHEN_LIVE = 0.60
 """Ceiling on the chart path once real money is at risk.
@@ -110,6 +126,16 @@ class EvidencePath:
     why: str
 
     @property
+    def reads(self) -> str:
+        """The instrument behind this path.
+
+        Two paths that read the same instrument are one observation however
+        differently they are named, and :func:`combine_paths` refuses to let
+        them corroborate each other.
+        """
+        return INSTRUMENT_READ_BY.get(self.name, self.name)
+
+    @property
     def is_directional(self) -> bool:
         return self.direction in ("up", "down") and self.score > 0.0
 
@@ -138,11 +164,35 @@ class Conviction:
     def is_actionable(self) -> bool:
         return self.direction in ("up", "down") and self.score > 0.0
 
+    @property
+    def counts_the_chart(self) -> bool:
+        """Whether a chart read has already moved this score, either way.
+
+        True when the chart carried it, when the chart corroborated it, and when
+        the chart *disagreed* with it -- a conflict is already priced by
+        ``CONFLICT_PENALTY``. Callers use it to avoid applying ``Regime.factor``
+        on top, which would count one reading of one instrument twice.
+        """
+        return any(p.reads == "chart" and p.is_directional for p in self.paths)
+
+
+def reading_path(confidence: float, direction: str, band: str = "", *,
+                 name: str = "news") -> EvidencePath:
+    """A :class:`~tbot.compute.confidence.ConfidenceReading` as an evidence path.
+
+    ``name`` is the reading's own provenance, not an assumption. It used to be
+    hardcoded to ``"news"``, so a structural or chart-carried reading entered the
+    conviction under the news name and every downstream record -- the decision,
+    the reflection, the calibrator's per-path grading -- credited news for a
+    trade no headline had any part in.
+    """
+    note = f"{name} {confidence:.0%}" + (f" ({band})" if band else "")
+    return EvidencePath(name, max(0.0, confidence), direction, note)
+
 
 def news_path(confidence: float, direction: str, band: str = "") -> EvidencePath:
     """The corroborated-story route: ``R x C x D`` with a polarity."""
-    note = f"news {confidence:.0%}" + (f" ({band})" if band else "")
-    return EvidencePath("news", max(0.0, confidence), direction, note)
+    return reading_path(confidence, direction, band, name="news")
 
 
 def chart_path(regime, *, cap: float = 1.0) -> EvidencePath:
@@ -190,6 +240,25 @@ def chart_path(regime, *, cap: float = 1.0) -> EvidencePath:
     return EvidencePath("chart", min(strength, cap), direction, detail)
 
 
+def _one_per_instrument(paths) -> list[EvidencePath]:
+    """The strongest path per instrument, in the order the instruments arrived.
+
+    The structural thesis takes its direction from ``Regime.direction``, so
+    pairing it with :func:`chart_path` as an *independent* second path counted
+    the same bars twice. Measured through ``structural_reading`` at RSI 82 on a
+    cheap front expiry: the reading scored 0.80, ``chart_path`` scored 0.776,
+    and the noisy-OR combination returned **0.955** -- one instrument read twice
+    and treated as two witnesses, above the 0.90 STRONG floor the structural
+    ceiling of 0.80 exists to stay under.
+    """
+    best: dict[str, EvidencePath] = {}
+    for p in paths:
+        held = best.get(p.reads)
+        if held is None or p.score > held.score:
+            best[p.reads] = p
+    return list(best.values())
+
+
 def combine_paths(paths: list[EvidencePath]) -> Conviction:
     """The strongest directional evidence, with disagreement priced in.
 
@@ -201,8 +270,13 @@ def combine_paths(paths: list[EvidencePath]) -> Conviction:
     Disagreement takes the stronger path and penalises it. Both are recorded
     either way, so a decision can always be read back to the evidence that made
     it.
+
+    **Two readings of one instrument are one observation.** Corroboration here
+    means independent observations, and paths that share an instrument are not
+    independent however differently they are named -- so only the strongest of
+    each instrument scores, while every path stays in the audit trail.
     """
-    live = [p for p in paths if p.is_directional]
+    live = _one_per_instrument(p for p in paths if p.is_directional)
     if not live:
         why = "; ".join(p.why for p in paths) or "no evidence"
         return Conviction(0.0, "unclear", "none", "single", list(paths), why)

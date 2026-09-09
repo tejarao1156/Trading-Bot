@@ -90,7 +90,10 @@ def hourly_sigma(spot: float, annual_vol: float | None) -> float | None:
 
 
 def structural_reading(vols: dict[dt.date, VolReading], chart: Regime | None,
-                       accuracy: DataAccuracy | None) -> ConfidenceReading | None:
+                       accuracy: DataAccuracy | None, *,
+                       ceiling: float = 1.0,
+                       in_event_window: str | None = None,
+                       ) -> ConfidenceReading | None:
     """A thesis built from market structure alone, when there is no news.
 
     Deliberately hard to satisfy, and capped well below what news can reach.
@@ -110,6 +113,12 @@ def structural_reading(vols: dict[dt.date, VolReading], chart: Regime | None,
     The ceiling is 0.80. That is not a tuned value: it is below the 0.90 STRONG
     band, so a structural thesis can never reach full size, and above the 0.75
     act threshold, so it can trade when everything aligns.
+
+    ``ceiling`` is the capability ladder's, and ``in_event_window`` the blackout
+    the caller has already resolved. Both used to reach the news path only, so a
+    degraded bot inside an earnings blackout could still open a structural
+    position: neither the ladder's ceiling nor the blackout knew this path
+    existed.
     """
     if accuracy is None or not accuracy.is_tradeable:
         return None
@@ -122,14 +131,19 @@ def structural_reading(vols: dict[dt.date, VolReading], chart: Regime | None,
     if front is None or front.richness is not Richness.CHEAP:
         return None
     return explain(
-        min(0.80, 0.80 * front.buyer_factor / 1.10),
+        min(0.80, 0.80 * front.buyer_factor / 1.10, ceiling),
         direction=direction, timing="unscheduled", components={},
         sources=["market structure"], data=accuracy,
+        in_event_window=in_event_window, carried_by="structure",
+        ceiling=ceiling,
     )
 
 
 def chart_only_reading(chart: Regime | None,
-                       accuracy: DataAccuracy | None) -> ConfidenceReading | None:
+                       accuracy: DataAccuracy | None, *,
+                       ceiling: float = 1.0,
+                       in_event_window: str | None = None,
+                       ) -> ConfidenceReading | None:
     """A reading carried by the chart alone, for the quiet-news case.
 
     Deliberately thin. It supplies a *direction* and a low confidence, and the
@@ -149,9 +163,10 @@ def chart_only_reading(chart: Regime | None,
     if direction not in ("up", "down"):
         return None
     return explain(
-        0.20,      # a floor, not a forecast: score_contract does the work
+        min(0.20, ceiling),   # a floor, not a forecast: score_contract does the work
         direction=direction, timing="unscheduled", components={},
         sources=["chart"], data=accuracy,
+        in_event_window=in_event_window, carried_by="chart", ceiling=ceiling,
     )
 
 
@@ -367,15 +382,26 @@ def build_view(
             timing=classify_timing(cluster, now=at),
             components=score.components, sources=sorted(cluster.origins),
             data=accuracy, in_event_window=window.name if window else None,
+            carried_by="news", ceiling=confidence_ceiling,
         )
         if best is None or reading.confidence > best.confidence:
             best, best_cluster = reading, cluster
 
+    # The blackout and the capability ceiling reach every path, not just news.
+    # They used to be arguments to this one `explain` call, so a structural or
+    # chart-carried cycle -- which is most cycles, since Tesla files an 8-K a
+    # median of 21 days apart -- was neither capped by the ladder nor stopped by
+    # an earnings blackout.
+    blackout = window.name if window else None
     carried_by = "news"
     if best is None:
-        best, best_cluster, carried_by = structural_reading(vols, chart, accuracy), None, "structure"
+        best, best_cluster, carried_by = structural_reading(
+            vols, chart, accuracy, ceiling=confidence_ceiling,
+            in_event_window=blackout), None, "structure"
     if best is None:
-        best, carried_by = chart_only_reading(chart, accuracy), "chart"
+        best, carried_by = chart_only_reading(
+            chart, accuracy, ceiling=confidence_ceiling,
+            in_event_window=blackout), "chart"
     if best is None:
         carried_by = "none"
         notes.append(f"no news cluster above the {NEWS_FLOOR:.0%} floor, no "
