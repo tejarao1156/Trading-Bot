@@ -32,7 +32,7 @@ from __future__ import annotations
 
 import datetime as dt
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from tbot.compute.confidence import assess_data
 from tbot.data.chain import ChainSnapshot
@@ -81,6 +81,18 @@ class ChainAttempt:
     age_measured: bool = False
     error: str = ""
 
+    volume_unknown: int = 0
+    open_interest_unknown: int = 0
+    """Quoted rows for which the source published no figure at all.
+
+    Measured on the live Nasdaq chain of 2026-09-09: 36.8% of 2,201 quoted rows
+    for volume and 28.9% for open interest. Each becomes a conservative zero in
+    the quote, which every consumer reads safely, and until this counter nothing
+    anywhere said the zeros were ours. A source that answers with two thirds of
+    its liquidity figures missing is a different source from one that answers in
+    full, and the reader of `/api/confidence` should be able to see which.
+    """
+
     @property
     def quotable_share(self) -> float:
         return self.quotable / self.contracts if self.contracts else 0.0
@@ -90,11 +102,18 @@ class ChainAttempt:
             return f"{self.name}: not asked ({self.error})"
         if not self.ok:
             return f"{self.name}: failed ({self.error})"
+        unpublished = ""
+        if self.quotable and (self.volume_unknown or self.open_interest_unknown):
+            unpublished = (
+                f", volume unpublished on {self.volume_unknown / self.quotable:.0%}"
+                f" and open interest on "
+                f"{self.open_interest_unknown / self.quotable:.0%}")
         return (
             f"{self.name}: {self.contracts} contracts, "
             f"{self.quotable_share:.0%} two-sided, {self.tradeable} tradeable, "
             f"quality {self.quality:.0%}"
             + ("" if self.age_measured else ", age assumed")
+            + unpublished
         )
 
 
@@ -112,6 +131,16 @@ class Agreement:
     against: str = ""
     at: dt.datetime | None = None
 
+    expired: bool = False
+    """Whether this is an aged-out measurement rather than a current one.
+
+    An expired agreement carries ``error=None``, because the number is what
+    downstream acts on and there is no current one: it reached ``assess_data``
+    as ``cross_source_error`` and bought back a penalty nobody had re-measured.
+    The rest of the record survives so the staleness is visible instead of the
+    check simply reading as "never done".
+    """
+
     def age_s(self, now: dt.datetime) -> float | None:
         return None if self.at is None else (now - self.at).total_seconds()
 
@@ -120,6 +149,9 @@ class Agreement:
         return age is not None and age <= max_age_s
 
     def describe(self) -> str:
+        if self.expired:
+            return (f"{self.against} last agreed across {self.compared} shared "
+                    f"contracts, but that check is too old to count")
         if self.error is None:
             return "no cross-check yet"
         return (f"{self.against} agrees to {self.error:.2%} "
@@ -240,8 +272,29 @@ class ChainRouter:
     number that barely moves.
     """
 
+    agreement_max_age_s: float = 1200.0
+    """How long a successful cross-check may still be reported as current.
+
+    It was forever. Once the partner source stopped answering -- Yahoo returned
+    429 on every request for a whole day, and this bot has run on one chain
+    source before -- the router went on reporting two sources agreeing on the
+    strength of a comparison between two books that no longer existed. That is
+    worth 0.03 of the confidence ceiling every cycle, from `assess_data`'s
+    agreement term, and confidence must clear 0.75 to act.
+
+    Twice the 600s refresh interval, so one failed refresh does not discard a
+    measurement, and equal to ``max_chain_staleness_s``: a cross-check is a
+    statement about two chains, and it should not outlive the age at which the
+    bot refuses to price from a chain at all.
+    """
+
     agreement: Agreement | None = None
-    """The most recent successful cross-check, carried forward between checks."""
+    """The most recent successful cross-check, carried forward between checks.
+
+    Carried forward, not reported forward: `_reported_agreement` decides whether
+    it is still current. This field keeps its original timestamp so a failing
+    cross-check is retried on the next cycle rather than every ten minutes.
+    """
 
     publish_chosen: Callable[[ChainSnapshot], None] | None = None
     """Called with the winning snapshot *before* the cross-check runs.
@@ -281,11 +334,15 @@ class ChainRouter:
 
             accuracy = assess_data(snap)
             tradeable = self._tradeable(snap)
+            quotable = snap.quotable()
             attempt = ChainAttempt(
                 name=name, ok=True, contracts=len(snap.quotes),
-                quotable=len(snap.quotable()), quality=accuracy.score,
+                quotable=len(quotable), quality=accuracy.score,
                 tradeable=tradeable,
                 age_s=snap.data_age_s, age_measured=snap.age_is_measured,
+                volume_unknown=sum(1 for q in quotable if not q.volume_known),
+                open_interest_unknown=sum(
+                    1 for q in quotable if not q.open_interest_known),
             )
             attempts.append(attempt)
 
@@ -301,7 +358,7 @@ class ChainRouter:
                     and tradeable >= self.min_tradeable):
                 self._cross_check(snap, name, now)
                 self.last = ChainSelection(snap, name, accuracy.score, attempts,
-                                           agreement=self.agreement)
+                                           agreement=self._reported_agreement(now))
                 return self.last
 
         if best is None:
@@ -314,8 +371,21 @@ class ChainRouter:
         rank, snap, name = best
         self._cross_check(snap, name, now)
         self.last = ChainSelection(snap, name, rank[2], attempts, below_bar=True,
-                                   agreement=self.agreement)
+                                   agreement=self._reported_agreement(now))
         return self.last
+
+    def _reported_agreement(self, now: dt.datetime) -> Agreement | None:
+        """The cross-check, if it is still about the market being priced.
+
+        Past ``agreement_max_age_s`` the measurement is handed on with its error
+        removed rather than dropped, so the dashboard says the check went stale
+        instead of saying it never happened.
+        """
+        if self.agreement is None or self.agreement.error is None:
+            return self.agreement
+        if self.agreement.is_fresh(now, self.agreement_max_age_s):
+            return self.agreement
+        return replace(self.agreement, error=None, expired=True)
 
     def _tradeable(self, snap: ChainSnapshot) -> int:
         """How many contracts the account could buy from this snapshot.
