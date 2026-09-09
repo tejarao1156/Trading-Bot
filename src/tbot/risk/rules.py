@@ -138,11 +138,19 @@ def passes_liquidity(quote, config: dict, *, is_long: bool = True) -> bool:
 
 def r3_liquidity_gate(intent: OrderIntent, ctx: RuleContext) -> Verdict:
     """Bid-ask at most 5% of mid and open interest at least 200, on **every** leg.
-    Premium at least $5 on the **long** leg only.
+    Premium at least $0.50 on the **long** leg only.
 
     Measured on 4,505 quotable TSLA contracts: options under $0.25 have a median
     bid-ask of 100% of mid, and the $0.50-$1.00 bucket 50%. Those are unbuyable
     at any edge. Above $5 the median falls to 6.5%, and above $15 to 3.3%.
+
+    The floor is ``min_premium``, and it is $0.50, not the "$5" this docstring
+    claimed until 2026-09-09. The floor was only ever a proxy for "cheap options
+    have terrible spreads", which ``max_spread_fraction`` measures directly; at
+    a $2.00 floor the operator's per-contract cap left zero tradeable contracts,
+    and at $0.50 thirty-nine survive with a 3.4% median spread. A docstring
+    citing a limit ten times the enforced one makes every acceptance between
+    them look like a bug.
 
     The premium floor deliberately does not apply to the short leg of a spread.
     The short leg is further out of the money and therefore always cheaper, so a
@@ -173,10 +181,17 @@ def r3_liquidity_gate(intent: OrderIntent, ctx: RuleContext) -> Verdict:
 
 
 def r4_single_leg_delta(intent: OrderIntent, ctx: RuleContext) -> Verdict:
-    """A single leg sits between delta 0.40 and 0.65.
+    """A single leg sits between delta 0.08 and 0.65.
 
     Lower deltas need implausible moves to reach a target: a delta-0.11 contract
-    needs TSLA to move $4.61 to gain $50.
+    needs TSLA to move $4.61 to gain $50. That is the cost of the band's lower
+    edge, and it is paid deliberately: the highest delta a per-contract cap of
+    this size could reach on the live chain was 0.12, so a 0.40 floor excluded
+    everything affordable, which is a halt rather than a rule.
+
+    The band is ``single_leg_delta_min``/``max``. This docstring said "0.40 and
+    0.65" until 2026-09-09, months after config was widened to 0.08, so a reader
+    checking whether a delta-0.12 acceptance was correct was told it was a bug.
     """
     if intent.is_spread:
         return Verdict.ok("R4", "not a single leg")
@@ -210,6 +225,19 @@ def r6_profit_target(intent: OrderIntent, ctx: RuleContext) -> Verdict:
     Measured: friction runs $15-$46 per round trip, so a $100 target loses 15% to
     46% of itself before the trade can be right. The honest floor is about $150
     on a single leg.
+
+    Both sides are **per contract**, and that is the whole of this rule's care
+    about size. ``profit_target`` is documented per contract and all three
+    producers set it that way; ``intent.round_trip_friction()`` is the whole
+    order and multiplies by quantity. Comparing the two directly made the
+    required threshold grow with size while the target it was measured against
+    stood still, so a $40 target against $4.00 of friction passed at one
+    contract and was rejected at two. Position sizing above one contract was
+    structurally impossible, which app.py's `sig.quantity` path reaches.
+
+    A cost ratio is scale-free: buying twice as much of the same contract doubles
+    both the friction and the money at stake, and does not make the trade any
+    cheaper or dearer relative to its target.
     """
     mult = ctx.config["target_friction_multiple"]
     friction = intent.round_trip_friction()
@@ -217,24 +245,37 @@ def r6_profit_target(intent: OrderIntent, ctx: RuleContext) -> Verdict:
         return Verdict.fail("R6", "friction not computable from these quotes")
     if intent.profit_target is None:
         return Verdict.fail("R6", "no profit target set")
-    required = friction * mult
+    per_contract = friction / max(1, intent.quantity)
+    required = per_contract * mult
     if intent.profit_target < required:
         return Verdict.fail(
             "R6",
-            f"target ${intent.profit_target:.0f} below {mult:.0f}x friction (${required:.0f})",
+            f"target ${intent.profit_target:.0f} a contract below {mult:.0f}x "
+            f"friction (${required:.0f})",
         )
     return Verdict.ok("R6")
 
 
 def r7_friction_budget(intent: OrderIntent, ctx: RuleContext) -> Verdict:
-    """The day's bid-ask spend is capped at 1% of capital.
+    """The day's bid-ask spend is capped at 2.5% of capital.
 
     This is what replaces a fixed trades-per-day number. Thirty trades a day at
     measured friction would cost several times the account.
+
+    The figure is ``daily_friction_budget_fraction`` and it is 2.5%, not the 1%
+    this docstring claimed until 2026-09-09. It was moved on measurement -- two
+    single legs cost 1.5% of a $2,000 account in bid-ask and one 15-30 wide
+    debit spread costs 2.0%, so a 1% budget blocked every wide spread, which is
+    the instrument the friction measurements say to prefer -- and the docstring
+    was left describing a limit no longer enforced.
     """
     frac = ctx.config["daily_friction_budget_fraction"]
     budget = ctx.account.equity * frac
-    friction = intent.round_trip_friction() or 0.0
+    friction = intent.round_trip_friction()
+    if friction is None:
+        # `or 0.0` here charged a one-sided quote nothing at all. Unknown is not
+        # zero, least of all inside the rule whose only job is adding costs up.
+        return Verdict.fail("R7", "friction not computable from these quotes")
     spent = ctx.account.friction_spent_today
     if spent + friction > budget:
         note = ""
@@ -406,11 +447,31 @@ def r16_operator_limits(intent: OrderIntent, ctx: RuleContext) -> Verdict:
 
     budget = ctx.config.get("daily_trading_budget")
     if budget:
-        deployed = ctx.account.equity - ctx.account.cash
-        if deployed + intent.net_debit > budget:
+        # The operator's budget is money *spent today*, which is what
+        # `spent_today` holds. It used to be `equity - cash`, which is
+        # mark-to-market exposure: it counts positions opened on earlier days
+        # and it moves with the mark rather than with anything the account
+        # spent. One position bought last week and marked at $1,600 exhausted a
+        # $1,600 "daily budget" before the opening bell, and the rejection said
+        # "would deploy $X today" about money nobody had spent today. R15 is the
+        # rule that governs exposure, and it does so on its own measurement.
+        spent = ctx.account.spent_today
+        if spent is None:
+            # Unknown, so the gate is not dropped -- but it stops claiming to be
+            # something it is not. Neither producer supplies the day's spend
+            # yet; until one does this is the old exposure figure, named.
+            exposure = ctx.account.equity - ctx.account.cash
+            if exposure + intent.net_debit > budget:
+                return Verdict.fail(
+                    "R16",
+                    f"${exposure + intent.net_debit:,.0f} of open exposure, over the "
+                    f"${budget:,.0f} daily budget -- measured as mark-to-market "
+                    f"exposure, not today's spend, which was not supplied",
+                )
+        elif spent + intent.net_debit > budget:
             return Verdict.fail(
                 "R16",
-                f"would deploy ${deployed + intent.net_debit:,.0f} today, over the "
+                f"would spend ${spent + intent.net_debit:,.0f} today, over the "
                 f"${budget:,.0f} daily budget",
             )
 
@@ -451,6 +512,17 @@ def r14_buying_power(intent: OrderIntent, ctx: RuleContext) -> Verdict:
 
     This is what replaced the Pattern Day Trader rule: intraday maintenance
     excess is monitored continuously rather than day trades being counted.
+
+    The two tests below are the same inequality against two different broker
+    quantities, and today they are the same *number* as well: both
+    ``Engine._account_state`` and ``LabRunner._account_state`` pass
+    ``max(portfolio.cash, 0.0)`` for ``buying_power`` and for
+    ``maintenance_excess``, so the second check cannot fire unless the first
+    already has. They are kept apart rather than merged because they are not the
+    same fact -- a real broker reports buying power and maintenance excess
+    separately, and they diverge the moment the account holds anything on
+    margin. The duplication to remove is in the two producers, which is where a
+    real maintenance figure has to come from; it is not fixable here.
     """
     if intent.net_debit > ctx.account.buying_power:
         return Verdict.fail(

@@ -53,7 +53,13 @@ class OrderIntent:
 
     @property
     def net_debit(self) -> float:
-        """Cost per contract in dollars."""
+        """Cost of the **whole order** in dollars, size included.
+
+        Named per-contract in its own docstring until 2026-09-09 while
+        multiplying by quantity, next to a `profit_target` that really is per
+        contract. R6 compared the two and rejected every order above one
+        contract; the docstring was the reason nobody saw it.
+        """
         return self.limit_price * 100.0 * self.quantity
 
     @property
@@ -107,3 +113,19 @@ class AccountState:
     open_positions: int = 0
     maintenance_excess: float = 0.0
     trades_today: int = 0
+    spent_today: float | None = None
+    """Premium paid to open positions on the Eastern market date, in dollars.
+
+    What the operator's ``daily_trading_budget`` is actually about. R16 was
+    reading ``equity - cash`` for it, which is mark-to-market exposure: it
+    counts positions opened on earlier days and it moves with the mark rather
+    than with anything the account spent, so a position bought last week and
+    marked at the budget exhausted "today's" budget before the opening bell.
+
+    ``None`` rather than ``0.0`` because unknown is not zero and a zero here
+    would silently hand back a whole budget nobody measured. Neither producer
+    supplies it yet -- ``Engine._account_state`` and ``LabRunner._account_state``
+    both have to sum the day's entry debits from the book -- and until one does,
+    R16 keeps enforcing the exposure figure and says in its rejection that that
+    is what it measured.
+    """
