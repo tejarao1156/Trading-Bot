@@ -29,8 +29,10 @@ from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from enum import StrEnum
+from urllib.parse import parse_qs, urlsplit
 
 __all__ = [
+    "AGGREGATOR_SOURCES",
     "HALF_LIFE_S",
     "SOCIAL_SOURCES",
     "SOURCE_RELIABILITY",
@@ -43,6 +45,7 @@ __all__ = [
     "classify",
     "cluster_items",
     "normalise_title",
+    "origin_from_url",
     "score_cluster",
     "title_hash",
     "title_similarity",
@@ -156,6 +159,21 @@ SOURCE_RELIABILITY: dict[str, float] = {
 TIER1 = frozenset({"sec_edgar", "nasdaq_halts", "fred", "nhtsa"})
 SOCIAL_SOURCES = frozenset({"stocktwits", "reddit"})
 SOCIAL_CONFIDENCE_CAP = 0.30
+
+# Feeds that only ever re-publish other outlets' work. They add reach, never
+# confirmation, so they may corroborate through the domain they point at and
+# never on their own name -- which is what each of their own spec notes says.
+# Measured live 2026-09-09: bing_news was the sole origin key of 5 of the 18
+# clusters the bot held, scoring C = 0.30 on the strength of its own name, and
+# every one of its links resolved to somebody else's article.
+AGGREGATOR_SOURCES = frozenset({"bing_news", "google_news", "gdelt"})
+
+# The hosts those aggregators redirect through. Bing's RSS wraps every link as
+# ``bing.com/news/apiclick.aspx?...&url=<the real article>``, so the naive
+# netloc of a Bing item is "bing.com" for every story it carries -- one origin
+# key covering unrelated publishers, which is worse than no key at all.
+_REDIRECTOR_HOSTS = frozenset({"bing.com", "google.com", "msn.com"})
+_NESTED_URL_PARAMS = ("url", "u", "q")
 
 # How fast a story stops being tradeable.
 #
@@ -367,6 +385,43 @@ def classify(title: str, *, is_filing: bool = False) -> EventClass:
     return EventClass.UNCLASSIFIED
 
 
+def origin_from_url(url: str | None, *, _depth: int = 0) -> str | None:
+    """The publishing domain behind an article link, or ``None`` if unknowable.
+
+    This is what makes corroboration count origination rather than delivery.
+    Until 2026-09-09 origin came only from an RSS ``<source>`` element, and a
+    probe of every reachable feed in the source list found **0 of 351 items**
+    carrying one -- so every origin key in the live system was a feed name, and
+    the link that names the real publisher was parsed, stored and never read.
+
+    Two feeds carrying one article is not two sources. Seen live in the same
+    minute: Seeking Alpha article 4944035 sat in both the `seeking_alpha` feed
+    and the `bing_news` feed, and the bot held it as two independent origins.
+
+    Aggregator redirectors are unwrapped rather than trusted, because their own
+    netloc names no publisher: every Bing link is ``bing.com`` whoever wrote the
+    story. Where nothing can be unwrapped the answer is ``None`` -- unknown, not
+    the aggregator, and not invented.
+    """
+    if not url:
+        return None
+    parts = urlsplit(url.strip())
+    host = parts.netloc.lower().split("@")[-1].split(":")[0].removeprefix("www.")
+    if "." not in host:
+        return None
+    registrable = ".".join(host.rsplit(".", 2)[-2:])
+    if registrable in _REDIRECTOR_HOSTS:
+        if _depth:                      # a wrapper inside a wrapper is a loop
+            return None
+        params = parse_qs(parts.query)
+        for key in _NESTED_URL_PARAMS:
+            for value in params.get(key, ()):
+                if value.lower().startswith(("http://", "https://")):
+                    return origin_from_url(value, _depth=_depth + 1)
+        return None
+    return host
+
+
 @dataclass(frozen=True, slots=True)
 class NewsItem:
     news_id: str
@@ -380,8 +435,25 @@ class NewsItem:
 
     @property
     def origin(self) -> str:
-        """Origination key for corroboration. Falls back to the delivering feed."""
+        """Origination key for corroboration.
+
+        Falls back to the delivering feed, which is honest for a publisher's own
+        feed -- electrek.co's feed carries Electrek's reporting -- and is a lie
+        for an aggregator, which is why `corroborates` exists.
+        """
         return self.origin_domain or self.source
+
+    @property
+    def corroborates(self) -> bool:
+        """Whether this item may count as an independent originating source.
+
+        An aggregator with no readable publisher is an unknown origin, and an
+        unknown origin confirms nothing. Falling back to its feed name let
+        bing_news confirm stories on its own name at C = 0.30 -- 5 of the 18
+        live clusters on 2026-09-09 -- while its own spec note says it can
+        corroborate only through the originating domain.
+        """
+        return self.origin_domain is not None or self.source not in AGGREGATOR_SOURCES
 
     @property
     def reliability(self) -> float:
@@ -440,7 +512,13 @@ class NewsCluster:
 
     @property
     def origins(self) -> set[str]:
-        return {i.origin for i in self.items}
+        """The independent publishers behind this cluster.
+
+        Only items that may corroborate are counted, so the set the dashboard
+        prints is the same set the score divides its confidence over. An
+        aggregator whose publisher could not be read appears in neither.
+        """
+        return {i.origin for i in self.items if i.corroborates}
 
     @property
     def is_social_only(self) -> bool:
@@ -542,6 +620,8 @@ def score_cluster(
     # Corroboration over ORIGINATING sources, so syndication does not inflate it.
     best_by_origin: dict[str, float] = {}
     for item in cluster.items:
+        if not item.corroborates:
+            continue          # unknown origin: it confirms nothing, so it votes on nothing
         best_by_origin[item.origin] = max(best_by_origin.get(item.origin, 0.0), item.reliability)
     if any(i.is_tier1 for i in cluster.items):
         c = 1.0

@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from tbot.data.chain import ChainSnapshot, parse_cboe
 from tbot.data.chain_router import SourceNotDue
 from tbot.data.fetch import SEC_USER_AGENT, Fetcher, FetchResult
-from tbot.data.news import NewsItem, TimestampKind, TimestampPrecision
+from tbot.data.news import NewsItem, TimestampKind, TimestampPrecision, origin_from_url
 
 log = logging.getLogger(__name__)
 
@@ -79,6 +79,13 @@ def parse_rss(body: bytes, source: str) -> list[NewsItem]:
 
     A feed that parses to zero items is not an error here. It is reported as
     such and the health layer decides, because a feed can legitimately be quiet.
+
+    The originating publisher comes from the ``<source>`` element where a feed
+    emits one and otherwise from the article link, because **no feed emits
+    one**: probed 2026-09-09 across every reachable feed in `NEWS_SOURCES`, 0 of
+    351 items carried a ``<source>``. Reading only that element meant every
+    origin key in the live system was a feed name, so one article delivered by
+    two feeds counted as two independent confirmations.
     """
     try:
         root = ET.fromstring(body)
@@ -93,10 +100,12 @@ def parse_rss(body: bytes, source: str) -> list[NewsItem]:
         published = _parse_rfc822(node.findtext("pubDate") or "")
         link = node.findtext("link")
         guid = node.findtext("guid") or link or title
-        origin = None
         src_node = node.find("source")
-        if src_node is not None and src_node.text:
-            origin = src_node.text.strip()
+        # A feed that states who wrote the story is better evidence than the
+        # domain it happens to link to, so it still wins where it exists.
+        origin = (src_node.text.strip()
+                  if src_node is not None and src_node.text
+                  else origin_from_url(link))
         items.append(
             NewsItem(
                 news_id=f"{source}:{guid}",
@@ -124,6 +133,7 @@ def parse_rss(body: bytes, source: str) -> list[NewsItem]:
                 source=source,
                 title=title,
                 published_ts=published,
+                origin_domain=origin_from_url(link),
                 url=link,
                 ts_kind=TimestampKind.ACCEPTED if source == "sec_edgar"
                 else TimestampKind.PUBLISHED,
@@ -399,10 +409,31 @@ def fetch_news(
             items.extend(_LAST_ITEMS.get(spec.name, ()))
             continue
         if not result.ok:
+            # A failed request is a fact about the host, not about the news.
+            # This branch used to `continue`, which deleted that feed's stories
+            # for the cycle: pr_newswire fails about one request in three
+            # (measured 2026-09-08, 18 of 54 requests answered 301 to a target
+            # that returns 404), so a cluster lost an origin on a third of
+            # cycles and the same story was tradeable on one cycle and not the
+            # next. The failure is already recorded against health by the
+            # fetcher, which is where a flaky host belongs; the items stay,
+            # carrying their own timestamps, and the recency term retires them.
+            items.extend(_LAST_ITEMS.get(spec.name, ()))
             continue
         parsed = spec.parser(result.body, spec.name)
-        _LAST_ITEMS[spec.name] = tuple(parsed)
-        items.extend(parsed)
+        if parsed:
+            _LAST_ITEMS[spec.name] = tuple(parsed)
+            items.extend(parsed)
+        else:
+            # An empty parse is almost always a truncated or error body. Writing
+            # it over the cache made the loss permanent -- the feed then stayed
+            # silent through every following 304 as well -- so the last real
+            # parse is kept and replayed instead. An RSS body carries the
+            # source's whole recent window, so a feed that is genuinely quiet
+            # republishes the same items and this replays what it would have
+            # returned anyway. Health is still told the request succeeded, with
+            # no content timestamp, which is what an unreadable body is.
+            items.extend(_LAST_ITEMS.get(spec.name, ()))
         newest = max((i.published_ts for i in parsed if i.published_ts), default=None)
         if (health := fetcher.registry.sources.get(spec.name)) is not None:
             health.record_success(now, content_ts=newest)

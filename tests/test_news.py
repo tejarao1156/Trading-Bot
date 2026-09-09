@@ -556,3 +556,68 @@ def test_an_unplaceable_headline_stays_unknown():
     cluster = NewsCluster(cluster_id="c2", items=[item],
                           event_class=EventClass.UNCLASSIFIED)
     assert classify_timing(cluster, now=now) is Timing.UNKNOWN
+
+
+# --------------------------------------------- origination, not delivery
+def test_a_syndicated_story_counted_one_origin_per_carrier():
+    """The syndication trap the score exists to avoid, in the numbers.
+
+    One wire release, three outlets rewriting it. Counting the delivering feed
+    gives C = 1 - (1-0.42)(1-0.36)(1-0.27) = 0.729 and confidence 0.510 at
+    R = 0.70 and D = 1; counting the one originating domain gives C = 0.42 and
+    confidence 0.294. NEWS_FLOOR is 0.40, so the inflated story becomes the
+    thesis the bot trades while the honest one is dropped -- a position opened
+    on corroboration that does not exist.
+    """
+    carriers = ["benzinga", "investing_com", "motley_fool"]
+    headline = "Tesla recalls 200,000 Model Y"
+    inflated = NewsCluster(
+        cluster_id="c1", event_class=EventClass.RECALL,
+        items=[item(s, headline, origin=s) for s in carriers])
+    honest = NewsCluster(
+        cluster_id="c2", event_class=EventClass.RECALL,
+        items=[item(s, headline, origin="prnewswire.com") for s in carriers])
+
+    assert score_cluster(inflated, T0).c == pytest.approx(0.729, abs=5e-3)
+    assert score_cluster(honest, T0).c == pytest.approx(0.42, abs=5e-3)
+    assert score_cluster(honest, T0).confidence < 0.40 < score_cluster(
+        inflated, T0).confidence
+
+
+def test_an_aggregator_of_unknown_origin_corroborated_on_its_own_name():
+    """bing_news is an aggregator: it re-publishes other outlets' work.
+
+    Its own spec note says it can only corroborate through the originating
+    domain, never on its own, but `origin` fell back to the feed name, so it
+    scored C = 0.30 as though it had reported the story itself. Measured live
+    on 2026-09-09 it was the sole origin of 5 of the 18 clusters the bot held.
+
+    With no readable publisher the honest answer is that the origin is unknown,
+    and an unknown origin corroborates nothing.
+    """
+    unknown = NewsCluster(
+        cluster_id="c3", event_class=EventClass.RECALL,
+        items=[item("bing_news", "Tesla recalls 200,000 Model Y")])
+    assert unknown.origins == set(), "an unknown origin is not an origin"
+    assert score_cluster(unknown, T0).c == 0.0
+
+    known = NewsCluster(
+        cluster_id="c4", event_class=EventClass.RECALL,
+        items=[item("bing_news", "Tesla recalls 200,000 Model Y",
+                    origin="usatoday.com")])
+    assert known.origins == {"usatoday.com"}
+    assert score_cluster(known, T0).c > 0.0
+
+
+def test_a_publisher_feed_with_no_link_still_counts_as_itself():
+    """Only aggregators lose their vote. A publisher's own feed is the origin.
+
+    Electrek's feed carries Electrek's reporting, so an item from it with no
+    readable link is still one independent origin -- keyed by the feed name
+    rather than by the domain, which is the same publisher either way.
+    """
+    cluster = NewsCluster(
+        cluster_id="c5", event_class=EventClass.RECALL,
+        items=[item("electrek", "Tesla recalls 200,000 Model Y")])
+    assert cluster.origins == {"electrek"}
+    assert score_cluster(cluster, T0).c > 0.0

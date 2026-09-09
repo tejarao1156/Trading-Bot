@@ -70,6 +70,24 @@ def fetcher(registry):
     f.close()
 
 
+@pytest.fixture(autouse=True)
+def _empty_replay_cache():
+    """Start every test with no replayed news.
+
+    `_LAST_ITEMS` is process-global by design -- one bot, one memory of what
+    each feed last said -- and that is right in production and wrong in a suite,
+    where another test's live fetch leaks into this one. Found the moment a
+    failed fetch began replaying instead of dropping: with real MarketWatch
+    items left in the cache by an earlier test, a feed mocked to 403 here
+    "delivered" ten stories.
+    """
+    from tbot.data.sources import _LAST_ITEMS
+
+    _LAST_ITEMS.clear()
+    yield
+    _LAST_ITEMS.clear()
+
+
 # ------------------------------------------------------------------ parsing
 def test_rss_parses_items_with_timestamps():
     items = parse_rss(RSS, "cnbc")
@@ -79,12 +97,20 @@ def test_rss_parses_items_with_timestamps():
 
 
 def test_rss_records_the_originating_publisher_separately():
-    """EC-93: corroboration must count origination, not the delivering feed."""
+    """EC-93: corroboration must count origination, not the delivering feed.
+
+    The last assertion used to read ``items[1].origin == "cnbc"  # falls back to
+    the feed``, and that encoded the defect rather than guarding against it: it
+    passed only because the fixture hand-writes a ``<source>`` element that no
+    live feed emits, so the one item without one silently became its carrier.
+    Replaced 2026-09-09 with the link's publisher, which is what corroboration
+    has to count.
+    """
     items = parse_rss(RSS, "cnbc")
     assert items[0].source == "cnbc"
     assert items[0].origin_domain == "reuters.com"
     assert items[0].origin == "reuters.com"
-    assert items[1].origin == "cnbc"        # falls back to the feed
+    assert items[1].origin == "example.com"     # from the link, not the feed
 
 
 def test_atom_is_parsed_too():
@@ -463,3 +489,147 @@ def test_a_304_with_nothing_cached_is_still_not_usable(fetcher):
     assert r.status == 304
     assert r.body is None
     assert not r.ok
+
+
+# --------------------------------------- origination, the syndication trap
+# Two feeds, one article. Both bodies are the live shapes, copied from a probe
+# of the running source list on 2026-09-09: Bing wraps every link in its own
+# apiclick redirector with the publisher in the `url=` parameter, and Seeking
+# Alpha links straight at itself. On that probe these exact two items -- same
+# headline, same Seeking Alpha article id 4944035 -- were sitting in both feeds
+# at the same moment.
+BING_SYNDICATED = b"""<?xml version="1.0"?><rss version="2.0"><channel>
+<item><title>Tesla: Still Far Away From Being A Convenient Investment</title>
+<pubDate>Tue, 08 Sep 2026 13:45:00 GMT</pubDate>
+<link>http://www.bing.com/news/apiclick.aspx?ref=FexRss&amp;aid=&amp;tid=6aa0ee4f&amp;url=https%3a%2f%2fseekingalpha.com%2farticle%2f4944035-tesla-still-far-away-from-being-a-convenient-investment&amp;c=6018526274619843212&amp;mkt=en-us</link>
+<guid>bing-1</guid></item>
+</channel></rss>"""
+
+SEEKING_ALPHA_SYNDICATED = b"""<?xml version="1.0"?><rss version="2.0"><channel>
+<item><title>Tesla: Still Far Away From Being A Convenient Investment</title>
+<pubDate>Tue, 08 Sep 2026 13:45:00 GMT</pubDate>
+<link>https://seekingalpha.com/article/4944035-tesla-still-far-away-from-being-a-convenient-investment?source=feed_symbol_TSLA</link>
+<guid>sa-1</guid></item>
+</channel></rss>"""
+
+# The same aggregator item with no publisher to read: Bing's own search page.
+BING_UNREADABLE = b"""<?xml version="1.0"?><rss version="2.0"><channel>
+<item><title>Tesla: Still Far Away From Being A Convenient Investment</title>
+<pubDate>Tue, 08 Sep 2026 13:45:00 GMT</pubDate>
+<link>https://www.bing.com/news/search?q=Tesla+TSLA</link>
+<guid>bing-2</guid></item>
+</channel></rss>"""
+
+
+def test_corroboration_counted_the_feed_name_because_no_feed_emits_a_source_element():
+    """EC-93 was only half fixed, and the missing half is the half that trades.
+
+    `parse_rss` set `origin_domain` from an RSS `<source>` element and nothing
+    else, so `NewsItem.origin` fell back to the delivering feed. Probed live on
+    2026-09-09 across every reachable feed in `NEWS_SOURCES` -- cnbc,
+    marketwatch, seeking_alpha, electrek, teslarati, investing_com, benzinga,
+    globe_newswire, inside_evs, not_a_tesla_app, motley_fool and bing_news --
+    **not one item carried a `<source>` element**: 0 of 351. Every origin key
+    the live bot held was therefore a feed name, confirmed against
+    127.0.0.1:8787 the same morning: across 18 clusters the keys were
+    `bing_news`, `not_a_tesla_app`, `teslarati`, `seeking_alpha`, `electrek`
+    and `inside_evs`, and the only domain-shaped key in the whole set was
+    `stocktwits.com`, which is hard-coded in `parse_stocktwits`.
+
+    The link -- which carries the real publisher -- was parsed, stored on
+    `NewsItem.url`, and read by nothing.
+    """
+    bing = parse_rss(BING_SYNDICATED, "bing_news")[0]
+    sa = parse_rss(SEEKING_ALPHA_SYNDICATED, "seeking_alpha")[0]
+
+    assert bing.origin == "seekingalpha.com"
+    assert sa.origin == "seekingalpha.com"
+    assert bing.origin == sa.origin, "one article cannot corroborate itself"
+
+
+def test_one_article_in_two_feeds_scored_as_two_independent_origins():
+    """The cost, end to end: parse, cluster, score.
+
+    Counting the delivering feed gives C = 1 - (1 - 0.6*0.5)^2 = 0.51 against
+    the honest single-origin C = 0.30, a 70% overstatement of corroboration on
+    a story that nobody has independently confirmed.
+    """
+    from tbot.data.news import cluster_items, score_cluster
+
+    items = parse_rss(BING_SYNDICATED, "bing_news") + parse_rss(
+        SEEKING_ALPHA_SYNDICATED, "seeking_alpha")
+    clusters = cluster_items(items)
+    assert len(clusters) == 1, "identical headlines must cluster"
+    assert clusters[0].origins == {"seekingalpha.com"}
+    assert score_cluster(clusters[0], T0).c == pytest.approx(0.30)
+
+
+def test_an_aggregator_was_its_own_origin():
+    """bing_news' own spec note says it can only corroborate through the
+    originating domain, never on its own. It did exactly the opposite.
+
+    Live on 2026-09-09, `bing_news` was the sole origin key of 5 of the 18
+    clusters the bot held, each scoring C = 0.30 on its own name. An aggregator
+    whose publisher cannot be read is an unknown origin, and unknown is not a
+    source.
+    """
+    item = parse_rss(BING_UNREADABLE, "bing_news")[0]
+    assert item.origin_domain is None, "no publisher is readable from that link"
+    assert not item.corroborates, "an aggregator never corroborates on its own"
+
+
+def test_a_feed_that_names_its_source_is_still_believed():
+    """A `<source>` element remains authoritative where a feed emits one.
+
+    None of the live feeds do, but a feed that states who wrote a story is
+    better evidence than the domain its link happens to point at.
+    """
+    items = parse_rss(RSS, "cnbc")
+    assert items[0].origin_domain == "reuters.com"
+
+
+# ---------------------------------------------- replaying through a bad cycle
+@respx.mock
+def test_a_failed_fetch_deleted_that_feeds_news_for_the_cycle(fetcher):
+    """A transient failure must not un-publish news the source already had.
+
+    The 304 and not-due paths replay `_LAST_ITEMS`; the not-ok path fell
+    straight through to `continue` and dropped them. pr_newswire fails about
+    one request in three -- measured 2026-09-08, 18 of 54 requests answered 301
+    to a target that returns 404 -- so a cluster lost an origin on a third of
+    cycles and the same story was tradeable on one cycle and not the next.
+    Nothing about the story changed; one host's edge cache did.
+    """
+    spec = next(s for s in NEWS_SOURCES if s.name == "cnbc")
+    route = respx.get(spec.url)
+    route.mock(return_value=httpx.Response(200, content=RSS))
+    first, _ = fetch_news(fetcher, [spec], now=T0)
+    assert len(first) == 2
+
+    route.mock(return_value=httpx.Response(500))
+    again, results = fetch_news(fetcher, [spec], now=T0)
+    assert not results["cnbc"].ok, "the failure is still recorded as a failure"
+    assert len(again) == len(first), "what it last returned is replayed"
+
+
+@respx.mock
+def test_an_unparseable_200_poisoned_the_replay_cache(fetcher):
+    """An empty parse overwrote the replay cache, so the loss was permanent.
+
+    A truncated or error body parses to zero items, and that was written
+    straight over `_LAST_ITEMS`. The source's news then did not come back on
+    the next 304 either: one bad body and the feed was silent until it next
+    served a full 200.
+    """
+    spec = next(s for s in NEWS_SOURCES if s.name == "cnbc")
+    route = respx.get(spec.url)
+    route.mock(return_value=httpx.Response(200, content=RSS))
+    first, _ = fetch_news(fetcher, [spec], now=T0)
+    assert len(first) == 2
+
+    route.mock(return_value=httpx.Response(200, content=b"<rss><channel>"))
+    again, _ = fetch_news(fetcher, [spec], now=T0)
+    assert len(again) == 2, "an unreadable body is not news that stopped existing"
+    from tbot.data.sources import _LAST_ITEMS
+
+    assert len(_LAST_ITEMS["cnbc"]) == 2, "the cache still holds the last real parse"
