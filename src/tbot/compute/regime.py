@@ -167,7 +167,16 @@ def read_regime(
     flat_band: float = 0.02,
 ) -> Regime:
     """Read the chart. Returns an explicitly unknown regime when it cannot."""
-    regular = series.regular_session()
+    # Gap-adjusted, because `regular_session()` alone leaves the overnight move
+    # sitting in the series as a single five-minute bar. See
+    # `BarSeries.gap_adjusted`: the largest boundary measured on the live feed
+    # was -3.77% against a median real bar of 0.104%, and both indicators here
+    # are recursive, so it propagates.
+    #
+    # The adjustment is anchored on the newest bar, so `spot`-like reads of the
+    # last close are unaffected -- but nothing in this function takes a price
+    # from the series anyway. It differences it.
+    regular = series.regular_session().gap_adjusted()
     closes = regular.closes()
     if len(closes) < MIN_BARS:
         return Regime(

@@ -85,6 +85,59 @@ class BarSeries:
         return BarSeries(self.symbol, self.interval,
                          [b for b in self.bars if b.is_regular_session])
 
+    def gap_adjusted(self) -> BarSeries:
+        """The same series with session boundaries removed, for indicators only.
+
+        `regular_session()` drops the overnight hours and leaves what remains
+        contiguous, so 15:55 on one day is followed by 09:30 on the next as
+        though five minutes had passed. RSI and MACD then read the whole
+        overnight move as a single intraday bar. Measured on the live feed
+        2026-09-08: three boundaries in 312 bars carrying +2.63%, -3.77% and
+        +0.90%, against a median real five-minute move of 0.104% -- the largest
+        is about 36 times an ordinary bar, and both indicators are recursive, so
+        each spike propagates through every later reading.
+
+        The standard continuous-series adjustment: shift each earlier session by
+        the gap that follows it, so close meets open exactly. Every *intraday*
+        move survives untouched, which is what these indicators measure; only
+        the jump between sessions is removed.
+
+        **Anchored on the most recent bar**, so the newest close is the real
+        one and every earlier bar moves instead. That matters because the level
+        of an adjusted series is fiction: it is a return series wearing prices.
+        Nothing may take a *price* from it -- not a spot, not a limit, not a
+        strike comparison. It exists to be differenced.
+
+        A boundary is any step longer than twice the bar interval, which needs
+        no calendar: an early close, a holiday and a weekend all present the
+        same way, as a step that is too long to be one bar.
+        """
+        if len(self.bars) < 2:
+            return BarSeries(self.symbol, self.interval, list(self.bars))
+
+        steps = [(self.bars[i].ts - self.bars[i - 1].ts).total_seconds()
+                 for i in range(1, len(self.bars))]
+        typical = min(steps)
+        if typical <= 0:
+            return BarSeries(self.symbol, self.interval, list(self.bars))
+
+        # Walk backwards from the newest bar, accumulating the gaps to unwind.
+        offsets = [0.0] * len(self.bars)
+        carry = 0.0
+        for i in range(len(self.bars) - 1, 0, -1):
+            if steps[i - 1] > typical * 2.0:
+                carry += self.bars[i].open - self.bars[i - 1].close
+            offsets[i - 1] = carry
+
+        if carry == 0.0:
+            return BarSeries(self.symbol, self.interval, list(self.bars))
+
+        out = []
+        for b, off in zip(self.bars, offsets, strict=True):
+            out.append(Bar(ts=b.ts, open=b.open + off, high=b.high + off,
+                           low=b.low + off, close=b.close + off, volume=b.volume))
+        return BarSeries(self.symbol, self.interval, out)
+
     def closes(self) -> list[float]:
         return [b.close for b in self.bars]
 

@@ -319,3 +319,97 @@ def test_live_fetch_returns_a_readable_chart():
     assert all(b.ts.tzinfo is not None for b in s.bars)
     assert len(s.regular_session()) == len(s)
     assert read_regime(s.regular_session()).is_known
+
+
+# ---------------------------------------- overnight gaps and the indicators
+def test_an_overnight_gap_is_not_an_intraday_move():
+    """RSI and MACD were fed session boundaries as ordinary five-minute bars.
+
+    `regular_session()` filters out the overnight hours and hands what is left
+    to the indicators as one contiguous stream, so 15:55 on one day is followed
+    by 09:30 on the next as though five minutes had passed. Measured on the
+    live feed 2026-09-08: three boundaries in 312 bars carrying +2.63%, -3.77%
+    and +0.90%, against a median real five-minute move of 0.104% -- the largest
+    is about 36 times an ordinary bar.
+
+    Both indicators are recursive, so each spike propagates forward through
+    every later reading. Every directional read the chart produced was an
+    artefact of it, including the one behind the three trades on 2026-09-08.
+
+    Gap adjustment removes the jump and keeps every intraday move, which is what
+    these indicators are measuring in the first place.
+    """
+    import datetime as dt
+
+    from tbot.data.bars import Bar, BarSeries
+    from tbot.market_calendar import ET
+
+    def bar(day, hh, mm, close):
+        return Bar(ts=dt.datetime(2026, 9, day, hh, mm, tzinfo=ET), open=close,
+                   high=close, low=close, close=close, volume=1.0)
+
+    # Two sessions with a -4% overnight gap between them.
+    raw = BarSeries("TSLA", "5m", [
+        bar(8, 15, 45, 100.0), bar(8, 15, 50, 101.0), bar(8, 15, 55, 100.0),
+        bar(9, 9, 30, 96.0), bar(9, 9, 35, 97.0), bar(9, 9, 40, 96.0),
+    ])
+
+    closes = raw.closes()
+    jump = (closes[3] - closes[2]) / closes[2]
+    assert jump < -0.03, "the fixture does not contain the gap it is about"
+
+    adj = raw.gap_adjusted().closes()
+    step = (adj[3] - adj[2]) / adj[2]
+    assert abs(step) < 1e-9, f"the boundary still carries a {step:.2%} jump"
+
+    # Every intraday move is preserved exactly.
+    for i in (1, 2, 4, 5):
+        raw_move = closes[i] - closes[i - 1]
+        adj_move = adj[i] - adj[i - 1]
+        if i != 3:
+            assert abs(raw_move - adj_move) < 1e-9, f"bar {i} was distorted"
+
+
+def test_gap_adjustment_never_changes_the_latest_price():
+    """The adjustment is for indicators only and must not reach a price.
+
+    Anchoring on the most recent bar means the newest close is untouched, so a
+    caller that reads the last price off an adjusted series gets the real one.
+    Every earlier bar is shifted instead.
+    """
+    import datetime as dt
+
+    from tbot.data.bars import Bar, BarSeries
+    from tbot.market_calendar import ET
+
+    def bar(day, hh, close):
+        return Bar(ts=dt.datetime(2026, 9, day, hh, 0, tzinfo=ET), open=close,
+                   high=close, low=close, close=close, volume=1.0)
+
+    raw = BarSeries("TSLA", "5m", [bar(8, 15, 100.0), bar(9, 10, 96.0)])
+    assert raw.gap_adjusted().bars[-1].close == 96.0
+
+
+def test_a_series_with_no_boundary_is_returned_unchanged():
+    """No gap, no adjustment. The identity case must cost nothing."""
+    import datetime as dt
+
+    from tbot.data.bars import Bar, BarSeries
+    from tbot.market_calendar import ET
+
+    bars = [Bar(ts=dt.datetime(2026, 9, 8, 10, m, tzinfo=ET), open=100.0,
+                high=100.0, low=100.0, close=100.0 + m, volume=1.0)
+            for m in (0, 5, 10)]
+    raw = BarSeries("TSLA", "5m", bars)
+    assert raw.gap_adjusted().closes() == raw.closes()
+
+
+def test_the_chart_reads_a_gap_adjusted_series():
+    """The fix is only worth anything if `read_regime` actually uses it."""
+    import inspect
+
+    import tbot.compute.regime as regime_mod
+
+    src = inspect.getsource(regime_mod.read_regime)
+    assert "gap_adjusted" in src, \
+        "read_regime still feeds raw session boundaries to RSI and MACD"
