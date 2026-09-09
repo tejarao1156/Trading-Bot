@@ -138,6 +138,31 @@ def _empty_news_replay_cache():
 
 
 @pytest.fixture(autouse=True)
+def _never_the_operators_database(monkeypatch):
+    """No test reaches the real Postgres, ever.
+
+    ``build()`` calls ``load_dotenv()``, and on this machine ``.env`` holds a
+    live ``SUPABASE_DB_URL``. Any test that constructs an application therefore
+    connected to the operator's own database and ran ``apply_schema`` (DDL) and
+    ``settings.seed`` -> ``purge_excluded()`` (a DELETE) against the
+    ``bot_config`` table the live bot reads its limits from. Values happened to
+    survive because the seed is ``ON CONFLICT DO NOTHING``, so nothing was
+    corrupted -- but a suite that can issue DDL against production is one edit
+    away from being the thing that takes the bot down, and it was reached by
+    running the tests, which is the one action that is meant to be safe.
+
+    ``load_dotenv`` does not overwrite a key that is already set, so setting it
+    empty here is enough: ``PostgresMirror`` reads ``... or None`` and runs on
+    local storage, which is the mode the suite is asserting anyway.
+
+    ``tests/test_postgres_mirror.py`` sets its own DSN through ``monkeypatch``,
+    which still wins -- this only removes the *ambient* one.
+    """
+    monkeypatch.setenv("SUPABASE_DB_URL", "")
+    monkeypatch.setenv("SUPABASE_SERVICE_KEY", "")
+
+
+@pytest.fixture(autouse=True)
 def _pristine_environment():
     """Put ``os.environ`` back exactly as the test found it.
 

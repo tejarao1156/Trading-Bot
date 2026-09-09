@@ -92,6 +92,11 @@ class CycleResult:
         return "  ".join(bits)
 
 
+def _no_fallback_quotes(_missing: list[str]) -> dict:
+    """No fallback. An engine built without one behaves exactly as before."""
+    return {}
+
+
 @dataclass
 class Engine:
     """Wires the pieces into one tick.
@@ -108,6 +113,12 @@ class Engine:
     fetch_chain: Callable[[dt.datetime], ChainSnapshot | None]
     propose: Callable[[ChainSnapshot, list[NewsCluster], CycleResult], list[OrderIntent]]
     marks: Callable[[], dict[str, float]] = dict
+    held_quotes: Callable[[list[str]], dict] = _no_fallback_quotes
+    """Quotes for held contracts the winning snapshot does not carry.
+
+    Defaults to nothing, so an engine constructed without it behaves exactly as
+    before. See :meth:`_safe_held_quotes` for why the exit path needs it.
+    """
     deadline_s: float = 30.0
     ingest_deadline_s: float = 15.0
     """How long ingest may have before the rest of it is skipped.
@@ -293,6 +304,16 @@ class Engine:
                 result.errors.append(f"exits: {type(exc).__name__}: {exc}")
 
         if not level.may_open or snapshot is None:
+            # Say why, every time.
+            #
+            # This return was silent. `_record_refusals` writes a row only when
+            # a cycle reports something, so a refusal here produced no row, no
+            # log line and nothing in `/api/blockers` -- the desk was shut and
+            # the only evidence was an absence of orders, which is exactly what
+            # a considered decision not to trade looks like. A dead critical
+            # source pins the ladder at L2_DEFENSIVE, whose `may_open` is False,
+            # and that state can persist for a whole morning.
+            result.errors.append(self._why_not_opening(level, snapshot))
             result.elapsed_s = time.monotonic() - started
             return result
 
@@ -413,6 +434,24 @@ class Engine:
         closed: list[str] = []
         by_symbol = ({q.occ_symbol: q for q in snapshot.quotes}
                      if snapshot is not None else {})
+        # A held contract this cycle's source does not quote is still a held
+        # contract, and it is the one most in need of an exit.
+        #
+        # `marks` already falls back across recent snapshots, so the position
+        # stays priceable, the ladder stays L4 and the dashboard reads healthy.
+        # The *quote* did not fall back, and the quote is what the sell order is
+        # built from -- so `should_exit` fired, found no quote, logged "no quote
+        # to sell against" and closed nothing, every cycle, for as long as the
+        # narrow source kept winning. A position could sit through its stop
+        # with nothing anywhere reporting a problem.
+        #
+        # This is not a blend. The chosen source wins wherever it has a quote;
+        # the fallback only fills a gap, and only for contracts the book holds.
+        missing = [p.occ_symbol for p in self.portfolio.open_positions
+                   if p.occ_symbol not in by_symbol]
+        if missing:
+            for occ, quote in self._safe_held_quotes(missing).items():
+                by_symbol.setdefault(occ, quote)
         for pos in list(self.portfolio.open_positions):
             # Per position, not per stage.
             #
@@ -568,6 +607,61 @@ class Engine:
         except Exception as exc:
             result.errors.append(f"marks: {type(exc).__name__}: {exc}")
             return {}
+
+    def _safe_held_quotes(self, missing: list[str]) -> dict:
+        """Quotes for held contracts the current snapshot does not carry.
+
+        Never raises. A fallback that could take down the exit stage would be
+        worse than the gap it fills.
+        """
+        try:
+            found = self.held_quotes(list(missing)) or {}
+        except Exception as exc:
+            log.warning("no fallback quotes this cycle: %s", type(exc).__name__)
+            return {}
+        out = {occ: q for occ, q in found.items() if occ in set(missing)}
+        for occ in missing:
+            if occ not in out:
+                log.warning("%s is held and quoted by no recent snapshot: it "
+                            "cannot be exited this cycle", occ)
+        return out
+
+    def _why_not_opening(self, level: Level, snapshot) -> str:
+        """The named constraint behind a cycle that opened nothing."""
+        if snapshot is None:
+            return "no chain snapshot this cycle: nothing to open against"
+        why = ""
+        try:
+            if self.ladder.history:
+                why = f": {self.ladder.history[-1][2]}"
+        except Exception:
+            why = ""
+        return f"{level.value} forbids opening{why}"
+
+    def seed_spend(self, day: dt.date, debit: float) -> None:
+        """Tell the engine what an earlier process already spent on ``day``.
+
+        `_observe_day` marks a day unmeasured when the book already holds a
+        position opened that day, on the reasoning that a restart should tighten
+        R16 rather than hand back the budget. That reasoning only holds while
+        those positions are still open: `Portfolio.positions` keeps closed
+        entries with `avg_cost` zeroed, so once the exit rules have flattened
+        the morning -- which they do within the configured hold -- `_opened_on`
+        still finds them, the day is still marked unmeasured, and R16's
+        `equity - cash` fallback measures **zero**. The whole daily budget came
+        back, and the log said the gate had tightened.
+
+        Measured on 2026-09-08: $1,305 of a $1,600 budget spent, every position
+        closed by 12:27, and a restart after that point re-authorised the full
+        $1,600. The session log holds nine forced restarts, so this is the
+        normal case rather than the unlucky one.
+
+        Seeding from the ledger is what makes the day measured again: the fills
+        are on disk, they are the same fills `_note_entry` would have counted,
+        and the natural key means replaying them cannot double-count.
+        """
+        self._unmeasured_days.discard(day)
+        self._spend_by_day[day] = max(0.0, float(debit))
 
     def _account_state(self, now: dt.datetime, marks: dict[str, float]) -> AccountState:
         day = market_date(now)

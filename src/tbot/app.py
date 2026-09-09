@@ -77,6 +77,7 @@ from tbot.storage.db import connect, migrate, utcnow_iso
 from tbot.storage.history import record_snapshot
 from tbot.storage.postgres import PostgresMirror, load_dotenv, to_postgres_schema
 from tbot.storage.trades import (
+    load_fills,
     rebuild_portfolio,
     record_decision,
     record_order,
@@ -360,7 +361,7 @@ class Application:
             # against a synthetic rule code so it can be counted alongside the
             # rest rather than living only in a log line.
             for err in result.errors:
-                record_rejection(self.conn, as_of=now, rule_code="NO_CANDIDATE",
+                record_rejection(self.conn, as_of=now, rule_code=_refusal_code(err),
                                  detail=err[:400],
                                  underlying=self.config["symbol"])
             for order in result.orders:
@@ -491,6 +492,32 @@ class Application:
                 spot=self.engine.last_snapshot.spot if self.engine.last_snapshot else 0.0,
                 carried_by=str(meta.get("carried_by", "news")),
                 greeks=meta.get("greeks"),
+                # All three of these were in scope and none was passed, so
+                # `record` fell back on its defaults and the record was wrong
+                # from the first trade of every session.
+                #
+                # Without `portfolio`, `realised_at_entry` falls back to an
+                # attribution map that is empty on a fresh process, and
+                # `rebuild_portfolio` replays *every* fill ever recorded -- so
+                # `Position.realised` at boot is the contract's lifetime P&L.
+                # Re-entering a contract the bot has traded before therefore
+                # inherited that figure into its first lesson, with the sign
+                # running either way. All three of yesterday's contracts are
+                # live again today.
+                #
+                # Without `entry_friction` every lesson recorded a spread cost
+                # of zero, which makes "a right call eaten by friction"
+                # unanswerable -- the one question the loop exists to answer.
+                # Entering crosses half the spread, matching
+                # `round_trip_friction(crossing=1.0)` being a full spread for
+                # the round trip.
+                #
+                # Without `quantity` a three-contract fill was graded as one.
+                portfolio=self.engine.portfolio,
+                quantity=int(abs(fill.quantity)) or 1,
+                entry_friction=(
+                    fill.spread_at_fill * 50.0 * abs(fill.quantity)
+                    if fill.spread_at_fill is not None else None),
             )
 
         # 2. Settle everything whose window has fully elapsed.
@@ -990,6 +1017,76 @@ def _note_opening_drive(drive_log: OpeningDriveLog, order) -> None:
         move=drive.get("move"),
         at=at,
     )
+
+
+def _refusal_code(err: str) -> str:
+    """Which kind of refusal this is, so the panel can tell them apart.
+
+    Everything a cycle reported used to be filed as ``NO_CANDIDATE``, which is
+    the one thing several of these are not. "the desk is shut because a
+    critical source is dead", "ingest ran 40s against a 15s budget" and "the
+    universe held nothing worth buying" are three different problems with three
+    different responses, and an operator reading a column of NO_CANDIDATE
+    cannot see which they have.
+    """
+    if "forbids opening" in err:
+        return "LEVEL_SHUT"
+    if err.startswith("ingest over budget"):
+        return "INGEST_SLOW"
+    if ": " in err and err.split(":", 1)[0].strip() in (
+            "news", "chain", "exits", "propose", "marks", "reconcile"):
+        return "STAGE_ERROR"
+    return "NO_CANDIDATE"
+
+
+def _seed_todays_spend(engine, conn, *, now: dt.datetime) -> None:
+    """Recover what an earlier process already spent today, from the ledger.
+
+    R16 caps the premium a session may commit. The engine counts that in
+    memory, so a restart cannot see it, and `_observe_day` handles the gap by
+    marking the day unmeasured -- which it argues is the safe direction because
+    R16 then falls back to `equity - cash`.
+
+    It is the safe direction only while the money is still on the table.
+    `Portfolio.positions` retains closed entries with `avg_cost` zeroed, so
+    `_opened_on` keeps finding them all day, the day stays unmeasured, and once
+    the exit rules have flattened the book `equity - cash` is **zero**. The gate
+    then reads an untouched budget over a session that had already spent most of
+    it. Measured on 2026-09-08: $1,305 of $1,600 committed, flat by 12:27, and
+    any restart after that returned the full budget. The last session's log
+    holds nine forced restarts, so this is the ordinary case.
+
+    The fills are on disk and they are the same fills the engine would have
+    counted, summed the same way -- buy legs at `price * 100 * quantity`. Read
+    failures are not fatal: an unreadable ledger leaves the day unmeasured,
+    which is where it was before this function existed.
+    """
+    day = market_date(now)
+    try:
+        rows = load_fills(conn)
+    except Exception as exc:
+        log.warning("cannot read today's spend from the ledger (%s); R16 will "
+                    "fall back to open exposure", type(exc).__name__)
+        return
+    spent = 0.0
+    for _order_id, _leg, fill in rows:
+        at = fill.filled_at
+        if fill.quantity <= 0 or at is None:
+            continue
+        if at.tzinfo is None:
+            # A naive stamp belongs to no session, so it cannot be shown to
+            # belong to today -- and counting it would be inventing a fact.
+            # Leaving the day unmeasured is the restrictive direction.
+            log.error("fill %s has a naive filled_at; today's spend cannot be "
+                      "measured from the ledger", fill.occ_symbol)
+            return
+        if market_date(at) == day:
+            spent += fill.price * 100.0 * fill.quantity
+    engine.seed_spend(day, spent)
+    if spent > 0:
+        log.info("recovered $%.2f of premium already committed on %s from the "
+                 "ledger; R16 continues from there rather than from zero",
+                 spent, day)
 
 
 def _make_proposer(config: dict, state: DashboardState,
@@ -1494,6 +1591,31 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
             log.info("no mark for %s in any recent snapshot", ", ".join(missing))
         return marks
 
+    def get_held_quotes(missing: list[str]) -> dict:
+        """The most recent quote for each named contract, from any snapshot.
+
+        The sibling of :func:`get_marks`, and it exists for the same measured
+        reason: within one minute after the open the two chain sources differed
+        by 4,704 contracts against 154, and the router rightly prefers the
+        narrow one when it is fresher. `get_marks` already back-fills across
+        recent snapshots so such a position stays priceable -- which is what
+        kept the ladder at L4 and the dashboard green while the exit stage,
+        which had no fallback, could not build a sell order for it.
+
+        Only ever consulted for contracts the book holds and the winning
+        snapshot does not quote. Not a blend: the chosen source is used
+        wherever it has a quote, and this fills nothing else.
+        """
+        want = set(missing)
+        out: dict = {}
+        for older in reversed(latest.get("recent", [])):
+            for q in older.quotes:
+                if q.occ_symbol in want and q.occ_symbol not in out:
+                    out[q.occ_symbol] = q
+            if len(out) == len(want):
+                break
+        return out
+
     def _cboe(now: dt.datetime) -> ChainSnapshot | None:
         """Cboe, unless its breaker is open, in which case nothing is asked.
 
@@ -1746,8 +1868,10 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
         propose=_make_proposer(config, dashboard, drive_log),
         on_order=_on_order,
         marks=get_marks,
+        held_quotes=get_held_quotes,
         dry_run=bool(config["dry_run"]),
     )
+    _seed_todays_spend(engine, conn, now=dt.datetime.now(dt.UTC))
     dashboard.portfolio = engine.portfolio
     ckpt = Checkpoint(Path(config["sqlite_path"]).with_name("checkpoint.json"))
     learning = LearningLoop(
