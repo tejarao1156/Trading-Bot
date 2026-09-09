@@ -392,3 +392,212 @@ def test_the_contracts_payload_ships_the_gates_rather_than_the_page_typing_them(
     cfg = load_config(env={})
     assert cfg["single_leg_delta_min"] == 0.08, \
         "the config moved; the payload must still be the source of truth"
+
+
+# ------------------------------------------------ the feature registry drifts
+def test_the_registry_reported_the_strategy_lab_as_planned_while_it_served_books(
+        client, state):
+    """The one panel whose job is saying what is live was wrong about the lab.
+
+    ``FEATURES`` asserted ``("strategy lab", "PLANNED", "no module in
+    src/tbot")`` while ``src/tbot/research/lab.py`` existed, ``app.build``
+    attached it to the dashboard, and ``/api/lab`` served twelve books on the
+    live process at 127.0.0.1:8787. A hand-maintained list of what works drifts
+    the moment the thing it describes ships, so the rows that can be read off
+    the running system are now read off it.
+    """
+    import datetime as _dt
+
+    from tbot.config import load_config
+    from tbot.research.lab import StrategyLab
+
+    state.lab = StrategyLab.build(load_config(), now=_dt.datetime.now(_dt.UTC))
+    rows = {f["name"]: f for f in client.get("/api/features").json()["features"]}
+    lab = rows["strategy lab"]
+    assert lab["state"] == "LIVE", "the lab is attached and serving and reads as unbuilt"
+    assert str(len(state.lab.books)) in lab["evidence"], \
+        "the evidence is asserted rather than counted off the running lab"
+
+
+def test_the_registry_reported_the_llm_layer_as_uncalled_while_build_agents_ran_it(
+        client, state):
+    """"zero call sites" was false: ``_build_agents`` constructs the router.
+
+    ``app._build_agents`` builds ``FreeFirstRouter`` and the panel, and
+    ``app.build`` calls it, so the claim that nothing calls either was a
+    statement about an older commit. Whether the layer is *running* is a
+    separate question -- it is off without a key -- and the two must not be
+    collapsed, because "not switched on today" is not "not built".
+    """
+    rows = {f["name"]: f for f in client.get("/api/features").json()["features"]}
+    for name in ("LLM rotation", "LLM agent panel"):
+        assert rows[name]["state"] == "OFF", \
+            f"{name} with no panel attached should read OFF, not BUILDING"
+        assert "zero call sites" not in rows[name]["evidence"]
+
+    state.agents = object()
+    rows = {f["name"]: f for f in client.get("/api/features").json()["features"]}
+    for name in ("LLM rotation", "LLM agent panel"):
+        assert rows[name]["state"] == "LIVE", \
+            f"{name} is attached to the dashboard and still reads as unwired"
+
+
+def test_no_feature_row_claims_a_module_is_absent_that_imports(client):
+    """The drift guard. A row may not assert an absence that is checkable.
+
+    "no module in src/tbot" was the evidence for the strategy lab for as long as
+    ``tbot.research.lab`` had been importable. Any row that names a module is
+    checked against the import system, so the same sentence cannot ship twice.
+    """
+    import importlib.util
+
+    from tbot.web.api import FEATURES
+
+    known = {"strategy lab": "tbot.research.lab",
+             "LLM rotation": "tbot.llm.router",
+             "LLM agent panel": "tbot.agents.panel",
+             "refusal log": "tbot.storage.trades"}
+    # Both the served payload and the table it is built from. Reality overrides
+    # a hand-written row on the way out, so checking only the response would let
+    # the false sentence sit in the source unchallenged -- which is exactly
+    # where it sat while the lab shipped.
+    served = [(r["name"], r["state"], r["evidence"])
+              for r in client.get("/api/features").json()["features"]]
+    static = [(name, state, why) for name, state, _since, why in FEATURES]
+    for name, state, evidence in served + static:
+        module = known.get(name)
+        if module is None:
+            continue
+        exists = importlib.util.find_spec(module) is not None
+        assert not (exists and state == "PLANNED"), \
+            f"{name} is reported PLANNED while {module} imports"
+        assert not (exists and "no module" in evidence), \
+            f"{name} claims {module} is absent and it is not"
+
+
+# ------------------------------------------------------------ orphan surface
+def test_the_router_endpoint_was_a_stub_with_no_writer_and_now_reads_the_panel(
+        client, state):
+    """A permanent stub with no writer is dead surface, not a feature.
+
+    ``DashboardState.router_status`` was assigned by nothing in ``src`` or
+    ``tests``, so ``/api/router`` answered ``{"available": false}`` on every
+    request the process ever served -- verified against the live bot on
+    2026-09-09 -- and no page fetched it. One route away, ``AgentPanel.status``
+    said in its own docstring that "the dashboard renders this dict" and had no
+    production caller. The two defects cancel: the stub now serves the reading
+    that had no reader.
+    """
+    assert not hasattr(DashboardState(), "router_status"), \
+        "the field with no writer is still there"
+
+    off = client.get("/api/router").json()
+    assert off["available"] is False
+    assert "off in this process" in off["note"], \
+        "a switched-off layer must say so rather than looking like a failure"
+
+    class _Panel:
+        def status(self, now):
+            assert now.tzinfo is not None, "a naive timestamp is an error"
+            return {"enabled": True, "calls_today": 4, "call_cap": 40,
+                    "prompt_refusals": 1}
+
+    state.agents = _Panel()
+    live = client.get("/api/router").json()
+    assert live["available"] is True
+    assert live["calls_today"] == 4 and live["prompt_refusals"] == 1
+
+
+def test_an_agent_panel_that_raises_does_not_take_the_page_down(client, state):
+    """A failing stage is recorded, never raised."""
+    class _Broken:
+        def status(self, now):
+            raise RuntimeError("router exploded")
+
+    state.agents = _Broken()
+    body = client.get("/api/router").json()
+    assert body["available"] is False
+    assert "RuntimeError" in body["note"]
+
+
+# -------------------------------------------------------------- refusal log
+def test_the_refusal_log_had_a_writer_and_no_reader(tmp_path):
+    """``record_rejection`` wrote the ``rejection`` table and nothing read it.
+
+    ``/api/rejections`` counts ``state.cycles``, which is the last 50 ticks of
+    the *current* process and is gone at the next restart. On a session that did
+    not trade the refusals are the entire dataset, and the only durable copy
+    lived in a table with no reader anywhere in ``src``.
+    """
+    from tbot.storage.db import connect, migrate
+    from tbot.storage.trades import record_rejection
+
+    conn = connect(tmp_path / "ledger.sqlite3")
+    migrate(conn)
+    at = dt.datetime(2026, 9, 8, 15, 0, tzinfo=ET)
+    for i in range(3):
+        record_rejection(conn, as_of=at + dt.timedelta(minutes=i),
+                         rule_code="R7", detail="daily friction budget spent")
+    record_rejection(conn, as_of=at, rule_code="NO_CANDIDATE",
+                     detail="nothing survived the funnel")
+
+    c = TestClient(create_app(DashboardState(config={}, conn=conn)))
+    body = c.get("/api/refusals").json()
+    assert body["available"] is True
+    assert body["total"] == 4
+    by_rule = {r["rule_code"]: r for r in body["rules"]}
+    assert by_rule["R7"]["count"] == 3
+    assert by_rule["NO_CANDIDATE"]["count"] == 1
+    assert "friction" in by_rule["R7"]["detail"]
+    assert body["recent"], "the individual refusals are not readable"
+    conn.close()
+
+
+def test_the_refusal_panel_says_so_rather_than_showing_an_empty_table():
+    """No ledger is not no refusals. Absent is absent."""
+    c = TestClient(create_app(DashboardState(config={})))
+    body = c.get("/api/refusals").json()
+    assert body["available"] is False
+    assert body["rules"] == [] and body["total"] is None, \
+        "an unreadable ledger must not report a measured zero"
+
+
+# ------------------------------------------------------- flatten is not error
+def test_the_flatten_window_is_not_reported_as_a_cycle_error(client, state):
+    """Normal behaviour rendered red trains the operator to ignore red.
+
+    ``Engine.tick`` records "inside the session-end flatten window; no new
+    positions" on ``result.errors`` because that is the only list it has. It is
+    the engine working exactly as designed for the last twenty minutes of every
+    session, and the cycle log painted it in ``var(--bad)`` beside real
+    exceptions.
+    """
+    state.record_cycle(cycle(errors=[
+        "inside the session-end flatten window; no new positions"]))
+    state.record_cycle(cycle(at=NOW + dt.timedelta(minutes=1), errors=[
+        "inside the session-end flatten window; no new positions",
+        "propose: AttributeError: intraday"]))
+    rows = client.get("/api/cycles").json()
+    older, newer = rows[1], rows[0]
+    assert older["errors"] == [], "the flatten window is reported as a failure"
+    assert older["notes"] == [
+        "inside the session-end flatten window; no new positions"]
+    assert newer["errors"] == ["propose: AttributeError: intraday"], \
+        "a real exception must survive the split"
+    assert len(newer["notes"]) == 1
+
+
+# ------------------------------------------------------------- unknown vs 0
+def test_an_unmeasured_flow_factor_is_shipped_as_null_not_as_zero():
+    """Unknown is not zero, all the way to the page.
+
+    With no chain there is no candidate to measure flow against, so the factor
+    has no value. The payload has always said ``null``; the page turned it into
+    ``0%`` with ``(x.value||0)``, which reads as a measured zero and sorted the
+    unmeasured factor to the top as the binding constraint.
+    """
+    c = TestClient(create_app(DashboardState(config={})))
+    body = c.get("/api/blockers").json()
+    flow = next(f for f in body["factors"] if f["name"] == "flow")
+    assert flow["value"] is None
+    assert body["binding_factor"] != "flow"

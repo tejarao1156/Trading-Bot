@@ -60,11 +60,50 @@ __all__ = ["FEATURES", "DashboardState", "create_app"]
 _STATIC = Path(__file__).parent / "static"
 _STALE_AFTER_S = 180.0
 
+NORMAL_CYCLE_NOTES = (
+    "inside the session-end flatten window",
+)
+"""Entries the engine records on ``CycleResult.errors`` that are not failures.
+
+``Engine.tick`` has one list to record on, so declining to open inside the
+session-end flatten window arrives beside genuine exceptions -- and that is the
+exit rules working exactly as designed, on every cycle of the last twenty
+minutes of every session. The cycle log painted all of it in ``var(--bad)``, so
+the panel showed a red line every afternoon for a bot behaving correctly, and
+red that fires on purpose is red the operator stops reading.
+
+Matched on the engine's own wording rather than on a code, because the engine
+has no code to give. If that sentence ever changes this stops matching and the
+entry goes back to being reported as an error, which is the safe direction for
+this to fail in: a real fault is never hidden by a stale pattern here.
+"""
+
+
+def _is_normal_cycle_note(entry: str) -> bool:
+    return any(pattern in entry for pattern in NORMAL_CYCLE_NOTES)
+
+DERIVED = "DERIVED"
+"""Placeholder state for a row that is read off the running system.
+
+The registry asserted nothing about these rows and got them wrong anyway: it
+reported the strategy lab as PLANNED with the evidence "no module in src/tbot"
+while ``tbot.research.lab`` imported, ``app.build`` attached a twelve-book board
+to this very state object and ``/api/lab`` served it -- checked against the live
+process on 2026-09-09 -- and it reported the LLM rotation as having "zero call
+sites" while ``app._build_agents`` constructs a ``FreeFirstRouter`` on every
+start. The one panel whose job is saying what is live was the panel that had
+drifted furthest, so anything readable is now read rather than typed in.
+
+A row carrying this state is replaced by ``_derived_feature_rows`` before it
+reaches a client. It is a marker, never an answer.
+"""
+
 # What each feature actually is, for the operator who has to decide whether to
-# trust it. Three states and nothing softer:
+# trust it. Four states and nothing softer:
 #
 #   LIVE      the call path was traced from the entry point and the stage was
 #             read on a live run
+#   OFF       built and wired, and switched off in this process
 #   BUILDING  the code exists and is tested, and nothing calls it
 #   PLANNED   not built
 #
@@ -74,11 +113,19 @@ _STALE_AFTER_S = 180.0
 # three had passing unit tests. Collapsing that into LIVE is exactly the claim
 # that kept costing sessions.
 #
+# OFF is its own state for the opposite reason. The agent layer with no
+# OPENROUTER_API_KEY is a supported configuration -- the deterministic path is
+# the floor and does not need a model -- and reporting that as BUILDING repeats
+# the original error pointing the other way: "not switched on today" is not
+# "not built".
+#
 # ``since`` is the date the state was last verified against a running system,
 # not a launch date. The repository is two commits old and does not record when
 # each stage first worked, so a launch date here would be invented. The live
 # rows are the stage-by-stage verification in docs/PRD-feature-integration.md
-# section 5 (2026-09-04 16:48 UTC); the unbuilt rows are its section 6.
+# section 5 (2026-09-04 16:48 UTC); the unbuilt rows are its section 6. A
+# derived row is verified at the moment it is served, so it carries the market's
+# own date, which is Eastern.
 FEATURES: list[tuple[str, str, str | None, str]] = [
     ("news ingestion", "LIVE", "2026-09-04",
      "164 items to 83 clusters, best cluster 27%"),
@@ -96,12 +143,9 @@ FEATURES: list[tuple[str, str, str | None, str]] = [
      "capability ladder, watchdog and supervised restart, computed from live health"),
     ("dashboard", "LIVE", "2026-09-04",
      "read-only, separate process, every panel stamped with the age of its data"),
-    ("LLM rotation", "BUILDING", None,
-     "llm/router.py is built and tested with zero call sites; the deterministic "
-     "path decides everything today"),
-    ("LLM agent panel", "BUILDING", None,
-     "agents/panel.py is built and tested; only DIRECTIONAL_PRIOR is read from it"),
-    ("strategy lab", "PLANNED", None, "no module in src/tbot"),
+    ("LLM rotation", DERIVED, None, "read from the running process"),
+    ("LLM agent panel", DERIVED, None, "read from the running process"),
+    ("strategy lab", DERIVED, None, "read from the running process"),
     ("opening drive", "LIVE", "2026-09-08",
      "fires 09:46-09:58 ET on a +/-0.30% move from the official open, capped at "
      "half the per-contract budget, graded on its own; measured evidence is "
@@ -114,7 +158,15 @@ FEATURES: list[tuple[str, str, str | None, str]] = [
      "SQLite remains the system of record"),
     ("refusal log", "LIVE", "2026-09-08",
      "every failing rule and every empty cycle written down, because on a day "
-     "with no fills the refusals are the whole dataset"),
+     "with no fills the refusals are the whole dataset; read back by "
+     "/api/refusals rather than left in a table nobody opens"),
+    # Restored from section 6 of docs/PRD-feature-integration.md, which the
+    # registry cited as the source of its unbuilt rows while listing none of
+    # them. A roadmap that only lists what works leaves the operator inferring
+    # the gap from silence, which is the failure this panel exists to prevent.
+    ("historical event study", "PLANNED", None,
+     "blocked on five years of 5-minute bars: Yahoo caps 5-minute history at "
+     "~85 days, so the sample the study needs is not obtainable free"),
 ]
 
 
@@ -155,7 +207,14 @@ class DashboardState:
     and does not need a model. Nothing in the API writes to it."""
 
     last_heartbeat: dt.datetime | None = None
-    router_status: dict = field(default_factory=dict)
+    # ``router_status`` used to live here, and ``/api/router`` served it.
+    # Nothing in src or tests ever assigned it, so the endpoint answered
+    # ``{"available": false}`` to every request the process ever received --
+    # confirmed against the live bot on 2026-09-09 -- and no page fetched it.
+    # One route away, ``AgentPanel.status`` said in its own docstring that "the
+    # dashboard renders this dict" and had no production caller: a stub and an
+    # unread reader, sitting next to each other. The field is gone and
+    # ``/api/router`` reads the panel on ``agents`` instead.
     restarts: list = field(default_factory=list)
     watchdog: object | None = None
     learning: dict = field(default_factory=dict)
@@ -270,6 +329,58 @@ class DashboardState:
                 return "starting"
             return "stale"
         return "live" if self.is_live else "stale"
+
+
+def _derived_feature_rows(
+        state: DashboardState) -> dict[str, tuple[str, str | None, str]]:
+    """Registry rows read off this process, keyed by feature name.
+
+    The three rows below are the ones a hand-maintained table gets wrong,
+    because each describes a subsystem that is attached to the dashboard state
+    at startup: whether it is there is a fact this function can check, and a
+    fact a comment cannot. The evidence is counted rather than quoted for the
+    same reason -- "12 books" from ``len(lab.books)`` cannot go stale the way
+    "no module in src/tbot" did.
+
+    ``None`` for the subsystem is reported OFF rather than BUILDING. The agent
+    layer with no ``OPENROUTER_API_KEY`` is switched off, not unfinished, and
+    the deterministic path is the floor that does not need it.
+    """
+    today = market_date(dt.datetime.now(dt.UTC)).isoformat()
+    rows: dict[str, tuple[str, str | None, str]] = {}
+
+    lab = getattr(state, "lab", None)
+    if lab is None:
+        rows["strategy lab"] = (
+            "OFF", today,
+            "research/lab.py is built and wired through app.build; no board is "
+            "attached to this process, so lab_enabled is off")
+    else:
+        books = len(getattr(lab, "books", ()) or ())
+        rows["strategy lab"] = (
+            "LIVE", today,
+            f"{books} books scored every cycle against the proposer's own "
+            f"view, {getattr(lab, 'cycles', 0)} cycles run; /api/lab serves "
+            f"the leaderboard with a readiness verdict per row")
+
+    agents = getattr(state, "agents", None)
+    wired = "reached from app.build through _build_agents into state.agents"
+    if agents is None:
+        rows["LLM rotation"] = (
+            "OFF", today,
+            f"{wired}; no panel is attached to this process, so the layer is "
+            f"off and the deterministic path decides at its own ceiling")
+        rows["LLM agent panel"] = rows["LLM rotation"]
+    else:
+        rows["LLM rotation"] = (
+            "LIVE", today,
+            f"{wired}; FreeFirstRouter picks the model and the quota ledger "
+            f"bounds the spend")
+        rows["LLM agent panel"] = (
+            "LIVE", today,
+            f"{wired}; the proposer reads the panel's view each cycle and no "
+            f"number it emits is ever treated as a measurement")
+    return rows
 
 
 def _age(ts: dt.datetime | None) -> float | None:
@@ -1482,6 +1593,14 @@ def create_app(state: DashboardState) -> FastAPI:
 
     @app.get("/api/cycles")
     def cycles(limit: int = 30) -> list[dict[str, Any]]:
+        """One row per tick, with failures separated from normal behaviour.
+
+        ``errors`` and ``notes`` come from the same engine list. Nothing is
+        dropped -- every entry the engine recorded appears in exactly one of
+        them -- but a cycle that declined to open inside the flatten window is
+        not a cycle that went wrong, and a panel that cannot tell the two apart
+        is a panel that reports a healthy afternoon in red.
+        """
         out = []
         for c in state.cycles[-limit:]:
             out.append({
@@ -1494,7 +1613,8 @@ def create_app(state: DashboardState) -> FastAPI:
                 "candidates": c.candidates,
                 "orders": len(c.orders),
                 "rejections": c.rejections,
-                "errors": c.errors,
+                "errors": [e for e in c.errors if not _is_normal_cycle_note(e)],
+                "notes": [e for e in c.errors if _is_normal_cycle_note(e)],
                 "truncated": c.truncated,
                 "elapsed_s": c.elapsed_s,
                 "summary": c.summary(),
@@ -1503,16 +1623,122 @@ def create_app(state: DashboardState) -> FastAPI:
 
     @app.get("/api/rejections")
     def rejections() -> dict[str, int]:
-        """Why the bot is not trading. Usually the most useful panel."""
+        """Why the bot is not trading, over this process's last 50 ticks.
+
+        In memory, and gone at the next restart. The durable record is
+        ``/api/refusals``.
+        """
         counts: dict[str, int] = {}
         for c in state.cycles[-50:]:
             for code in c.rejections:
                 counts[code] = counts.get(code, 0) + 1
         return dict(sorted(counts.items(), key=lambda kv: -kv[1]))
 
+    @app.get("/api/refusals")
+    def refusals(limit: int = 25) -> dict[str, Any]:
+        """The refusal log out of the ledger. Every refusal, not the last fifty.
+
+        ``record_rejection`` has written the ``rejection`` table since the
+        ledger existed and nothing in ``src`` ever read it back -- a writer with
+        no reader, which is the same defect as a component with no caller and
+        the one this repository keeps paying for. ``/api/rejections`` above
+        counts ``state.cycles``, which is this process's last fifty ticks and is
+        gone on restart, so the only durable copy of why the bot did not trade
+        was invisible.
+
+        It is the densest thing a quiet session produces. On a day with no fills
+        the refusals are not merely informative, they are the entire dataset.
+
+        Read-only, like everything here: one SELECT, no write path exists. It
+        never raises -- an unreadable ledger reports itself unreadable, because
+        a panel that can break takes the page down with it, and ``total: null``
+        rather than ``0`` because no ledger is not no refusals.
+        """
+        import sqlite3
+
+        conn = state.conn
+        empty: dict[str, Any] = {
+            "available": False, "total": None, "rules": [], "recent": [],
+            "note": "no ledger attached; the refusal log cannot be read",
+        }
+        if conn is None:
+            return empty
+        try:
+            # SQLite returns the row that produced ``max()`` for the bare
+            # columns beside it, so this is the newest detail per rule in one
+            # pass rather than one query per rule.
+            rules = conn.execute(
+                """SELECT rule_code, count(*) AS n, min(as_of) AS first_seen,
+                          max(as_of) AS last_seen, detail, max(rejection_id)
+                     FROM rejection
+                 GROUP BY rule_code
+                 ORDER BY n DESC, rule_code"""
+            ).fetchall()
+            recent = conn.execute(
+                """SELECT r.as_of, r.rule_code, r.detail, c.occ_symbol
+                     FROM rejection r
+                LEFT JOIN option_contract c ON c.contract_id = r.contract_id
+                 ORDER BY r.rejection_id DESC
+                    LIMIT ?""",
+                (max(1, min(int(limit), 200)),),
+            ).fetchall()
+        except sqlite3.Error as exc:
+            log.warning("refusal log not readable: %s", exc)
+            return {**empty,
+                    "note": f"the refusal log could not be read: {exc}"}
+
+        return {
+            "available": True,
+            "total": sum(int(r["n"]) for r in rules),
+            "rules": [
+                {"rule_code": r["rule_code"], "count": int(r["n"]),
+                 "first_seen": r["first_seen"], "last_seen": r["last_seen"],
+                 "detail": r["detail"]}
+                for r in rules
+            ],
+            "recent": [
+                {"as_of": r["as_of"], "rule_code": r["rule_code"],
+                 "detail": r["detail"], "symbol": r["occ_symbol"]}
+                for r in recent
+            ],
+            "note": ("every refusal ever recorded, from the ledger. A rule code "
+                     "is a refusal to open, not a loss."),
+        }
+
     @app.get("/api/router")
     def router() -> dict[str, Any]:
-        return state.router_status or {"available": False}
+        """The model layer: rotation, daily quota and prompt refusals.
+
+        This served ``state.router_status``, a field nothing in ``src`` or
+        ``tests`` ever assigned, so it answered ``{"available": false}`` to
+        every request the process ever received -- confirmed against the live
+        bot on 2026-09-09 -- and no page fetched it. One route away,
+        ``AgentPanel.status`` said in its own docstring that "the dashboard
+        renders this dict" and had no production caller at all. The stub is
+        replaced by the reader that was missing.
+
+        Read-only, like everything here: the panel is reported and never
+        touched. An interface that could switch the agent layer on would be a
+        second path into the decision loop.
+
+        ``available: false`` when the layer is off, which is a supported
+        configuration and not a fault -- the deterministic path is the floor and
+        does not need a model.
+        """
+        panel = getattr(state, "agents", None)
+        if panel is None:
+            return {"available": False,
+                    "note": ("the agent layer is off in this process -- no "
+                             "OPENROUTER_API_KEY, or llm_enabled is false -- so "
+                             "the deterministic path decides at its own "
+                             "confidence ceiling")}
+        try:
+            return {"available": True,
+                    **panel.status(dt.datetime.now(dt.UTC))}
+        except Exception as exc:                   # never break the panel
+            log.debug("agent layer status unavailable", exc_info=True)
+            return {"available": False,
+                    "note": f"agent status not readable: {type(exc).__name__}"}
 
     @app.get("/api/lab")
     def lab() -> dict[str, Any]:
@@ -1571,18 +1797,33 @@ def create_app(state: DashboardState) -> FastAPI:
         passing suite and no call site. Anything short of a traced call path
         from the entry point is reported as BUILDING, and anything absent as
         PLANNED, so the operator is never left inferring a gap from silence.
+
+        And then it drifted the other way. Every row here was hand-written, so
+        the strategy lab was still reported PLANNED with the evidence "no module
+        in src/tbot" on a process that was serving twelve of its books from
+        ``/api/lab``. The rows that describe something attached to this state
+        object are now read off it at request time; the rest stay asserted,
+        because nothing in the process can check them.
         """
+        derived = _derived_feature_rows(state)
+        rows = []
+        for name, status, since, why in FEATURES:
+            if status == DERIVED or name in derived:
+                status, since, why = derived[name]
+            rows.append({"name": name, "state": status, "since": since,
+                         "evidence": why})
         return {
-            "features": [
-                {"name": name, "state": status, "since": since, "evidence": why}
-                for name, status, since, why in FEATURES
-            ],
-            "states": ["LIVE", "BUILDING", "PLANNED"],
-            "live": sum(1 for f in FEATURES if f[1] == "LIVE"),
+            "features": rows,
+            "states": ["LIVE", "OFF", "BUILDING", "PLANNED"],
+            "live": sum(1 for r in rows if r["state"] == "LIVE"),
+            # Named, so a client can tell a measurement from a claim.
+            "derived": sorted(derived),
             "note": ("LIVE means the call path was traced from the entry point "
-                     "and read on a live run; BUILDING means built and tested "
-                     "with nothing calling it. `since` is when the state was "
-                     "last verified, not a launch date."),
+                     "and read on a live run; OFF means built and wired and "
+                     "switched off in this process; BUILDING means built and "
+                     "tested with nothing calling it. `since` is when the state "
+                     "was last verified, not a launch date, and a derived row "
+                     "was verified at the moment it was served."),
         }
 
     @app.get("/", response_model=None)

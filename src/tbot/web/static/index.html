@@ -166,6 +166,7 @@
   <span class="chip" id="c-mode">—</span>
   <span class="chip" id="c-spot">—</span>
   <span class="chip" id="c-ext">—</span>
+  <span class="chip" id="c-chain">—</span>
   <span class="chip" id="c-acc">—</span>
   <span class="chip" id="c-pnl-day">day —</span>
   <span class="chip" id="c-pnl-week">week —</span>
@@ -290,6 +291,27 @@
     <div id="blockers"></div>
   </section>
 
+  <section class="s8">
+    <h2>What it ranked this cycle <span class="tag" id="t-signals"></span></h2>
+    <div class="muted" style="font-size:10.5px;margin-bottom:6px" id="signalsnote"></div>
+    <div class="scroll" style="max-height:260px">
+      <table><thead><tr><th>Contract</th><th>Dir</th><th>Conf</th><th>News</th>
+        <th>Flow</th><th>Prec</th><th>Chart</th><th>Data</th><th>Carried by</th>
+        <th>Action</th></tr></thead>
+        <tbody id="signals"></tbody></table>
+    </div>
+  </section>
+
+  <section>
+    <h2>What happened last time <span class="tag" id="t-prec"></span></h2>
+    <div class="scroll" style="max-height:230px">
+      <table><thead><tr><th>Event class</th><th>n</th><th>Median</th>
+        <th>Up rate</th><th>Read</th></tr></thead>
+        <tbody id="precedent"></tbody></table>
+    </div>
+    <div class="muted" style="font-size:10px;margin-top:6px" id="precnote"></div>
+  </section>
+
   <section>
     <h2>Staying online <span class="tag" id="t-resil"></span></h2>
     <dl class="kv" id="resilience"></dl>
@@ -299,6 +321,12 @@
   <section>
     <h2>Source health</h2>
     <table><tbody id="health"></tbody></table>
+  </section>
+
+  <section>
+    <h2>Model layer <span class="tag" id="t-router"></span></h2>
+    <dl class="kv" id="router"></dl>
+    <div class="muted" style="font-size:10px;margin-top:6px" id="routernote"></div>
   </section>
 
   <section>
@@ -353,8 +381,19 @@
   </section>
 
   <section>
-    <h2>Why not trading <span class="tag">last 50 cycles</span></h2>
+    <h2>Why not trading <span class="tag">this process, last 50 cycles</span></h2>
     <table><tbody id="rejections"></tbody></table>
+  </section>
+
+  <section class="s6">
+    <h2>Refusal log <span class="tag" id="t-refusals"></span></h2>
+    <div class="muted" style="font-size:10.5px;margin-bottom:6px" id="refusalnote"></div>
+    <div class="scroll" style="max-height:220px">
+      <table><thead><tr><th>Rule</th><th>Times</th><th>Last</th>
+        <th>Most recent detail</th></tr></thead>
+        <tbody id="refusals"></tbody></table>
+    </div>
+    <div class="scroll" style="max-height:120px;margin-top:6px" id="refusalrecent"></div>
   </section>
 
   <section class="s6">
@@ -410,30 +449,260 @@ function renderWatchlist(w){
     + "Odds are the option's own implied probability of touching the level, not a forecast.";
 }
 
+// Unknown is never zero, and `||` cannot tell the two apart.
+// `/api/blockers` ships `value: null` for the flow factor whenever there is no
+// affordable, liquid contract to measure volume against -- deliberately, and
+// the endpoint's own comment says so: "Unknown is not 0.95". The page then wrote
+// `(x.value||0)`, printed 0%, gave it the amber "weak" treatment and sorted it
+// to the top of the one panel whose job is naming the binding constraint. A
+// measured zero and an unmeasurable factor demand opposite responses, so they
+// must never share a rendering.
+function factorPct(v){return v==null?null:Math.round(v*100)}
+
 function renderBlockers(bl){
   const el=$("blockers"); if(!el) return;
   if(!bl){el.innerHTML='<div class="muted">no reading yet</div>';return}
-  // The API returns a list of {name, value, why, fix}; the weakest is the one
-  // that matters, so it is sorted to the top and coloured.
-  const f=(bl.factors||[]).slice().sort((a,b)=>(a.value||0)-(b.value||0));
+  // The API returns a list of {name, value, why, fix}; the weakest MEASURED one
+  // is the binding constraint, so it sorts to the top. An unmeasured factor
+  // cannot be the binding one -- naming it would send the operator to fix the
+  // thing the panel simply could not read -- so it sorts to the bottom and says
+  // what was assumed in its place for the product.
+  const f=(bl.factors||[]).slice().sort((a,b)=>
+    (a.value==null?2:a.value)-(b.value==null?2:b.value));
   const rows=f.map(x=>{
-    const pct=Math.round((x.value||0)*100), weak=pct<70;
+    const pct=factorPct(x.value), weak=pct!=null&&pct<70;
+    const assumed=factorPct(x.assumed_for_product);
+    if(pct==null){
+      return `<div style="margin:4px 0">
+        <div style="display:flex;align-items:center;gap:7px">
+          <span style="width:74px;font-size:11px" class="muted">${esc(x.name)}</span>
+          <div class="bar" style="flex:1;opacity:.35"></div>
+          <span style="width:74px;text-align:right;font-size:10px" class="muted">unmeasured</span></div>
+        <div class="muted" style="font-size:10px;margin-left:81px">${esc(x.why)}</div>
+        ${assumed!=null?`<div class="muted" style="font-size:10px;margin-left:81px">`
+          +`carried through the product at an assumed ${assumed}%, never as a measurement</div>`:""}
+        ${x.fix?`<div style="font-size:10px;margin-left:81px;color:#ff9d3d">${esc(x.fix)}</div>`:""}
+      </div>`;
+    }
     return `<div style="margin:4px 0">
       <div style="display:flex;align-items:center;gap:7px">
-        <span style="width:74px;font-size:11px;${weak?'color:#ff9d3d':''}">${x.name}</span>
+        <span style="width:74px;font-size:11px;${weak?'color:#ff9d3d':''}">${esc(x.name)}</span>
         <div class="bar" style="flex:1"><i style="width:${Math.min(pct,100)}%;${weak?'background:#ff9d3d':''}"></i></div>
-        <span style="width:38px;text-align:right;font-size:11px">${pct}%</span></div>
+        <span style="width:74px;text-align:right;font-size:11px">${pct}%</span></div>
       ${x.why?`<div class="muted" style="font-size:10px;margin-left:81px">${esc(x.why)}</div>`:""}
-      ${x.fix?`<div style="font-size:10px;margin-left:81px;color:#ff9d3d">${x.fix}</div>`:""}
+      ${x.fix?`<div style="font-size:10px;margin-left:81px;color:#ff9d3d">${esc(x.fix)}</div>`:""}
     </div>`;
   }).join("");
-  const best=Math.round((bl.current_best||0)*100), th=Math.round((bl.threshold||0.75)*100);
-  $("t-block").textContent = best>=th ? "clear to trade" : `${best}% of ${th}% needed`;
+  const best=factorPct(bl.current_best), th=factorPct(bl.threshold)??75;
+  $("t-block").textContent = best==null ? "not measurable"
+    : best>=th ? "clear to trade" : `${best}% of ${th}% needed`;
+  const unmeasured=(bl.factors||[]).filter(x=>x.value==null).map(x=>x.name);
   el.innerHTML = rows + `<div class="muted" style="margin-top:7px;font-size:10.5px">`
     + (bl.reachable===false
         ? `Nothing can reach ${th}% right now. Weakest factor caps it.`
+        : best==null ? `Nothing measurable to score yet.`
         : `Best contract sits at ${best}%. It trades at ${th}%.`)
+    + (unmeasured.length
+        ? ` The ${unmeasured.map(esc).join(" and ")} factor could not be measured `
+          +`this cycle, so it is not the named constraint.` : "")
     + `</div>`;
+}
+
+// A half day is not a full one, and the page could not tell them apart.
+// `/api/status` has always shipped `session.early_close` beside the close time,
+// and the header printed "market open" in exactly the same words at 11:00 on 27
+// November — a 13:00 ET close — as at 11:00 on any ordinary session. 2026 has
+// exactly two of these, 27 November and 24 December, and on both the session-end
+// flatten arrives three hours early with nothing on the page saying so.
+//
+// The times are sliced out of the ISO string rather than parsed. The payload is
+// already stamped in the exchange's own zone; `new Date(...).toLocaleTimeString()`
+// would re-cast it into whatever zone the browser happens to be in, and the
+// market's clock is Eastern.
+function sessionChip(s,open){
+  const base = open ? "market open" : "market closed";
+  if(!s) return {text:base, cls:open?"live":""};
+  const close=String(s.close).slice(11,16);
+  if(s.early_close)
+    return {text:`${base} · HALF DAY, closes ${close}`, cls:"warn"};
+  return {text:`${base} · closes ${close}`, cls:open?"live":""};
+}
+
+// Chain staleness was computed every cycle, shipped in /api/market, and shown
+// nowhere. The live process on 2026-09-09 served `stale: true, data_age_s: 1800,
+// age_is_measured: false, assumed_delay_s: 900` — a chain half an hour old whose
+// age is a vendor-policy assumption rather than a published timestamp — while
+// the header printed the spot off it with no mark at all. Stale data is always
+// visibly stale, and an assumed age never renders as a measured one.
+function chainChip(mk){
+  if(!mk||!mk.available)
+    return {text:"chain —", cls:"", title:"no chain snapshot yet"};
+  const measured = mk.age_is_measured!==false;
+  const basis = measured
+    ? "age measured from the feed's own published timestamp"
+    : `age assumed: this feed publishes none, so ${ago(mk.assumed_delay_s)} of `
+      +`vendor delay is assumed rather than measured`;
+  return {
+    text:"chain "+ago(mk.data_age_s)+(measured?"":" (assumed)")+(mk.stale?" STALE":""),
+    cls: mk.stale?"dead":(measured?"live":"warn"),
+    title: basis+(mk.stale?" — past the bot's own max_chain_staleness_s bound":""),
+  };
+}
+
+// `errors` and `notes` arrive already split by /api/cycles. The engine has one
+// list to record on, so "inside the session-end flatten window; no new
+// positions" — the exit rules working exactly as designed, on every cycle of the
+// last twenty minutes of every session — was painted in var(--bad) beside
+// genuine exceptions. Red that fires on purpose is red the operator stops
+// reading, so only a real failure gets the colour.
+function cycleDetail(c){
+  const errors=c.errors||[], notes=c.notes||[], rej=c.rejections||[];
+  if(errors.length) return {kind:"error", text:errors[0],
+    html:`<span style="color:var(--bad)">${esc(errors[0].slice(0,40))}</span>`};
+  if(notes.length) return {kind:"note", text:notes[0],
+    html:`<span class="muted">${esc(notes[0].slice(0,48))}</span>`};
+  if(rej.length) return {kind:"rejected", text:rej.join(","),
+    html:`<span class="muted">${esc([...new Set(rej)].join(","))}</span>`};
+  return {kind:"none", text:"", html:""};
+}
+
+// The refusal log, out of the ledger rather than out of memory. `record_rejection`
+// wrote the `rejection` table from the day it existed and nothing in src ever
+// read it back; the panel beside this one counts `state.cycles`, which is this
+// process's last fifty ticks and is gone at the next restart. On a session with
+// no fills the refusals are not merely informative — they are the whole dataset.
+function renderRefusals(d){
+  const tb=$("refusals"); if(!tb) return;
+  if(!d||!d.available){
+    tb.innerHTML='<tr><td colspan="4" class="empty">'
+      +esc((d&&d.note)||"the refusal log cannot be read")+'</td></tr>';
+    // Never "0 refusals": an unreadable ledger is not a ledger with nothing in
+    // it, and the two would otherwise render identically.
+    $("t-refusals").textContent="unreadable";
+    $("refusalnote").textContent=""; $("refusalrecent").innerHTML=""; return;
+  }
+  const rules=d.rules||[];
+  $("t-refusals").textContent=`${d.total} recorded · ${rules.length} rules`;
+  $("refusalnote").textContent=
+    "Every refusal ever written to the ledger, not the last fifty cycles. "
+    +"A rule code here is a refusal to open, never a loss.";
+  tb.innerHTML = rules.length ? rules.map(r=>
+    `<tr><td>${esc(r.rule_code)}</td><td>${r.count}</td>`
+    +`<td class="muted">${esc(String(r.last_seen||"").slice(5,16).replace("T"," "))}</td>`
+    +`<td class="muted" style="font-size:10.5px">${esc(r.detail||"—")}</td></tr>`
+  ).join("") : '<tr><td colspan="4" class="empty">nothing has been refused yet</td></tr>';
+  $("refusalrecent").innerHTML=(d.recent||[]).map(r=>
+    `<div style="font-size:10px;padding:1px 0" class="muted">`
+    +`${esc(String(r.as_of||"").slice(5,16).replace("T"," "))} `
+    +`<b>${esc(r.rule_code)}</b>${r.symbol?" "+esc(r.symbol):""} `
+    +`${esc(r.detail||"")}</div>`).join("");
+}
+
+// What the cycle actually ranked, factor by factor. /api/signals served it from
+// the day it was rewritten to stop re-deriving decisions at request time, and no
+// page ever fetched it — so the only view of why one contract outscored another
+// existed and was never looked at.
+function renderSignals(d){
+  const tb=$("signals"); if(!tb) return;
+  if(!d||!d.available){
+    tb.innerHTML='<tr><td colspan="10" class="empty">'
+      +esc((d&&d.note)||"nothing ranked this cycle")+'</td></tr>';
+    $("t-signals").textContent=""; $("signalsnote").textContent=""; return;
+  }
+  const rows=d.signals||[];
+  $("t-signals").textContent=`${rows.length} ranked · ${d.actionable} actionable`;
+  // The bar and the bar's own clock, together. A panel that re-read the
+  // threshold from config could show a state computed against a different bar
+  // than the one that produced it.
+  $("signalsnote").textContent=
+    `Judged at ${Math.round((d.threshold||0)*100)}%`
+    +(d.at?`, on the ${String(d.at).slice(11,19)} bar.`:".")
+    +" Confidence is the product of the factors beside it, exactly as the "
+    +"proposer computed it. Nothing here is re-scored.";
+  tb.innerHTML=rows.map(s=>{
+    const up=s.direction==="up";
+    const blocked=(s.blockers||[]).length;
+    return `<tr>`
+      +`<td>${n(s.strike,1)}${esc(s.right)} <span class="muted">${s.dte}d</span></td>`
+      +`<td class="${up?'up':'down'}">${up?"CALL":"PUT"}</td>`
+      +`<td class="conf ${s.actionable?'act':''}">${pct(s.confidence)}</td>`
+      +`<td class="muted">${pct(s.news_factor)}</td>`
+      +`<td class="muted">${pct(s.flow_factor)}</td>`
+      +`<td class="muted">${pct(s.precedent_factor)}</td>`
+      +`<td class="muted">${pct(s.regime_factor)}</td>`
+      +`<td class="muted">${pct(s.data_factor)}</td>`
+      +`<td class="muted" style="font-size:10.5px">${esc(s.carried_by||"—")}</td>`
+      +`<td class="${blocked?'neg':''}" style="font-size:10.5px">`
+      +`${esc(blocked?(s.blockers||[])[0]:s.action)}</td></tr>`;
+  }).join("") || '<tr><td colspan="10" class="empty">nothing ranked</td></tr>';
+}
+
+// What history says each class of news has done to the stock. /api/precedent
+// served the whole book and only the per-cluster extract on a news card ever
+// reached a page, so the sample sizes behind those extracts were invisible.
+function renderPrecedent(d){
+  const tb=$("precedent"); if(!tb) return;
+  if(!d||!d.available){
+    tb.innerHTML='<tr><td colspan="5" class="empty">'
+      +esc((d&&d.note)||"no precedent recorded yet")+'</td></tr>';
+    $("t-prec").textContent=""; $("precnote").textContent=""; return;
+  }
+  const rows=(d.classes||[]).slice().sort((a,b)=>(b.sample||0)-(a.sample||0));
+  const trusted=rows.filter(r=>r.trustworthy).length;
+  $("t-prec").textContent=`${rows.length} classes · ${trusted} trustworthy`;
+  $("precnote").textContent=esc(d.summary||"")
+    +" Below the sample floor a rate is insufficient, not a finding, and the "
+    +"row says so rather than showing a number that reads as one.";
+  tb.innerHTML=rows.map(p=>{
+    // Unknown is not zero here either: an unobserved class has no median move
+    // and no up rate, and printing 0.0% / 0% would read as "it does not move".
+    const mv=p.median_move==null?'<span class="muted">—</span>'
+      :`<span class="${p.median_move>0?'up':p.median_move<0?'down':'muted'}">`
+       +`${(p.median_move*100).toFixed(1)}%</span>`;
+    const up=p.up_rate==null?'<span class="muted">—</span>'
+      :Math.round(p.up_rate*100)+"%";
+    const read=p.trustworthy?'<span class="up">usable</span>'
+      :p.sufficient?'<span class="muted">sample ok, not trusted</span>'
+      :'<span class="muted">insufficient</span>';
+    return `<tr><td>${esc(p.event_class)}</td>`
+      +`<td>${p.observed_sample==null?p.sample:p.observed_sample}`
+      +`<span class="muted">/${p.sample}</span></td>`
+      +`<td>${mv}</td><td>${up}</td>`
+      +`<td style="font-size:10.5px">${read}</td></tr>`;
+  }).join("") || '<tr><td colspan="5" class="empty">no classes</td></tr>';
+}
+
+// The model layer's own state. /api/router used to serve `state.router_status`,
+// which nothing ever wrote, so it said `{"available": false}` to every request
+// the process ever received — while `AgentPanel.status` sat one route away with
+// a docstring saying "the dashboard renders this dict" and no caller anywhere.
+// Off is not broken: without a key the deterministic path decides, which is the
+// designed floor, and the panel says which of the two it is looking at.
+function renderRouter(d){
+  const el=$("router"); if(!el) return;
+  if(!d||!d.available){
+    el.innerHTML='<dt class="empty" style="grid-column:1/-1">off</dt>';
+    $("t-router").textContent="off";
+    $("routernote").textContent=(d&&d.note)||"no reading yet";
+    return;
+  }
+  const r=d.router||{}, cat=d.catalog||{};
+  $("t-router").textContent=d.enabled?"live":"idle";
+  el.innerHTML=[
+    ["enabled", d.enabled?'<span style="color:#5fd97a">yes</span>'
+                         :'<span class="muted">no</span>'],
+    ["calls today", `${d.calls_today??"—"} of ${d.call_cap??"—"}`],
+    ["budget", d.budget_s==null?"—":d.budget_s+"s per cycle"],
+    // Counted, not swallowed. A prompt refused for carrying account state is a
+    // caller defect, and it must not look like an ordinary degradation.
+    ["prompt refusals", d.prompt_refusals??0],
+    ["models", cat.count==null?"—":`${cat.count}${cat.live?" live":" seed only"}`],
+    ["spend", r.spend_usd==null?"—":"$"+Number(r.spend_usd).toFixed(4)],
+  ].map(([k,v])=>`<dt>${k}</dt><dd>${v}</dd>`).join("");
+  $("routernote").textContent=
+    "Read-only. No model output is ever treated as a measurement, and the "
+    +"trading loop never waits on one: with the quota spent the deterministic "
+    +"path decides at a lower confidence ceiling.";
 }
 
 function renderResilience(rs){
@@ -742,8 +1011,12 @@ function renderFeatures(f){
   }
   const counts={};
   for(const x of rows){const s=(x.state||"PLANNED").toUpperCase();counts[s]=(counts[s]||0)+1}
-  $("t-features").textContent=`${counts.LIVE||0} live · ${counts.BUILDING||0} building `
-    +`· ${counts.PLANNED||0} planned`;
+  // OFF is counted separately from PLANNED. "Built, wired and switched off" and
+  // "not built" are different answers, and the row this panel got wrong for a
+  // fortnight — the strategy lab, reported PLANNED while /api/lab served twelve
+  // books — is exactly what collapsing states costs.
+  $("t-features").textContent=`${counts.LIVE||0} live · ${counts.OFF||0} off `
+    +`· ${counts.BUILDING||0} building · ${counts.PLANNED||0} planned`;
   tb.innerHTML=rows.map(x=>{
     const state=(x.state||"PLANNED").toUpperCase();
     const c=FEATURE_COLOUR[state];
@@ -793,10 +1066,17 @@ async function refresh(){
     get("/api/resilience"),get("/api/watchlist"),get("/api/features"),
     get("/api/lab"),get("/api/pnl"),get("/api/trades"),get("/api/potential"),
     get("/api/quote")]);
+  // Every endpoint the API serves is fetched by exactly one panel.
+  // /api/signals, /api/precedent and /api/refusals were served on every request
+  // and read by nothing; tests/test_dashboard_render.py now enumerates the
+  // routes so a new one cannot quietly join them.
+  const [sg,pr,rf,rt]=await Promise.all([get("/api/signals"),
+    get("/api/precedent"),get("/api/refusals"),get("/api/router")]);
 
   renderBlockers(bl); renderResilience(rs); renderWatchlist(wl); renderFeatures(ft);
   renderLab(lb); renderPnl(pl); renderTrades(tr); renderPotential(pt);
-  renderQuote(qt);
+  renderQuote(qt); renderSignals(sg); renderPrecedent(pr); renderRefusals(rf);
+  renderRouter(rt);
   if(!st){chip($("c-live"),"api unreachable","dead");return}
   // Three states, not two. "Bot not running" used to appear during an ordinary
   // startup, before the first cycle had finished, which is exactly when the
@@ -815,10 +1095,13 @@ async function refresh(){
      : (age!=null ? `stale ${Math.round(age)}s` : "bot not running"),
        runState==="live" ? "live" : runState==="starting" ? "warn" : "dead");
   chip($("c-level"),st.level||"—",st.level==="L4"?"live":st.level==="L0"?"dead":"warn");
-  chip($("c-session"),st.market_open?"market open":"market closed",st.market_open?"live":"");
+  const sess=sessionChip(st.session,st.market_open);
+  chip($("c-session"),sess.text,sess.cls);
   chip($("c-mode"),st.dry_run?"dry run":"simulated fills",st.dry_run?"":"warn");
   chip($("c-updated"),new Date().toLocaleTimeString());
   if(mk&&mk.available)chip($("c-spot"),"TSLA "+money(mk.spot));
+  const cc=chainChip(mk);
+  chip($("c-chain"),cc.text,cc.cls); $("c-chain").title=cc.title;
 
   // ---- breaking news
   if(nw){
@@ -1060,12 +1343,12 @@ async function refresh(){
   const cb=$("cycles");cb.innerHTML="";
   $("t-cycles").textContent=(cy||[]).length?`${cy.length} shown`:"";
   for(const c of (cy||[])){
-    const det=c.errors.length?`<span style="color:var(--bad)">${c.errors[0].slice(0,40)}</span>`
-      :(c.rejections.length?`<span class="muted">${[...new Set(c.rejections)].join(",")}</span>`:"");
+    const det=cycleDetail(c);
     const tr=document.createElement("tr");
     tr.innerHTML=`<td>${c.at.slice(11,19)}</td><td>${c.level}</td>`
       +`<td class="muted">${c.clusters}n</td><td>${c.candidates}c</td>`
-      +`<td>${c.orders?'<span style="color:var(--accent)">'+c.orders+'</span>':'·'}</td><td>${det}</td>`;
+      +`<td>${c.orders?'<span style="color:var(--accent)">'+c.orders+'</span>':'·'}</td>`
+      +`<td>${det.html}</td>`;
     cb.appendChild(tr);
   }
   if(!(cy||[]).length)cb.innerHTML='<tr><td colspan="6" class="empty">no cycles yet</td></tr>';
