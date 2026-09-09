@@ -84,6 +84,25 @@ class OptionQuote:
     theta: float
     vega: float
 
+    volume_known: bool = True
+    """Whether the source published a volume, or ``volume`` is a stand-in.
+
+    Measured on the live Nasdaq chain of 2026-09-09: of the 2,201 rows with a
+    usable two-sided quote, **36.8% carry ``--`` for volume and 28.9% for open
+    interest**. Reading ``--`` as zero is the "unknown is never zero" mistake.
+    Every consumer happens to read the zero conservatively -- R3 rejects, the
+    flow factor goes neutral, GEX excludes the row -- so no money was at risk;
+    what was wrong is that nothing recorded that the number was a substitution.
+
+    A flag rather than ``float | None``, following the ``sizes_known``
+    precedent: making the number Optional would push ``None`` through every
+    arithmetic consumer of volume and open interest to express a distinction
+    only a few of them can act on. Cboe publishes a figure on all 4,720 rows of
+    the captured chain -- 3,592 of them a zero that means zero -- so the default
+    is True and a source that publishes nothing sets it False.
+    """
+    open_interest_known: bool = True
+
     # ---- derived, and deliberately not stored twice ----
     @property
     def mid(self) -> float | None:
@@ -233,6 +252,22 @@ def _f(d: dict[str, Any], key: str) -> float:
     return f if math.isfinite(f) else 0.0
 
 
+def _known(d: dict[str, Any], key: str) -> bool:
+    """Whether the source actually published a usable figure for ``key``.
+
+    The mirror of ``_f``: that one chooses the conservative substitute, this one
+    records that a substitution happened. A ``NaN`` counts as unpublished rather
+    than published, because the zero it becomes is ours and not the vendor's.
+    """
+    v = d.get(key)
+    if v is None or v == "" or v == "--":
+        return False
+    try:
+        return math.isfinite(float(v))
+    except (TypeError, ValueError):
+        return False
+
+
 CBOE_DELAY_S = 900.0
 """How far behind Cboe's free feed runs, measured rather than assumed.
 
@@ -335,6 +370,8 @@ def parse_cboe(
                 last=_f(row, "last_trade_price"),
                 volume=_f(row, "volume"),
                 open_interest=_f(row, "open_interest"),
+                volume_known=_known(row, "volume"),
+                open_interest_known=_known(row, "open_interest"),
                 iv=_f(row, "iv"),
                 delta=_f(row, "delta"),
                 gamma=_f(row, "gamma"),

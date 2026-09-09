@@ -301,3 +301,213 @@ def test_a_naive_ingest_ts_is_refused_where_it_is_supplied(chain_bytes):
     with pytest.raises(ValueError, match="timezone-aware"):
         parse_cboe(chain_bytes, ingest_ts=dt.datetime(2026, 9, 3, 13, 50),
                    asof=SNAP_ASOF)
+
+
+# ============================================================================
+# The Nasdaq parser. It is the source the live bot was actually running on --
+# `/api/market` reported `source: nasdaq_chain`, 2,201 contracts, on every
+# cycle of 2026-09-09 -- and it had no test of its own. Every row below is
+# copied from a live capture of
+# api.nasdaq.com/api/quote/TSLA/option-chain taken 2026-09-09, so the shapes
+# asserted here are the vendor's rather than a guess at them.
+# ============================================================================
+
+NASDAQ_INGEST = dt.datetime(2026, 9, 9, 4, 31, tzinfo=dt.UTC)
+NASDAQ_ASOF = dt.date(2026, 9, 9)
+NASDAQ_SPOT = 368.23
+
+# The capture's own AS OF line. Note that it carries a date and no time.
+NASDAQ_LAST_TRADE = "LAST TRADE: $368.16 (AS OF SEP 8, 2026)"
+
+
+def _nasdaq_row(**kw) -> dict:
+    """One strike row, verbatim from the 2026-09-09 capture (Sep 18, 370)."""
+    base = {
+        "expirygroup": "", "expiryDate": "Sep 18",
+        "c_Last": "9.70", "c_Change": "4.63", "c_Bid": "9.60", "c_Ask": "9.80",
+        "c_Volume": "19315", "c_Openinterest": "10604", "c_colour": False,
+        "strike": "370.00",
+        "p_Last": "11.15", "p_Change": "-9.55", "p_Bid": "11.05",
+        "p_Ask": "11.15", "p_Volume": "2390", "p_Openinterest": "4482",
+        "p_colour": True,
+        "drillDownURL": ("/market-activity/stocks/tsla/option-chain/"
+                         "call-put-options/tsla--260918c00370000"),
+    }
+    base.update(kw)
+    return base
+
+
+def _nasdaq_payload(rows, last_trade: str = NASDAQ_LAST_TRADE) -> dict:
+    return {"data": {"totalRecord": len(rows), "lastTrade": last_trade,
+                     "table": {"rows": rows}}}
+
+
+def _parse_nasdaq(rows, **kw):
+    from tbot.data.nasdaq_chain import parse_nasdaq
+
+    return parse_nasdaq(_nasdaq_payload(rows, **kw), symbol="TSLA",
+                        ingest_ts=NASDAQ_INGEST, spot=NASDAQ_SPOT,
+                        asof=NASDAQ_ASOF)
+
+
+def test_nasdaq_reads_the_quote_the_vendor_published():
+    """The baseline this parser never had: one real row in, two quotes out."""
+    snap = _parse_nasdaq([_nasdaq_row()])
+    assert snap.source == "nasdaq_chain"
+    call = next(q for q in snap.quotes if q.right == "C")
+    put = next(q for q in snap.quotes if q.right == "P")
+    assert call.occ_symbol == "TSLA260918C00370000"
+    assert (call.bid, call.ask) == (9.60, 9.80)
+    assert put.strike == 370.0
+    assert call.expiry == dt.date(2026, 9, 18)
+    # Nasdaq publishes no sizes at all, and no source may claim otherwise.
+    assert not call.sizes_known
+
+
+def test_nasdaq_solves_greeks_locally_rather_than_taking_the_vendors():
+    """This endpoint ships no IV and no greeks; they are solved from the mid.
+
+    Asserted because the whole snapshot's usefulness depends on it: a zero IV
+    excludes the row from repricing and a zero gamma excludes it from GEX.
+    """
+    snap = _parse_nasdaq([_nasdaq_row()])
+    call = next(q for q in snap.quotes if q.right == "C")
+    assert 0.2 < call.iv < 2.0
+    assert 0.0 < call.delta < 1.0
+    assert call.gamma > 0
+    assert call.theta < 0, "a long option decays"
+    assert call.vega == 0.0, "not computed here, and not invented either"
+
+
+def test_nasdaq_expiry_group_header_rows_are_not_contracts():
+    """Every expiry is preceded by a header row with a null strike."""
+    header = {"expirygroup": "September 18, 2026", "expiryDate": None,
+              "strike": None, "drillDownURL": None}
+    snap = _parse_nasdaq([header, _nasdaq_row()])
+    assert len(snap.quotes) == 2, "the header row produced a contract"
+
+
+def test_nasdaq_expiry_without_a_year_rolls_into_the_next_one():
+    """`expiryDate` is "Jan 15" -- the year is ours to supply, not the vendor's."""
+    snap = _parse_nasdaq([_nasdaq_row(
+        expiryDate="Jan 15",
+        drillDownURL="/x/call-put-options/tsla--270115c00370000")])
+    assert snap.quotes, "a January expiry was dropped as though it had passed"
+    assert all(q.expiry == dt.date(2027, 1, 15) for q in snap.quotes)
+
+
+def test_nasdaq_expired_rows_are_dropped():
+    """EC-28: vendor files keep expired rows until the next-day roll."""
+    snap = _parse_nasdaq([_nasdaq_row(
+        expiryDate="Sep 4",
+        drillDownURL="/x/call-put-options/tsla--260904c00370000")])
+    assert snap.quotes == []
+
+
+def test_nasdaq_one_sided_row_is_dropped_rather_than_priced():
+    """EC-39 again, at the parser: a missing bid is not a bid of zero."""
+    snap = _parse_nasdaq([_nasdaq_row(p_Bid="--", c_Ask="--")])
+    assert [q.right for q in snap.quotes] == []
+
+
+def test_nasdaq_unknown_volume_is_not_published_as_a_known_zero():
+    """`--` marks a strike Nasdaq published no figure for. It is not zero.
+
+    Measured on the live chain of 2026-09-09: of the 2,201 rows with a usable
+    two-sided quote, **36.8% carry `--` for volume and 28.9% for open
+    interest**. Every consumer reads the substituted zero conservatively -- R3
+    rejects, the flow factor goes neutral, GEX excludes the row -- so the money
+    was never at risk; what was wrong is that nothing anywhere recorded that the
+    number was a stand-in. Unknown is never zero, even when the zero is safe.
+    """
+    snap = _parse_nasdaq([_nasdaq_row(p_Volume="--", p_Openinterest="--")])
+    call = next(q for q in snap.quotes if q.right == "C")
+    put = next(q for q in snap.quotes if q.right == "P")
+
+    assert call.volume == 19315.0 and call.volume_known
+    assert call.open_interest == 10604.0 and call.open_interest_known
+
+    assert put.volume == 0.0, "the conservative substitution stays"
+    assert not put.volume_known, "but it must not be reported as a measurement"
+    assert put.open_interest == 0.0
+    assert not put.open_interest_known
+
+
+def test_nasdaq_root_is_the_vendors_own_not_the_symbol_we_asked_for():
+    """EC-20: `is_standard` could never be False on this path.
+
+    The root was synthesised from the symbol in the request, so an adjusted
+    series -- `TSLA1`, whose deliverable is not 100 shares -- would have been
+    renamed `TSLA` and passed every caller that refuses a non-standard root:
+    the repricer, the opening drive and the volatility surface all gate on
+    `is_standard`. Nasdaq does publish the root: `drillDownURL` ends in the OCC
+    contract with the root padded to six characters with hyphens
+    (`tsla--260918c00370000`), and all 1,201 strike rows of the 2026-09-09
+    capture carry one.
+    """
+    ordinary = _parse_nasdaq([_nasdaq_row()])
+    assert all(q.root == "TSLA" and q.is_standard for q in ordinary.quotes)
+
+    adjusted = _parse_nasdaq([_nasdaq_row(
+        drillDownURL=("/market-activity/stocks/tsla/option-chain/"
+                      "call-put-options/tsla1-260918c00370000"))])
+    assert adjusted.quotes, "the adjusted series vanished instead of being flagged"
+    assert all(q.root == "TSLA1" for q in adjusted.quotes)
+    assert not any(q.is_standard for q in adjusted.quotes), (
+        "an adjusted series read as standard and would have been traded as one")
+    assert all(q.occ_symbol.startswith("TSLA1") for q in adjusted.quotes)
+
+
+def test_nasdaq_without_a_drilldown_url_keeps_the_requested_root_and_says_so(caplog):
+    """A schema change must not empty the chain silently.
+
+    The other half of the same lesson as the space-padded OCC symbol: dropping
+    every row we cannot name would turn a renamed vendor field into an outage
+    that looks like a quiet market. The requested symbol is used and the
+    substitution is recorded, so the degraded mode is visible.
+    """
+    import logging
+
+    with caplog.at_level(logging.WARNING):
+        snap = _parse_nasdaq([_nasdaq_row(drillDownURL=None)])
+    assert len(snap.quotes) == 2
+    assert all(q.root == "TSLA" for q in snap.quotes)
+    assert "drillDownURL" in caplog.text or "root" in caplog.text
+
+
+def test_nasdaq_uses_its_own_stamp_when_the_as_of_line_carries_a_time():
+    """During a session the AS OF line has a clock time, and it is Eastern."""
+    snap = _parse_nasdaq(
+        [_nasdaq_row()],
+        last_trade="LAST TRADE: $368.16 (AS OF SEP 9, 2026 10:03 AM)")
+    assert snap.age_is_measured
+    assert snap.snapshot_ts == dt.datetime(2026, 9, 9, 14, 3, tzinfo=dt.UTC)
+
+
+# ------------------------------------------------- the same rule, at Cboe
+def test_cboe_publishes_a_figure_on_every_row_of_the_capture(snapshot):
+    """The measurement behind the default: Cboe's zeros are real zeros.
+
+    All 4,720 rows of the captured chain carry a number for volume and open
+    interest -- 3,592 of them zero and meaning zero -- so this source's quotes
+    are marked known, and a source that publishes nothing is the exception.
+    """
+    assert all(q.volume_known and q.open_interest_known for q in snapshot.quotes)
+
+
+def test_a_missing_cboe_volume_is_unknown_rather_than_a_measured_zero():
+    """`_f` maps an absent field to a conservative zero, which is right; what
+    was missing is any record that the zero was a substitution."""
+    import json
+    payload = {
+        "timestamp": "2026-09-03 13:48:11",
+        "data": {"current_price": 350.0, "options": [{
+            "option": "TSLA260904C00380000", "bid": 1.40, "ask": 1.42,
+            "volume": "--", "open_interest": None, "iv": 0.45, "delta": 0.4,
+            "gamma": 0.01, "theta": -0.5, "vega": 0.1,
+        }]},
+    }
+    q = parse_cboe(json.dumps(payload), ingest_ts=SNAP_INGEST,
+                   asof=dt.date(2026, 9, 3)).quotes[0]
+    assert q.volume == 0.0 and not q.volume_known
+    assert q.open_interest == 0.0 and not q.open_interest_known

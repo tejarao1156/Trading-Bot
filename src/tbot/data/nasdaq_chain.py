@@ -38,8 +38,12 @@ Three things this source demands care about:
   and a Referer, the endpoint times out rather than refusing, which reads as a
   network fault instead of a rejection.
 * **`--` means unknown, not zero.** Nasdaq writes `--` for the volume and open
-  interest of untraded strikes. Reading that as zero would mark liquid contracts
-  illiquid; it becomes ``None``.
+  interest of strikes it has no figure for -- 36.8% of quoted rows for volume
+  and 28.9% for open interest, measured 2026-09-09. It parses to ``None`` here
+  and reaches the quote as a conservative zero *carrying
+  ``volume_known=False``*, because the docstring used to stop at "it becomes
+  ``None``" while `_build` quietly substituted a zero that nothing marked as
+  ours.
 * **The whole chain arrives in one call.** Measured 2026-09-04: 1,288 rows in
   514 KB with `limit=1500`. Paging at the default 20 would be 65 requests for
   one snapshot, which is neither polite nor fast enough for a cycle.
@@ -113,6 +117,31 @@ def _occ(root: str, expiry: dt.date, right: str, strike: float) -> str:
     return f"{root}{expiry:%y%m%d}{right}{round(strike * 1000):08d}"
 
 
+# The tail of `drillDownURL`: the OCC contract with the root padded to six
+# characters with hyphens -- ".../call-put-options/tsla--260918c00370000".
+_DRILL = re.compile(r"/([A-Za-z0-9]{1,6})-*\d{6}[cp]\d{8}$", re.I)
+
+
+def _root_from_url(url: str | None) -> str | None:
+    """The root the vendor names, rather than the symbol we asked it about.
+
+    EC-20 in a place it could never fire. The root was synthesised from the
+    request symbol, so `OptionQuote.is_standard` -- which is `root.isalpha()` --
+    was structurally incapable of returning False on this path. An adjusted
+    series, whose deliverable is not 100 shares, would have arrived named
+    ``TSLA`` instead of ``TSLA1`` and passed every caller that refuses one: the
+    repricer, the opening drive and the volatility surface all gate on it.
+
+    Nasdaq does publish the root and we were discarding it. Measured on the
+    2026-09-09 capture: all 1,201 strike rows carry a parseable
+    ``drillDownURL`` and all of them name ``tsla``.
+    """
+    if not url:
+        return None
+    m = _DRILL.search(url)
+    return m.group(1).upper() if m else None
+
+
 def _build(root: str, expiry: dt.date, right: str, strike: float, bid: float | None,
            ask: float | None, last: float | None, volume: float | None,
            oi: float | None, spot: float, now: dt.datetime,
@@ -140,8 +169,15 @@ def _build(root: str, expiry: dt.date, right: str, strike: float, bid: float | N
         # zero once made every order look unfillable.
         bid_size=None, ask_size=None,
         last=last if last is not None else mid,
+        # `--` marks a strike Nasdaq published no figure for, on 36.8% of quoted
+        # rows for volume and 28.9% for open interest (measured 2026-09-09). The
+        # zero is the conservative substitute and stays; the flag is what says
+        # it is ours rather than the vendor's, so a consumer cannot mistake an
+        # unpublished figure for a measured one.
         volume=volume if volume is not None else 0.0,
+        volume_known=volume is not None,
         open_interest=oi if oi is not None else 0.0,
+        open_interest_known=oi is not None,
         iv=iv, delta=delta, gamma=gamma, theta=theta, vega=0.0,
     )
 
@@ -161,6 +197,7 @@ def parse_nasdaq(payload: dict, *, symbol: str, ingest_ts: dt.datetime,
 
     quotes: list[OptionQuote] = []
     year = asof.year
+    unnamed = 0
     for row in rows:
         strike = _num(row.get("strike"))
         raw_expiry = row.get("expiryDate")
@@ -175,15 +212,29 @@ def parse_nasdaq(payload: dict, *, symbol: str, ingest_ts: dt.datetime,
             continue
         if parsed < asof:
             continue
+        # The vendor's own root where it gives one. Falling back to the
+        # requested symbol keeps a renamed field from emptying the chain in
+        # silence -- the lesson the space-padded OCC symbol taught -- but it is
+        # a degraded mode and it is counted rather than assumed away.
+        root = _root_from_url(row.get("drillDownURL"))
+        if root is None:
+            unnamed += 1
+            root = symbol
         for right, prefix in (("C", "c_"), ("P", "p_")):
             q = _build(
-                symbol, parsed, right, strike,
+                root, parsed, right, strike,
                 _num(row.get(f"{prefix}Bid")), _num(row.get(f"{prefix}Ask")),
                 _num(row.get(f"{prefix}Last")), _num(row.get(f"{prefix}Volume")),
                 _num(row.get(f"{prefix}Openinterest")), spot, snapshot_ts, r,
             )
             if q is not None:
                 quotes.append(q)
+
+    if unnamed:
+        log.warning("%d of %d Nasdaq rows carried no parseable drillDownURL; "
+                    "their root is the requested %s and an adjusted series "
+                    "among them would read as standard", unnamed, len(rows),
+                    symbol)
 
     return ChainSnapshot(
         source="nasdaq_chain", snapshot_ts=snapshot_ts, ingest_ts=ingest_ts,

@@ -104,6 +104,82 @@ def test_the_cross_check_is_not_run_every_cycle(snap):
     assert calls["b"] == 2, "and should refresh once the interval elapses"
 
 
+def test_an_hour_old_cross_check_is_not_todays_agreement(snap):
+    """The measurement expired and nothing noticed.
+
+    A successful cross-check was kept forever. Once the partner source stopped
+    answering -- Yahoo returned 429 on every request for a whole day, and the
+    ladder has run with one chain source before -- the router went on reporting
+    two sources agreeing, from a comparison of two books that no longer exist.
+
+    That is not a cosmetic claim. `sources_agreeing` and `cross_source_error`
+    feed `assess_data`, whose agreement term is a fifth of a data score that
+    *multiplies* a confidence which must clear 0.75, so a dead cross-check kept
+    handing back the 0.03 of ceiling the real one earns. Stale data must be
+    visibly stale.
+    """
+    t0 = dt.datetime(2026, 9, 8, 15, 0, tzinfo=dt.UTC)
+    partner_up = {"yes": True}
+
+    def partner(now):
+        if not partner_up["yes"]:
+            raise RuntimeError("429 from the second source")
+        return fresh(snap, now)
+
+    r = ChainRouter(fetchers=[("a", lambda n: fresh(snap, n)), ("b", partner)])
+    assert r.fetch(t0).sources_agreeing == 2
+
+    partner_up["yes"] = False
+    later = r.fetch(t0 + dt.timedelta(seconds=3600))
+    assert later.sources_agreeing == 1, "an hour-old comparison is not agreement"
+    assert later.agreement.error is None, (
+        "an expired error still reached assess_data as a measurement")
+    assert "too old" in later.agreement.describe()
+    assert "too old" in later.summary()
+
+
+def test_a_cross_check_that_is_merely_due_has_not_expired(snap):
+    """The refresh interval is 600s and the expiry is 1200s, deliberately.
+
+    One failed refresh must not throw away a measurement that is still about
+    the book being priced -- the bot itself will price from a chain up to
+    `max_chain_staleness_s` (1200s) old.
+    """
+    t0 = dt.datetime(2026, 9, 8, 15, 0, tzinfo=dt.UTC)
+    partner_up = {"yes": True}
+
+    def partner(now):
+        if not partner_up["yes"]:
+            raise RuntimeError("one missed refresh")
+        return fresh(snap, now)
+
+    r = ChainRouter(fetchers=[("a", lambda n: fresh(snap, n)), ("b", partner)])
+    r.fetch(t0)
+    partner_up["yes"] = False
+    still = r.fetch(t0 + dt.timedelta(seconds=900))
+    assert still.sources_agreeing == 2
+    assert still.agreement.error is not None
+
+
+def test_a_source_that_publishes_no_volume_says_so_in_its_attempt(snap):
+    """Measured live on 2026-09-09: 36.8% of Nasdaq's 2,201 quoted rows carry
+    `--` for volume and 28.9% for open interest. The substituted zero is safe --
+    R3 rejects, flow goes neutral, GEX excludes -- but it was invisible, and
+    `/api/confidence` renders these lines for exactly this kind of question.
+    """
+    import dataclasses as _dc
+
+    t0 = dt.datetime(2026, 9, 8, 15, 0, tzinfo=dt.UTC)
+    blind = _dc.replace(fresh(snap, t0), quotes=[
+        _dc.replace(q, volume_known=False, open_interest_known=False)
+        for q in snap.quotes])
+    sel = ChainRouter(fetchers=[("blind", lambda n: blind)]).fetch(t0)
+    attempt = sel.attempts[0]
+    assert attempt.volume_unknown == attempt.quotable
+    assert "volume" in attempt.describe()
+    assert "100%" in attempt.describe()
+
+
 # ------------------------------- a fresher chain with nothing in it is worse
 def test_a_source_with_nothing_buyable_loses_to_one_with_candidates(snap):
     """Measured at the 2026-09-08 open, and it stopped the bot trading.
