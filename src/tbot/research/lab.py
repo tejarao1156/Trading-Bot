@@ -86,7 +86,14 @@ from tbot.research.lab_journal import LabJournal
 from tbot.research.lab_signals import reading_for
 from tbot.research.metrics import MIN_SAMPLE, Metrics, TradeResult, compute_metrics
 from tbot.research.readiness import Readiness, assess_readiness
-from tbot.research.strategy import Category, Evaluation, Horizon, StrategySpec, Verdict
+from tbot.research.strategy import (
+    Category,
+    Evaluation,
+    Horizon,
+    StrategySpec,
+    Verdict,
+    diversity_check,
+)
 from tbot.research.strategy import eliminate as eliminate_weak
 from tbot.research.strategy import rank as rank_survivors
 from tbot.research.trials import TrialRegistry
@@ -1247,6 +1254,55 @@ class StrategyLab:
         return sorted(standings.values(),
                       key=lambda s: (-s.metrics.n_trades, -s.metrics.total_pnl))
 
+    def daily_returns(self) -> dict[str, list[float]]:
+        """Each book's realised P&L by trading day, aligned across every book.
+
+        Aligned on the union of the days *any* book realised something, because
+        a correlation between two series measured over different days is not a
+        correlation. A day on which a book closed nothing contributes 0.0, and
+        that is a measurement rather than a filled-in blank: the book realised
+        nothing that day. It is not the same as an absent quote, which stays
+        `None` everywhere else in this repository.
+
+        The day is the one the trade *closed* in Eastern, which is when the
+        money moved.
+        """
+        days = sorted({t.closed_at.astimezone(ET).date()
+                       for b in self.books for t in b.trades})
+        out: dict[str, list[float]] = {}
+        for book in self.books:
+            by_day: dict[dt.date, float] = {}
+            for t in book.trades:
+                d = t.closed_at.astimezone(ET).date()
+                by_day[d] = by_day.get(d, 0.0) + t.net
+            out[book.spec.book_id] = [by_day.get(d, 0.0) for d in days]
+        return out
+
+    def diversity(self, *, threshold: float = 0.8) -> dict:
+        """Which books are one strategy wearing two costumes. Step 6 of the Arena.
+
+        This roster is built out of mirror pairs and books that share one set of
+        economics, so two arms being the same arm is the specific way it can
+        stop being a comparison: eight books moving together are not eight
+        strategies, and a leaderboard that ranks them as eight is how a
+        portfolio concentrates risk while believing it has spread it. The lab
+        had run without ever asking.
+
+        The sample size travels with the answer. `correlation` refuses fewer
+        than three points outright, and below the thirty-observation floor the
+        result is reported as insufficient rather than as a finding -- a
+        fortnight of sessions cannot establish that two books are the same, only
+        that they have not yet been seen to differ.
+        """
+        returns = self.daily_returns()
+        days = len(next(iter(returns.values()), []))
+        return {
+            "days": days,
+            "threshold": threshold,
+            "pairs": diversity_check(returns, threshold=threshold),
+            "insufficient": days < MIN_SAMPLE,
+        }
+
     def report(self, *, marks: dict[str, float] | None = None) -> str:
         board = self.leaderboard(marks=marks)
         lines = [f"Strategy Lab -- {len(self.books)} books, {self.cycles} cycles, "
@@ -1256,6 +1312,17 @@ class StrategyLab:
                          f"ordered by evidence, not by result")
         for i, standing in enumerate(board, 1):
             lines.append(f"{i}. {standing.summary()}")
+        d = self.diversity()
+        if d["days"]:
+            head = (f"   {len(d['pairs'])} pair(s) move together at or above "
+                    f"{d['threshold']:.2f} over {d['days']} day(s)")
+            if d["insufficient"]:
+                head += (f" -- insufficient, the floor is {MIN_SAMPLE} "
+                         f"observations")
+            lines.append(head)
+            for a, b, c in d["pairs"]:
+                lines.append(f"      {a} and {b} at {c:+.2f}: one strategy in "
+                             f"two costumes unless the run separates them")
         return "\n".join(lines)
 
 

@@ -1067,6 +1067,41 @@ def test_one_malformed_journal_row_does_not_stop_the_lab_starting(tmp_path, view
     assert revived.replay() == 0
 
 
+def test_two_books_moving_together_are_reported_as_one_strategy(lab):
+    """`diversity_check` and `correlation` were built, tested and never called.
+
+    Step 6 of the Arena guide exists because finalists that move together are
+    not several strategies, and a leaderboard that ranks them as several is how
+    a portfolio concentrates risk while believing it has spread it. This lab is
+    built out of mirror pairs and books sharing one set of economics, so it is
+    exactly the place two arms can quietly be one arm -- and until now nothing
+    ever asked.
+
+    The count is stated with its sample size. Six days of realised P&L is a
+    reading, not a finding, and the report says so rather than letting a
+    correlation from a fortnight read as an established fact.
+    """
+    day = dt.date(2026, 8, 3)
+    moves = [40.0, -30.0, 55.0, -20.0, 10.0, -45.0]
+    for i, net in enumerate(moves):
+        d = day + dt.timedelta(days=i)
+        lab.book("A_short").trades.append(_trade("A_short", net=net, opened=d))
+        lab.book("C_middle").trades.append(_trade("C_middle", net=net, opened=d))
+        lab.book("B_long").trades.append(_trade("B_long", net=-net, opened=d))
+
+    found = lab.diversity()
+    pairs = {frozenset((a, b)) for a, b, _ in found["pairs"]}
+    assert frozenset(("A_short", "C_middle")) in pairs
+    assert frozenset(("A_short", "B_long")) not in pairs, \
+        "a book taking the other side is not the same strategy"
+    assert found["days"] == len(moves)
+    assert found["insufficient"], "six days is not thirty observations"
+
+    text = lab.report()
+    assert "move together" in text
+    assert "insufficient" in text
+
+
 def test_replay_never_grades_a_trade_whose_opening_fill_it_refused(tmp_path):
     """The book refused the sell and the leaderboard counted the profit anyway.
 
