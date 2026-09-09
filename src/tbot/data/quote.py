@@ -20,11 +20,28 @@ for is the operator's question: TSLA closed at 368.16 and last traded at 366.65
 after hours, so the book is looking at a stock 0.41% lower than the one the
 close was priced on.
 
-**Absent is absent.** Overnight, between the after-hours close and the pre-market
-open, no US venue quotes this and the vendor's own `e` flag goes false. That
-returns ``None``, not the last price it happened to remember and not the regular
-close wearing an extended label. A stale extended price shown as current is the
-kind of number that reads as information and is not.
+**Absent is absent -- and the vendor will not do it for us.** This module used to
+claim that overnight, between the after-hours close and the pre-market open, the
+vendor's own ``e`` flag goes false. That was asserted rather than measured, and
+it is wrong. Checked against the live endpoint at 01:44 ET on 2026-09-09::
+
+    "ms":"closed","e":true,"ep":366.65,"ec":-1.51,"ecp":-0.41,
+    "eu":"Sep 8, 2026, 7:59 PM EDT","es":"After-hours",
+    "ets":1788911998900.4766
+
+The flag never drops. The 19:59 print is replayed all night, still labelled
+"After-hours", so nothing here would ever have returned ``None`` in the dark and
+the guarantee rested on a vendor behaviour that does not exist.
+
+The print itself is real -- it is the last trade there was, and withholding it
+would leave the older regular close standing as the most recent price, which is
+worse. What is enforced here instead is that it is not *current*: US extended
+trading runs 04:00-20:00 Eastern, and a quote read outside that window has no
+venue behind it, so :attr:`ExtendedQuote.is_stale` is true regardless of age.
+Before that, staleness came only from the one-hour bound, so between 20:00 and
+21:00 ET the dashboard painted a live green chip on a session that had closed.
+A stale extended price shown as current is the kind of number that reads as
+information and is not.
 """
 
 from __future__ import annotations
@@ -33,9 +50,18 @@ import datetime as dt
 import logging
 from dataclasses import dataclass
 
+from tbot.market_calendar import ET
+
 log = logging.getLogger(__name__)
 
-__all__ = ["QUOTE_URL", "ExtendedQuote", "StockAnalysisQuoteClient", "parse_quote"]
+__all__ = [
+    "EXTENDED_CLOSE_ET",
+    "EXTENDED_OPEN_ET",
+    "QUOTE_URL",
+    "ExtendedQuote",
+    "StockAnalysisQuoteClient",
+    "parse_quote",
+]
 
 QUOTE_URL = "https://stockanalysis.com/api/quotes/s/{symbol}"
 
@@ -45,6 +71,15 @@ STALE_AFTER_S = 3600.0
 An hour. The after-hours session is thin and a symbol can genuinely go an hour
 without a print, so this is not an error -- but a price with no trade behind it
 for an hour is context, not a quote, and the dashboard has to be able to say so.
+"""
+
+EXTENDED_OPEN_ET = dt.time(4, 0)
+EXTENDED_CLOSE_ET = dt.time(20, 0)
+"""The window in which a US venue will actually quote the extended session.
+
+04:00-20:00 Eastern. Outside it there is nothing to be current *with*, however
+recent the last print is -- see the module docstring: the vendor keeps its
+``e`` flag true and replays the 19:59 print until the next morning.
 """
 
 
@@ -61,11 +96,13 @@ class ExtendedQuote:
     Pre-market, or Market open."""
 
     extended: float | None = None
-    """Last extended-session trade, or None when nothing is trading.
+    """Last extended-session trade, or None when the vendor reports none.
 
-    None is a real answer. Between roughly 20:00 and 04:00 Eastern there is no
-    extended session at all, and reporting the close as an extended price would
-    invent a trade that did not happen.
+    None is a real answer, and reporting the close as an extended price would
+    invent a trade that did not happen. It is not the *overnight* answer,
+    though: measured 2026-09-09 at 01:44 ET the vendor still flags an extended
+    session and replays its 19:59 print, so between 20:00 and 04:00 Eastern this
+    is populated and :attr:`is_stale` is what says the session is shut.
     """
 
     extended_change: float | None = None
@@ -81,8 +118,29 @@ class ExtendedQuote:
         return max(0.0, (self.fetched_at - self.extended_at).total_seconds())
 
     @property
+    def session_is_open(self) -> bool | None:
+        """Whether a US venue was quoting the extended session at fetch time.
+
+        ``None`` when there is nothing to place: no print, or no fetch clock.
+        """
+        if self.extended is None or self.fetched_at is None:
+            return None
+        t = self.fetched_at.astimezone(ET).time()
+        return EXTENDED_OPEN_ET <= t < EXTENDED_CLOSE_ET
+
+    @property
     def is_stale(self) -> bool:
-        """True when the last extended print is old enough to be context only."""
+        """True when the last extended print is context only rather than a quote.
+
+        Two ways to earn that, and the second was missing. Age is the obvious
+        one. The other is that the extended session is shut: the vendor keeps
+        ``e`` true and replays the closing print all night, so at 20:30 ET a
+        19:59 print was 31 minutes old, under the hour bound, and the dashboard
+        drew it as live half an hour after the last venue that could quote it
+        had closed.
+        """
+        if self.session_is_open is False:
+            return True
         age = self.age_s
         return age is not None and age > STALE_AFTER_S
 
@@ -97,7 +155,11 @@ class ExtendedQuote:
         sign = "+" if (self.extended_change or 0) >= 0 else ""
         pct = (f" ({sign}{self.extended_change_pct:.2f}%)"
                if self.extended_change_pct is not None else "")
-        return (f"{self.session} ${self.extended:,.2f}{pct} "
+        # Stale is always visibly stale, in the human-readable string too: this
+        # is the one place an operator reads the price without the dashboard's
+        # colour to warn them.
+        mark = " [stale]" if self.is_stale else ""
+        return (f"{self.session} ${self.extended:,.2f}{pct}{mark} "
                 f"vs ${self.close:,.2f} close")
 
     def as_dict(self) -> dict:

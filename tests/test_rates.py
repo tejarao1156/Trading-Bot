@@ -1,9 +1,12 @@
 """The risk-free rate, measured rather than assumed."""
 import datetime as dt
+import os
+import time
 
 import httpx
 import pytest
 import respx
+from freezegun import freeze_time
 
 from tbot.data.rates import DEFAULT_RATE, TreasuryRates
 
@@ -94,3 +97,33 @@ def test_the_default_is_close_to_but_not_the_measured_rate():
     r.refresh(year=2026)
     assert r.rate_for(1 / 12) != DEFAULT_RATE
     assert abs(r.rate_for(1 / 12) - DEFAULT_RATE) < 0.005
+
+
+@respx.mock
+def test_the_curve_year_comes_from_the_market_date_not_the_host_clock():
+    """EC-RATES-TZ. ``dt.date.today()`` is the host's date, not the market's.
+
+    At 21:00 Eastern on 31 December the UTC date is already 1 January, so a
+    container running UTC -- which this one does; the Dockerfile sets no TZ --
+    asks the Treasury for a year that has not started. That file carries no
+    rows, ``refresh`` reports failure, and every option in the system reprices
+    at the 4.00% default for the rest of the evening while the real curve sits
+    in the previous year's file. Measured live 2026-09-08 the one-month rate
+    was 3.81%, so that fallback is 19bp high at the tenor this bot trades.
+
+    The market's date is Eastern, never UTC.
+    """
+    os.environ["TZ"] = "UTC"
+    time.tzset()
+    try:
+        with freeze_time("2027-01-01T02:00:00Z"):      # 2026-12-31 21:00 ET
+            route = respx.get(url__startswith="https://home.treasury.gov").mock(
+                return_value=httpx.Response(200, text=CSV))
+            r = TreasuryRates()
+            assert r.refresh()
+            asked = str(route.calls[0].request.url)
+            assert "/2026/" in asked, f"asked for the wrong year: {asked}"
+            assert "field_tdr_date_value=2026" in asked
+    finally:
+        os.environ.pop("TZ", None)
+        time.tzset()
