@@ -44,6 +44,7 @@ __all__ = [
     "deflated_sharpe",
     "expected_max_sharpe_from_noise",
     "minimum_backtest_length",
+    "sharpe_estimate_variance",
 ]
 
 log = logging.getLogger(__name__)
@@ -86,19 +87,52 @@ def minimum_backtest_length(n_trials: int, target_sharpe: float = 1.0) -> float:
     return 2.0 * math.log(n_trials) / (target_sharpe ** 2)
 
 
+def sharpe_estimate_variance(observed: float, n_observations: int, *,
+                             skew: float = 0.0, kurtosis: float = 3.0) -> float:
+    """Sampling variance of one Sharpe estimate, the non-normal form.
+
+    ``V[SR] = (1 - g3*SR + (g4-1)/4 * SR^2) / (n - 1)``, Lo (2002) with Mertens'
+    higher moments. It is what a caller passes to
+    :func:`expected_max_sharpe_from_noise` as the variance the maximum is taken
+    over: Bailey et al. estimate that spread across the N trials themselves, and
+    where the trials are not all in hand the sampling variance of a single
+    estimate is the stand-in they name.
+
+    It matters that this is *not* 1.0. A Sharpe measured per trade over thirty
+    trades has a standard error near 0.2, so the benchmark the best of thirty
+    configurations sets is around 0.45 per trade. Reading the variance as 1.0
+    puts that benchmark at 2.1 per trade -- a figure no trade-by-trade record
+    reaches -- so a gate built on it would refuse everything and would be
+    measuring the units rather than the strategy.
+    """
+    if n_observations < 2:
+        return 0.0
+    return max(1e-12, (1.0 - skew * observed
+                       + ((kurtosis - 1.0) / 4.0) * observed ** 2)
+               ) / (n_observations - 1)
+
+
 def deflated_sharpe(observed: float, n_trials: int, n_observations: int, *,
-                    skew: float = 0.0, kurtosis: float = 3.0) -> float:
+                    skew: float = 0.0, kurtosis: float = 3.0,
+                    variance: float = 1.0) -> float:
     """Probability the observed Sharpe beats what the search alone would produce.
 
     Below 0.95 the result is not evidence of skill, whatever the raw number says.
     Non-normality is included because option returns are strongly right-skewed
     and fat-tailed -- assuming normality flatters exactly the payoff shape this
     account trades.
+
+    ``variance`` is the spread of Sharpe estimates across trials, which is what
+    the benchmark is a maximum over. It defaults to 1.0 -- the standardised
+    reading, in which ``observed`` is already in units of that spread -- and a
+    caller working in raw per-observation Sharpe passes
+    :func:`sharpe_estimate_variance` instead, so that the observed figure and
+    the benchmark it is compared against are in the same units.
     """
     if n_observations < 2 or n_trials < 1:
         return 0.0
 
-    benchmark = expected_max_sharpe_from_noise(n_trials)
+    benchmark = expected_max_sharpe_from_noise(n_trials, variance=variance)
     denom = math.sqrt(max(1e-12,
                           1.0 - skew * observed
                           + ((kurtosis - 1.0) / 4.0) * observed ** 2))

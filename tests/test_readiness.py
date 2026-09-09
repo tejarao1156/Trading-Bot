@@ -277,6 +277,45 @@ def test_a_thin_margin_says_so_in_the_summary_itself():
     assert "12 configurations" in r.summary()
 
 
+def test_the_gate_measures_the_edge_against_what_the_search_alone_produces():
+    """`deflated_sharpe` and the noise benchmark were built, tested and never
+    called by anything that decides.
+
+    N reached the hit rate through the Sidak-corrected Wilson bound and stopped
+    there, so the *size* of the edge was judged as though one configuration had
+    been tried. Bailey, Borwein, Lopez de Prado and Zhu's whole point is that
+    the best of N worthless strategies has an expected in-sample Sharpe that
+    grows with N, and a result below that benchmark is what searching produces
+    from noise.
+
+    The same trades, the same profit: a thin per-trade Sharpe survives one
+    configuration and must not survive a hundred.
+    """
+    d0 = dt.date(2026, 6, 1)
+    # 55% at +$30 against -$29: a per-trade Sharpe of 0.118 on 60 trades, which
+    # is above what one trial produces from noise and below what a hundred do.
+    thin = [T(30.0 if (i % 20) < 11 else -29.0, d0 + dt.timedelta(days=i % 40))
+            for i in range(60)]
+    alone = assess_readiness(thin, n_trials=1)
+    searched = assess_readiness(thin, n_trials=100)
+
+    assert alone.sharpe is not None and alone.sharpe > 0
+    assert alone.noise_benchmark == 0.0, "one try searches nothing"
+    assert searched.noise_benchmark > searched.sharpe
+    assert any("worthless configurations" in f
+               for f in searched.failures), searched.failures
+    assert not any("worthless configurations" in f for f in alone.failures)
+    assert searched.deflated_sharpe is not None and searched.deflated_sharpe < 0.95
+
+
+def test_a_book_that_beats_the_noise_benchmark_is_not_failed_for_it():
+    """Otherwise the correction is a veto on every book rather than a bar."""
+    r = assess_readiness(_book(), n_trials=30)
+    assert r.ready, r.failures
+    assert r.sharpe > r.noise_benchmark > 0
+    assert any("noise benchmark" in n for n in r.notes)
+
+
 def test_a_comfortable_margin_reads_as_a_plain_verdict():
     r = assess_readiness(_book())
     assert r.ready and r.margin >= 0.05
