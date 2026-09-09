@@ -394,13 +394,18 @@ def test_r16_rejects_a_contract_over_the_per_contract_cap():
         single_leg(quote=ok, limit_price=inside), ctx()).reason_codes
 
 
-def test_r16_rejects_once_the_daily_budget_is_deployed():
+def test_r16_rejects_once_the_daily_budget_is_spent():
     """Also derived: the budget moved from $500 to $1,600 when it turned out
-    $500 could not afford a single contract at the raised per-contract cap."""
-    cfg = load_config(env={})
-    budget = cfg["daily_trading_budget"]
-    spent = account(equity=5000.0, cash=5000.0 - budget, buying_power=5000.0,
-                    maintenance_excess=5000.0)
+    $500 could not afford a single contract at the raised per-contract cap.
+
+    This test used to spend the budget by setting ``cash = equity - budget``,
+    which is not spending anything -- it is holding an open book worth that
+    much, on any day, from any earlier session. It encoded the defect the rule
+    had, so it is written against the day's spend instead.
+    """
+    budget = load_config(env={})["daily_trading_budget"]
+    spent = account(equity=5000.0, cash=5000.0, buying_power=5000.0,
+                    maintenance_excess=5000.0, spent_today=budget)
     d = evaluate(single_leg(), ctx(account=spent))
     assert "R16" in d.reason_codes
 
@@ -851,3 +856,130 @@ def test_the_chain_half_still_bounds_absolute_age():
                   underlying_age_s=limit + 1.0)
     v = r9_quote_freshness(old, c)
     assert not v.passed and "chain" in v.detail
+
+
+# ===================================================== regressions, 2026-09-09
+def test_r6_rejected_every_order_of_more_than_one_contract():
+    """R6 compared a whole-order friction against a per-contract target.
+
+    ``OrderIntent.profit_target`` is documented as dollars per contract, and
+    all three producers set it that way -- app.py twice as
+    ``quote.round_trip_friction() * target_friction_multiple``, lab.py as
+    ``target_fraction * limit * 100``. ``OrderIntent.round_trip_friction()``,
+    by contrast, is the whole order and multiplies by quantity. So the required
+    threshold grew with size while the target it was compared against did not,
+    and a ratio that should be scale-free moved with quantity.
+
+    Measured on the fixture: friction is $4.00 a contract, so a producer sets a
+    $40 target. At one contract that is exactly 10x and passes; at two the rule
+    demanded $80 against the same $40 and rejected. Sizing above one contract
+    was structurally impossible, and app.py already sizes from ``sig.quantity``.
+    """
+    # Built exactly as app.py builds it: the *quote's* round trip, per contract.
+    target = quote().round_trip_friction() * load_config(env={})["target_friction_multiple"]
+    assert "R6" not in evaluate(single_leg(quantity=1, profit_target=target),
+                                ctx()).reason_codes
+    assert "R6" not in evaluate(single_leg(quantity=2, profit_target=target),
+                                ctx()).reason_codes, (
+        "the same contract at twice the size is the same trade economically")
+
+
+def test_r6_still_rejects_a_thin_target_at_size():
+    """The fix must not turn R6 into a rule that passes whatever it is given."""
+    thin = single_leg(quantity=4, profit_target=quote().round_trip_friction() * 5.0)
+    assert "R6" in evaluate(thin, ctx()).reason_codes
+
+
+def test_r16_daily_budget_was_mark_to_market_exposure_not_spend():
+    """The number R16 enforced was not the number its message claimed.
+
+    ``deployed = equity - cash`` is what the open book is worth right now. It
+    counts positions opened on earlier days and it moves with the mark rather
+    than with anything the account spent. A position bought last week and now
+    marked at the whole budget exhausted "today's" budget before the opening
+    bell, and the rejection said "would deploy $X today" about money nobody
+    spent today.
+    """
+    from tbot.risk.rules import r16_operator_limits
+
+    budget = load_config(env={})["daily_trading_budget"]
+    yesterdays = account(equity=5000.0, cash=5000.0 - budget, buying_power=5000.0,
+                         maintenance_excess=5000.0, open_positions=1,
+                         spent_today=0.0)
+    v = r16_operator_limits(single_leg(), ctx(account=yesterdays))
+    assert v.passed, v.detail
+
+
+def test_r16_daily_budget_counts_what_was_spent_today():
+    from tbot.risk.rules import r16_operator_limits
+
+    budget = load_config(env={})["daily_trading_budget"]
+    spent = account(equity=5000.0, cash=5000.0, buying_power=5000.0,
+                    maintenance_excess=5000.0, spent_today=budget)
+    v = r16_operator_limits(single_leg(), ctx(account=spent))
+    assert not v.passed and "daily budget" in v.detail
+
+
+def test_r16_says_so_when_it_is_measuring_exposure_rather_than_spend():
+    """Unknown is not zero, and a substituted measure is visibly substituted.
+
+    Neither producer supplies today's spend yet, so the rule keeps enforcing
+    the exposure figure rather than silently dropping a live gate -- but it
+    stops calling that figure the day's spend.
+    """
+    from tbot.risk.rules import r16_operator_limits
+
+    budget = load_config(env={})["daily_trading_budget"]
+    unknown = account(equity=5000.0, cash=5000.0 - budget, buying_power=5000.0,
+                      maintenance_excess=5000.0, open_positions=1)
+    assert unknown.spent_today is None
+    v = r16_operator_limits(single_leg(), ctx(account=unknown))
+    assert not v.passed
+    assert "measured as mark-to-market exposure, not today's spend" in v.detail
+
+
+def test_rule_docstrings_do_not_contradict_config():
+    """Three rules documented limits the code had not enforced for months.
+
+    R4's docstring said delta 0.40-0.65 while config says 0.08-0.65; R7's said
+    1% of capital while config says 2.5%; R3's said a $5 premium floor while
+    config says $0.50. Each threshold was moved on measured evidence and the
+    docstring was left behind -- and the docstring is what a reader trusts when
+    deciding whether a rejection was correct.
+
+    Asserted against config rather than a literal, so the next move fails here
+    instead of quietly disagreeing again.
+    """
+    from tbot.risk.rules import (
+        r3_liquidity_gate,
+        r4_single_leg_delta,
+        r7_friction_budget,
+    )
+
+    cfg = load_config(env={})
+
+    # The sentence each rule opens with, not merely the digits somewhere in the
+    # prose: a docstring that explains which number it used to state contains
+    # the right figure either way, and asserting on that proves nothing.
+    lo, hi = cfg["single_leg_delta_min"], cfg["single_leg_delta_max"]
+    assert f"delta {lo:.2f} and {hi:.2f}" in r4_single_leg_delta.__doc__
+
+    frac = cfg["daily_friction_budget_fraction"]
+    assert f"capped at {frac:.1%} of capital" in r7_friction_budget.__doc__
+
+    assert (f"Premium at least ${cfg['min_premium']:.2f} on"
+            in r3_liquidity_gate.__doc__)
+
+
+def test_r7_treated_uncomputable_friction_as_free():
+    """``intent.round_trip_friction() or 0.0`` charged a one-sided quote zero.
+
+    A quote with no bid has no computable friction. R6 refuses it outright; R7
+    counted it as nothing against the day's budget, which is the "unknown is
+    not zero" failure inside the one rule whose whole job is adding costs up.
+    """
+    from tbot.risk.rules import r7_friction_budget
+
+    one_sided = quote(bid=0.0, ask=1.42)
+    v = r7_friction_budget(single_leg(quote=one_sided), ctx())
+    assert not v.passed and "not computable" in v.detail
