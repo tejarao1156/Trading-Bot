@@ -548,13 +548,18 @@ class LearningLoop:
         if skipped:
             log.error("%d lesson(s) could not be read and were skipped; the "
                       "graded history is short by that much", skipped)
-        for row in payload.get("observations", []):
-            self.precedent.record(MoveObservation(
+        # In one call: `record_many` had no caller anywhere in the source tree,
+        # and a bulk recorder that nothing bulk-records through is not a
+        # feature. This is the bulk restore it was written for.
+        self.precedent.record_many([
+            MoveObservation(
                 at=dt.datetime.fromisoformat(row["at"]),
                 event_class=row["event_class"], move=row["move"],
                 horizon_minutes=row["horizon_minutes"],
                 observed=row.get("observed", True), note=row.get("note", ""),
-            ))
+            )
+            for row in payload.get("observations", [])
+        ])
         for row in payload.get("pending", []):
             self.reflections.store(PendingDecision(
                 decision_id=row["decision_id"],

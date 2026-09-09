@@ -106,6 +106,67 @@ def test_the_realised_move_is_added_to_the_precedent_book():
     assert obs.observed, "a live outcome, not a labelled prior"
 
 
+def test_a_ten_year_old_move_does_not_weigh_as_much_as_yesterdays():
+    """EC: the precedent book weighted every observation equally, forever.
+
+    So a recall in 2016 -- a different product line, a different delivery
+    cadence, a different company -- counted for exactly as much as one last
+    week, and a class could be reported as moving up on the strength of a
+    regime that ended years ago. The question the book answers is "what happens
+    when news like this arrives *now*", and an unweighted mean cannot answer it.
+
+    The decay is deliberately slow, because the standing rule is that one
+    unusual month must not erase a prior built over years: at the 180-day
+    half-life the last quarter still carries seven tenths of full weight and a
+    year ago carries a quarter. Ten years carries about a millionth.
+    """
+    from tbot.learning.precedent import MoveObservation, PrecedentBook
+
+    book = PrecedentBook()
+    old = dt.datetime(2016, 3, 1, 14, 0, tzinfo=dt.UTC)
+    book.record_many([
+        MoveObservation(at=old + dt.timedelta(days=i), event_class="recall",
+                        move=+0.05, horizon_minutes=60)
+        for i in range(20)
+    ])
+    book.record_many([
+        MoveObservation(at=NOW - dt.timedelta(days=i), event_class="recall",
+                        move=-0.03, horizon_minutes=60)
+        for i in range(20)
+    ])
+
+    p = book.lookup("recall")
+    assert p.sample == 40, "every row is still counted and still shown"
+    assert p.up_rate < 0.10, (
+        "twenty moves from 2016 must not hold the rate at a coin flip"
+    )
+    assert p.median_move < 0
+    assert p.direction == "down"
+    assert p.effective_sample < 21, (
+        "forty rows, half of them a decade old, are not forty rows of evidence"
+    )
+
+
+def test_a_book_of_recent_observations_loses_nothing_to_the_decay():
+    """Decay must not quietly shrink a sample that is all current.
+
+    The effective sample of equally weighted rows is exactly the row count, so
+    a book taken over one week is worth every observation in it.
+    """
+    from tbot.learning.precedent import MoveObservation, PrecedentBook
+
+    book = PrecedentBook()
+    book.record_many([
+        MoveObservation(at=NOW - dt.timedelta(hours=i), event_class="recall",
+                        move=+0.02, horizon_minutes=60)
+        for i in range(30)
+    ])
+    p = book.lookup("recall")
+    assert p.effective_sample == pytest.approx(30.0, abs=0.5)
+    assert p.up_rate == 1.0
+    assert p.trustworthy
+
+
 def test_a_precedent_never_claims_a_horizon_none_of_its_rows_measured():
     """The summary read the book's nominal horizon, not the rows in it.
 

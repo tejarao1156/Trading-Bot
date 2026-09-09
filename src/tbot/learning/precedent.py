@@ -23,12 +23,36 @@ import datetime as dt
 import statistics
 from dataclasses import dataclass, field
 
-__all__ = ["MIN_PRECEDENT", "MoveObservation", "Precedent", "PrecedentBook"]
+__all__ = [
+    "DECAY_HALF_LIFE_DAYS",
+    "MIN_PRECEDENT",
+    "MoveObservation",
+    "Precedent",
+    "PrecedentBook",
+]
 
 # Below this, a precedent is shown but never acted on.
 MIN_PRECEDENT = 8
 # Below this, it is not even allowed to raise confidence.
 TRUST_PRECEDENT = 30
+
+# How fast an observation stops counting.
+#
+# Every row used to weigh the same forever, so a recall in 2016 -- a different
+# product line, a different delivery cadence, a different company -- counted for
+# exactly as much as one last week, and a class could be reported as moving up
+# on the strength of a regime that ended years ago. The question this book
+# answers is what happens when news like this arrives *now*, and an unweighted
+# mean cannot answer it.
+#
+# Deliberately slow, because the standing rule is that one unusual month must
+# not erase a prior built over years: decay running faster than the prior it
+# corrects would do exactly that. At 180 days the last quarter still carries
+# seven tenths of full weight, a year ago carries a quarter, and 2016 carries
+# about a millionth. It is a choice, not a measurement -- there is nowhere near
+# enough graded history here to fit a half-life, and pretending otherwise would
+# be the kind of invented number this package exists to keep out.
+DECAY_HALF_LIFE_DAYS = 180.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +67,77 @@ class MoveObservation:
     note: str = ""
 
 
+def _decay(at: dt.datetime, newest: dt.datetime) -> float:
+    """How much an observation of ``at`` still counts, against the book's newest.
+
+    One at the reference moment, halving every :data:`DECAY_HALF_LIFE_DAYS`.
+    Anything stamped later than the reference -- which only happens if the book
+    is fed out of order -- is clamped to full weight rather than boosted above
+    it: a weight over one would let one row outvote the rest.
+    """
+    age_days = max(0.0, (newest - at).total_seconds() / 86400.0)
+    return 0.5 ** (age_days / DECAY_HALF_LIFE_DAYS)
+
+
+def _weighted_mean(values: list[float], weights: list[float]) -> float:
+    total = sum(weights)
+    if total <= 0:
+        return statistics.fmean(values)
+    return sum(v * w for v, w in zip(values, weights, strict=True)) / total
+
+
+def _weighted_share(values: list[float], weights: list[float], pred) -> float:
+    total = sum(weights)
+    if total <= 0:
+        return sum(1 for v in values if pred(v)) / len(values)
+    return sum(w for v, w in zip(values, weights, strict=True) if pred(v)) / total
+
+
+def _weighted_median(values: list[float], weights: list[float]) -> float:
+    """The value where half the weight lies on either side.
+
+    The plain median counts a decade-old row exactly as hard as yesterday's,
+    which is the whole thing the decay exists to stop; a weighted mean alone
+    would not do, because these are returns and one outlier move drags a mean
+    where it does not drag a median.
+    """
+    total = sum(weights)
+    if total <= 0:
+        return statistics.median(values)
+    ordered = sorted(zip(values, weights, strict=True))
+    seen = 0.0
+    for value, weight in ordered:
+        seen += weight
+        if seen >= total / 2.0:
+            return value
+    return ordered[-1][0]
+
+
+def _weighted_stdev(values: list[float], weights: list[float],
+                    mean: float) -> float:
+    total = sum(weights)
+    if total <= 0:
+        return statistics.pstdev(values)
+    var = sum(w * (v - mean) ** 2
+              for v, w in zip(values, weights, strict=True)) / total
+    return var ** 0.5
+
+
+def _effective_n(weights: list[float]) -> float:
+    """Kish's effective sample size: how many equally weighted rows this is worth.
+
+    ``(sum w)^2 / sum w^2``. Equal weights give back the row count exactly, so a
+    book taken over one week loses nothing to the decay, while a book whose
+    weight sits on three recent rows reports three however many ancient rows sit
+    behind them. That is the number the sample floors have to be measured
+    against: a floor counting rows cannot tell a live class from a dead one.
+    """
+    total = sum(weights)
+    if total <= 0:
+        return 0.0
+    return total * total / sum(w * w for w in weights)
+
+
 @dataclass(frozen=True, slots=True)
 class Precedent:
     """The summary for one event class."""
@@ -55,11 +150,22 @@ class Precedent:
     up_rate: float
     dispersion: float
     horizon_minutes: int
+    effective_sample: float = 0.0
+    """Rows weighted by age, in units of rows. Kish's effective sample size.
+
+    ``sample`` says how many instances exist and is what gets shown; this says
+    how much evidence they amount to today. Equal weights make the two
+    identical, so a book taken over one week loses nothing, while forty rows
+    half of which are a decade old are not forty rows of evidence and the floors
+    below must not treat them as such.
+    """
+    observed_effective: float = 0.0
+    """The same, over the rows that were actually observed rather than labelled."""
 
     @property
     def sufficient(self) -> bool:
         """Whether there is enough to say anything at all."""
-        return self.sample >= MIN_PRECEDENT
+        return self.effective_sample >= MIN_PRECEDENT
 
     @property
     def trustworthy(self) -> bool:
@@ -67,8 +173,13 @@ class Precedent:
 
         Deliberately stricter than :attr:`sufficient`. Showing a thin precedent
         informs the operator; acting on one loses money.
+
+        Measured on the aged weight, not the row count. A class last seen in
+        2016 has whatever rows it has and no current evidence at all, and the
+        count alone cannot tell those apart. The effective sample never exceeds
+        the row count, so this can only ever be stricter than the old test.
         """
-        return self.observed_sample >= TRUST_PRECEDENT
+        return self.observed_effective >= TRUST_PRECEDENT
 
     @property
     def direction(self) -> str:
@@ -129,15 +240,25 @@ class PrecedentBook:
         rows = [o for o in self.observations if o.event_class == event_class]
         if not rows:
             return None
+        # Age is measured against the newest thing the book knows about rather
+        # than against a clock, so a lookup is a pure function of the book and
+        # gives the same answer in a backtest as it does live.
+        newest = max(o.at for o in self.observations)
+        weights = [_decay(o.at, newest) for o in rows]
         moves = [o.move for o in rows]
+        mean = _weighted_mean(moves, weights)
         return Precedent(
             event_class=event_class,
             sample=len(rows),
             observed_sample=sum(1 for o in rows if o.observed),
-            median_move=round(statistics.median(moves), 5),
-            mean_move=round(statistics.fmean(moves), 5),
-            up_rate=round(sum(1 for m in moves if m > 0) / len(moves), 3),
-            dispersion=round(statistics.pstdev(moves), 5) if len(moves) > 1 else 0.0,
+            median_move=round(_weighted_median(moves, weights), 5),
+            mean_move=round(mean, 5),
+            up_rate=round(_weighted_share(moves, weights, lambda m: m > 0), 3),
+            dispersion=(round(_weighted_stdev(moves, weights, mean), 5)
+                        if len(moves) > 1 else 0.0),
+            effective_sample=round(_effective_n(weights), 3),
+            observed_effective=round(_effective_n(
+                [w for o, w in zip(rows, weights, strict=True) if o.observed]), 3),
             # The window these rows measured, not the book's nominal one. Each
             # observation now carries the window it was actually taken over -- a
             # trade closed in twenty minutes measures twenty -- and a summary
