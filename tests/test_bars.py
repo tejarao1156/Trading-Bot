@@ -544,3 +544,30 @@ def test_a_short_stall_inside_a_session_is_tolerated_and_a_long_one_is_not():
     assert one.missed_bars(dt.datetime(2026, 9, 4, 15, 40, tzinfo=ET)) == 2
     assert one.missed_bars(dt.datetime(2026, 9, 4, 15, 45, tzinfo=ET)) == 3
     assert one.missed_bars(dt.datetime(2026, 9, 4, 15, 56, tzinfo=ET)) == 5
+
+    # Far enough back and the calendar walk is skipped: every threshold a
+    # caller could set is already passed, so the exact figure buys nothing.
+    assert one.missed_bars(dt.datetime(2027, 9, 4, 15, 56, tzinfo=ET)) > 1000
+
+
+def test_an_unknown_interval_is_not_guessed_at():
+    """A wrong interval would silently mis-decide which bar has closed.
+
+    The label is the first source and the series' own shortest step is the
+    second. With neither -- one bar and a label nothing can parse -- the answer
+    is None and both bar-clock rules stand aside rather than trimming or
+    ageing on a number nobody established.
+    """
+    bar = Bar(ts=dt.datetime(2026, 9, 4, 15, 25, tzinfo=ET), open=1.0, high=1.0,
+              low=1.0, close=1.0, volume=1.0)
+    unknown = BarSeries("TSLA", "session", [bar])
+    assert unknown.interval_s() is None
+    now = dt.datetime(2026, 9, 4, 15, 26, tzinfo=ET)
+    assert len(unknown.closed_only(now)) == 1
+    assert unknown.missed_bars(now) == 0
+
+    # Two bars are enough to establish it without a usable label.
+    pair = BarSeries("TSLA", "session", [
+        bar, Bar(ts=bar.ts + dt.timedelta(minutes=5), open=1.0, high=1.0,
+                 low=1.0, close=1.0, volume=1.0)])
+    assert pair.interval_s() == 300.0
