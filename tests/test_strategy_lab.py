@@ -356,18 +356,25 @@ def test_an_open_records_the_price_the_model_put_on_it(lab, view):
 def test_a_resting_order_is_recorded_rather_than_swallowed(tmp_path, chain):
     """The mistake: the order never filled and nothing said so.
 
-    `marketable_limit` asks for the mid plus a quarter of the spread and rounds
-    up a tick, while the simulator fills a buy at the ask -- so the limit lands
-    short exactly when a quarter of the spread is a tick or more, a spread of
-    four ticks or wider. Measured live on 2026-09-08, 54 of 60 candidates filled
-    and 6 rested; one that rested was a $8.90/$9.10 quote whose limit came out
-    at $9.05. Swallowing that with a bare continue makes a book whose orders all
-    rest look exactly like a book that was never offered anything, and those two
-    need completely different fixes.
+    Swallowing a rest with a bare `continue` makes a book whose orders all rest
+    look exactly like a book that was never offered anything, and those two need
+    completely different fixes.
 
-    The quote here is $1.97/$2.03: six one-cent ticks, and 3.0% of mid, so it
-    passes R3's 5% gate and R6 at book A's 50% target while still resting.
+    **The price route to a rest is now closed**, which is why this test drives
+    the broker rather than the market. `marketable_limit` used to ask for the
+    mid plus a *quarter* of the spread while the simulator fills a buy at the
+    ask, so any spread of four ticks or wider rested -- measured on the
+    2026-09-03 capture, 4,256 of 4,369 issued limits could never fill.
+    `crossing` is now 1.0 and the limit reaches the ask, so no quote rests on
+    price; and the lab buys one contract against an assumed size of one, so none
+    rests on size either.
+
+    The branch is kept and still tested because it is defensive, not dead: it
+    becomes reachable again the moment sizes come from the chain or an order is
+    sized above one contract, and both are wanted. What must not happen is that
+    it quietly stops working in the meantime.
     """
+    from tbot.broker.base import PlacedOrder
     from tbot.data.chain import ChainSnapshot
 
     wide = ChainSnapshot(
@@ -376,7 +383,21 @@ def test_a_resting_order_is_recorded_rather_than_swallowed(tmp_path, chain):
     v = build_view(wide, [], now=NOW, chart=_Chart())
     cfg = load_config({"TBOT_DATA_DIR": str(tmp_path)})
     lab = StrategyLab.build(cfg, journal_path=tmp_path / "lab.jsonl", now=NOW)
+
+    # A venue that accepts every order and fills none of it.
+    class _RestingBroker:
+        def submit(self, intent, key):
+            return PlacedOrder(order_id=f"rest-{key[:8]}", intent=intent,
+                               idempotency_key=key, status="accepted",
+                               fills=[], submitted_at=NOW)
+
+        def cancel(self, order_id):
+            return None
+
+    for book in lab.books:
+        book.broker = _RestingBroker()
     lab.run_cycle(v, now=NOW)
+
     rested = [r for r in lab.journal.rows
               if r["event"] == "skip" and r["why"] == "rested"]
     assert rested, "an order rested and the journal did not say so"

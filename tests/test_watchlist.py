@@ -399,7 +399,11 @@ def test_the_feature_registry_states_what_is_running(snapshot):
     """Every row carries a state the panel can render, and nothing is implied."""
     body = TestClient(create_app(dashboard(snapshot))).get("/api/features").json()
     rows = body["features"]
-    assert rows and all(r["state"] in {"LIVE", "BUILDING", "PLANNED"} for r in rows)
+    # OFF joined the vocabulary deliberately: the agent layer with no API key
+    # is a supported configuration, and reporting that as BUILDING is the same
+    # error as reporting unbuilt code as LIVE, pointing the other way.
+    assert rows and all(r["state"] in {"LIVE", "OFF", "BUILDING", "PLANNED"}
+                        for r in rows)
     assert all(r["name"] and "since" in r for r in rows)
     assert {"watchlist", "exits", "news ingestion"} <= {r["name"] for r in rows}
     assert any(r["state"] == "PLANNED" for r in rows)
@@ -409,9 +413,19 @@ def test_a_feature_with_no_call_site_is_not_reported_live(snapshot):
     """This repository's recurring defect is correct code that nothing calls: the
     reflection log had no writer and the LLM panel had zero call sites, and both
     had passing tests. Built is not live."""
-    body = TestClient(create_app(dashboard(snapshot))).get("/api/features").json()
-    by_name = {r["name"]: r for r in body["features"]}
-    assert by_name["LLM rotation"]["state"] == "BUILDING"
+    st = dashboard(snapshot)
+
+    # No panel constructed: not switched on. It must not read LIVE.
+    off = TestClient(create_app(st)).get("/api/features").json()
+    assert {r["name"]: r for r in off["features"]}["LLM rotation"]["state"] != "LIVE"
+
+    # A panel present: the row is DERIVED from the running process, so it must
+    # follow reality rather than a hand-written constant. This is what the
+    # registry got wrong -- it reported the strategy lab as PLANNED while
+    # /api/lab served twelve live books.
+    st.agents = object()
+    on = TestClient(create_app(st)).get("/api/features").json()
+    assert {r["name"]: r for r in on["features"]}["LLM rotation"]["state"] == "LIVE"
 
 
 def test_flow_is_measured_against_the_contracts_own_tenor():

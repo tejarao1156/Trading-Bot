@@ -211,6 +211,25 @@ class RepricedQuote:
         """
         if self.stale_bid <= 0 or self.stale_ask <= 0:
             return None
+
+        # Uncertainty wider than the price is not a wide band, it is no price.
+        #
+        # Raising `crossing` to 1.0 was right -- the limit has to reach what the
+        # simulator fills at -- and honestly sizing the staleness term was right
+        # too. Together they killed the guard this method exists to be: measured
+        # on the 2026-09-03 capture, **0 of 4,505** repriceable contracts were
+        # refused as overpriced, with a median buffer of $5.03 against contracts
+        # routinely worth $3. A band wider than the premium cannot be exceeded
+        # by any market price, so "the market is asking more than this is worth"
+        # became unsayable.
+        #
+        # The honest reading of a buffer that large is not licence: it is that
+        # the contract cannot be priced from this data at all, and an
+        # unpriceable contract is refused, which is what the rest of this system
+        # already does with one. On the same capture this refuses 604 of 4,505
+        # and leaves 3,901 tradeable, so the gate bites without closing the book.
+        if self.theo <= 0 or self.buffer > self.theo:
+            return None
         mid = (self.stale_bid + self.stale_ask) / 2.0
         half = (self.stale_ask - self.stale_bid) / 2.0
         needed = mid + half * crossing if side == "buy" else mid - half * crossing
