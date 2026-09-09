@@ -262,10 +262,9 @@ def test_the_exit_engine_is_shared_and_the_thresholds_are_the_books(lab, view):
     holders = [b for b in lab.books if b.portfolio.open_positions]
     assert holders, "no book opened anything, so the exit path is untested"
 
-    # 15:45 ET, inside the twenty-minute flatten. Book B's six-hour clock would
-    # not fire until after the bell, so SESSION_END is what closes it — which is
-    # the intended reading of "hold all day" rather than a way around the
-    # flatten.
+    # 15:45 ET, inside the twenty-minute flatten. Book B's four-hour clock has
+    # run out by then and the flatten would close it regardless; nothing in this
+    # universe is carried overnight, whichever rule gets there first.
     later = NOW + dt.timedelta(hours=5, minutes=15)
     lab.run_cycle(view, now=later)
     for book in holders:
@@ -276,7 +275,7 @@ def test_the_exit_engine_is_shared_and_the_thresholds_are_the_books(lab, view):
 
 def test_a_book_holds_longer_when_its_own_rules_say_so(lab, view):
     """The whole point of a per-book `ExitRules`: at 2.5 trading hours the
-    control's two-hour clock has run out and the longer book's six-hour one has
+    control's two-hour clock has run out and the longer book's four-hour one has
     not."""
     lab.run_cycle(view, now=NOW)
     short, long = lab.book("A_short"), lab.book("B_long")
@@ -284,7 +283,7 @@ def test_a_book_holds_longer_when_its_own_rules_say_so(lab, view):
         pytest.skip("both books need a position for the comparison to mean anything")
     lab.run_cycle(view, now=NOW + dt.timedelta(hours=2, minutes=30))
     assert short.trades, "the two-hour clock did not fire"
-    assert not long.trades, "the six-hour clock fired early"
+    assert not long.trades, "the four-hour clock fired early"
 
 
 # ------------------------------------------------------------ the journal
@@ -1065,3 +1064,231 @@ def test_one_malformed_journal_row_does_not_stop_the_lab_starting(tmp_path, view
 
     # And a second replay is a no-op, because every fill key has been seen.
     assert revived.replay() == 0
+
+
+def _share_of_entries_the_clock_can_reach(spec) -> float:
+    """How often a book's hard clock can fire before the bell flattens it.
+
+    Every minute of a full session at which the book is allowed to open, against
+    the minutes from which a full hold still fits before the session-end
+    flatten. Both sides use the shared exit rules rather than arithmetic of
+    their own.
+    """
+    from tbot.market_calendar import session_for
+    from tbot.risk.exits import too_late_to_open, trading_hours_between
+
+    session = session_for(dt.date(2026, 9, 8))
+    rules = spec.exit_rules()
+    flatten = session.close - dt.timedelta(minutes=rules.close_before_end_min)
+    minutes = int((session.close - session.open).total_seconds() // 60)
+    entries = [session.open + dt.timedelta(minutes=i) for i in range(minutes)]
+    entries = [m for m in entries if not too_late_to_open(m, rules)]
+    fires = [m for m in entries
+             if trading_hours_between(m, flatten) >= spec.max_hold_hours]
+    return len(fires) / len(entries)
+
+
+def test_a_hold_longer_than_the_session_is_a_clock_that_never_fires():
+    """B_long's six-hour clock could fire for 3% of the minutes it can open in.
+
+    The regular session runs 09:30 to 16:00 Eastern and the books flatten twenty
+    minutes before the close, so a position can be opened across 370 minutes and
+    a six-hour hold only fits from the first eleven of them. Measured through
+    the shared exit rules: 2.97% of entries. For every other entry SESSION_END
+    closed the book, so the parameter that was supposed to separate this book
+    from the middle one was decoration -- the two differed by their tenor, cap
+    and target and by nothing about how long they held.
+
+    A component that is built and never called is not a feature, and a clock
+    that fires on one entry in thirty-four is not a holding rule.
+    """
+    for spec in BOOKS:
+        share = _share_of_entries_the_clock_can_reach(spec)
+        assert share >= 0.30, (
+            f"{spec.book_id}: a {spec.max_hold_hours:.1f}h hold can fire on "
+            f"{share:.1%} of the minutes the book may open in; the bell closes "
+            f"the rest, so the hold is not what is being tested")
+
+
+def test_the_registered_specification_describes_the_book_it_names():
+    """Twelve books registered one strategy's specification.
+
+    `strategy_spec` is the Arena form of a book: it is what `is_testable` runs
+    its checklist over and what a reader checks a result against. Every book
+    returned the same sentence -- "the shared conviction, flow, precedent,
+    chart and data-quality product" -- and it was wrong three ways for eleven of
+    them. The conviction is not shared: each book runs its own signal. The
+    chart is not a path: `_run_entries` passes `regime=None`, so it never enters
+    the product. Precedent is never supplied either, so that factor is a
+    constant 1.0. And nothing said which books take the opposite side, so
+    `E_meanrev` and `E_meanrev_inv` -- two books that must never agree --
+    described themselves identically.
+
+    A specification that does not describe the strategy is worse than none: it
+    is what a result gets read against.
+    """
+    from tbot.research.strategy import Category
+
+    specs = {b.book_id: b.strategy_spec() for b in BOOKS}
+    for book in BOOKS:
+        spec = specs[book.book_id]
+        ok, problems = spec.is_testable()
+        assert ok, f"{book.book_id}: {problems}"
+        assert spec.params["signal"] == book.signal
+        assert spec.params["invert"] is book.invert
+        assert "precedent" not in spec.entry_rule, (
+            f"{book.book_id} claims a precedent factor the lab never supplies")
+        if book.invert:
+            assert "opposite side" in spec.entry_rule
+        else:
+            assert "opposite side" not in spec.entry_rule
+        if book.dte_aware:
+            assert "reachab" in spec.filters
+        if book.signal != "conviction":
+            assert "shared conviction" not in spec.entry_rule
+
+    # The category is the strategy's, not one label for the whole roster.
+    assert specs["E_meanrev"].category is Category.MEAN_REVERSION
+    assert specs["D_momentum"].category is Category.MOMENTUM
+    assert specs["F_macd"].category is Category.TREND
+    assert specs["G_neggamma"].category is Category.GAMMA
+    assert specs["A_short"].category is Category.MULTI_FACTOR
+
+    # And two books that must never agree must not read the same.
+    assert (specs["E_meanrev"].entry_rule
+            != specs["E_meanrev_inv"].entry_rule)
+    assert len({s.entry_rule for s in specs.values()}) == len(BOOKS)
+
+
+def test_two_books_moving_together_are_reported_as_one_strategy(lab):
+    """`diversity_check` and `correlation` were built, tested and never called.
+
+    Step 6 of the Arena guide exists because finalists that move together are
+    not several strategies, and a leaderboard that ranks them as several is how
+    a portfolio concentrates risk while believing it has spread it. This lab is
+    built out of mirror pairs and books sharing one set of economics, so it is
+    exactly the place two arms can quietly be one arm -- and until now nothing
+    ever asked.
+
+    The count is stated with its sample size. Six days of realised P&L is a
+    reading, not a finding, and the report says so rather than letting a
+    correlation from a fortnight read as an established fact.
+    """
+    day = dt.date(2026, 8, 3)
+    moves = [40.0, -30.0, 55.0, -20.0, 10.0, -45.0]
+    for i, net in enumerate(moves):
+        d = day + dt.timedelta(days=i)
+        lab.book("A_short").trades.append(_trade("A_short", net=net, opened=d))
+        lab.book("C_middle").trades.append(_trade("C_middle", net=net, opened=d))
+        lab.book("B_long").trades.append(_trade("B_long", net=-net, opened=d))
+
+    found = lab.diversity()
+    pairs = {frozenset((a, b)) for a, b, _ in found["pairs"]}
+    assert frozenset(("A_short", "C_middle")) in pairs
+    assert frozenset(("A_short", "B_long")) not in pairs, \
+        "a book taking the other side is not the same strategy"
+    assert found["days"] == len(moves)
+    assert found["insufficient"], "six days is not thirty observations"
+
+    text = lab.report()
+    assert "move together" in text
+    assert "insufficient" in text
+
+
+def test_replay_never_grades_a_trade_whose_opening_fill_it_refused(tmp_path):
+    """The book refused the sell and the leaderboard counted the profit anyway.
+
+    A journal loses its `open` row -- a crash truncates the line, or the row is
+    malformed and the replay loop skips it, both of which this file already has
+    a test for -- and the `close` row survives. `Portfolio.apply_fill` then
+    correctly refuses a sell with no position open, logs it as an error and
+    leaves cash untouched, but `replay` appended the trade regardless. So the
+    round trip appeared in `book.trades` with its full profit, was scored by
+    `compute_metrics`, and was graded by `assess_readiness` as evidence, while
+    the book that supposedly made it never held the contract.
+
+    The same branch also covers a duplicated close: the fill is refused on its
+    key, and the trade is already in the list from the first row.
+
+    A trade the book did not take is not evidence. It is recorded as skipped,
+    which is what the leaderboard being short says out loud.
+    """
+    cfg = load_config({"TBOT_DATA_DIR": str(tmp_path)})
+    path = tmp_path / "lab.jsonl"
+    lab = StrategyLab.build(cfg, journal_path=path, now=NOW)
+    book = lab.books[0]
+    occ = "TSLA260918C00360000"
+    closed_at = NOW + dt.timedelta(hours=1)
+
+    # Only the close survives: the open was lost to a truncated line.
+    trade = LabTrade(
+        book_id=book.spec.book_id, occ_symbol=occ, opened=NOW.date(),
+        opened_at=NOW, closed_at=closed_at, entry_price=3.00, exit_price=4.50,
+        quantity=1, fees=0.08, friction=5.0, held_hours=1.0,
+        exit_reason="target", dte=10, delta=0.45, carried_by="chart",
+        confidence=0.6, unusual=False, repriced_theo=2.99, exit_fees=0.04)
+    lab.journal.append(trade.row())
+
+    revived = StrategyLab.build(cfg, journal_path=path, now=NOW)
+    graded = revived.books[0]
+    assert graded.portfolio.cash == graded.spec.capital, \
+        "the refused sell moved cash, which is a different bug"
+    assert graded.trades == [], (
+        f"replay graded a ${trade.net:,.2f} trade whose opening fill it "
+        f"refused; the book never held the contract")
+    standing = next(s for s in revived.leaderboard()
+                    if s.spec.book_id == graded.spec.book_id)
+    assert standing.metrics.n_trades == 0
+    assert standing.readiness.trades == 0
+
+
+def test_a_schema_change_does_not_re_register_every_book(tmp_path, monkeypatch):
+    """N counts configurations tried, and a field added to the record tried none.
+
+    Measured on the live registry at ~/.trading-bot/trials.json on 2026-09-09:
+    45 rows for 42 configurations. `A_short`, `C_middle` and `B_long` each
+    appear twice -- once under the nine-key record they were written with, once
+    under the eleven-key record that followed `signal` and `invert` being added.
+    Those two fields spell out what those three books were already doing
+    (`conviction`, not inverted), so nothing about any of them changed. The
+    registry keyed on a hash of the whole dict, so every book that already
+    existed re-registered, and every book's readiness bound widened for a search
+    nobody ran.
+    """
+    cfg = load_config({"TBOT_DATA_DIR": str(tmp_path)})
+    registry = TrialRegistry(path=tmp_path / "trials.json")
+    StrategyLab.build(cfg, journal_path=tmp_path / "lab.jsonl",
+                      registry=registry, now=NOW)
+    assert registry.n == len(BOOKS)
+
+    original = BookSpec.trial
+    monkeypatch.setattr(
+        BookSpec, "trial",
+        lambda self: {**original(self), "stop_fraction": self.stop_fraction})
+    StrategyLab.build(cfg, journal_path=tmp_path / "lab.jsonl",
+                      registry=registry, now=NOW)
+    assert registry.n == len(BOOKS), (
+        f"{registry.n} configurations counted for {len(BOOKS)} books: a field "
+        f"added to the record re-registered every one of them")
+
+
+def test_a_parameter_left_at_its_default_is_not_a_new_configuration():
+    """The rule that makes the count survive a schema change.
+
+    A parameter that spells out what a book was already doing did not change the
+    experiment, so it must not change its identity. One that is actually set
+    does, and the count has to move for it -- otherwise a changed hold or cap
+    would ride in under an old book's name, which understates N instead of
+    overstating it.
+    """
+    import dataclasses
+
+    control = next(b for b in BOOKS if b.book_id == "A_short")
+    assert dataclasses.replace(control, signal="conviction",
+                               invert=False).trial_key() == control.trial_key()
+    assert dataclasses.replace(control,
+                               invert=True).trial_key() != control.trial_key()
+    assert dataclasses.replace(
+        control, max_hold_hours=4.0).trial_key() != control.trial_key()
+    assert len({b.trial_key() for b in BOOKS}) == len(BOOKS), \
+        "two books share a trial key, so one of them is not counted"

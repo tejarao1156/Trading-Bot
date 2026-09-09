@@ -44,6 +44,7 @@ __all__ = [
     "deflated_sharpe",
     "expected_max_sharpe_from_noise",
     "minimum_backtest_length",
+    "sharpe_estimate_variance",
 ]
 
 log = logging.getLogger(__name__)
@@ -86,19 +87,52 @@ def minimum_backtest_length(n_trials: int, target_sharpe: float = 1.0) -> float:
     return 2.0 * math.log(n_trials) / (target_sharpe ** 2)
 
 
+def sharpe_estimate_variance(observed: float, n_observations: int, *,
+                             skew: float = 0.0, kurtosis: float = 3.0) -> float:
+    """Sampling variance of one Sharpe estimate, the non-normal form.
+
+    ``V[SR] = (1 - g3*SR + (g4-1)/4 * SR^2) / (n - 1)``, Lo (2002) with Mertens'
+    higher moments. It is what a caller passes to
+    :func:`expected_max_sharpe_from_noise` as the variance the maximum is taken
+    over: Bailey et al. estimate that spread across the N trials themselves, and
+    where the trials are not all in hand the sampling variance of a single
+    estimate is the stand-in they name.
+
+    It matters that this is *not* 1.0. A Sharpe measured per trade over thirty
+    trades has a standard error near 0.2, so the benchmark the best of thirty
+    configurations sets is around 0.45 per trade. Reading the variance as 1.0
+    puts that benchmark at 2.1 per trade -- a figure no trade-by-trade record
+    reaches -- so a gate built on it would refuse everything and would be
+    measuring the units rather than the strategy.
+    """
+    if n_observations < 2:
+        return 0.0
+    return max(1e-12, (1.0 - skew * observed
+                       + ((kurtosis - 1.0) / 4.0) * observed ** 2)
+               ) / (n_observations - 1)
+
+
 def deflated_sharpe(observed: float, n_trials: int, n_observations: int, *,
-                    skew: float = 0.0, kurtosis: float = 3.0) -> float:
+                    skew: float = 0.0, kurtosis: float = 3.0,
+                    variance: float = 1.0) -> float:
     """Probability the observed Sharpe beats what the search alone would produce.
 
     Below 0.95 the result is not evidence of skill, whatever the raw number says.
     Non-normality is included because option returns are strongly right-skewed
     and fat-tailed -- assuming normality flatters exactly the payoff shape this
     account trades.
+
+    ``variance`` is the spread of Sharpe estimates across trials, which is what
+    the benchmark is a maximum over. It defaults to 1.0 -- the standardised
+    reading, in which ``observed`` is already in units of that spread -- and a
+    caller working in raw per-observation Sharpe passes
+    :func:`sharpe_estimate_variance` instead, so that the observed figure and
+    the benchmark it is compared against are in the same units.
     """
     if n_observations < 2 or n_trials < 1:
         return 0.0
 
-    benchmark = expected_max_sharpe_from_noise(n_trials)
+    benchmark = expected_max_sharpe_from_noise(n_trials, variance=variance)
     denom = math.sqrt(max(1e-12,
                           1.0 - skew * observed
                           + ((kurtosis - 1.0) / 4.0) * observed ** 2))
@@ -136,14 +170,31 @@ class TrialRegistry:
         ).hexdigest()[:16]
 
     def record(self, config: dict, *, now: dt.datetime,
-               outcome: str = "evaluated") -> str:
-        """Register one configuration. Idempotent on its content.
+               outcome: str = "evaluated", key: str | None = None) -> str:
+        """Register one configuration. Idempotent on ``key``, or on its content.
 
         ``outcome`` is free text and records abandonment as readily as adoption.
         A configuration tried and dropped still counts toward N: it is precisely
         the one a selective memory forgets.
+
+        ``key`` is the caller's own natural key for the configuration, and it
+        exists because hashing the whole dict counts a *schema* change as a
+        search. Measured on the live registry, 2026-09-09: 45 rows for 42
+        configurations, because adding ``signal`` and ``invert`` to what a lab
+        book records about itself re-registered every book that already existed
+        -- and those two fields only spelled out what those books were already
+        doing. Nothing was tried, and every book's readiness bound widened for
+        it. A caller that knows which of its parameters define the experiment
+        passes that identity here; one that does not keeps the content hash,
+        which is right for a sweep over a fixed schema.
+
+        Rows written before their caller had a natural key keep their hash
+        identity, so the three duplicated books in that live file stay counted.
+        Collapsing them would be a reset by another name, and overstating the
+        search is the direction this module errs in deliberately: it raises the
+        bar rather than lowering it.
         """
-        key = self._key(config)
+        key = key or self._key(config)
         row = self.trials.get(key)
         if row is None:
             self.trials[key] = {
@@ -154,6 +205,13 @@ class TrialRegistry:
             row["times"] += 1
             row["outcome"] = outcome
             row["last_seen"] = now.isoformat()
+            # The key is the identity; the dict is the description of it. Under
+            # a natural key the description can gain a field without the
+            # configuration having changed, and a row still describing the old
+            # schema would make the count auditable only against a release
+            # nobody is running. `first_seen` is untouched: when it was first
+            # tried is history and is not rewritten.
+            row["config"] = config
         self.save()
         return key
 

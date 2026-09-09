@@ -4,7 +4,7 @@ The operator's plan is virtual money, then a paper account, then real money. Thi
 is the gate between those, and its whole value is that it says no by default and
 gives a reason a person can check.
 
-Six conditions, all of which must hold. A stack of gates rather than a blended
+Eight conditions, all of which must hold. A stack of gates rather than a blended
 score, because a score lets a strong showing on one axis buy its way past a
 failure on another -- and the failures here are the ones that lose money:
 
@@ -32,10 +32,20 @@ strategies that lose money on every trade they win.
 **Drawdown within its limit.** A path that would have been abandoned by a person
 watching it is not a path the account survived.
 
-And one condition the gate cannot check, recorded rather than assumed: the number
-of configurations tried before this one. A result selected from thirty attempts
-is a different claim from the same result produced by one, and `TrialRegistry`
-holds the count so `verdict` can report it alongside.
+**The most recent third still standing.** The chart rules returned +$238,827
+across 2020-2021 and -$31,069 across 2025-2026; pooled, the total looks like an
+edge and describes a market that no longer exists.
+
+**A per-trade Sharpe above what the search alone produces.** The best of N
+strategies whose true Sharpe is exactly zero has an expected in-sample Sharpe
+that grows with N, so a result under that benchmark is what searching produces
+from noise. This is the second place the trial count binds, and the one that
+looks at the *size* of the edge rather than at how often it was right.
+
+The trial count reaches both of those. It widens the Wilson bound through the
+Sidak correction and it raises the noise benchmark, so a result selected from
+thirty attempts is judged as the weaker claim it is. `TrialRegistry` holds the
+count, and it counts abandoned configurations too.
 """
 
 from __future__ import annotations
@@ -44,6 +54,11 @@ import math
 from dataclasses import dataclass, field
 
 from tbot.research.metrics import MIN_SAMPLE, max_drawdown, wilson_interval
+from tbot.research.trials import (
+    deflated_sharpe,
+    expected_max_sharpe_from_noise,
+    sharpe_estimate_variance,
+)
 
 __all__ = [
     "MIN_TRADING_DAYS",
@@ -73,6 +88,27 @@ median has not shown it can pay for a bad day.
 MAX_DRAWDOWN = 0.30
 """Beyond this the path is one a person would have stopped, so the account did
 not really survive it."""
+
+
+def _moments(values: list[float]) -> tuple[float, float, float, float]:
+    """Mean, population standard deviation, skew and kurtosis, in one pass.
+
+    Sample skew and kurtosis rather than the normal assumption, because the
+    payoff this account trades is neither. On this project's own 6,216-trade
+    modelled backtest the top five trades produced 57% of all gross profit, and
+    assuming normality flatters exactly that shape: the third and fourth moments
+    are what make a Sharpe estimated from it as uncertain as it really is.
+    """
+    n = len(values)
+    mean = sum(values) / n
+    devs = [v - mean for v in values]
+    m2 = sum(d * d for d in devs) / n
+    sd = math.sqrt(m2)
+    if sd <= 0:
+        return mean, 0.0, 0.0, 3.0
+    m3 = sum(d ** 3 for d in devs) / n
+    m4 = sum(d ** 4 for d in devs) / n
+    return mean, sd, m3 / sd ** 3, m4 / sd ** 4
 
 
 def _median(values: list[float]) -> float:
@@ -137,6 +173,25 @@ class Readiness:
     net_after_haircut: float | None
     max_drawdown: float | None
     n_trials: int
+    sharpe: float | None = None
+    """Per-trade Sharpe: mean net over its standard deviation, not annualised.
+
+    Per trade rather than per year because it is compared against the noise
+    benchmark, and that benchmark is the best of N draws of *this* statistic.
+    Annualising one side of a comparison and not the other is how a benchmark
+    stops meaning anything."""
+
+    noise_benchmark: float | None = None
+    """The per-trade Sharpe the search alone is expected to produce.
+
+    Bailey et al.'s expected maximum over ``n_trials`` strategies whose true
+    Sharpe is zero, in the same units as ``sharpe``. Zero at one trial: one try
+    searches nothing."""
+
+    deflated_sharpe: float | None = None
+    """Probability the observed Sharpe beats that benchmark. Reported, not gated
+    -- see the note in :func:`assess_readiness`."""
+
     failures: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
 
@@ -202,8 +257,10 @@ def assess_readiness(
             f"across {days} days is one market condition sampled {n} times")
 
     if n == 0:
-        return Readiness(False, 0, 0, None, None, None, None, None, None,
-                         n_trials, failures, notes)
+        return Readiness(ready=False, trades=0, trading_days=0, win_rate=None,
+                         wilson_low=None, breakeven=None, net_after_costs=None,
+                         net_after_haircut=None, max_drawdown=None,
+                         n_trials=n_trials, failures=failures, notes=notes)
 
     wins = [t for t in trades if getattr(t, "won", False)]
     losses = [t for t in trades if not getattr(t, "won", False)]
@@ -295,6 +352,48 @@ def assess_readiness(
             f"edge that existed and then stopped is not an edge, and the recent "
             f"period is the one that resembles tomorrow")
 
+    # The size of the edge is corrected for the search as well as the hit rate.
+    #
+    # The Sidak-widened bound above does this for how *often* the strategy is
+    # right. It says nothing about how *large* the edge is, and that is the half
+    # Bailey, Borwein, Lopez de Prado and Zhu wrote about: the best of N
+    # strategies whose true Sharpe is exactly zero has an expected in-sample
+    # Sharpe that grows with N, so a result under that benchmark is what
+    # searching produces from noise and not evidence of anything. `trials.py`
+    # had computed both the benchmark and the deflated Sharpe since it was
+    # written, and nothing that decides anything had ever called either.
+    #
+    # Compared per trade, on both sides. The benchmark is the maximum of N draws
+    # of this same statistic, and its spread is the sampling variance of one
+    # Sharpe estimate -- 1.0 would say a per-trade Sharpe varies by a whole unit
+    # between configurations, which at thirty trades puts the bar at 2.1 per
+    # trade and refuses every record ever produced.
+    sharpe = noise_bench = dsr = None
+    nets = [getattr(t, "net", 0.0) for t in trades]
+    mean_net, sd_net, skew, kurt = _moments(nets)
+    if n >= 2 and sd_net > 0:
+        sharpe = mean_net / sd_net
+        variance = sharpe_estimate_variance(sharpe, n, skew=skew, kurtosis=kurt)
+        noise_bench = expected_max_sharpe_from_noise(n_trials, variance=variance)
+        dsr = deflated_sharpe(sharpe, n_trials, n, skew=skew, kurtosis=kurt,
+                              variance=variance)
+        if sharpe <= noise_bench:
+            failures.append(
+                f"per-trade Sharpe {sharpe:.2f} does not beat the {noise_bench:.2f} "
+                f"the best of {n_trials} worthless configurations is expected to "
+                f"reach; that is a search result, not an edge")
+        elif n_trials > 1:
+            # Reported rather than gated, and the reason is that the Wilson
+            # bound above already carries the 95% requirement with the same
+            # multiplicity correction applied to it. Demanding 95% twice on one
+            # sample counts the correction twice; what is added here is the
+            # comparison the hit rate cannot make, which is against the
+            # magnitude a search alone produces.
+            notes.append(
+                f"per-trade Sharpe {sharpe:.2f} against a noise benchmark of "
+                f"{noise_bench:.2f} at {n_trials} configurations; deflated "
+                f"Sharpe {dsr:.2f}")
+
     if n_trials > 1:
         notes.append(
             f"selected from {n_trials} configurations; a result chosen from "
@@ -305,6 +404,9 @@ def assess_readiness(
         wilson_low=lo, breakeven=breakeven, net_after_costs=round(net, 2),
         net_after_haircut=round(net_haircut, 2),
         max_drawdown=round(dd, 4), n_trials=n_trials,
+        sharpe=None if sharpe is None else round(sharpe, 4),
+        noise_benchmark=None if noise_bench is None else round(noise_bench, 4),
+        deflated_sharpe=None if dsr is None else round(dsr, 4),
         failures=failures, notes=notes,
     )
 

@@ -33,15 +33,23 @@ the same experiment. `MarketView` is built once and shared frozen.
 *Append-only rows.* See `lab_journal`; rewriting a whole JSON file each cycle is
 quadratic in a run measured in thousands of rows.
 
-**Why three books, and why these three.** Measured on the live Cboe chain,
-2026-09-08, spot $356.55 against 21-day realised volatility of 48.8%, which puts
-a one-sigma hourly move at $4.30:
+**Twelve books: three economics and nine strategies.** The three below vary
+tenor, cost cap, hold and target together and all run the desk's own direction.
+The other nine hold `C_middle`'s economics fixed and vary the *rule* that
+supplies the direction, in mirror pairs -- see `BOOKS` and
+`research/lab_signals.py`. Splitting it that way is what lets the leaderboard
+say which half moved a number: a book that varied both would be two experiments
+at once.
 
-| Book | Tenor | Cap | Candidates | Median cost | Decay over its hold | Target needs |
-|---|---|---|---|---|---|---|
-| A short | 1-7d | $400 | 38 | $166 | 6.3% | 0.87 sigma |
-| C middle | 8-21d | $700 | 45 | $310 | 4.4% | 0.79 sigma |
-| B long | 22-45d | $1,000 | 55 | $418 | 3.7% | 0.66 sigma |
+**Why these three economics.** Measured on the live Cboe chain, 2026-09-08,
+spot $356.55 against 21-day realised volatility of 48.8%, which puts a one-sigma
+hourly move at $4.30:
+
+| Book | Tenor | Cap | Candidates | Median cost | Hold | Decay over it | Target needs |
+|---|---|---|---|---|---|---|---|
+| A short | 1-7d | $400 | 38 | $166 | 2.0h | 6.3% | 0.87 sigma |
+| C middle | 8-21d | $700 | 45 | $310 | 3.5h | 4.4% | 0.79 sigma |
+| B long | 22-45d | $1,000 | 55 | $418 | 4.0h | 2.5% | 0.77 sigma |
 
 Book A is the control: it is the live bot's economics, a two-hour hold against a
 symmetric 50% target and stop. The other two exist because of the row that made
@@ -55,8 +63,11 @@ The targets are not chosen to be equal; they are chosen so the *difficulty* is
 comparable. A +50% target on a 25-day contract needs 2.04 sigma inside two
 hours, against 0.87 on a 2-day one — the same rule meaning two completely
 different bets. Lengthening the hold and lowering the target brings all three to
-between 0.66 and 0.87 sigma, so what the leaderboard compares is which tenor
-delivers a reachable target, not which book was set an impossible one. Both
+between 0.77 and 0.87 sigma, so what the leaderboard compares is which tenor
+delivers a reachable target, not which book was set an impossible one. The hold
+is bounded from the other side too: it has to be short enough that the clock
+can fire before the bell, which is what put book B at four hours rather than
+six. Both
 targets stay symmetric with their stops, so break-even stays a fair coin at 50%
 rather than drifting to the 64-87% the earlier asymmetric geometry required.
 
@@ -86,7 +97,14 @@ from tbot.research.lab_journal import LabJournal
 from tbot.research.lab_signals import reading_for
 from tbot.research.metrics import MIN_SAMPLE, Metrics, TradeResult, compute_metrics
 from tbot.research.readiness import Readiness, assess_readiness
-from tbot.research.strategy import Category, Evaluation, Horizon, StrategySpec, Verdict
+from tbot.research.strategy import (
+    Category,
+    Evaluation,
+    Horizon,
+    StrategySpec,
+    Verdict,
+    diversity_check,
+)
 from tbot.research.strategy import eliminate as eliminate_weak
 from tbot.research.strategy import rank as rank_survivors
 from tbot.research.trials import TrialRegistry
@@ -125,8 +143,40 @@ disciplined and would in fact be prevented.
 $5,000 puts the ceiling at $1,250, which clears the most expensive book's
 $1,000 per-contract cap with room, so R2 binds on none of them. It is also the
 live account's own figure, which is what makes the control a control: the books
-differ in tenor and holding rules, and in nothing else that could explain a
-difference in outcome.
+differ in their tenor and holding rules or in their direction rule, and in
+nothing else that could explain a difference in outcome.
+"""
+
+
+_SIGNAL_RULES: dict[str, tuple[Category, str]] = {
+    "conviction": (
+        Category.MULTI_FACTOR,
+        "the desk's own reading -- news resolved to a direction, else the "
+        "structural read, else the chart -- combined with the chart path "
+        "exactly as the desk combines them, taking whichever path scores higher"),
+    "momentum": (
+        Category.MOMENTUM,
+        "the chart's own direction with momentum and extension agreeing: "
+        "rising and overbought, or falling and oversold"),
+    "mean_reversion": (
+        Category.MEAN_REVERSION,
+        "RSI at or below 30 reading up and RSI at or above 70 reading down, "
+        "scored by how far into the extreme it sits"),
+    "macd_cross": (
+        Category.TREND,
+        "a MACD histogram that has just changed sign, taken in the direction "
+        "of the cross and scored by the size of the turn"),
+    "negative_gamma": (
+        Category.GAMMA,
+        "the same chart direction, taken only while spot is below the "
+        "zero-gamma flip and dealer hedging runs with the move"),
+}
+"""Each signal's Arena category and the sentence that describes what it reads.
+
+Beside `lab_signals.SIGNALS` rather than inside it because these are the words a
+result is read against, and `SIGNALS` holds the code the result came from. Both
+are keyed by the same name, and `test_every_book_names_a_signal_that_exists`
+already refuses a book naming one that is absent.
 """
 
 
@@ -166,9 +216,10 @@ class BookSpec:
     """Which direction generator this book expresses, by name.
 
     Until this existed every book took its direction from the desk's own
-    conviction model, so the three books answered "which contract should this
-    thesis buy" and could not answer "is this thesis worth anything" -- there
-    was only ever one thesis in the room. See `research/lab_signals.py` for the
+    conviction model, so the lab's three books answered "which contract should
+    this thesis buy" and could not answer "is this thesis worth anything" --
+    there was only ever one thesis in the room. Nine of the twelve books now
+    exist to answer the second question. See `research/lab_signals.py` for the
     rules and for what each one measured before it was written down.
     """
 
@@ -229,8 +280,45 @@ class BookSpec:
             "daily_trading_budget": _budget_for(self.max_cost_per_contract),
         }
 
+    # The parameters that define the experiment. Anything not here -- the name,
+    # the hypothesis, whatever a later release adds to describe a book -- is a
+    # description of the configuration rather than part of it.
+    _IDENTITY = ("dte_min", "dte_max", "max_cost_per_contract", "max_hold_hours",
+                 "target_fraction", "capital", "act_threshold", "signal",
+                 "invert", "dte_aware")
+
+    def trial_key(self) -> str:
+        """The natural key this configuration is counted under in the registry.
+
+        Not a hash of the record, because that counts a schema change as a
+        search. Measured on the live registry, 2026-09-09: 45 rows for 42
+        configurations, because `signal` and `invert` were added to `trial()`
+        and the three books that already existed re-registered under a new
+        hash. Neither field changed what those books did -- both spell out the
+        behaviour they already had -- so N moved for a search nobody ran, and
+        the readiness gate widened every book's interval for it.
+
+        A parameter sitting at its declared default is therefore left out of the
+        key: it did not change the experiment, so it cannot change its identity.
+        A parameter that is actually set is included, so a changed hold, cap or
+        signal counts as the new configuration it is. The required economics
+        have no default and are always present, which is why raising a cap can
+        never ride in under an old book's name.
+        """
+        parts = []
+        for name in self._IDENTITY:
+            value = getattr(self, name)
+            if value == BookSpec.__dataclass_fields__[name].default:
+                continue
+            parts.append(f"{name}={value}")
+        return f"strategy_lab:{self.book_id}:" + ",".join(parts)
+
     def trial(self) -> dict:
-        """What gets registered as one configuration in the trial registry."""
+        """What gets registered as one configuration in the trial registry.
+
+        The description that travels with `trial_key`. It may gain fields; the
+        key may not gain them silently, which is the whole distinction.
+        """
         return {
             "component": "strategy_lab",
             "book": self.book_id,
@@ -251,18 +339,51 @@ class BookSpec:
         Written out rather than summarised so `is_testable` can run the guide's
         checklist over it: a rule that cannot be falsified must not consume
         evaluation budget.
+
+        It describes *this* book. Every book used to return one sentence -- "the
+        shared conviction, flow, precedent, chart and data-quality product" --
+        which was wrong three ways for eleven of the twelve. The conviction is
+        not shared: each book runs the signal it names. The chart is not a
+        second path: `_run_entries` passes ``regime=None``, so it never enters
+        the product and its factor is a constant 1.0. Precedent is never
+        supplied either, so that factor is 1.0 as well. And nothing recorded
+        which books take the opposite side, so a rule and its mirror -- two
+        books that must never agree -- described themselves identically.
+
+        A specification that does not describe the strategy is worse than no
+        specification, because it is what the result gets read against.
         """
+        category, rule = _SIGNAL_RULES[self.signal]
+        entry = (
+            f"buy one contract -- a call when the rule reads up, a put when it "
+            f"reads down -- when {rule}, scaled by this contract's flow and by "
+            f"data quality, reaches {self.act_threshold:.2f}, within "
+            f"{self.dte_min}-{self.dte_max} days to expiry and at or under "
+            f"${self.max_cost_per_contract:.0f}"
+        )
+        if self.invert:
+            entry = ("take the opposite side of the same reading at the same "
+                     "confidence, through the same gate: " + entry)
+        filters = (
+            "R3 liquidity: premium at or above $0.50, bid-ask at or under 5% of "
+            "mid, open interest at or above 200. Scored on the one evidence "
+            "path the rule above supplies: the contract scorer is given no "
+            "separate chart path and no precedent, so both of those factors are "
+            "1.0 and the confidence is the rule's own."
+        )
+        if self.dte_aware:
+            filters += (
+                " Candidates are then reordered by reachability -- how many "
+                "sigma of underlying movement the target needs inside the hold "
+                "-- which changes which contract is picked and never the "
+                "confidence, so it cannot change whether the book trades."
+            )
         return StrategySpec(
             strategy_id=self.book_id,
             name=self.name,
-            category=Category.MULTI_FACTOR,
+            category=category,
             horizon=Horizon.INTRADAY,
-            entry_rule=(
-                f"buy one contract when the shared conviction, flow, precedent, "
-                f"chart and data-quality product reaches "
-                f"{self.act_threshold:.2f}, within {self.dte_min}-{self.dte_max} "
-                f"days to expiry and at or under ${self.max_cost_per_contract:.0f}"
-            ),
+            entry_rule=entry,
             exit_rule=(
                 f"close at +{self.target_fraction:.0%} of premium, or after "
                 f"{self.max_hold_hours:.1f} trading hours, or 20 minutes before "
@@ -270,26 +391,65 @@ class BookSpec:
             ),
             stop_rule=f"close at -{self.stop_fraction:.0%} of premium",
             take_profit_rule=f"close at +{self.target_fraction:.0%} of premium",
-            filters=("R3 liquidity: premium at or above $0.50, bid-ask at or "
-                     "under 5% of mid, open interest at or above 200"),
+            filters=filters,
             position_sizing=("one contract; size comes from the threshold being "
                              "cleared, not from how far above it the score sits"),
             when_not_to_trade=("outside the regular session, inside an earnings "
                                "blackout, on a contract expiring today, or when "
                                "data accuracy is under 60%"),
             hypothesis=self.hypothesis,
-            why_edge=("decay runs 11.6% of premium a day at 1-7 days and 2.3% at "
-                      "22-45 while the round-trip spread only moves $9 to $15, so "
-                      "the tenor a directional view is expressed in should matter "
-                      "more than the spread paid for it"),
-            main_risk=("a longer hold buys a cheaper decay rate and pays for it "
-                       "with exposure to a move it cannot exit; at these sample "
-                       "sizes neither effect is separable from noise"),
+            why_edge=self._why_edge(),
+            main_risk=self._main_risk(),
             delta_min=0.08,
             delta_max=0.65,
             dte_min=self.dte_min,
             dte_max=self.dte_max,
+            params={
+                "signal": self.signal, "invert": self.invert,
+                "dte_aware": self.dte_aware, "capital": self.capital,
+                "max_cost_per_contract": self.max_cost_per_contract,
+                "max_hold_hours": self.max_hold_hours,
+                "target_fraction": self.target_fraction,
+                "act_threshold": self.act_threshold,
+            },
         )
+
+    def _why_edge(self) -> str:
+        """What could make this particular book pay. Three claims, not one.
+
+        The tenor argument belongs to the books that vary tenor. A strategy book
+        holds C_middle's economics fixed and varies the rule, so its claim is
+        about the rule; a mirror's claim is arithmetic about friction. One
+        sentence covering all three said the wrong thing about eight books.
+        """
+        if self.invert:
+            return ("both sides pay the same spread and the same decay, so a "
+                    "mirror pays only where its parent's loss is larger than "
+                    "the round trip that produced it -- 2.8% of premium on this "
+                    "chain. That is arithmetic rather than an opinion, and it is "
+                    "what the readiness gate measures")
+        if self.signal != "conviction":
+            return ("the economics are C_middle's, unchanged, so the only thing "
+                    "that can move this book's outcome is the direction rule. "
+                    "Of 42 indicator rules measured on this symbol's own bars "
+                    "exactly one cleared its interval once overlapping windows "
+                    "were removed, which is what chance predicts at that count "
+                    "-- so each rule is written down here to be graded and "
+                    "killed rather than asserted")
+        return ("decay runs 11.6% of premium a day at 1-7 days and 2.3% at "
+                "22-45 while the round-trip spread only moves $9 to $15, so the "
+                "tenor a directional view is expressed in should matter more "
+                "than the spread paid for it")
+
+    def _main_risk(self) -> str:
+        if self.signal == "conviction" and not self.invert:
+            return ("a longer hold buys a cheaper decay rate and pays for it "
+                    "with exposure to a move it cannot exit; at these sample "
+                    "sizes neither effect is separable from noise")
+        return ("a rule measured on this symbol's own bars did not survive out "
+                "of sample, and a mirror does not rescue it: both sides pay the "
+                "2.8% round trip, so a pair can lose together. At these sample "
+                "sizes neither result is separable from noise")
 
 
 BOOKS: tuple[BookSpec, ...] = (
@@ -322,12 +482,13 @@ BOOKS: tuple[BookSpec, ...] = (
         dte_min=22,
         dte_max=45,
         max_cost_per_contract=1_000.0,
-        max_hold_hours=6.0,
+        max_hold_hours=4.0,
         target_fraction=0.25,
         dte_aware=True,
-        hypothesis=("at a fifth of the decay rate a directional view has all day "
-                    "to be right, and a 25% target is the largest one that stays "
-                    "inside a single session's movement"),
+        hypothesis=("at a fifth of the decay rate a directional view can be "
+                    "given most of a session to be right, and a 25% target is "
+                    "the largest one that stays inside a single session's "
+                    "movement"),
     ),
     # ---------------------------------------------------------------------
     # The strategy books. Every one of these runs the *middle* economics --
@@ -439,11 +600,18 @@ BOOKS: tuple[BookSpec, ...] = (
 )
 """The roster. Book A is the control; B and C vary tenor, hold and target together.
 
-Book B's six-hour clock is longer than the session remaining at most opens, so
-`SESSION_END` rather than `TIME` is usually what closes it. That is the intended
-reading of "hold all day": nothing in this universe is carried overnight, and the
-clock exists to bound a position opened at the bell, not to invent a way around
-the flatten.
+Every hold has to be shorter than the session usually left when the book opens,
+or it is not a holding rule. The session runs 09:30 to 16:00 Eastern and the
+books flatten twenty minutes before the close, so a position may be opened
+across 370 minutes; a hold of ``h`` hours can only fire from the first
+``370 - 60h`` of them. Book B's clock was six hours, which fits from eleven of
+those minutes -- 2.97%, measured through the shared exit rules. `SESSION_END`
+closed it on every other entry, so the parameter separating it from the middle
+book did nothing, and the leaderboard was comparing two tenors rather than two
+holds.
+
+At four hours it reaches 35% of entries and still holds longer than either
+other book, which is the ordering the tenors argue for.
 """
 
 _MIN_DTE_FLOOR = 1
@@ -718,7 +886,8 @@ class StrategyLab:
         if registry is not None:
             at = now or dt.datetime.now(dt.UTC)
             for spec in specs:
-                registry.record(spec.trial(), now=at, outcome="lab")
+                registry.record(spec.trial(), now=at, outcome="lab",
+                                key=spec.trial_key())
         lab.replay()
         return lab
 
@@ -777,8 +946,29 @@ class StrategyLab:
                                 fees=float(row.get("exit_fees", 0.0)),
                                 filled_at=dt.datetime.fromisoformat(row["ts"]),
                                 spread_at_fill=row.get("spread"))
-                    if book.portfolio.apply_fill(fill, fill_key=row["key"]):
-                        applied += 1
+                    if not book.portfolio.apply_fill(fill, fill_key=row["key"]):
+                        # The book refused the closing fill, so this round trip
+                        # is not one the book took, and grading it would put a
+                        # profit on the leaderboard that no position produced.
+                        #
+                        # Two ways to get here, and neither is evidence. The
+                        # `open` row was lost -- a truncated final line, or a
+                        # malformed row the loop above skipped -- so
+                        # `apply_fill` refuses a sell with nothing open and
+                        # leaves cash untouched, while the trade used to be
+                        # appended anyway with its full P&L. Or the `close` row
+                        # is a duplicate, in which case the trade is already in
+                        # the list from the first one and appending counts it
+                        # twice.
+                        #
+                        # Recorded, never raised: the count is logged below so
+                        # the leaderboard being short is readable rather than
+                        # silent.
+                        skipped += 1
+                        log.warning("lab close row not graded, its opening fill "
+                                    "was refused: %s", str(row)[:120])
+                        continue
+                    applied += 1
                     book.trades.append(_trade_from_row(row))
                     book.open_meta.pop(row["occ"], None)
             except Exception as exc:
@@ -1094,7 +1284,7 @@ class StrategyLab:
         six orders through on a budget with room for fewer. The *marks* are the
         part that does not change inside a cycle, and building that dictionary
         out of 2,200 live quotes for each of a hundred candidates in each of
-        three books is the same waste `MarketView` exists to remove.
+        twelve books is the same waste `MarketView` exists to remove.
         """
         equity = book.portfolio.equity(marks)
         day = at.astimezone(ET).date()
@@ -1188,6 +1378,55 @@ class StrategyLab:
         return sorted(standings.values(),
                       key=lambda s: (-s.metrics.n_trades, -s.metrics.total_pnl))
 
+    def daily_returns(self) -> dict[str, list[float]]:
+        """Each book's realised P&L by trading day, aligned across every book.
+
+        Aligned on the union of the days *any* book realised something, because
+        a correlation between two series measured over different days is not a
+        correlation. A day on which a book closed nothing contributes 0.0, and
+        that is a measurement rather than a filled-in blank: the book realised
+        nothing that day. It is not the same as an absent quote, which stays
+        `None` everywhere else in this repository.
+
+        The day is the one the trade *closed* in Eastern, which is when the
+        money moved.
+        """
+        days = sorted({t.closed_at.astimezone(ET).date()
+                       for b in self.books for t in b.trades})
+        out: dict[str, list[float]] = {}
+        for book in self.books:
+            by_day: dict[dt.date, float] = {}
+            for t in book.trades:
+                d = t.closed_at.astimezone(ET).date()
+                by_day[d] = by_day.get(d, 0.0) + t.net
+            out[book.spec.book_id] = [by_day.get(d, 0.0) for d in days]
+        return out
+
+    def diversity(self, *, threshold: float = 0.8) -> dict:
+        """Which books are one strategy wearing two costumes. Step 6 of the Arena.
+
+        This roster is built out of mirror pairs and books that share one set of
+        economics, so two arms being the same arm is the specific way it can
+        stop being a comparison: eight books moving together are not eight
+        strategies, and a leaderboard that ranks them as eight is how a
+        portfolio concentrates risk while believing it has spread it. The lab
+        had run without ever asking.
+
+        The sample size travels with the answer. `correlation` refuses fewer
+        than three points outright, and below the thirty-observation floor the
+        result is reported as insufficient rather than as a finding -- a
+        fortnight of sessions cannot establish that two books are the same, only
+        that they have not yet been seen to differ.
+        """
+        returns = self.daily_returns()
+        days = len(next(iter(returns.values()), []))
+        return {
+            "days": days,
+            "threshold": threshold,
+            "pairs": diversity_check(returns, threshold=threshold),
+            "insufficient": days < MIN_SAMPLE,
+        }
+
     def report(self, *, marks: dict[str, float] | None = None) -> str:
         board = self.leaderboard(marks=marks)
         lines = [f"Strategy Lab -- {len(self.books)} books, {self.cycles} cycles, "
@@ -1197,6 +1436,17 @@ class StrategyLab:
                          f"ordered by evidence, not by result")
         for i, standing in enumerate(board, 1):
             lines.append(f"{i}. {standing.summary()}")
+        d = self.diversity()
+        if d["days"]:
+            head = (f"   {len(d['pairs'])} pair(s) move together at or above "
+                    f"{d['threshold']:.2f} over {d['days']} day(s)")
+            if d["insufficient"]:
+                head += (f" -- insufficient, the floor is {MIN_SAMPLE} "
+                         f"observations")
+            lines.append(head)
+            for a, b, c in d["pairs"]:
+                lines.append(f"      {a} and {b} at {c:+.2f}: one strategy in "
+                             f"two costumes unless the run separates them")
         return "\n".join(lines)
 
 
