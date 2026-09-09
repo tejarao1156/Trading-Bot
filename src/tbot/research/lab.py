@@ -815,8 +815,29 @@ class StrategyLab:
                                 fees=float(row.get("exit_fees", 0.0)),
                                 filled_at=dt.datetime.fromisoformat(row["ts"]),
                                 spread_at_fill=row.get("spread"))
-                    if book.portfolio.apply_fill(fill, fill_key=row["key"]):
-                        applied += 1
+                    if not book.portfolio.apply_fill(fill, fill_key=row["key"]):
+                        # The book refused the closing fill, so this round trip
+                        # is not one the book took, and grading it would put a
+                        # profit on the leaderboard that no position produced.
+                        #
+                        # Two ways to get here, and neither is evidence. The
+                        # `open` row was lost -- a truncated final line, or a
+                        # malformed row the loop above skipped -- so
+                        # `apply_fill` refuses a sell with nothing open and
+                        # leaves cash untouched, while the trade used to be
+                        # appended anyway with its full P&L. Or the `close` row
+                        # is a duplicate, in which case the trade is already in
+                        # the list from the first one and appending counts it
+                        # twice.
+                        #
+                        # Recorded, never raised: the count is logged below so
+                        # the leaderboard being short is readable rather than
+                        # silent.
+                        skipped += 1
+                        log.warning("lab close row not graded, its opening fill "
+                                    "was refused: %s", str(row)[:120])
+                        continue
+                    applied += 1
                     book.trades.append(_trade_from_row(row))
                     book.open_meta.pop(row["occ"], None)
             except Exception as exc:

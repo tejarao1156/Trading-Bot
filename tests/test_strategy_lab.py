@@ -1067,6 +1067,53 @@ def test_one_malformed_journal_row_does_not_stop_the_lab_starting(tmp_path, view
     assert revived.replay() == 0
 
 
+def test_replay_never_grades_a_trade_whose_opening_fill_it_refused(tmp_path):
+    """The book refused the sell and the leaderboard counted the profit anyway.
+
+    A journal loses its `open` row -- a crash truncates the line, or the row is
+    malformed and the replay loop skips it, both of which this file already has
+    a test for -- and the `close` row survives. `Portfolio.apply_fill` then
+    correctly refuses a sell with no position open, logs it as an error and
+    leaves cash untouched, but `replay` appended the trade regardless. So the
+    round trip appeared in `book.trades` with its full profit, was scored by
+    `compute_metrics`, and was graded by `assess_readiness` as evidence, while
+    the book that supposedly made it never held the contract.
+
+    The same branch also covers a duplicated close: the fill is refused on its
+    key, and the trade is already in the list from the first row.
+
+    A trade the book did not take is not evidence. It is recorded as skipped,
+    which is what the leaderboard being short says out loud.
+    """
+    cfg = load_config({"TBOT_DATA_DIR": str(tmp_path)})
+    path = tmp_path / "lab.jsonl"
+    lab = StrategyLab.build(cfg, journal_path=path, now=NOW)
+    book = lab.books[0]
+    occ = "TSLA260918C00360000"
+    closed_at = NOW + dt.timedelta(hours=1)
+
+    # Only the close survives: the open was lost to a truncated line.
+    trade = LabTrade(
+        book_id=book.spec.book_id, occ_symbol=occ, opened=NOW.date(),
+        opened_at=NOW, closed_at=closed_at, entry_price=3.00, exit_price=4.50,
+        quantity=1, fees=0.08, friction=5.0, held_hours=1.0,
+        exit_reason="target", dte=10, delta=0.45, carried_by="chart",
+        confidence=0.6, unusual=False, repriced_theo=2.99, exit_fees=0.04)
+    lab.journal.append(trade.row())
+
+    revived = StrategyLab.build(cfg, journal_path=path, now=NOW)
+    graded = revived.books[0]
+    assert graded.portfolio.cash == graded.spec.capital, \
+        "the refused sell moved cash, which is a different bug"
+    assert graded.trades == [], (
+        f"replay graded a ${trade.net:,.2f} trade whose opening fill it "
+        f"refused; the book never held the contract")
+    standing = next(s for s in revived.leaderboard()
+                    if s.spec.book_id == graded.spec.book_id)
+    assert standing.metrics.n_trades == 0
+    assert standing.readiness.trades == 0
+
+
 def test_a_schema_change_does_not_re_register_every_book(tmp_path, monkeypatch):
     """N counts configurations tried, and a field added to the record tried none.
 
