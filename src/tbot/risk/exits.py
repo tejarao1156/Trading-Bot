@@ -40,14 +40,22 @@ one night, and a Friday-to-Monday hold 10.5 for a weekend.
 from __future__ import annotations
 
 import datetime as dt
+import math
 from dataclasses import dataclass, field
 from enum import StrEnum
 
 from tbot.config import load_config
 from tbot.market_calendar import ET, session_for
 
-__all__ = ["ExitDecision", "ExitReason", "ExitRules", "exit_limit",
+__all__ = ["MIN_TICK", "ExitDecision", "ExitReason", "ExitRules", "exit_limit",
            "should_exit", "too_late_to_open", "trading_hours_between"]
+
+MIN_TICK = 0.01
+"""The smallest price an option order can carry.
+
+Used as the exit limit of last resort, where a bid is absent or unreadable. It
+is not a valuation -- see ``exit_limit``.
+"""
 
 SESSION_HOURS = 6.5
 """The nominal regular session, 09:30 to 16:00 Eastern.
@@ -86,13 +94,33 @@ class ExitRules:
     target_fraction: float = 0.50
     """Take profit at +50% of premium.
 
-    Paired deliberately with the stop below. With a 50% stop and a 50% target
-    the break-even win rate is 50%, a fair coin. The previous arrangement —
-    target of ten times friction against a stop of half the premium — produced a
-    measured break-even of **64% to 87%**, median 76%, because the $150 cap
-    forces contracts whose friction is only $1-$5 while their premium is $70-150.
-    A rule calibrated for $15-46 friction was being applied to a population
-    where it inverts the risk and reward.
+    Paired deliberately with the stop below. This used to claim that a 50% stop
+    against a 50% target puts the break-even win rate at 50%. It does not, and
+    the omission was the round trip: a win pays ``0.5P - c`` and a loss costs
+    ``0.5P + c`` for premium P and friction c, so the break-even is
+    ``0.5 + c/P`` and reaches 0.5 only where the spread and the fees are zero.
+    ``stop / (stop + target)`` is an identity that returns 0.50 for any
+    symmetric pair, which is why it looked like a measurement.
+
+    Measured on the 2026-09-03 Cboe capture over the ten contracts that pass
+    every risk filter under the $150 cap: one full spread of $1.08-$5.08 plus
+    $0.08 of round-trip fees against premiums of $79.50-$148.00 gives a
+    break-even of **51.4% to 54.9%, median 52.9%**. Costs deciding the trade is
+    this module's premise, so the one number that describes the geometry cannot
+    be the one that leaves them out.
+
+    The geometry is still the right one. The previous arrangement — target of
+    ten times friction against a stop of half the premium — measured **64% to
+    87%**, median 76%, because the $150 cap forces contracts whose friction is
+    only $1-$5 while their premium is $70-150. A rule calibrated for $15-46
+    friction was being applied to a population where it inverts risk and reward.
+
+    0.50 is also exactly where the cost gate binds: R6 wants a target of ten
+    times friction and friction is one full spread, so ``0.5P >= 10 * s * 100``
+    is the same inequality as ``s/mid <= 0.05``, which is ``max_spread_fraction``.
+    Every contract inside the spread cap clears R6 and none has headroom, so
+    lowering this field would reject the widest permitted contracts for a reason
+    nobody would trace back here.
     """
 
     stop_fraction: float = 0.50
@@ -138,6 +166,36 @@ class ExitRules:
     price limits, which is the intent: this guard exists to cut short the
     contracts that decay faster than the window was sized for, not to become a
     second time limit for the whole book.
+    """
+
+    assumed_daily_decay: float = 1.188
+    """Decay charged per day when the source publishes no theta at all.
+
+    Unknown is never zero, and it was: the guard read ``if theta:``, which
+    cannot tell an absent theta from a published zero, so a missing field turned
+    the decay guard off in silence. The engine passes
+    ``quote.theta if quote else None``, so this is not hypothetical — every
+    position whose contract has dropped out of the cycle's snapshot arrives
+    here with no theta, and a contract that has dropped out of the chain is the
+    one most in need of managing.
+
+    Measured on the 2026-09-03 Cboe capture, over the 918 affordable contracts
+    that publish a theta: median 11.3% of premium a day, p90 52.1%, p99 103.8%,
+    worst 118.8%, slowest 0.18%. "No decay at all" is not in that distribution.
+    (Percentiles by nearest rank, which is what the guarding test computes.)
+
+    The worst case rather than the p90 this repository usually reaches for,
+    because an assumption standing in for a measurement must not be able to
+    under-charge: at the p90 a position spends ``0.521 * 2.0 / 6.5 = 16.0%``
+    over a full window and never reaches the 20% budget, which is the guard
+    being off again by a politer route. At 118.8% the budget is reached after
+    ``0.20 * 6.5 / 1.188 = 1.09`` trading hours, so a position whose decay
+    cannot be measured is held on a shorter leash than one whose decay can. It
+    is a bound, not an estimate: it can only ever shorten a hold, never extend
+    one past the clock.
+
+    The charge says it is assumed, in the exit detail, so an operator reading
+    the log can tell a measured THETA exit from one that stood in for a gap.
     """
 
     close_before_end_min: float = 20.0
@@ -310,14 +368,25 @@ def should_exit(
     #    ``held_h`` counts sessions, not nights: a position is only decaying
     #    while the market is open to it, and theta is quoted per day, so the
     #    charge is the day's decay scaled by the share of a session held.
+    #    An absent theta is charged at the measured worst case rather than
+    #    skipped. The guard used to read ``if theta:``, which is False for None
+    #    and for 0.0 alike, so a source that published no theta bought the
+    #    position an unmanaged hold: unknown was read as no decay, and no decay
+    #    is the one rate the measured distribution does not contain. See
+    #    ``ExitRules.assumed_daily_decay``.
     held_h = trading_hours_between(opened_at, now)
-    if theta:
-        spent = abs(theta) * (held_h / SESSION_HOURS) / entry_price
-        if spent >= r.theta_budget:
-            return ExitDecision(
-                ExitReason.THETA,
-                f"decay has taken {spent:.0%} of the premium in "
-                f"{held_h:.1f} trading hours")
+    if theta is None:
+        daily = r.assumed_daily_decay * entry_price
+        provenance = (" (no theta published; assumed at the measured worst "
+                      f"case of {r.assumed_daily_decay:.0%} a day)")
+    else:
+        daily, provenance = abs(theta), ""
+    spent = daily * (held_h / SESSION_HOURS) / entry_price
+    if spent >= r.theta_budget:
+        return ExitDecision(
+            ExitReason.THETA,
+            f"decay has taken {spent:.0%} of the premium in "
+            f"{held_h:.1f} trading hours{provenance}")
 
     # 6. The hard clock.
     if held_h >= r.max_hold_hours:
@@ -342,6 +411,23 @@ def exit_limit(quote, urgency: str = "normal") -> float:
     prevent. ``urgency`` is kept because the caller still distinguishes the
     cases and a venue model may one day sweep below the bid to get out.
 
+    **A bid that cannot be read is not a reason to stay in.** A non-finite bid
+    is exactly what makes ``mid`` None, and ``mid`` being None is what fires
+    ``UNPRICEABLE`` -- so the one decision written for a quote this bad handed
+    that same quote straight back here, where ``math.floor(nan)`` raised
+    ValueError. The engine catches that per position and records "exit check
+    raised", so the exit the rules had just demanded was never submitted, the
+    position rode on, and the ladder stayed frozen on it: UNPRICEABLE fired and
+    closed nothing, on every cycle, for as long as the quote stayed bad. One
+    malformed vendor field is enough, because Python's json module parses a bare
+    ``NaN`` token by default.
+
+    With no readable bid the limit is the minimum tick. That is not a price
+    anyone invented -- it is the one sell limit that is marketable against any
+    real bid, so the venue decides the fill and the book stops carrying a
+    position it has already decided to be out of. The simulator will fill it at
+    the tick, which is the pessimistic reading and the right one to plan on.
+
     It lives beside ``should_exit`` rather than in the engine because the
     Strategy Lab closes its books through the same rules. Two copies of the
     price an exit is offered at is exactly the parallel predicate this
@@ -349,7 +435,9 @@ def exit_limit(quote, urgency: str = "normal") -> float:
     """
     from tbot.compute.repricer import round_to_tick
 
-    return round_to_tick(max(quote.bid, 0.01), "down")
+    if not math.isfinite(quote.bid):
+        return MIN_TICK
+    return round_to_tick(max(quote.bid, MIN_TICK), "down")
 
 
 def too_late_to_open(now: dt.datetime, rules: ExitRules | None = None) -> bool:
