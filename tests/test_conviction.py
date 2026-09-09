@@ -518,3 +518,172 @@ def test_the_blackout_window_reached_only_the_news_path(snapshot):
     assert view.reading is not None
     assert any("blackout" in b for b in view.reading.blockers)
     assert not view.reading.is_actionable
+
+
+# ---------------------------------- the gamma read reached no live decision
+def _gamma(regime="positive", *, spot=368.23, flip=350.62, net_gex=411_134_041.0):
+    """A gamma read shaped like the live one.
+
+    The numbers are the live bot's own, read from ``/api/market`` at
+    2026-09-09 06:36 UTC: spot $368.23, flip $350.62, net GEX +$411.1M. Both
+    measures therefore say POSITIVE and the read is certain.
+    """
+    from tbot.compute.gex import GammaRegime, RegimeRead
+
+    return RegimeRead(regime=GammaRegime(regime), spot=spot, flip=flip,
+                      flip_low=flip - 0.85, flip_high=flip + 0.85,
+                      net_gex=net_gex, coverage=0.63)
+
+
+def test_the_gamma_read_reached_no_live_trading_decision():
+    """`read_gamma_regime` ran every cycle and nothing traded on it.
+
+    Its only consumers were two paper lab books and one line of an LLM prompt.
+    `score_contract`'s product was conviction x flow x precedent x chart x data
+    -- gamma entered no factor and no gate, so a book sitting 7.8% above its
+    flip with dealers damping every move scored exactly the same as one below
+    it.
+
+    Wired where the reading's own docstring says it belongs: whether buying
+    premium makes sense. Every order this engine writes is `Side.BUY` (see the
+    proposer in `app.py`), so damped realised movement bears on all of them
+    equally and on none of them directionally.
+
+    Measured on the chart-alone response curve this file already pins: RSI 88
+    scores 0.756 and buys; under a certain positive-gamma read it is 0.680 and
+    holds.
+    """
+    from tbot.compute.decision import score_contract
+
+    chart = _hot_chart(88.0)
+    base = score_contract(_row(), _quiet_news(), regime=chart, data=_Data(),
+                          chart_cap=1.0)
+    assert base.action == "buy" and base.gamma_factor == 1.0
+
+    damped = score_contract(_row(), _quiet_news(), regime=chart, data=_Data(),
+                            chart_cap=1.0, gamma=_gamma("positive"))
+    assert damped.gamma_factor == 0.90
+    assert damped.confidence == pytest.approx(round(base.confidence * 0.90, 4))
+    assert damped.action == "hold", "the gamma read still reaches no decision"
+    assert any("dampen" in r for r in damped.reasons), "and no record of why"
+
+
+def test_gamma_can_never_supply_a_direction():
+    """It is a volatility reading. Enforced structurally, not by convention.
+
+    `_gamma_factor` is given the regime read and nothing else -- no direction,
+    no contract -- so there is no argument through which it could express a
+    view on which way the stock goes, and the same number is charged to a call
+    bought on an up view and a put bought on a down one.
+    """
+    import dataclasses
+    import inspect
+
+    from tbot.compute.confidence import Action, ConfidenceReading
+    from tbot.compute.decision import _gamma_factor, score_contract
+
+    assert list(inspect.signature(_gamma_factor).parameters) == ["gamma"], (
+        "gamma must not be able to see the direction it is being applied to")
+
+    down = ConfidenceReading(
+        confidence=0.92, band="act", action=Action.NORMAL, direction="down",
+        timing="now", size_multiplier=1.0, meaning="", reasons=[], blockers=[],
+        data=None, suggestion=None)
+    up = dataclasses.replace(down, direction="up")
+
+    for regime in ("positive", "negative", "unknown"):
+        g = _gamma(regime)
+        a = score_contract(_row(), up, data=_Data(), gamma=g)
+        b = score_contract(_row(), down, data=_Data(), gamma=g)
+        assert a.gamma_factor == b.gamma_factor
+        assert a.direction == "up" and b.direction == "down", (
+            "gamma moved the direction")
+
+
+def test_gamma_can_withdraw_a_trade_but_never_create_one():
+    """The same asymmetry `apply_volatility` already has, and for the reason.
+
+    A signal that failed its threshold on the evidence must not be lifted over
+    it by a market-structure multiplier. So the factor is bounded on both
+    sides and its ceiling is exactly 1.0: negative gamma is recorded in the
+    reasons and priced at neutral, because a bonus for it would be an invented
+    edge and there are no resolved trades to measure one from.
+    """
+    from tbot.compute.decision import GAMMA_DAMPED_FACTOR, _gamma_factor
+
+    for regime in ("positive", "negative", "unknown"):
+        for net in (411_134_041.0, -411_134_041.0):
+            f, why = _gamma_factor(_gamma(regime, net_gex=net))
+            assert GAMMA_DAMPED_FACTOR <= f <= 1.0, f"{regime}/{net} broke the bound"
+            assert why
+    assert _gamma_factor(None)[0] <= 1.0
+
+
+def test_a_contradicted_gamma_read_is_recorded_and_not_priced():
+    """The two measures of the regime can disagree, and then neither is used.
+
+    The flip level and the net GEX sign are independent. Measured 2026-09-04:
+    spot sat 0.7% above the flip while net GEX was -$101.8M. `RegimeRead`
+    already refuses to resolve that by preference; the factor must not resolve
+    it either, so it charges nothing and says the two disagree.
+    """
+    from tbot.compute.decision import _gamma_factor
+
+    contradicted = _gamma("positive", net_gex=-101_800_000.0)
+    assert not contradicted.is_certain
+    f, why = _gamma_factor(contradicted)
+    assert f == 1.0, "a contradiction was resolved by preference"
+    assert "disagree" in why
+
+    f, why = _gamma_factor(_gamma("unknown"))
+    assert f == 1.0
+    assert "undetermined" in why
+
+
+def test_an_absent_gamma_read_is_stated_rather_than_silently_neutral():
+    """Unknown is not zero, and it is not silence either.
+
+    A caller that does not supply the read gets 1.0 -- an unobserved volatility
+    regime is not evidence against a trade -- but the absence is written into
+    the reasons, so a live signal reading "no gamma regime read supplied" is
+    the visible symptom of the wiring having gone again.
+    """
+    from tbot.compute.decision import score_contract
+
+    s = score_contract(_row(), _quiet_news(), regime=_hot_chart(88.0),
+                       data=_Data(), chart_cap=1.0)
+    assert s.gamma_factor == 1.0
+    assert any("no gamma regime read" in r for r in s.reasons)
+
+
+def test_rank_contracts_carries_the_gamma_read_down_to_every_contract():
+    """The proposer ranks; a parameter that stops at `rank_contracts` leaves
+    the read as unwired as it was before."""
+    from tbot.compute.decision import rank_contracts
+
+    signals = rank_contracts([_row()], _quiet_news(), regime=_hot_chart(88.0),
+                             data=_Data(), chart_cap=1.0, show_threshold=0.0,
+                             gamma=_gamma("positive"))
+    assert signals and signals[0].gamma_factor == 0.90
+
+
+def test_the_live_book_is_in_a_certain_positive_gamma_regime(snapshot):
+    """Not a hypothetical: both books measured are the case that now bites.
+
+    The 2026-09-03 fixture: spot $372.81, flip $343.78 [$342.08-$343.78], net
+    GEX +$724.4M -- 7.8% above the flip with both measures agreeing. The live
+    bot on 2026-09-09: spot $368.23, flip $350.62, net GEX +$411.1M. On a book
+    like either of these the factor is charged rather than skipped, which is
+    why the wiring is worth having at all.
+    """
+    import datetime as dt
+
+    from tbot.compute.decision import _gamma_factor
+    from tbot.compute.gex import GammaRegime, read_gamma_regime
+
+    read = read_gamma_regime(snapshot, dt.date(2026, 9, 3))
+    assert read.regime is GammaRegime.POSITIVE
+    assert read.is_certain
+    f, why = _gamma_factor(read)
+    assert f == 0.90
+    assert "dampen" in why
