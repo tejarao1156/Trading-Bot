@@ -37,11 +37,11 @@ quadratic in a run measured in thousands of rows.
 2026-09-08, spot $356.55 against 21-day realised volatility of 48.8%, which puts
 a one-sigma hourly move at $4.30:
 
-| Book | Tenor | Cap | Candidates | Median cost | Decay over its hold | Target needs |
-|---|---|---|---|---|---|---|
-| A short | 1-7d | $400 | 38 | $166 | 6.3% | 0.87 sigma |
-| C middle | 8-21d | $700 | 45 | $310 | 4.4% | 0.79 sigma |
-| B long | 22-45d | $1,000 | 55 | $418 | 3.7% | 0.66 sigma |
+| Book | Tenor | Cap | Candidates | Median cost | Hold | Decay over it | Target needs |
+|---|---|---|---|---|---|---|---|
+| A short | 1-7d | $400 | 38 | $166 | 2.0h | 6.3% | 0.87 sigma |
+| C middle | 8-21d | $700 | 45 | $310 | 3.5h | 4.4% | 0.79 sigma |
+| B long | 22-45d | $1,000 | 55 | $418 | 4.0h | 2.5% | 0.77 sigma |
 
 Book A is the control: it is the live bot's economics, a two-hour hold against a
 symmetric 50% target and stop. The other two exist because of the row that made
@@ -55,8 +55,11 @@ The targets are not chosen to be equal; they are chosen so the *difficulty* is
 comparable. A +50% target on a 25-day contract needs 2.04 sigma inside two
 hours, against 0.87 on a 2-day one — the same rule meaning two completely
 different bets. Lengthening the hold and lowering the target brings all three to
-between 0.66 and 0.87 sigma, so what the leaderboard compares is which tenor
-delivers a reachable target, not which book was set an impossible one. Both
+between 0.77 and 0.87 sigma, so what the leaderboard compares is which tenor
+delivers a reachable target, not which book was set an impossible one. The hold
+is bounded from the other side too: it has to be short enough that the clock
+can fire before the bell, which is what put book B at four hours rather than
+six. Both
 targets stay symmetric with their stops, so break-even stays a fair coin at 50%
 rather than drifting to the 64-87% the earlier asymmetric geometry required.
 
@@ -470,12 +473,13 @@ BOOKS: tuple[BookSpec, ...] = (
         dte_min=22,
         dte_max=45,
         max_cost_per_contract=1_000.0,
-        max_hold_hours=6.0,
+        max_hold_hours=4.0,
         target_fraction=0.25,
         dte_aware=True,
-        hypothesis=("at a fifth of the decay rate a directional view has all day "
-                    "to be right, and a 25% target is the largest one that stays "
-                    "inside a single session's movement"),
+        hypothesis=("at a fifth of the decay rate a directional view can be "
+                    "given most of a session to be right, and a 25% target is "
+                    "the largest one that stays inside a single session's "
+                    "movement"),
     ),
     # ---------------------------------------------------------------------
     # The strategy books. Every one of these runs the *middle* economics --
@@ -587,11 +591,18 @@ BOOKS: tuple[BookSpec, ...] = (
 )
 """The roster. Book A is the control; B and C vary tenor, hold and target together.
 
-Book B's six-hour clock is longer than the session remaining at most opens, so
-`SESSION_END` rather than `TIME` is usually what closes it. That is the intended
-reading of "hold all day": nothing in this universe is carried overnight, and the
-clock exists to bound a position opened at the bell, not to invent a way around
-the flatten.
+Every hold has to be shorter than the session usually left when the book opens,
+or it is not a holding rule. The session runs 09:30 to 16:00 Eastern and the
+books flatten twenty minutes before the close, so a position may be opened
+across 370 minutes; a hold of ``h`` hours can only fire from the first
+``370 - 60h`` of them. Book B's clock was six hours, which fits from eleven of
+those minutes -- 2.97%, measured through the shared exit rules. `SESSION_END`
+closed it on every other entry, so the parameter separating it from the middle
+book did nothing, and the leaderboard was comparing two tenors rather than two
+holds.
+
+At four hours it reaches 35% of entries and still holds longer than either
+other book, which is the ordering the tenors argue for.
 """
 
 _MIN_DTE_FLOOR = 1

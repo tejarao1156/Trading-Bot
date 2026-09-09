@@ -262,10 +262,9 @@ def test_the_exit_engine_is_shared_and_the_thresholds_are_the_books(lab, view):
     holders = [b for b in lab.books if b.portfolio.open_positions]
     assert holders, "no book opened anything, so the exit path is untested"
 
-    # 15:45 ET, inside the twenty-minute flatten. Book B's six-hour clock would
-    # not fire until after the bell, so SESSION_END is what closes it — which is
-    # the intended reading of "hold all day" rather than a way around the
-    # flatten.
+    # 15:45 ET, inside the twenty-minute flatten. Book B's four-hour clock has
+    # run out by then and the flatten would close it regardless; nothing in this
+    # universe is carried overnight, whichever rule gets there first.
     later = NOW + dt.timedelta(hours=5, minutes=15)
     lab.run_cycle(view, now=later)
     for book in holders:
@@ -276,7 +275,7 @@ def test_the_exit_engine_is_shared_and_the_thresholds_are_the_books(lab, view):
 
 def test_a_book_holds_longer_when_its_own_rules_say_so(lab, view):
     """The whole point of a per-book `ExitRules`: at 2.5 trading hours the
-    control's two-hour clock has run out and the longer book's six-hour one has
+    control's two-hour clock has run out and the longer book's four-hour one has
     not."""
     lab.run_cycle(view, now=NOW)
     short, long = lab.book("A_short"), lab.book("B_long")
@@ -284,7 +283,7 @@ def test_a_book_holds_longer_when_its_own_rules_say_so(lab, view):
         pytest.skip("both books need a position for the comparison to mean anything")
     lab.run_cycle(view, now=NOW + dt.timedelta(hours=2, minutes=30))
     assert short.trades, "the two-hour clock did not fire"
-    assert not long.trades, "the six-hour clock fired early"
+    assert not long.trades, "the four-hour clock fired early"
 
 
 # ------------------------------------------------------------ the journal
@@ -1065,6 +1064,50 @@ def test_one_malformed_journal_row_does_not_stop_the_lab_starting(tmp_path, view
 
     # And a second replay is a no-op, because every fill key has been seen.
     assert revived.replay() == 0
+
+
+def _share_of_entries_the_clock_can_reach(spec) -> float:
+    """How often a book's hard clock can fire before the bell flattens it.
+
+    Every minute of a full session at which the book is allowed to open, against
+    the minutes from which a full hold still fits before the session-end
+    flatten. Both sides use the shared exit rules rather than arithmetic of
+    their own.
+    """
+    from tbot.market_calendar import session_for
+    from tbot.risk.exits import too_late_to_open, trading_hours_between
+
+    session = session_for(dt.date(2026, 9, 8))
+    rules = spec.exit_rules()
+    flatten = session.close - dt.timedelta(minutes=rules.close_before_end_min)
+    minutes = int((session.close - session.open).total_seconds() // 60)
+    entries = [session.open + dt.timedelta(minutes=i) for i in range(minutes)]
+    entries = [m for m in entries if not too_late_to_open(m, rules)]
+    fires = [m for m in entries
+             if trading_hours_between(m, flatten) >= spec.max_hold_hours]
+    return len(fires) / len(entries)
+
+
+def test_a_hold_longer_than_the_session_is_a_clock_that_never_fires():
+    """B_long's six-hour clock could fire for 3% of the minutes it can open in.
+
+    The regular session runs 09:30 to 16:00 Eastern and the books flatten twenty
+    minutes before the close, so a position can be opened across 370 minutes and
+    a six-hour hold only fits from the first eleven of them. Measured through
+    the shared exit rules: 2.97% of entries. For every other entry SESSION_END
+    closed the book, so the parameter that was supposed to separate this book
+    from the middle one was decoration -- the two differed by their tenor, cap
+    and target and by nothing about how long they held.
+
+    A component that is built and never called is not a feature, and a clock
+    that fires on one entry in thirty-four is not a holding rule.
+    """
+    for spec in BOOKS:
+        share = _share_of_entries_the_clock_can_reach(spec)
+        assert share >= 0.30, (
+            f"{spec.book_id}: a {spec.max_hold_hours:.1f}h hold can fire on "
+            f"{share:.1%} of the minutes the book may open in; the bell closes "
+            f"the rest, so the hold is not what is being tested")
 
 
 def test_the_registered_specification_describes_the_book_it_names():
