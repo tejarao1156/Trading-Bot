@@ -18,18 +18,63 @@ logs out.
 
 from __future__ import annotations
 
+import logging
 import os
 import subprocess
 import sys
 from pathlib import Path
 
-__all__ = ["LABEL", "install", "plist_path", "render_plist", "status", "uninstall"]
+log = logging.getLogger(__name__)
+
+__all__ = ["LABEL", "ServiceUnsupported", "install", "plist_path",
+           "render_plist", "status", "uninstall"]
 
 LABEL = "ai.wybe.tbot"
+
+PLIST_MODE = 0o600
+"""The job definition holds credentials, so only its owner may read it.
+
+launchd reads no shell profile, so `--install-service` copies every TBOT_,
+ALPACA_, OPENROUTER_ and SUPABASE_ variable into ``EnvironmentVariables`` --
+the Alpaca secret, the OpenRouter key and the Supabase password among them.
+``Path.write_text`` creates at 0644, so those sat readable by every account on
+the machine. `config_table.NEVER_SHARED` already states the rule for the same
+secrets: "they belong in .env at mode 600, never in a table that anyone with
+read access can select from."
+"""
+
+
+class ServiceUnsupported(RuntimeError):
+    """Auto-start was asked for on a machine that has no launchd.
+
+    Raised in place of the ``FileNotFoundError: 'launchctl'`` that came out of
+    ``subprocess.run`` on Linux, which named a missing binary rather than the
+    decision the operator has to make.
+    """
+
+
+def _has_launchd() -> bool:
+    return sys.platform == "darwin"
 
 
 def plist_path() -> Path:
     return Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist"
+
+
+def _launchctl(*args: str) -> bool:
+    """Run one launchctl command. Reports failure, never raises.
+
+    A macOS that is stripped or sandboxed can lack the binary while still having
+    ``~/Library/LaunchAgents``, and the plist is the durable half of an install:
+    an operator can load it by hand, but only if it was written.
+    """
+    try:
+        subprocess.run(["launchctl", *args], capture_output=True, check=False)
+        return True
+    except FileNotFoundError:
+        log.warning("launchctl is not on this machine; the job definition was "
+                    "written but not loaded")
+        return False
 
 
 def render_plist(*, executable: str, working_dir: str, port: int = 8000,
@@ -91,17 +136,32 @@ def _env_entries(env: dict | None) -> str:
 
 def install(*, port: int = 8000, executable: str | None = None,
             working_dir: str | None = None, env: dict | None = None) -> Path:
-    """Write the job and load it. Idempotent: a reinstall replaces the old one."""
+    """Write the job and load it. Idempotent: a reinstall replaces the old one.
+
+    Nothing is written where it could never be loaded: on a machine with no
+    launchd this refuses before creating a ``~/Library/LaunchAgents`` that means
+    nothing there.
+    """
+    if not _has_launchd():
+        raise ServiceUnsupported(
+            f"auto-start here is launchd, which is macOS only; this is "
+            f"{sys.platform}. Run the bot under systemd or another process "
+            f"supervisor instead.")
     exe = executable or str(Path(sys.argv[0]).resolve())
     cwd = working_dir or str(Path.cwd())
     path = plist_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(render_plist(executable=exe, working_dir=cwd, port=port,
-                                 env=env))
-    subprocess.run(["launchctl", "unload", str(path)],
-                   capture_output=True, check=False)
-    subprocess.run(["launchctl", "load", "-w", str(path)],
-                   capture_output=True, check=False)
+    body = render_plist(executable=exe, working_dir=cwd, port=port, env=env)
+    # Created 0600 rather than written and then chmod'd: between the two there
+    # is a moment when the secrets are on disk and world-readable, and a
+    # reinstall over a plist an earlier version left at 0644 keeps the old mode
+    # unless it is set explicitly.
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, PLIST_MODE)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(body)
+    os.chmod(path, PLIST_MODE)
+    _launchctl("unload", str(path))
+    _launchctl("load", "-w", str(path))
     return path
 
 
@@ -109,19 +169,29 @@ def uninstall() -> bool:
     path = plist_path()
     if not path.exists():
         return False
-    subprocess.run(["launchctl", "unload", "-w", str(path)],
-                   capture_output=True, check=False)
+    _launchctl("unload", "-w", str(path))
     path.unlink()
     return True
 
 
 def status() -> dict:
-    """Whether launchd currently holds the job, and its last exit code."""
+    """Whether launchd currently holds the job, and its last exit code.
+
+    Read-only, and called by ``--service-status``, so it reports what it cannot
+    know rather than raising it.
+    """
+    if not _has_launchd():
+        return {"installed": False, "loaded": False, "supported": False,
+                "reason": f"launchd is macOS only; this is {sys.platform}"}
     path = plist_path()
     if not path.exists():
         return {"installed": False, "loaded": False}
-    out = subprocess.run(["launchctl", "list"], capture_output=True,
-                         text=True, check=False).stdout
+    try:
+        out = subprocess.run(["launchctl", "list"], capture_output=True,
+                             text=True, check=False).stdout
+    except FileNotFoundError:
+        return {"installed": True, "loaded": False, "plist": str(path),
+                "reason": "launchctl is not on this machine"}
     row = next((ln for ln in out.splitlines() if LABEL in ln), None)
     if row is None:
         return {"installed": True, "loaded": False, "plist": str(path)}
