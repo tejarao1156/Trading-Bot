@@ -22,9 +22,9 @@ def loop(**kw):
 
 
 def record(lp, did="d1", *, conf=0.85, price=1.20, spot=356.0, level="L4",
-           cls="recall", at=NOW, **kw):
+           cls="recall", at=NOW, sources=("cnbc", "sec_edgar"), **kw):
     return lp.record(decision_id=did, now=at, occ_symbol=SYM, direction="down",
-                     confidence=conf, event_class=cls, sources=("cnbc", "sec_edgar"),
+                     confidence=conf, event_class=cls, sources=sources,
                      level=level, entry_price=price, spot=spot, **kw)
 
 
@@ -633,6 +633,53 @@ def test_a_recorded_belief_is_on_disk_before_anything_settles(tmp_path):
         "the belief did not survive the restart that interrupted its window"
     assert "d1" in revived._entry, \
         "the entry conditions went with it, so it can never be graded"
+
+
+def test_the_weight_learned_before_a_restart_is_back_in_force_after_it(tmp_path):
+    """EC: `Calibration.load` had no caller anywhere in src.
+
+    The calibration was written to disk on every cycle that resolved a lesson
+    and never read back, and nothing put the learned weights into the scorer at
+    startup: `_learn` installs them only inside `if lessons:`, and in an
+    ordinary session nothing resolves for the length of the holding window. So
+    every restart dropped the whole calibration and scored news on its priors
+    until some later cycle happened to settle a trade. This bot restarted six
+    times in four days.
+
+    Verified against the live machine: ~/.trading-bot/calibration.json holds a
+    calibration written at 15:46 on 2026-09-08, and grep finds no
+    `Calibration.load` anywhere in the source tree. Learning that cannot cross
+    a restart is not learning.
+    """
+    from tbot.data.news import (
+        SOURCE_RELIABILITY,
+        learned_reliability,
+        set_learned_reliability,
+    )
+
+    path = tmp_path / "lessons.json"
+    lp = loop(path=path)
+    for i in range(30):
+        record(lp, f"d{i}", price=1.20, sources=("electrek",))
+    lp.settle(NOW + dt.timedelta(minutes=61), marks={SYM: 0.40}, spot=362.0)
+    cal = lp.recalibrate(NOW + dt.timedelta(minutes=61), band_floors={},
+                         source_weights=dict(SOURCE_RELIABILITY),
+                         class_direction={})
+    learned = cal.source_weights["electrek"]
+    assert learned < SOURCE_RELIABILITY["electrek"], "thirty losers lower it"
+    assert lp.save()
+
+    set_learned_reliability(None)          # what a replacement process starts on
+    try:
+        revived = loop(path=path)
+        revived.load()
+        assert revived.calibration is not None, \
+            "the calibration did not survive the restart"
+        assert revived.calibration.source_weights["electrek"] == learned
+        assert learned_reliability("electrek") == learned, \
+            "the learned weight reached disk but never got back into the scorer"
+    finally:
+        set_learned_reliability(None)
 
 
 def test_a_malformed_lessons_row_does_not_stop_the_bot_starting(tmp_path):

@@ -381,6 +381,13 @@ class LearningLoop:
                     for did, e in self._entry.items()
                 },
                 "attributed": self._attributed,
+                # The calibration travels with the lessons it was derived from,
+                # so the two can never disagree about what the evidence said.
+                # `Calibration.save` writes a second copy beside this one and
+                # `Calibration.load` had no caller anywhere in the source tree,
+                # which is why nothing learned survived a restart.
+                "calibration": (self.calibration.as_dict()
+                                if self.calibration is not None else None),
             }
             body = json.dumps(payload, indent=2)
             self._keep_previous()
@@ -487,7 +494,47 @@ class LearningLoop:
             self._entry[did] = {**row,
                                 "at": dt.datetime.fromisoformat(row["at"])}
         self._attributed.update(payload.get("attributed", {}))
+        self._restore_calibration(payload.get("calibration"))
         return len(self.reflections.resolved)
+
+    def _restore_calibration(self, raw: dict | None) -> None:
+        """Put what was learned back into force, not merely back into memory.
+
+        `Calibration.load` had no caller anywhere in the source tree: the
+        learned weights were written to disk every cycle that resolved a lesson
+        and read back never. The only code that installs them, `_learn`, runs
+        that step inside `if lessons:`, and in an ordinary session nothing
+        resolves for the length of the holding window -- so a replacement
+        process scored news on its frozen priors until some later cycle happened
+        to settle a trade. This bot restarted six times in four days, which
+        means learning could never accumulate at all. That is the difference
+        between a mirror and a loop, and it is on the reinstalling side of it.
+
+        Wrapped, because `load` runs inside `build()`: a raise here dies before
+        the process is up, which is a crash-loop under KeepAlive. Starting on
+        the priors is a degraded mode; not starting is an outage.
+        """
+        if not raw:
+            return
+        try:
+            cal = Calibration.from_dict(raw)
+        except Exception as exc:
+            log.warning("stored calibration unreadable (%s); starting from the "
+                        "priors", type(exc).__name__)
+            return
+        self.calibration = cal
+        try:
+            # Imported here rather than at module scope for the same reason
+            # `_learn` does it: the learning package must stay loadable by the
+            # backtester without dragging in the live news stack.
+            from tbot.data.news import set_learned_reliability
+            changed = set_learned_reliability(cal.source_weights)
+        except Exception as exc:
+            log.warning("could not reinstall learned weights: %s", exc)
+            return
+        if changed:
+            log.info("restored %d learned source weight(s) from the last run",
+                     changed)
 
     @staticmethod
     def _read(path: Path) -> dict | None:

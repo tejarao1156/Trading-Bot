@@ -197,6 +197,33 @@ def test_learning_survives_a_restart(tmp_path):
     assert len(loaded.adjustments) == len(cal.adjustments)
 
 
+def test_the_per_path_record_is_not_thrown_away_by_the_save(tmp_path):
+    """EC: `path_performance` was computed every cycle and never persisted.
+
+    It is the record that pays for allowing two evidence routes to reach the
+    action threshold -- two chances at one bar roughly doubles the
+    false-positive rate, and the only honest answer is to grade the routes
+    separately so a route that does not work can be stopped. Computing it and
+    dropping it means it can never be compared with the previous cycle and a
+    restart loses it outright, which is the same as never having graded them.
+    """
+    rows = [
+        Reflection(decision_id=f"c{i}", resolved_at=NOW, direction="up",
+                   event_class="STRUCTURAL", sources=("cboe",),
+                   outcome=Outcome(realised_pnl=-40.0, friction=8.0, fees=0.5,
+                                   holding_s=3600.0, benchmark_move=-0.01),
+                   lesson="", carried_by="chart")
+        for i in range(31)
+    ]
+    cal = run(rows)
+    assert cal.path_performance["chart"]["n"] == 31
+
+    path = tmp_path / "calibration.json"
+    cal.save(path)
+    loaded = Calibration.load(path)
+    assert loaded.path_performance == cal.path_performance
+
+
 def test_a_missing_file_loads_as_empty(tmp_path):
     assert not Calibration.load(tmp_path / "nope.json").is_learning
 
