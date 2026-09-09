@@ -36,7 +36,7 @@ from tbot.ops.health import CapabilityLadder, Level
 from tbot.risk.exits import ExitRules, exit_limit, should_exit, too_late_to_open
 from tbot.risk.order import AccountState, Leg, OrderIntent, Side
 from tbot.risk.portfolio import Portfolio
-from tbot.risk.rules import RiskDecision, RuleContext, evaluate
+from tbot.risk.rules import RiskDecision, RuleContext, Verdict, evaluate
 
 log = logging.getLogger(__name__)
 
@@ -109,6 +109,23 @@ class Engine:
     propose: Callable[[ChainSnapshot, list[NewsCluster], CycleResult], list[OrderIntent]]
     marks: Callable[[], dict[str, float]] = dict
     deadline_s: float = 30.0
+    ingest_deadline_s: float = 15.0
+    """How long ingest may have before the rest of it is skipped.
+
+    The EC-92 deadline guarded order submission and nothing before it, so
+    ingest ran unbudgeted and one slow feed could spend the whole 60-second
+    cadence before a single gate had been evaluated. This repository has paid
+    for that once already: a ``Crawl-delay: 600`` honoured with ``time.sleep``
+    put 8 of 22 live cycles at 601 seconds against a 60-second budget, and
+    because a failing stage is recorded rather than raised, nothing looked
+    wrong.
+
+    Fifteen seconds is a quarter of the cadence, which leaves the deadline its
+    full 30 for the gates and the submit. A stage that has already blown the
+    budget cannot be cancelled from here -- the call is in someone else's
+    socket -- but the work *after* it can be skipped, which is the difference
+    between one slow source costing a cycle and costing the whole tick.
+    """
     dry_run: bool = True
     cycles: int = 0
     reconciled: bool = False
@@ -149,19 +166,43 @@ class Engine:
             self._attempts.clear()
             self._attempts_day = today
 
-        # 1. Ingest. Always runs, even outside the session, so learning and the
-        #    event study keep receiving data on a closed day.
-        news: list[NewsItem] = []
-        try:
-            news = self.fetch_news(now)
-        except Exception as exc:
-            result.errors.append(f"news: {type(exc).__name__}: {exc}")
-
+        # 1. Ingest, on a budget. Always runs, even outside the session, so
+        #    learning and the event study keep receiving data on a closed day.
+        #
+        #    The chain goes first because every price in the system comes from
+        #    it -- the limit, the greeks, the marks and every exit -- while news
+        #    only modulates a thesis. So when the ingest budget is gone it is
+        #    the news poll that is dropped, not the book. The order used to be
+        #    the other way round, and with nothing timing either of them a slow
+        #    feed could take the whole cadence before a gate had been evaluated.
         snapshot: ChainSnapshot | None = None
         try:
             snapshot = self.fetch_chain(now)
         except Exception as exc:
             result.errors.append(f"chain: {type(exc).__name__}: {exc}")
+
+        news: list[NewsItem] = []
+        spent = time.monotonic() - started
+        if spent > self.ingest_deadline_s:
+            # Skipped, not failed, and said out loud. The news layer replays
+            # what each feed last returned, so one skipped poll costs a cycle
+            # of freshness rather than the whole news world -- and a cycle with
+            # no news simply has no news thesis, which is the conservative
+            # direction.
+            result.errors.append(
+                f"ingest over budget: the chain took {spent:.1f}s against a "
+                f"{self.ingest_deadline_s:.0f}s ingest budget, so news was not "
+                f"polled this cycle")
+        else:
+            try:
+                news = self.fetch_news(now)
+            except Exception as exc:
+                result.errors.append(f"news: {type(exc).__name__}: {exc}")
+            spent = time.monotonic() - started
+            if spent > self.ingest_deadline_s:
+                result.errors.append(
+                    f"ingest over budget: {spent:.1f}s against "
+                    f"{self.ingest_deadline_s:.0f}s")
 
         result.news_items = len(news)
         result.chain_contracts = len(snapshot.quotes) if snapshot else 0
@@ -255,9 +296,17 @@ class Engine:
             intents = []
         result.candidates = len(intents)
 
-        for intent in intents:
+        for n, intent in enumerate(intents):
             if time.monotonic() - started > self.deadline_s:
-                result.truncated = True
+                # Every intent the deadline stopped us reaching leaves a
+                # rejection behind. It used to leave one boolean and nothing
+                # else: the refusal log -- which on a session with no fills is
+                # the entire dataset -- showed three candidates and one
+                # decision, with nothing saying what became of the other two.
+                # "Nothing qualified" and "we ran out of time" are different
+                # facts and looked identical, and only one of them is a reason
+                # to raise the deadline.
+                self._record_truncation(result, intents[n:], started)
                 break
             # Recomputed for every candidate, not once per tick. Cash, buying
             # power and the day's friction all move as orders fill, so a single
@@ -296,6 +345,33 @@ class Engine:
 
         result.elapsed_s = time.monotonic() - started
         return result
+
+    # ------------------------------------------------------------ truncation
+    def _record_truncation(self, result: CycleResult,
+                           dropped: list[OrderIntent], started: float) -> None:
+        """Say which candidates the deadline cost, one rejection each.
+
+        ``TRUNCATED`` is a synthetic rule code rather than a real rule, the
+        same shape ``NO_CANDIDATE`` already uses in ``app._record_refusals``,
+        which writes one row per failing verdict. Counting them is how an
+        operator learns whether the 30-second deadline is generous or whether
+        the tail of the ranking is never being examined at all -- and the
+        ranking is ordered by cheapest friction, so what a truncation drops is
+        systematically the most expensive candidates, not a random sample.
+        """
+        result.truncated = True
+        elapsed = time.monotonic() - started
+        for intent in dropped:
+            legs = "+".join(leg.quote.occ_symbol for leg in intent.legs)
+            result.decisions.append(RiskDecision(
+                allowed=False,
+                verdicts=[Verdict.fail(
+                    "TRUNCATED",
+                    f"{legs} never evaluated: {elapsed:.1f}s past the "
+                    f"{self.deadline_s:.0f}s cycle deadline")],
+            ))
+        log.warning("cycle truncated at %.1fs; %d candidate(s) never evaluated",
+                    elapsed, len(dropped))
 
     # ------------------------------------------------------------------ exits
     def _run_exits(self, now: dt.datetime, marks: dict[str, float],

@@ -550,3 +550,68 @@ def test_one_unmanageable_position_does_not_abort_the_whole_exit_stage(
     held = {p.occ_symbol for p in pf.open_positions}
     assert "TSLA260918C00380000" in held or closed, (
         "the good position was never even evaluated because the bad one raised")
+
+
+# --------------------------------------------------------- the cycle's budget
+def test_a_slow_ingest_stage_consumes_the_whole_cycle(ladder, snapshot):
+    """EC-92's deadline guarded order submission and nothing before it.
+
+    Ingest ran unbudgeted, so one slow feed could spend the whole 60-second
+    cadence before a single gate had been evaluated. This repository has
+    already paid for it once: a `Crawl-delay: 600` honoured with `time.sleep`
+    put 8 of 22 live cycles at 601 seconds against a 60-second budget, and
+    because a failing stage is recorded rather than raised, nothing looked
+    wrong.
+
+    The chain is fetched first because every price comes from it; news only
+    modulates. When the ingest budget is already gone the news poll is skipped
+    and said so, rather than the cycle running on into the next tick.
+    """
+    import time as _time
+
+    polled: list[dt.datetime] = []
+
+    def slow_chain(now):
+        _time.sleep(0.20)
+        return snapshot
+
+    eng = make_engine(ladder, snapshot, fetch_chain=slow_chain,
+                      fetch_news=lambda now: polled.append(now) or [],
+                      ingest_deadline_s=0.05)
+    r = eng.tick(OPEN)
+
+    assert r.chain_contracts, "the chain trading is priced from still arrived"
+    assert not polled, ("news was polled after the ingest budget was already "
+                        "spent, so the cycle ran on into the next tick")
+    assert any("ingest" in e for e in r.errors), \
+        "an overrun that nothing records is an overrun nobody can see"
+
+
+def test_a_truncated_cycle_silently_drops_what_it_never_reached(ladder, snapshot):
+    """`truncated` was a single flag and the unreached intents vanished.
+
+    A cycle that ran out of time recorded one boolean, no decision and no
+    rejection, so the refusal log -- the entire dataset of a dry run -- showed
+    a candidate count of three and no decision at all, with nothing saying what
+    happened to the rest. "Nothing qualified" and "we ran out of time" are
+    different facts and looked identical.
+    """
+    from tests.test_risk_rules import quote as _quote
+
+    def three(snap, clusters, result):
+        return [
+            OrderIntent(legs=[Leg(quote=_quote(bid=1.38, ask=1.42, last=1.40),
+                                  side=Side.BUY)],
+                        quantity=1, limit_price=1.42, submitted_at=OPEN,
+                        profit_target=100.0, quote_age_s=60.0,
+                        underlying_age_s=5.0)
+            for _ in range(3)
+        ]
+
+    r = make_engine(ladder, snapshot, propose=three, deadline_s=0.0).tick(OPEN)
+
+    assert r.truncated
+    assert r.candidates == 3
+    assert r.rejections.count("TRUNCATED") == 3, (
+        "every intent the deadline stopped the cycle reaching must leave a "
+        "rejection behind; app._record_refusals writes one row per failure")
