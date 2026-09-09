@@ -340,3 +340,168 @@ def test_the_re_weight_can_withdraw_an_action_but_never_create_one():
     out = apply_volatility([held], {expiry: _Cheap()}, act_threshold=0.55)
     assert out[0].confidence > 0.55
     assert out[0].action == "hold"
+
+
+# ------------------------------ the chart is one instrument, not two paths
+def _hot_chart(rsi=82.0):
+    from tbot.compute.regime import Extension, Momentum, Regime
+    return Regime(momentum=Momentum.RISING, extension=Extension.OVERBOUGHT,
+                  rsi=rsi, macd_line=0.5, macd_signal=0.3, macd_histogram=0.2,
+                  bars_used=300)
+
+
+def _cheap_front():
+    import datetime as dt
+
+    from tbot.compute.volatility import VolReading
+    return {dt.date(2026, 9, 11): VolReading(
+        expiry=dt.date(2026, 9, 11), dte=3, implied=0.30, realised=0.50,
+        contracts=40)}
+
+
+def test_a_structural_reading_was_scored_as_news_and_the_chart_counted_twice():
+    """The structural thesis takes its direction from the chart, then the chart
+    was appended beside it as an *independent* corroborating path.
+
+    Measured through `structural_reading` at RSI 82 on a cheap front expiry: the
+    reading is 0.80 and `chart_path` is 0.776, and the noisy-OR combination
+    returned 0.955 -- one instrument read twice and treated as two witnesses.
+    The trade was then recorded as ``carried_by="news+chart"`` on a cycle where
+    no news cleared the 40% floor at all, so the learning loop was crediting the
+    news path for trades news had no part in.
+    """
+    from tbot.compute.decision import score_contract
+    from tbot.compute.marketview import structural_reading
+
+    chart = _hot_chart()
+    reading = structural_reading(_cheap_front(), chart, _Data())
+    assert reading is not None
+    s = score_contract(_row(), reading, regime=chart, data=_Data(), chart_cap=1.0)
+    assert "news" not in s.carried_by, (
+        "a structural trade recorded as news when news carried nothing")
+    assert s.conviction_factor <= round(reading.confidence, 4) + 1e-9, (
+        "the chart supplied the direction and then corroborated itself")
+
+
+def test_a_conflicting_chart_was_priced_once_in_the_conviction_and_again_as_a_factor():
+    """One observation, two deductions.
+
+    Measured: news at 0.90 against a directional chart at RSI 18. `combine_paths`
+    discounted the news path to 0.63 for the conflict, and `regime.factor` then
+    multiplied by 0.88 again for "momentum is falling, against a up view" --
+    0.616 of the news score charged for a single disagreement, because the
+    guard on `regime.factor` tested the carrying path's *name* and a conflicted
+    conviction is still carried by news.
+    """
+    from tbot.compute.confidence import Action, ConfidenceReading
+    from tbot.compute.decision import score_contract
+    from tbot.compute.regime import Extension, Momentum, Regime
+
+    news = ConfidenceReading(
+        confidence=0.90, band="strong", action=Action.NORMAL, direction="up",
+        timing="unscheduled", size_multiplier=1.0, meaning="", reasons=[],
+        blockers=[], data=None, suggestion=None)
+    against = Regime(momentum=Momentum.FALLING, extension=Extension.OVERSOLD,
+                     rsi=18, macd_line=-0.5, macd_signal=-0.3,
+                     macd_histogram=-0.2, bars_used=300)
+    s = score_contract(_row(), news, regime=against, data=_Data(), chart_cap=1.0)
+
+    assert s.agreement == "conflicted"
+    assert s.conviction_factor == pytest.approx(0.63), "the conflict is priced here"
+    assert s.regime_factor == 1.0, "and it was priced a second time"
+
+
+def test_the_capability_ceiling_stopped_at_the_news_path():
+    """The ladder's ceiling is its statement that the system is unfit to be
+    confident, and it bound one of the three paths that can open a position.
+
+    It was applied inside `score_cluster`, which scores news. On an L3_REDUCED
+    cycle -- ceiling 0.75 -- the chart path was uncapped and still reached 0.884
+    at RSI 88, which clears the 0.75 act threshold on its own.
+    """
+    from tbot.compute.decision import score_contract
+    from tbot.compute.marketview import chart_only_reading
+
+    chart = _hot_chart(88.0)
+    reading = chart_only_reading(chart, _Data(), ceiling=0.75)
+    assert reading is not None
+    s = score_contract(_row(), reading, regime=chart, data=_Data(), chart_cap=1.0)
+    assert s.conviction_factor <= 0.75, (
+        "a degraded cycle reached a conviction the ladder had ruled out")
+    assert s.action == "hold"
+
+
+def test_the_structural_reading_ignored_the_ceiling_it_was_built_under(snapshot):
+    """`build_view` took `confidence_ceiling` and spent it on `score_cluster`.
+
+    Measured through `build_view` with `confidence_ceiling=0.60`: the structural
+    reading came back at 0.80, above the ceiling and inside the ACT band, on a
+    cycle the ladder had declared degraded.
+    """
+    import datetime as dt
+
+    from tbot.compute.marketview import build_view
+
+    closes = [300.0]
+    for i in range(29):
+        closes.append(closes[-1] * (1.06 if i % 2 else 1 / 1.06))
+    view = build_view(snapshot, [], now=dt.datetime(2026, 9, 3, 14, 0, tzinfo=dt.UTC),
+                      chart=_hot_chart(), sources_agreeing=2,
+                      daily_closes=closes, confidence_ceiling=0.60)
+
+    assert view.carried_by == "structure"
+    assert view.reading.confidence <= 0.60
+    assert view.reading.ceiling == 0.60, "and it travels on to the scoring"
+
+
+# ------------------------------- blockers must reach every path, not just news
+def test_a_scheduled_event_under_the_lean_floor_was_never_blocked():
+    """The blocker was raised only when the band's own action was already SMALL
+    or NORMAL, so it existed from 0.60 up and nowhere below.
+
+    A scheduled cluster at 0.45 is above the 0.40 news floor `build_view`
+    applies, so it is selected, and it produced a reading whose `blockers` list
+    was empty. `score_contract` copies that list, the chart then carried the
+    conviction over the threshold, and the bot bought into a foreseeable event
+    -- the exact thing the blocker exists to prevent.
+    """
+    from tbot.compute.confidence import explain
+    from tbot.compute.decision import score_contract
+    from tbot.data.events import Timing
+
+    reading = explain(0.45, direction="up", timing=Timing.SCHEDULED,
+                      components={}, sources=["x"], data=None)
+    assert reading.blockers, "a scheduled event is priced at every confidence"
+
+    s = score_contract(_row(), reading, regime=_hot_chart(88.0), data=_Data(),
+                       chart_cap=1.0)
+    assert s.confidence >= 0.75, "the chart really does carry it over the bar"
+    assert not s.is_actionable
+    assert s.action == "hold"
+
+
+def test_the_blackout_window_reached_only_the_news_path(snapshot):
+    """Inside the Q3 2026 deliveries blackout, a structural thesis was unblocked.
+
+    `build_view` passed `in_event_window` to the news `explain` and to nothing
+    else, so on the days the blackout exists for -- when the premium is building
+    into a known event -- the structural and chart paths were free to open a
+    position. Measured through `build_view` at 2026-10-01 14:00 UTC, inside the
+    2026-09-30/2026-10-03 window: the reading came back at 0.80 with an empty
+    blockers list and `is_actionable` True.
+    """
+    import datetime as dt
+
+    from tbot.compute.marketview import build_view
+
+    closes = [300.0]
+    for i in range(29):                       # ~92% realised: the front is CHEAP
+        closes.append(closes[-1] * (1.06 if i % 2 else 1 / 1.06))
+    view = build_view(
+        snapshot, [], now=dt.datetime(2026, 10, 1, 14, 0, tzinfo=dt.UTC),
+        chart=_hot_chart(), sources_agreeing=2, daily_closes=closes)
+
+    assert view.carried_by == "structure"
+    assert view.reading is not None
+    assert any("blackout" in b for b in view.reading.blockers)
+    assert not view.reading.is_actionable

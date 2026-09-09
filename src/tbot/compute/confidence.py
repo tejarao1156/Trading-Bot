@@ -18,11 +18,10 @@ and the recommendation says which one is holding it back.
 
 from __future__ import annotations
 
-import datetime as dt
 from dataclasses import dataclass, field
 from enum import StrEnum
 
-from tbot.data.chain import ChainSnapshot, OptionQuote
+from tbot.data.chain import ChainSnapshot
 from tbot.data.events import Timing
 
 __all__ = [
@@ -34,7 +33,6 @@ __all__ = [
     "assess_data",
     "band_for",
     "explain",
-    "recommend_contract",
 ]
 
 
@@ -56,6 +54,17 @@ class Action(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class BandSpec:
+    """A confidence band and the language that goes with it.
+
+    ``delta_min``/``delta_max`` are **displayed, not applied**. Nothing in the
+    decision path reads them: the delta band the bot actually trades comes from
+    ``single_leg_delta_min``/``max`` in the config, applied by
+    ``MarketView.affordable`` before scoring. The only reader is
+    ``/api/confidence``, which renders this table, so the panel advertises a
+    band the engine does not use. Removing the fields means changing that
+    endpoint; recorded here rather than left to be rediscovered.
+    """
+
     band: Band
     floor: float
     action: Action
@@ -174,6 +183,24 @@ class ConfidenceReading:
     data: DataAccuracy | None = None
     suggestion: dict | None = None
 
+    carried_by: str = "news"
+    """Which path produced this reading: ``news``, ``structure`` or ``chart``.
+
+    Recorded at the moment the belief is formed. Scoring assumed "news" for
+    every reading, so a structural thesis -- which has no headline at all -- was
+    entered into the conviction as a news path and recorded as one.
+    """
+
+    ceiling: float = 1.0
+    """The capability ladder's confidence ceiling, travelling with the reading.
+
+    It used to be applied only inside ``score_cluster``, which scores news. On a
+    DEGRADED cycle (ceiling 0.75) the chart path was therefore uncapped and
+    could still reach 0.88, so the one number the ladder uses to say "this
+    system is not fit to be confident" bound exactly one of the three paths that
+    can open a position. Carried here so it binds all of them.
+    """
+
     @property
     def is_actionable(self) -> bool:
         return self.action in (Action.SMALL, Action.NORMAL) and not self.blockers
@@ -188,6 +215,8 @@ def explain(
     sources: list[str] | None = None,
     data: DataAccuracy | None = None,
     in_event_window: str | None = None,
+    carried_by: str = "news",
+    ceiling: float = 1.0,
 ) -> ConfidenceReading:
     """Turn a score into a stated recommendation, with its reasoning visible."""
     spec = band_for(confidence)
@@ -211,11 +240,22 @@ def explain(
 
     # Scheduled news is already priced. Acting into it means paying a premium
     # that collapses whatever happens.
-    if timing is Timing.SCHEDULED and action in (Action.SMALL, Action.NORMAL):
+    #
+    # The blocker is unconditional on the band, and that is a fix rather than a
+    # tightening. It used to be raised only when the band's own action was
+    # already SMALL or NORMAL, so a scheduled cluster scoring under the 0.60
+    # LEAN floor produced a reading with an empty `blockers` list -- and
+    # `score_contract` copies exactly that list. A 0.45 scheduled story
+    # therefore reached the conviction model with nothing stopping it, where a
+    # strong chart carried it over the threshold and the bot bought into a
+    # foreseeable event. The band decides how much conviction there is; it says
+    # nothing about whether the event was already priced.
+    if timing is Timing.SCHEDULED:
         blockers.append(
             "scheduled event: the market has already priced the uncertainty"
         )
-        action, size = Action.WATCH, 0.0
+        if action in (Action.SMALL, Action.NORMAL):
+            action, size = Action.WATCH, 0.0
     if in_event_window:
         blockers.append(f"inside the blackout window for {in_event_window}")
         action, size = Action.BLOCKED, 0.0
@@ -237,48 +277,7 @@ def explain(
         reasons=reasons,
         blockers=blockers,
         data=data,
+        carried_by=carried_by,
+        ceiling=ceiling,
     )
 
-
-def recommend_contract(
-    reading: ConfidenceReading,
-    snap: ChainSnapshot,
-    *,
-    asof: dt.date,
-    capital: float,
-    max_position_fraction: float = 0.25,
-    min_open_interest: int = 200,
-    max_spread_fraction: float = 0.05,
-    dte_min: int = 2,
-    dte_max: int = 21,
-) -> OptionQuote | None:
-    """The single contract this reading implies buying, or ``None``.
-
-    This is the concrete answer to "what does the confidence rate tell me to
-    buy". The band sets the delta range, because a stronger signal justifies a
-    more expensive, more responsive contract; a weaker one takes less delta and
-    less money.
-
-    ``None`` is a normal and frequent answer.
-    """
-    if not reading.is_actionable:
-        return None
-    spec = band_for(reading.confidence)
-    right = "C" if reading.direction == "up" else "P"
-    budget = capital * max_position_fraction * reading.size_multiplier
-
-    candidates = [
-        q for q in snap.quotable()
-        if q.right == right
-        and q.is_standard
-        and q.open_interest >= min_open_interest
-        and (q.spread_fraction or 1.0) <= max_spread_fraction
-        and spec.delta_min <= abs(q.delta) <= spec.delta_max
-        and dte_min <= (q.expiry - asof).days <= dte_max
-        and q.ask * 100 <= budget
-    ]
-    if not candidates:
-        return None
-    # Cheapest friction wins: at this account size the bid-ask decides more
-    # outcomes than the direction does.
-    return min(candidates, key=lambda q: q.round_trip_friction() or float("inf"))

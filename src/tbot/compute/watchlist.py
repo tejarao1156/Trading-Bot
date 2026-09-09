@@ -39,8 +39,10 @@ from tbot.compute.decision import ACT_THRESHOLD, ContractSignal
 from tbot.compute.gex import Walls
 from tbot.compute.timeto import market_date
 from tbot.compute.volatility import Richness, VolReading
+from tbot.config import load_config
 from tbot.market_calendar import session_for
 from tbot.risk.exits import ExitRules
+from tbot.risk.rules import passes_liquidity
 
 __all__ = [
     "Trigger",
@@ -265,6 +267,29 @@ class Watch:
         return "up" if self.row.right == "C" else "down"
 
 
+@dataclass(frozen=True, slots=True)
+class _RowAsQuote:
+    """A table row in the shape R3's own liquidity predicate reads.
+
+    An adapter rather than a second copy of the rule. The one thing this
+    repository has been bitten by twice is two implementations of one predicate
+    drifting apart, so :func:`passes_liquidity` is imported and fed, never
+    restated. ``spread_fraction`` is ``None`` on a row with no two-sided market
+    and the predicate rejects that outright, which is also what keeps
+    ``ContractRow.premium`` honest here: it falls back to *last* when there is
+    no mid, and a row with no mid never reaches the premium test.
+    """
+
+    mid: float | None
+    spread_fraction: float | None
+    open_interest: float
+
+
+def _is_buyable(row: ContractRow, config: dict) -> bool:
+    return passes_liquidity(
+        _RowAsQuote(row.premium, row.spread_fraction, row.open_interest), config)
+
+
 def _releasable_confidence(sig: ContractSignal, trigger: Trigger) -> float:
     """Confidence once the binding constraint is released, not today's.
 
@@ -327,12 +352,26 @@ def build_watchlist(
     limit: int = 25,
     hold_hours: float | None = None,
     asof: dt.date | None = None,
+    config: dict | None = None,
 ) -> list[Watch]:
     """Turn scored contracts into watches, ranked by what is actually known.
 
     ``signals`` must already have passed the affordability, liquidity and delta
     gates. A watchlist topped by contracts the account cannot buy is the same
     bug that cost a full trading session once already.
+
+    That sentence was a comment and not a check, and the caller did not honour
+    it: the dashboard filtered on cost alone. Measured on the captured chain,
+    2026-09-03: **9 of the 20 rows served** were contracts R3 rejects
+    unconditionally -- mid under the $0.50 premium floor, spread above 5% of
+    mid, or open interest under 200 -- so no headline at any confidence could
+    ever have made them tradeable, and the panel whose job is naming what the
+    bot is waiting for was waiting on contracts it can never buy.
+
+    So the gate is enforced here, with R3's own predicate rather than a copy of
+    it. ``config`` defaults to the loaded configuration, because a default of
+    "no gate" is how this went unenforced in the first place; a caller that has
+    the bot's config should pass it, and its keys win.
 
     ``years_to`` is time to expiry per contract. It is the *cap* on the horizon,
     not the horizon: the odds are computed over the window the exit rules allow,
@@ -350,10 +389,13 @@ def build_watchlist(
     outcomes = outcomes or {}
     hold_hours = ExitRules().max_hold_hours if hold_hours is None else hold_hours
     year = (asof or market_date(dt.datetime.now(dt.UTC))).year
+    gate = {**load_config(), **(config or {})}
 
     out: list[Watch] = []
     for sig in signals:
         row = sig.row
+        if not _is_buyable(row, gate):
+            continue
         vol = vols.get(row.expiry)
         trigger, detail = _binding_constraint(sig, vol, regime_direction)
 
