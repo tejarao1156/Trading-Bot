@@ -38,6 +38,45 @@ def run(reflections, **kw):
     )
 
 
+# ------------------------------------------------------------ the sample floor
+def test_every_sample_floor_is_the_thirty_the_rules_state():
+    """EC: two of the five floors were 20 while the stated minimum is 30.
+
+    "Nothing adapts below its sample floor. Thirty observations minimum, and a
+    statistic below it is reported as insufficient, never as a finding." Bands,
+    classes and evidence paths honoured that; source weights and the repricer's
+    fill error did not, so the two cells that reach furthest into live behaviour
+    -- what a headline is worth, and how wide the repricer's band is -- were the
+    two allowed to move on a third less evidence than everything else.
+
+    Separating a 55% hit rate from 50% needs hundreds of observations. At 20 the
+    95% interval on a coin still spans roughly 27% to 73%, so a source could be
+    downweighted by a run that is indistinguishable from chance.
+    """
+    from tbot.learning.calibration import (
+        MIN_FILL_SAMPLE,
+        MIN_PATH_SAMPLE,
+    )
+    floors = {
+        "band": MIN_BAND_SAMPLE, "class": MIN_CLASS_SAMPLE,
+        "source": MIN_SOURCE_SAMPLE, "fill": MIN_FILL_SAMPLE,
+        "path": MIN_PATH_SAMPLE,
+    }
+    assert set(floors.values()) == {30}, floors
+
+
+def test_twenty_five_observations_do_not_move_a_source_weight():
+    """The behaviour the floor exists to produce, not just the constant."""
+    cal = run([reflection(i, right=False, source="cnbc") for i in range(25)])
+    assert cal.source_weights["cnbc"] == PRIOR_SOURCES["cnbc"]
+    assert not cal.is_learning
+
+
+def test_twenty_five_fills_do_not_move_the_repricer_band():
+    cal = run([], fill_errors=[0.05] * 25)
+    assert cal.model_error_abs is None
+
+
 # --------------------------------------------------------- refusing to learn
 def test_nothing_adapts_without_evidence():
     cal = run([])

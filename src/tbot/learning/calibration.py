@@ -40,12 +40,21 @@ __all__ = [
 ]
 
 # Floors, chosen so an adjustment means something. Separating a 55% hit rate
-# from 50% needs hundreds of observations; these are the minimum at which a
-# direction of travel is worth acting on at all.
+# from 50% needs hundreds of observations; thirty is the minimum at which a
+# direction of travel is worth acting on at all, and it is the floor the
+# standing rules state.
+#
+# Two of these read 20. Bands, classes and evidence paths honoured thirty; the
+# source weight and the repricer's fill error did not -- so the two cells that
+# reach furthest into live behaviour, what a headline is worth and how wide the
+# repricer's band is, were the two allowed to move on a third less evidence
+# than everything else. At twenty the 95% interval on a fair coin still spans
+# roughly 27% to 73%, so a source could be downweighted by a run that cannot be
+# told from chance.
 MIN_BAND_SAMPLE = 30
-MIN_SOURCE_SAMPLE = 20
+MIN_SOURCE_SAMPLE = 30
 MIN_CLASS_SAMPLE = 30
-MIN_FILL_SAMPLE = 20
+MIN_FILL_SAMPLE = 30
 MIN_PATH_SAMPLE = 30
 """Observations before an evidence path's win rate is reported as a finding.
 
