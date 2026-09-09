@@ -7,7 +7,7 @@ moved the stock before, and at a high enough score buy or sell one contract.
 The score is a product, not a sum, so any weak component holds the whole thing
 down:
 
-    contract_confidence = news x flow x precedent x regime x data_quality
+    contract_confidence = news x flow x precedent x regime x gamma x data_quality
 
 A product is the right shape because these are not independent votes to be
 averaged. Strong news on a contract nobody is trading is not a trade. Perfect
@@ -33,12 +33,13 @@ from tbot.compute.conviction import (
     combine_paths,
     reading_path,
 )
+from tbot.compute.gex import GammaRegime, RegimeRead
 from tbot.compute.regime import Regime
 from tbot.learning.precedent import Precedent
 
-__all__ = ["ACT_THRESHOLD", "TYPICAL_VOL_OI_BY_DTE", "ContractSignal",
-           "apply_volatility", "rank_contracts", "score_contract",
-           "typical_vol_oi"]
+__all__ = ["ACT_THRESHOLD", "GAMMA_DAMPED_FACTOR", "TYPICAL_VOL_OI_BY_DTE",
+           "ContractSignal", "apply_volatility", "rank_contracts",
+           "score_contract", "typical_vol_oi"]
 
 # The operator's number: at 75% the bot trades one contract.
 ACT_THRESHOLD = 0.75
@@ -141,6 +142,78 @@ def _precedent_factor(p: Precedent | None, direction: str) -> tuple[float, str]:
     )
 
 
+GAMMA_DAMPED_FACTOR = 0.90
+"""What a certain positive-gamma book costs a long-premium trade.
+
+One notch, and a stated assumption rather than a measurement. There is no
+resolved-trade sample to fit a curve to -- nothing adapts below thirty
+observations -- so this is deliberately a single flat discount that is smaller
+than the volatility re-weight's own 0.70 floor, chosen to be able to withdraw a
+marginal trade and unable to do anything else. When thirty reflections have
+resolved with the regime recorded on each, it can be measured; until then it
+must not be tuned, because tuning it against ten trades is how an invented edge
+gets into the product.
+"""
+
+
+def _gamma_factor(gamma: RegimeRead | None) -> tuple[float, str]:
+    """What dealer positioning says about *buying premium*, between 0.90 and 1.0.
+
+    `read_gamma_regime` ran on every cycle and reached no live decision: its
+    only consumers were two paper lab books and one line of an LLM prompt. This
+    is where it belongs, and the reading's own docstring says why -- it "bears
+    on whether buying premium makes sense and on how wide a target is realistic
+    -- never on which way to bet". Every order the proposer writes is a
+    `Side.BUY`, a call on an up view or a put on a down one, so "is buying
+    premium sensible in this book" is a question with the same answer for every
+    candidate and no directional content at all.
+
+    **It cannot supply direction, structurally.** This function is handed the
+    regime read and nothing else: no direction, no contract, no side. There is
+    no argument through which a view on which way the stock goes could be
+    expressed, which is the same enforcement the model boundary uses -- by
+    signature and by test, not by convention.
+
+    **It cannot create a trade.** The ceiling is exactly 1.0. A positive-gamma
+    book discounts a long-premium trade because dealer hedging damps realised
+    movement, which is the thing the trade needs. A negative-gamma book is
+    *recorded* and priced at neutral rather than rewarded: paying a bonus for it
+    would let a volatility reading push a contract over the act threshold, and
+    there is no measured basis for one. That is the asymmetry `apply_volatility`
+    already has, for the same reason.
+
+    Three readings score neutral, each for a stated reason rather than silently:
+
+    * **Absent** -- the caller supplied no read. An unobserved volatility regime
+      is not evidence against a trade, so it is 1.0, and the absence is written
+      into the reasons so an unwired caller is visible on the dashboard instead
+      of looking like a determined neutral.
+    * **Undetermined** -- the flip band straddles spot. `read_gamma_regime`
+      refuses to guess there and so does this.
+    * **Contradicted** -- the flip level and the net GEX sign disagree, as they
+      did on 2026-09-04 when spot sat 0.7% above the flip while net GEX was
+      -$101.8M. `RegimeRead.is_certain` already refuses to resolve that by
+      preference; charging one side of it here would resolve it by the back
+      door.
+    """
+    if gamma is None:
+        return 1.0, "no gamma regime read supplied; dealer positioning not priced"
+    if gamma.regime is GammaRegime.UNKNOWN:
+        return 1.0, f"gamma regime undetermined, not priced: {gamma.describe()}"
+    if not gamma.agrees:
+        return 1.0, (
+            f"gamma regime not priced: the flip says {gamma.regime} while net GEX "
+            f"is ${gamma.net_gex / 1e6:+.0f}M -- the two measures disagree")
+    if gamma.regime is GammaRegime.POSITIVE:
+        return GAMMA_DAMPED_FACTOR, (
+            f"positive gamma ({abs(gamma.distance or 0):.1%} above the flip at "
+            f"${gamma.flip:.2f}): dealers dampen moves, so premium bought here has "
+            f"to work against the hedging")
+    return 1.0, (
+        f"negative gamma ({abs(gamma.distance or 0):.1%} below the flip at "
+        f"${gamma.flip:.2f}): dealers amplify moves, recorded but not rewarded")
+
+
 def _capped(conviction: Conviction, ceiling: float) -> Conviction:
     """Hold the conviction under the capability ladder's ceiling.
 
@@ -181,6 +254,14 @@ class ContractSignal:
     recording only the news would make the decision unreadable afterwards.
     """
 
+    gamma_factor: float = 1.0
+    """What the gamma regime charged this long-premium trade, 0.90 to 1.0.
+
+    Recorded on every signal, like every other factor, so a decision can be read
+    back to the evidence that made it. 1.0 means neutral *for a stated reason* --
+    absent, undetermined, or contradicted -- and the reason is in ``reasons``.
+    """
+
     reasons: list[str] = field(default_factory=list)
     blockers: list[str] = field(default_factory=list)
     carried_by: str = "news"
@@ -215,6 +296,7 @@ def score_contract(
     precedent: Precedent | None = None,
     regime: Regime | None = None,
     data: DataAccuracy | None = None,
+    gamma: RegimeRead | None = None,
     act_threshold: float = ACT_THRESHOLD,
     chart_cap: float = 1.0,
 ) -> ContractSignal:
@@ -224,6 +306,11 @@ def score_contract(
     learning mode, where the point is to find out whether the chart works, and
     ``CHART_CAP_WHEN_LIVE`` once money is real, where the measured evidence says
     it may act as a tiebreaker and must not open a position alone.
+
+    ``gamma`` is the book's dealer-positioning read. It is a *quality* term on
+    the trade -- whether buying premium makes sense in this book -- and never a
+    view on direction; see :func:`_gamma_factor`. Omitting it scores 1.0 and
+    says so in the reasons.
     """
     reasons: list[str] = []
     blockers: list[str] = list(reading.blockers)
@@ -283,6 +370,12 @@ def score_contract(
         reg, reg_why = regime.factor(direction)
     reasons.append(reg_why)
 
+    # Computed from the regime read alone, deliberately: it is handed no
+    # direction and no contract, so it cannot express a view on which way the
+    # stock goes even by mistake.
+    gam, gam_why = _gamma_factor(gamma)
+    reasons.append(gam_why)
+
     data_factor = data.score if data is not None else 0.5
     if data is None:
         reasons.append("no data-quality assessment; assumed poor")
@@ -294,7 +387,7 @@ def score_contract(
     # The conviction replaces news in the product. Everything after it is a
     # *quality* term -- can this contract be traded, and is the data good enough
     # -- rather than another independent opinion about direction.
-    confidence = min(1.0, conviction.score * flow * prec * reg * data_factor)
+    confidence = min(1.0, conviction.score * flow * prec * reg * gam * data_factor)
 
     if direction not in ("up", "down"):
         blockers.append("no clear direction")
@@ -322,7 +415,7 @@ def score_contract(
         conviction_factor=round(conviction.score, 4),
         flow_factor=round(flow, 4),
         precedent_factor=round(prec, 4), regime_factor=round(reg, 4),
-        data_factor=round(data_factor, 4),
+        gamma_factor=round(gam, 4), data_factor=round(data_factor, 4),
         action=action, quantity=quantity, reasons=reasons, blockers=blockers,
         carried_by=conviction.carried_by, agreement=conviction.agreement,
     )
@@ -335,14 +428,21 @@ def rank_contracts(
     precedent: Precedent | None = None,
     regime: Regime | None = None,
     data: DataAccuracy | None = None,
+    gamma: RegimeRead | None = None,
     act_threshold: float = ACT_THRESHOLD,
     show_threshold: float = SHOW_THRESHOLD,
     chart_cap: float = 1.0,
 ) -> list[ContractSignal]:
-    """Score every contract, best first, dropping the hopeless ones."""
+    """Score every contract, best first, dropping the hopeless ones.
+
+    ``gamma`` is one read of the whole book, so it is the same for every row; it
+    is passed down rather than applied here so that the factor and its reason
+    are recorded on each signal beside the others.
+    """
     signals = [
         score_contract(r, reading, precedent=precedent, regime=regime, data=data,
-                       act_threshold=act_threshold, chart_cap=chart_cap)
+                       gamma=gamma, act_threshold=act_threshold,
+                       chart_cap=chart_cap)
         for r in rows
     ]
     signals = [s for s in signals if s.confidence >= show_threshold or s.is_actionable]
