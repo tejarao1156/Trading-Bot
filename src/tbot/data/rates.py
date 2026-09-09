@@ -24,6 +24,8 @@ import io
 
 import httpx
 
+from tbot.compute.timeto import market_date
+
 __all__ = ["DEFAULT_RATE", "TreasuryRates"]
 
 DEFAULT_RATE = 0.04
@@ -68,8 +70,18 @@ class TreasuryRates:
         return bool(self._curve)
 
     def refresh(self, *, year: int | None = None) -> bool:
-        """Fetch the most recent curve. Returns whether it succeeded."""
-        y = year or dt.date.today().year
+        """Fetch the most recent curve. Returns whether it succeeded.
+
+        The year is the **market's**, not the host's. ``dt.date.today()`` reads
+        the process's local clock, and this bot's container sets no TZ, so it
+        runs UTC: at 21:00 Eastern on 31 December the UTC date is already
+        1 January and the request goes to a year the Treasury has not published
+        yet. That file has no rows, ``refresh`` returns False, and every option
+        reprices at the 4.00% default for the rest of the evening -- 19bp high
+        against the 3.81% one-month rate measured 2026-09-08 -- while the real
+        curve sits in the previous year's file.
+        """
+        y = year or market_date(dt.datetime.now(dt.UTC)).year
         try:
             resp = self._client.get(
                 _URL.format(year=y),

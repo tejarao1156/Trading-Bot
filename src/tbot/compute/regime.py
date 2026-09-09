@@ -15,13 +15,14 @@ bounded tightly in both directions, and never a signal of its own.
 
 from __future__ import annotations
 
+import datetime as dt
 from dataclasses import dataclass, field
 from enum import StrEnum
 
 from tbot.compute.indicators import MacdResult, macd, rsi
 from tbot.data.bars import BarSeries
 
-__all__ = ["Extension", "Momentum", "Regime", "read_regime"]
+__all__ = ["MAX_MISSED_BARS", "Extension", "Momentum", "Regime", "read_regime"]
 
 
 class Momentum(StrEnum):
@@ -73,24 +74,37 @@ class Regime:
         | MACD histogram crosses up, 5m | 136 | 42.6% | 48.7% |
         | MACD histogram crosses up, 1h | 160 | 48.1% | 50.9% |
 
-        Buying oversold — the textbook reading — measured *inverse* on
-        five-minute bars, at a 40% up-rate against a 50% base. Overbought
-        continuing higher was the only rule to clear its interval, and it did
-        not survive out of sample.
+        Overbought continuing higher was the only rule to clear its interval,
+        and it did not survive out of sample.
+
+        **There is no "down" leg, and there never should have been.** Falling
+        momentum with an oversold RSI used to read "down", justified by the row
+        that says buying oversold measured *inverse* at a 40% up-rate against a
+        50% base. That is the ``RSI < 25, 5m, overlapping`` row: n=140 with
+        overlapping windows, which is exactly the sample the method above
+        discards, because overlapping windows count one move many times and its
+        n is not the n it claims. The oversold row that survives the method says
+        the opposite — 56.0% up over 50 independent observations against a 48.7%
+        base — so the chart was declaring a direction its own measurement
+        contradicts, and `conviction.chart_path` turned that into a put at up to
+        0.90 strength. Nothing adapts below its sample floor, and nothing at all
+        trades on the sample the study threw away.
+
+        `factor()` still penalises a "down" view arriving from the news path on
+        an oversold, falling chart. Judging a direction and originating one are
+        different jobs, and only the second was unsupported.
 
         So this is deliberately weak evidence, and the honest statement is that
-        **the chart has no measured standalone edge here**. It is allowed to
-        supply a direction only when momentum and extension agree, it is capped
-        well below the news path wherever it is used, and every outcome is
-        recorded so the learning loop can confirm or kill it. Full details in
-        `docs/research/indicator-edge-measured.md`.
+        **the chart has no measured standalone edge here**. It supplies a
+        direction only where momentum and extension agree on the one measured
+        side, it is capped well below the news path wherever it is used, and
+        every outcome is recorded so the learning loop can confirm or kill it.
+        Full details in `docs/research/indicator-edge-measured.md`.
         """
         if not self.is_known:
             return "unclear"
         if self.momentum is Momentum.RISING and self.extension is Extension.OVERBOUGHT:
             return "up"
-        if self.momentum is Momentum.FALLING and self.extension is Extension.OVERSOLD:
-            return "down"
         return "unclear"
 
     def factor(self, direction: str) -> tuple[float, str]:
@@ -138,7 +152,12 @@ class Regime:
 
     def describe(self) -> str:
         if not self.is_known:
-            return "chart unreadable: not enough bars"
+            # The reason, not a guess at it. There are two ways to be unreadable
+            # -- too few bars and bars too far behind -- and an operator staring
+            # at "not enough bars" while the feed is frozen is being told the
+            # wrong thing about which fault to chase.
+            return "chart unreadable: " + (self.notes[0] if self.notes
+                                           else "not enough bars")
         r = f"RSI {self.rsi:.0f}" if self.rsi is not None else "RSI n/a"
         return (
             f"{r} ({self.extension}), momentum {self.momentum}"
@@ -158,15 +177,61 @@ data outage and was actually a constant.
 """
 
 
+MAX_MISSED_BARS = 3
+"""Regular-session bars that may be missing before the chart reads as absent.
+
+Three, which is the 900 seconds the trading loop already allows its bar cache,
+expressed in the units that actually matter. The loop's own bound measures the
+*fetch*, so a vendor that answers 200 with a window that has stopped advancing
+reads as perfectly fresh; this one measures the newest bar against the exchange
+calendar, so a stall is visible whether or not the request succeeded.
+
+Absent rather than stale, deliberately: the conviction model treats an absent
+chart as no evidence and a stale one as evidence, and a confident number
+computed from old bars is worse than no number.
+"""
+
+
 def read_regime(
     series: BarSeries,
     *,
+    now: dt.datetime | None = None,
     rsi_period: int = 14,
     oversold: float = 30.0,
     overbought: float = 70.0,
     flat_band: float = 0.02,
 ) -> Regime:
-    """Read the chart. Returns an explicitly unknown regime when it cannot."""
+    """Read the chart. Returns an explicitly unknown regime when it cannot.
+
+    ``now`` is the clock the chart is read against, defaulting to the current
+    instant. It decides two things that a pure function of the series cannot:
+    which bar has finished forming, and whether the series is still describing
+    this market.
+    """
+    now = now or dt.datetime.now(dt.UTC)
+
+    # The newest row of a live 5D window is a partial bar: the permitted source
+    # re-fetches while the market is open, so its high, low and close are still
+    # moving. Signals fire on a bar's close and fill on the next, and reading
+    # the forming bar is a same-bar fill wearing a different hat -- the value it
+    # produces is not the value that bar will end on. `shift_for_execution`
+    # exists to prevent exactly this and had no caller anywhere in the tree.
+    regular = series.regular_session().closed_only(now)
+
+    # Bar time, not fetch time. A cached series whose vendor stopped advancing
+    # answers every request with a 200, so the loop's fetch-age bound reads
+    # fresh while the bars are hours behind. Elapsed session time, so this does
+    # not fire overnight or at a weekend, when nothing was due to print.
+    missed = regular.missed_bars(now)
+    if missed > MAX_MISSED_BARS:
+        return Regime(
+            momentum=Momentum.UNKNOWN, extension=Extension.UNKNOWN,
+            rsi=None, macd_line=None, macd_signal=None, macd_histogram=None,
+            bars_used=len(regular),
+            notes=[f"{missed} five-minute bars missing since the newest one; "
+                   f"the chart is absent rather than stale"],
+        )
+
     # Gap-adjusted, because `regular_session()` alone leaves the overnight move
     # sitting in the series as a single five-minute bar. See
     # `BarSeries.gap_adjusted`: the largest boundary measured on the live feed
@@ -176,7 +241,7 @@ def read_regime(
     # The adjustment is anchored on the newest bar, so `spot`-like reads of the
     # last close are unaffected -- but nothing in this function takes a price
     # from the series anyway. It differences it.
-    regular = series.regular_session().gap_adjusted()
+    regular = regular.gap_adjusted()
     closes = regular.closes()
     if len(closes) < MIN_BARS:
         return Regime(

@@ -15,6 +15,7 @@ from tbot.compute.indicators import (
     rsi,
     shift_for_execution,
 )
+from tbot.compute.regime import Extension, Momentum, Regime
 
 WILDER = [
     44.34, 44.09, 44.15, 43.61, 44.33, 44.83, 45.10, 45.42, 45.84, 46.08,
@@ -157,3 +158,56 @@ def test_execution_shift_preserves_length():
     signals = [True] * 10
     assert len(shift_for_execution(signals)) == 10
     assert shift_for_execution(signals)[0] is False
+
+
+# ------------------------------------------------ the direction rule's evidence
+def _regime(momentum, extension, rsi):
+    return Regime(momentum=momentum, extension=extension, rsi=rsi,
+                  macd_line=0.1, macd_signal=0.0, macd_histogram=0.1,
+                  bars_used=390)
+
+
+def test_the_down_leg_rested_on_the_sample_the_bar_study_discards():
+    """The chart declared "down" on evidence its own method throws away.
+
+    ``Regime.direction`` read falling momentum plus an oversold RSI as "down",
+    and the docstring's justification for it was "buying oversold measured
+    *inverse* ... at a 40% up-rate against a 50% base". That 40% is the
+    ``RSI < 25, 5m, overlapping`` row -- n=140 with overlapping windows, which
+    the study's stated method ("with overlapping windows removed") discards, and
+    overlapping windows count one move many times.
+
+    The row that survives that method says the opposite:
+
+        RSI < 30, 5m, 12 bars ahead | n=50 independent | 56.0% up | 48.7% base
+
+    So on the only oversold sample the study accepts, the stock went *up*
+    slightly more often than its base rate. The chart was declaring a direction
+    that its own measurement contradicts, and `conviction.chart_path` turns that
+    into a put with strength up to 0.90 at RSI 10.
+
+    The overbought leg is left alone: n=52 independent, 67.3% against a 48.7%
+    base, the one rule that cleared its interval. Weak, capped and recorded --
+    but measured, and measured in the direction it is used.
+    """
+    oversold = _regime(Momentum.FALLING, Extension.OVERSOLD, rsi=12.0)
+    assert oversold.is_known, "the chart is still readable; it just has no view"
+    assert oversold.direction == "unclear"
+
+    overbought = _regime(Momentum.RISING, Extension.OVERBOUGHT, rsi=88.0)
+    assert overbought.direction == "up", "the measured leg must survive"
+
+
+def test_the_chart_still_penalises_a_down_view_it_will_not_originate():
+    """Declining to *originate* "down" is not declining to judge one.
+
+    `factor()` is handed a direction from somewhere else -- news, usually -- and
+    an oversold chart under falling momentum is still the "already extended"
+    case it is best at flagging. Removing the leg from `direction` must not
+    quietly neuter the filter, which is the part with a role the measurement
+    supports.
+    """
+    oversold = _regime(Momentum.FALLING, Extension.OVERSOLD, rsi=12.0)
+    factor, why = oversold.factor("down")
+    assert factor < 1.0 and "oversold" in why
+    assert oversold.factor("up")[0] < 1.0, "momentum is against an up view"
