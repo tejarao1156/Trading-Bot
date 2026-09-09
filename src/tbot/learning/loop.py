@@ -72,22 +72,43 @@ DEFAULT_HORIZON_MIN = 60
 # only, never mutated in place.
 _NOTHING_CLAIMED = {"realised": 0.0, "fees": 0.0}
 
+# How many spots to keep, and how far from a moment a remembered spot may be
+# and still describe it. `settle` runs once a cycle on a 60-second budget, so
+# 1,440 is two full sessions of trail and five minutes is five cycles: close
+# enough that the stock is the same story, far enough to survive a few cycles
+# that overran. Beyond it the trail says nothing rather than guessing, because
+# a spot invented for a moment nobody observed is the kind of number this file
+# exists to keep out of the record.
+_SPOT_TRAIL_MAX = 1440
+_SPOT_TRAIL_TOLERANCE_S = 300.0
 
-def _friction_of(entry: dict, *, closed: bool) -> float | None:
+
+def _friction_of(entry: dict) -> float | None:
     """Dollars of bid-ask this decision crossed, or ``None`` if unmeasured.
 
     Only the caller can measure the entry leg: ``Portfolio`` accumulates
     friction by day across every contract, so attributing a day's total to one
-    decision would be inventing the split. When the entry leg was measured and
-    the position is now flat, the trade crossed the book on the way out as well,
-    which is the convention ``round_trip_friction`` already uses to price a
-    trade before it is placed. An unmeasured entry stays ``None``: the 0.0 that
-    used to sit here is what had every lesson claim costs took 0% of the move.
+    decision would be inventing the split. An unmeasured entry stays ``None``:
+    the 0.0 that used to sit here is what had every lesson claim costs took 0%
+    of the move.
+
+    Both legs are charged whether or not the position is flat, and for two
+    separate reasons that arrive at the same number. A closed trade really did
+    cross the book twice. An open one is being graded against a *mark*, and a
+    mark is a mid: the money the lesson credits it with exists only if the
+    position is sold, and selling means crossing again. Charging one leg graded
+    an exit that was free, which flips the sign on everything near breakeven --
+    and on this universe most of the book is near breakeven. Measured from the
+    live ledger of 2026-09-08, TSLA260916C00380000 was entered on a $0.15
+    spread and exited on a $0.10 one: $7.50 + $5.00 = $12.50 of crossing on a
+    $345 contract, so a $12 mark-to-mid gain is a $3 loss in fact. Doubling the
+    entry leg is the same conservative convention ``round_trip_friction`` uses
+    to price a trade before it is placed, and it is stated rather than silent.
     """
     entered = entry.get("friction")
     if entered is None:
         return None
-    return entered * 2.0 if closed else entered
+    return entered * 2.0
 
 
 @dataclass
@@ -107,6 +128,13 @@ class LearningLoop:
     # position's own counters run for the life of the contract, so this is the
     # line between what has been graded and what has not.
     _attributed: dict[str, dict[str, float]] = field(default_factory=dict)
+    # Spots this loop has been shown, oldest first. `settle` is called every
+    # cycle, so within a session this is a minute-by-minute trail of the
+    # underlying -- enough to grade a trade against where the stock was when the
+    # trade ended rather than where it has got to by the time the loop came
+    # round. In memory only: after a restart it is empty and the fallback below
+    # is the old behaviour, which is a worse answer but never a fabricated one.
+    _spots: list[tuple[dt.datetime, float]] = field(default_factory=list)
 
     # ---------------------------------------------------------------- record
     def record(self, *, decision_id: str, now: dt.datetime, occ_symbol: str,
@@ -190,6 +218,7 @@ class LearningLoop:
         is ever defaulted to zero. A lesson that says the trade was free is
         worse than one that says the cost was not measured.
         """
+        self._remember_spot(now, spot)
         out: list[Reflection] = []
         for pending in self.reflections.resolvable(now):
             entry = self._entry.get(pending.decision_id)
@@ -227,18 +256,38 @@ class LearningLoop:
                 # Position.fees_paid is cumulative as well, so only what has
                 # been paid since this decision opened belongs to it.
                 fees = pos.fees_paid - entry["fees_at_entry"]
-            friction = _friction_of(entry, closed=closed)
+            friction = _friction_of(entry)
 
-            move = ((spot - entry["spot"]) / entry["spot"]
-                    if spot and entry["spot"] else 0.0)
-            holding_s = (now - entry["at"]).total_seconds()
+            # To the exit when there was one, not to whenever the cycle loop
+            # next came round. `settle` is driven by that loop, so `now` runs
+            # past the exit by a cycle at best and by hours after a restart --
+            # the three decisions in the live lessons.json.bak were made at
+            # 14:46 with a 15:46 horizon and were still pending when the process
+            # was replaced. This is the multiplier on the theta term, and theta
+            # is the dominant cost in this book: 8.61% of premium per day
+            # measured on the live chain, against a 2.8% round-trip spread. An
+            # overstated clock inflates the cost the attribution is most likely
+            # to blame, so "you held it too long" gets written about a trade
+            # that was closed in twenty minutes.
+            ended_at = pos.closed_at if closed else now
+            holding_s = (ended_at - entry["at"]).total_seconds()
+            # And the same clock governs the underlying. Measuring to `now`
+            # credited the trade with -- or blamed it for -- every cent the stock
+            # moved after the position was flat, and that number goes into the
+            # precedent book, which is the record the next trade of this class
+            # is judged against. A move the position was not on for is not
+            # evidence about this class of news; it is evidence about a later
+            # afternoon.
+            spot_out = self._spot_at(ended_at, spot)
+            move = ((spot_out - entry["spot"]) / entry["spot"]
+                    if spot_out and entry["spot"] else 0.0)
             g = entry.get("greeks") or {}
             split = attribute(
                 net=realised - (friction or 0.0) - (fees or 0.0),
                 entry_price=entry["price"],
                 exit_price=exit_price if exit_price is not None else entry["price"],
                 quantity=entry.get("quantity", 1),
-                spot_in=entry["spot"], spot_out=spot or entry["spot"],
+                spot_in=entry["spot"], spot_out=spot_out or entry["spot"],
                 delta_at_entry=g.get("delta"), theta_at_entry=g.get("theta"),
                 iv_in=g.get("iv"), iv_out=g.get("iv_now"),
                 vega_at_entry=g.get("vega"),
@@ -273,12 +322,50 @@ class LearningLoop:
             # Remember the move itself, so the next trade of this class is
             # judged against a slightly larger history than this one was.
             self.precedent.record(MoveObservation(
-                at=now, event_class=pending.event_class, move=move,
-                horizon_minutes=self.horizon_min, observed=True,
+                at=ended_at, event_class=pending.event_class, move=move,
+                # The window this move was actually measured over, not the
+                # nominal horizon. Every row used to be stamped 60 whatever it
+                # measured, so a trade closed in twenty minutes and a decision
+                # settled five hours late after a restart were filed as the same
+                # kind of evidence. An observation has to say what it observed.
+                horizon_minutes=max(1, round(holding_s / 60.0)),
+                observed=True,
                 note=f"live {pending.direction} at {pending.confidence:.0%}",
             ))
             log.info("lesson: %s", reflection.lesson)
         return out
+
+    # ----------------------------------------------------------- the spot trail
+    def _remember_spot(self, now: dt.datetime, spot: float | None) -> None:
+        """Note where the underlying was on this cycle.
+
+        `settle` is called once a cycle whether or not anything matures, so this
+        accumulates a minute-by-minute trail for free. Trimmed from the front,
+        because an unbounded list in a process that runs for weeks is a leak.
+        """
+        if not spot:
+            return
+        self._spots.append((now, float(spot)))
+        del self._spots[:-_SPOT_TRAIL_MAX]
+
+    def _spot_at(self, when: dt.datetime, fallback: float | None) -> float | None:
+        """The remembered spot nearest ``when``, or ``fallback`` if none is near.
+
+        Never interpolated and never extended past the tolerance. Outside it the
+        trail has nothing to say, and the caller's current spot is a worse answer
+        than the right one but an honest one -- it is a real observed price, just
+        of the wrong moment, where an interpolated number would be a price that
+        never traded.
+        """
+        best: float | None = None
+        best_gap: float | None = None
+        for ts, px in self._spots:
+            gap = abs((ts - when).total_seconds())
+            if best_gap is None or gap < best_gap:
+                best, best_gap = px, gap
+        if best is None or best_gap > _SPOT_TRAIL_TOLERANCE_S:
+            return fallback
+        return best
 
     # ------------------------------------------------------------- calibrate
     def recalibrate(self, now: dt.datetime, *, band_floors: dict[str, float],
@@ -370,6 +457,13 @@ class LearningLoop:
                     for did, e in self._entry.items()
                 },
                 "attributed": self._attributed,
+                # The calibration travels with the lessons it was derived from,
+                # so the two can never disagree about what the evidence said.
+                # `Calibration.save` writes a second copy beside this one and
+                # `Calibration.load` had no caller anywhere in the source tree,
+                # which is why nothing learned survived a restart.
+                "calibration": (self.calibration.as_dict()
+                                if self.calibration is not None else None),
             }
             body = json.dumps(payload, indent=2)
             self._keep_previous()
@@ -454,13 +548,18 @@ class LearningLoop:
         if skipped:
             log.error("%d lesson(s) could not be read and were skipped; the "
                       "graded history is short by that much", skipped)
-        for row in payload.get("observations", []):
-            self.precedent.record(MoveObservation(
+        # In one call: `record_many` had no caller anywhere in the source tree,
+        # and a bulk recorder that nothing bulk-records through is not a
+        # feature. This is the bulk restore it was written for.
+        self.precedent.record_many([
+            MoveObservation(
                 at=dt.datetime.fromisoformat(row["at"]),
                 event_class=row["event_class"], move=row["move"],
                 horizon_minutes=row["horizon_minutes"],
                 observed=row.get("observed", True), note=row.get("note", ""),
-            ))
+            )
+            for row in payload.get("observations", [])
+        ])
         for row in payload.get("pending", []):
             self.reflections.store(PendingDecision(
                 decision_id=row["decision_id"],
@@ -476,7 +575,47 @@ class LearningLoop:
             self._entry[did] = {**row,
                                 "at": dt.datetime.fromisoformat(row["at"])}
         self._attributed.update(payload.get("attributed", {}))
+        self._restore_calibration(payload.get("calibration"))
         return len(self.reflections.resolved)
+
+    def _restore_calibration(self, raw: dict | None) -> None:
+        """Put what was learned back into force, not merely back into memory.
+
+        `Calibration.load` had no caller anywhere in the source tree: the
+        learned weights were written to disk every cycle that resolved a lesson
+        and read back never. The only code that installs them, `_learn`, runs
+        that step inside `if lessons:`, and in an ordinary session nothing
+        resolves for the length of the holding window -- so a replacement
+        process scored news on its frozen priors until some later cycle happened
+        to settle a trade. This bot restarted six times in four days, which
+        means learning could never accumulate at all. That is the difference
+        between a mirror and a loop, and it is on the reinstalling side of it.
+
+        Wrapped, because `load` runs inside `build()`: a raise here dies before
+        the process is up, which is a crash-loop under KeepAlive. Starting on
+        the priors is a degraded mode; not starting is an outage.
+        """
+        if not raw:
+            return
+        try:
+            cal = Calibration.from_dict(raw)
+        except Exception as exc:
+            log.warning("stored calibration unreadable (%s); starting from the "
+                        "priors", type(exc).__name__)
+            return
+        self.calibration = cal
+        try:
+            # Imported here rather than at module scope for the same reason
+            # `_learn` does it: the learning package must stay loadable by the
+            # backtester without dragging in the live news stack.
+            from tbot.data.news import set_learned_reliability
+            changed = set_learned_reliability(cal.source_weights)
+        except Exception as exc:
+            log.warning("could not reinstall learned weights: %s", exc)
+            return
+        if changed:
+            log.info("restored %d learned source weight(s) from the last run",
+                     changed)
 
     @staticmethod
     def _read(path: Path) -> dict | None:

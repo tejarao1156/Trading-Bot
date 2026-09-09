@@ -40,12 +40,21 @@ __all__ = [
 ]
 
 # Floors, chosen so an adjustment means something. Separating a 55% hit rate
-# from 50% needs hundreds of observations; these are the minimum at which a
-# direction of travel is worth acting on at all.
+# from 50% needs hundreds of observations; thirty is the minimum at which a
+# direction of travel is worth acting on at all, and it is the floor the
+# standing rules state.
+#
+# Two of these read 20. Bands, classes and evidence paths honoured thirty; the
+# source weight and the repricer's fill error did not -- so the two cells that
+# reach furthest into live behaviour, what a headline is worth and how wide the
+# repricer's band is, were the two allowed to move on a third less evidence
+# than everything else. At twenty the 95% interval on a fair coin still spans
+# roughly 27% to 73%, so a source could be downweighted by a run that cannot be
+# told from chance.
 MIN_BAND_SAMPLE = 30
-MIN_SOURCE_SAMPLE = 20
+MIN_SOURCE_SAMPLE = 30
 MIN_CLASS_SAMPLE = 30
-MIN_FILL_SAMPLE = 20
+MIN_FILL_SAMPLE = 30
 MIN_PATH_SAMPLE = 30
 """Observations before an evidence path's win rate is reported as a finding.
 
@@ -118,18 +127,33 @@ class Calibration:
         return f"{len(self.adjustments)} learned adjustments from {self.observations} observations"
 
     # ------------------------------------------------------------ persistence
-    def save(self, path: str | Path) -> None:
-        p = Path(path)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps({
+    def as_dict(self) -> dict:
+        """Everything that was learned, in the one shape every writer uses.
+
+        ``path_performance`` was absent from what ``save`` wrote, so the per-path
+        record was recomputed every cycle and thrown away every time: it could
+        never be compared against the previous cycle, and a restart lost it
+        outright. That record is what pays for allowing two evidence routes to
+        reach the action threshold -- two chances at one bar roughly doubles the
+        false-positive rate, and grading the routes separately is the only
+        honest answer to it. Computing the grade and discarding it is the same
+        as never having graded them.
+        """
+        return {
             "band_floors": self.band_floors,
             "source_weights": self.source_weights,
             "class_direction": self.class_direction,
+            "path_performance": self.path_performance,
             "model_error_abs": self.model_error_abs,
             "adjustments": [asdict(a) for a in self.adjustments],
             "updated_at": self.updated_at,
             "observations": self.observations,
-        }, indent=2))
+        }
+
+    def save(self, path: str | Path) -> None:
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(self.as_dict(), indent=2))
 
     @classmethod
     def load(cls, path: str | Path) -> Calibration:
@@ -140,10 +164,16 @@ class Calibration:
             raw = json.loads(p.read_text())
         except ValueError:
             return cls()
+        return cls.from_dict(raw)
+
+    @classmethod
+    def from_dict(cls, raw: dict) -> Calibration:
+        """Rebuild from :meth:`as_dict`. Older files predate some keys."""
         return cls(
             band_floors=raw.get("band_floors", {}),
             source_weights=raw.get("source_weights", {}),
             class_direction=raw.get("class_direction", {}),
+            path_performance=raw.get("path_performance", {}),
             model_error_abs=raw.get("model_error_abs"),
             adjustments=[Adjustment(**a) for a in raw.get("adjustments", [])],
             updated_at=raw.get("updated_at"),

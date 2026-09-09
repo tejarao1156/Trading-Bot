@@ -158,3 +158,44 @@ def test_a_lesson_that_does_reconcile_stays_plain():
     assert a.primary_cause == "direction"
     assert abs(a.unexplained) < 0.01, a.unexplained
     assert "residual" not in a.lesson, a.lesson
+
+
+# ------------------------------------------- a cost nobody measured is not $0
+def test_an_unmeasured_spread_is_never_written_up_as_a_free_trade():
+    """EC: `friction=None` was read as a $0 cost and the lesson stated a total.
+
+    Measured on the live loop: `lessons.json.bak` from 2026-09-08 carries
+    `"friction": null` on every one of the three decisions it recorded, because
+    the caller never measures the entry leg. The ledger can price exactly one
+    of those round trips -- entry spread $0.15 and exit spread $0.10 on
+    TSLA260916C00380000, so $7.50 + $5.00 = $12.50 against a $115 move, 11% of
+    it -- and the lesson accounted for none of it, reporting the theta term
+    alone as though it were the whole cost.
+
+    "Nobody measured the spread" and "the spread was free" are opposite claims
+    and only one of them is ever true. A cost total that silently omits the
+    dominant cost is worse than one that admits it is incomplete.
+    """
+    a = _t(spot_out=360.0, net=290.0, holding_days=0.25, friction=None)
+    assert a.friction is None
+    assert "not measured" in a.lesson, a.lesson
+
+
+def test_an_unmeasured_spread_is_flagged_on_a_losing_lesson_too():
+    """The branch this module exists for: right on direction and losing anyway.
+
+    Naming theta as the cost that beat the trade is only defensible when the
+    other cost was actually measured. With the spread unmeasured, theta is the
+    largest *known* cost, which is a weaker and different statement.
+    """
+    a = _t(spot_out=352.0, holding_days=2.0, net=-30.0, friction=None,
+           entry_price=3.00, exit_price=2.61)
+    assert a.direction_was_right
+    assert "not measured" in a.lesson, a.lesson
+
+
+def test_an_unmeasured_spread_is_flagged_on_a_wrong_call_too():
+    """"Costs were the smaller part" is a claim, and it needs the costs."""
+    a = _t(spot_out=344.0, net=-210.0, friction=None)
+    assert a.primary_cause == "direction"
+    assert "not measured" in a.lesson, a.lesson

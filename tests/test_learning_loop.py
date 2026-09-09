@@ -22,9 +22,9 @@ def loop(**kw):
 
 
 def record(lp, did="d1", *, conf=0.85, price=1.20, spot=356.0, level="L4",
-           cls="recall", at=NOW, **kw):
+           cls="recall", at=NOW, sources=("cnbc", "sec_edgar"), **kw):
     return lp.record(decision_id=did, now=at, occ_symbol=SYM, direction="down",
-                     confidence=conf, event_class=cls, sources=("cnbc", "sec_edgar"),
+                     confidence=conf, event_class=cls, sources=sources,
                      level=level, entry_price=price, spot=spot, **kw)
 
 
@@ -104,6 +104,84 @@ def test_the_realised_move_is_added_to_the_precedent_book():
     obs = lp.precedent.observations[0]
     assert obs.move == pytest.approx(0.02)     # 350 -> 357
     assert obs.observed, "a live outcome, not a labelled prior"
+
+
+def test_a_ten_year_old_move_does_not_weigh_as_much_as_yesterdays():
+    """EC: the precedent book weighted every observation equally, forever.
+
+    So a recall in 2016 -- a different product line, a different delivery
+    cadence, a different company -- counted for exactly as much as one last
+    week, and a class could be reported as moving up on the strength of a
+    regime that ended years ago. The question the book answers is "what happens
+    when news like this arrives *now*", and an unweighted mean cannot answer it.
+
+    The decay is deliberately slow, because the standing rule is that one
+    unusual month must not erase a prior built over years: at the 180-day
+    half-life the last quarter still carries seven tenths of full weight and a
+    year ago carries a quarter. Ten years carries about a millionth.
+    """
+    from tbot.learning.precedent import MoveObservation, PrecedentBook
+
+    book = PrecedentBook()
+    old = dt.datetime(2016, 3, 1, 14, 0, tzinfo=dt.UTC)
+    book.record_many([
+        MoveObservation(at=old + dt.timedelta(days=i), event_class="recall",
+                        move=+0.05, horizon_minutes=60)
+        for i in range(20)
+    ])
+    book.record_many([
+        MoveObservation(at=NOW - dt.timedelta(days=i), event_class="recall",
+                        move=-0.03, horizon_minutes=60)
+        for i in range(20)
+    ])
+
+    p = book.lookup("recall")
+    assert p.sample == 40, "every row is still counted and still shown"
+    assert p.up_rate < 0.10, (
+        "twenty moves from 2016 must not hold the rate at a coin flip"
+    )
+    assert p.median_move < 0
+    assert p.direction == "down"
+    assert p.effective_sample < 21, (
+        "forty rows, half of them a decade old, are not forty rows of evidence"
+    )
+
+
+def test_a_book_of_recent_observations_loses_nothing_to_the_decay():
+    """Decay must not quietly shrink a sample that is all current.
+
+    The effective sample of equally weighted rows is exactly the row count, so
+    a book taken over one week is worth every observation in it.
+    """
+    from tbot.learning.precedent import MoveObservation, PrecedentBook
+
+    book = PrecedentBook()
+    book.record_many([
+        MoveObservation(at=NOW - dt.timedelta(hours=i), event_class="recall",
+                        move=+0.02, horizon_minutes=60)
+        for i in range(30)
+    ])
+    p = book.lookup("recall")
+    assert p.effective_sample == pytest.approx(30.0, abs=0.5)
+    assert p.up_rate == 1.0
+    assert p.trustworthy
+
+
+def test_a_precedent_never_claims_a_horizon_none_of_its_rows_measured():
+    """The summary read the book's nominal horizon, not the rows in it.
+
+    Once a row says the window it actually measured -- twenty minutes for a
+    trade closed early, an hour for one that ran its window -- a summary that
+    still announces the nominal 60m is describing a book it does not have. The
+    dashboard prints this figure verbatim: "median move +2.0% over 60m".
+    """
+    lp = loop()
+    for i in range(8):                      # enough rows to be described at all
+        record(lp, f"d{i}", spot=350.0)
+    lp.settle(NOW + dt.timedelta(minutes=61), marks={SYM: 2.0}, spot=357.0)
+    p = lp.precedent.lookup("recall")
+    assert p.horizon_minutes == 61, "the window those rows measured"
+    assert "over 61m" in p.describe()
 
 
 # --------------------------------------------------------------- calibration
@@ -205,12 +283,111 @@ def test_an_unmeasured_cost_is_recorded_as_unknown_rather_than_zero():
     assert "not measured" in out[0].lesson
 
 
+def test_an_open_position_is_charged_the_exit_it_has_not_paid_yet():
+    """EC: a position still open was graded at the mid with no exit cost.
+
+    A mark is a mid, and a mid is not a price the book could be sold at. The
+    only way to turn that mark into the money the lesson claims is to cross the
+    spread again, so grading at it and charging one leg grades an exit that is
+    free. It flips the sign on everything near breakeven, which on this universe
+    is most of the book.
+
+    Measured from the live ledger of 2026-09-08: TSLA260916C00380000 was entered
+    on a $0.15 spread and exited on a $0.10 one, $7.50 + $5.00 = $12.50 of
+    crossing on a $345 contract. A $12 mark-to-mid gain on that position is a
+    $3 loss once the exit is paid for, and it was being recorded as a win.
+    """
+    lp = loop()
+    record(lp, price=3.45, entry_friction=7.50)
+    out = lp.settle(NOW + dt.timedelta(minutes=61), marks={SYM: 3.57}, spot=356.0)
+    o = out[0].outcome
+    assert o.realised_pnl == pytest.approx(12.0), "mark to mid, as before"
+    assert o.friction == pytest.approx(15.0), (
+        "a mid can only be realised by crossing, so both legs are charged"
+    )
+    assert o.realised_pnl - o.friction < 0, (
+        "a trade that cannot be exited at a profit must not be graded as a win"
+    )
+
+
 def test_a_lesson_is_sized_by_the_contracts_actually_bought():
     """EC: the mark path multiplied by 100 and ignored the quantity."""
     lp = loop()
     record(lp, price=1.20, quantity=3)
     out = lp.settle(NOW + dt.timedelta(minutes=61), marks={SYM: 2.20}, spot=360.0)
     assert out[0].outcome.realised_pnl == pytest.approx(300.0)
+
+
+def test_a_closed_trade_is_graded_over_the_time_it_was_actually_held():
+    """EC: holding time ran to the settle instant instead of to the exit.
+
+    `settle` is driven by the cycle loop, so `now` is whenever the loop next
+    came round -- and after a restart that is hours. The three decisions in the
+    live `lessons.json.bak` were made at 14:46 with a 15:46 horizon and were
+    still pending when the process was replaced; whenever they finally settled,
+    every one would have been charged theta from 14:46 to that moment rather
+    than to the exit.
+
+    That is not a cosmetic field. It is the multiplier on the theta term, and
+    theta is the dominant cost in this book by a wide margin: measured on the
+    live chain, median decay is 8.61% of premium per day against a 2.8%
+    round-trip spread. Overstating the clock inflates the one cost the
+    attribution is most likely to blame, and "you held it too long" is then
+    written about a trade that was closed in twenty minutes.
+    """
+    pf = Portfolio(starting_cash=25_000.0)
+    lp = loop()
+    pf.apply_fill(fill(1, 1.20))
+    record(lp, price=1.20, portfolio=pf, spot=356.0,
+           greeks={"delta": 0.35, "theta": -0.30, "vega": 0.0,
+                   "iv": 0.45, "iv_now": 0.45})
+    pf.apply_fill(fill(-1, 1.10, ts=NOW + dt.timedelta(minutes=20)))
+
+    out = lp.settle(NOW + dt.timedelta(hours=5), marks={}, spot=358.0,
+                    portfolio=pf)
+    o = out[0].outcome
+    assert o.holding_s == pytest.approx(1200.0), (
+        "twenty minutes held, not the five hours until the loop came round"
+    )
+    assert "0.01 days" in out[0].lesson, out[0].lesson
+
+
+def test_the_move_is_measured_where_the_trade_ended_not_where_the_loop_caught_up():
+    """EC: the benchmark move ran from entry to the settle instant.
+
+    So a trade closed at 15:39 whose decision was not settled until the loop
+    came round hours later was credited with -- or blamed for -- every cent the
+    stock moved after it was flat. It is the same clock error as the holding
+    time, and it lands on the precedent book, which is the record the next trade
+    of this class is judged against. A move the position was not on for is not
+    evidence about that class of news; it is evidence about a later afternoon.
+
+    `settle` is handed the spot every cycle, so during a session the loop has a
+    minute-by-minute trail of the underlying and can read it at the moment the
+    trade actually ended.
+    """
+    pf = Portfolio(starting_cash=25_000.0)
+    lp = loop()
+    pf.apply_fill(fill(1, 1.20))
+    record(lp, price=1.20, spot=350.0, portfolio=pf)
+    exit_at = NOW + dt.timedelta(minutes=20)
+    pf.apply_fill(fill(-1, 1.10, ts=exit_at))
+
+    # The cycle the trade was closed on: nothing has matured, but the loop sees
+    # the stock and remembers it.
+    assert lp.settle(exit_at, marks={}, spot=357.0, portfolio=pf) == []
+    # Hours later the stock has run away without the position on.
+    out = lp.settle(NOW + dt.timedelta(hours=5), marks={}, spot=380.0,
+                    portfolio=pf)
+
+    assert out[0].outcome.benchmark_move == pytest.approx(0.02), (
+        "350 -> 357 over the twenty minutes held, not 350 -> 380"
+    )
+    obs = lp.precedent.observations[-1]
+    assert obs.move == pytest.approx(0.02)
+    assert obs.horizon_minutes == 20, (
+        "an observation must say the window it actually measures"
+    )
 
 
 def test_two_round_trips_in_one_contract_are_graded_separately():
@@ -606,6 +783,53 @@ def test_a_recorded_belief_is_on_disk_before_anything_settles(tmp_path):
         "the belief did not survive the restart that interrupted its window"
     assert "d1" in revived._entry, \
         "the entry conditions went with it, so it can never be graded"
+
+
+def test_the_weight_learned_before_a_restart_is_back_in_force_after_it(tmp_path):
+    """EC: `Calibration.load` had no caller anywhere in src.
+
+    The calibration was written to disk on every cycle that resolved a lesson
+    and never read back, and nothing put the learned weights into the scorer at
+    startup: `_learn` installs them only inside `if lessons:`, and in an
+    ordinary session nothing resolves for the length of the holding window. So
+    every restart dropped the whole calibration and scored news on its priors
+    until some later cycle happened to settle a trade. This bot restarted six
+    times in four days.
+
+    Verified against the live machine: ~/.trading-bot/calibration.json holds a
+    calibration written at 15:46 on 2026-09-08, and grep finds no
+    `Calibration.load` anywhere in the source tree. Learning that cannot cross
+    a restart is not learning.
+    """
+    from tbot.data.news import (
+        SOURCE_RELIABILITY,
+        learned_reliability,
+        set_learned_reliability,
+    )
+
+    path = tmp_path / "lessons.json"
+    lp = loop(path=path)
+    for i in range(30):
+        record(lp, f"d{i}", price=1.20, sources=("electrek",))
+    lp.settle(NOW + dt.timedelta(minutes=61), marks={SYM: 0.40}, spot=362.0)
+    cal = lp.recalibrate(NOW + dt.timedelta(minutes=61), band_floors={},
+                         source_weights=dict(SOURCE_RELIABILITY),
+                         class_direction={})
+    learned = cal.source_weights["electrek"]
+    assert learned < SOURCE_RELIABILITY["electrek"], "thirty losers lower it"
+    assert lp.save()
+
+    set_learned_reliability(None)          # what a replacement process starts on
+    try:
+        revived = loop(path=path)
+        revived.load()
+        assert revived.calibration is not None, \
+            "the calibration did not survive the restart"
+        assert revived.calibration.source_weights["electrek"] == learned
+        assert learned_reliability("electrek") == learned, \
+            "the learned weight reached disk but never got back into the scorer"
+    finally:
+        set_learned_reliability(None)
 
 
 def test_a_malformed_lessons_row_does_not_stop_the_bot_starting(tmp_path):
