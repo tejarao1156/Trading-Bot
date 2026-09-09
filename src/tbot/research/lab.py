@@ -137,6 +137,38 @@ difference in outcome.
 """
 
 
+_SIGNAL_RULES: dict[str, tuple[Category, str]] = {
+    "conviction": (
+        Category.MULTI_FACTOR,
+        "the desk's own reading -- news resolved to a direction, else the "
+        "structural read, else the chart -- combined with the chart path "
+        "exactly as the desk combines them, taking whichever path scores higher"),
+    "momentum": (
+        Category.MOMENTUM,
+        "the chart's own direction with momentum and extension agreeing: "
+        "rising and overbought, or falling and oversold"),
+    "mean_reversion": (
+        Category.MEAN_REVERSION,
+        "RSI at or below 30 reading up and RSI at or above 70 reading down, "
+        "scored by how far into the extreme it sits"),
+    "macd_cross": (
+        Category.TREND,
+        "a MACD histogram that has just changed sign, taken in the direction "
+        "of the cross and scored by the size of the turn"),
+    "negative_gamma": (
+        Category.GAMMA,
+        "the same chart direction, taken only while spot is below the "
+        "zero-gamma flip and dealer hedging runs with the move"),
+}
+"""Each signal's Arena category and the sentence that describes what it reads.
+
+Beside `lab_signals.SIGNALS` rather than inside it because these are the words a
+result is read against, and `SIGNALS` holds the code the result came from. Both
+are keyed by the same name, and `test_every_book_names_a_signal_that_exists`
+already refuses a book naming one that is absent.
+"""
+
+
 def _budget_for(cap: float) -> float:
     """The daily deployment budget R16 reads, derived rather than typed.
 
@@ -295,18 +327,51 @@ class BookSpec:
         Written out rather than summarised so `is_testable` can run the guide's
         checklist over it: a rule that cannot be falsified must not consume
         evaluation budget.
+
+        It describes *this* book. Every book used to return one sentence -- "the
+        shared conviction, flow, precedent, chart and data-quality product" --
+        which was wrong three ways for eleven of the twelve. The conviction is
+        not shared: each book runs the signal it names. The chart is not a
+        second path: `_run_entries` passes ``regime=None``, so it never enters
+        the product and its factor is a constant 1.0. Precedent is never
+        supplied either, so that factor is 1.0 as well. And nothing recorded
+        which books take the opposite side, so a rule and its mirror -- two
+        books that must never agree -- described themselves identically.
+
+        A specification that does not describe the strategy is worse than no
+        specification, because it is what the result gets read against.
         """
+        category, rule = _SIGNAL_RULES[self.signal]
+        entry = (
+            f"buy one contract -- a call when the rule reads up, a put when it "
+            f"reads down -- when {rule}, scaled by this contract's flow and by "
+            f"data quality, reaches {self.act_threshold:.2f}, within "
+            f"{self.dte_min}-{self.dte_max} days to expiry and at or under "
+            f"${self.max_cost_per_contract:.0f}"
+        )
+        if self.invert:
+            entry = ("take the opposite side of the same reading at the same "
+                     "confidence, through the same gate: " + entry)
+        filters = (
+            "R3 liquidity: premium at or above $0.50, bid-ask at or under 5% of "
+            "mid, open interest at or above 200. Scored on the one evidence "
+            "path the rule above supplies: the contract scorer is given no "
+            "separate chart path and no precedent, so both of those factors are "
+            "1.0 and the confidence is the rule's own."
+        )
+        if self.dte_aware:
+            filters += (
+                " Candidates are then reordered by reachability -- how many "
+                "sigma of underlying movement the target needs inside the hold "
+                "-- which changes which contract is picked and never the "
+                "confidence, so it cannot change whether the book trades."
+            )
         return StrategySpec(
             strategy_id=self.book_id,
             name=self.name,
-            category=Category.MULTI_FACTOR,
+            category=category,
             horizon=Horizon.INTRADAY,
-            entry_rule=(
-                f"buy one contract when the shared conviction, flow, precedent, "
-                f"chart and data-quality product reaches "
-                f"{self.act_threshold:.2f}, within {self.dte_min}-{self.dte_max} "
-                f"days to expiry and at or under ${self.max_cost_per_contract:.0f}"
-            ),
+            entry_rule=entry,
             exit_rule=(
                 f"close at +{self.target_fraction:.0%} of premium, or after "
                 f"{self.max_hold_hours:.1f} trading hours, or 20 minutes before "
@@ -314,26 +379,65 @@ class BookSpec:
             ),
             stop_rule=f"close at -{self.stop_fraction:.0%} of premium",
             take_profit_rule=f"close at +{self.target_fraction:.0%} of premium",
-            filters=("R3 liquidity: premium at or above $0.50, bid-ask at or "
-                     "under 5% of mid, open interest at or above 200"),
+            filters=filters,
             position_sizing=("one contract; size comes from the threshold being "
                              "cleared, not from how far above it the score sits"),
             when_not_to_trade=("outside the regular session, inside an earnings "
                                "blackout, on a contract expiring today, or when "
                                "data accuracy is under 60%"),
             hypothesis=self.hypothesis,
-            why_edge=("decay runs 11.6% of premium a day at 1-7 days and 2.3% at "
-                      "22-45 while the round-trip spread only moves $9 to $15, so "
-                      "the tenor a directional view is expressed in should matter "
-                      "more than the spread paid for it"),
-            main_risk=("a longer hold buys a cheaper decay rate and pays for it "
-                       "with exposure to a move it cannot exit; at these sample "
-                       "sizes neither effect is separable from noise"),
+            why_edge=self._why_edge(),
+            main_risk=self._main_risk(),
             delta_min=0.08,
             delta_max=0.65,
             dte_min=self.dte_min,
             dte_max=self.dte_max,
+            params={
+                "signal": self.signal, "invert": self.invert,
+                "dte_aware": self.dte_aware, "capital": self.capital,
+                "max_cost_per_contract": self.max_cost_per_contract,
+                "max_hold_hours": self.max_hold_hours,
+                "target_fraction": self.target_fraction,
+                "act_threshold": self.act_threshold,
+            },
         )
+
+    def _why_edge(self) -> str:
+        """What could make this particular book pay. Three claims, not one.
+
+        The tenor argument belongs to the books that vary tenor. A strategy book
+        holds C_middle's economics fixed and varies the rule, so its claim is
+        about the rule; a mirror's claim is arithmetic about friction. One
+        sentence covering all three said the wrong thing about eight books.
+        """
+        if self.invert:
+            return ("both sides pay the same spread and the same decay, so a "
+                    "mirror pays only where its parent's loss is larger than "
+                    "the round trip that produced it -- 2.8% of premium on this "
+                    "chain. That is arithmetic rather than an opinion, and it is "
+                    "what the readiness gate measures")
+        if self.signal != "conviction":
+            return ("the economics are C_middle's, unchanged, so the only thing "
+                    "that can move this book's outcome is the direction rule. "
+                    "Of 42 indicator rules measured on this symbol's own bars "
+                    "exactly one cleared its interval once overlapping windows "
+                    "were removed, which is what chance predicts at that count "
+                    "-- so each rule is written down here to be graded and "
+                    "killed rather than asserted")
+        return ("decay runs 11.6% of premium a day at 1-7 days and 2.3% at "
+                "22-45 while the round-trip spread only moves $9 to $15, so the "
+                "tenor a directional view is expressed in should matter more "
+                "than the spread paid for it")
+
+    def _main_risk(self) -> str:
+        if self.signal == "conviction" and not self.invert:
+            return ("a longer hold buys a cheaper decay rate and pays for it "
+                    "with exposure to a move it cannot exit; at these sample "
+                    "sizes neither effect is separable from noise")
+        return ("a rule measured on this symbol's own bars did not survive out "
+                "of sample, and a mirror does not rescue it: both sides pay the "
+                "2.8% round trip, so a pair can lose together. At these sample "
+                "sizes neither result is separable from noise")
 
 
 BOOKS: tuple[BookSpec, ...] = (

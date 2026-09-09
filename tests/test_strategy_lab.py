@@ -1067,6 +1067,56 @@ def test_one_malformed_journal_row_does_not_stop_the_lab_starting(tmp_path, view
     assert revived.replay() == 0
 
 
+def test_the_registered_specification_describes_the_book_it_names():
+    """Twelve books registered one strategy's specification.
+
+    `strategy_spec` is the Arena form of a book: it is what `is_testable` runs
+    its checklist over and what a reader checks a result against. Every book
+    returned the same sentence -- "the shared conviction, flow, precedent,
+    chart and data-quality product" -- and it was wrong three ways for eleven of
+    them. The conviction is not shared: each book runs its own signal. The
+    chart is not a path: `_run_entries` passes `regime=None`, so it never enters
+    the product. Precedent is never supplied either, so that factor is a
+    constant 1.0. And nothing said which books take the opposite side, so
+    `E_meanrev` and `E_meanrev_inv` -- two books that must never agree --
+    described themselves identically.
+
+    A specification that does not describe the strategy is worse than none: it
+    is what a result gets read against.
+    """
+    from tbot.research.strategy import Category
+
+    specs = {b.book_id: b.strategy_spec() for b in BOOKS}
+    for book in BOOKS:
+        spec = specs[book.book_id]
+        ok, problems = spec.is_testable()
+        assert ok, f"{book.book_id}: {problems}"
+        assert spec.params["signal"] == book.signal
+        assert spec.params["invert"] is book.invert
+        assert "precedent" not in spec.entry_rule, (
+            f"{book.book_id} claims a precedent factor the lab never supplies")
+        if book.invert:
+            assert "opposite side" in spec.entry_rule
+        else:
+            assert "opposite side" not in spec.entry_rule
+        if book.dte_aware:
+            assert "reachab" in spec.filters
+        if book.signal != "conviction":
+            assert "shared conviction" not in spec.entry_rule
+
+    # The category is the strategy's, not one label for the whole roster.
+    assert specs["E_meanrev"].category is Category.MEAN_REVERSION
+    assert specs["D_momentum"].category is Category.MOMENTUM
+    assert specs["F_macd"].category is Category.TREND
+    assert specs["G_neggamma"].category is Category.GAMMA
+    assert specs["A_short"].category is Category.MULTI_FACTOR
+
+    # And two books that must never agree must not read the same.
+    assert (specs["E_meanrev"].entry_rule
+            != specs["E_meanrev_inv"].entry_rule)
+    assert len({s.entry_rule for s in specs.values()}) == len(BOOKS)
+
+
 def test_two_books_moving_together_are_reported_as_one_strategy(lab):
     """`diversity_check` and `correlation` were built, tested and never called.
 
