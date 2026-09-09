@@ -16,7 +16,7 @@ import logging
 from dataclasses import dataclass, field
 
 from tbot.broker.base import Fill, PlacedOrder
-from tbot.market_calendar import ET
+from tbot.compute.timeto import market_date
 
 log = logging.getLogger(__name__)
 
@@ -71,6 +71,9 @@ class Portfolio:
     than in total. Keyed by day for the same reason `friction_by_day` is: a
     running total cannot answer that question, and a loss carried from last week
     must not halt trading this morning.
+
+    Both dicts are keyed by the **Eastern** date, which is the date every caller
+    asks with. A day is a session, not a slice of UTC.
     """
     _seen_fills: set[str] = field(default_factory=set)
 
@@ -85,6 +88,17 @@ class Portfolio:
         Idempotency is on the key, so replaying the log after a crash cannot
         double-count a position (EC-71, EC-86).
         """
+        if fill.filled_at.tzinfo is None:
+            # A naive timestamp has no day. `astimezone` on one assumes the
+            # *host's* zone, so the same fill would be booked to a different
+            # trading day depending on where the process runs, and the two
+            # per-day counters the kill switch reads would be attributed to a
+            # day that was never measured. Refused before anything is mutated,
+            # so the book is never left half-written, and logged as an error
+            # because the timestamp upstream is the thing to repair.
+            log.error("refused a fill on %s with a naive timestamp: %s",
+                      fill.occ_symbol, fill.filled_at.isoformat())
+            return False
         key = fill_key or f"{fill.occ_symbol}:{fill.filled_at.isoformat()}:{fill.quantity}:{fill.price}"
         if key in self._seen_fills:
             return False
@@ -125,7 +139,13 @@ class Portfolio:
             gain = (price - pos.avg_cost) * 100.0 * closing * direction
             pos.realised += gain
             self.realised_pnl += gain
-            day = fill.filled_at.date()
+            # Eastern, like `friction_by_day` below and like the date
+            # `Engine._kill_switch` asks with. This read `filled_at.date()` --
+            # the UTC date on a UTC-stamped fill -- so every fill after 20:00
+            # Eastern was booked to tomorrow, and the kill switch read a day
+            # missing its whole evening: the losses that should have halted
+            # trading were filed under a date nobody asks about.
+            day = market_date(fill.filled_at)
             self.realised_by_day[day] = self.realised_by_day.get(day, 0.0) + gain
             if abs(qty) > abs(pos.quantity):
                 # The fill closed the position and kept going, so what remains
@@ -170,7 +190,7 @@ class Portfolio:
         pos.fees_paid += fill.fees
 
         if fill.spread_at_fill:
-            day = fill.filled_at.astimezone(ET).date()
+            day = market_date(fill.filled_at)
             self.friction_by_day[day] = (
                 self.friction_by_day.get(day, 0.0)
                 + abs(fill.spread_at_fill) * 100.0 * abs(qty) / 2.0
@@ -203,10 +223,11 @@ class Portfolio:
         return [p for p in list(self.positions.values()) if p.is_open]
 
     def friction_spent(self, day: dt.date) -> float:
+        """Friction paid on one Eastern trading day."""
         return self.friction_by_day.get(day, 0.0)
 
     def realised_on(self, day: dt.date) -> float:
-        """Profit and loss closed out on one day. Negative is a loss."""
+        """Profit and loss closed out on one Eastern day. Negative is a loss."""
         return self.realised_by_day.get(day, 0.0)
 
     def day_loss_fraction(self, day: dt.date, *, equity: float) -> float:

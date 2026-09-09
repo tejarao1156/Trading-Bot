@@ -412,3 +412,67 @@ def test_a_mid_update_read_never_overstates_equity():
                   fill_key="k")
     assert pf.cash == pytest.approx(2000.0 - 500.0 - 0.04)
     assert pf.equity({"X": 5.00}) == pytest.approx(2000.0 - 0.04)
+
+
+# ==================================== the day boundary is Eastern, everywhere
+def test_realised_pnl_is_keyed_by_the_eastern_day_not_the_utc_day():
+    """`realised_by_day` was keyed on `fill.filled_at.date()` -- the UTC date on
+    a UTC-stamped fill -- while `friction_by_day`, ten lines below in the same
+    method, converted to Eastern first.
+
+    `Engine._kill_switch` asks with `now.astimezone(ET).date()`, so every fill
+    after 20:00 Eastern was booked to tomorrow and the kill switch read a day
+    missing its whole evening: the losses that should have halted trading were
+    filed under a date nobody asks about.
+    """
+    import datetime as dt
+
+    from tbot.broker.base import Fill
+    from tbot.risk.portfolio import Portfolio
+
+    # 20:30 Eastern on Tuesday 8 September 2026 is 00:30 UTC on the 9th.
+    entry = dt.datetime(2026, 9, 9, 0, 0, tzinfo=dt.UTC)
+    exit_ = dt.datetime(2026, 9, 9, 0, 30, tzinfo=dt.UTC)
+    assert exit_.astimezone(ET).date() == dt.date(2026, 9, 8)
+
+    pf = Portfolio(starting_cash=5000.0)
+    pf.apply_fill(Fill(occ_symbol="X", quantity=1, price=5.00, fees=0.0,
+                       filled_at=entry, spread_at_fill=0.10), fill_key="a")
+    pf.apply_fill(Fill(occ_symbol="X", quantity=-1, price=4.00, fees=0.0,
+                       filled_at=exit_, spread_at_fill=0.10), fill_key="b")
+
+    assert pf.realised_on(dt.date(2026, 9, 8)) == pytest.approx(-100.0), (
+        "the evening's loss was filed under the UTC date"
+    )
+    assert pf.realised_on(dt.date(2026, 9, 9)) == 0.0
+    # The two counters must agree about what a day is, or the kill switch reads
+    # one day's friction against another day's profit and loss.
+    assert set(pf.realised_by_day) == set(pf.friction_by_day)
+    assert pf.day_loss_fraction(dt.date(2026, 9, 8), equity=pf.equity()) > 0.0
+
+
+def test_a_naive_fill_timestamp_is_refused_rather_than_booked_to_a_guessed_day():
+    """A naive `filled_at` has no day. `astimezone` on one silently assumes the
+    *host's* zone, so the same fill lands on a different trading day depending
+    on where the process runs -- and the friction and loss counters the kill
+    switch reads would be attributed to a day that was never measured.
+
+    Refused before any mutation, so the book is never left half-written, and
+    logged as an error because the upstream timestamp is the thing to fix.
+    """
+    import datetime as dt
+
+    from tbot.broker.base import Fill
+    from tbot.risk.portfolio import Portfolio
+
+    pf = Portfolio(starting_cash=5000.0)
+    before = pf.cash
+    applied = pf.apply_fill(
+        Fill(occ_symbol="X", quantity=1, price=5.00, fees=0.04,
+             filled_at=dt.datetime(2026, 9, 8, 20, 30), spread_at_fill=0.10),
+        fill_key="naive")
+
+    assert applied is False
+    assert pf.cash == before, "a fill with no knowable day still moved the money"
+    assert pf.positions.get("X") is None or pf.positions["X"].quantity == 0
+    assert pf.friction_by_day == {}
