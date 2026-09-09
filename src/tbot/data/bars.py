@@ -45,6 +45,12 @@ _CHART = "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
 MAX_RANGE = {"1m": "7d", "2m": "60d", "5m": "60d", "15m": "60d",
              "1h": "730d", "1d": "10y"}
 
+# `missed_bars` walks the exchange calendar a day at a time. Past a fortnight
+# the answer is "hopelessly behind" whatever the exact figure, and every caller
+# compares it against a threshold of a handful of bars, so the walk is skipped.
+_MISSED_HORIZON_DAYS = 14
+_MISSED_UNBOUNDED = 1_000_000
+
 
 @dataclass(frozen=True, slots=True)
 class Bar:
@@ -137,6 +143,98 @@ class BarSeries:
             out.append(Bar(ts=b.ts, open=b.open + off, high=b.high + off,
                            low=b.low + off, close=b.close + off, volume=b.volume))
         return BarSeries(self.symbol, self.interval, out)
+
+    def interval_s(self) -> float | None:
+        """Seconds one bar covers, or ``None`` when it cannot be established.
+
+        The label first, because it is what the caller asked the vendor for.
+        A series whose label is unrecognised falls back to the shortest step
+        between its own bars, which is the true interval for any series that
+        contains at least one uninterrupted pair. ``None`` is returned rather
+        than a guess when neither is available: a wrong interval would silently
+        mis-decide which bar has closed.
+        """
+        label = (self.interval or "").strip().lower()
+        units = {"m": 60.0, "h": 3600.0, "d": 86400.0, "w": 604800.0}
+        if len(label) >= 2 and label[-1] in units:
+            try:
+                return float(label[:-1]) * units[label[-1]]
+            except ValueError:
+                pass
+        steps = [(b.ts - a.ts).total_seconds()
+                 for a, b in zip(self.bars, self.bars[1:], strict=False)]
+        steps = [s for s in steps if s > 0]
+        return min(steps) if steps else None
+
+    def closed_only(self, now: dt.datetime) -> BarSeries:
+        """The same series without the bar that is still forming.
+
+        A bar stamped ``T`` covers ``[T, T + interval)`` -- the timestamp is the
+        OPEN, per the vendor convention this file documents -- so it has closed
+        only once ``now`` has reached ``T + interval``. The permitted intraday
+        source re-fetches its 5D window while the market is open, so during a
+        session the newest row is a partial bar whose high, low and close are
+        still moving.
+
+        Signals fire on a bar's close and fill on the next. Reading the forming
+        bar is the same-bar fill in another costume: the value it produces
+        cannot be acted on, because by the time it is final the moment has
+        passed.
+        """
+        if now.tzinfo is None:
+            raise ValueError("timestamp must be timezone-aware")
+        interval = self.interval_s()
+        if interval is None:
+            return BarSeries(self.symbol, self.interval, list(self.bars))
+        kept = list(self.bars)
+        while kept and kept[-1].ts + dt.timedelta(seconds=interval) > now:
+            kept.pop()
+        return BarSeries(self.symbol, self.interval, kept)
+
+    def missed_bars(self, now: dt.datetime) -> int:
+        """Regular-session bars that should have printed since the newest one.
+
+        Bar time, not fetch time. A cached series whose vendor has stopped
+        advancing still returns 200 on every request, so the fetch clock reads
+        fresh while the bars describe a market that has moved on -- that is the
+        exact failure this measures.
+
+        Elapsed *session* time, from the exchange calendar, so the count does
+        not climb overnight, at a weekend or through a holiday. Nothing should
+        have printed then, so nothing is missing, and an evening read of the
+        15:55 bar is the last thing that traded rather than a fault.
+
+        A series more than ``_MISSED_HORIZON_DAYS`` days behind is not counted
+        bar by bar; it returns a deliberately huge number, because anything that
+        far back is past every threshold a caller could set and walking the
+        calendar for it is waste.
+        """
+        if now.tzinfo is None:
+            raise ValueError("timestamp must be timezone-aware")
+        interval = self.interval_s()
+        newest = self.latest
+        if newest is None or interval is None:
+            return 0
+        since = newest.ts + dt.timedelta(seconds=interval)
+        if now <= since:
+            return 0
+        if (now - since).days > _MISSED_HORIZON_DAYS:
+            return _MISSED_UNBOUNDED
+
+        from tbot.market_calendar import session_for
+
+        elapsed = 0.0
+        day = since.astimezone(ET).date()
+        last_day = now.astimezone(ET).date()
+        while day <= last_day:
+            session = session_for(day)
+            if session is not None:
+                lo = max(session.open, since)
+                hi = min(session.close, now)
+                if hi > lo:
+                    elapsed += (hi - lo).total_seconds()
+            day += dt.timedelta(days=1)
+        return int(elapsed // interval)
 
     def closes(self) -> list[float]:
         return [b.close for b in self.bars]

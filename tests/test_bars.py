@@ -34,6 +34,13 @@ CHART_HOST = "https://stockanalysis.com/api/charts"
 SESSIONS = [dt.date(2026, 8, 31), dt.date(2026, 9, 1), dt.date(2026, 9, 2),
             dt.date(2026, 9, 3), dt.date(2026, 9, 4)]
 
+# The instant the capture's last bar closed. `read_regime` takes a clock, since
+# a chart read depends on which bar has finished and on whether the series still
+# describes this market, and neither is a property of the series alone. Every
+# fixture read here is therefore taken at the moment the fixture was current --
+# without it these assert what the chart says about a week-old file.
+CAPTURED_AT = dt.datetime(2026, 9, 4, 16, 0, tzinfo=ET)
+
 
 @pytest.fixture(scope="session")
 def candles() -> dict:
@@ -83,8 +90,8 @@ def test_reading_the_epoch_as_utc_silently_deletes_the_chart_read(series, candle
 
     assert len(series.regular_session()) == 390
     assert len(wrong.regular_session()) == 150
-    assert read_regime(series.regular_session()).is_known
-    assert not read_regime(wrong.regular_session()).is_known
+    assert read_regime(series.regular_session(), now=CAPTURED_AT).is_known
+    assert not read_regime(wrong.regular_session(), now=CAPTURED_AT).is_known
 
 
 def test_eastern_epoch_tracks_daylight_time_rather_than_a_fixed_offset():
@@ -287,7 +294,7 @@ def test_the_regime_is_readable_from_one_fetch_of_this_source(series):
     more. If the vendor ever shortens the window, this fails rather than
     quietly returning to a neutral chart factor.
     """
-    regime = read_regime(series.regular_session())
+    regime = read_regime(series.regular_session(), now=CAPTURED_AT)
     assert regime.is_known
     assert regime.momentum is not Momentum.UNKNOWN
     assert regime.bars_used == 390
@@ -413,3 +420,127 @@ def test_the_chart_reads_a_gap_adjusted_series():
     src = inspect.getsource(regime_mod.read_regime)
     assert "gap_adjusted" in src, \
         "read_regime still feeds raw session boundaries to RSI and MACD"
+
+
+# ------------------------------------------------- the bar that has not closed
+def test_the_chart_read_a_bar_that_had_not_closed_yet(series):
+    """Signals fire on a bar's close and fill on the next.
+
+    The permitted source re-fetches its 5D window while the market is open, so
+    during a session the newest row is a partial bar whose high, low and close
+    are still moving. `read_regime` took its RSI, its MACD histogram and its
+    crossover flag from that row, which is a same-bar fill in another costume:
+    the number it produces is not the number the bar will end on, and by the
+    time it is final the moment has passed. `shift_for_execution` exists to
+    prevent precisely this and had no caller anywhere in the tree.
+
+    Measured as an invariant rather than a value: what the still-forming bar
+    happens to be doing must not reach the chart at all. Here it is doing
+    something extreme, so pre-fix the two reads differ by 5 RSI points.
+    """
+    regular = series.regular_session()
+    forming = regular.bars[-1]                      # 15:55, closes at 16:00
+    two_minutes_in = dt.datetime(2026, 9, 4, 15, 57, tzinfo=ET)
+
+    spiked = BarSeries("TSLA", "5m", [
+        *regular.bars[:-1],
+        Bar(ts=forming.ts, open=forming.open, high=forming.close * 1.05,
+            low=forming.low, close=forming.close * 1.05,
+            volume=forming.volume)])
+
+    honest = read_regime(regular, now=two_minutes_in)
+    tampered = read_regime(spiked, now=two_minutes_in)
+    assert honest.is_known and tampered.is_known
+    assert honest.rsi == tampered.rsi, \
+        "the forming bar reached the chart; its close is not final"
+    assert honest.macd_histogram == tampered.macd_histogram
+    assert honest.just_crossed == tampered.just_crossed
+    assert honest.bars_used == 389, "the 15:55 bar has not closed at 15:57"
+
+    # And once it has closed, it counts -- the rule is a delay, not a deletion.
+    after = read_regime(regular, now=dt.datetime(2026, 9, 4, 16, 0, tzinfo=ET))
+    assert after.bars_used == 390
+
+
+def test_closed_only_drops_the_forming_bar_and_nothing_else(series):
+    """The trim is one bar during a session and none outside it."""
+    regular = series.regular_session()
+    assert regular.interval_s() == 300.0
+
+    mid = dt.datetime(2026, 9, 4, 15, 57, tzinfo=ET)
+    assert len(regular.closed_only(mid)) == 389
+    # Exactly at the close, the bar is complete: [T, T+interval) is half-open.
+    assert len(regular.closed_only(dt.datetime(2026, 9, 4, 16, 0, tzinfo=ET))) == 390
+    assert len(regular.closed_only(dt.datetime(2026, 9, 8, 9, 0, tzinfo=ET))) == 390
+
+    with pytest.raises(ValueError):
+        regular.closed_only(dt.datetime(2026, 9, 4, 15, 57))
+
+
+# ------------------------------------------ staleness measured on the bar clock
+def test_a_series_that_stopped_advancing_read_as_fresh(series):
+    """The staleness bound measured the fetch, so a stalled feed looked healthy.
+
+    The loop caches bars and bounds the cache at 900 seconds of *fetch* age. A
+    vendor that keeps answering 200 with a window that has stopped advancing
+    resets that clock on every cycle, so the chart reads as perfectly fresh
+    while its newest bar is hours behind the market -- which is the shape of
+    outage this source has already shown: a single 400 at 04:19 and 200s again
+    minutes later, with nothing in the response to say the content had frozen.
+
+    Measured on the bar clock instead, against the exchange calendar.
+    """
+    regular = series.regular_session()               # newest bar 09-04 15:55
+
+    # Half an hour into a session with nothing new since the previous close.
+    # 2026-09-07 is Labor Day, so the next session is Tuesday the 8th.
+    stalled = dt.datetime(2026, 9, 8, 10, 0, tzinfo=ET)
+    assert regular.missed_bars(stalled) == 6
+    absent = read_regime(regular, now=stalled)
+    assert not absent.is_known, "a chart from a frozen feed is not a chart"
+    assert absent.rsi is None and absent.macd_histogram is None
+    assert "missing" in " ".join(absent.notes)
+    # The reason must be the real one. An operator told "not enough bars" while
+    # the feed is frozen is being pointed at the wrong fault.
+    assert "missing" in absent.describe()
+
+    # Live check of the same path, 2026-09-09 02:05 ET: the source returned 312
+    # bars with the newest at 2026-09-08 15:55, and this read 0 missing and a
+    # readable chart -- nothing was due to print. The identical series read at
+    # 11:00 the next morning reports 18 missing and an absent chart.
+
+
+def test_bar_staleness_counts_session_time_not_wall_clock(series):
+    """Nothing prints overnight, so nothing is missing overnight.
+
+    A wall-clock bound would mark the chart absent every evening and all
+    weekend, when the 15:55 bar is simply the last thing that traded. The count
+    is elapsed *session* time from the exchange calendar, which is also why a
+    holiday costs nothing: 2026-09-07 is Labor Day.
+    """
+    regular = series.regular_session()               # newest bar 09-04 15:55
+    for when in (dt.datetime(2026, 9, 4, 20, 0, tzinfo=ET),      # that evening
+                 dt.datetime(2026, 9, 6, 12, 0, tzinfo=ET),      # the Sunday
+                 dt.datetime(2026, 9, 7, 12, 0, tzinfo=ET),      # Labor Day
+                 dt.datetime(2026, 9, 8, 9, 29, tzinfo=ET)):     # before open
+        assert regular.missed_bars(when) == 0, when
+        assert read_regime(regular, now=when).is_known, when
+
+
+def test_a_short_stall_inside_a_session_is_tolerated_and_a_long_one_is_not():
+    """Three bars, matching the 900-second bound the loop already uses.
+
+    Fifteen minutes of a five-minute series is three of its rows missing and a
+    market that has probably not moved far. An hour is twelve, and the RSI it
+    produces is about a market that has gone.
+    """
+    from tbot.compute.regime import MAX_MISSED_BARS
+
+    last = dt.datetime(2026, 9, 4, 15, 25, tzinfo=ET)            # closes 15:30
+    one = BarSeries("TSLA", "5m", [Bar(ts=last, open=1.0, high=1.0, low=1.0,
+                                       close=1.0, volume=1.0)])
+    assert MAX_MISSED_BARS == 3
+    assert one.missed_bars(dt.datetime(2026, 9, 4, 15, 29, tzinfo=ET)) == 0
+    assert one.missed_bars(dt.datetime(2026, 9, 4, 15, 40, tzinfo=ET)) == 2
+    assert one.missed_bars(dt.datetime(2026, 9, 4, 15, 45, tzinfo=ET)) == 3
+    assert one.missed_bars(dt.datetime(2026, 9, 4, 15, 56, tzinfo=ET)) == 5
