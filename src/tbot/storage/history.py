@@ -52,22 +52,36 @@ def _atm_iv(snap: ChainSnapshot, near: float = 0.02) -> float | None:
     return st.median(ivs) if ivs else None
 
 
+# Every column the upsert can change is refreshed, `source` and the provenance
+# of the age included. Refreshing the numbers while leaving the label was how
+# one row came to hold Nasdaq's spot under `source='cboe_delayed'` — two feeds
+# blended inside one snapshot, which is the one thing a snapshot promises never
+# to be, and disagreements of 3x on the same day's volume are what that rule
+# was written for.
 _CHAIN_SUMMARY_SQL = """INSERT INTO chain_summary
      (snapshot_ts, source, spot, contracts_seen, contracts_usable,
-      atm_iv, put_call_oi_ratio, data_age_s, recorded_at)
-   VALUES (?,?,?,?,?,?,?,?,?)
+      atm_iv, put_call_oi_ratio, data_age_s, age_is_measured, assumed_delay_s,
+      recorded_at)
+   VALUES (?,?,?,?,?,?,?,?,?,?,?)
    ON CONFLICT(snapshot_ts) DO UPDATE SET
-     spot=excluded.spot, contracts_usable=excluded.contracts_usable,
-     atm_iv=excluded.atm_iv, data_age_s=excluded.data_age_s"""
+     source=excluded.source, spot=excluded.spot,
+     contracts_seen=excluded.contracts_seen,
+     contracts_usable=excluded.contracts_usable,
+     atm_iv=excluded.atm_iv, put_call_oi_ratio=excluded.put_call_oi_ratio,
+     data_age_s=excluded.data_age_s,
+     age_is_measured=excluded.age_is_measured,
+     assumed_delay_s=excluded.assumed_delay_s,
+     recorded_at=excluded.recorded_at"""
 
 _GEX_SQL = """INSERT INTO gex_levels
      (snapshot_ts, total_gex, call_gex, put_gex, zero_gamma_level,
-      call_wall, put_wall, recorded_at)
-   VALUES (?,?,?,?,?,?,?,?)
+      call_wall, put_wall, source, recorded_at)
+   VALUES (?,?,?,?,?,?,?,?,?)
    ON CONFLICT(snapshot_ts) DO UPDATE SET
      total_gex=excluded.total_gex, call_gex=excluded.call_gex,
      put_gex=excluded.put_gex, zero_gamma_level=excluded.zero_gamma_level,
-     call_wall=excluded.call_wall, put_wall=excluded.put_wall"""
+     call_wall=excluded.call_wall, put_wall=excluded.put_wall,
+     source=excluded.source, recorded_at=excluded.recorded_at"""
 
 
 def _chain_summary_row(snap: ChainSnapshot) -> tuple:
@@ -78,10 +92,20 @@ def _chain_summary_row(snap: ChainSnapshot) -> tuple:
     """
     call_oi = sum(q.open_interest for q in snap.quotes if q.right == "C")
     put_oi = sum(q.open_interest for q in snap.quotes if q.right == "P")
+    # How the age was arrived at, recorded beside the age. Every chain source
+    # here stamps `publisher_stamped=False` at least sometimes — Cboe and Yahoo
+    # always, Nasdaq whenever the payload carries no `lastTrade` — so the age is
+    # routinely an assumed 900 or 1800 seconds rather than a measurement. All
+    # 3,057 rows of the live history read as measured freshness, and a study of
+    # how staleness affected fills would have been drawn from a constant nobody
+    # observed. The assumed delay is NULL when the age *was* measured: an
+    # assumption that was not made is not an assumption of zero.
     return (snap.snapshot_ts.isoformat(), snap.source, snap.spot,
             len(snap.quotes), len(snap.quotable()), _atm_iv(snap),
             (put_oi / call_oi) if call_oi else None,
-            int(snap.data_age_s or 0), utcnow_iso())
+            int(snap.data_age_s or 0), int(snap.age_is_measured),
+            None if snap.age_is_measured else float(snap.assumed_delay_s),
+            utcnow_iso())
 
 
 def _gex_row(snap: ChainSnapshot, asof: dt.date) -> tuple:
@@ -97,9 +121,15 @@ def _gex_row(snap: ChainSnapshot, asof: dt.date) -> tuple:
     expiries = sorted({q.expiry for q in snap.usable_for_gex()})
     front = walls_for_expiry(snap, expiries[0]) if expiries else None
     flip = zero_gamma_level(gamma_profile(snap, asof))
+    # The source travels with the gamma reading. Nasdaq publishes no greeks and
+    # this repository solves them from the quoted mid; Cboe publishes the
+    # vendor's. Both were landing in one column with no way to tell a modelled
+    # number from a recorded one — 3,059 live rows of blended tiers — and the
+    # join back to `chain_summary` cannot recover it, because that row is
+    # overwritten by whichever feed last carried the timestamp.
     return (snap.snapshot_ts.isoformat(), g.total, g.call_total, g.put_total,
             flip, front.call_wall if front else None,
-            front.put_wall if front else None, utcnow_iso())
+            front.put_wall if front else None, snap.source, utcnow_iso())
 
 
 def record_snapshot(conn: sqlite3.Connection, snap: ChainSnapshot,

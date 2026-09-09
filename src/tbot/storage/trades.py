@@ -39,13 +39,21 @@ import logging
 import sqlite3
 
 from tbot.broker.base import Fill, PlacedOrder
-from tbot.storage.db import utcnow_iso, write_lock
+from tbot.storage.db import (
+    NO_CANDIDATE,
+    REJECTION_KEY,
+    STAGE_ERROR,
+    looks_like_a_raised_stage,
+    utcnow_iso,
+    write_lock,
+)
 
 log = logging.getLogger(__name__)
 
 __all__ = [
     "load_fills",
     "rebuild_portfolio",
+    "record_account_snapshot",
     "record_decision",
     "record_order",
     "record_rejection",
@@ -191,21 +199,87 @@ def record_rejection(conn: sqlite3.Connection, *, as_of: dt.datetime,
                      rule_code: str, detail: str = "",
                      occ_symbol: str | None = None,
                      underlying: str = "TSLA") -> bool:
-    """One rule refusal. Cheap to write and the densest signal a dry run has."""
+    """One rule refusal. Cheap to write and the densest signal a dry run has.
+
+    **Idempotent on ``(as_of, rule_code, detail, contract_id)``**, which is the
+    natural key this table went without while every other durable write here had
+    one. Measured on the live ledger 2026-09-09: rule R15 held 102 rows for 14
+    distinct refusals, because one portfolio-level verdict is emitted once per
+    candidate and each emission was a new autoincrement row. Two processes
+    against one ledger multiply that again and nothing would ever say so. The
+    multiplicity is not recoverable information as long as the caller passes no
+    contract: fifteen identical rows and one row written fifteen times are the
+    same bytes. Passing ``occ_symbol`` restores per-contract granularity.
+
+    **A crash is not a refusal.** ``NO_CANDIDATE`` is the code for "the cycle
+    produced nothing", and a stage that raised was landing under it: 128 of the
+    308 live ``NO_CANDIDATE`` rows were ``propose: AttributeError:
+    'DashboardState' object has no attribute 'intraday'`` — a bug that ran for a
+    session — sitting beside 162 considered refusals in the only durable record
+    of why the bot did not trade. A parser failure must never be
+    indistinguishable from a decision, so a raised stage is recorded as
+    ``STAGE_ERROR`` with its detail intact. Only ``NO_CANDIDATE`` is
+    reclassified: a named rule's own verdict keeps its rule code whatever it
+    says, because the code is the finding there.
+    """
+    if rule_code == NO_CANDIDATE and looks_like_a_raised_stage(detail):
+        rule_code = STAGE_ERROR
     now = utcnow_iso()
     try:
         with write_lock():
             cid = (_contract_id(conn, occ_symbol, underlying, now)
                    if occ_symbol else None)
             conn.execute(
-                """INSERT INTO rejection (as_of, rule_code, detail, contract_id,
-                                          recorded_at)
-                   VALUES (?,?,?,?,?)""",
+                f"""INSERT INTO rejection (as_of, rule_code, detail, contract_id,
+                                           recorded_at)
+                    VALUES (?,?,?,?,?)
+                    ON CONFLICT({REJECTION_KEY}) DO NOTHING""",
                 (as_of.isoformat(), rule_code, detail, cid, now),
             )
         return True
     except sqlite3.Error as exc:
         log.warning("rejection not recorded: %s", exc)
+        return False
+
+
+def record_account_snapshot(conn: sqlite3.Connection, *, as_of: dt.datetime,
+                            cash: float, equity: float, buying_power: float,
+                            realized_pnl: float, unrealized_pnl: float,
+                            friction_spent_today: float = 0.0) -> bool:
+    """One durable reading of account state. Idempotent on ``as_of``.
+
+    ``account_snapshot`` had a schema from the first commit and no writer: 0
+    rows on the live ledger beside 3,057 chain snapshots on 2026-09-09. So the
+    equity curve, the realised total and the day's friction lived only inside a
+    process that has already died six times, and after a restart there was
+    nothing to plot the run against — the fills can be replayed, but what the
+    account was worth at 10:31 on a given morning cannot be.
+
+    Re-recording the same instant overwrites rather than appends, so a retried
+    cycle cannot put two different equities on one timestamp.
+    """
+    now = utcnow_iso()
+    try:
+        with write_lock():
+            conn.execute(
+                """INSERT INTO account_snapshot
+                     (as_of, cash, equity, buying_power, realized_pnl,
+                      unrealized_pnl, friction_spent_today, recorded_at)
+                   VALUES (?,?,?,?,?,?,?,?)
+                   ON CONFLICT(as_of) DO UPDATE SET
+                     cash=excluded.cash, equity=excluded.equity,
+                     buying_power=excluded.buying_power,
+                     realized_pnl=excluded.realized_pnl,
+                     unrealized_pnl=excluded.unrealized_pnl,
+                     friction_spent_today=excluded.friction_spent_today,
+                     recorded_at=excluded.recorded_at""",
+                (as_of.isoformat(), float(cash), float(equity),
+                 float(buying_power), float(realized_pnl),
+                 float(unrealized_pnl), float(friction_spent_today), now),
+            )
+        return True
+    except sqlite3.Error as exc:
+        log.warning("account snapshot not recorded: %s", exc)
         return False
 
 
