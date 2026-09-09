@@ -62,6 +62,14 @@ class Watchdog:
 
     ``beat`` is called by the loop each cycle. ``expired`` is asked by the
     supervisor, which is not blocked by whatever the loop is stuck on.
+
+    **A stall leaves a mark that beating cannot rub out.** The observer in
+    ``_serve`` beats the watchdog itself once it has declared a stall, so the
+    warning fires once rather than every thirty seconds -- and that resets the
+    clock and advances ``beats``. Every reading taken afterwards therefore said
+    the loop was fine: ``expired()`` false, the cycle counter still climbing.
+    ``stalls`` is monotonic for that reason. It is the only evidence that
+    survives the reset, and it is what the supervisor reads to name the restart.
     """
 
     def __init__(self, timeout_s: float = 300.0):
@@ -69,11 +77,18 @@ class Watchdog:
         self._last = time.monotonic()
         self._lock = threading.Lock()
         self.beats = 0
+        self.stalls = 0
+        """Stall episodes since the process started. Never decremented."""
+        self.last_stall_idle_s: float | None = None
+        self._stall_open = False
 
     def beat(self) -> None:
         with self._lock:
             self._last = time.monotonic()
             self.beats += 1
+            # Progress ends the episode, so the next expiry counts as a new one.
+            # The count of episodes stands.
+            self._stall_open = False
 
     @property
     def idle_s(self) -> float:
@@ -81,7 +96,22 @@ class Watchdog:
             return time.monotonic() - self._last
 
     def expired(self) -> bool:
-        return self.idle_s > self.timeout_s
+        """Whether the heartbeat has stopped, latching the fact that it had.
+
+        Counted once per episode rather than once per call: this is asked by the
+        watch thread every thirty seconds *and* by every dashboard poll, so
+        counting each call would make the number a measure of how often somebody
+        looked.
+        """
+        idle = self.idle_s
+        if idle <= self.timeout_s:
+            return False
+        with self._lock:
+            if not self._stall_open:
+                self._stall_open = True
+                self.stalls += 1
+                self.last_stall_idle_s = idle
+        return True
 
 
 # ------------------------------------------------------------------ checkpoint
@@ -183,6 +213,32 @@ class Supervisor:
         raw = min(self.backoff_base_s * (2 ** max(attempt - 1, 0)), self.backoff_cap_s)
         return raw * (0.5 + random.random() * 0.5)
 
+    def _why_it_returned(self, stalls_before: int) -> str:
+        """Name a return that nothing raised for.
+
+        "Clean exit" was used for both endings, and they are not the same event.
+        A loop asked to come back by the watchdog returns exactly as a loop that
+        finished normally does -- `_serve`'s watch thread sets a flag and `run`
+        breaks on it -- so the one failure the watchdog exists to catch reached
+        `/api/resilience` as `reason: "clean exit"`, beside `stalled: false` and
+        a beat counter still climbing, because the watch thread had beaten the
+        watchdog on its way out.
+
+        The watchdog is asked here rather than trusted to have been asked: the
+        observer is a daemon thread on a thirty-second sleep and may be gone, or
+        the loop may have returned before it looked. `expired()` latches, so
+        asking is also what records the episode.
+        """
+        wd = self.watchdog
+        if wd is None:
+            return "clean exit"
+        wd.expired()
+        if wd.stalls > stalls_before:
+            idle = wd.last_stall_idle_s
+            return (f"stall: no heartbeat for "
+                    f"{idle if idle is not None else wd.timeout_s:.0f}s")
+        return "clean exit"                    # returned without being asked to
+
     def supervise(self) -> int:
         """Run until stopped. Returns how many restarts it took.
 
@@ -194,11 +250,12 @@ class Supervisor:
         while not self.stop_requested:
             started = time.monotonic()
             reason = ""
+            stalls_before = self.watchdog.stalls if self.watchdog is not None else 0
             try:
                 self.run()
                 if self.stop_requested:
                     break
-                reason = "clean exit"          # returned without being asked to
+                reason = self._why_it_returned(stalls_before)
             except KeyboardInterrupt:
                 log.info("interrupted by operator; not restarting")
                 break
