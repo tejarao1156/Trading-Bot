@@ -4,7 +4,7 @@ The operator's plan is virtual money, then a paper account, then real money. Thi
 is the gate between those, and its whole value is that it says no by default and
 gives a reason a person can check.
 
-Six conditions, all of which must hold. A stack of gates rather than a blended
+Eight conditions, all of which must hold. A stack of gates rather than a blended
 score, because a score lets a strong showing on one axis buy its way past a
 failure on another -- and the failures here are the ones that lose money:
 
@@ -32,10 +32,20 @@ strategies that lose money on every trade they win.
 **Drawdown within its limit.** A path that would have been abandoned by a person
 watching it is not a path the account survived.
 
-And one condition the gate cannot check, recorded rather than assumed: the number
-of configurations tried before this one. A result selected from thirty attempts
-is a different claim from the same result produced by one, and `TrialRegistry`
-holds the count so `verdict` can report it alongside.
+**The most recent third still standing.** The chart rules returned +$238,827
+across 2020-2021 and -$31,069 across 2025-2026; pooled, the total looks like an
+edge and describes a market that no longer exists.
+
+**A per-trade Sharpe above what the search alone produces.** The best of N
+strategies whose true Sharpe is exactly zero has an expected in-sample Sharpe
+that grows with N, so a result under that benchmark is what searching produces
+from noise. This is the second place the trial count binds, and the one that
+looks at the *size* of the edge rather than at how often it was right.
+
+The trial count reaches both of those. It widens the Wilson bound through the
+Sidak correction and it raises the noise benchmark, so a result selected from
+thirty attempts is judged as the weaker claim it is. `TrialRegistry` holds the
+count, and it counts abandoned configurations too.
 """
 
 from __future__ import annotations
