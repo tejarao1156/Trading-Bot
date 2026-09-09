@@ -28,6 +28,7 @@ from tbot.broker.base import Broker
 from tbot.broker.simulator import SimulatedBroker
 from tbot.compute.conviction import CHART_CAP_WHEN_LIVE
 from tbot.compute.decision import ACT_THRESHOLD, apply_volatility, rank_contracts
+from tbot.compute.freshmark import Mark, shift_marks
 from tbot.compute.marketview import (
     build_view,
     chart_only_reading,
@@ -1569,27 +1570,102 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
         wins where it has one. What the fallback prevents is a *missing* mark,
         which is a different thing from a disagreeing one.
         """
-        marks: dict[str, float] = {}
+        now_ = dt.datetime.now(dt.UTC)
         snap = latest.get("chain")
-        if snap is not None:
-            marks = {q.occ_symbol: q.mid for q in snap.quotes if q.mid is not None}
-
         held = [p.occ_symbol for p in dashboard.portfolio.open_positions] \
             if dashboard is not None and dashboard.portfolio is not None else []
-        missing = [occ for occ in held if occ not in marks]
-        if not missing:
-            return marks
 
-        for older in reversed(latest.get("recent", [])):
-            for q in older.quotes:
-                if q.occ_symbol in missing and q.mid is not None:
-                    marks[q.occ_symbol] = q.mid
-            missing = [occ for occ in missing if occ not in marks]
-            if not missing:
-                break
+        detail: dict[str, Mark] = {}
+        if snap is not None:
+            # The book is 900 seconds old -- measured four ways, and the stamp
+            # that said otherwise was the *underlying's* clock. Held contracts
+            # in the traded delta band are corrected to the underlying's own
+            # real-time print before the exit rules read them; everything else
+            # comes back on the recorded mid, labelled as such.
+            #
+            # **The number used is the snapshot's own.** `underlying_last`
+            # ships in the same payload as the book, from the same vendor, so
+            # correcting with it introduces no second source and the
+            # never-mix-sources rule is untouched. The independent quote above
+            # is a *veto only*: if the two disagree by more than the measured
+            # break-even of $0.75, nothing is shifted at all. A second opinion
+            # that can refuse but cannot contribute a number is a check, not a
+            # blend.
+            live = snap.underlying_last
+            check = getattr(getattr(dashboard, "quote", None), "last", None)
+            disagreement = (abs(live - check)
+                            if live is not None and check else None)
+            # None, not 0.0. Outside the session Nasdaq's line is date-only
+            # -- `LAST TRADE: $367.81 (AS OF SEP 9, 2026)` -- so the price has
+            # no clock at all, and stamping it zero seconds old was "unknown is
+            # not zero" broken inside the field added to carry provenance.
+            # Measured tonight: 178 marks shifted with effective_age_s 0.0.
+            age = (max(0.0, (now_ - snap.underlying_last_ts).total_seconds())
+                   if snap.underlying_last_ts else None)
+            detail = shift_marks(
+                snap.quotes, book_spot=snap.spot, live_spot=live,
+                book_age_s=snap.data_age_s, now=now_,
+                spot_disagreement=disagreement, only=set(held),
+                live_spot_age_s=age)
+
+        missing = [occ for occ in held if occ not in detail]
         if missing:
-            log.info("no mark for %s in any recent snapshot", ", ".join(missing))
-        return marks
+            for older in reversed(latest.get("recent", [])):
+                for q in older.quotes:
+                    if q.occ_symbol in missing and q.mid is not None:
+                        # A fallback mark is never shifted: it came from a
+                        # different snapshot, so the move that would correct it
+                        # is not the one measured here.
+                        detail[q.occ_symbol] = Mark(
+                            value=q.mid, basis="recorded",
+                            effective_age_s=older.data_age_s)
+                missing = [occ for occ in missing if occ not in detail]
+                if not missing:
+                    break
+            if missing:
+                log.info("no mark for %s in any recent snapshot",
+                         ", ".join(missing))
+
+        # Provenance is recorded even though the engine consumes floats: which
+        # basis a decision was taken on has to be answerable afterwards, and a
+        # bare float cannot answer it.
+        #
+        # Written before the return, and never overwritten by a later call in
+        # the same cycle: `get_marks` runs twice -- once inside `tick` for the
+        # decision and once afterwards for the dashboard -- and `held` is read
+        # live, so a contract sold this cycle drops out of the second call and
+        # its basis was being rewritten from "shifted" to "recorded". The one
+        # contract whose basis has to be answerable is the one that just
+        # traded, so the first write of a cycle wins.
+        stamp = latest.get("marks_cycle")
+        if stamp != now_.replace(microsecond=0) or not latest.get("marks_detail"):
+            latest["marks_cycle"] = now_.replace(microsecond=0)
+            latest["marks_detail"] = detail
+            if dashboard is not None:
+                dashboard.marks_detail = detail
+
+        # **The RECORDED basis is what the engine acts on, deliberately.**
+        #
+        # The correction is measured to improve the exit *decision* 13x, and it
+        # improves the *execution* by exactly zero: `exit_limit` prices off the
+        # recorded bid and the simulator fills against the same 900s quote. A
+        # trigger that is corrected while the fill is not makes the error
+        # one-sided -- the stop fires precisely when `delta * move` is large and
+        # negative, which is exactly when the stale bid is most flattering.
+        # Measured end to end on a live book at the p90 fifteen-minute move: the
+        # paper result is flattered by **$99.59 per contract** ($25.82 at the
+        # median), and the limit sits $1.00 above the true live bid, so on a
+        # real venue it does not fill at all -- "orders rested forever while the
+        # strategy believed it was in the market".
+        #
+        # So the shift ships observable and inert. `marks_detail` carries what
+        # it would have said, which is how a session's worth of evidence gets
+        # collected before anything acts on it. Switching to `m.value` requires
+        # the fill to be made consistent with the trigger first -- the simulator
+        # filling a sell at the worse of the recorded and corrected prices --
+        # and that is a change to the pessimistic-by-construction guarantee,
+        # not a flag flip.
+        return {occ: m.recorded for occ, m in detail.items()}
 
     def get_held_quotes(missing: list[str]) -> dict:
         """The most recent quote for each named contract, from any snapshot.
@@ -1793,7 +1869,26 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
                 # publisher's stamp where there is one, and from the source's
                 # declared delay where there is not. The assumed case is the
                 # conservative reading and is the right one to police on.
-                content = now - dt.timedelta(seconds=max(0.0, attempt.age_s))
+                # `age_s` is now a CONSTANT for a source whose book carries no
+                # timestamp -- which, since the stamp fix, is Nasdaq always. A
+                # constant cannot detect a frozen feed: a vendor returning HTTP
+                # 200 with an unchanging payload read `healthy` at six hours
+                # old, where the old code called it DEAD at two. That is "a 200
+                # response is not health" reintroduced by the very change that
+                # made the age honest, and it is a sizing change too, because
+                # DEGRADED is what pins the ladder to L3 and half size.
+                #
+                # The replacement signal is parsed in the same snapshot: the
+                # underlying's own print is stamped on 291 of 300 in-session
+                # polls, and it moves when the vendor is alive. Falling back to
+                # the age only when that is absent keeps the conservative
+                # reading for sources that publish nothing.
+                stamped_at = (
+                    getattr(selection.snapshot, "underlying_last_ts", None)
+                    if (selection.snapshot is not None
+                        and attempt.name == selection.chosen) else None)
+                content = stamped_at or (
+                    now - dt.timedelta(seconds=max(0.0, attempt.age_s)))
                 health.record_success(now, content_ts=content)
             else:
                 health.record_failure(now, attempt.error)

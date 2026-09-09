@@ -69,8 +69,35 @@ __all__ = ["ASSUMED_DELAY_S", "NasdaqChainClient", "parse_nasdaq"]
 
 _URL = "https://api.nasdaq.com/api/quote/{symbol}/option-chain"
 
-# Nasdaq stamps its own "AS OF" time on the last trade, so the age is measured
-# rather than assumed whenever that parses. This is the fallback when it does not.
+# The option book carries no timestamp of its own, so its age is always assumed.
+#
+# This constant used to be a fallback for when Nasdaq's stamp failed to parse,
+# on the belief that a parsed stamp measured the book. It does not, and the
+# payload says so if you read every field: `data.table.asOf` is **null**, not
+# one of the 1,214 contract rows carries a timestamp, and the only clock in the
+# file is `data.lastTrade` -- which is the UNDERLYING STOCK's last trade, not an
+# option's. Measured against Nasdaq's own real-time stock feed over 7 paired
+# polls, `lastTrade` tracks it minute by minute: mean absolute difference
+# $0.272.
+#
+# So the code stamped a delayed option book with a real-time equity clock,
+# `publisher_stamped` came back True on every fetch during RTH, and this
+# constant became dead code exactly when it was needed. The live service
+# reported its chain as 25.6s old while the book was 947s old: a **37x**
+# understatement.
+#
+# Two independent measurements fix the number at 15 minutes rather than
+# guessing it. Put-call parity on 109 near-the-money pairs implied a spot with
+# sigma $0.14 -- an internally coherent book, cleanly dated to an earlier
+# moment -- and a lag fit against the tape found a sharp minimum at 15 minutes
+# (MAE $0.37 against $1.42 at zero lag). And Cboe, which declares its delay
+# honestly, is the same book: median mid difference **$0.000000** across 67
+# cycles and ~1,879 common contracts, 76.8% of rows byte-identical.
+#
+# This repository already learned this once, for Cboe, at `chain.py:284`: "The
+# header stamp is honest about when the *file* was written. It says nothing
+# about when the *prices* were true." Nasdaq's case is worse -- its stamp
+# describes a different instrument.
 ASSUMED_DELAY_S = 900.0
 
 _HEADERS = {
@@ -83,6 +110,30 @@ _HEADERS = {
 
 _AS_OF = re.compile(r"AS OF\s+([A-Z][a-z]{2}\s+\d{1,2},\s+\d{4}\s+\d{1,2}:\d{2}\s*[AP]M)",
                     re.I)
+
+_LAST_PRICE = re.compile(r"\$\s*([0-9][0-9,]*\.?[0-9]*)")
+"""The underlying's price out of the same `lastTrade` line the stamp came from.
+
+`LAST TRADE: $370.13 (AS OF SEP 9, 2026 10:03 AM ET)`. This is the stock, not an
+option, which is the whole reason the stamp was wrong -- and it is also why the
+price is useful: it is real-time, it costs no extra request, and it comes from
+the vendor already supplying the book, so using it to corroborate a spot does
+not mix a second source into the snapshot.
+"""
+
+
+def _last_price(last_trade: str | None) -> float | None:
+    """The underlying's last trade, or ``None``. Never a zero standing in."""
+    if not last_trade:
+        return None
+    m = _LAST_PRICE.search(last_trade)
+    if not m:
+        return None
+    try:
+        value = float(m.group(1).replace(",", ""))
+    except ValueError:
+        return None
+    return value if value > 0 else None
 
 
 def _num(value) -> float | None:
@@ -193,7 +244,13 @@ def parse_nasdaq(payload: dict, *, symbol: str, ingest_ts: dt.datetime,
     data = payload.get("data") or {}
     table = data.get("table") or {}
     rows = table.get("rows") or []
-    snapshot_ts, stamped = _as_of(data.get("lastTrade"), ingest_ts)
+    # `lastTrade` is read for the underlying's own freshness, never for the
+    # book's. `publisher_stamped` stays False because no field in this payload
+    # dates the option quotes -- see ASSUMED_DELAY_S above. Reading the equity
+    # clock as the option clock is the whole defect.
+    underlying_ts, underlying_stamped = _as_of(data.get("lastTrade"), ingest_ts)
+    underlying_last = _last_price(data.get("lastTrade"))
+    snapshot_ts, stamped = ingest_ts, False
 
     quotes: list[OptionQuote] = []
     year = asof.year
@@ -236,10 +293,20 @@ def parse_nasdaq(payload: dict, *, symbol: str, ingest_ts: dt.datetime,
                     "among them would read as standard", unnamed, len(rows),
                     symbol)
 
+    if underlying_stamped:
+        # Recorded rather than acted on: the gap between the equity clock and
+        # our ingest is a live check that the vendor is still publishing, and
+        # it is what made the delay measurable in the first place. It is not
+        # the book's age and must never be used as one.
+        log.debug("nasdaq underlying stamped %s; option book dated by "
+                  "assumption at %.0fs", underlying_ts, ASSUMED_DELAY_S)
+
     return ChainSnapshot(
         source="nasdaq_chain", snapshot_ts=snapshot_ts, ingest_ts=ingest_ts,
         spot=spot, quotes=quotes, publisher_stamped=stamped,
         assumed_delay_s=ASSUMED_DELAY_S,
+        underlying_last=underlying_last,
+        underlying_last_ts=underlying_ts if underlying_stamped else None,
     )
 
 

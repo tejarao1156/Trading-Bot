@@ -219,6 +219,16 @@ class DashboardState:
     watchdog: object | None = None
     learning: dict = field(default_factory=dict)
     daily_closes: list = field(default_factory=list)
+    marks_detail: dict = field(default_factory=dict)
+    """Every held contract's mark with the basis it was taken on.
+
+    The engine consumes bare floats, and a float cannot say whether the market
+    printed it or a model produced it. The same number reaches the exit rules,
+    `equity` and the kill switch, so the basis has to be recorded somewhere or
+    "provenance travels with every result" is unenforceable exactly where it
+    matters most.
+    """
+
     opening_drive: object | None = None
     """The last :class:`DriveReading`: whether the drive fired, and why not.
 

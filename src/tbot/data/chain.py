@@ -191,6 +191,23 @@ class ChainSnapshot:
     Free web option quotes are conventionally 15 minutes behind. Assuming zero
     would let the bot price a trade as though it had live data.
     """
+    underlying_last: float | None = None
+    """The underlying's own last trade, when the source ships one.
+
+    Separate from :attr:`spot` on purpose. ``spot`` is derived from the option
+    book by put-call parity and is therefore exactly as old as the book -- 900
+    seconds. This is the *stock's* price, and on Nasdaq it arrives in the same
+    payload and is genuinely real-time: measured 2026-09-09, its ``AS OF``
+    matched the capture minute on 11 of 11 polls and it agreed with an
+    independent real-time quote to a median of $0.012, max $0.110.
+
+    Reading one as the other is precisely the defect this field exists to end.
+    Its value here is to corroborate a real-time spot from elsewhere without a
+    second request or a second vendor, so a delayed book can be corrected on a
+    number two sources agree about.
+    """
+    underlying_last_ts: dt.datetime | None = None
+    """When that print happened, per the source. ``None`` when unstated."""
 
     @property
     def data_age_s(self) -> float:

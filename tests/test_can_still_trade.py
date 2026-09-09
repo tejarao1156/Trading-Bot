@@ -386,8 +386,20 @@ def test_a_narrower_chain_source_cannot_strand_an_open_position():
     src = inspect.getsource(build)
     assert 'latest.get("recent"' in src, "no history for the fallback to read"
     assert "del recent[:-4]" in src, "the history must be bounded"
-    # The chosen snapshot is consulted first, the history only for what is left.
-    chosen_at = src.find('marks = {q.occ_symbol: q.mid for q in snap.quotes')
+
+    # Asserted on the structure, not on one expression's exact text. This test
+    # previously searched for the literal line that built the mark dictionary,
+    # so renaming a local broke it while the behaviour was untouched -- the
+    # brittle-substring mistake this repository has already paid for twice.
+    #
+    # The invariant that actually matters: the chosen snapshot is consumed
+    # first, and the history is consulted only for what is still missing.
+    chosen_at = src.find("shift_marks(")
+    missing_at = src.find("missing = [occ for occ in held if occ not in detail]")
     fallback_at = src.find('for older in reversed(latest.get("recent"')
-    assert chosen_at != -1 and fallback_at != -1
-    assert chosen_at < fallback_at, "the chosen source must win where it quotes"
+    assert chosen_at != -1, "the chosen snapshot is no longer consumed first"
+    assert missing_at != -1, "nothing computes what the chosen source lacks"
+    assert fallback_at != -1, "the history fallback is gone"
+    assert chosen_at < missing_at < fallback_at, (
+        "the chosen source must win where it quotes, and the history may only "
+        "fill what is left")

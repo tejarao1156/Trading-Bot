@@ -475,13 +475,54 @@ def test_nasdaq_without_a_drilldown_url_keeps_the_requested_root_and_says_so(cap
     assert "drillDownURL" in caplog.text or "root" in caplog.text
 
 
-def test_nasdaq_uses_its_own_stamp_when_the_as_of_line_carries_a_time():
-    """During a session the AS OF line has a clock time, and it is Eastern."""
+def test_the_stocks_clock_is_never_read_as_the_option_books_age():
+    """This test asserted the defect, so it is replaced rather than adjusted.
+
+    It required `age_is_measured` to be True whenever Nasdaq's "AS OF" line
+    carried a clock time. That line is the **underlying stock's** last trade,
+    not an option's: `data.table.asOf` is null and not one of the 1,214 contract
+    rows carries a timestamp. Measured against Nasdaq's own real-time equity
+    feed over 7 paired polls, `lastTrade` tracks it minute by minute (mean
+    absolute difference $0.272) while the option book behind it is a quarter of
+    an hour old.
+
+    So the stamp always parsed during a session, `ASSUMED_DELAY_S` became dead
+    code exactly when it was needed, and the live service reported a 947s-old
+    book as 25.6s old -- a 37x understatement that defeated R9, inflated the
+    data-quality factor from 0.636 to 0.879, and priced every mark the exit
+    rules read. It cost a real stop: on 2026-09-09 a position was sold at $1.40
+    on a stale mark while it was worth about $1.88 and was down 33%, not the
+    50% the mark showed.
+
+    Two independent measurements put the true delay at 15 minutes: a lag fit
+    against the tape with a sharp minimum at 15 min (MAE $0.37 vs $1.42 at zero
+    lag), and Cboe -- which declares its 900s delay honestly -- carrying the
+    same book, median mid difference $0.000000 over ~1,879 common contracts.
+    """
     snap = _parse_nasdaq(
         [_nasdaq_row()],
         last_trade="LAST TRADE: $368.16 (AS OF SEP 9, 2026 10:03 AM)")
-    assert snap.age_is_measured
-    assert snap.snapshot_ts == dt.datetime(2026, 9, 9, 14, 3, tzinfo=dt.UTC)
+    assert not snap.age_is_measured, (
+        "a parsed equity stamp must not mark the option book as measured")
+    assert snap.assumed_delay_s == 900.0
+    assert snap.data_age_s >= 900.0, (
+        f"the book reported {snap.data_age_s:.0f}s; the assumed delay must be "
+        f"applied, not skipped")
+
+
+def test_the_option_books_age_does_not_depend_on_the_stamp_parsing():
+    """Whether the equity line parses or not, the book's age is the same.
+
+    The old code produced two wildly different ages from the same book
+    depending on a regex matching a *different instrument's* timestamp. That
+    made staleness a property of Nasdaq's string formatting.
+    """
+    with_stamp = _parse_nasdaq(
+        [_nasdaq_row()],
+        last_trade="LAST TRADE: $368.16 (AS OF SEP 9, 2026 10:03 AM)")
+    without = _parse_nasdaq([_nasdaq_row()], last_trade="LAST TRADE: $368.16")
+    assert with_stamp.data_age_s == without.data_age_s
+    assert with_stamp.age_is_measured is without.age_is_measured is False
 
 
 # ------------------------------------------------- the same rule, at Cboe

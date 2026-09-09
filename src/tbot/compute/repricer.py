@@ -301,7 +301,7 @@ def reprice(
     staleness_sigmas: float = 1.0,
     model_error_abs: float = 0.20,
     model_error_relative: float = 0.02,
-    american_puts: bool = True,
+    american_puts: bool = False,
 ) -> RepricedQuote | None:
     """Reprice one contract at ``live_spot`` using the stale surface.
 
@@ -329,6 +329,37 @@ def reprice(
 
     t = years_to_expiry(now or _as_datetime(asof), quote.expiry)
     if quote.right == "P" and american_puts:
+        # Off by default, and the reason is a measurement rather than a
+        # preference.
+        #
+        # **The pricing model must match the model the volatility was solved
+        # with.** Every implied vol on this surface was produced by inverting
+        # the *European* `bs_price` -- `nasdaq_chain.py:181` and the Cboe path
+        # both call `implied_vol`, which has no American branch. Pricing a put
+        # back through an American binomial therefore adds the early-exercise
+        # premium to a number that never had it removed, and the error is not
+        # small.
+        #
+        # Measured on a live chain by repricing every quote at its *own* spot,
+        # where the only correct answer is its own mid (877 puts, 919 calls):
+        #
+        #     american_puts=True    puts  median +$0.157  mean +$0.487
+        #                                 p90 +$1.40      max +$3.63
+        #     american_puts=False   puts  median +$0.000  mean +$0.015
+        #     calls, either way           median +$0.000
+        #
+        # That is **+$15.65 per contract at the median** and up to +$363 on the
+        # deep in-the-money puts where early exercise is worth most -- an
+        # identity operation returning a number the market never printed, in
+        # the direction that makes every put look cheap to sell and dear to
+        # hold. It also broke the comparison the repricer exists for: scored
+        # against the market's own later print, the full reprice lost to a
+        # one-line delta shift on puts, $20.83 against $11.66.
+        #
+        # An American put genuinely is worth more than a European one -- this
+        # repository's own greeks tests assert exactly that. The defect is the
+        # *mismatch*, not the binomial. Pass True only with a surface solved by
+        # American inversion, which nothing here currently produces.
         theo = binomial_put(live_spot, quote.strike, t, iv, r)
     else:
         theo = bs_price(live_spot, quote.strike, t, iv, quote.right, r)
