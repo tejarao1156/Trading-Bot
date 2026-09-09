@@ -55,6 +55,35 @@ def test_cboe_is_enabled_by_operator_decision_and_switchable():
     } or "source_cboe_enabled" in load_config(env={})
 
 
+def test_a_network_marked_test_does_not_run_unless_it_was_asked_for(request):
+    """A suite that reaches a third party is a suite that reports the weather.
+
+    The `network` marker was registered in `pyproject.toml` and honoured by
+    nobody: `addopts` does not deselect it, so `pytest tests/` called a live
+    vendor on every run. Measured here by patching `socket.connect` for the
+    whole suite: exactly one test connected out,
+    `test_bars.py::test_live_fetch_returns_a_readable_chart`, and it fails when
+    the vendor is slow, rate-limits, or -- as its own docstring records for
+    2026-09-08 -- simply publishes fewer bars than the regime reader needs.
+
+    A live test is worth keeping; it is the only thing that proves the live
+    path. It has to be asked for. `conftest.py` skips every `network` test
+    unless `--network` is given, so this asserts the gate rather than the
+    marker: a marker nothing acts on is what the defect was.
+    """
+    marked = [i for i in request.session.items
+              if i.get_closest_marker("network")]
+    if not marked:
+        pytest.skip("no network-marked test was collected in this run")
+    if request.config.getoption("--network"):
+        pytest.skip("--network was given; the live tests were asked for")
+    unguarded = [i.nodeid for i in marked if not i.get_closest_marker("skip")]
+    assert not unguarded, (
+        f"{unguarded} are marked `network` and will still run; the suite "
+        "reaches a third party by default and its results depend on that "
+        "third party's day")
+
+
 def test_the_database_is_created_and_migrated(app, tmp_path):
     import sqlite3
 
@@ -543,6 +572,42 @@ def test_a_cycle_survives_every_feed_failing(app):
             respx.get(spec.url).mock(return_value=httpx.Response(503))
     result = app.run_once(dt.datetime(2026, 9, 3, 20, 0, tzinfo=dt.UTC))
     assert result is not None, "a total ingest failure must not stop the cycle"
+
+
+# Deliberately positioned after the two cycle tests above: they are what fills
+# the cache, and a test for a leak has to run downstream of the leak.
+@respx.mock
+def test_a_403_feed_delivers_nothing_from_an_earlier_tests_cache(app):
+    """`_LAST_ITEMS` in `data/sources.py` is one dict for the whole process.
+
+    That is right in production -- one bot, one memory of what each feed last
+    said, replayed while the feed answers 304 -- and wrong in a suite, where
+    the previous test's items are still sitting in it. `test_a_single_cycle_
+    runs_with_every_feed_mocked`, nine lines up, leaves one story cached under
+    every one of the fifteen enabled feeds, including `marketwatch`.
+
+    The failure this reproduces was found in `test_fetch.py`: a feed mocked to
+    403 "delivered" stories, because the not-ok branch replays the cache rather
+    than dropping the feed's news for the cycle. The assertion under test is
+    then not measuring the mock at all -- it is measuring which test ran first.
+
+    `test_fetch.py` contains its own copy of this cleanup; the durable home is
+    `conftest.py`, so that every test file is isolated and not only that one.
+    """
+    from tbot.data.sources import _LAST_ITEMS, fetch_news
+
+    dead = next(s for s in NEWS_SOURCES if s.name == "marketwatch")
+    respx.get(dead.url).mock(return_value=httpx.Response(403))
+
+    assert not _LAST_ITEMS, (
+        "an earlier test's news is still cached process-wide; whatever this "
+        f"test asserts next is really about test order: {sorted(_LAST_ITEMS)}")
+
+    items, results = fetch_news(
+        app.fetcher, [dead], now=dt.datetime(2026, 9, 3, 14, 0, tzinfo=dt.UTC))
+
+    assert not results["marketwatch"].ok, "the feed really did refuse"
+    assert items == [], "a feed that has never answered has no news to replay"
 
 
 @respx.mock
@@ -1056,3 +1121,62 @@ def test_only_the_serve_path_watches_the_loop_for_a_stall(tmp_path, monkeypatch)
     assert "tbot-watchdog" in captured["threads"], \
         "a stalled cycle raises nothing; only an outside observer sees it"
     assert captured["max_cycles"] == 1
+
+
+# ------------------------------------- process-global state between tests
+def test_build_writes_the_operators_dotenv_into_the_process_environment(
+        tmp_path, monkeypatch):
+    """The polluter, stated plainly so the victim below is readable.
+
+    `build` calls `load_dotenv()`, which reads `.env` from the working
+    directory and fills in every key that is *absent* from `os.environ`. That
+    is correct for the bot -- it is how the operator's credentials reach a
+    process started from a launchd plist -- and it is a write to a global that
+    no `monkeypatch` undoes, because monkeypatch never saw it happen.
+
+    `ENV_OVERRIDES` is derived from every key in `DEFAULTS`, so a `.env` line
+    can set any config value at all. One test whose working directory happens
+    to hold a `.env` therefore reconfigures every later test in the session,
+    and `commission_per_contract` -- read lazily from `os.environ`, once, and
+    then cached in a module global -- is the sharpest edge of it: $0.65 a
+    contract is $1.30 a simulated round trip, a third of the $4.00 of bid-ask
+    on a 1.38/1.42 quote.
+    """
+    import os
+
+    from tbot.broker.fees import commission_per_contract
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text("TBOT_COMMISSION_PER_CONTRACT=0.65\n")
+    build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true"}).close()
+
+    assert os.environ.get("TBOT_COMMISSION_PER_CONTRACT") == "0.65", \
+        "build really does write .env into the process environment"
+    assert commission_per_contract() == 0.65, \
+        "and the fee model stamps it into a module global on first read"
+
+
+def test_the_previous_tests_dotenv_does_not_reprice_this_ones_fees():
+    """The victim. It runs immediately after the polluter, deliberately.
+
+    Two globals have to be put back for this to pass, and each is its own
+    fixture in `conftest.py`: `os.environ`, which `load_dotenv` wrote to behind
+    monkeypatch's back, and `tbot.broker.fees._commission_per_contract`, which
+    is `None` until the first fee is priced and is never re-read afterwards.
+    Restoring only the environment leaves the stamped $0.65 standing.
+
+    Nothing raises either way. The suite simply prices every simulated round
+    trip $1.30 differently depending on which test ran first, which is the same
+    class of defect as a kind simulator: a result that flatters or punishes for
+    a reason that is not the market.
+    """
+    import os
+
+    from tbot.broker.fees import commission_per_contract
+    from tbot.config import DEFAULTS
+
+    assert "TBOT_COMMISSION_PER_CONTRACT" not in os.environ, \
+        "an earlier test's .env is still in this process's environment"
+    assert commission_per_contract() == DEFAULTS["commission_per_contract"], \
+        ("fees are priced at the configured commission, not at whatever value "
+         "some earlier test happened to stamp into the module")
