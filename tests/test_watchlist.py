@@ -31,13 +31,15 @@ ASOF = dt.date(2026, 9, 4)
 HOLD_HOURS = ExitRules().max_hold_hours
 
 
-def row(strike=370.0, right="C", cost=125.0, iv=0.40, dte=7):
+def row(strike=370.0, right="C", cost=125.0, iv=0.40, dte=7,
+        spread_fraction=0.03, open_interest=5000):
     return ContractRow(
         occ_symbol=f"TSLA260911{right}{int(strike * 1000):08d}", strike=strike,
         right=right, expiry=EXPIRY, dte=dte, premium=cost / 100, cost=cost,
-        bid=cost / 100 - 0.02, ask=cost / 100 + 0.02, spread_fraction=0.03,
-        volume=800, open_interest=5000, vol_oi=0.16, gex=1e6, delta=0.16,
-        iv=iv, friction=3.0, unusual=False,
+        bid=cost / 100 - 0.02, ask=cost / 100 + 0.02,
+        spread_fraction=spread_fraction,
+        volume=800, open_interest=open_interest, vol_oi=0.16, gex=1e6,
+        delta=0.16, iv=iv, friction=3.0, unusual=False,
     )
 
 
@@ -49,6 +51,44 @@ def signal(confidence=0.34, *, r=None, blockers=(), action="hold", quantity=0,
     return ContractSignal(
         row=r or row(), direction="up", confidence=confidence, action=action,
         quantity=quantity, blockers=list(blockers), **f)
+
+
+# ------------------------------------------------------- the liquidity gate
+def test_the_watchlist_listed_contracts_r3_rejects_at_any_confidence():
+    """The module's own docstring said the input had passed the liquidity gate.
+    It was a comment, not a check, and the dashboard filtered on cost alone.
+
+    Measured on the captured chain, 2026-09-03: 9 of the 20 rows served by
+    ``/api/watchlist`` were contracts R3 rejects unconditionally -- mid under
+    the $0.50 premium floor, spread above 5% of mid, or open interest under 200.
+    No headline at any confidence could make those tradeable, so the panel whose
+    job is to name what the bot is waiting for was waiting on contracts it can
+    never buy.
+    """
+    cheap = row(cost=25.0)                              # $0.25 mid, under the floor
+    wide = row(strike=372.0, spread_fraction=0.30)      # 30% of mid
+    thin = row(strike=374.0, open_interest=12)          # 12 lots outstanding
+    good = row(strike=376.0)
+
+    out = build_watchlist([signal(r=r) for r in (cheap, wide, thin, good)],
+                          spot=SPOT)
+    assert [w.row.occ_symbol for w in out] == [good.occ_symbol]
+
+
+def test_a_row_with_no_two_sided_market_is_not_a_potential_buy():
+    """Unknown is not zero and it is certainly not a spread of zero: a row with
+    no spread fraction has no two-sided market to buy into."""
+    assert build_watchlist([signal(r=row(spread_fraction=None))], spot=SPOT) == []
+
+
+def test_the_callers_config_wins_over_the_loaded_default():
+    """The gate reads the bot's own config keys, so the panel and R3 cannot
+    disagree about what is liquid the way the proposer and R3 once did."""
+    thin = row(open_interest=12)
+    assert build_watchlist([signal(r=thin)], spot=SPOT) == []
+    loose = build_watchlist([signal(r=thin)], spot=SPOT,
+                            config={"min_open_interest": 10})
+    assert len(loose) == 1
 
 
 # ------------------------------------------------------------- probabilities
