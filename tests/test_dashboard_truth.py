@@ -480,3 +480,42 @@ def test_an_empty_state_has_a_view_and_does_not_raise():
     assert view.marks == {}
     assert view.as_json()["cycle_at"] is None
     assert isinstance(view, CycleView)
+
+
+def test_the_freshness_panel_lists_only_what_the_book_holds():
+    """It was serialising the whole chain on every five-second poll.
+
+    `shift_marks` returns a Mark for every quote with a mid, so `/api/freshness`
+    rendered **4,659 rows on a flat account** -- the operator saw a page that
+    would not stop scrolling, and the one line the panel exists to show was
+    buried under the entire option chain. The correction is only applied to held
+    contracts, so those are the only rows whose basis can differ from the book.
+    """
+
+    from fastapi.testclient import TestClient
+
+    from tbot.compute.freshmark import Mark
+    from tbot.risk.portfolio import Portfolio
+    from tbot.web.api import DashboardState, create_app
+
+    state = DashboardState()
+
+    class Snap:
+        spot = 368.0
+        underlying_last = 371.0
+        data_age_s = 900.0
+        age_is_measured = False
+        underlying_realtime = True
+
+    state.snapshot = Snap()
+    pf = Portfolio(starting_cash=5000.0)
+    state.portfolio = pf
+    # Two thousand quotes in the chain; none of them held.
+    state.marks_detail = {
+        f"TSLA260918C{i:08d}": Mark(value=1.0, basis="recorded",
+                                    effective_age_s=900.0, recorded=1.0)
+        for i in range(2000)
+    }
+    body = TestClient(create_app(state)).get("/api/freshness").json()
+    assert body["marks"] == [], (
+        f"a flat account rendered {len(body['marks'])} rows; it must render 0")

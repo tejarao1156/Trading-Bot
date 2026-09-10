@@ -480,6 +480,18 @@ def test_the_freshness_endpoint_shows_the_book_against_the_live_underlying():
         last = 371.02
 
     state.snapshot, state.quote = Snap(), Q()
+
+    # The panel lists only what the book holds, so the fixture must hold them.
+    # Without a position there is nothing whose basis could differ from the
+    # chain, and rendering the whole chain is the defect this filter closed.
+    from tbot.broker.base import Fill
+    from tbot.risk.portfolio import Portfolio
+    pf = Portfolio(starting_cash=5000.0)
+    for occ in ("TSLA260918C00380000", "TSLA260918C00400000"):
+        pf.apply_fill(Fill(occ_symbol=occ, quantity=1, price=1.0, fees=0.0,
+                           filled_at=dt.datetime(2026, 9, 9, 14, tzinfo=dt.UTC)))
+    state.portfolio = pf
+
     state.marks_detail = {
         "TSLA260918C00380000": Mark(value=4.80, basis="shifted",
                                     effective_age_s=6.0, shift=1.35,

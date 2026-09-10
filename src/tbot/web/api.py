@@ -1388,8 +1388,20 @@ def create_app(state: DashboardState) -> FastAPI:
         source_reason = (getattr(snap, "correction_unavailable_reason", None)
                          if snap is not None else None)
 
+        # Only what the book holds.
+        #
+        # `shift_marks` returns a Mark for every quote that has a mid, which is
+        # the whole chain -- so this rendered **4,659 rows on a flat account**,
+        # re-serialised on every five-second poll, and buried the one line it
+        # exists to show. The correction is only ever applied to held
+        # contracts, so those are the only rows that can differ from the book.
+        held = {p_.occ_symbol for p_ in state.portfolio.open_positions} \
+            if getattr(state, "portfolio", None) is not None else set()
+
         rows = []
         for occ, m in sorted(detail.items()):
+            if occ not in held:
+                continue
             value = getattr(m, "value", None)
             recorded = getattr(m, "recorded", None)
             if value is None or recorded is None:
