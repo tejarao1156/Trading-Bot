@@ -35,6 +35,53 @@ hard clock, and the two agree only while a position opens and closes inside one
 session, which today's session-end flatten happens to guarantee. The first hold
 that spans a night would have been charged 24/6.5 = 3.7 sessions of decay for
 one night, and a Friday-to-Monday hold 10.5 for a weekend.
+
+**Hardening the exit against a wrong mark.** The book this bot prices from is
+exactly 900 seconds old, measured four ways, and on 2026-09-10 the correction in
+``compute/freshmark`` is *refused* for the whole session -- the running service
+reports ``correction_available: false``, because Cboe's underlying print is as
+delayed as its own book. Both of the incidents this repository has had were
+exit-path failures on that stale book: on 2026-09-09 a stop fired at a true
+-33%, and on 2026-09-10 a position sat six minutes at a true +32% while the bot
+showed -2.4%. Three defences were measured against 139,000 replayed positions
+(139 contracts from the live 2026-09-10 book, carried along the running bot's
+own recorded spot path for 2026-09-08, 09 and 10, with marks lagged the measured
+900s). One was adopted and two were rejected, and the rejections are recorded
+here because a defence that was considered and measured is worth more than one
+that was never thought of:
+
+*Adopted -- the stop is measured on a price the position can be sold at.* See
+:func:`sellable_mark` and ``ExitRules.stop_fraction``.
+
+*Rejected -- requiring a breach to persist across N cycles.* Every N in 2..4
+lost money: -$6,598 at N=2, -$4,243 at N=3, -$10,390 at N=4 over the 139,000
+positions, against N=1. At N=2 it prevented 165 stops, only 55 of which the true
+path never justified, and even those 55 came back a median **$3.49 worse**,
+because a delayed mark is *lagged, not noisy*: a breach that appears in it
+happened fifteen minutes ago and has usually continued. Persistence is a defence
+against flicker, and the failure here is not flicker. The stops it did not
+prevent it merely delayed, at a median cost of $0.25 (N=2) to $2.29 (N=4) each.
+The book itself was checked rather than assumed, because the answer would have
+been different if it refreshed only every fifteen minutes -- a rule that asks
+the same frozen book the same question four times learns nothing from the
+repetition. It does not: thirteen consecutive live polls 62 seconds apart on
+2026-09-10 regenerated the vendor file on 12 of 12 cycles, and the mid moved on
+**28.8% to 98.6% of cycles** for the 139 contracts that pass every risk filter
+(42.9% to 100% inside the 0.30-0.65 delta band), against 5.7% to 35.6% across
+the whole 4,858-quote book. A held contract's mark really can un-breach between
+two cycles. Persistence is not structurally impossible here; it is measurably
+unprofitable, which is the stronger reason to leave it out.
+
+*Rejected -- refusing to act on a mark that fails a freshness check.* Every mark
+here fails one: the book is 900s old on its best day. Priced over the same
+139,000 positions, holding instead of stopping costs **-$54,470**, which is
+$10.55 for every one of the 5,161 positions that would have stopped, and the
+tail gets worse rather than better -- p01 from -$202 to -$210 and the worst
+single position from -$481 to -$504. The asymmetry is real but it points the
+other way: the stop *is* the bound. Refusing to stop does not make the loss
+bounded-and-known, it removes the only thing bounding it. What freshness may do
+here is add an exit -- ``UNPRICEABLE`` already does exactly that -- and never
+take one away.
 """
 
 from __future__ import annotations
@@ -48,7 +95,8 @@ from tbot.config import load_config
 from tbot.market_calendar import ET, session_for
 
 __all__ = ["MIN_TICK", "ExitDecision", "ExitReason", "ExitRules", "exit_limit",
-           "should_exit", "too_late_to_open", "trading_hours_between"]
+           "sellable_mark", "should_exit", "too_late_to_open",
+           "trading_hours_between"]
 
 MIN_TICK = 0.01
 """The smallest price an option order can carry.
@@ -124,7 +172,22 @@ class ExitRules:
     """
 
     stop_fraction: float = 0.50
-    """Cut at -50% of premium."""
+    """Cut at -50% of premium, measured on a price the position can be sold at.
+
+    The threshold is unchanged; what changed is what it is measured against. A
+    stop is a sell, so the money that comes back is the bid, and a stop
+    measured on the mid is realised half a spread below the number the rule
+    quotes. Measured on the live 2026-09-10 Cboe book over the 139 contracts
+    that pass every risk filter under the $800 cap: the half spread is a median
+    0.88% of entry (p90 1.39%), so the mid rule cut at a realised -50.9% and
+    the p90 contract at -51.4%. See :func:`sellable_mark`.
+
+    Deliberately *not* re-tuned to compensate. Over 139,000 replayed positions
+    the switch moved 231 decisions of 139,000 (0.166%), every one of them
+    towards stopping rather than away from it, and cost **$0.02 a position** --
+    +$2,947 in total, which on this sample is a wash. It is adopted because the
+    rule now means what it says, not because it earns anything.
+    """
 
     max_hold_hours: float = 2.0
     """Hard time limit, in trading hours.
@@ -315,18 +378,38 @@ def should_exit(
     opened_at: dt.datetime,
     expiry: dt.date,
     theta: float | None = None,
+    sellable: float | None = None,
     rules: ExitRules | None = None,
 ) -> ExitDecision:
     """Decide whether to close one position.
 
     Checked in order of severity: the reasons that lose the whole position come
     before the ones that lose part of it.
+
+    ``sellable`` is the price this position can actually be sold at *now*, on
+    the same basis as ``mark`` -- see :func:`sellable_mark`. The stop is
+    measured against it, because a stop is a sell and the mid is a price nobody
+    is offering. It is optional and falls back to ``mark``: an unreadable spread
+    must never be the reason a stop does not fire.
     """
     r = rules or ExitRules()
 
-    # 1. No mark. Exiting blind is bad; holding blind is worse, because the
-    #    position cannot be risk-managed and the ladder freezes on it.
-    if mark is None or entry_price <= 0:
+    # 1. No usable mark. Exiting blind is bad; holding blind is worse, because
+    #    the position cannot be risk-managed and the ladder freezes on it.
+    #
+    #    Non-finite is checked, not just None, and this is the harder half. A
+    #    NaN mark defeats every guard below it -- `nan >= 0.50`, `nan <= -0.50`
+    #    and `nan < 0` are all False -- so it fell past TARGET and past STOP and
+    #    landed on HOLD, describing the position as "nan%, held 0.4 trading
+    #    hours". The one input that means "this price is broken" produced the
+    #    one answer that means "this position is fine", silently, on every
+    #    cycle. Python's json module parses a bare `NaN` token by default and
+    #    chain.py already carries that incident for `mid`; the exit path must
+    #    not assume its caller filtered it. Zero and negative go the same way:
+    #    a mark at or below zero is not a cheap option, it is a broken field,
+    #    and it divides into a -100% that would fire STOP for the wrong reason.
+    if (mark is None or not math.isfinite(mark) or mark <= 0.0
+            or not math.isfinite(entry_price) or entry_price <= 0):
         return ExitDecision(ExitReason.UNPRICEABLE, "no mark available",
                             urgency="immediate")
 
@@ -355,13 +438,48 @@ def should_exit(
                             f"{to_close * 60:.0f} min to close", urgency="immediate")
 
     # 4. Price limits.
+    #
+    #    The target is measured on the mark and the stop on the *sellable*
+    #    price, and the asymmetry is deliberate rather than an oversight.
+    #
+    #    A stop that fires half a spread late books a loss deeper than the rule
+    #    says, and nothing later takes it back: the position is gone at that
+    #    price. A target that fires half a spread late books nothing at all --
+    #    the position simply keeps running under the same stop, clock and decay
+    #    guards, so the error is bounded and self-correcting.
+    #
+    #    Measured, over 139,000 replayed positions (139 contracts from the live
+    #    2026-09-10 Cboe book carried along the running bot's own recorded spot
+    #    path for 2026-09-08, 09 and 10, marks lagged the measured 900s):
+    #
+    #        stop mid / target mid   the rule as it stood        $0
+    #        stop bid / target mid   this module now             +$2,947
+    #        stop bid / target bid   both moved                    +$684
+    #
+    #    Moving the target as well gives back $2,263 of the $2,947, because a
+    #    target reached and then missed is a winner turned into a two-hour hold
+    #    on a decaying asset. So the stop moves and the target does not, and the
+    #    reason is in the numbers rather than in the symmetry.
     change = (mark - entry_price) / entry_price
     if change >= r.target_fraction:
         return ExitDecision(ExitReason.TARGET, f"{change:+.0%} against a "
                                                f"{r.target_fraction:+.0%} target")
-    if change <= -r.stop_fraction:
-        return ExitDecision(ExitReason.STOP, f"{change:+.0%} against a "
-                                             f"-{r.stop_fraction:.0%} stop")
+    # Unknown is not zero: with no readable spread the stop falls back to the
+    # mark, which is exactly the behaviour that stood before. What must never
+    # happen is a stop that does not fire because a quote could not be read.
+    if sellable is not None and math.isfinite(sellable) and sellable > 0.0:
+        stop_change, basis = (sellable - entry_price) / entry_price, "bid"
+    else:
+        stop_change, basis = change, "mark"
+    if stop_change <= -r.stop_fraction:
+        detail = (f"{stop_change:+.0%} on the {basis} against a "
+                  f"-{r.stop_fraction:.0%} stop")
+        if basis == "bid":
+            # Provenance travels: the operator reading this has to be able to
+            # tell a stop the mid would also have fired from one the spread
+            # alone brought forward.
+            detail += f" (the mark shows {change:+.0%})"
+        return ExitDecision(ExitReason.STOP, detail)
 
     # 5. Decay. The reason this module leads with time rather than price.
     #
@@ -438,6 +556,69 @@ def exit_limit(quote, urgency: str = "normal") -> float:
     if not math.isfinite(quote.bid):
         return MIN_TICK
     return round_to_tick(max(quote.bid, MIN_TICK), "down")
+
+
+def sellable_mark(mark: float | None, quote) -> float | None:
+    """``mark`` moved down to the price the position can actually be sold at.
+
+    **A stop is a sell, and the mid is a price nobody is offering.** The stop
+    says "cut at -50% of premium"; the money that comes back is the *bid*, so a
+    stop measured on the mid is realised half a spread lower than the rule
+    claims. Measured on today's live Cboe book (2026-09-10 18:24 UTC, 4,858
+    contracts, 139 passing every risk filter under the $800 cap): the half
+    spread is a median **0.88% of the entry price** -- p10 0.58%, p90 1.39%,
+    median **$2.50 per contract** and p90 $5.00 -- so the mid rule cuts at a
+    realised -50.9% and the p90 contract at -51.4%. That is the rule missing its
+    own number, every time, in the same direction.
+
+    ``mark - (mid - bid)``, deliberately, rather than ``quote.bid``:
+
+    * When the mark is the book's own recorded mid, the two are **identical** --
+      ``mid - (mid - bid)`` is the bid -- so nothing is modelled that was not
+      modelled before.
+    * When the mark has been corrected by :mod:`tbot.compute.freshmark`, the
+      half spread is still the book's own recorded one and the *level* is the
+      corrected one. Taking ``quote.bid`` instead would throw the correction
+      away on the one decision it is measured to improve 13x (wrong stop
+      decisions 4.36% -> 0.33%), and would reintroduce exactly the one-sided
+      error freshmark's ``Mark.recorded`` exists to prevent: a trigger on one
+      basis and a price on another.
+
+    Provenance travels: the result is exactly as modelled as ``mark`` was and no
+    more, because the only thing added to it is a spread the book printed. It
+    is a *trigger*, never a fill -- :func:`exit_limit` still prices the order off
+    the recorded bid, and the simulator still fills at the worse of the two
+    views.
+
+    **Not a blend of sources.** What is taken from the quote is a *spread*, and
+    never a level. The engine's exit stage can hand this a fallback quote from
+    an older snapshot when the winning source does not carry a held contract --
+    that is the gap ``_safe_held_quotes`` exists to fill -- and the never-mix
+    rule is there because two providers disagreed about the same day's volume by
+    a factor of three, which is a disagreement about a *number*. A spread taken
+    from the same book the sell order is priced against, applied to a level from
+    the book the decision is taken on, is the same pairing ``exit_limit`` has
+    always used one line later. If it ever needs to become one book for both,
+    that is a change to what the engine hands in, not to this arithmetic.
+
+    Returns ``None`` when the quote cannot say what a spread is: a one-sided,
+    crossed or non-finite quote has no ``mid``, and unknown is not zero. The
+    caller then falls back to the mark, because an unreadable spread must never
+    be the reason a stop does not fire.
+    """
+    if mark is None or quote is None or not math.isfinite(mark):
+        return None
+    mid = getattr(quote, "mid", None)
+    bid = getattr(quote, "bid", None)
+    if mid is None or bid is None or not math.isfinite(bid):
+        return None
+    half = mid - bid
+    if not math.isfinite(half) or half < 0.0:
+        return None
+    # Floored at the tick rather than allowed to go negative: a mark under half
+    # a spread is a position at the bottom of its range, and the stop should
+    # fire on it, not divide a negative price into a percentage.
+    return max(mark - half, MIN_TICK)
 
 
 def too_late_to_open(now: dt.datetime, rules: ExitRules | None = None) -> bool:

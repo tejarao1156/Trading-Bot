@@ -795,3 +795,154 @@ def test_buying_power_and_maintenance_excess_are_not_the_same_number(
     assert deficit.buying_power == 0.0, "no power is not negative power"
     assert deficit.maintenance_excess < 0, (
         "a deficit reported as zero is a deficit nobody can see")
+
+
+# ------------------------------------- the stop is measured on a price to sell at
+def test_the_engine_measures_the_stop_against_the_bid_not_the_mid(ladder):
+    """Trace the call path, because a rule nothing calls is not a rule.
+
+    ``sellable_mark`` lives in ``risk/exits.py`` and the argument on
+    ``should_exit`` is optional, so the whole change is inert unless the engine
+    actually passes it. This is the test that says it does, through ``tick``
+    rather than through ``_run_exits``, so the exit stage's own gates -- level,
+    reconcile, may_close -- are on the path too.
+
+    The position is entered at 1.20 and the book has fallen to a 0.59/0.63
+    quote: a mid of 0.61 is **-49%**, inside the -50% stop, and a bid of 0.59
+    is **-51%**, through it. Under the old rule the cycle held; under this one
+    it sells, at a price the market is actually offering.
+    """
+    from tbot.broker.base import Fill
+    from tbot.data.chain import ChainSnapshot
+    from tbot.risk.exits import ExitRules
+
+    now = dt.datetime(2026, 9, 8, 11, 0, tzinfo=ET)
+    q = quote(bid=0.59, ask=0.63, last=0.61)
+    assert q.mid == pytest.approx(0.61)
+    snap = ChainSnapshot(source="cboe", snapshot_ts=now, ingest_ts=now,
+                         spot=353.0, quotes=[q])
+
+    pf = Portfolio(starting_cash=5000.0)
+    pf.apply_fill(
+        Fill(occ_symbol=q.occ_symbol, quantity=1, price=1.20, fees=0.04,
+             filled_at=now - dt.timedelta(minutes=20), spread_at_fill=0.04),
+        fill_key="entered-before-the-fall")
+
+    eng = make_engine(ladder, snap, dry_run=True, portfolio=pf,
+                      exit_rules=ExitRules(),
+                      marks=lambda: {q.occ_symbol: 0.61},
+                      propose=lambda *_: [])
+    result = eng.tick(now)
+
+    assert result.exits, "the exit stage never reached the position"
+    line = result.exits[0]
+    assert "stop" in line, line
+    assert "on the bid" in line, (
+        "the engine is still measuring the stop on the mid, or is not passing "
+        f"a sellable price at all: {line}")
+    assert "-51%" in line and "the mark shows -49%" in line, line
+
+
+def test_the_engine_still_holds_when_the_bid_is_unreadable(ladder):
+    """An unreadable spread falls back to the mark, and never to silence.
+
+    A one-sided or NaN quote has no mid, so there is no spread to apply. The
+    stop then reads the mark exactly as it did before -- the fallback must be
+    the old behaviour, not an exit that cannot be evaluated and not a position
+    that stops being managed.
+    """
+    from tbot.broker.base import Fill
+    from tbot.data.chain import ChainSnapshot
+    from tbot.risk.exits import ExitRules
+
+    now = dt.datetime(2026, 9, 8, 11, 0, tzinfo=ET)
+    q = quote(bid=0.0, ask=0.63, last=0.61)
+    assert q.mid is None, "a one-sided quote has no spread to read"
+    snap = ChainSnapshot(source="cboe", snapshot_ts=now, ingest_ts=now,
+                         spot=353.0, quotes=[q])
+
+    pf = Portfolio(starting_cash=5000.0)
+    pf.apply_fill(
+        Fill(occ_symbol=q.occ_symbol, quantity=1, price=1.20, fees=0.04,
+             filled_at=now - dt.timedelta(minutes=20), spread_at_fill=0.04),
+        fill_key="entered-before-the-quote-went-one-sided")
+
+    # A mark of 0.55 is -54% and stops on the mark alone; 0.61 is -49% and does
+    # not. Both have to behave exactly as they did before the bid was involved.
+    for mark, expect in ((0.55, True), (0.61, False)):
+        pf2 = Portfolio(starting_cash=5000.0)
+        pf2.apply_fill(
+            Fill(occ_symbol=q.occ_symbol, quantity=1, price=1.20, fees=0.04,
+                 filled_at=now - dt.timedelta(minutes=20), spread_at_fill=0.04),
+            fill_key=f"k-{mark}")
+        eng = make_engine(ladder, snap, dry_run=True, portfolio=pf2,
+                          exit_rules=ExitRules(),
+                          marks=lambda mark=mark: {q.occ_symbol: mark},
+                          propose=lambda *_: [])
+        result = eng.tick(now)
+        fired = any("stop" in line for line in result.exits)
+        assert fired is expect, (mark, result.exits)
+        if fired:
+            assert "on the mark" in result.exits[0], result.exits
+
+
+# ------------------------------------ every reason still reaches the venue
+def test_every_exit_reason_still_fires_through_the_engine(ladder):
+    """A guard that cannot fire is not a guard, and the call path is the proof.
+
+    ``test_every_exit_reason_can_actually_fire`` proves the ladder inside
+    ``should_exit``. This proves that the engine, which is what the live loop
+    calls, still reaches every one of them now that it passes a sellable price
+    on every position -- because the failure mode of an optional argument is
+    that it silently changes which branch is reachable.
+
+    Driven through ``_run_exits`` with a real quote in the snapshot, so the
+    exit is priced as well as decided.
+    """
+    from tbot.broker.base import Fill
+    from tbot.data.chain import ChainSnapshot
+    from tbot.risk.exits import ExitReason, ExitRules
+
+    bell = dt.datetime(2026, 9, 4, 9, 30, tzinfo=ET)
+    midday = dt.datetime(2026, 9, 4, 11, 0, tzinfo=ET)
+
+    def run(*, now, opened_at, mark, q):
+        pf = Portfolio(starting_cash=5000.0)
+        pf.apply_fill(
+            Fill(occ_symbol=q.occ_symbol, quantity=1, price=1.20, fees=0.04,
+                 filled_at=opened_at, spread_at_fill=0.04),
+            fill_key=f"k-{now:%H%M}-{mark}-{q.occ_symbol}")
+        snap = ChainSnapshot(source="cboe", snapshot_ts=now, ingest_ts=now,
+                             spot=353.0, quotes=[q])
+        eng = make_engine(ladder, snap, dry_run=True, portfolio=pf,
+                          exit_rules=ExitRules(), propose=lambda *_: [])
+        marks = {} if mark is None else {q.occ_symbol: mark}
+        return eng._run_exits(now, marks=marks, snapshot=snap)
+
+    normal = quote(bid=1.18, ask=1.22, theta=-0.01)
+    fast = quote(bid=1.18, ask=1.22, theta=-1.128)
+    expiring = quote(occ_symbol="TSLA260904C00380000",
+                     expiry=dt.date(2026, 9, 4), bid=1.18, ask=1.22, theta=-0.01)
+
+    cases = {
+        ExitReason.UNPRICEABLE: run(now=midday, opened_at=midday, mark=None,
+                                    q=normal),
+        ExitReason.EXPIRY: run(now=dt.datetime(2026, 9, 4, 15, 35, tzinfo=ET),
+                               opened_at=midday, mark=1.20, q=expiring),
+        ExitReason.SESSION_END: run(now=dt.datetime(2026, 9, 4, 15, 45, tzinfo=ET),
+                                    opened_at=midday, mark=1.20, q=normal),
+        ExitReason.TARGET: run(now=midday, opened_at=midday, mark=1.80, q=normal),
+        ExitReason.STOP: run(now=midday, opened_at=midday, mark=0.61,
+                             q=quote(bid=0.59, ask=0.63, theta=-0.01)),
+        ExitReason.THETA: run(now=midday, opened_at=bell, mark=1.20, q=fast),
+        ExitReason.TIME: run(now=dt.datetime(2026, 9, 4, 13, 0, tzinfo=ET),
+                             opened_at=bell, mark=1.20, q=normal),
+    }
+    for reason, lines in cases.items():
+        assert lines, f"{reason} produced no exit at all through the engine"
+        assert str(reason) in lines[0], (f"{reason} did not fire through the "
+                                         f"engine; got {lines}")
+
+    # HOLD is the one that is proved by absence: the exit stage records only
+    # what it decided to close, so a held position leaves no line.
+    assert run(now=midday, opened_at=midday, mark=1.20, q=normal) == []

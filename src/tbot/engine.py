@@ -33,7 +33,13 @@ from tbot.data.chain import ChainSnapshot
 from tbot.data.news import NewsCluster, NewsItem, cluster_items, score_cluster
 from tbot.market_calendar import ET, session_for
 from tbot.ops.health import CapabilityLadder, Level
-from tbot.risk.exits import ExitRules, exit_limit, should_exit, too_late_to_open
+from tbot.risk.exits import (
+    ExitRules,
+    exit_limit,
+    sellable_mark,
+    should_exit,
+    too_late_to_open,
+)
 from tbot.risk.order import AccountState, Leg, OrderIntent, Side
 from tbot.risk.portfolio import Portfolio, Position
 from tbot.risk.rules import RiskDecision, RuleContext, Verdict, evaluate
@@ -467,10 +473,23 @@ class Engine:
             # things are going wrong.
             try:
                 quote = by_symbol.get(pos.occ_symbol)
+                mark = marks.get(pos.occ_symbol)
                 decision = should_exit(
                     now=now,
                     entry_price=pos.avg_cost,
-                    mark=marks.get(pos.occ_symbol),
+                    mark=mark,
+                    # A stop is a sell, so it is measured against a price the
+                    # position can be sold at rather than against the mid,
+                    # which is a price nobody is offering. The quote is already
+                    # in hand here -- it is the same one `exit_limit` prices
+                    # the order off two lines below -- so the trigger and the
+                    # limit now come from one book instead of two views of it.
+                    #
+                    # `None` when the quote is missing or unreadable, and the
+                    # rules then fall back to the mark. A contract that has
+                    # dropped out of the snapshot is the one most in need of an
+                    # exit, so an absent spread must never be what stops one.
+                    sellable=sellable_mark(mark, quote),
                     opened_at=pos.opened_at or now,
                     expiry=quote.expiry if quote else _expiry_from_occ(pos.occ_symbol),
                     theta=quote.theta if quote else None,

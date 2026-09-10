@@ -773,3 +773,273 @@ def test_a_fifty_percent_target_only_just_clears_the_cost_cap(snapshot):
     for q in inside_cap:
         target = r.target_fraction * q.mid * 100.0
         assert target >= cfg["target_friction_multiple"] * q.round_trip_friction()
+
+
+# ------------------------------------- a stop is a sell, so it is priced to sell
+def test_a_stop_measured_on_the_mid_was_realised_half_a_spread_lower():
+    """The stop cut at -50% of a price nobody was offering.
+
+    ``stop_fraction`` says "cut at -50% of premium". The money that comes back
+    is the *bid*, so measuring the breach on the mid and then selling at the bid
+    realises -50% minus half a spread, every time, in the same direction. On the
+    live 2026-09-10 Cboe book the half spread is a median 0.88% of the entry
+    price over the 139 contracts that pass every risk filter under the $800 cap,
+    so the rule was cutting at a realised -50.9%, and at -51.4% on the p90
+    contract.
+
+    The quote below is the fixture's own: bid 1.38, ask 1.42, mid 1.40. A
+    position entered at 1.20 whose mid has fallen to 0.61 is -49% on the mid and
+    -51% on the bid, and the bid is the one that describes what selling it now
+    pays.
+    """
+    from tests.test_risk_rules import quote
+
+    q = quote(bid=0.59, ask=0.63)
+    assert q.mid == pytest.approx(0.61)
+
+    on_the_mid = decide(mark=0.61)
+    assert on_the_mid.reason is ExitReason.HOLD, (
+        "0.61 against 1.20 is -49% on the mid, inside a -50% stop")
+
+    sellable = exits.sellable_mark(0.61, q)
+    assert sellable == pytest.approx(0.59), "the bid, to the cent"
+    on_the_bid = decide(mark=0.61, sellable=sellable)
+    assert on_the_bid.reason is ExitReason.STOP
+    assert "on the bid" in on_the_bid.detail
+    assert "the mark shows" in on_the_bid.detail, (
+        "provenance travels: an operator has to be able to tell a stop the mid "
+        "would also have fired from one the spread brought forward")
+
+
+def test_the_stop_basis_keeps_a_corrected_mark_corrected():
+    """``mark - (mid - bid)``, never ``quote.bid``.
+
+    The book is 900s old and ``compute.freshmark`` corrects a held contract's
+    mark towards the live underlying -- measured to cut wrong stop decisions
+    from 4.36% to 0.33%. Reading ``quote.bid`` straight out of the quote would
+    throw that correction away on the one decision it exists for, and would
+    reintroduce the one-sided error ``Mark.recorded`` was added to prevent: a
+    trigger on the corrected view and a price on the recorded one.
+
+    So the spread is the book's own and the *level* is the caller's. When the
+    mark is the recorded mid the two are the same number, which is the property
+    that makes this safe to apply everywhere.
+    """
+    from tests.test_risk_rules import quote
+
+    q = quote(bid=1.38, ask=1.42)          # mid 1.40, half spread 0.02
+    assert exits.sellable_mark(q.mid, q) == pytest.approx(q.bid), (
+        "on a recorded mark this must be exactly the bid, or it is inventing "
+        "a price where the old path had one")
+
+    corrected = 1.10                        # the same book, shifted down $0.30
+    assert exits.sellable_mark(corrected, q) == pytest.approx(1.08)
+    assert exits.sellable_mark(corrected, q) != pytest.approx(q.bid)
+
+
+def test_an_unreadable_spread_is_never_why_a_stop_did_not_fire():
+    """Unknown is not zero, and it is not a reprieve either.
+
+    A one-sided, crossed or non-finite quote has no ``mid``, so there is no
+    spread to apply. The stop then falls back to the mark -- exactly the
+    behaviour that stood before -- because a contract that has dropped out of
+    the snapshot, or whose vendor field arrived as ``NaN``, is the one most in
+    need of an exit.
+    """
+    from tests.test_risk_rules import quote
+
+    for bad in (quote(bid=float("nan"), ask=1.42),
+                quote(bid=0.0, ask=1.42),
+                quote(bid=1.50, ask=1.42)):
+        assert bad.mid is None
+        assert exits.sellable_mark(1.40, bad) is None
+
+    assert exits.sellable_mark(1.40, None) is None
+    assert exits.sellable_mark(None, quote()) is None
+
+    fell_through = decide(mark=0.60, sellable=None)
+    assert fell_through.reason is ExitReason.STOP
+    assert "on the mark" in fell_through.detail
+
+    for junk in (float("nan"), float("-inf"), 0.0, -1.0):
+        assert decide(mark=0.60, sellable=junk).reason is ExitReason.STOP, (
+            f"a sellable of {junk!r} must fall back to the mark, not disable "
+            f"the stop")
+
+
+def test_the_sellable_price_is_floored_at_the_tick_rather_than_going_negative():
+    """A mark under half a spread is a position at the bottom, not a negative one."""
+    from tests.test_risk_rules import quote
+
+    q = quote(bid=0.20, ask=1.00)          # mid 0.60, half spread 0.40
+    assert exits.sellable_mark(0.05, q) == pytest.approx(exits.MIN_TICK)
+    d = decide(mark=0.05, sellable=exits.sellable_mark(0.05, q))
+    assert d.reason is ExitReason.STOP
+
+
+def test_a_nan_mark_used_to_read_as_hold():
+    """The one input meaning "this price is broken" produced "this is fine".
+
+    ``nan >= 0.50``, ``nan <= -0.50`` and ``nan < 0`` are all False, so a NaN
+    mark fell past TARGET, past STOP, past the decay charge and landed on HOLD,
+    describing the position as "nan%, held 0.4 trading hours". Nothing raised
+    and nothing looked wrong, on every cycle, for as long as the field stayed
+    bad -- the same shape as the incident chain.py already carries for ``mid``,
+    and Python's json module parses a bare ``NaN`` token by default.
+
+    Zero and negative go the same way. A mark at or below zero is not a cheap
+    option, it is a broken field, and dividing it into a percentage produces a
+    -100% that would fire STOP for a reason that has nothing to do with price.
+    """
+    for broken in (float("nan"), float("inf"), float("-inf"), 0.0, -0.25):
+        d = decide(mark=broken)
+        assert d.reason is ExitReason.UNPRICEABLE, (
+            f"a mark of {broken!r} produced {d.reason}: {d.detail}")
+        assert d.urgency == "immediate"
+
+    for broken in (float("nan"), 0.0, -1.0):
+        assert decide(entry_price=broken).reason is ExitReason.UNPRICEABLE
+
+
+def test_every_exit_reason_still_fires_with_a_sellable_price_supplied():
+    """The bid basis must not make any guard unreachable.
+
+    ``test_every_exit_reason_can_actually_fire`` proves the ladder over the mark
+    alone. This proves it again with the new argument populated on every call,
+    because a guard that only fires when an optional argument is absent is a
+    guard that has stopped working in the live path.
+    """
+    from tests.test_risk_rules import quote
+
+    q = quote(bid=1.18, ask=1.22)          # mid 1.20, half spread 0.02
+    late = dt.datetime(2026, 9, 4, 15, 45, tzinfo=ET)
+    open_bell = dt.datetime(2026, 9, 4, 9, 30, tzinfo=ET)
+
+    def sell(mark):
+        return exits.sellable_mark(mark, q)
+
+    cases = {
+        ExitReason.UNPRICEABLE: decide(mark=None, sellable=sell(1.20)),
+        ExitReason.EXPIRY: decide(expiry=dt.date(2026, 9, 3), sellable=sell(1.20)),
+        ExitReason.SESSION_END: should_exit(
+            now=late, entry_price=1.20, mark=1.20, sellable=sell(1.20),
+            opened_at=late, expiry=EXPIRY, theta=None),
+        ExitReason.TARGET: decide(mark=1.80, sellable=sell(1.80)),
+        ExitReason.STOP: decide(mark=0.60, sellable=sell(0.60)),
+        ExitReason.THETA: should_exit(
+            now=dt.datetime(2026, 9, 4, 11, 0, tzinfo=ET), entry_price=1.20,
+            mark=1.20, sellable=sell(1.20), opened_at=open_bell, expiry=EXPIRY,
+            theta=-1.128),
+        ExitReason.TIME: should_exit(
+            now=dt.datetime(2026, 9, 4, 13, 0, tzinfo=ET), entry_price=1.20,
+            mark=1.20, sellable=sell(1.20), opened_at=open_bell, expiry=EXPIRY,
+            theta=-0.01),
+        # 1.20 against a 1.20 entry is 0% on the mark and -1.7% on the bid:
+        # comfortably inside the stop, so the position is still held.
+        ExitReason.HOLD: decide(sellable=sell(1.20)),
+    }
+    assert set(cases) == set(ExitReason), "a reason with no worked example"
+    for reason, decision in cases.items():
+        assert decision.reason is reason, (
+            f"{reason} did not fire with a sellable price supplied; "
+            f"got {decision.reason}: {decision.detail}")
+
+
+def test_the_bid_basis_only_ever_brings_a_stop_forward():
+    """Direction, stated and tested.
+
+    The bid is at or below the mid, so this can only ever fire a stop the mark
+    would not have fired -- never withdraw one. Measured over 139,000 replayed
+    positions on the live book and the bot's own recorded spot paths: 231 of
+    139,000 decisions changed (0.166%), every one of them a new stop, and none
+    of them a stop the mid fired and the bid did not.
+    """
+    from tests.test_risk_rules import quote
+
+    q = quote(bid=0.55, ask=0.65)
+    for mark in (0.60, 0.61, 0.70, 1.19, 1.20, 1.80):
+        on_mark = decide(mark=mark)
+        on_bid = decide(mark=mark, sellable=exits.sellable_mark(mark, q))
+        if on_mark.reason is ExitReason.STOP:
+            assert on_bid.reason is ExitReason.STOP, (
+                f"the mark stopped at {mark} and the bid did not")
+
+
+# ------------------------------------------------ the incident, replayed
+def test_the_2026_09_09_stop_was_late_rather_than_spurious():
+    """Do not count "the stop was avoided" as a win without checking the truth.
+
+    The ledger records one contract of TSLA260911C00382500 bought at $2.83 at
+    09:46:33 ET on 2026-09-09 and sold at $1.40 at 11:37:11 ET for reason
+    "stop". The mark that fired it was -50%; the true P&L at that instant was
+    -33%. That reads like a false stop, and it is not one: the true path had
+    already been through -50% at 11:23, at $1.360. The book is 900s delayed, so
+    the mark read at 11:37 *is* the truth of 11:22 -- $1.415, which is -50% of
+    $2.83 to the cent.
+
+    The stop was therefore **late, not wrong**: due at 11:23 and taken at 11:37.
+    Every defence in the exit-hardening brief makes a late stop later, so each
+    one has to be judged against that rather than against the -33% headline. A
+    persistence rule of N=2 would have filled about $5.50 a contract lower and
+    prevented nothing, N=4 about $16.50 lower; a freshness gate would not have
+    fired the stop at all and would have handed the position to the two-hour
+    clock nine minutes later.
+
+    This test pins the two halves that are ours to pin: the incident's own
+    numbers still fire a stop, and the bid basis moves that stop *earlier*,
+    towards the moment it was actually due.
+    """
+    entry = 2.83
+    assert 0.50 * entry == pytest.approx(1.415)
+
+    # 11:37, the cycle the stop actually fired on: recorded mid 1.415, bid 1.40,
+    # which is the $1.40 the ledger records as the fill.
+    fired = should_exit(now=NOW, entry_price=entry, mark=1.415, sellable=1.40,
+                        opened_at=NOW, expiry=EXPIRY, theta=None)
+    assert fired.reason is ExitReason.STOP
+
+    # One cycle earlier the recorded mid was still 1.43 -- inside the stop on
+    # the mark, through it on the bid. The bid basis is worth exactly the half
+    # spread, $0.015 here, 0.53% of the premium.
+    assert should_exit(now=NOW, entry_price=entry, mark=1.43, sellable=None,
+                       opened_at=NOW, expiry=EXPIRY,
+                       theta=None).reason is ExitReason.HOLD
+    earlier = should_exit(now=NOW, entry_price=entry, mark=1.43, sellable=1.415,
+                          opened_at=NOW, expiry=EXPIRY, theta=None)
+    assert earlier.reason is ExitReason.STOP, (
+        "the bid basis has to bring this stop forward, because the truth it was "
+        "chasing had breached fourteen minutes before the book showed it")
+
+
+def test_a_stale_mark_can_never_suppress_an_exit():
+    """The asymmetry, enforced structurally rather than by intention.
+
+    "Failing to stop is unbounded loss; stopping early is a bounded, known
+    loss" argues for holding through a mark that fails a freshness check. On
+    this book it argues the other way, because **the stop is the bound**. Every
+    mark here is stale -- 900s, measured four ways -- and on 2026-09-10 the
+    correction is refused for the whole session, so a freshness gate would have
+    switched the stop off rather than tightened it. Priced over 139,000
+    replayed positions: holding instead of stopping costs $54,470, which is
+    $10.55 for each of the 5,161 positions that would have stopped, and moves
+    the worst single outcome from -$481 to -$504 rather than bounding it.
+
+    So the rules take no age, no staleness and no freshness argument at all.
+    There is no input to ``should_exit`` through which the age of a price can
+    cancel an exit, and this test is what keeps it that way -- the same shape as
+    the read-only dashboard rule, which is also enforced here rather than
+    intended.
+
+    Freshness may still *add* an exit, and does: an unusable mark fires
+    UNPRICEABLE, immediately.
+    """
+    params = set(inspect.signature(should_exit).parameters)
+    forbidden = {"age", "age_s", "book_age_s", "effective_age_s", "fresh",
+                 "freshness", "stale", "is_stale", "max_age_s"}
+    assert not (params & forbidden), (
+        f"{sorted(params & forbidden)} would let the age of a price cancel an "
+        f"exit; the stop is the only bound on the loss and nothing may switch "
+        f"it off")
+
+    assert decide(mark=None).reason is ExitReason.UNPRICEABLE
+    assert decide(mark=None).urgency == "immediate"
