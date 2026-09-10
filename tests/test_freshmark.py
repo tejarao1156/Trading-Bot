@@ -649,17 +649,6 @@ def test_the_freshness_endpoint_says_why_a_live_source_did_not_correct():
     assert "minimum move" in body["correction_refused_because"]
 
 
-@pytest.mark.xfail(
-    reason="app.py must read `snap.correction_spot` rather than "
-           "`snap.underlying_last`, and `snap.liveness_ts` rather than "
-           "`snap.underlying_last_ts`, or Cboe's 900s-delayed print reaches "
-           "`live_spot` on any edit that breaks the spot/underlying assignment "
-           "identity, and its overnight stamp reads DEAD on a critical source "
-           "and pins the ladder to L2 through the open. app.py is owned by the "
-           "orchestrator and this change may not edit it. Left non-strict on "
-           "purpose: whoever applies the two edits should see an XPASS and "
-           "delete this marker, not a red suite.",
-)
 def test_the_delayed_underlying_flag_has_a_reader_in_the_trading_loop():
     """A component that is built, tested and never called is not a feature."""
     import inspect

@@ -28,7 +28,7 @@ from tbot.broker.base import Broker
 from tbot.broker.simulator import SimulatedBroker
 from tbot.compute.conviction import CHART_CAP_WHEN_LIVE
 from tbot.compute.decision import ACT_THRESHOLD, apply_volatility, rank_contracts
-from tbot.compute.freshmark import Mark, shift_marks
+from tbot.compute.freshmark import Mark, refusal_reason, shift_marks
 from tbot.compute.marketview import (
     build_view,
     chart_only_reading,
@@ -1591,7 +1591,13 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
             # break-even of $0.75, nothing is shifted at all. A second opinion
             # that can refuse but cannot contribute a number is a check, not a
             # blend.
-            live = snap.underlying_last
+            # `correction_spot`, not `underlying_last`: the field is only
+            # offered as something to correct *towards* when it is a live
+            # print. Cboe ships an underlying that is measured to be exactly as
+            # delayed as its own book -- its stamp is byte-identical to the
+            # newest of 4,216 contract stamps -- so correcting towards it would
+            # be correcting a number towards itself.
+            live = snap.correction_spot
             check = getattr(getattr(dashboard, "quote", None), "last", None)
             disagreement = (abs(live - check)
                             if live is not None and check else None)
@@ -1600,8 +1606,21 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
             # no clock at all, and stamping it zero seconds old was "unknown is
             # not zero" broken inside the field added to carry provenance.
             # Measured tonight: 178 marks shifted with effective_age_s 0.0.
-            age = (max(0.0, (now_ - snap.underlying_last_ts).total_seconds())
-                   if snap.underlying_last_ts else None)
+            age = (max(0.0, (now_ - snap.liveness_ts).total_seconds())
+                   if snap.liveness_ts else None)
+            # Say when the correction is off, and which guard turned it off.
+            # A feature that is silently unavailable is the defect, not the
+            # unavailability: `refusal_reason` is the single computer of the
+            # decision, so this line, the dashboard and the marks cannot drift
+            # apart. Gated on `held` because that is the only book corrected,
+            # and an ungated line would repeat every 60 seconds all night to
+            # say the exchange is shut.
+            why = snap.correction_unavailable_reason or refusal_reason(
+                book_spot=snap.spot, live_spot=live,
+                spot_disagreement=disagreement, live_spot_age_s=age, now=now_)
+            if why is not None and held:
+                log.info("marks not corrected this cycle: %s", why)
+
             detail = shift_marks(
                 snap.quotes, book_spot=snap.spot, live_spot=live,
                 book_age_s=snap.data_age_s, now=now_,
@@ -1890,7 +1909,14 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
                 # the age only when that is absent keeps the conservative
                 # reading for sources that publish nothing.
                 stamped_at = (
-                    getattr(selection.snapshot, "underlying_last_ts", None)
+                    # `liveness_ts`, not the raw stamp. A *delayed* print is a
+                    # real timestamp and a useless liveness clock: Cboe's is
+                    # fifteen minutes old in-session and hours old overnight, so
+                    # reading it as content freshness marked the source DEAD and
+                    # pinned the ladder to L2_DEFENSIVE, which cannot open. That
+                    # would have shut the bot out of the first fifteen minutes
+                    # of the session -- exactly when Cboe most often wins.
+                    getattr(selection.snapshot, "liveness_ts", None)
                     if (selection.snapshot is not None
                         and attempt.name == selection.chosen) else None)
                 content = stamped_at or (

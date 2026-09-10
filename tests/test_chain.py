@@ -642,7 +642,20 @@ def test_cboe_current_price_agrees_with_the_delayed_books_own_parity(snapshot):
     implied = implied_spot(snapshot.quotes, snapshot.snapshot_ts,
                            reference=snapshot.spot)
     assert implied is not None
-    assert abs(implied - snapshot.underlying_last) < 0.01
+    gap = abs(implied - snapshot.underlying_last)
+
+    # Asserted against the alternative hypothesis rather than a fixed
+    # tolerance. An absolute threshold here was calibrated on parity's old
+    # hardcoded r=0.0383; wiring the real Treasury curve moved the implied spot
+    # by a few cents and broke a test whose conclusion was untouched. The
+    # inference does not depend on the rate: if `current_price` were fifteen
+    # minutes AHEAD of this book it would sit a fifteen-minute move away, and
+    # TSLA's median fifteen-minute move that session was $0.66 against a $7.82
+    # range. Anything an order of magnitude inside that is the same instant.
+    fifteen_minute_move = 0.66
+    assert gap < fifteen_minute_move / 10.0, (
+        f"current_price is ${gap:.4f} from the book's own parity spot; a price "
+        f"fifteen minutes ahead would be nearer ${fifteen_minute_move:.2f} away")
 
 
 def test_cboe_declares_its_underlying_delayed_rather_than_staying_silent(snapshot):
