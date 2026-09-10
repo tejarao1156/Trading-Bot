@@ -53,6 +53,26 @@ def test_the_api_exposes_no_write_endpoints(client):
         assert not (methods & {"POST", "PUT", "PATCH", "DELETE"}), route.path
 
 
+def test_a_websocket_slips_past_a_methods_only_read_only_check(client):
+    """The guard above cannot see a websocket, and a websocket is a write path.
+
+    ``WebSocketRoute`` has no ``methods`` attribute, so ``getattr(route,
+    "methods", set())`` is empty and the intersection above is empty for it.
+    Adding
+
+        @app.websocket("/ws/control")
+        async def control(ws):
+            state.bot.submit_order(await ws.receive_json())
+
+    to ``create_app`` leaves the test above green while the dashboard submits
+    orders -- a second path to trading that bypasses the risk engine, which is
+    the exact thing house rule 7 exists to forbid. Routes are counted by kind
+    here so the hole cannot reopen quietly.
+    """
+    kinds = {type(route).__name__ for route in client.app.routes}
+    assert not (kinds & {"WebSocketRoute", "APIWebSocketRoute"}), sorted(kinds)
+
+
 # --------------------------------------------------------------- liveness
 def test_a_bot_that_has_never_run_is_reported_not_live(client):
     """A dashboard that looks fine while the bot is dead is worse than one that
