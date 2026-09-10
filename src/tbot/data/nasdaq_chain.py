@@ -61,6 +61,7 @@ from tbot.compute.greeks import bs_delta, bs_gamma, bs_price, implied_vol
 from tbot.compute.parity import implied_spot
 from tbot.compute.timeto import years_to_expiry
 from tbot.data.chain import ChainSnapshot, OptionQuote
+from tbot.data.rates import merge_source, rate_basis
 from tbot.market_calendar import ET
 
 log = logging.getLogger(__name__)
@@ -234,12 +235,29 @@ def _build(root: str, expiry: dt.date, right: str, strike: float, bid: float | N
 
 
 def parse_nasdaq(payload: dict, *, symbol: str, ingest_ts: dt.datetime,
-                 spot: float, asof: dt.date, r: float = 0.04) -> ChainSnapshot:
+                 spot: float, asof: dt.date,
+                 r: float | None = None) -> ChainSnapshot:
     """Turn one Nasdaq response into a snapshot.
 
     ``spot`` is supplied by the caller rather than taken from the payload, so a
     live underlying price can be used with a delayed chain — the same separation
     the repricer depends on.
+
+    ``r`` of ``None`` -- the default, and what the client uses -- solves every
+    implied volatility and greek at the measured Treasury curve for that
+    expiry's own tenor, falling back to the documented 4.00% default when no
+    curve is loaded. It was a hard-coded ``0.04``.
+
+    The rate is resolved **once per expiry** and recorded on the snapshot, and
+    both of those matter. Nasdaq publishes no implied volatility, so this is
+    where the book's volatility surface is created; if the repricer then reads
+    the live curve again instead of this number, the two disagree whenever the
+    curve has moved in between -- which it does, on a background thread, at
+    least twice a day. Measured on the 2026-09-03 book rebuilt this way, a
+    solve at 4.00% priced back at 3.81% moves the theoretical value a median of
+    $1.50 per contract and stops it reproducing the market's own mid, against
+    $0.0001 when the two agree. Never mix sources inside one snapshot: the rate
+    is one of the sources.
     """
     data = payload.get("data") or {}
     table = data.get("table") or {}
@@ -253,6 +271,25 @@ def parse_nasdaq(payload: dict, *, symbol: str, ingest_ts: dt.datetime,
     snapshot_ts, stamped = ingest_ts, False
 
     quotes: list[OptionQuote] = []
+    # The rate every implied volatility and greek below is solved at, resolved
+    # once per expiry -- the tenor, and so the rate, depends on the expiry
+    # alone -- and carried out on the snapshot so the repricer prices back at
+    # the same number rather than at whatever the curve has moved to since.
+    solved: dict[dt.date, float] = {}
+    solved_source: str | None = "caller" if r is not None else None
+
+    def rate_at(expiry: dt.date) -> float:
+        nonlocal solved_source
+        if expiry not in solved:
+            if r is not None:
+                solved[expiry] = r
+            else:
+                basis = rate_basis(years_to_expiry(snapshot_ts, expiry),
+                                   now=snapshot_ts)
+                solved[expiry] = basis.rate
+                solved_source = merge_source(solved_source, basis.source)
+        return solved[expiry]
+
     year = asof.year
     unnamed = 0
     for row in rows:
@@ -282,7 +319,8 @@ def parse_nasdaq(payload: dict, *, symbol: str, ingest_ts: dt.datetime,
                 root, parsed, right, strike,
                 _num(row.get(f"{prefix}Bid")), _num(row.get(f"{prefix}Ask")),
                 _num(row.get(f"{prefix}Last")), _num(row.get(f"{prefix}Volume")),
-                _num(row.get(f"{prefix}Openinterest")), spot, snapshot_ts, r,
+                _num(row.get(f"{prefix}Openinterest")), spot, snapshot_ts,
+                rate_at(parsed),
             )
             if q is not None:
                 quotes.append(q)
@@ -307,6 +345,8 @@ def parse_nasdaq(payload: dict, *, symbol: str, ingest_ts: dt.datetime,
         assumed_delay_s=ASSUMED_DELAY_S,
         underlying_last=underlying_last,
         underlying_last_ts=underlying_ts if underlying_stamped else None,
+        solved_rates=solved,
+        solved_rate_source=solved_source,
     )
 
 

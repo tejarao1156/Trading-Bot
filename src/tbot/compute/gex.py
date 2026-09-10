@@ -22,6 +22,7 @@ from itertools import pairwise
 from tbot.compute.greeks import bs_gamma
 from tbot.compute.timeto import years_to_expiry
 from tbot.data.chain import ChainSnapshot, OptionQuote
+from tbot.data.rates import current_rate
 
 __all__ = [
     "MIN_DTE_DAYS",
@@ -137,7 +138,7 @@ def gamma_profile(
     *,
     span: float = 0.12,
     points: int = 25,
-    r: float = 0.04,
+    r: float | None = None,
     min_dte_days: float = MIN_DTE_DAYS,
     now: dt.datetime | None = None,
 ) -> list[tuple[float, float]]:
@@ -146,6 +147,19 @@ def gamma_profile(
     Gamma is recomputed with Black-Scholes at each level rather than reusing the
     vendor value, because vendor gamma is only valid at the current spot. Rows
     without a usable implied volatility are skipped (EC-29).
+
+    ``r`` of ``None`` discounts at the rate the snapshot's own volatilities
+    were solved at where the source recorded one, and otherwise at the measured
+    Treasury curve for each contract's own tenor, or at the documented default
+    when no curve is loaded. This recomputes gamma from the row's implied
+    volatility, so it is exposed to the same solve/price mismatch the repricer
+    is and it resolves it the same way. Measured on the 2026-09-03 book at
+    09:50 ET, the 19 basis points between 4.00% and the 3.81% one-month rate
+    published 2026-09-09 move the flip from $343.4511 to $343.4979: **4.7
+    cents**, against the dollar of spread the ``min_dte_days`` floor produces
+    on the same book. So the rate is not what decides this number -- but it is
+    now read from one place rather than typed as a literal that cannot correct
+    itself.
 
     ``min_dte_days`` floors time to expiry. This is a **modelling choice with a
     visible effect**: on the 2026-09-03 TSLA book, a 0.5-day floor puts the flip
@@ -175,20 +189,33 @@ def gamma_profile(
     spot = snap.spot
     # Time to expiry does not depend on the hypothetical spot, so it is solved
     # once per contract rather than once per contract per grid point: 25 points
-    # over ~3,300 usable rows, times four floors in `flip_sensitivity`.
+    # over ~3,300 usable rows, times four floors in `flip_sensitivity`. The
+    # rate is resolved on the same pass and for the same reason -- it depends
+    # on the contract's tenor, never on the hypothetical spot.
     floor_years = min_dte_days / 365.0
-    priced = [
-        (q, max(years_to_expiry(now, q.expiry), floor_years) if now is not None
-            else max((q.expiry - asof).days, min_dte_days) / 365.0)
-        for q in rows
-    ]
+    by_expiry: dict[dt.date, tuple[float, float]] = {}
+    priced: list[tuple[OptionQuote, float, float]] = []
+    for q in rows:
+        if q.expiry not in by_expiry:
+            t = (max(years_to_expiry(now, q.expiry), floor_years)
+                 if now is not None
+                 else max((q.expiry - asof).days, min_dte_days) / 365.0)
+            if r is not None:
+                rate = r
+            elif q.expiry in snap.solved_rates:
+                rate = snap.solved_rates[q.expiry]
+            else:
+                rate = current_rate(t, now=now)
+            by_expiry[q.expiry] = (t, rate)
+        t, rr = by_expiry[q.expiry]
+        priced.append((q, t, rr))
     out: list[tuple[float, float]] = []
     for i in range(points):
         frac = -span + (2 * span) * i / (points - 1)
         s = spot * (1.0 + frac)
         total = 0.0
-        for q, t in priced:
-            g = bs_gamma(s, q.strike, t, q.iv, r)
+        for q, t, rr in priced:
+            g = bs_gamma(s, q.strike, t, q.iv, rr)
             sign = 1.0 if q.right == "C" else -1.0
             total += sign * g * q.open_interest * 100.0 * s * s * 0.01
         out.append((s, total))

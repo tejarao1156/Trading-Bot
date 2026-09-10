@@ -45,6 +45,7 @@ import math
 import statistics as st
 
 from tbot.compute.timeto import years_to_expiry
+from tbot.data.rates import current_rate
 
 log = logging.getLogger(__name__)
 
@@ -85,13 +86,23 @@ holds at every strike and the median does not care which ones were chosen.
 
 
 def implied_spot(quotes, now: dt.datetime, *, reference: float,
-                 r: float = 0.0383) -> float | None:
+                 r: float | None = None) -> float | None:
     """The underlying implied by the chain's own paired quotes, or ``None``.
 
     ``reference`` only selects which strikes are near the money; it is not
     averaged in and cannot pull the answer toward itself. A reference that is
     wrong by a few dollars selects a slightly different window of strikes and
     returns the same spot.
+
+    ``r`` of ``None`` discounts each pair at the measured Treasury curve for
+    that pair's own tenor, or at the documented default when no curve is
+    loaded. It was a literal ``0.0383`` -- the one-month rate as it stood on
+    2026-09-03, correct on the day it was typed and frozen ever since, which is
+    this module's own sin in miniature. The stake is small and stated: at $370
+    and two weeks, ``K * T * dr`` is $0.0015 per basis point, so the entire
+    17bp between that constant and the 4.00% default is worth two and a half
+    cents on a $370 estimate. It was never going to be badly wrong; it was
+    going to be quietly and permanently a little wrong, which is worse.
 
     ``None`` when too few pairs agree. That is a refusal, not a fallback: the
     caller keeps whatever it had, because a spot guessed from thin quotes would
@@ -119,7 +130,8 @@ def implied_spot(quotes, now: dt.datetime, *, reference: float,
                 # Under a day the parity residual is dominated by the tick, and
                 # the discount factor is doing nothing anyway.
                 continue
-            estimates.append(sides["C"] - sides["P"] + strike * math.exp(-r * t))
+            rr = r if r is not None else current_rate(t, now=now)
+            estimates.append(sides["C"] - sides["P"] + strike * math.exp(-rr * t))
         if len(estimates) >= MIN_PAIRS:
             break
     else:

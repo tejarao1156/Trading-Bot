@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from tbot.compute.greeks import binomial_put, bs_delta, bs_gamma, bs_price, implied_vol
 from tbot.compute.timeto import years_to_expiry
 from tbot.data.chain import ChainSnapshot, OptionQuote
+from tbot.data.rates import DEFAULT_RATE, merge_source, rate_basis
 
 __all__ = ["RepricedQuote", "SurfacePoint", "VolSurface", "build_surface", "reprice"]
 
@@ -50,8 +51,19 @@ class VolSurface:
     inputs do not support, since the source quotes are already 15 minutes old.
     """
 
-    def __init__(self, points: list[SurfacePoint], asof: dt.date):
+    def __init__(self, points: list[SurfacePoint], asof: dt.date, *,
+                 solved_rates: dict[dt.date, float] | None = None,
+                 solved_rate_source: str | None = None):
         self.asof = asof
+        self.solved_rates = dict(solved_rates or {})
+        """The rate each expiry's implied volatility was solved at, if known.
+
+        Empty when the volatilities are a vendor's own, solved at a rate the
+        vendor does not publish. :func:`reprice` prices back at this number
+        wherever it exists, which is what keeps the solve and the price on one
+        rate even though the live curve moves under them.
+        """
+        self.solved_rate_source = solved_rate_source
         # Keyed by (expiry, right). Calls and puts at the same strike carry
         # materially different implied vols — observed up to a full volatility
         # point apart on TSLA wings — so averaging them drags every value toward
@@ -111,22 +123,59 @@ class VolSurface:
 
 
 def build_surface(
-    snap: ChainSnapshot, asof: dt.date, *, recompute: bool = False, r: float = 0.04
+    snap: ChainSnapshot, asof: dt.date, *, recompute: bool = False,
+    r: float | None = None
 ) -> VolSurface:
     """Extract a volatility surface from a chain snapshot.
 
     By default the vendor's implied volatility is used. With ``recompute`` the
     value is solved from the quoted mid instead, which is slower but does not
     inherit whatever convention the vendor used.
+
+    ``r`` is the rate the implied volatility is *solved* at, and ``None`` means
+    the measured Treasury curve at each contract's own tenor
+    (:func:`tbot.data.rates.rate_basis`), falling back to the documented 4.00%
+    default when no curve is loaded. Whatever this solves at, :func:`reprice`
+    must price back at, and the surface carries the rate out so that it can:
+    measured on the 2026-09-03 capture rebuilt the way ``nasdaq_chain`` builds
+    a book, solving and pricing at the same rate makes the choice between 4.00%
+    and the 3.81% curve worth a median **$0.0001 per contract**, while solving
+    at one and pricing at the other is worth **$1.50** -- of pure error, since
+    the pair no longer reproduces the market's own mid at all ($0.05 per
+    contract away from it, against $1.52 mismatched). The rate is the same
+    class of hazard as the American-put branch below, and for the same reason.
+
+    Without ``recompute`` the volatilities are the vendor's own and this
+    function has nothing to solve. It then carries out whatever rate the
+    *source* recorded on the snapshot -- ``nasdaq_chain`` solves its own book
+    and says at what rate -- and nothing at all for a vendor that solved its
+    own volatilities and did not publish a rate.
     """
     points: list[SurfacePoint] = []
+    solved: dict[dt.date, float] = {}
+    source: str | None = None
+    if recompute:
+        # One resolution per expiry rather than per contract: the tenor, and so
+        # the rate, depends on the expiry alone.
+        source = "caller" if r is not None else None
+        for expiry in {q.expiry for q in snap.usable_for_repricing()}:
+            t = years_to_expiry(snap.snapshot_ts, expiry)
+            if r is not None:
+                solved[expiry] = r
+            else:
+                basis = rate_basis(t, now=snap.snapshot_ts)
+                solved[expiry] = basis.rate
+                source = merge_source(source, basis.source)
+    else:
+        solved, source = dict(snap.solved_rates), snap.solved_rate_source
     for q in snap.usable_for_repricing():
         if not q.is_standard:
             continue
         iv = q.iv
         if recompute:
             t = years_to_expiry(snap.snapshot_ts, q.expiry)
-            iv = implied_vol(q.mid, snap.spot, q.strike, t, q.right, r) or 0.0
+            iv = implied_vol(q.mid, snap.spot, q.strike, t, q.right,
+                             solved[q.expiry]) or 0.0
         if iv <= 0:
             continue
         points.append(
@@ -137,7 +186,8 @@ def build_surface(
                 iv=iv,
             )
         )
-    return VolSurface(points, asof)
+    return VolSurface(points, asof, solved_rates=solved,
+                      solved_rate_source=source)
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,6 +204,21 @@ class RepricedQuote:
     stale_ask: float
     staleness_s: float
     buffer: float
+
+    rate_used: float = DEFAULT_RATE
+    """The risk-free rate this value was discounted at."""
+
+    rate_source: str = "default"
+    """Where that rate came from.
+
+    ``"treasury"`` for a published curve point, ``"default"`` for the
+    documented constant, ``"caller"`` for a rate the caller passed in, and
+    ``"mixed"`` for a surface whose expiries did not all resolve the same way.
+
+    Provenance travels with the result. A theoretical value built on the
+    documented constant is not the same claim as one built on the published
+    curve, and nothing downstream should have to guess which it received.
+    """
 
     @property
     def band(self) -> tuple[float, float]:
@@ -296,7 +361,7 @@ def reprice(
     asof: dt.date,
     staleness_s: float,
     now: dt.datetime | None = None,
-    r: float = 0.04,
+    r: float | None = None,
     buffer_floor: float = 0.02,
     staleness_sigmas: float = 1.0,
     model_error_abs: float = 0.20,
@@ -321,13 +386,38 @@ def reprice(
     ``staleness_sigmas`` is how many standard deviations of underlying move the
     band must carry for the age of the snapshot. One is the size this module,
     PRD 6.6 and PRD-decision-loop 3.3 all measure and quote.
+
+    ``r`` of ``None`` -- the default, and what every caller in ``app.py`` uses
+    -- prices at **the rate this surface's implied volatilities were solved
+    at**, when the surface knows it, and otherwise at the measured Treasury
+    curve for this contract's own tenor, or at the documented 4.00% default
+    when no curve is loaded. Which it was travels out on ``rate_used`` and
+    ``rate_source``.
+
+    Preferring the surface's own rate is the whole point rather than a detail.
+    Re-reading the live curve here instead was worth a median $1.50 a contract
+    of pure model error on a Nasdaq book solved at a different rate, and it
+    reappears as a race even when both sides read the same curve, because the
+    curve is refreshed on a background thread and moves at least twice a day.
+    A rate the caller passes explicitly still wins over both: that is the
+    escape hatch a research script needs, and it is also the one way left to
+    reintroduce the mismatch, which is why it is labelled ``"caller"``.
     """
     log_m = math.log(quote.strike / live_spot)
     iv = surface.iv_for(quote.expiry, log_m, quote.right)
     if not iv or iv <= 0:
         return None
 
-    t = years_to_expiry(now or _as_datetime(asof), quote.expiry)
+    at = now or _as_datetime(asof)
+    t = years_to_expiry(at, quote.expiry)
+    if r is not None:
+        rate_source = "caller"
+    elif quote.expiry in surface.solved_rates:
+        r = surface.solved_rates[quote.expiry]
+        rate_source = surface.solved_rate_source or "caller"
+    else:
+        basis = rate_basis(t, now=at)
+        r, rate_source = basis.rate, basis.source
     if quote.right == "P" and american_puts:
         # Off by default, and the reason is a measurement rather than a
         # preference.
@@ -414,4 +504,6 @@ def reprice(
         stale_ask=quote.ask,
         staleness_s=staleness_s,
         buffer=buffer,
+        rate_used=r,
+        rate_source=rate_source,
     )
