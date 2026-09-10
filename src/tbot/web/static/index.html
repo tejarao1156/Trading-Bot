@@ -714,6 +714,25 @@ function renderRouter(d){
     +"path decides at a lower confidence ceiling.";
 }
 
+// Who owns the data directory. Two bots on one directory both replay the
+// ledger, both write fills and both trade, and nothing raises — the account is
+// otherwise the only place it shows up, which is far too late.
+//
+// Three states, not two. `undetermined` means the lockfile could not be read,
+// and it is drawn in the warning colour rather than folded into "free": a panel
+// that renders "could not find out" as "nobody is running" is exactly the
+// optimistic reading of missing data this project forbids.
+function owner(o){
+  if(!o) return '<span class="muted">—</span>';
+  if(o.state==="held")
+    return o.pid!=null
+      ? `<span style="color:#5fd97a" title="${esc(o.detail||"")}">pid ${o.pid}</span>`
+      : `<span style="color:#5fd97a" title="${esc(o.detail||"")}">held</span>`;
+  if(o.state==="free")
+    return '<span class="muted" title="no process holds the lock">unowned</span>';
+  return `<span style="color:#ff9d3d" title="${esc(o.detail||"")}">unknown</span>`;
+}
+
 function renderResilience(rs){
   const el=$("resilience"); if(!el) return;
   if(!rs){el.innerHTML='<dt>state</dt><dd class="muted">unknown</dd>';return}
@@ -725,6 +744,7 @@ function renderResilience(rs){
     ["cycles", rs.beats??"—"],
     ["idle", rs.idle_s!=null?rs.idle_s.toFixed(0)+"s":"—"],
     ["recoveries", rs.restarts??0],
+    ["data dir", owner(rs.data_dir_owner)],
   ].map(([k,v])=>`<dt>${k}</dt><dd>${v}</dd>`).join("");
   const r=$("restarts");
   r.innerHTML=(rs.recent||[]).length
