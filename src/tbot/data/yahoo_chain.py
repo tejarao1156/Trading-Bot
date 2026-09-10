@@ -31,6 +31,7 @@ import httpx
 from tbot.compute.greeks import bs_delta, bs_gamma, bs_price
 from tbot.compute.timeto import market_date, years_to_expiry
 from tbot.data.chain import ChainSnapshot, OptionQuote
+from tbot.data.rates import current_rate
 
 __all__ = ["ASSUMED_DELAY_S", "YahooChainClient", "build_quote", "parse_yahoo_expiry"]
 
@@ -53,10 +54,21 @@ def _theta(s: float, k: float, t: float, sigma: float, right: str, r: float) -> 
 
 
 def build_quote(
-    row: dict, *, spot: float, asof: dt.date, right: str, r: float = 0.04,
+    row: dict, *, spot: float, asof: dt.date, right: str, r: float | None = None,
     now: dt.datetime | None = None
 ) -> OptionQuote | None:
-    """Turn one Yahoo row into a quote with computed greeks."""
+    """Turn one Yahoo row into a quote with computed greeks.
+
+    ``r`` of ``None`` discounts at the measured Treasury curve for this
+    contract's own tenor, or at the documented 4.00% default when no curve is
+    loaded. It was a hard-coded ``0.04``.
+
+    Unlike the Nasdaq path this does **not** record the rate on the snapshot,
+    and the difference is the point: the implied volatility here is Yahoo's
+    own, solved by Yahoo at a rate it does not publish, and only the greeks
+    below are ours. There is no solve rate for the repricer to match, so
+    claiming one would be inventing it. Unknown stays unknown.
+    """
     symbol = row.get("contractSymbol")
     if not symbol:
         return None
@@ -74,6 +86,8 @@ def build_quote(
 
     instant = now or dt.datetime.combine(asof, dt.time(12), tzinfo=dt.UTC)
     years = years_to_expiry(instant, expiry)
+    if r is None:
+        r = current_rate(years, now=instant)
     delta = gamma = theta = 0.0
     if iv > 0 and spot > 0:
         try:
@@ -105,7 +119,8 @@ def build_quote(
 
 
 def parse_yahoo_expiry(
-    payload: dict | bytes | str, *, asof: dt.date, ingest_ts: dt.datetime, r: float = 0.04
+    payload: dict | bytes | str, *, asof: dt.date, ingest_ts: dt.datetime,
+    r: float | None = None
 ) -> tuple[list[OptionQuote], float, list[int]]:
     """Parse one expiry's response. Returns ``(quotes, spot, all_expiry_epochs)``."""
     if isinstance(payload, (bytes, str)):

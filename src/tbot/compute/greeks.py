@@ -14,13 +14,43 @@ level moves by more than a dollar depending on the convention chosen. See
 ``tbot.compute.gex.MIN_DTE_DAYS`` and ``flip_sensitivity``. Mixing the two
 concerns here would silently override the caller's choice, which is exactly the
 bug this docstring exists to prevent.
+
+The same reasoning applies to the rate. These functions stay pure: ``r``
+defaults to :data:`DEFAULT_RATE`, the one documented constant, and never
+reaches out for a live curve on its own. Deciding *which* rate a book is priced
+at is the caller's judgement, and it is made once per snapshot by ``repricer``,
+``gex``, ``parity`` and the chain parsers through
+:func:`tbot.data.rates.rate_basis`. What is fixed here is that the constant is
+written once rather than retyped: seven copies of the literal ``0.04`` are how
+a measured curve ends up ignored by every pricing call in the system.
+
+The constant lives *here*, in the leaf, and ``tbot.data.rates`` re-exports it.
+It was the other way round for one revision, which made ``import
+tbot.compute.greeks`` -- pure arithmetic, no I/O -- pull in ``httpx``,
+``pandas`` and the exchange calendar for the sake of one float, and pointed the
+dependency from the module that cannot fail at the module that talks to the
+internet.
 """
 
 from __future__ import annotations
 
 import math
 
-__all__ = ["MIN_T", "binomial_put", "bs_delta", "bs_gamma", "bs_price", "d1_d2", "implied_vol"]
+__all__ = ["DEFAULT_RATE", "MIN_T", "binomial_put", "bs_delta", "bs_gamma",
+           "bs_price", "d1_d2", "implied_vol"]
+
+DEFAULT_RATE = 0.04
+"""The rate to price at when no measured curve is available. Stated, not silent.
+
+It is a placeholder, and it is **not** the conservative side. Measured on this
+book -- 372.80 spot, 375 strike, 43 days, 44.5% implied -- a call is worth
+$22.4895 at 4.00% and $22.4505 at the 3.81% one-month rate published
+2026-09-09. A higher rate raises a call's fair value, so falling back to this
+constant makes the offer look *cheaper* than the measured curve says it is, and
+this bot buys. The size of that bias is 3.9 cents a contract against $15-46 of
+round-trip friction, which is why the constant is acceptable at all; the
+direction is recorded here so nobody re-derives it backwards.
+"""
 
 MIN_T = 1.0 / (365.0 * 24.0)   # one hour: a division guard, not a model choice
 _SQRT_2PI = math.sqrt(2.0 * math.pi)
@@ -34,7 +64,7 @@ def _ncdf(x: float) -> float:
     return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
 
 
-def d1_d2(s: float, k: float, t: float, sigma: float, r: float = 0.04) -> tuple[float, float]:
+def d1_d2(s: float, k: float, t: float, sigma: float, r: float = DEFAULT_RATE) -> tuple[float, float]:
     t = max(t, MIN_T)
     if s <= 0 or k <= 0 or sigma <= 0:
         raise ValueError("spot, strike and sigma must be positive")
@@ -43,7 +73,7 @@ def d1_d2(s: float, k: float, t: float, sigma: float, r: float = 0.04) -> tuple[
     return d1, d1 - vt
 
 
-def bs_price(s: float, k: float, t: float, sigma: float, right: str, r: float = 0.04) -> float:
+def bs_price(s: float, k: float, t: float, sigma: float, right: str, r: float = DEFAULT_RATE) -> float:
     t = max(t, MIN_T)
     d1, d2 = d1_d2(s, k, t, sigma, r)
     disc = math.exp(-r * t)
@@ -52,12 +82,12 @@ def bs_price(s: float, k: float, t: float, sigma: float, right: str, r: float = 
     return k * disc * _ncdf(-d2) - s * _ncdf(-d1)
 
 
-def bs_delta(s: float, k: float, t: float, sigma: float, right: str, r: float = 0.04) -> float:
+def bs_delta(s: float, k: float, t: float, sigma: float, right: str, r: float = DEFAULT_RATE) -> float:
     d1, _ = d1_d2(s, k, max(t, MIN_T), sigma, r)
     return _ncdf(d1) if right.upper() == "C" else _ncdf(d1) - 1.0
 
 
-def bs_gamma(s: float, k: float, t: float, sigma: float, r: float = 0.04) -> float:
+def bs_gamma(s: float, k: float, t: float, sigma: float, r: float = DEFAULT_RATE) -> float:
     """Gamma per share. Identical for calls and puts."""
     t = max(t, MIN_T)
     d1, _ = d1_d2(s, k, t, sigma, r)
@@ -66,7 +96,7 @@ def bs_gamma(s: float, k: float, t: float, sigma: float, r: float = 0.04) -> flo
 
 def implied_vol(
     price: float, s: float, k: float, t: float, right: str,
-    r: float = 0.04, lo: float = 1e-4, hi: float = 5.0, tol: float = 1e-6,
+    r: float = DEFAULT_RATE, lo: float = 1e-4, hi: float = 5.0, tol: float = 1e-6,
 ) -> float | None:
     """Solve for implied volatility by bisection.
 
@@ -94,7 +124,7 @@ def implied_vol(
 
 
 def binomial_put(
-    s: float, k: float, t: float, sigma: float, r: float = 0.04, steps: int = 301
+    s: float, k: float, t: float, sigma: float, r: float = DEFAULT_RATE, steps: int = 301
 ) -> float:
     """American put via Cox-Ross-Rubinstein.
 

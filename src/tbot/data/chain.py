@@ -209,6 +209,40 @@ class ChainSnapshot:
     underlying_last_ts: dt.datetime | None = None
     """When that print happened, per the source. ``None`` when unstated."""
 
+    solved_rates: dict[dt.date, float] = field(default_factory=dict)
+    """Risk-free rate per expiry, for the rows *this system* solved itself.
+
+    Nasdaq ships no implied volatility, so ``nasdaq_chain`` solves one from the
+    quoted mid at some rate ``r`` and derives delta, gamma and theta from it.
+    Whatever ``r`` was, everything downstream must price back at the same
+    number: measured on the 2026-09-03 book rebuilt that way, solving at 4.00%
+    and pricing at the 3.81% one-month rate moves the theoretical value by a
+    median of **$1.50 per contract** and stops it reproducing the market's own
+    mid at all, while solving and pricing at the same rate makes the whole 19
+    basis points worth $0.0001 a contract. The mismatch is four orders of
+    magnitude larger than the thing it was introduced to fix.
+
+    Carrying the rate on the snapshot rather than re-reading the live curve at
+    pricing time is what makes that structural instead of a race: the curve is
+    refreshed on a background thread and does change -- once when it first
+    loads, and again after the Treasury publishes -- and a snapshot solved
+    before that flip and priced after it is exactly the mismatch above. Never
+    mix sources inside one snapshot; the rate is one of the sources.
+
+    Empty means the rows carry the **vendor's** implied volatility, solved by
+    the vendor at a rate it does not publish. Cboe and Yahoo are both in that
+    position. Unknown is not zero and it is not 4.00% either, so nothing is
+    recorded and the pricing side falls back to the measured curve.
+    """
+
+    solved_rate_source: str | None = None
+    """Where those rates came from: ``"treasury"``, ``"default"``, ``"caller"``.
+
+    ``None`` when :attr:`solved_rates` is empty. Provenance travels with the
+    result: a book solved on the documented constant is not the same claim as
+    one solved on the published curve.
+    """
+
     @property
     def data_age_s(self) -> float:
         """Age of the data, measured where possible and assumed where not.

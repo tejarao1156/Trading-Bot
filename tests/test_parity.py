@@ -6,14 +6,22 @@ import pytest
 
 from tbot.compute.parity import MIN_PAIRS, implied_spot
 from tbot.data.chain import OptionQuote
+from tbot.data.rates import current_rate
 from tbot.market_calendar import ET
 
 NOW = dt.datetime(2026, 9, 8, 15, 0, tzinfo=ET)
 EXPIRY = dt.date(2026, 10, 16)
 R = 0.0383
+"""The one-month rate on 2026-09-03, which ``implied_spot`` used to hard-code.
+
+Kept only as a fixture knob for the mismatch test below. The pairs are now
+built at whatever rate the module itself will read, because a fixture that
+discounts at a different rate from the code under test is measuring the gap
+between them and calling it parity.
+"""
 
 
-def _pair(strike, spot, *, expiry=EXPIRY, spread=0.02, call_edge=0.0):
+def _pair(strike, spot, *, expiry=EXPIRY, spread=0.02, call_edge=0.0, r=None):
     """A call and a put priced to satisfy parity exactly at ``spot``.
 
     Only the difference C - P matters, so the level is arbitrary: what is
@@ -22,7 +30,8 @@ def _pair(strike, spot, *, expiry=EXPIRY, spread=0.02, call_edge=0.0):
     from tbot.compute.timeto import years_to_expiry
 
     t = years_to_expiry(NOW, expiry)
-    diff = spot - strike * math.exp(-R * t)
+    rate = current_rate(t, now=NOW) if r is None else r
+    diff = spot - strike * math.exp(-rate * t)
     call_mid, put_mid = 20.0 + diff / 2 + call_edge, 20.0 - diff / 2
     out = []
     for right, mid in (("C", call_mid), ("P", put_mid)):
@@ -47,6 +56,25 @@ def test_the_chain_prices_its_own_underlying():
     """Parity is an arbitrage identity, so this is recovery, not estimation."""
     assert implied_spot(_chain(365.40), NOW, reference=365.0) == \
         pytest.approx(365.40, abs=0.01)
+
+
+def test_discounting_at_a_different_rate_from_the_market_shifts_the_estimate():
+    """EC-RATES-MISMATCH. The rate that discounts a pair must be the rate the
+    market used, and ``implied_spot`` carried a literal ``0.0383`` -- the
+    one-month rate as it stood on 2026-09-03 -- while everything around it
+    priced at 4.00%.
+
+    Read a chain that genuinely discounts at 3.83% with a 4.00% assumption and
+    the recovered spot comes back low, by ``K * T * dr`` at a six-week tenor:
+    about seven cents on a $365 underlying. Small, one-directional, permanent,
+    and invisible without a test that pins the two rates to each other -- which
+    is what this is.
+    """
+    quotes = _chain(365.40, n=20, r=R)
+    honest = implied_spot(quotes, NOW, reference=365.0, r=R)
+    assert honest == pytest.approx(365.40, abs=0.01)
+    mismatched = implied_spot(quotes, NOW, reference=365.0, r=0.04)
+    assert 0.03 < honest - mismatched < 0.12, honest - mismatched
 
 
 def test_the_answer_does_not_depend_on_the_seed_it_was_given():

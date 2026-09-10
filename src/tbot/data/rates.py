@@ -1,19 +1,51 @@
 """The risk-free rate, from the Treasury rather than from a constant.
 
-Every pricing call in this system defaults to ``r = 0.04``. That was a
+Every pricing call in this system defaulted to ``r = 0.04``. That was a
 reasonable placeholder and it is not a measurement. Measured 2026-09-03 the
 actual curve was 3.83% at one month and 3.89% at three, so the constant was
 about 12 basis points high at the tenors this bot actually trades — small for a
 two-week option, and wrong in a way that never corrects itself and quietly
-biases every theoretical value in the same direction.
+biases every theoretical value in the same direction. Re-checked against the
+published file on 2026-09-10: 3.81% at one month, 3.95% at three.
 
 ``home.treasury.gov/robots.txt`` is ``User-agent: *`` / ``Allow: /``, verified
-2026-09-04. No key, no terms question, and it is the primary source rather than
-a vendor's copy of it.
+2026-09-04 and again 2026-09-10. No key, no terms question, and it is the
+primary source rather than a vendor's copy of it.
 
 The rate is matched to the option's own tenor. A zero-day contract and a
 forty-five-day contract do not discount at the same rate, and the front of the
 curve is where the difference between tenors is largest.
+
+**How much this is worth, measured live.** 2026-09-10, the real Nasdaq book --
+``cboe_delayed`` was dead and ``nasdaq_chain`` healthy, so this is the source
+the bot is actually using -- 1,989 quotes across 12 expiries, and the 142
+contracts 7 to 45 days out and within 5% of spot:
+
+* solved and priced on one rate: the theoretical value reproduces the book's
+  own mid to a **median of $0.0000 per contract**, at most $0.0001.
+* solved at the measured curve and priced back at the 4.00% constant: a median
+  of **$1.6762 per contract**, up to $4.7466 -- pure model error, since the
+  model no longer reproduces the mid it was solved from.
+* the *level* of the rate, once the two agree: $0.0001 per contract between
+  4.00% and 3.81% on the 2026-09-03 capture rebuilt the same way, and not one
+  accept/refuse decision or limit tick moved.
+
+So the level of the rate is immaterial to this book, and the **mismatch** is
+four orders of magnitude larger than the thing it would be introduced to fix.
+Wiring the pricing side alone would therefore have made the live path worse,
+not better, because Nasdaq ships no implied volatility and this system solves
+its own at whatever rate it is given.
+
+That is why the rate a book was solved at travels *on the snapshot*
+(``ChainSnapshot.solved_rates``) and the repricer prices back at that number
+rather than asking the curve again. One rate solves and prices a book, and
+"never mix sources inside one snapshot" covers the rate as much as the quotes.
+The honest summary for an operator is that this dependency buys correctness and
+provenance, not money.
+
+**Nothing here happens in the hot loop.** Pricing reads whatever curve is
+already in memory; the fetch runs at most twice an Eastern calendar date on a background
+thread, and a failure leaves the documented default in place and says so.
 """
 
 from __future__ import annotations
@@ -21,15 +53,68 @@ from __future__ import annotations
 import csv
 import datetime as dt
 import io
+import logging
+import os
+import threading
+import time
+from dataclasses import dataclass
 
 import httpx
 
+from tbot.compute.greeks import DEFAULT_RATE
 from tbot.compute.timeto import market_date
+from tbot.market_calendar import ET
 
-__all__ = ["DEFAULT_RATE", "TreasuryRates"]
+log = logging.getLogger(__name__)
 
-DEFAULT_RATE = 0.04
-"""Used only when the curve cannot be fetched. Stated, not silent."""
+__all__ = [
+    "DEFAULT_RATE",
+    "MAX_CURVE_AGE_DAYS",
+    "RateBasis",
+    "TreasuryRates",
+    "auto_refresh_allowed",
+    "current_rate",
+    "describe_rates",
+    "get_rates",
+    "merge_source",
+    "rate_basis",
+    "refresh_rates",
+    "set_rates",
+]
+
+# `DEFAULT_RATE` is defined in `tbot.compute.greeks`, the leaf that does the
+# arithmetic, and re-exported here so callers can keep asking the rates module
+# for it. Pointing it the other way made pure pricing code import httpx.
+MAX_CURVE_AGE_DAYS = 7
+"""How old a published curve may be before it stops counting as measured.
+
+The Treasury publishes every business day, and the longest closure this
+calendar contains is a four-day weekend, so a curve a week old means the fetch
+has been failing rather than that the market was shut. Beyond this the rate is
+reported as the default with the reason attached: holding a cached body while
+calling it current is the "a 200 response is not health" mistake in another
+costume. It is not a switch to a *different* number — the two are 17 basis
+points apart — it is a switch to an honest label.
+"""
+
+_RETRY_S = 900.0
+"""How long to wait before trying again while nothing at all is loaded.
+
+Only applies when there is no curve; a loaded curve waits for the next
+publication window. Fifteen minutes against a 60-second cycle is four attempts
+an hour, which is a rounding error against the chain and news fetches and still
+recovers within a session from a morning outage.
+"""
+
+_PUBLICATION_HOUR_ET = 16
+"""The Treasury posts the day's curve mid-afternoon Eastern.
+
+A bot that starts at 09:30 fetches and correctly gets *yesterday's* row, which
+is the most recent published curve and is what a trader would use. One more
+attempt is allowed after this hour so today's row is picked up the same day
+rather than tomorrow. Two requests an Eastern calendar date, and never in
+the hot path.
+"""
 
 _URL = ("https://home.treasury.gov/resource-center/data-chart-center/"
         "interest-rates/daily-treasury-rates.csv/{year}/all")
@@ -42,12 +127,68 @@ _TENORS: dict[str, float] = {
 }
 
 
+@dataclass(frozen=True, slots=True)
+class RateBasis:
+    """A rate and where it came from. Provenance travels with the number.
+
+    ``source`` is ``"treasury"`` for a published curve point and ``"default"``
+    for the documented constant. A modelled price built on the constant must
+    never be reported as one built on the measured curve, which is the same
+    rule this repository applies to modelled and recorded option prices.
+    Downstream, :class:`tbot.compute.repricer.RepricedQuote` carries the same
+    two values plus ``"caller"``, for a rate passed in explicitly by a caller
+    that this module never saw.
+    """
+
+    rate: float
+    source: str                 # "treasury" | "default"
+    as_of: dt.date | None
+    tenor_years: float
+    age_days: int | None
+    reason: str = ""            # why the default is in use; "" when measured
+
+    @property
+    def measured(self) -> bool:
+        return self.source == "treasury"
+
+    def describe(self) -> str:
+        if self.measured:
+            return (f"{self.rate:.2%} at {self.tenor_years:.3f}y, Treasury "
+                    f"curve of {self.as_of}")
+        why = f" ({self.reason})" if self.reason else ""
+        return f"{self.rate:.2%} at {self.tenor_years:.3f}y, stated default{why}"
+
+
 class TreasuryRates:
-    """The daily par yield curve, cached for the session.
+    """The daily par yield curve, cached and refreshed at most twice a day.
 
     A failure returns the default rate rather than raising. A missing rate is
     not a reason to stop pricing, and the fallback is a documented constant
-    rather than a zero — a zero rate would silently overprice every call.
+    rather than a zero. This docstring used to say a zero would "overprice
+    every call"; measured on this book (372.80 spot, 375 strike, 43 days, 44.5%
+    implied) a call is $21.6779 at zero against $22.4895 at 4.00%, so a zero
+    **under**prices calls and overprices puts. The direction is written down
+    because it was written down backwards, and this bot buys.
+
+    Instances are safe to share across threads. The curve is published by
+    swapping in a new dict under a lock, so a reader sees either the old curve
+    or the new one and never a half-built one. That is deliberate rather than
+    incidental: the last time this repository guessed at what a background
+    thread could share with the main one, 44 cycles of history writes failed
+    silently. ``httpx.Client`` is documented as thread-safe; SQLite connections
+    are not, which is why one is shared here and the other never is.
+
+    **This deliberately does not go through** :class:`tbot.data.fetch.Fetcher`,
+    and the deviation is stated rather than hidden. That client's 10-second
+    timeout is shorter than this host's measured response -- 19.4 seconds for
+    the year file on 2026-09-10 -- and its per-host rate limiter waits, which
+    is the one thing a source is never allowed to make this bot do. What the
+    breaker is there to prevent is prevented more strictly here: at most two
+    requests an Eastern calendar date, none of them on the cycle's critical
+    path, and a
+    failure that costs nothing but a label. The trade is that the curve does
+    not appear in ``/api/health``; the rate's provenance rides on every
+    repriced quote instead.
     """
 
     def __init__(self, *, timeout_s: float = 25.0,
@@ -57,6 +198,10 @@ class TreasuryRates:
             headers={"User-Agent": "TSLA-PaperBot/0.1 (contact: aiteam@wybe.ai)"})
         self._curve: dict[float, float] = {}
         self._as_of: dt.date | None = None
+        self._lock = threading.Lock()
+        self._attempt_key: tuple[dt.date, bool] | None = None
+        self._last_attempt: float | None = None
+        self._inflight = False
 
     def close(self) -> None:
         self._client.close()
@@ -106,12 +251,15 @@ class TreasuryRates:
                 except ValueError:
                     continue
             if curve:
-                self._curve = curve
                 try:
-                    self._as_of = dt.datetime.strptime(
-                        row["Date"], "%m/%d/%Y").date()
+                    as_of = dt.datetime.strptime(row["Date"], "%m/%d/%Y").date()
                 except (KeyError, ValueError):
-                    self._as_of = None
+                    as_of = None
+                # One swap, under the lock: a reader never sees a half-built
+                # curve, and never a curve paired with the wrong date.
+                with self._lock:
+                    self._curve = curve
+                    self._as_of = as_of
                 return True
         return False
 
@@ -122,15 +270,293 @@ class TreasuryRates:
         already coarse at the front — one month, then two — and interpolating
         between them would imply a precision the published data does not carry.
         """
-        if not self._curve:
-            return DEFAULT_RATE
+        return self.basis_for(years).rate
+
+    def basis_for(self, years: float, *,
+                  now: dt.datetime | None = None) -> RateBasis:
+        """The rate at this tenor **and** where it came from.
+
+        Four ways this refuses the loaded curve and says the default instead,
+        each of them a labelling decision rather than a change of number:
+
+        * nothing loaded at all;
+        * a curve that carries **no date**. ``refresh`` leaves ``as_of`` unset
+          when the ``Date`` column is missing or unparseable, which is exactly
+          the failure mode where the Treasury has changed its file format. An
+          undated curve used to skip both gates below and be reported as
+          measured: unknown vintage read as fresh, which is "unknown is not
+          zero" inverted. A rate whose age cannot be checked is not a
+          measurement this system will stand behind;
+        * a curve older than :data:`MAX_CURVE_AGE_DAYS`, which means the fetch
+          has been failing rather than that the market was closed;
+        * a curve dated *after* the instant being priced. A backtest or a
+          replay may only read what had already been published, and today's
+          curve in last month's session is a leak of the future, however small
+          the number.
+        """
         t = max(years, 0.0)
-        nearest = min(self._curve, key=lambda k: abs(k - t))
-        return self._curve[nearest]
+        with self._lock:
+            curve, as_of = self._curve, self._as_of
+        if not curve:
+            return RateBasis(DEFAULT_RATE, "default", None, t, None,
+                             "no curve loaded")
+        if as_of is None:
+            return RateBasis(DEFAULT_RATE, "default", None, t, None,
+                             "the curve carries no date, so its age cannot be "
+                             "checked")
+        at = now or dt.datetime.now(dt.UTC)
+        age = (market_date(at) - as_of).days
+        if age < 0:
+            return RateBasis(DEFAULT_RATE, "default", as_of, t, age,
+                             f"the {as_of} curve postdates the instant "
+                             f"being priced")
+        if age > MAX_CURVE_AGE_DAYS:
+            return RateBasis(DEFAULT_RATE, "default", as_of, t, age,
+                             f"stale: the curve is {age} days old, past "
+                             f"the {MAX_CURVE_AGE_DAYS}-day limit")
+        nearest = min(curve, key=lambda k: abs(k - t))
+        return RateBasis(curve[nearest], "treasury", as_of, t, age)
+
+    # ---------------------------------------------------------------- fetching
+    def _claim_attempt(self, now: dt.datetime) -> bool:
+        """Whether this caller may fetch, and mark the attempt if so.
+
+        Throttling lives here rather than in the caller because every caller is
+        a 60-second loop. The key is the Eastern calendar date plus whether the
+        Treasury's publication hour has passed, so a session asks twice: once
+        at start-up for the most recent published curve, once after the close
+        for today's.
+
+        Deliberately the *calendar* date and not the session date. A bot
+        started on a Saturday still needs Friday's curve, so it must be allowed
+        to ask; the cost of that choice is that a weekend or a holiday spends
+        the same two requests a trading day does, which against ``Allow: /``
+        and no crawl-delay is nothing. Saying "twice a market date" would have
+        been the tidier claim and the false one.
+        """
+        key = (market_date(now), now.astimezone(ET).hour >= _PUBLICATION_HOUR_ET)
+        with self._lock:
+            if self._inflight:
+                return False
+            due = self._attempt_key != key or (
+                not self._curve
+                and (self._last_attempt is None
+                     or time.monotonic() - self._last_attempt >= _RETRY_S))
+            if not due:
+                return False
+            self._attempt_key = key
+            self._last_attempt = time.monotonic()
+            self._inflight = True
+            return True
+
+    def _release(self) -> None:
+        with self._lock:
+            self._inflight = False
+
+    def ensure_fresh(self, *, now: dt.datetime | None = None,
+                     blocking: bool = False, spawn=None) -> bool:
+        """Fetch if one is due, without ever making the caller wait for it.
+
+        Returns whether a curve is loaded when this returns. The default hands
+        the request to a daemon thread: a slow host must be honoured by not
+        asking, never by waiting, which this repository learned when a
+        ``Crawl-delay`` served with ``time.sleep`` took 8 of 22 live cycles to
+        601 seconds against a 60-second budget.
+
+        ``blocking`` is for start-up and for scripts, where waiting once is
+        exactly right. ``spawn`` is an injection point for tests.
+        """
+        at = now or dt.datetime.now(dt.UTC)
+        if not self._claim_attempt(at):
+            return self.loaded
+
+        def run() -> bool:
+            try:
+                ok = self.refresh(year=market_date(at).year)
+            except Exception:                      # a cycle never raises
+                log.exception("the Treasury refresh raised")
+                ok = False
+            finally:
+                self._release()
+            if not ok:
+                log.warning("no Treasury curve: pricing at the %.2f%% default",
+                            DEFAULT_RATE * 100)
+            return ok
+
+        if blocking:
+            return run()
+        try:
+            (spawn or _spawn)(run)
+        except Exception:
+            # `_inflight` is claimed before the spawn and cleared only inside
+            # `run`'s `finally`, so a spawn that never runs used to latch the
+            # refresh off for the life of the process -- silently, since
+            # nothing raised anywhere a cycle would notice and the curve is not
+            # in `/api/health`. CPython raises `RuntimeError: can't start new
+            # thread` under thread exhaustion and at interpreter shutdown, and
+            # these are daemon threads. The exception also escaped into
+            # `rate_basis`, which runs inside `reprice`, so a failed spawn
+            # raised out of a pricing call. A cycle never raises.
+            log.exception("could not spawn the Treasury refresh; pricing "
+                          "stays on the %.2f%% default", DEFAULT_RATE * 100)
+            self._release()
+        return self.loaded
 
     def describe(self) -> str:
-        if not self._curve:
+        # Read under the lock like every other reader: the refresh thread
+        # swaps `_curve` and `_as_of` together, and reading them outside it is
+        # how a line ends up pairing one day's rates with another day's date.
+        with self._lock:
+            curve, as_of = self._curve, self._as_of
+        if not curve:
             return f"no curve loaded; using the {DEFAULT_RATE:.2%} default"
-        front = self.rate_for(1 / 12)
-        return (f"Treasury curve {self._as_of or 'unknown date'}: "
-                f"{front:.2%} at one month, {self.rate_for(1.0):.2%} at one year")
+        front = self.basis_for(1 / 12)
+        if not front.measured:
+            return f"curve of {as_of} unusable: {front.reason}"
+        return (f"Treasury curve {as_of}: {front.rate:.2%} at one month, "
+                f"{self.basis_for(1.0).rate:.2%} at one year")
+
+
+def _spawn(fn) -> None:
+    threading.Thread(target=fn, daemon=True, name="tbot-rates").start()
+
+
+# --------------------------------------------------------------------------
+# The process-wide provider.
+#
+# One bot, one curve, following the precedent of the learned source weights and
+# the news replay cache. It exists so that the pricing default -- what every
+# caller in `app.py` uses, since not one of them passes `r` -- is the measured
+# rate rather than a constant. A component that is built, tested and never
+# called is not a feature, and that is precisely what this module was.
+# --------------------------------------------------------------------------
+
+_provider_lock = threading.Lock()
+_provider: TreasuryRates | None = None
+_explicit_refresh_seen = False
+_lazy_warned = False
+
+
+def _warn_if_only_the_lazy_path_is_wiring_this() -> None:
+    """Say once, loudly, when a pricing call is the only thing refreshing."""
+    global _lazy_warned
+    if _explicit_refresh_seen or _lazy_warned:
+        return
+    _lazy_warned = True
+    log.warning(
+        "the risk-free curve is being refreshed lazily from a pricing call: "
+        "nothing has called refresh_rates(). Pricing is correct either way, "
+        "but the declared wiring is one refresh_rates(now=at) per cycle in "
+        "Application.run_once")
+
+
+def get_rates() -> TreasuryRates:
+    """The process-wide provider, created on first use."""
+    global _provider
+    with _provider_lock:
+        if _provider is None:
+            _provider = TreasuryRates()
+        return _provider
+
+
+def set_rates(rates: TreasuryRates | None) -> None:
+    """Replace the process-wide provider. For start-up wiring and for tests.
+
+    The provider being replaced owns an ``httpx.Client``, so it is closed on
+    the way out unless it is the very object being installed. Without this the
+    suite leaked one open client per test that swapped the provider.
+    """
+    global _provider
+    with _provider_lock:
+        old, _provider = _provider, rates
+    if old is not None and old is not rates:
+        try:
+            old.close()
+        except Exception:                          # nothing here may raise
+            log.debug("closing the replaced rates provider failed",
+                      exc_info=True)
+
+
+def auto_refresh_allowed() -> bool:
+    """Whether this process may fetch the curve at all, unasked.
+
+    Off under pytest, because the suite's standing rule is that no test reaches
+    a third party unless the operator asked for one -- and the whole point of
+    this wiring is that it works with no caller, which would otherwise mean
+    every test that prices a contract calls the Treasury. Off when
+    ``TBOT_RATES_AUTOREFRESH`` is false, which pins the bot to the documented
+    default. A caller that means it passes ``force=True``.
+    """
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return False
+    return os.environ.get("TBOT_RATES_AUTOREFRESH", "true").strip().lower() \
+        not in ("0", "false", "no", "off")
+
+
+def refresh_rates(*, now: dt.datetime | None = None, blocking: bool = False,
+                  spawn=None, force: bool = False) -> bool:
+    """Refresh the process-wide curve if one is due. Never raises, never waits.
+
+    Safe to call on every cycle -- it fetches at most twice an Eastern calendar
+    date, and
+    it is inert wherever :func:`auto_refresh_allowed` says this process may not
+    reach the Treasury, so a cycle test does not become a live request. Pass
+    ``force=True`` from a script or a test that means it, and ``blocking=True``
+    where waiting once is right: the host is slow, measured at 19.4 seconds for
+    the file on 2026-09-10, which is why nothing in the loop waits on it.
+    """
+    global _explicit_refresh_seen
+    _explicit_refresh_seen = True
+    if not force and not auto_refresh_allowed():
+        return get_rates().loaded
+    return get_rates().ensure_fresh(now=now, blocking=blocking, spawn=spawn)
+
+
+def rate_basis(years: float, *, now: dt.datetime | None = None) -> RateBasis:
+    """The rate for this tenor, with its provenance. The wiring's entry point.
+
+    ``now`` is the instant being priced, and it gates the curve rather than
+    triggering anything: a backtest passing a historical instant will not be
+    handed a curve published after it. The background refresh is keyed off the
+    wall clock, not off ``now``, so replaying an old session cannot make the
+    bot fetch anything.
+
+    The refresh behind this call is a **safety net, not the declared wiring**.
+    The declared wiring is one ``refresh_rates(now=at)`` per cycle in
+    ``Application.run_once``, where the call path is visible from the entry
+    point; this exists so that a bot whose entry point has not been wired
+    prices at a measured curve rather than at a constant, which is the exact
+    failure this module was. When it is the only thing refreshing the curve it
+    says so, once, at WARNING -- a lazy side effect inside a pricing function
+    is not something to discover from a diff.
+    """
+    provider = get_rates()
+    if auto_refresh_allowed():
+        _warn_if_only_the_lazy_path_is_wiring_this()
+        provider.ensure_fresh()
+    return provider.basis_for(years, now=now)
+
+
+def merge_source(seen: str | None, source: str) -> str:
+    """Fold one more rate's provenance into a book's. ``None`` seeds it.
+
+    A book resolves its rate expiry by expiry, and the curve is published from
+    a background thread, so the resolution can straddle the moment it loads:
+    the first expiry on the documented default, the second on the measured
+    curve. That is two sources inside one snapshot, which is the mistake two
+    providers disagreeing about a day's volume by a factor of three taught this
+    repository not to let happen quietly. It is rare -- the window is the
+    microseconds between two dictionary lookups -- and it is not silent. The
+    book says ``"mixed"`` rather than picking whichever source it saw last.
+    """
+    return source if seen is None or seen == source else "mixed"
+
+
+def current_rate(years: float, *, now: dt.datetime | None = None) -> float:
+    """The rate for this tenor. The measured curve, or the stated default."""
+    return rate_basis(years, now=now).rate
+
+
+def describe_rates() -> str:
+    """One line for the log and the dashboard: which rate, and from where."""
+    return get_rates().describe()
