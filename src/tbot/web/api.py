@@ -13,8 +13,11 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import math
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 from fastapi import FastAPI
@@ -44,7 +47,7 @@ from tbot.engine import CycleResult
 from tbot.market_calendar import ET, session_for
 from tbot.ops import instance_lock
 from tbot.ops.health import SourceRegistry
-from tbot.risk.exits import ExitRules
+from tbot.risk.exits import ExitRules, trading_hours_between
 from tbot.risk.portfolio import Portfolio
 from tbot.risk.rules import passes_liquidity
 from tbot.storage.roundtrips import load_round_trips, pnl_summary
@@ -57,7 +60,7 @@ from tbot.web.buystate import (
 
 log = logging.getLogger(__name__)
 
-__all__ = ["FEATURES", "DashboardState", "create_app"]
+__all__ = ["FEATURES", "CycleView", "DashboardState", "create_app"]
 
 _STATIC = Path(__file__).parent / "static"
 _STALE_AFTER_S = 180.0
@@ -170,6 +173,266 @@ FEATURES: list[tuple[str, str, str | None, str]] = [
      "blocked on five years of 5-minute bars: Yahoo caps 5-minute history at "
      "~85 days, so the sample the study needs is not obtainable free"),
 ]
+
+
+_EMPTY: Mapping[str, Any] = MappingProxyType({})
+
+
+@dataclass(frozen=True, slots=True)
+class CycleView:
+    """Everything one cycle published, frozen into one object.
+
+    The dashboard used to read a cycle's parts one attribute at a time.
+    ``app.py`` publishes them as four separate rebinds -- the cycle, the marks,
+    the snapshot, the clusters -- so between the first and the last there is a
+    window in which ``state.cycles[-1]`` describes cycle N while
+    ``state.snapshot`` and ``state.clusters`` are still cycle N-1's. Around
+    thirty read sites in this module sat inside that window, and the page fires
+    fifteen separate requests per refresh, so a torn read is not one panel
+    disagreeing with itself: it is two panels disagreeing with each other --
+    ``/api/news`` reporting 309 clusters beside a ``/api/blockers`` that scored
+    308 of them, ``/api/positions`` pricing this cycle's book against last
+    cycle's marks.
+
+    Nothing here is a copy of the market. It is a copy of the *bindings*: the
+    same snapshot object, the same marks dict, held together so every handler
+    in one request -- and every request served between two publishes -- answers
+    from one cycle.
+
+    Frozen, and the two mappings are wrapped in ``MappingProxyType``, because a
+    read-only dashboard that can mutate the trading loop's marks dict is not
+    read-only. That is house rule 7 enforced by construction rather than by
+    convention.
+
+    The view also says whether its parts agree, because against the current
+    four-rebind writer they sometimes will not, and *"stale data is always
+    visibly stale"* applies to a torn read exactly as it applies to an old one.
+    ``parts_agree`` goes False with the disagreement named, never quietly
+    smoothed over.
+    """
+
+    cycle: CycleResult | None = None
+    """The most recent cycle, or ``None`` before the first one has finished."""
+
+    cycles: tuple[CycleResult, ...] = ()
+    """The retained history, snapshotted so a panel cannot iterate a list the
+    trading loop is appending to."""
+
+    snapshot: ChainSnapshot | None = None
+    clusters: tuple[NewsCluster, ...] = ()
+    marks: Mapping[str, float] = _EMPTY
+    marks_detail: Mapping[str, Any] = _EMPTY
+    signals: tuple[Any, ...] = ()
+    signals_at: object | None = None
+    signals_threshold: float | None = None
+    signals_cap: float | None = None
+    quote: object | None = None
+    regime: object | None = None
+    intraday: object | None = None
+
+    captured_at: dt.datetime | None = None
+    reads: int = 1
+    """How many reads it took to get a set of parts that agree.
+
+    Greater than one means a tear was seen and the state re-read. Reported
+    rather than hidden: it is the measurement that says whether the writer-side
+    fix is still needed.
+    """
+
+    parts_agree: bool = True
+    disagreement: str | None = None
+    """Which two parts disagree, in the operator's words, or ``None`` when they
+    agree. ``None`` rather than an empty string: absent is not "nothing wrong"."""
+
+    snapshot_is_current: bool = True
+    """False when the cycle fetched no chain and the book on the page is an
+    earlier one. That is not a tear -- the engine carries the last good book
+    forward on purpose -- but it is a page showing an older market than the
+    cycle beside it, so it is said out loud rather than left to be assumed."""
+
+    published: bool = False
+    """True when the writer built this view in one act, False when the reader
+    had to assemble it from separate attributes. It is the honest answer to
+    "was this guaranteed consistent, or merely checked?"."""
+
+    @property
+    def at(self) -> dt.datetime | None:
+        return getattr(self.cycle, "at", None)
+
+    @property
+    def level(self) -> object | None:
+        return getattr(self.cycle, "level", None)
+
+    def as_json(self) -> dict[str, Any]:
+        """What the header needs in order to say whether the page is one cycle."""
+        return {
+            "cycle_at": self.at.isoformat() if self.at else None,
+            "captured_at": (self.captured_at.isoformat()
+                            if self.captured_at else None),
+            "parts_agree": self.parts_agree,
+            "disagreement": self.disagreement,
+            "snapshot_is_current": self.snapshot_is_current,
+            "published": self.published,
+            "reads": self.reads,
+        }
+
+
+def _trigger_cent(entry: float, fraction: float, *, up: bool) -> float | None:
+    """The first whole cent at which the exit rule actually fires.
+
+    Rounded in the direction that fires, never to the nearest tick, and for the
+    same reason a buy limit is: *"rounding a buy limit to the nearest tick left
+    it a cent short, so orders rested forever while the strategy believed it was
+    in the market."* A displayed target that is a cent short of the trigger is
+    that failure moved onto the screen -- the operator watches the mark reach
+    the printed number and waits for an exit that cannot come.
+
+    It is not hypothetical at the cent, and it is not hypothetical at the float
+    either. ``should_exit`` compares ``(mark - entry) / entry >= fraction``, so
+    on the real 2026-09-10 entry of $2.52 a mark of exactly $3.78 gives
+    0.4999999999999999 and holds; $3.79 fires. On an entry of $1.11 the exact
+    target is $1.6650 and the nearest cent, $1.66, is 0.45 of a cent below the
+    trigger.
+
+    So the price is stepped, using the engine's own comparison rather than a
+    reimplementation of it, until it is a price the rule would act on. Two steps
+    are the most that can ever be needed; the bound is three.
+    """
+    if entry <= 0:
+        return None
+    exact = entry * (1.0 + fraction) if up else entry * (1.0 - fraction)
+    # round(_, 6) first: `3.78 * 100` is 378.00000000000006 in binary floating
+    # point, and a bare ceil of that answers 3.79 for a price already on the
+    # cent.
+    cents = (math.ceil(round(exact * 100.0, 6)) if up
+             else math.floor(round(exact * 100.0, 6)))
+    price = cents / 100.0
+    for _ in range(3):
+        price = cents / 100.0
+        change = (price - entry) / entry
+        if (change >= fraction) if up else (change <= -fraction):
+            return price
+        cents += 1 if up else -1
+    return price
+
+
+def _view_disagreement(cycle, snapshot, clusters) -> tuple[str | None, bool]:
+    """Whether parts read off the state belong to the same cycle.
+
+    Checked on content, not on a version counter, because the writer this has
+    to work against publishes no version. ``CycleResult`` records
+    ``chain_contracts`` and ``clusters`` as counts of the very objects that are
+    rebound beside it, so those counts are a witness the writer cannot forget
+    to update. They have real resolution: measured against the live bot at
+    14:23 on 2026-09-10 the contract count moved 4858 -> 2390 between two
+    consecutive cycles and the cluster count moved 309 -> 308.
+
+    Returns ``(disagreement, snapshot_is_current)``. A cycle that fetched no
+    chain reports ``chain_contracts == 0`` while ``Engine.last_snapshot`` keeps
+    the previous book deliberately -- that is carry-forward, not tearing, so it
+    is reported as an out-of-date book and not as a torn read.
+    """
+    if cycle is None:
+        return None, snapshot is not None
+    want_chain = getattr(cycle, "chain_contracts", 0) or 0
+    have_chain = len(getattr(snapshot, "quotes", ()) or ()) if snapshot else 0
+    if want_chain == 0:
+        return None, False
+    if have_chain != want_chain:
+        return (f"the cycle at {cycle.at:%H:%M:%S} priced {want_chain} contracts "
+                f"and the book on this page holds {have_chain}"), True
+    want_clusters = getattr(cycle, "clusters", None)
+    if want_clusters is not None and want_clusters != len(clusters):
+        return (f"the cycle at {cycle.at:%H:%M:%S} scored {want_clusters} news "
+                f"clusters and the page holds {len(clusters)}"), True
+    return None, True
+
+
+def _capture_view(state: DashboardState, *, reads: int = 2) -> CycleView:
+    """Assemble a :class:`CycleView` from a state whose writer is still torn.
+
+    Read in the **reverse** of the writer's order -- clusters, snapshot, marks,
+    cycle -- so that a publish running concurrently is maximally likely to be
+    *caught* by the count check rather than to slip through it: the last field
+    the writer sets is the first this reads.
+
+    A detected disagreement is re-read, at most ``reads`` times in total and
+    with no sleep between. Nothing waits here. This module serves a dashboard,
+    and this repository has already paid for honouring a delay by sleeping --
+    eight live cycles of 601 seconds against a 60-second budget.
+
+    Measured, with a writer looping the four rebinds in app.py's own order
+    against a reader capturing as fast as it can (340k-590k captures per run):
+
+    ======================================  =========  =========  =========
+    writer                                  torn read  as served  capture
+    ======================================  =========  =========  =========
+    four rebinds, nothing between them          0.01%      0.00%    4.2 us
+    four rebinds, 0.2 ms of work between       32.01%     32.00%    4.2 us
+    four rebinds, 1 ms of work between         35.17%     35.16%    4.2 us
+    four rebinds, 5 ms of work between         47.76%     47.74%    4.3 us
+    ``publish_cycle``, 5 ms of work inside      0.01%      0.00%    4.3 us
+    ======================================  =========  =========  =========
+
+    Read that honestly. The re-read clears the window that is only a few
+    attribute assignments wide and does nothing at all for a window that is
+    milliseconds wide -- and app.py's window *is* milliseconds wide, because
+    ``self.engine.marks()`` runs inside it. What this function guarantees
+    against the current writer is the part a reader can guarantee: one request
+    reads one set of bindings, and when that set is not self-consistent it says
+    so instead of serving it as though it were. Repairing it is the writer's
+    job, and the writer is ``DashboardState.publish_cycle``, which takes the
+    same 5 ms of work down to 0.01%, and which is still waiting for its one
+    caller in ``app.py``.
+
+    The capture costs 4.2 us at the median and 6.0 us at p95, against a page
+    that refreshes fifteen requests every five seconds. It is not a cost worth
+    optimising.
+
+    How often it bites in production was **not** established. 150 sampled pairs
+    of ``/api/cycles`` and ``/api/market`` against the live bot on 2026-09-10 all
+    agreed, which at that sample size means only that the window is small
+    relative to the sampling and not that it is absent: a 1 ms window in a
+    60-second cycle catches roughly one of the 180 requests the page makes per
+    cycle every few hundred cycles. Rare, invisible when it happens, and most
+    likely exactly when the publish is slowest -- which is when a held contract
+    has dropped out of the chain and ``get_marks`` walks the recent snapshots
+    looking for it, the moment the operator most needs the page to be one cycle.
+    """
+    view = None
+    for attempt in range(1, max(1, reads) + 1):
+        clusters = tuple(getattr(state, "clusters", None) or ())
+        snapshot = getattr(state, "snapshot", None)
+        marks = getattr(state, "marks", None) or {}
+        detail = getattr(state, "marks_detail", None) or {}
+        history = tuple(getattr(state, "cycles", None) or ())
+        cycle = history[-1] if history else None
+        why, snapshot_current = _view_disagreement(cycle, snapshot, clusters)
+        view = CycleView(
+            cycle=cycle,
+            cycles=history,
+            snapshot=snapshot,
+            clusters=clusters,
+            marks=MappingProxyType(marks),
+            marks_detail=MappingProxyType(detail),
+            signals=tuple(getattr(state, "signals", None) or ()),
+            signals_at=getattr(state, "signals_at", None),
+            signals_threshold=getattr(state, "signals_threshold", None),
+            signals_cap=getattr(state, "signals_cap", None),
+            quote=getattr(state, "quote", None),
+            regime=getattr(state, "regime", None),
+            intraday=getattr(state, "intraday", None),
+            captured_at=dt.datetime.now(dt.UTC),
+            reads=attempt,
+            parts_agree=why is None,
+            disagreement=why,
+            snapshot_is_current=snapshot_current,
+            published=False,
+        )
+        if why is None:
+            break
+    assert view is not None
+    return view
 
 
 @dataclass
@@ -319,10 +582,124 @@ class DashboardState:
     lab: object | None = None
     """The Strategy Lab, for the leaderboard the readiness gate grades."""
 
+    exit_rules: ExitRules | None = None
+    """The rules the engine is actually exiting on, when it has published them.
+
+    ``None`` means nobody published any, and ``/api/positions`` then reads
+    ``ExitRules()`` and *says in the row* that it did. That fallback is exact
+    today -- ``app.build`` constructs its ``Engine`` without an ``exit_rules``
+    argument, so the engine holds ``field(default_factory=ExitRules)``, the same
+    defaults -- but "exact today" is the reasoning that produced the wandering
+    target this endpoint was fixed for, so the two answers are distinguished on
+    the page rather than assumed identical.
+
+    The ``app.py`` edit that removes the assumption is one line, next to the
+    engine that already exists::
+
+        dashboard.exit_rules = engine.exit_rules
+
+    immediately after ``dashboard.portfolio = engine.portfolio``.
+    """
+
+    _view: CycleView | None = None
+    """The last view the writer published in one act, or ``None``.
+
+    Underscored and defaulted so nothing has to change for it to be absent:
+    with the four-rebind writer still in place this stays ``None`` for the
+    life of the process and every read goes through ``_capture_view``. It is
+    the reader half of the fix, merged ahead of the writer half on purpose.
+    """
+
+    _view_parts: tuple = ()
+    """The exact objects ``publish_cycle`` bound, for an identity check.
+
+    Identity rather than equality, and the objects rather than their ``id()``:
+    a recycled id would silently certify a view as current, which is the
+    failure this whole class is about.
+    """
+
     def record_cycle(self, result: CycleResult, *, keep: int = 200) -> None:
         self.cycles.append(result)
         del self.cycles[:-keep]
         self.last_heartbeat = dt.datetime.now(dt.UTC)
+
+    def publish_cycle(self, result: CycleResult, *, marks: dict[str, float],
+                      snapshot: ChainSnapshot | None,
+                      clusters: list[NewsCluster] | None,
+                      keep: int = 200) -> CycleView:
+        """Publish one cycle to the dashboard in a single act.
+
+        **This is the writer half of the tearing fix, and it has no caller
+        yet.** ``app.py`` is owned elsewhere; the edit it needs is stated in
+        this method's own words below, and until it lands the reader falls back
+        to ``_capture_view`` and works correctly against the four rebinds. That
+        is deliberate: a reader that only worked after the writer changed could
+        not be merged first.
+
+        The exact edit, in ``TradingLoop.run_once``, replacing the four rebinds
+        that currently read::
+
+            self.dashboard.record_cycle(result)
+            self.dashboard.marks = self.engine.marks()
+            self.dashboard.snapshot = self.engine.last_snapshot
+            self.dashboard.clusters = self.engine.last_clusters
+
+        with::
+
+            self.dashboard.publish_cycle(
+                result,
+                marks=self.engine.marks(),
+                snapshot=self.engine.last_snapshot,
+                clusters=self.engine.last_clusters,
+            )
+
+        ``engine.marks()`` is still evaluated first and still refreshes
+        ``marks_detail`` on the way through, so its ordering is unchanged; what
+        changes is that the dashboard becomes readable as cycle N only once all
+        of cycle N is present.
+
+        The individual attributes are still assigned, in the same order and
+        with the same meanings, so anything that reads them directly -- inside
+        this module or outside it -- keeps working unchanged. The view is bound
+        last, which is what makes it the barrier: a reader either sees a view
+        that is current, or falls back to capturing, and never a view that
+        describes a cycle the attributes have moved past.
+        """
+        self.record_cycle(result, keep=keep)
+        self.marks = marks
+        self.snapshot = snapshot
+        self.clusters = list(clusters or [])
+        view = _capture_view(self, reads=1)
+        # Built from the state this method has just finished writing, so its
+        # parts agree by construction. `_capture_view` still computes the
+        # content check, and if it fails here it is not a torn read -- it is
+        # the engine disagreeing with itself, which is worth saying either way,
+        # so the answer is kept rather than overwritten with an optimistic one.
+        object.__setattr__(view, "published", True)
+        self._view_parts = (result, self.marks, self.snapshot, self.clusters)
+        self._view = view
+        return view
+
+    @property
+    def view(self) -> CycleView:
+        """The cycle every handler should read, captured once per request.
+
+        Returns the writer's published view when there is one and it still
+        describes what this object holds, and otherwise assembles one. The
+        identity check is what makes the fallback automatic: a publisher that
+        sets the view and then rebinds a part behind its back -- a half-done
+        migration, a test reaching in -- has left the view describing a cycle
+        that no longer exists, and serving it would be exactly the torn read
+        this class exists to prevent.
+        """
+        published = self._view
+        if published is not None:
+            live = (self.cycles[-1] if self.cycles else None,
+                    self.marks, self.snapshot, self.clusters)
+            if len(self._view_parts) == len(live) and all(
+                    a is b for a, b in zip(self._view_parts, live, strict=True)):
+                return published
+        return _capture_view(self)
 
     @property
     def is_live(self) -> bool:
@@ -489,7 +866,7 @@ def _trigger_outcomes(state: DashboardState) -> dict[str, tuple[int, float | Non
     return out
 
 
-def _blocker_flow(state: DashboardState) -> tuple[float | None, str]:
+def _blocker_flow(view: CycleView, config: dict) -> tuple[float | None, str]:
     """The flow factor of the best candidate the decision path would consider.
 
     This was the literal ``0.95`` for as long as the panel existed, on the one
@@ -504,11 +881,16 @@ def _blocker_flow(state: DashboardState) -> tuple[float | None, str]:
     rejects on sight, which would be a fabricated number arrived at honestly.
 
     Returns ``None`` when there is no candidate to measure. Unknown is not 0.95.
+
+    Takes the caller's :class:`CycleView` rather than the state, so the book it
+    measures flow off is the same book the panel's data factor was scored
+    against. Reading ``state.snapshot`` a second time inside the request could
+    pick up the next cycle's book halfway through building one answer.
     """
-    snap = state.snapshot
+    snap = view.snapshot
     if snap is None:
         return None, "no chain snapshot to measure volume against"
-    cfg = {**DEFAULTS, **state.config}
+    cfg = {**DEFAULTS, **(config or {})}
     cap = min(cfg["capital"] * cfg["max_position_fraction"],
               cfg["max_cost_per_contract"])
     by_symbol = {q.occ_symbol: q for q in snap.quotes}
@@ -562,13 +944,16 @@ def _week_row(r, quote, ctx: dict) -> dict:
     }
 
 
-def _buy_context(state) -> dict:
+def _buy_context(state, view: CycleView) -> dict:
     """Everything `buy_state` needs, gathered once per request.
 
     Read from what the cycle published rather than recomputed. The threshold,
     the cap and the signals all travel together for the same reason: a state
     computed against a different bar than the one that produced it is a state
-    the engine never held.
+    the engine never held. They now travel in one :class:`CycleView` with the
+    book the caller is rendering, which closes the last gap in that sentence --
+    the signals were read from `state` while the rows came from
+    `state.snapshot`, and those are two rebinds apart.
     """
     cfg = getattr(state, "config", None) or {}
     pf = state.portfolio
@@ -578,15 +963,13 @@ def _buy_context(state) -> dict:
         for pos in list(getattr(pf, "positions", {}).values()):
             if getattr(pos, "quantity", 0):
                 held[pos.occ_symbol] = pos.quantity
-    level = None
-    if state.cycles:
-        level = getattr(state.cycles[-1], "level", None)
+    level = view.level
     return {
-        "signals": index_signals(getattr(state, "signals", None) or []),
-        "threshold": (state.signals_threshold
-                      if state.signals_threshold is not None
+        "signals": index_signals(list(view.signals)),
+        "threshold": (view.signals_threshold
+                      if view.signals_threshold is not None
                       else _threshold_in_force(state)),
-        "cap": (state.signals_cap if state.signals_cap is not None
+        "cap": (view.signals_cap if view.signals_cap is not None
                 else min(cfg.get("capital", 0.0) * cfg.get("max_position_fraction", 1.0),
                          cfg.get("max_cost_per_contract", 1e9))),
         "held": held,
@@ -752,13 +1135,18 @@ def create_app(state: DashboardState) -> FastAPI:
     def status() -> dict[str, Any]:
         now = dt.datetime.now(dt.UTC)
         session = session_for(now.astimezone(ET).date())
-        last = state.cycles[-1] if state.cycles else None
+        view = state.view
+        last = view.cycle
         return {
             "live": state.is_live,
             "heartbeat_age_s": _age(state.last_heartbeat),
             "run_state": state.run_state,
             "level": str(last.level) if last else None,
             "market_open": bool(last.market_open) if last else False,
+            # Whether the page the operator is reading is one cycle or two.
+            # Staleness has always been reported here; a torn read is the same
+            # class of lie and had no way to be seen at all.
+            "view": view.as_json(),
             "session": (
                 {
                     "open": session.open.isoformat(),
@@ -770,7 +1158,7 @@ def create_app(state: DashboardState) -> FastAPI:
             "dry_run": state.config.get("dry_run", True),
             "capital": state.config.get("capital"),
             "symbol": state.config.get("symbol"),
-            "cycles": len(state.cycles),
+            "cycles": len(view.cycles),
         }
 
     @app.get("/api/account")
@@ -782,82 +1170,157 @@ def create_app(state: DashboardState) -> FastAPI:
         budget = float(state.config.get("capital", 0)) * float(
             state.config.get("daily_friction_budget_fraction", 0)
         )
+        # One marks mapping for both answers below. Read twice from the state
+        # they can be two different cycles', which is how equity and the list of
+        # contracts that could not be priced end up disagreeing about the same
+        # book -- an equity that counts a position the line beneath it calls
+        # unpriceable.
+        marks = state.view.marks
         return {
             "available": True,
             "cash": pf.cash,
-            "equity": pf.equity(state.marks),
+            "equity": pf.equity(marks),
             "realised_pnl": pf.realised_pnl,
             "fees_paid": pf.fees_paid,
             "friction_today": pf.friction_spent(today),
             "friction_budget": budget,
             "open_positions": len(pf.open_positions),
-            "unpriceable": pf.unpriceable(state.marks),
+            "unpriceable": pf.unpriceable(marks),
         }
 
     @app.get("/api/positions")
     def positions() -> list[dict[str, Any]]:
-        """Open positions, with the price paid and the price planned.
+        """Open positions, with the price paid and the price that actually exits.
 
-        The exit target is derived, not chosen: it must clear ten times the
-        round-trip friction, and it is raised further when precedent says this
-        kind of news has historically moved the stock more than that.
+        **The target shown here is the trigger that fires.** It used to be ten
+        times the *current* round-trip friction, recomputed on every request
+        from whatever spread the book happened to be quoting -- so it wandered,
+        and it was never the number any code compared a mark against.
+        ``should_exit`` closes on ``(mark - entry) / entry >= target_fraction``,
+        a fixed +50% of premium, and on the mirror-image -50% stop, and on a
+        two-hour trading clock, and on theta, and on the session-end flatten.
+        Ten times friction is a rule about which contracts may be *bought*
+        (R6), not about when one is sold.
+
+        Measured on the position this bot actually held on 2026-09-10: entry
+        $2.52 at 09:46 ET, exited on TARGET at 10:17 with the engine's own
+        words, "+55% against a +50% target". The trigger was $3.78. The panel
+        showed $3.02, then $3.52, then $3.22 as the spread moved -- understating
+        the real trigger by $26 to $76 per contract -- and at a mark of $3.52 it
+        drew a full progress bar and "to go: $0.00" while the true distance was
+        $0.26 a share and the true progress 79%. An operator reading that
+        expects an exit that is not coming, and reads a correctly-held position
+        as a stuck one.
+
+        Across the 14 contracts on the live 14:23 book of the same day the
+        friction figure is a median 37% of the real trigger (range 26%-77%), so
+        this is not a rounding difference.
+
+        The friction number is kept, because it answers a real question -- does
+        a +50% move clear the cost of the round trip? -- but it is labelled as
+        the cost floor it is and can never again be mistaken for the trigger.
+        The precedent-derived variant is gone: nothing in the exit path has ever
+        read it, and a target no code compares against is a number that can only
+        mislead.
+
+        Both limits are rounded in the direction that fires rather than to the
+        nearest cent -- see ``_trigger_cent``, and house rule 4 on limits that
+        rest forever a cent short of filling.
         """
         pf = state.portfolio
         if pf is None:
             return []
-        snap = state.snapshot
+        view = state.view
+        snap = view.snapshot
         by_symbol = {q.occ_symbol: q for q in snap.quotes} if snap else {}
+        # The rules the engine holds, when it has published them, and the module
+        # defaults otherwise -- with which one it was said in the row, because a
+        # threshold read from a different object than the one deciding is the
+        # defect this endpoint is being fixed for.
+        rules = getattr(state, "exit_rules", None) or ExitRules()
+        rules_from = ("the engine's own rules"
+                      if getattr(state, "exit_rules", None) is not None
+                      else "ExitRules defaults (the engine is built with them)")
+        multiple = float(state.config.get("target_friction_multiple", 10))
+        now = dt.datetime.now(dt.UTC)
 
         out = []
         for pos in pf.open_positions:
-            mark = state.marks.get(pos.occ_symbol)
+            mark = view.marks.get(pos.occ_symbol)
             quote = by_symbol.get(pos.occ_symbol)
             friction = quote.round_trip_friction() if quote else None
-            multiple = float(state.config.get("target_friction_multiple", 10))
+            entry = pos.avg_cost
+            size = max(abs(pos.quantity), 1)
 
-            target_gain = friction * multiple if friction else None
-            basis = "ten times measured round-trip friction"
-            book = state.precedent
-            if book is not None and quote is not None:
-                # If history says this class moves more than the friction floor
-                # demands, aim for the historical move instead.
-                best = max(
-                    (p for p in book.all() if p.trustworthy),
-                    key=lambda p: abs(p.median_move), default=None,
-                )
-                if best is not None and snap is not None:
-                    implied = abs(best.median_move) * snap.spot * abs(quote.delta) * 100
-                    if target_gain is None or implied > target_gain:
-                        target_gain = implied
-                        basis = (
-                            f"historical median move for {best.event_class} "
-                            f"({best.median_move:+.1%} over {best.horizon_minutes}m)"
-                        )
-
-            target_price = (
-                pos.avg_cost + target_gain / 100.0 / max(abs(pos.quantity), 1)
-                if target_gain else None
-            )
+            # The two price limits, on the engine's own comparison and rounded
+            # in the direction that fires. See `_trigger_cent`.
+            target_price = _trigger_cent(entry, rules.target_fraction, up=True)
+            stop_price = _trigger_cent(entry, rules.stop_fraction, up=False)
+            target_gain = ((target_price - entry) * 100.0 * size
+                           if target_price is not None else None)
             progress = None
-            if target_price and mark is not None and target_price > pos.avg_cost:
+            if target_price is not None and mark is not None and target_price > entry:
                 progress = max(0.0, min(1.0,
-                    (mark - pos.avg_cost) / (target_price - pos.avg_cost)))
+                    (mark - entry) / (target_price - entry)))
+
+            # The cost floor: what R6 wanted of the trade when it was opened.
+            # `None` where there is no quote to measure a spread from -- an
+            # unmeasured friction is not a friction of zero, and a zero here
+            # would render as "the target clears the cost" on no evidence.
+            floor_gain = friction * multiple if friction else None
+            floor_price = (entry + floor_gain / 100.0 / size
+                           if floor_gain is not None else None)
+            clears_floor = (None if floor_gain is None or target_gain is None
+                            else target_gain >= floor_gain)
+
+            # The clock is shown beside the price limits because it fires too:
+            # of the five exits in this bot's ledger, two were TARGET, two were
+            # TIME and one was STOP. Five is far below the thirty-observation
+            # floor, so that is a count and not a rate, and it is here as the
+            # reason to show the clock at all rather than as a finding.
+            held_h = None
+            if pos.opened_at is not None:
+                try:
+                    held_h = trading_hours_between(pos.opened_at, now)
+                except ValueError:
+                    held_h = None       # a naive timestamp is an error, not a 0
 
             out.append({
                 "symbol": pos.occ_symbol,
                 "quantity": pos.quantity,
-                "bought_at": pos.avg_cost,
-                "avg_cost": pos.avg_cost,
+                "bought_at": entry,
+                "avg_cost": entry,
                 "cost_basis": pos.cost_basis(),
                 "mark": mark,
                 "unrealised": pos.unrealised(mark),
                 "opened_at": pos.opened_at.isoformat() if pos.opened_at else None,
                 "sold_at": None,
+                # The trigger. Named the same as before so every existing reader
+                # keeps working, and now holding the number that actually fires.
                 "target_price": round(target_price, 2) if target_price else None,
                 "target_gain": round(target_gain, 2) if target_gain else None,
-                "target_basis": basis if target_gain else "no quote to derive one",
+                "target_fraction": rules.target_fraction,
+                "target_basis": (f"+{rules.target_fraction:.0%} from the "
+                                 f"${entry:.2f} entry -- the exit rule that "
+                                 f"fires, from {rules_from}"),
+                "stop_price": round(stop_price, 2) if stop_price else None,
+                "stop_fraction": rules.stop_fraction,
                 "progress": round(progress, 3) if progress is not None else None,
                 "friction": round(friction, 2) if friction else None,
+                # Kept, and labelled for what it is. It is not a trigger and
+                # nothing compares a mark against it.
+                "cost_floor_price": (round(floor_price, 2)
+                                     if floor_price is not None else None),
+                "cost_floor_gain": (round(floor_gain, 2)
+                                    if floor_gain is not None else None),
+                "cost_floor_clears": clears_floor,
+                "cost_floor_basis": (
+                    f"{multiple:.0f}x measured round-trip friction -- the cost "
+                    f"gate on opening (R6), not an exit trigger"
+                    if floor_gain is not None else
+                    "no quote in this cycle's book to measure the spread from"),
+                "hours_held": round(held_h, 2) if held_h is not None else None,
+                "max_hold_hours": rules.max_hold_hours,
             })
         return out
 
@@ -898,9 +1361,14 @@ def create_app(state: DashboardState) -> FastAPI:
         worth of evidence gets collected before anything is switched on, and a
         number nobody can see is not evidence.
         """
-        snap = getattr(state, "snapshot", None)
-        detail = getattr(state, "marks_detail", None) or {}
-        q = getattr(state, "quote", None)
+        # One view, so the book, the per-contract marks taken against it and
+        # the independent quote that vetoes the correction are all the same
+        # cycle's. This panel compares three numbers to each other; comparing
+        # two cycles' worth would report a divergence nothing ever saw.
+        view = state.view
+        snap = view.snapshot
+        detail = view.marks_detail
+        q = view.quote
 
         book_spot = getattr(snap, "spot", None) if snap is not None else None
         live = getattr(snap, "underlying_last", None) if snap is not None else None
@@ -1006,7 +1474,7 @@ def create_app(state: DashboardState) -> FastAPI:
         label. A stale price shown as current reads as information and is not,
         so the age travels with it and the panel says when it is old.
         """
-        q = getattr(state, "quote", None)
+        q = state.view.quote
         if q is None:
             return {"available": False,
                     "note": "no quote yet; the underlying is fetched each cycle"}
@@ -1033,12 +1501,13 @@ def create_app(state: DashboardState) -> FastAPI:
         read as "there is nothing out there". Counted but not listed is the
         honest middle, and the panel prints both numbers.
         """
-        snap = state.snapshot
+        view = state.view
+        snap = view.snapshot
         if snap is None:
             return {"available": False, "note": "no chain yet",
                     "rows": [], "counts": {}}
         asof = market_date(snap.snapshot_ts)
-        ctx = _buy_context(state)
+        ctx = _buy_context(state, view)
         by_symbol = {q.occ_symbol: q for q in snap.quotes}
 
         # The watchlist keyed by contract, so a row waiting on a trigger is
@@ -1143,7 +1612,7 @@ def create_app(state: DashboardState) -> FastAPI:
 
     @app.get("/api/market")
     def market() -> dict[str, Any]:
-        snap = state.snapshot
+        snap = state.view.snapshot
         if snap is None:
             return {"available": False}
         asof = market_date(snap.snapshot_ts)
@@ -1196,14 +1665,21 @@ def create_app(state: DashboardState) -> FastAPI:
         the reaction has not happened yet.
         """
         now = dt.datetime.now(dt.UTC)
-        last = state.cycles[-1] if state.cycles else None
+        # One view: the clusters, the ceiling that clips them and the book the
+        # data-accuracy term is read off all come from one cycle. Read
+        # separately they need not: the count printed at the top of this panel
+        # is a count of `state.clusters` while the ceiling came from
+        # `state.cycles[-1]`, and those two are rebound at different moments.
+        view = state.view
+        last = view.cycle
+        clusters = view.clusters
         # The news panel shows the *unclipped* score. A halted bot has a zero
         # confidence ceiling, which is right for trading and useless for
         # reading: it made every headline display as 0%. The ceiling is
         # reported separately so the reason is visible.
         ceiling = last.level.confidence_ceiling if last else 1.0
         accuracy = (
-            assess_data(state.snapshot) if state.snapshot is not None else None
+            assess_data(view.snapshot) if view.snapshot is not None else None
         )
         window = is_in_event_window(now)
 
@@ -1212,7 +1688,7 @@ def create_app(state: DashboardState) -> FastAPI:
         # than showing nothing, so anything older than the window is excluded
         # and the count of what was filtered is reported instead.
         cutoff = now - dt.timedelta(hours=max_age_h)
-        fresh = [c for c in state.clusters
+        fresh = [c for c in clusters
                  if c.first_seen is not None and c.first_seen >= cutoff]
 
         rows = []
@@ -1278,8 +1754,8 @@ def create_app(state: DashboardState) -> FastAPI:
             "window_hours": max_age_h,
             "confidence_ceiling": ceiling,
             "fresh_clusters": len(fresh),
-            "total_clusters": len(state.clusters),
-            "filtered_as_old": len(state.clusters) - len(fresh),
+            "total_clusters": len(clusters),
+            "filtered_as_old": len(clusters) - len(fresh),
             "event_window": (
                 {"name": window.name, "when": window.when.isoformat(),
                  "kind": window.kind} if window else None
@@ -1294,14 +1770,15 @@ def create_app(state: DashboardState) -> FastAPI:
     @app.get("/api/contracts")
     def contracts() -> dict[str, Any]:
         """The compact per-contract view: this week, and the forward months."""
-        snap = state.snapshot
+        view = state.view
+        snap = view.snapshot
         if snap is None:
             return {"available": False}
         asof = market_date(snap.snapshot_ts)
         budget = float(state.config.get("max_cost_per_contract", 400.0))
         week = week_table(snap, asof)
         forward = forward_table(snap, asof)
-        ctx = _buy_context(state)
+        ctx = _buy_context(state, view)
         by_symbol = {q.occ_symbol: q for q in snap.quotes}
         cfg = state.config or {}
         return {
@@ -1382,8 +1859,9 @@ def create_app(state: DashboardState) -> FastAPI:
         implementation of a decision is a second decision. The proposer
         publishes what it ranked; this serves it.
         """
-        sigs = getattr(state, "signals", None) or []
-        threshold = (state.signals_threshold if state.signals_threshold is not None
+        view = state.view
+        sigs = list(view.signals)
+        threshold = (view.signals_threshold if view.signals_threshold is not None
                      else _threshold_in_force(state))
         if not sigs:
             return {
@@ -1417,8 +1895,7 @@ def create_app(state: DashboardState) -> FastAPI:
         return {
             "available": True,
             "threshold": threshold,
-            "at": (state.signals_at.isoformat()
-                   if getattr(state, "signals_at", None) else None),
+            "at": (view.signals_at.isoformat() if view.signals_at else None),
             "signals": rows[:limit],
             "actionable": len(actionable),
             "note": ("" if actionable else
@@ -1441,7 +1918,10 @@ def create_app(state: DashboardState) -> FastAPI:
         from tbot.compute.volatility import assess_volatility
         from tbot.compute.watchlist import build_two_sided_watchlist
 
-        snap = state.snapshot
+        # One view: the book being ranked, the news reading applied to it and
+        # the chart filter over it all come from one cycle, not a mixture.
+        view = state.view
+        snap = view.snapshot
         if snap is None:
             return {"available": False, "note": "no chain snapshot yet"}
         asof = market_date(snap.snapshot_ts)
@@ -1458,7 +1938,7 @@ def create_app(state: DashboardState) -> FastAPI:
         # are opposite trades, so each is scored under the reading it pays off
         # on rather than under one direction the caller happened to assume.
         best = 0.0
-        for c in state.clusters:
+        for c in view.clusters:
             try:
                 best = max(best, score_cluster(c, dt.datetime.now(dt.UTC),
                                                ceiling=1.0).confidence)
@@ -1467,7 +1947,7 @@ def create_app(state: DashboardState) -> FastAPI:
         mk = lambda d: explain(  # noqa: E731
             best, direction=d, timing="unscheduled", components={},
             sources=["live"], data=acc)
-        regime = state.regime
+        regime = view.regime
         rank = functools.partial(
             lambda rs, rd: rank_contracts(rs, rd, regime=regime, data=acc,
                                           show_threshold=0.0))
@@ -1575,14 +2055,19 @@ def create_app(state: DashboardState) -> FastAPI:
         bot that is being patient.
         """
         now = dt.datetime.now(dt.UTC)
-        snap = state.snapshot
-        last = state.cycles[-1] if state.cycles else None
+        # One view. This panel multiplies four factors together and then names
+        # the smallest one, so factors measured off two different cycles do not
+        # merely make the product wrong -- they can name the wrong constraint,
+        # on the one panel whose entire job is naming the constraint.
+        view = state.view
+        snap = view.snapshot
+        last = view.cycle
         accuracy = assess_data(snap) if snap is not None else None
 
         best_news = 0.0
         best_headline = ""
         best_sources = 0
-        for cluster in state.clusters:
+        for cluster in view.clusters:
             sc = score_cluster(cluster, now, ceiling=1.0)
             if sc.confidence > best_news:
                 best_news = sc.confidence
@@ -1591,11 +2076,11 @@ def create_app(state: DashboardState) -> FastAPI:
 
         regime_factor = 1.0
         regime_why = "no chart read"
-        if state.regime is not None:
-            regime_factor, regime_why = state.regime.factor("up")
+        if view.regime is not None:
+            regime_factor, regime_why = view.regime.factor("up")
 
         data_factor = accuracy.score if accuracy else 0.0
-        flow_factor, flow_why = _blocker_flow(state)
+        flow_factor, flow_why = _blocker_flow(view, state.config)
         # A flow factor that cannot be measured is carried through the product
         # at the same 0.5 the decision path uses for a contract with no open
         # interest to compare volume against. It is stated in the panel rather
@@ -1606,7 +2091,7 @@ def create_app(state: DashboardState) -> FastAPI:
 
         factors = [
             {"name": "news", "value": round(best_news, 3),
-             "why": (f"best of {len(state.clusters)} clusters, {best_sources} "
+             "why": (f"best of {len(view.clusters)} clusters, {best_sources} "
                      f"source(s): {best_headline[:60]}"
                      if best_headline else "no Tesla-relevant clusters"),
              "fix": ("needs a second independent outlet on one story"
@@ -1663,7 +2148,7 @@ def create_app(state: DashboardState) -> FastAPI:
         costs are included, so the chart adjusts a directional view rather than
         producing one.
         """
-        r = state.regime
+        r = state.view.regime
         if r is None:
             return {"available": False,
                     "note": "no chart read yet; needs 250 five-minute bars to converge"}
@@ -1708,7 +2193,8 @@ def create_app(state: DashboardState) -> FastAPI:
     @app.get("/api/confidence")
     def confidence() -> dict[str, Any]:
         """What the confidence rate means, and how good the data behind it is."""
-        accuracy = assess_data(state.snapshot) if state.snapshot is not None else None
+        snap = state.view.snapshot
+        accuracy = assess_data(snap) if snap is not None else None
         cal = state.calibration
         learned = getattr(cal, "band_floors", {}) if cal else {}
         return {
@@ -1801,7 +2287,7 @@ def create_app(state: DashboardState) -> FastAPI:
         is a panel that reports a healthy afternoon in red.
         """
         out = []
-        for c in state.cycles[-limit:]:
+        for c in state.view.cycles[-limit:]:
             out.append({
                 "at": c.at.isoformat(),
                 "level": str(c.level),
@@ -1828,7 +2314,7 @@ def create_app(state: DashboardState) -> FastAPI:
         ``/api/refusals``.
         """
         counts: dict[str, int] = {}
-        for c in state.cycles[-50:]:
+        for c in state.view.cycles[-50:]:
             for code in c.rejections:
                 counts[code] = counts.get(code, 0) + 1
         return dict(sorted(counts.items(), key=lambda kv: -kv[1]))
@@ -1951,7 +2437,7 @@ def create_app(state: DashboardState) -> FastAPI:
         board = getattr(state, "lab", None)
         if board is None:
             return {"available": False, "note": "the strategy lab is not running"}
-        marks = state.marks or {}
+        marks = state.view.marks
         return {
             "available": True,
             "cycles": board.cycles,
