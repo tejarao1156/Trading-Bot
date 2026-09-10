@@ -44,6 +44,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from tbot.storage.db import declare_cycle_seconds
+
 log = logging.getLogger(__name__)
 
 __all__ = ["BOUNDS", "NEVER_SHARED", "NOT_YET_READ", "ConfigTable",
@@ -321,6 +323,15 @@ class ConfigTable:
         the built-in defaults. Silently reverting during an outage would change
         position sizing and risk limits at the moment the operator has least
         visibility into why.
+
+        This is also the one place in the system where the *effective* cadence
+        becomes known -- built-in default, environment override, then this
+        table on top -- so it tells the store, which keys an unstamped chain
+        snapshot by the cycle it was fetched in and cannot do that correctly
+        without knowing how long a cycle is. A bucket frozen at 60 while the
+        loop ran at the configured minimum of 5 discarded eleven snapshots in
+        every twelve, silently. `migrate()` runs before this, which is why the
+        cadence is declared rather than passed to `connect`.
         """
         raw = self._from_postgres()
         source = "postgres"
@@ -328,9 +339,11 @@ class ConfigTable:
             raw = self._from_cache()
             source = "local cache"
         if raw is None:
+            self._declare_cadence(defaults, {})
             return {}
 
         accepted, complaints = validate_overlay(raw, defaults)
+        self._declare_cadence(defaults, accepted)
         self.complaints = complaints
         for c in complaints:
             log.warning("config row refused (%s): %s", source, c)
@@ -342,6 +355,23 @@ class ConfigTable:
         return accepted
 
     # ------------------------------------------------------------- internals
+    @staticmethod
+    def _declare_cadence(defaults: dict[str, Any],
+                         accepted: dict[str, Any]) -> None:
+        """Hand the effective `cycle_seconds` to the storage layer.
+
+        Refused values never reach here: `accepted` has already been through
+        the type check and the hard bound, so an out-of-range row leaves the
+        cadence at whatever the previous layer said rather than becoming it.
+        """
+        seconds = accepted.get("cycle_seconds", defaults.get("cycle_seconds"))
+        if seconds is None:
+            return
+        try:
+            declare_cycle_seconds(seconds)
+        except (TypeError, ValueError) as exc:
+            log.warning("cadence not usable for keying snapshots: %s", exc)
+
     def _from_postgres(self) -> dict[str, Any] | None:
         if self.mirror is None or not self.mirror.connect():
             return None
