@@ -587,3 +587,41 @@ def test_the_escaper_actually_neutralises_a_script_tag():
     for ch in ("&", "<", ">", '"', "'"):
         assert repr(ch).strip("'") in body or ch in body, f"esc does not handle {ch!r}"
     assert "&amp;" in body and "&lt;" in body and "&gt;" in body
+
+
+# --------------------------------------------- a delayed price is not the truth
+def test_a_delayed_underlying_is_not_rendered_as_what_TSLA_actually_is():
+    """The panel would have called a 900-second-old price the live one.
+
+    Cboe's `current_price` shares its option book's own cutoff -- measured three
+    ways on the 2026-09-03 capture, including put-call parity agreeing with it
+    to $0.0011 on a day the stock moved $7.82. Filling `underlying_last` from it
+    is right; letting this panel print it under "TSLA actually" beside "the book
+    is behind by $+0.00" is a confident falsehood in the one panel whose reason
+    for existing is "stale data is always visibly stale". Before the field was
+    populated both rows showed an honest dash.
+    """
+    delayed = ('{available:true,book_age_s:900,book_age_is_measured:false,'
+               'book_spot:372.81,underlying_last:372.81,spot_divergence:null,'
+               'spot_disagreement:0.02,underlying_last_is_realtime:false,'
+               'correction_available:false,shifted_count:0,'
+               'correction_refused_because:"the underlying print is '
+               'as delayed as its own option book"}')
+    html = _node_eval(["esc", "freshSummary"], f"freshSummary({delayed})")
+    assert "TSLA actually" not in html, \
+        "a print as old as the book is not what TSLA actually is"
+    assert "delayed" in html and "warn" in html, "and it is not visibly stale"
+    assert "$+0.00" not in html, \
+        "a divergence of zero between two readings of one number reads as up to date"
+    assert "as delayed as its own option book" in html, \
+        "the panel does not say why the correction is off"
+
+    live = ('{available:true,book_age_s:900,book_age_is_measured:false,'
+            'book_spot:368.00,underlying_last:371.00,spot_divergence:3.0,'
+            'spot_disagreement:0.02,underlying_last_is_realtime:true,'
+            'correction_available:true,correction_refused_because:null,'
+            'shifted_count:2}')
+    html = _node_eval(["esc", "freshSummary"], f"freshSummary({live})")
+    assert "TSLA actually" in html, "a live print is still the live print"
+    assert "$+3.00" in html
+    assert "applied to 2 marks" in html

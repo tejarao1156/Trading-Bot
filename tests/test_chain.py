@@ -1,5 +1,6 @@
 """Chain parsing and the quote invariants that stop phantom prices."""
 import datetime as dt
+import math
 
 import pytest
 
@@ -552,3 +553,413 @@ def test_a_missing_cboe_volume_is_unknown_rather_than_a_measured_zero():
                    asof=dt.date(2026, 9, 3)).quotes[0]
     assert q.volume == 0.0 and not q.volume_known
     assert q.open_interest == 0.0 and not q.open_interest_known
+
+
+# ============================================================================
+# Cboe's underlying print: parsed, dated, and measured to be as delayed as the
+# book it ships with.
+#
+# `parse_cboe` never set `underlying_last`, so `shift_marks` refused on every
+# Cboe cycle and 100% of marks came back recorded with no log line, no field
+# and nothing `/api/freshness` could show. Cboe won 9 of 299 regular-session
+# cycles on 2026-09-08 (3.0%) and 8 of 77 on 2026-09-09 (10.4%), and would win
+# 100% of them the moment Nasdaq is unavailable.
+# ============================================================================
+
+def _cboe_payload(**data) -> str:
+    """A minimal well-formed Cboe file, so one field can be varied at a time."""
+    import json
+    base = {
+        "current_price": 372.805,
+        "close": 372.805,
+        "last_trade_time": "2026-09-03T09:33:11",
+        "options": [{
+            "option": "TSLA260904C00380000", "bid": 1.40, "ask": 1.42,
+            "volume": 10, "open_interest": 100, "iv": 0.45, "delta": 0.4,
+            "gamma": 0.01, "theta": -0.5, "vega": 0.1,
+        }],
+    }
+    base.update(data)
+    return json.dumps({"timestamp": "2026-09-03 13:48:11", "data": base})
+
+
+def _parse(**data):
+    return parse_cboe(_cboe_payload(**data), ingest_ts=SNAP_INGEST,
+                      asof=SNAP_ASOF)
+
+
+def test_cboe_underlying_print_is_read_rather_than_left_empty(snapshot):
+    """The defect itself: the field the correction needs was never filled in."""
+    assert snapshot.underlying_last == pytest.approx(372.805)
+    assert snapshot.underlying_last_ts is not None
+    assert snapshot.underlying_last_ts.tzinfo is not None, "naive is an error"
+
+
+def test_the_cboe_trade_time_is_eastern_not_utc(snapshot):
+    """EC-33: `last_trade_time` is Eastern, the file `timestamp` beside it UTC.
+
+    Relabelling the Eastern stamp as UTC would date the print four hours early
+    and report the underlying as 15,300 seconds old instead of 900.
+    """
+    assert snapshot.underlying_last_ts == dt.datetime(
+        2026, 9, 3, 9, 33, 11, tzinfo=dt.timezone(dt.timedelta(hours=-4)))
+
+
+def test_the_cboe_underlying_is_exactly_as_delayed_as_its_own_book(snapshot):
+    """The measurement that decides whether the correction may use this price.
+
+    File stamp 09:48:11 ET, underlying print 09:33:11 ET: 900 seconds, the
+    book's own delay to the second.
+    """
+    from tbot.data.chain import CBOE_DELAY_S
+    gap = (snapshot.snapshot_ts - snapshot.underlying_last_ts).total_seconds()
+    assert gap == pytest.approx(CBOE_DELAY_S)
+
+
+def test_the_cboe_underlying_shares_the_books_own_trade_cutoff(chain_payload):
+    """Second measurement, independent of the file header.
+
+    The stock's `last_trade_time` is byte-identical to the newest of the 4,216
+    stamped contract trade times in the same file. One cutoff covers the whole
+    payload; there is no fresher clock hiding in it.
+    """
+    stamps = [row["last_trade_time"] for row in chain_payload["data"]["options"]
+              if row.get("last_trade_time")]
+    assert len(stamps) == 4216
+    assert max(stamps) == chain_payload["data"]["last_trade_time"] == \
+        "2026-09-03T09:33:11"
+
+
+def test_cboe_current_price_agrees_with_the_delayed_books_own_parity(snapshot):
+    """Third measurement, using no clock at all.
+
+    Put-call parity reads a spot back out of the option quotes themselves, so it
+    dates to the book's instant by construction. It implies 372.8061 against a
+    `current_price` of 372.805. A price fifteen minutes ahead of that book could
+    not agree with it to a tenth of a cent on a session that moved $7.82.
+    """
+    from tbot.compute.parity import implied_spot
+    implied = implied_spot(snapshot.quotes, snapshot.snapshot_ts,
+                           reference=snapshot.spot)
+    assert implied is not None
+    assert abs(implied - snapshot.underlying_last) < 0.01
+
+
+def test_cboe_declares_its_underlying_delayed_rather_than_staying_silent(snapshot):
+    """The signal. A feature that is off must say so and say why."""
+    assert snapshot.underlying_realtime is False
+    assert snapshot.correction_available is False
+    reason = snapshot.correction_unavailable_reason
+    assert reason is not None
+    assert "cboe_delayed" in reason
+    # Not `"delayed" in reason` -- that clause cannot fail independently, since
+    # the source name contains the word. The sentence has to say what is wrong.
+    assert "as delayed as its own" in reason and "no live price" in reason
+
+
+def test_a_source_with_no_underlying_print_says_that_instead():
+    """The other unavailable case, and it must not read as the same one."""
+    snap = _parse(current_price=None)
+    assert snap.underlying_last is None
+    assert snap.correction_available is False
+    assert "publishes no underlying print" in snap.correction_unavailable_reason
+
+
+def test_an_unstated_underlying_is_not_read_as_a_delayed_one():
+    """Unstated is neither measurement.
+
+    Nasdaq leaves this field alone and its print was measured real-time to a
+    median $0.012, so refusing on silence would switch the correction off on the
+    only source it was ever measured to help.
+    """
+    from tbot.data.chain import ChainSnapshot
+    snap = ChainSnapshot(source="somewhere", snapshot_ts=SNAP_INGEST,
+                         ingest_ts=SNAP_INGEST, spot=370.0,
+                         underlying_last=370.5)
+    assert snap.underlying_realtime is None
+    assert snap.correction_available is True
+    assert snap.correction_unavailable_reason is None
+
+
+# ------------------------------------------- unknown is not zero, field by field
+@pytest.mark.parametrize("value", [None, "", "--", "n/a", 0, 0.0, -5.0,
+                                   float("nan"), float("inf"), [], {}])
+def test_an_unusable_current_price_is_unknown_not_an_underlying_of_zero(value):
+    """Every shape of missing, and the one shape that is worst.
+
+    `freshmark._usable` records what a zero underlying costs: a book spot of
+    zero against a live 370 turns a $5.00 mid into $190.00, $18,500 on one
+    contract, because the move it computes is the entire price of the stock.
+    """
+    snap = _parse(current_price=value)
+    assert snap.underlying_last is None
+    assert snap.correction_available is False
+
+
+def test_a_nan_current_price_is_not_a_nan_spot():
+    """`float(current_price or close or 0.0)` let NaN through.
+
+    NaN is truthy, so the fallback to `close` never fired and the snapshot
+    carried `spot=nan`. Every guard written as a comparison passes a NaN.
+    """
+    snap = _parse(current_price=float("nan"), close=372.805)
+    assert math.isfinite(snap.spot) and snap.spot == pytest.approx(372.805)
+    assert snap.underlying_last is None, "close is not a print"
+
+
+def test_a_missing_current_price_falls_back_to_close_for_spot_only():
+    """`close` still answers "where is the stock"; it is not a last trade.
+
+    Measured overnight at 2026-09-10 04:48:24 UTC, Cboe's `close` was 367.81 and
+    its `prev_day_close` was 367.81 -- the same number -- while `current_price`
+    stood at 367.2242. Reading `close` as a print copies yesterday's.
+    """
+    snap = _parse(current_price=None, close=366.5)
+    assert snap.spot == pytest.approx(366.5)
+    assert snap.underlying_last is None
+
+
+@pytest.mark.parametrize("raw", [None, "", "2026-09-09", "not a time", 17,
+                                 "2026-13-45T99:99:99"])
+def test_an_unusable_trade_time_leaves_the_print_undated(raw):
+    """A date with no time is not a moment.
+
+    Nasdaq's line goes date-only outside the session and stamping it midnight
+    produced 178 marks reporting an effective age of 0.0 seconds -- "unknown is
+    not zero" broken inside the field added to carry provenance. A bare
+    `2026-09-09` read as 00:00 Eastern invents sixteen hours of precision.
+    """
+    snap = _parse(last_trade_time=raw)
+    assert snap.underlying_last_ts is None
+    assert snap.underlying_last == pytest.approx(372.805), (
+        "the price is still published; only its clock is unknown")
+
+
+def test_a_zoned_cboe_trade_time_is_converted_not_relabelled():
+    """The same trap the file `timestamp` already fell into.
+
+    `.replace(tzinfo=)` on a stamp that already carries -04:00 rewrites the
+    instant by four hours; the print would be dated 15,300 seconds old instead
+    of 900 and its provenance would be wrong in the safe-looking direction.
+    """
+    snap = _parse(last_trade_time="2026-09-03T09:33:11-04:00")
+    assert snap.underlying_last_ts == dt.datetime(
+        2026, 9, 3, 13, 33, 11, tzinfo=dt.UTC)
+
+
+def test_the_eastern_zone_is_the_calendars_not_a_fixed_four_hours():
+    """A fixed -04:00 is right for September and wrong from November.
+
+    A hard-coded offset would date a January print an hour early, which is the
+    "guessing a zone is how sessions end up an hour wrong" rule in its own file.
+    """
+    import json
+    payload = json.loads(_cboe_payload(last_trade_time="2026-01-15T09:33:11"))
+    payload["timestamp"] = "2026-01-15 14:48:11"
+    snap = parse_cboe(json.dumps(payload), ingest_ts=dt.datetime(
+        2026, 1, 15, 14, 50, tzinfo=dt.UTC), asof=dt.date(2026, 1, 15))
+    assert snap.underlying_last_ts == dt.datetime(
+        2026, 1, 15, 14, 33, 11, tzinfo=dt.UTC), "EST is -05:00, not -04:00"
+
+
+# --------------------------------------------------------- the safety property
+def test_the_cboe_spot_is_the_underlying_print_even_when_close_disagrees():
+    """The invariant the whole inertness argument rests on, tested where it can fail.
+
+    The first version of this asserted `spot == underlying_last` on the real
+    capture, where `close` and `current_price` are both 372.805 -- so it passed
+    for the wrong reason and a mutation that read `spot` from `close` instead
+    left the entire 1,505-test suite green. The two fields genuinely diverge:
+    measured overnight at 2026-09-10 04:48 UTC, Cboe's `close` was 367.81 (the
+    prior official close, identical to `prev_day_close`) while `current_price`
+    stood at 367.2242, $0.59 apart.
+
+    So the payload here makes them disagree by $12.81. `spot` must follow the
+    print, and `close` must remain what it is: a fallback for when there is no
+    print at all, never a second source of one.
+    """
+    snap = _parse(current_price=372.805, close=360.0)
+    assert snap.underlying_last == pytest.approx(372.805)
+    assert snap.spot == pytest.approx(372.805), (
+        "spot must be the same read as the underlying print, not `close`")
+    assert snap.spot == snap.underlying_last
+
+
+def test_the_correction_is_inert_on_cboe_because_the_two_spots_are_one_number(
+        chain_payload):
+    """Why parsing a delayed underlying cannot hurt: there is nothing to move by.
+
+    `spot` and `underlying_last` are the same field of the same payload, so
+    freshmark's `move = live_spot - book_spot` is identically zero and its $0.25
+    minimum-move guard refuses before anything else is considered.
+
+    The real book is used, because the delta band has to be populated for the
+    refusal to mean anything -- but `close` is moved $12.81 away from
+    `current_price` first, so that the identity being proved is the parser's
+    and not the capture's.
+    """
+    import copy
+    import json
+
+    from tbot.compute.freshmark import shift_marks
+
+    payload = copy.deepcopy(chain_payload)
+    payload["data"]["close"] = 360.0
+    snapshot = parse_cboe(json.dumps(payload), ingest_ts=SNAP_INGEST,
+                          asof=SNAP_ASOF)
+
+    assert snapshot.spot == snapshot.underlying_last
+    tradeable = [q for q in snapshot.quotable() if 0.30 <= abs(q.delta) <= 0.65]
+    assert len(tradeable) > 50, "the delta band has to be populated to prove this"
+
+    marks = shift_marks(
+        tradeable, book_spot=snapshot.spot, live_spot=snapshot.underlying_last,
+        book_age_s=snapshot.data_age_s,
+        now=dt.datetime(2026, 9, 3, 15, 0, tzinfo=dt.UTC),   # 11:00 ET, no warmup
+        spot_disagreement=0.0)
+    assert marks and all(m.basis == "recorded" for m in marks.values())
+    assert all(m.shift == 0.0 for m in marks.values())
+
+
+def test_a_delayed_underlying_that_did_move_is_caught_by_the_spot_veto(snapshot):
+    """The second layer, for the case where the two spots are not identical.
+
+    If a Cboe-shaped delayed print ever reached `live_spot` beside a different
+    book spot, the 900 seconds of stale would show up as disagreement with the
+    independent real-time quote. The $0.75 break-even veto is what stops it:
+    measured, $0.50 of spot error still beats doing nothing and $1.00 is worse
+    than doing nothing.
+
+    Both halves are asserted, because a test that only shows the refusal cannot
+    tell a working veto from a correction that was never going to fire.
+    """
+    from tbot.compute.freshmark import MAX_SPOT_DISAGREEMENT, shift_marks
+
+    q = next(q for q in snapshot.quotable() if 0.30 <= abs(q.delta) <= 0.65)
+    now = dt.datetime(2026, 9, 3, 15, 0, tzinfo=dt.UTC)      # 11:00 ET
+    args = dict(book_spot=370.00, live_spot=372.00,          # $2.00 of "move"
+                book_age_s=900.0, now=now)
+
+    agreeing = shift_marks([q], spot_disagreement=0.10, **args)
+    assert agreeing[q.occ_symbol].basis == "shifted", (
+        "the correction must be live, or the refusal below proves nothing")
+
+    stale = shift_marks([q], spot_disagreement=2.00, **args)
+    assert MAX_SPOT_DISAGREEMENT < 2.00
+    assert stale[q.occ_symbol].basis == "recorded"
+    assert stale[q.occ_symbol].value == pytest.approx(q.mid)
+
+
+# ============================================================================
+# The two readers. A flag that says "never correct against this price" is worth
+# nothing while nothing reads it, and this repository has a name for that:
+# "a component that is built, tested and never called is not a feature".
+# ============================================================================
+
+def test_a_midnight_stamp_is_a_date_in_disguise_and_not_a_moment():
+    """`":" not in raw` refused a bare date and accepted the same date formatted.
+
+    `2026-09-09` was refused, `2026-09-09T00:00:00` was stamped as the exact
+    midnight-Eastern moment the guard exists to reject -- and midnight is the
+    one instant no US equity prints at, since the session runs 04:00 to 20:00.
+    The cost is the one already measured for the bare date: 178 marks reporting
+    an effective age of 0.0 seconds against a print sixteen hours old.
+    """
+    for raw in ("2026-09-09T00:00:00", "2026-09-09T00:00:00-04:00",
+                "2026-09-09 00:00:00"):
+        assert _parse(last_trade_time=raw).underlying_last_ts is None, raw
+    # One second either side is a real print and is kept.
+    assert _parse(last_trade_time="2026-09-03T00:00:01").underlying_last_ts \
+        is not None
+
+
+def test_a_delayed_underlying_is_not_offered_as_a_price_to_correct_towards(
+        snapshot):
+    """The reader for the flag: `correction_spot`, not `underlying_last`.
+
+    Before this, the only thing keeping Cboe's 900-second-old price out of
+    `shift_marks`'s `live_spot` was that `spot` and `underlying_last` are
+    assigned from one expression, so the move came out at exactly zero. That is
+    safety by coincidence of two lines, and a mutation of either restores a
+    correction against a price as stale as the book it corrects.
+    """
+    from tbot.compute.freshmark import shift_marks
+    from tbot.data.chain import ChainSnapshot
+
+    assert snapshot.underlying_last is not None
+    assert snapshot.correction_spot is None, "a delayed print is not a live spot"
+
+    # And it is refused at the point of use, not merely reported: even against
+    # a book spot $2.00 away -- past the $0.25 minimum move -- nothing shifts.
+    q = next(q for q in snapshot.quotable() if 0.30 <= abs(q.delta) <= 0.65)
+    marks = shift_marks([q], book_spot=370.00,
+                        live_spot=snapshot.correction_spot,
+                        book_age_s=900.0,
+                        now=dt.datetime(2026, 9, 3, 15, 0, tzinfo=dt.UTC),
+                        spot_disagreement=0.01)
+    assert marks[q.occ_symbol].basis == "recorded"
+
+    # A source that says its print is live still gets to contribute one.
+    live = ChainSnapshot(source="nasdaq_chain", snapshot_ts=SNAP_INGEST,
+                         ingest_ts=SNAP_INGEST, spot=370.0,
+                         underlying_last=372.0, underlying_realtime=True)
+    assert live.correction_spot == pytest.approx(372.0)
+
+
+def test_a_delayed_print_is_not_a_liveness_clock_and_must_not_kill_the_source():
+    """The stamp fix, applied to the wrong source, blanks the opening drive.
+
+    The router reads the underlying's print time as a source-health *content*
+    clock, because a constant assumed age cannot detect a frozen feed. That
+    holds only for a print struck now. Cboe's shares the book's cutoff and it
+    stamps no extended-hours trade at all -- its live payload at 2026-09-10
+    04:48 UTC carried `last_trade_time` 2026-09-09T15:59:59 -- so from 16:00 ET
+    until the delayed clock clears the open at 09:45 ET the stamp is the prior
+    session's close.
+
+    `cboe_delayed` is critical, a dead critical source pins the ladder to
+    L2_DEFENSIVE, and L2 refuses `may_open`. So the bot could not open a
+    position in the first fifteen minutes of the session -- which is exactly
+    when Cboe wins the router, 4,704 contracts against Nasdaq's 154.
+    """
+    from tbot.market_calendar import ET
+    from tbot.ops.health import Level, SourceHealth, Status
+
+    snap = _parse()                      # print stamped 09:33:11 ET, delayed
+    assert snap.underlying_last_ts is not None, "the stamp is still parsed"
+    assert snap.liveness_ts is None, "but it measures nothing about liveness"
+
+    at_the_open = dt.datetime(2026, 9, 4, 9, 31, tzinfo=ET)
+    stamp_clock = SourceHealth("cboe_delayed", critical=True, expected_gap_s=900)
+    stamp_clock.record_success(at_the_open, content_ts=snap.underlying_last_ts)
+    assert stamp_clock.status(at_the_open) is Status.DEAD, (
+        "the raw stamp is 86,269s old at the open -- this is the regression")
+    assert not Level.L2_DEFENSIVE.may_open, (
+        "and a dead critical source is what L2 is computed from")
+
+    # What the router must record instead: no content clock from this source,
+    # so its request-age fallback -- the conservative reading -- applies.
+    age_clock = SourceHealth("cboe_delayed", critical=True, expected_gap_s=900)
+    age_clock.record_success(
+        at_the_open,
+        content_ts=snap.liveness_ts or at_the_open - dt.timedelta(seconds=60))
+    assert age_clock.status(at_the_open) is Status.HEALTHY
+
+
+def test_a_real_time_print_is_still_a_liveness_clock():
+    """The property must not switch the signal off for the source it was written for.
+
+    Nasdaq's underlying print is stamped on 291 of 300 in-session polls and it
+    moves when the vendor is alive; that is the frozen-feed detector, and a
+    blanket `return None` here would delete it and restore the six-hour-old
+    payload reading healthy.
+    """
+    from tbot.data.chain import ChainSnapshot
+
+    ts = dt.datetime(2026, 9, 3, 13, 48, tzinfo=dt.UTC)
+    for realtime in (True, None):
+        snap = ChainSnapshot(source="nasdaq_chain", snapshot_ts=SNAP_INGEST,
+                             ingest_ts=SNAP_INGEST, spot=370.0,
+                             underlying_last=370.0, underlying_last_ts=ts,
+                             underlying_realtime=realtime)
+        assert snap.liveness_ts == ts, realtime

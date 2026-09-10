@@ -14,12 +14,16 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import logging
 import math
 import re
 from dataclasses import dataclass, field
 from typing import Any
 
 from tbot.compute.timeto import market_date
+from tbot.market_calendar import ET
+
+log = logging.getLogger(__name__)
 
 __all__ = ["ChainSnapshot", "OptionQuote", "parse_cboe", "parse_occ_symbol"]
 
@@ -209,6 +213,120 @@ class ChainSnapshot:
     underlying_last_ts: dt.datetime | None = None
     """When that print happened, per the source. ``None`` when unstated."""
 
+    underlying_realtime: bool | None = None
+    """Whether :attr:`underlying_last` is a live print or one as old as the book.
+
+    Three states, and the third one is the point.
+
+    ``True`` -- measured live, so a delayed mark may be corrected towards it.
+    ``False`` -- measured *delayed*, so it must not be: a book and an underlying
+    struck at the same instant differ by nothing, and shifting by nothing only
+    relabels a stale recorded mark as a modelled one. ``None`` -- the source
+    never said, which is evidence of neither.
+
+    ``None`` permits rather than refuses, deliberately and narrowly. This flag
+    is a **label**, not a safety device: :mod:`tbot.compute.freshmark` keeps its
+    own guards -- the 0.30-0.65 delta band, the $0.75 spot-disagreement veto,
+    the $0.25 minimum move, warmup and close -- and each of them refuses on
+    absent or non-finite input already. The one in-tree source that leaves this
+    unstated is Nasdaq, whose underlying print *was* measured real-time (median
+    $0.012 against an independent feed; see :attr:`underlying_last`), so reading
+    unstated as delayed would switch the correction off on the only source it
+    was ever measured to help.
+    """
+
+    @property
+    def correction_available(self) -> bool:
+        """Whether a delayed mark could be corrected against this snapshot at all.
+
+        Not a promise that any mark *will* be corrected -- freshmark decides
+        that per contract and per cycle. This answers the prior question that
+        had no answer anywhere: whether the source this cycle chose can support
+        the correction in principle.
+
+        It had to be asked because the answer was silence. Cboe won 9 of 299
+        regular-session cycles on 2026-09-08 (3.0%) and 8 of 77 on 2026-09-09
+        (10.4%), and would win **100%** of them the moment Nasdaq is
+        unavailable. On every one of those cycles the correction was off and
+        nothing said so -- no log line, no field, nothing the dashboard could
+        show. A feature that is silently off is the defect, not the silence
+        around it.
+        """
+        return self.underlying_last is not None and self.underlying_realtime is not False
+
+    @property
+    def correction_unavailable_reason(self) -> str | None:
+        """Why no mark can be corrected on this source, in words, or ``None``.
+
+        Words rather than a flag because the two reasons want different
+        operator responses: a source that publishes no underlying at all may
+        have changed its payload, while a source whose underlying is as delayed
+        as its book is behaving exactly as documented and simply cannot support
+        the feature.
+        """
+        if self.underlying_last is None:
+            return f"{self.source} publishes no underlying print in this payload"
+        if self.underlying_realtime is False:
+            return (f"{self.source}'s underlying print is as delayed as its own "
+                    f"option book, so there is no live price to correct towards")
+        return None
+
+    @property
+    def correction_spot(self) -> float | None:
+        """The live price a delayed mark may be corrected *towards*, or ``None``.
+
+        This is the number the trading loop should hand to
+        :func:`tbot.compute.freshmark.shift_marks` as ``live_spot``. It exists
+        because the flag above had a producer, tests and no reader: the only
+        thing keeping Cboe's 900-second-old price out of ``live_spot`` was that
+        on this one source ``spot`` and ``underlying_last`` happen to be
+        assigned from the same expression, so the move came out at exactly
+        zero. Safety by coincidence of two assignments is not safety -- one
+        future edit to either line reinstates a correction against a price that
+        is as old as the thing it is correcting.
+
+        Reading this property instead makes the refusal structural: a source
+        that has measured its own underlying delayed cannot contribute a
+        ``live_spot`` at all, whatever the two numbers happen to be.
+        """
+        return self.underlying_last if self.correction_available else None
+
+    @property
+    def liveness_ts(self) -> dt.datetime | None:
+        """``underlying_last_ts``, but only when it measures the *vendor's* liveness.
+
+        The router uses the underlying's own print time as a source-health
+        content clock, because a constant assumed age cannot detect a frozen
+        feed -- "a 200 response is not health". That reasoning holds only for a
+        print that is struck now. A print that shares the option book's cutoff
+        stops moving when the book does, and Cboe stamps no extended-hours
+        trade at all: its own live payload read at 2026-09-10 04:48 UTC carried
+        ``last_trade_time`` ``2026-09-09T15:59:59``.
+
+        Measured on the 2026-09-03 capture with :class:`tbot.ops.health.SourceHealth`
+        (``expected_gap_s=900``, so DEAD past 4,500s)::
+
+            mid-session 09:50 ET   stamp   1,009s -> healthy   age 60s -> healthy
+            pre-market  08:00 ET   stamp  80,809s -> DEAD      age 60s -> healthy
+            at the open 09:31 ET   stamp  86,269s -> DEAD      age 60s -> healthy
+
+        ``cboe_delayed`` is a *critical* source, a dead critical source returns
+        ``L2_DEFENSIVE``, and ``L2`` refuses ``may_open``. So without this
+        property, every cycle between 16:00 ET and 09:45 ET in which Cboe wins
+        the router would forbid opening a position -- including the first
+        fifteen minutes of the session, which is when Cboe wins most (4,704
+        contracts against Nasdaq's 154 just after the open). On a 13:00 half
+        day, of which 2026 has two, the stamp freezes three and a half hours
+        earlier and the window opens with it.
+
+        ``None`` here is not a claim that the source is stale; it means *this
+        clock says nothing about liveness*, and the caller's request-age
+        fallback -- the conservative reading -- applies instead.
+        """
+        if self.underlying_realtime is False:
+            return None
+        return self.underlying_last_ts
+
     @property
     def data_age_s(self) -> float:
         """Age of the data, measured where possible and assumed where not.
@@ -317,7 +435,106 @@ Marked ``publisher_stamped=False`` deliberately: we have a measurement of when
 the file was written, not of when its contents were true, and the router says
 "age assumed" for exactly this case. Claiming otherwise is the "a 200 response
 is not health" mistake in a different costume.
+
+**The same delay covers the underlying, and that is the whole reason a Cboe
+cycle can never be mark-corrected.** ``data.current_price`` looks like a live
+stock price and is not. Measured three independent ways on the 2026-09-03
+capture, which is a 4.4% day with a $7.82 range, so a genuinely live price would
+have had somewhere to be:
+
+1. ``data.last_trade_time`` is ``2026-09-03T09:33:11`` Eastern against a file
+   ``timestamp`` of 09:48:11 Eastern -- **exactly 900 seconds**, the book's own
+   delay to the second.
+2. That stamp is byte-identical to the newest ``last_trade_time`` across all
+   4,216 stamped contracts in the same file. The stock and the option book share
+   one cutoff; there is no second, fresher clock in this payload.
+3. Put-call parity read back out of the delayed book implies a spot of
+   **372.8061** against a ``current_price`` of **372.805** -- $0.0011 apart. A
+   price fifteen minutes ahead of the book it is quoted beside cannot agree with
+   that book to a tenth of a cent on a day the stock moved $7.82.
+
+So ``underlying_realtime=False``, and ``parse_cboe`` says so rather than leaving
+the caller to find out by getting nothing back. Note also that ``spot`` and
+``underlying_last`` are then *the same number*, which makes freshmark's move
+identically zero and its correction structurally inert on this source -- proved
+by test rather than asserted here.
+
+``data.close`` is deliberately not read as an underlying print. Intraday it
+mirrors ``current_price`` (both 372.805 in the capture above), but measured
+overnight at 2026-09-10 04:48:24 UTC it is the *prior official close* -- ``close``
+367.81 and ``prev_day_close`` 367.81, identical, while ``current_price`` stood at
+367.2242. Reading it as "the stock's last trade" would invent a print at one end
+of the session and copy one at the other.
 """
+
+
+def _underlying_price(data: dict[str, Any]) -> float | None:
+    """Cboe's own last print for the stock, or ``None``. Never a zero standing in.
+
+    Deliberately not ``_f``. ``_f`` substitutes a conservative zero because a
+    zero *quote* makes a row unquotable, which is the safe direction for a
+    contract. A zero *underlying* is not safe in the same way: measured in
+    :func:`tbot.compute.freshmark._usable`, a book spot of zero against a live
+    370 turns a $5.00 mid into $190.00 -- $18,500 on one contract -- because the
+    move it computes is the entire price of the stock. Absent stays absent here.
+
+    ``NaN`` is included in that. Python's ``json`` module parses a bare ``NaN``
+    token by default, and the old ``float(current_price or close or 0.0)`` let
+    it straight through: ``nan`` is truthy, so the fallback to ``close`` never
+    fired and the snapshot carried ``spot=nan``. Every guard written as a
+    comparison passes a NaN.
+    """
+    v = data.get("current_price")
+    if v is None or v == "" or v == "--":
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(f) or f <= 0.0:
+        return None
+    return f
+
+
+def _underlying_ts(data: dict[str, Any], tz: dt.tzinfo) -> dt.datetime | None:
+    """The moment of that print, zone made explicit, or ``None`` when unstated.
+
+    ``data.last_trade_time`` is US Eastern wall clock with no suffix, while the
+    file-level ``timestamp`` beside it is UTC with no suffix (EC-33). The two
+    are four hours apart in the same file and neither says so, which is why the
+    zone is attached here rather than anywhere downstream.
+
+    Two refusals, each after a mistake this repository has already paid for:
+
+    * **A date with no time is not a moment.** Nasdaq's line goes date-only
+      outside the session -- ``LAST TRADE: $367.81 (AS OF SEP 9, 2026)`` -- and
+      stamping that midnight produced 178 marks reporting an effective age of
+      0.0 seconds. Reading a bare ``2026-09-09`` as 00:00 Eastern would invent
+      sixteen hours of precision the vendor did not publish, so it stays unknown.
+      ``"2026-09-09T00:00:00"`` is the same date wearing a time, and used to
+      slip past a guard that only looked for a colon. US equities do not print
+      at midnight Eastern -- the session runs 04:00 to 20:00 -- so an exact
+      midnight stamp is a date-only value that has been formatted, and it is
+      refused for the reason the bare date is.
+    * **An offset is converted, never relabelled.** ``.replace(tzinfo=...)`` on a
+      stamp that already carries ``-04:00`` rewrites the instant by four hours.
+      The file timestamp above learned this; the same trap is here.
+    """
+    raw = data.get("last_trade_time")
+    if not isinstance(raw, str) or ":" not in raw:
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if parsed.time() == dt.time(0, 0, 0):
+        # A date that has been formatted as a moment is still a date. Checked
+        # on the vendor's own wall clock, before any conversion, because that
+        # is the clock the string was written in.
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=ET)
+    return parsed.astimezone(tz)
 
 
 def parse_cboe(
@@ -330,8 +547,11 @@ def parse_cboe(
     """Parse the Cboe delayed-quotes JSON.
 
     The file's ``timestamp`` field carries no zone suffix and is UTC, while
-    ``last_trade_time`` in the same file is US Eastern (EC-33). Only the former
-    is used here; per-contract trade times are ignored rather than guessed.
+    ``last_trade_time`` in the same file is US Eastern (EC-33). Both are read --
+    the former dates the file, the latter dates the *underlying's* print -- and
+    each is given its own zone explicitly. The 4,216 stamped *per-contract*
+    trade times are still ignored rather than guessed: they date individual
+    trades, not the quotes the bot prices from.
 
     Contracts that expired before ``asof`` are dropped, because the vendor file
     keeps them until the next-day roll (EC-28).
@@ -363,7 +583,24 @@ def parse_cboe(
         # 270 contracts of that day's expiry, silently.
         asof = market_date(snapshot_ts)
 
-    spot = float(data.get("current_price") or data.get("close") or 0.0)
+    # One read of `current_price`, used for both the book's spot and the stock's
+    # own print, because on this source they are the same number by
+    # construction -- see CBOE_DELAY_S. Reading it twice with two different
+    # notions of missing is how the two silently drift apart.
+    underlying_last = _underlying_price(data)
+    underlying_last_ts = _underlying_ts(data, tz)
+    # `close` remains the fallback for `spot` alone. It is a usable stand-in for
+    # "where the stock is" when the vendor omits the live field, and it is not a
+    # *print*, so it never reaches `underlying_last`. `_f` keeps the historical
+    # zero here: a zero spot is refused downstream by name.
+    spot = underlying_last if underlying_last is not None else _f(data, "close")
+    if underlying_last is None:
+        # Rare enough to be worth a line each time rather than a counter: it has
+        # not been observed on this feed, and if it starts happening the payload
+        # has changed shape.
+        log.info("cboe payload carries no usable current_price; spot falls back "
+                 "to close=%.4f and the underlying print is unknown, not zero",
+                 spot)
     quotes: list[OptionQuote] = []
     for row in data.get("options", []):
         sym = row.get("option", "")
@@ -404,4 +641,11 @@ def parse_cboe(
         quotes=quotes,
         publisher_stamped=False,
         assumed_delay_s=CBOE_DELAY_S,
+        underlying_last=underlying_last,
+        underlying_last_ts=underlying_last_ts,
+        # Measured, not assumed: this print shares the option book's own 900s
+        # cutoff. See CBOE_DELAY_S for the three measurements. This is what
+        # makes `correction_available` False and gives the dashboard something
+        # to say on a Cboe cycle other than nothing.
+        underlying_realtime=False,
     )
