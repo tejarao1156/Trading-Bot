@@ -10,9 +10,16 @@ every cycle for a year and still know nothing about it.
 This is the same failure the repository already has a rule for — a component
 built, tested and never called is not a feature — applied to storage.
 
-Every write is idempotent on a natural key, which here is the snapshot
-timestamp. A restart mid-cycle, or a retried tick, cannot create a second row
-for the same observation and quietly double-weight it in a later study.
+Every write is idempotent on a natural key. That key used to be the snapshot
+timestamp, and it stopped being deterministic the moment `nasdaq_chain`
+correctly gave up dating the option book by the underlying's clock: with no
+publisher stamp to use, `snapshot_ts` became `now()` at microsecond precision,
+which no restart and no retry can reproduce. The guarantee was gone rather than
+merely unexercised, and the live ledger shows it -- 22 pairs of `chain_summary`
+rows written inside one 60-second cycle, measured 2026-09-10.
+
+`snapshot_key` is what replaces it: the publisher's own stamp where there is
+one, the cycle the fetch landed in where there is not, and the source in both.
 """
 
 from __future__ import annotations
@@ -24,11 +31,11 @@ import statistics as st
 
 from tbot.compute.gex import compute_gex, gamma_profile, walls_for_expiry, zero_gamma_level
 from tbot.data.chain import ChainSnapshot
-from tbot.storage.db import utcnow_iso, write_lock
+from tbot.storage.db import chain_snapshot_key, utcnow_iso, write_lock
 
 log = logging.getLogger(__name__)
 
-__all__ = ["record_snapshot"]
+__all__ = ["record_snapshot", "snapshot_key"]
 """One entry point, deliberately.
 
 ``record_chain_summary`` and ``record_gex`` were exported separately and, once
@@ -59,11 +66,12 @@ def _atm_iv(snap: ChainSnapshot, near: float = 0.02) -> float | None:
 # to be, and disagreements of 3x on the same day's volume are what that rule
 # was written for.
 _CHAIN_SUMMARY_SQL = """INSERT INTO chain_summary
-     (snapshot_ts, source, spot, contracts_seen, contracts_usable,
+     (snapshot_key, snapshot_ts, source, spot, contracts_seen, contracts_usable,
       atm_iv, put_call_oi_ratio, data_age_s, age_is_measured, assumed_delay_s,
       recorded_at)
-   VALUES (?,?,?,?,?,?,?,?,?,?,?)
-   ON CONFLICT(snapshot_ts) DO UPDATE SET
+   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+   ON CONFLICT(snapshot_key) DO UPDATE SET
+     snapshot_ts=excluded.snapshot_ts,
      source=excluded.source, spot=excluded.spot,
      contracts_seen=excluded.contracts_seen,
      contracts_usable=excluded.contracts_usable,
@@ -74,17 +82,46 @@ _CHAIN_SUMMARY_SQL = """INSERT INTO chain_summary
      recorded_at=excluded.recorded_at"""
 
 _GEX_SQL = """INSERT INTO gex_levels
-     (snapshot_ts, total_gex, call_gex, put_gex, zero_gamma_level,
+     (snapshot_key, snapshot_ts, total_gex, call_gex, put_gex, zero_gamma_level,
       call_wall, put_wall, source, recorded_at)
-   VALUES (?,?,?,?,?,?,?,?,?)
-   ON CONFLICT(snapshot_ts) DO UPDATE SET
+   VALUES (?,?,?,?,?,?,?,?,?,?)
+   ON CONFLICT(snapshot_key) DO UPDATE SET
+     snapshot_ts=excluded.snapshot_ts,
      total_gex=excluded.total_gex, call_gex=excluded.call_gex,
      put_gex=excluded.put_gex, zero_gamma_level=excluded.zero_gamma_level,
      call_wall=excluded.call_wall, put_wall=excluded.put_wall,
      source=excluded.source, recorded_at=excluded.recorded_at"""
 
 
-def _chain_summary_row(snap: ChainSnapshot) -> tuple:
+def snapshot_key(snap: ChainSnapshot, *, cycle_s: float | None = None) -> str:
+    """The natural key of this snapshot: deterministic, and never `now()`.
+
+    The whole question is whether the *publisher* dated the book, and the
+    answer is in the snapshot itself rather than in a list of source names:
+    `snapshot_ts is ingest_ts` is what a parser writes when the payload carried
+    no time of its own. `nasdaq_chain` and `yahoo_chain` do exactly that, on
+    purpose and with a comment saying so; `parse_cboe` cannot, because its
+    stamp is a header field parsed out of the file. A source that starts or
+    stops dating its book therefore changes branch by itself, which a hard-coded
+    list would not.
+
+    Deliberately not `publisher_stamped`. That field answers a different
+    question -- whether the stamp dates the *prices* -- and Cboe answers False
+    to it while still publishing a perfectly good key: the header stamp is
+    honest about when the file was written, which is all a key needs.
+
+    `cycle_s` defaults to the cadence the loop declared at start-up. It is an
+    argument rather than a constant because `cycle_seconds` is a row the
+    operator can tune, with a range of (5, 3_600): a bucket frozen wider than
+    the cycle discards the extra cycles in silence, and at the configured
+    minimum that is eleven snapshots in twelve.
+    """
+    return chain_snapshot_key(
+        snap.source, snap.snapshot_ts,
+        source_stamped=snap.snapshot_ts != snap.ingest_ts, cycle_s=cycle_s)
+
+
+def _chain_summary_row(snap: ChainSnapshot, cycle_s: float | None) -> tuple:
     """One row per snapshot. Raw per-contract rows belong in Parquet, not here.
 
     Measured: a full chain every minute is 221 MB a day, which fills the
@@ -100,15 +137,18 @@ def _chain_summary_row(snap: ChainSnapshot) -> tuple:
     # how staleness affected fills would have been drawn from a constant nobody
     # observed. The assumed delay is NULL when the age *was* measured: an
     # assumption that was not made is not an assumption of zero.
-    return (snap.snapshot_ts.isoformat(), snap.source, snap.spot,
+    return (snapshot_key(snap, cycle_s=cycle_s), snap.snapshot_ts.isoformat(),
+            snap.source,
+            snap.spot,
             len(snap.quotes), len(snap.quotable()), _atm_iv(snap),
             (put_oi / call_oi) if call_oi else None,
-            int(snap.data_age_s or 0), int(snap.age_is_measured),
+            int(snap.data_age_s), int(snap.age_is_measured),
             None if snap.age_is_measured else float(snap.assumed_delay_s),
             utcnow_iso())
 
 
-def _gex_row(snap: ChainSnapshot, asof: dt.date) -> tuple:
+def _gex_row(snap: ChainSnapshot, asof: dt.date,
+             cycle_s: float | None) -> tuple:
     """One gamma reading per snapshot.
 
     The walls stored are for the **front expiry**, not pooled across all of
@@ -127,13 +167,14 @@ def _gex_row(snap: ChainSnapshot, asof: dt.date) -> tuple:
     # number from a recorded one — 3,059 live rows of blended tiers — and the
     # join back to `chain_summary` cannot recover it, because that row is
     # overwritten by whichever feed last carried the timestamp.
-    return (snap.snapshot_ts.isoformat(), g.total, g.call_total, g.put_total,
+    return (snapshot_key(snap, cycle_s=cycle_s), snap.snapshot_ts.isoformat(),
+            g.total, g.call_total, g.put_total,
             flip, front.call_wall if front else None,
             front.put_wall if front else None, snap.source, utcnow_iso())
 
 
 def record_snapshot(conn: sqlite3.Connection, snap: ChainSnapshot,
-                    asof: dt.date) -> bool:
+                    asof: dt.date, *, cycle_s: float | None = None) -> bool:
     """Record everything derivable from one snapshot, in one transaction.
 
     ``gex_levels`` has a FOREIGN KEY to ``chain_summary``, so the two rows are
@@ -152,7 +193,8 @@ def record_snapshot(conn: sqlite3.Connection, snap: ChainSnapshot,
     a failure to trade must not stop history being recorded.
     """
     try:
-        summary, gex = _chain_summary_row(snap), _gex_row(snap, asof)
+        summary = _chain_summary_row(snap, cycle_s)
+        gex = _gex_row(snap, asof, cycle_s)
     except Exception as exc:                          # never reaches the cycle
         log.warning("snapshot history not derivable: %s: %s",
                     type(exc).__name__, exc)

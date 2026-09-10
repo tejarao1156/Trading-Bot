@@ -14,18 +14,24 @@ import sqlite3
 import threading
 from pathlib import Path
 
+from tbot.config import DEFAULTS
+
 log = logging.getLogger(__name__)
 
 __all__ = [
+    "DEFAULT_CYCLE_S",
     "SCHEMA_VERSION",
+    "chain_snapshot_key",
     "connect",
+    "cycle_seconds",
+    "declare_cycle_seconds",
     "journal_mode",
     "migrate",
     "utcnow_iso",
     "write_lock",
 ]
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 _SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
 
@@ -100,6 +106,162 @@ def _add_column(conn: sqlite3.Connection, table: str, column: str,
     """
     if not _has_column(conn, table, column):
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+
+
+# ------------------------------------------- the natural key of a snapshot
+DEFAULT_CYCLE_S = float(DEFAULTS["cycle_seconds"])
+"""The loop's period as *declared by the configuration*, not as remembered.
+
+This was a bare ``60`` literal, and that was the "recalled figures have been
+wrong here twice" mistake in its purest form: `cycle_seconds` is an
+operator-tunable row with a hard range of (5, 3_600) in
+`tbot.storage.config_table.BOUNDS`, and nothing tied the two together. Measured
+against the real writer on a migrated store, a bucket frozen at 60 while the
+loop ran faster threw the extra cycles away in silence -- no exception, no log
+line, `record_snapshot` returning True:
+
+    cycle_seconds=30 :  4 genuine cycles ->  2 rows stored
+    cycle_seconds=5  : 12 genuine cycles ->  1 row  stored
+    cycle_seconds=300:  1 cycle retried 90s later -> 2 rows (the original bug)
+
+Silently halving the resolution of the only evidence this bot has is not a
+degraded mode. So the default is read from `DEFAULTS` rather than retyped, and
+the effective value is *declared* by whoever computed it -- see
+`declare_cycle_seconds`.
+"""
+
+_cycle_s = DEFAULT_CYCLE_S
+_cycle_lock = threading.Lock()
+
+
+def declare_cycle_seconds(seconds: float) -> float:
+    """Tell the storage layer the cadence the loop is actually running at.
+
+    The snapshot key of an unstamped source is the cycle it was fetched in, so
+    the store cannot key correctly without knowing how long a cycle is. The
+    effective cadence -- built-in default, environment override, then the
+    settings table on top -- becomes known in exactly one place,
+    `ConfigTable.load`, and that place now says so. `migrate()` runs before the
+    overlay is read, which is why this is a declaration at run time rather than
+    an argument to `connect`.
+
+    Refused rather than clamped if it is not a positive number, on the same
+    rule the config bounds already follow: a nonsense cadence must not quietly
+    become a plausible one.
+    """
+    global _cycle_s
+    value = float(seconds)
+    if not value > 0:
+        raise ValueError(f"cycle_seconds must be positive, got {seconds!r}")
+    with _cycle_lock:
+        previous, _cycle_s = _cycle_s, value
+    if previous != value:
+        log.info("chain snapshots will be keyed on a %.0fs cycle (was %.0fs)",
+                 value, previous)
+    return value
+
+
+def cycle_seconds() -> float:
+    """The cadence the snapshot key buckets on, as last declared."""
+    with _cycle_lock:
+        return _cycle_s
+
+
+def chain_snapshot_key(source: str, snapshot_ts: dt.datetime, *,
+                       source_stamped: bool, cycle_s: float | None = None) -> str:
+    """The deterministic natural key of one chain snapshot.
+
+    Two things must both hold, and they pull in opposite directions: a retry of
+    one cycle must collapse to a single row, and two genuinely different
+    snapshots must not. Which rule applies depends on whether the *publisher*
+    gave the book a time.
+
+    **A source that stamps its own file keeps that stamp.** It is already a
+    deterministic key: fetch the same file twice and the stamp is the same, and
+    when the file changes the stamp changes with it. Quantising it as well
+    would be unsafe -- measured on the live ledger 2026-09-10, consecutive Cboe
+    header stamps come as little as **44 seconds** apart (2026-09-04 21:30:52
+    then 21:31:36), which is closer together than the bucket. None of the 280
+    stored rows would in fact have collided, because Cboe's stamps sit at a
+    stable offset near :3x so 94 of the 96 sub-60s gaps are 59s and straddle a
+    minute boundary; but a 44-second gap has only to fall inside one minute to
+    merge two genuinely different files, and nothing holds that offset still.
+    Reported rather than rounded away, because a source that publishes a real
+    key already answered the question.
+
+    **A source that stamps nothing is keyed by the cycle it was fetched in.**
+    There is no publisher clock to use, and our own is `now()` -- so the key is
+    that clock quantised to the *configured* cadence, which is the coarsest
+    thing a restart mid-cycle still reproduces and the finest thing that still
+    tells two cycles apart. It is deliberately *not* the content: after hours
+    the book is frozen (`put_call_oi_ratio` identical to fifteen digits across
+    20 consecutive live rows) while the gamma reading keeps moving with time to
+    expiry, so a content hash would have thrown away a real time series of
+    gamma and kept one row a night.
+
+    `cycle_s` defaults to the declared cadence rather than to a literal. A
+    bucket wider than the cycle deletes cycles; see `DEFAULT_CYCLE_S`.
+
+    The source is part of the key in both branches. Without it a Cboe snapshot
+    and a Nasdaq snapshot bearing the same second were one row, and one of the
+    two observations left no trace -- the failure `chain_summary` already
+    carried a comment about.
+
+    `snapshot_ts` itself is stored unrounded. The bucket is an identity, not a
+    measurement, and quantising the column would have made `data_age_s` a
+    number nobody observed.
+    """
+    if snapshot_ts.tzinfo is None:
+        # A naive datetime is an error, not a default-to-UTC: bucketing one
+        # would silently key the snapshot to whatever zone this host happens to
+        # be in, and the same cycle would key differently on another machine.
+        raise ValueError("snapshot_ts must be timezone-aware")
+    ts = snapshot_ts.astimezone(dt.UTC)
+    if source_stamped:
+        return f"{source}@{ts.isoformat()}"
+    return f"{source}~{_cycle_bucket(ts, cycle_s).isoformat()}"
+
+
+def _cycle_bucket(ts: dt.datetime, cycle_s: float | None = None) -> dt.datetime:
+    """The start of the cycle `ts` fell in, in UTC."""
+    width = int(cycle_seconds() if cycle_s is None else cycle_s)
+    if width < 1:
+        width = 1
+    epoch = int(ts.astimezone(dt.UTC).timestamp())
+    return dt.datetime.fromtimestamp(epoch - epoch % width, dt.UTC)
+
+
+def _publisher_stamped_on_disk(raw_ts: str) -> bool:
+    """Whether a row *already written* got its timestamp from the publisher.
+
+    A row on disk carries no `ingest_ts`, so the discriminator the live writer
+    uses is gone and something else has to stand in. The source name will not
+    do, and assuming it would have been the "recalled figures have been wrong
+    here" mistake again -- twice over:
+
+    * Measured on the live ledger 2026-09-10, **3 of 280 `cboe_delayed` rows
+      carry a sub-second timestamp** (08:41:15.733397, 08:41:39.617696 and
+      08:42:55.235477 on 2026-09-08, `data_age_s` 40 rather than 900). Cboe's
+      header stamp is whole seconds; a fractional one is this machine's clock,
+      written by an older Cboe path, and the first two are the same cycle
+      fetched 23.9 seconds apart with byte-identical content.
+    * And in the other direction, **`nasdaq_chain` rows written before the
+      parser was fixed carry whole-second stamps** -- 2026-09-08T14:45:20,
+      19:47:00 -- because that stamp was the underlying's quote clock parsed
+      out of the payload. Read as our own clock they get bucketed together with
+      rows they have nothing to do with; read for what they are they are
+      deterministic identifiers of distinct files.
+
+    So the evidence is the precision of the stored value, and it is the only
+    evidence a row still carries: this process stamps with
+    `datetime.now(UTC)`, which lands on a whole second about once in a million
+    rows. That residual case fails *safe* -- such a row gets a key of its own
+    and is preserved, never merged into another.
+    """
+    try:
+        return dt.datetime.fromisoformat(raw_ts).microsecond == 0
+    except ValueError:
+        return False
 
 
 # The natural key of a refusal. `contract_id` and `detail` are coalesced
@@ -200,6 +362,243 @@ def _migrate_v2(conn: sqlite3.Connection) -> None:
                  f"ON rejection({REJECTION_KEY})")
 
 
+_CHAIN_SUMMARY_V3 = """CREATE TABLE chain_summary_v3 (
+    snapshot_key      TEXT PRIMARY KEY NOT NULL,  -- SQLite lets a TEXT PK be NULL
+    snapshot_ts       TEXT NOT NULL,
+    source            TEXT NOT NULL,
+    spot              REAL,
+    contracts_seen    INTEGER NOT NULL,
+    contracts_usable  INTEGER NOT NULL,
+    atm_iv            REAL,
+    put_call_oi_ratio REAL,
+    data_age_s        INTEGER NOT NULL,
+    age_is_measured   INTEGER,
+    assumed_delay_s   REAL,
+    recorded_at       TEXT NOT NULL
+)"""
+
+_GEX_LEVELS_V3 = """CREATE TABLE gex_levels_v3 (
+    snapshot_key      TEXT PRIMARY KEY NOT NULL,  -- SQLite lets a TEXT PK be NULL
+    snapshot_ts       TEXT NOT NULL,
+    total_gex         REAL,
+    call_gex          REAL,
+    put_gex           REAL,
+    zero_gamma_level  REAL,
+    call_wall         REAL,
+    put_wall          REAL,
+    source            TEXT,
+    recorded_at       TEXT NOT NULL,
+    FOREIGN KEY (snapshot_key) REFERENCES chain_summary(snapshot_key)
+)"""
+
+_SUMMARY_COLS = ("snapshot_ts", "source", "spot", "contracts_seen",
+                 "contracts_usable", "atm_iv", "put_call_oi_ratio",
+                 "data_age_s", "age_is_measured", "assumed_delay_s",
+                 "recorded_at")
+_GEX_COLS = ("snapshot_ts", "total_gex", "call_gex", "put_gex",
+             "zero_gamma_level", "call_wall", "put_wall", "source",
+             "recorded_at")
+
+
+def _legacy_chain_keys(conn: sqlite3.Connection
+                       ) -> tuple[dict[str, tuple[int, str]], int]:
+    """Assign a key to every row already on disk, deleting nothing that is real.
+
+    Returns ``({snapshot_ts: (rowid, key)} for the rows that survive, folded)``.
+
+    **This is the part the adversarial review stopped, and it was right.** The
+    first version keyed a legacy row exactly as the live writer keys a new one
+    -- source plus the cycle bucket of `snapshot_ts` -- and collapsed whatever
+    collided. On the live ledger that folded 23 pairs into 23 rows, and only
+    **2** of those pairs were a retry. The other **21** were genuinely distinct
+    observations, because two stamping rules coexist in the store: for rows
+    written before `parse_nasdaq` was fixed, `snapshot_ts` is a *delayed
+    publisher clock*, so two rows can share a minute bucket and be hours apart
+    in reality. Two of the 21, in full:
+
+        ts 2026-09-08T19:47:00        rec 19:47:07.277  spot 368.13  cs 2222
+        ts 2026-09-08T19:47:10.744374 rec 20:02:19.908  spot 367.73  cs 2218
+        ts 2026-09-08T14:45:20        rec 08:50:34.220  spot 352.89  cs 2168
+        ts 2026-09-08T14:45:00        rec 14:46:26.167  spot 364.94  cs 2264
+
+    Fifteen minutes and 5.9 hours apart, disagreeing on spot by $0.40 and
+    $12.05 and on contract count by 4 and 96. Deleting those is worse than the
+    defect being fixed: the ledger is the product of a two-week run and is the
+    only evidence this bot has. It is also the same mistake the whole re-key is
+    named for -- trusting a delayed publisher clock as an identity -- committed
+    inside the remedy.
+
+    So two rows are folded together only when both tests agree they are one
+    observation written twice:
+
+    1. they take the same key under `_publisher_stamped_on_disk`, which reads
+       the *precision* of the stored stamp rather than the source name; and
+    2. they were ingested inside one cycle of each other by `recorded_at` --
+       our own clock, present on every row, and the value the key would have
+       used had the code been right at the time.
+
+    Anything that fails either test keeps a key of its own, named for the cycle
+    it was ingested in. Unknown is not zero, and a row that cannot be shown to
+    be a duplicate is not a duplicate.
+
+    Measured on a copy of the live ledger 2026-09-10: 4,310 rows in, 4,308 out
+    -- exactly the 2 real retries folded, all 21 distinct observations kept.
+    Measured separately, the precision test alone separates 17 of the 21 pairs
+    and the `recorded_at` guard alone separates all 21; each folds exactly the
+    same 2 retries. Both are kept, so the ledger's safety does not rest on
+    either one being right.
+
+    `migrate()` runs before the settings overlay is read, so the cadence here
+    is the built-in default -- 60 seconds, which is what this ledger was in
+    fact written at (1,165 of 1,500 consecutive gaps exactly 60s). If it were
+    ever wrong the `recorded_at` guard is what keeps that from costing a row:
+    too wide a bucket splits into clusters instead of folding.
+    """
+    width = cycle_seconds()
+    # Only the four columns the key needs are read, so the ledger is not held
+    # in memory twice: the rebuild below streams the rows themselves inside
+    # SQLite by rowid. At a year of 60-second cycles this is ~525k short tuples
+    # rather than ~525k full rows.
+    rows = conn.execute(
+        "SELECT rowid AS rid, source, snapshot_ts, recorded_at "
+        "FROM chain_summary ORDER BY recorded_at, snapshot_ts").fetchall()
+
+    groups: dict[str, list[sqlite3.Row]] = {}
+    for r in rows:
+        raw = r["snapshot_ts"]
+        candidate = chain_snapshot_key(
+            r["source"], dt.datetime.fromisoformat(raw),
+            source_stamped=_publisher_stamped_on_disk(raw), cycle_s=width)
+        groups.setdefault(candidate, []).append(r)
+
+    survivor: dict[str, tuple[int, str]] = {}
+    collapsed = 0
+    for candidate, members in groups.items():
+        # A cluster is a run of rows each ingested within one cycle of the one
+        # before it: that, and only that, is a retry of the same fetch.
+        clusters: list[list[sqlite3.Row]] = []
+        for r in members:
+            rec = dt.datetime.fromisoformat(r["recorded_at"])
+            if clusters and (rec - dt.datetime.fromisoformat(
+                    clusters[-1][-1]["recorded_at"])).total_seconds() <= width:
+                clusters[-1].append(r)
+            else:
+                clusters.append([r])
+        for i, cluster in enumerate(clusters):
+            # The last cluster keeps the plain key -- it is the row the upsert
+            # would have left, and it is the one a write landing in this bucket
+            # after the migration should update rather than duplicate. Earlier
+            # distinct observations are preserved under a key naming the cycle
+            # they were ingested in; those buckets differ by construction,
+            # because consecutive clusters are more than one cycle apart.
+            key = candidate if i == len(clusters) - 1 else (
+                f"{candidate}#{_cycle_bucket(dt.datetime.fromisoformat(cluster[0]['recorded_at']), width).isoformat()}")
+            last = cluster[-1]
+            survivor[last["snapshot_ts"]] = (last["rid"], key)
+            collapsed += len(cluster) - 1
+
+    if len(survivor) != len({k for _, k in survivor.values()}):
+        # Defensive: the construction above cannot produce a repeat, and if it
+        # ever did the rebuild would silently drop a row on the PRIMARY KEY.
+        raise RuntimeError("chain snapshot re-key produced a duplicate key")
+    return survivor, collapsed
+
+
+def _migrate_v3(conn: sqlite3.Connection) -> None:
+    """Re-key the chain snapshot on something a retry can reproduce.
+
+    `snapshot_ts` was the PRIMARY KEY of `chain_summary` and of `gex_levels`,
+    and `nasdaq_chain` now sets it to `now()` at microsecond precision -- the
+    correct fix for a worse bug, which took the idempotency guarantee with it.
+    See `chain_snapshot_key` for what replaces it and `_legacy_chain_keys` for
+    the rule that decides, row by row, what was already on disk.
+
+    SQLite cannot change a primary key in place, so both tables are rebuilt.
+    **Nothing is deleted except a row proved to be one fetch written twice**:
+    same key *and* ingested inside one cycle of its twin by our own clock. On
+    the live ledger that is 2 rows out of 4,310.
+
+    Idempotent, like every other migration here: it is the presence of the
+    column that decides, so a second start does nothing.
+    """
+    if _has_column(conn, "chain_summary", "snapshot_key"):
+        return
+
+    survivor, collapsed = _legacy_chain_keys(conn)
+    if collapsed:
+        log.warning("folding %d chain snapshots that were one fetch written "
+                    "twice into the %d distinct snapshots they always were; "
+                    "the table had no deterministic key until now",
+                    collapsed, len(survivor))
+
+    # `gex_levels.snapshot_ts` was its PRIMARY KEY, so it is unique and joins
+    # back to exactly one summary row. Asserted rather than assumed: joining a
+    # gamma reading to the wrong summary would mix sources inside one snapshot,
+    # and `gex_levels.source` is NULL on 3,138 of the live rows so it cannot be
+    # used to disambiguate.
+    gex = conn.execute("SELECT rowid AS rid, snapshot_ts FROM gex_levels").fetchall()
+    if len({r["snapshot_ts"] for r in gex}) != len(gex):
+        raise RuntimeError("gex_levels holds repeated snapshot_ts; the re-key "
+                           "cannot tell which summary row each belongs to")
+    gex_keep = [(survivor[r["snapshot_ts"]][1], r["rid"])
+                for r in gex if r["snapshot_ts"] in survivor]
+    orphaned = len(gex) - len(gex_keep) - collapsed
+    if orphaned:
+        # Counted separately rather than assumed equal to `collapsed`. A
+        # difference means the ledger already held a gamma reading with no
+        # summary to join back to, which is worth saying out loud.
+        log.warning("%d gamma readings had no chain snapshot to belong to and "
+                    "were already orphaned before this migration", orphaned)
+
+    # `PRAGMA foreign_keys` is a no-op inside a transaction and the DROP below
+    # would otherwise fail against `gex_levels`. Restored in `finally`, because
+    # leaving it off would disable every other constraint for the process.
+    conn.execute("PRAGMA foreign_keys = OFF")
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute(_CHAIN_SUMMARY_V3)
+            # INSERT ... SELECT by rowid: the rows never leave SQLite.
+            conn.executemany(
+                "INSERT INTO chain_summary_v3 (snapshot_key, "
+                + ", ".join(_SUMMARY_COLS) + ") SELECT ?, "
+                + ", ".join(_SUMMARY_COLS) + " FROM chain_summary WHERE rowid = ?",
+                [(key, rid) for rid, key in survivor.values()])
+            conn.execute(_GEX_LEVELS_V3)
+            conn.executemany(
+                "INSERT INTO gex_levels_v3 (snapshot_key, "
+                + ", ".join(_GEX_COLS) + ") SELECT ?, "
+                + ", ".join(_GEX_COLS) + " FROM gex_levels WHERE rowid = ?",
+                gex_keep)
+            conn.execute("DROP TABLE gex_levels")
+            conn.execute("DROP TABLE chain_summary")
+            conn.execute("ALTER TABLE chain_summary_v3 RENAME TO chain_summary")
+            conn.execute("ALTER TABLE gex_levels_v3 RENAME TO gex_levels")
+            conn.execute("CREATE INDEX IF NOT EXISTS ix_chain_summary_ts "
+                         "ON chain_summary(source, snapshot_ts)")
+            kept = conn.execute("SELECT COUNT(*) FROM chain_summary").fetchone()[0]
+            if kept != len(survivor):
+                raise RuntimeError(
+                    f"chain snapshot re-key wrote {kept} rows, expected "
+                    f"{len(survivor)}")
+            # Checked before the commit, not after. A rebuild that orphaned a
+            # gamma reading must roll back with the old tables intact rather
+            # than leave the operator's ledger half-converted.
+            broken = conn.execute("PRAGMA foreign_key_check").fetchall()
+            if broken:
+                raise RuntimeError(
+                    f"chain snapshot re-key left {len(broken)} orphaned rows")
+            conn.execute("COMMIT")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+    finally:
+        conn.execute("PRAGMA foreign_keys = ON")
+    log.warning("re-keyed %d chain snapshots and %d gamma readings on a "
+                "deterministic natural key", len(survivor), len(gex_keep))
+
+
 def migrate(conn: sqlite3.Connection) -> int:
     """Apply the schema. Idempotent: safe to call on every start.
 
@@ -207,6 +606,7 @@ def migrate(conn: sqlite3.Connection) -> int:
     """
     conn.executescript(_SCHEMA_PATH.read_text())
     _migrate_v2(conn)
+    _migrate_v3(conn)
     # Every version that has been applied is recorded, not just the first. The
     # previous form only ever inserted into an empty table, so a store carrying
     # version 1 would have gone on reporting 1 after this migration ran.

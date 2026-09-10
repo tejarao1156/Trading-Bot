@@ -37,8 +37,40 @@ CREATE INDEX IF NOT EXISTS ix_contract_expiry ON option_contract(underlying, exp
 
 -- --------------------------------------------------------------- rollups
 -- One row per chain snapshot. Raw per-contract rows go to Parquet.
+--
+-- The key is `snapshot_key`, not `snapshot_ts`. `snapshot_ts` was the PRIMARY
+-- KEY and stopped being deterministic the moment `nasdaq_chain` correctly gave
+-- up reading the underlying's clock as the option book's: `snapshot_ts` became
+-- `now()` at microsecond precision, which no restart and no retry can ever
+-- reproduce. Measured on the live ledger 2026-09-10 -- 3,979 nasdaq rows in
+-- 3,957 minute buckets, 22 buckets holding two rows 0-53 seconds apart, all
+-- inside the 60-second cycle. The rule this table's header claims was gone,
+-- not merely unexercised.
+--
+-- `snapshot_key` is built by `tbot.storage.db.chain_snapshot_key`, which is
+-- also what the migration replayed over the rows already on disk:
+--   * a source that dates its own file keeps that stamp    -> "source@<stamp>"
+--     (Cboe publishes distinct files as little as 44 seconds apart, closer
+--      than the bucket, so quantising every source would not be safe)
+--   * a source that dates nothing is keyed by the cycle    -> "source~<bucket>"
+-- The cycle is `cycle_seconds` as the operator configured it, not a frozen 60:
+-- a bucket wider than the cycle discards the extra cycles in silence, and at
+-- the configured minimum of 5 that is eleven snapshots in twelve.
+-- The source is *in* the key. Without it two feeds arriving on the same second
+-- were one row and one observation vanished.
+--
+-- The migration that re-keyed the rows already on disk deletes a row only when
+-- it is proved to be one fetch written twice: same key, *and* ingested within
+-- one cycle of its twin by `recorded_at`. On the operator's ledger that is 2
+-- rows out of 4,310. An earlier version folded on the bucket alone and would
+-- have deleted 21 genuinely distinct observations, because for rows written
+-- before `parse_nasdaq` was fixed `snapshot_ts` is a delayed publisher clock
+-- and two rows can share a minute and be 5.9 hours apart in reality. A legacy
+-- observation that shares a key with another but is not its retry keeps a key
+-- naming the cycle it was ingested in -> "source~<bucket>#<ingest bucket>".
 CREATE TABLE IF NOT EXISTS chain_summary (
-    snapshot_ts       TEXT PRIMARY KEY,
+    snapshot_key      TEXT PRIMARY KEY NOT NULL,  -- SQLite lets a TEXT PK be NULL
+    snapshot_ts       TEXT NOT NULL,           -- the moment really observed, unrounded
     source            TEXT NOT NULL,
     spot              REAL,
     contracts_seen    INTEGER NOT NULL,
@@ -46,21 +78,30 @@ CREATE TABLE IF NOT EXISTS chain_summary (
     atm_iv            REAL,
     put_call_oi_ratio REAL,
     data_age_s        INTEGER NOT NULL,
+    age_is_measured   INTEGER,                 -- NULL on rows written before v2
+    assumed_delay_s   REAL,                    -- NULL when the age was measured
     recorded_at       TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS ix_chain_summary_ts ON chain_summary(source, snapshot_ts);
 
 CREATE TABLE IF NOT EXISTS gex_levels (
-    snapshot_ts       TEXT PRIMARY KEY,
+    snapshot_key      TEXT PRIMARY KEY NOT NULL,  -- SQLite lets a TEXT PK be NULL
+    snapshot_ts       TEXT NOT NULL,
     total_gex         REAL,
     call_gex          REAL,
     put_gex           REAL,
     zero_gamma_level  REAL,
     call_wall         REAL,
     put_wall          REAL,
+    source            TEXT,                    -- NULL on rows written before v2
     recorded_at       TEXT NOT NULL,
-    FOREIGN KEY (snapshot_ts) REFERENCES chain_summary(snapshot_ts)
+    FOREIGN KEY (snapshot_key) REFERENCES chain_summary(snapshot_key)
 );
 
+-- Still keyed on the raw timestamp: this table has no writer anywhere in the
+-- repository and no rows on the live ledger, so it has no key problem yet. It
+-- gets `snapshot_key` when it gets a writer, and not before -- migrating an
+-- empty table would be a change nothing could test.
 CREATE TABLE IF NOT EXISTS flow_interval (
     snapshot_ts    TEXT NOT NULL,
     contract_id    INTEGER NOT NULL,
