@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import math
 from dataclasses import replace
 
 from tbot.broker.base import Broker, BrokerError, Fill, OrderStatus, PlacedOrder
@@ -85,8 +86,24 @@ class SimulatedBroker(Broker):
         assumed_size_when_unknown: int = 1,
         commission_per_contract: float | None = None,
         clock: dt.datetime | None = None,
+        corrected_marks: object = None,
     ):
         self.crossing = crossing
+        self.corrected_marks = corrected_marks
+        """Optional ``() -> dict[occ, price]`` of freshness-corrected mids.
+
+        The book is fifteen minutes old. When a decision is allowed to act on a
+        *corrected* mark, the fill must be priced against the same view or the
+        error becomes one-sided: an exit triggers precisely when
+        ``delta * move`` is large and negative, which is exactly when the stale
+        bid is most flattering. Measured end to end at the p90 fifteen-minute
+        move, that flatters a paper result by **$99.59 per contract** ($25.82 at
+        the median) while the limit sits $1.00 above the true live bid -- so on
+        a real venue the order would not fill at all.
+
+        Supplying this keeps the simulator pessimistic by construction: the fill
+        is the **worse** of the recorded and corrected views, never the better.
+        """
         self.respect_quote_size = respect_quote_size
         self.partial_fill_ratio = partial_fill_ratio
         self.assumed_size_when_unknown = assumed_size_when_unknown
@@ -107,12 +124,54 @@ class SimulatedBroker(Broker):
 
     # ----------------------------------------------------------------- fills
     def _fill_price(self, leg_quote, side: Side) -> float | None:
-        """Price a single leg, crossing part of the spread against us."""
+        """Price a single leg, crossing part of the spread against us.
+
+        When a corrected mark is available the leg is priced twice -- once off
+        the book's recorded mid and once off the correction -- and the **worse**
+        of the two is taken. Worse means higher when buying and lower when
+        selling, so neither view can ever improve a fill, only spoil one.
+
+        That is what makes it safe for a decision to act on a modelled price:
+        the model may say sell, and the money booked is still no better than the
+        recorded book allows. A kind simulator produces a strategy that dies on
+        contact with a venue, and this is the specific kindness that would
+        otherwise creep in.
+        """
         mid = leg_quote.mid
         if mid is None:
             return None
         half = (leg_quote.ask - leg_quote.bid) / 2.0
-        return mid + half * self.crossing if side is Side.BUY else mid - half * self.crossing
+
+        def cross(m: float) -> float:
+            return (m + half * self.crossing if side is Side.BUY
+                    else m - half * self.crossing)
+
+        recorded = cross(mid)
+        corrected = self._corrected_mid(getattr(leg_quote, "occ_symbol", None))
+        if corrected is None:
+            return recorded
+        adjusted = cross(corrected)
+        return max(recorded, adjusted) if side is Side.BUY else min(recorded, adjusted)
+
+    def _corrected_mid(self, occ: str | None) -> float | None:
+        """The freshness-corrected mid for one contract, or ``None``.
+
+        Never raises. A broken correction source must leave the simulator on the
+        recorded book rather than take the fill path down with it.
+        """
+        if occ is None or self.corrected_marks is None:
+            return None
+        try:
+            value = (self.corrected_marks() or {}).get(occ)
+        except Exception:
+            return None
+        if value is None:
+            return None
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            return None
+        return value if math.isfinite(value) and value > 0 else None
 
     def _available_size(self, intent: OrderIntent) -> int:
         """How many contracts the displayed market could absorb.

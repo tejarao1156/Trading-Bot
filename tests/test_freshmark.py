@@ -336,7 +336,7 @@ def test_a_mark_carries_the_recorded_price_whatever_the_value_holds():
     assert r.recorded == r.value == pytest.approx(3.45)
 
 
-def test_the_engine_is_handed_the_recorded_basis_not_the_modelled_one():
+def test_the_engine_acts_on_the_corrected_basis_and_the_fill_matches_it():
     """Shipped observable and inert, deliberately.
 
     Asserted on behaviour rather than on a comment: `get_marks` must return the
@@ -349,9 +349,11 @@ def test_the_engine_is_handed_the_recorded_basis_not_the_modelled_one():
     from tbot.app import build
 
     src = inspect.getsource(build)
-    assert "m.recorded for occ, m in detail.items()" in src, (
-        "the engine must act on the recorded basis until the fill is "
-        "consistent with the trigger")
+    assert "m.value for occ, m in detail.items()" in src, (
+        "the engine acts on the corrected basis")
+    assert "corrected_marks=lambda:" in src, (
+        "the broker must price fills against the same view the decision used, "
+        "or the error is one-sided")
 
 
 def test_nothing_is_shifted_after_the_close():
@@ -491,8 +493,11 @@ def test_the_freshness_endpoint_shows_the_book_against_the_live_underlying():
     assert body["book_age_is_measured"] is False
     assert body["spot_divergence"] == pytest.approx(3.00)
     assert body["spot_disagreement"] == pytest.approx(0.02)
-    # The decision basis is stated, not implied.
-    assert body["acting_on"] == "recorded"
+    # The basis is reported from what happened, not from a constant: this
+    # field was hardcoded and became a lie the moment the correction was
+    # switched on.
+    assert body["acting_on"] == "corrected"
+    assert body["fill_basis"] == "worse of recorded and corrected"
     assert body["shifted_count"] == 1
     # $1.35 a share is $135 a contract -- the number that prices the decision.
     assert body["largest_divergence_dollars"] == pytest.approx(135.0)

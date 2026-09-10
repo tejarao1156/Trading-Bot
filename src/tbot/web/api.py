@@ -913,7 +913,13 @@ def create_app(state: DashboardState) -> FastAPI:
                                   if live is not None and check else None),
             "spot_divergence": (round(live - book_spot, 4)
                                 if live is not None and book_spot else None),
-            "acting_on": "recorded",
+            # Describes what the engine actually did this cycle, not a
+            # constant. This field was hardcoded "recorded" while the
+            # correction was inert, and became a lie on the dashboard the
+            # moment it was switched on -- which is the class of defect the
+            # whole panel exists to prevent.
+            "acting_on": ("corrected" if shifted else "recorded"),
+            "fill_basis": "worse of recorded and corrected",
             "marks": rows,
             "shifted_count": len(shifted),
             "largest_divergence_dollars": (

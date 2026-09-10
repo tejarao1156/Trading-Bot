@@ -1644,7 +1644,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
             if dashboard is not None:
                 dashboard.marks_detail = detail
 
-        # **The RECORDED basis is what the engine acts on, deliberately.**
+        # **The engine acts on the corrected basis.**
         #
         # The correction is measured to improve the exit *decision* 13x, and it
         # improves the *execution* by exactly zero: `exit_limit` prices off the
@@ -1658,14 +1658,20 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
         # real venue it does not fill at all -- "orders rested forever while the
         # strategy believed it was in the market".
         #
-        # So the shift ships observable and inert. `marks_detail` carries what
-        # it would have said, which is how a session's worth of evidence gets
-        # collected before anything acts on it. Switching to `m.value` requires
-        # the fill to be made consistent with the trigger first -- the simulator
-        # filling a sell at the worse of the recorded and corrected prices --
-        # and that is a change to the pessimistic-by-construction guarantee,
-        # not a flag flip.
-        return {occ: m.recorded for occ, m in detail.items()}
+        # That consistency now exists: `SimulatedBroker` is given the same
+        # corrected marks and prices every leg twice, taking the worse of the
+        # two views -- higher when buying, lower when selling -- so neither can
+        # improve a fill, only spoil one. And when the correction prices a
+        # contract below its own sell limit the order **rests unfilled**, which
+        # is what a venue would do and what "orders rested forever while the
+        # strategy believed it was in the market" describes.
+        #
+        # With the fill unable to be flattered, acting on the correction is the
+        # measured 13x reduction in wrong stop decisions (4.36% -> 0.33%) with
+        # no offsetting invention. `marks_detail` still carries both bases, and
+        # `/api/freshness` still shows the divergence, so the change remains
+        # auditable rather than merely asserted.
+        return {occ: m.value for occ, m in detail.items()}
 
     def get_held_quotes(missing: list[str]) -> dict:
         """The most recent quote for each named contract, from any snapshot.
@@ -1956,7 +1962,17 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
     engine = Engine(
         ladder=CapabilityLadder(registry),
         portfolio=rebuild_portfolio(conn, float(config["capital"])),
-        broker=broker or SimulatedBroker(),
+        broker=broker or SimulatedBroker(
+            # The decision may act on a corrected mark, so the fill is priced
+            # against the same view -- the worse of the two, never the better.
+            # Without this the error is one-sided: an exit triggers exactly when
+            # `delta * move` is large and negative, which is when the stale bid
+            # most flatters the result. Only shifted marks are offered; a
+            # recorded one would be a no-op against itself.
+            corrected_marks=lambda: {
+                occ: m.value
+                for occ, m in (latest.get("marks_detail") or {}).items()
+                if getattr(m, "basis", "") == "shifted"}),
         config=config,
         fetch_news=get_news,
         fetch_chain=get_chain,
