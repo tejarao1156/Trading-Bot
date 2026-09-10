@@ -98,6 +98,7 @@ __all__ = [
     "SHIFT_DELTA_MIN",
     "WARMUP_MINUTES",
     "Mark",
+    "refusal_reason",
     "shift_marks",
 ]
 
@@ -194,12 +195,18 @@ def _usable(spot: float | None) -> bool:
     return spot is not None and math.isfinite(spot) and spot > 0.0
 
 
-def _in_warmup(now: dt.datetime) -> bool:
-    """True inside the opening window where nothing may be shifted."""
+def _window_reason(now: dt.datetime) -> str | None:
+    """Why the clock forbids correcting right now, in words, or ``None``.
+
+    Split out of the boolean it used to be so that the refusal can be *said*
+    rather than merely taken. The three cases want three different operator
+    readings -- no session at all, the opening warmup, and the frozen book
+    after the close -- and a single ``True`` collapsed them into silence.
+    """
     local = now.astimezone(ET)
     session = session_for(local.date())
     if session is None:
-        return True
+        return "the exchange is closed today, so there is no session to correct into"
     if local >= session.close:
         # Symmetric with the open, and it was missing. Options stop trading at
         # the close while the stock does not, so after 16:00 -- or 13:00 on a
@@ -207,9 +214,53 @@ def _in_warmup(now: dt.datetime) -> bool:
         # the underlying keeps moving. Shifting against that difference prices
         # a move the option could not have participated in. Measured exposure
         # before this guard: 16:00 to midnight every weekday, ~480 cycles.
-        return True
+        return (f"options stopped trading at {session.close:%H:%M} Eastern, so "
+                f"the book is frozen while the underlying keeps moving")
     elapsed = (local - session.open).total_seconds() / 60.0
-    return elapsed < WARMUP_MINUTES
+    if elapsed < WARMUP_MINUTES:
+        return (f"{WARMUP_MINUTES - elapsed:.0f} minutes still to run of the "
+                f"{WARMUP_MINUTES:.0f}-minute opening warmup")
+    return None
+
+
+def refusal_reason(*, book_spot: float | None, live_spot: float | None,
+                   spot_disagreement: float | None, live_spot_age_s: float | None,
+                   now: dt.datetime) -> str | None:
+    """Why nothing may be corrected this cycle, in words, or ``None`` if it may.
+
+    :func:`shift_marks` computes its refusal by calling this, so the loop's
+    decision and anything that reports the decision are one function and cannot
+    drift apart.
+
+    It exists because "the correction did not fire" and "the correction cannot
+    fire" looked identical from outside: every mark came back
+    ``basis="recorded"`` with no log line and no field, on the cycles where the
+    source could never have supported it and on the cycles where the tape had
+    simply not moved a quarter. A feature that is silently off is the defect,
+    not the silence around it. This is the sentence the log line and the
+    dashboard print.
+
+    Order is the order of the guards themselves, most fundamental first, and
+    every absent or non-finite input lands on the refusing side.
+    """
+    if not _usable(book_spot):
+        return "the book publishes no usable spot to measure a move from"
+    if not _usable(live_spot):
+        return "there is no live underlying price to correct towards"
+    if spot_disagreement is None or not math.isfinite(spot_disagreement):
+        return ("the live spot is uncorroborated: no second real-time source "
+                "agreed with it, and a modelled mark on an unchecked spot is "
+                "worse than a stale one")
+    if spot_disagreement > MAX_SPOT_DISAGREEMENT:
+        return (f"the two spot sources disagree by ${spot_disagreement:.2f}, "
+                f"past the ${MAX_SPOT_DISAGREEMENT:.2f} measured break-even")
+    if live_spot_age_s is None or not math.isfinite(live_spot_age_s):
+        return "the live print carries no usable clock, so its age is unknown"
+    move = live_spot - book_spot
+    if abs(move) < MIN_MOVE:
+        return (f"the book and the underlying differ by ${move:+.2f}, under the "
+                f"${MIN_MOVE:.2f} minimum move")
+    return _window_reason(now)
 
 
 def shift_marks(
@@ -245,17 +296,10 @@ def shift_marks(
     # which is absent, non-finite or nonsensical lands on the refusing side.
     # NaN defeats an ordinary comparison -- `nan > 0.75` is False -- so the
     # finiteness of each input is asserted rather than inferred.
-    refuse = (
-        not _usable(book_spot)
-        or not _usable(live_spot)
-        or spot_disagreement is None
-        or not math.isfinite(spot_disagreement)
-        or spot_disagreement > MAX_SPOT_DISAGREEMENT
-        or live_spot_age_s is None
-        or not math.isfinite(live_spot_age_s)
-        or abs(move) < MIN_MOVE
-        or _in_warmup(now)
-    )
+    refuse = refusal_reason(
+        book_spot=book_spot, live_spot=live_spot,
+        spot_disagreement=spot_disagreement,
+        live_spot_age_s=live_spot_age_s, now=now) is not None
 
     for q in quotes:
         mid = getattr(q, "mid", None)

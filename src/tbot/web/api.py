@@ -26,6 +26,7 @@ from tbot.compute.confidence import BANDS, assess_data, explain
 from tbot.compute.contracts import forward_table, week_table
 from tbot.compute.decision import ACT_THRESHOLD, _flow_factor, rank_contracts
 from tbot.compute.flow import compute_flow
+from tbot.compute.freshmark import refusal_reason
 from tbot.compute.gex import compute_gex, gamma_profile, zero_gamma_level
 from tbot.compute.polarity import direction_for_cluster
 from tbot.compute.timeto import market_date
@@ -904,6 +905,20 @@ def create_app(state: DashboardState) -> FastAPI:
         book_spot = getattr(snap, "spot", None) if snap is not None else None
         live = getattr(snap, "underlying_last", None) if snap is not None else None
         check = getattr(q, "last", None) if q is not None else None
+        # Whether that "live" price is live at all, which is not the same
+        # question as whether it exists. Cboe publishes a `current_price` that
+        # is measured to share the option book's own 900-second cutoff, so on a
+        # Cboe cycle this panel would otherwise print a fifteen-minute-old
+        # number under the label "TSLA actually" and a divergence of exactly
+        # $0.00 -- a confident falsehood where it used to show an honest dash,
+        # in the one panel whose whole purpose is "stale data is always visibly
+        # stale". `None` means the source never said.
+        realtime = (getattr(snap, "underlying_realtime", None)
+                    if snap is not None else None)
+        available = (getattr(snap, "correction_available", None)
+                     if snap is not None else None)
+        source_reason = (getattr(snap, "correction_unavailable_reason", None)
+                         if snap is not None else None)
 
         rows = []
         for occ, m in sorted(detail.items()):
@@ -925,6 +940,25 @@ def create_app(state: DashboardState) -> FastAPI:
             })
 
         shifted = [r for r in rows if r["basis"] == "shifted"]
+
+        # Why nothing was corrected, when nothing was. The source-level answer
+        # comes from the snapshot itself; the per-cycle one is recomputed
+        # through the *same function shift_marks uses*, so the panel cannot
+        # invent a reason the loop did not have. It is evaluated at request
+        # time rather than cycle time, which can only matter within a minute of
+        # the warmup or close boundary, and the per-contract `basis` column
+        # below is the authoritative record either way.
+        reason = source_reason
+        if reason is None and snap is not None:
+            stamp = getattr(snap, "underlying_last_ts", None)
+            now_ = dt.datetime.now(dt.UTC)
+            reason = refusal_reason(
+                book_spot=book_spot, live_spot=live,
+                spot_disagreement=(abs(live - check)
+                                   if live is not None and check else None),
+                live_spot_age_s=(max(0.0, (now_ - stamp).total_seconds())
+                                 if stamp is not None else None),
+                now=now_)
         return {
             "available": snap is not None,
             "book_age_s": getattr(snap, "data_age_s", None) if snap else None,
@@ -937,8 +971,18 @@ def create_app(state: DashboardState) -> FastAPI:
             # correction is measured to be worse than doing nothing.
             "spot_disagreement": (round(abs(live - check), 4)
                                   if live is not None and check else None),
+            # Only meaningful between two clocks. When the underlying shares
+            # the book's cutoff the difference is identically zero, which reads
+            # as "the book is up to date" and is the opposite of the truth.
             "spot_divergence": (round(live - book_spot, 4)
-                                if live is not None and book_spot else None),
+                                if live is not None and book_spot
+                                and realtime is not False else None),
+            # `None` where the source never said. False is a measurement:
+            # this print is as old as the book beside it, so there is no
+            # divergence to report -- the two numbers are one number.
+            "underlying_last_is_realtime": realtime,
+            "correction_available": available,
+            "correction_refused_because": reason,
             # Describes what the engine actually did this cycle, not a
             # constant. This field was hardcoded "recorded" while the
             # correction was inert, and became a lie on the dashboard the

@@ -514,3 +514,158 @@ def test_the_freshness_endpoint_is_read_only():
     client = TestClient(create_app(DashboardState()))
     for verb in (client.post, client.put, client.delete, client.patch):
         assert verb("/api/freshness").status_code in (404, 405)
+
+
+# ------------------------------------- the refusal is said, not merely taken
+def test_a_correction_that_cannot_fire_says_so_instead_of_returning_silently():
+    """"Off" and "did not fire this cycle" were indistinguishable from outside.
+
+    Every guard returned the same thing -- a full set of `basis="recorded"`
+    marks, no log line, no field -- whether the source could never support the
+    correction or the tape had simply not moved a quarter. Measured on the live
+    bot: Cboe won 9 of 299 regular-session cycles on 2026-09-08 and 8 of 77 on
+    2026-09-09, and on every one of them the correction was structurally inert
+    and nothing anywhere said so.
+    """
+    from tbot.compute.freshmark import refusal_reason
+
+    base = dict(book_spot=370.00, live_spot=372.00, spot_disagreement=0.02,
+                live_spot_age_s=6.0, now=MIDDAY)
+    assert refusal_reason(**base) is None
+
+    cases = {
+        "no usable spot": {**base, "book_spot": 0.0},
+        "no live underlying": {**base, "live_spot": None},
+        "uncorroborated": {**base, "spot_disagreement": None},
+        "sources disagree": {**base, "spot_disagreement": 2.00},
+        "no usable clock": {**base, "live_spot_age_s": float("nan")},
+        "under the minimum move": {**base, "live_spot": 370.10},
+        "warmup": {**base, "now": OPENING},
+        "after the close": {**base, "now": dt.datetime(2026, 9, 9, 16, 30, tzinfo=ET)},
+        "exchange closed": {**base, "now": dt.datetime(2026, 9, 12, 12, 0, tzinfo=ET)},
+    }
+    reasons = {}
+    for label, kwargs in cases.items():
+        reason = refusal_reason(**kwargs)
+        assert reason is not None, label
+        reasons[label] = reason
+    # Distinct sentences, because an operator has to act differently on each.
+    assert len(set(reasons.values())) == len(reasons)
+    assert "$0.75" in reasons["sources disagree"]
+    assert "$+0.10" in reasons["under the minimum move"]
+    assert "$0.25" in reasons["under the minimum move"]
+
+
+@pytest.mark.parametrize("kwargs", [
+    dict(book_spot=None, live_spot=372.0, spot_disagreement=0.02, live_spot_age_s=6.0),
+    dict(book_spot=370.0, live_spot=None, spot_disagreement=0.02, live_spot_age_s=6.0),
+    dict(book_spot=370.0, live_spot=372.0, spot_disagreement=None, live_spot_age_s=6.0),
+    dict(book_spot=370.0, live_spot=372.0, spot_disagreement=2.0, live_spot_age_s=6.0),
+    dict(book_spot=370.0, live_spot=372.0, spot_disagreement=0.02, live_spot_age_s=None),
+    dict(book_spot=370.0, live_spot=370.1, spot_disagreement=0.02, live_spot_age_s=6.0),
+    dict(book_spot=370.0, live_spot=372.0, spot_disagreement=0.02, live_spot_age_s=6.0),
+])
+@pytest.mark.parametrize("now", [MIDDAY, OPENING])
+def test_the_reason_and_the_refusal_are_one_computation(kwargs, now):
+    """The dashboard reports what the loop decided, or it reports nothing.
+
+    `shift_marks` computes its refusal by calling `refusal_reason`, so a panel
+    that prints the reason cannot invent one the loop did not have. This is the
+    property that makes that true, checked across every guard: a reason exists
+    if and only if the marks come back recorded.
+    """
+    from tbot.compute.freshmark import refusal_reason
+
+    reason = refusal_reason(now=now, **kwargs)
+    marks = shift_marks([_q()], book_age_s=900.0, now=now, **kwargs)
+    shifted = marks["TSLA260918C00380000"].basis == "shifted"
+    assert shifted is (reason is None)
+
+
+def test_the_freshness_endpoint_will_not_call_a_delayed_price_the_live_one():
+    """The regression the parser change would otherwise have shipped.
+
+    Filling `underlying_last` on Cboe -- correctly -- made this panel render a
+    900-second-old number under the label "TSLA actually" beside "the book is
+    behind by $+0.00". Both are false, and before the parser change both showed
+    an honest dash. This panel's own docstring is "stale data is always visibly
+    stale"; a confident falsehood there is worse than the gap it filled.
+    """
+    from fastapi.testclient import TestClient
+
+    from tbot.web.api import DashboardState, create_app
+    from tests.conftest import SNAP_ASOF, SNAP_INGEST
+
+    state = DashboardState()
+    client = TestClient(create_app(state))
+
+    payload = ('{"timestamp": "2026-09-03 13:48:11", "data": {'
+               '"current_price": 372.805, "close": 372.805, '
+               '"last_trade_time": "2026-09-03T09:33:11", "options": []}}')
+    from tbot.data.chain import parse_cboe
+    state.snapshot = parse_cboe(payload, ingest_ts=SNAP_INGEST, asof=SNAP_ASOF)
+
+    body = client.get("/api/freshness").json()
+    assert body["underlying_last_is_realtime"] is False
+    assert body["correction_available"] is False
+    assert "as delayed as its own" in body["correction_refused_because"]
+    # Not a divergence of $0.00, which reads as "the book is up to date".
+    assert body["spot_divergence"] is None
+
+
+def test_the_freshness_endpoint_says_why_a_live_source_did_not_correct():
+    """The commoner case, which stayed silent when only the source was reported.
+
+    Most refusals are not "this source cannot" but "not this cycle": the tape
+    moved less than a quarter, or the warmup is still running, or the two spot
+    feeds disagree. Reporting only the first kind leaves the panel silent on
+    18.7% of cycles by the minimum-move guard alone.
+    """
+    from fastapi.testclient import TestClient
+
+    from tbot.web.api import DashboardState, create_app
+
+    state = DashboardState()
+    client = TestClient(create_app(state))
+
+    class Snap:
+        source = "nasdaq_chain"
+        spot = 370.00
+        underlying_last = 370.04          # four cents: under the $0.25 minimum
+        underlying_last_ts = dt.datetime.now(dt.UTC)
+        underlying_realtime = True
+        data_age_s = 900.0
+        age_is_measured = False
+        correction_available = True
+        correction_unavailable_reason = None
+
+    class Q:
+        last = 370.05
+
+    state.snapshot, state.quote = Snap(), Q()
+    body = client.get("/api/freshness").json()
+    assert body["correction_available"] is True
+    assert body["underlying_last_is_realtime"] is True
+    assert "minimum move" in body["correction_refused_because"]
+
+
+@pytest.mark.xfail(
+    reason="app.py must read `snap.correction_spot` rather than "
+           "`snap.underlying_last`, and `snap.liveness_ts` rather than "
+           "`snap.underlying_last_ts`, or Cboe's 900s-delayed print reaches "
+           "`live_spot` on any edit that breaks the spot/underlying assignment "
+           "identity, and its overnight stamp reads DEAD on a critical source "
+           "and pins the ladder to L2 through the open. app.py is owned by the "
+           "orchestrator and this change may not edit it. Left non-strict on "
+           "purpose: whoever applies the two edits should see an XPASS and "
+           "delete this marker, not a red suite.",
+)
+def test_the_delayed_underlying_flag_has_a_reader_in_the_trading_loop():
+    """A component that is built, tested and never called is not a feature."""
+    import inspect
+
+    from tbot.app import build
+
+    src = inspect.getsource(build)
+    assert "snap.correction_spot" in src
+    assert "liveness_ts" in src
