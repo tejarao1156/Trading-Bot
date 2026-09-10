@@ -168,6 +168,12 @@
   <span class="chip" id="c-ext">—</span>
   <span class="chip" id="c-drive">drive —</span>
   <span class="chip" id="c-chain">—</span>
+  <!-- Silent while the page is one cycle, loud when it is not. `/api/status`
+       reports whether the parts of the cycle the handlers read agreed with
+       each other; a torn read is the same class of lie as a stale one and had
+       no way of being seen at all until this chip. Hidden rather than showing
+       "ok", because a chip that is always lit is a chip nobody reads. -->
+  <span class="chip" id="c-view" hidden>—</span>
   <span class="chip" id="c-acc">—</span>
   <span class="chip" id="c-pnl-day">day —</span>
   <span class="chip" id="c-pnl-week">week —</span>
@@ -376,9 +382,9 @@
   </section>
 
   <section class="s6">
-    <h2>Open positions <span class="tag">bought · now · planned exit</span></h2>
+    <h2>Open positions <span class="tag">bought · now · the exit that fires</span></h2>
     <table><thead><tr><th>Contract</th><th>Qty</th><th>Bought</th><th>Now</th>
-      <th>Target</th><th>To go</th><th>P&amp;L</th></tr></thead>
+      <th>Target</th><th>Stop</th><th>To go</th><th>Held</th><th>P&amp;L</th></tr></thead>
     <tbody id="positions"></tbody></table>
     <div id="targetwhy" class="muted" style="font-size:10px;margin-top:5px"></div>
   </section>
@@ -1144,6 +1150,32 @@ function renderFeatures(f){
 
 async function get(p){try{const r=await fetch(p);return r.ok?await r.json():null}catch(e){return null}}
 function chip(el,t,c){el.textContent=t;el.className="chip"+(c?" "+c:"")}
+
+// Whether this page is one cycle or two.
+//
+// `app.py` publishes a cycle as four separate rebinds, so between the first and
+// the last there is a window where the cycle log describes cycle N while the
+// book and the news clusters are still N-1's -- and the page fires fifteen
+// requests per refresh, straight through that window. `/api/status` reports
+// whether the parts the handlers read agreed; this says so out loud, because a
+// dashboard that looks fine while two panels are describing different cycles is
+// the same failure as one that looks fine while the feed is dead.
+//
+// Silent when there is nothing to say. `textContent`, never innerHTML: the
+// disagreement string is server-authored and is not markup.
+function renderViewChip(v){
+  const el=$("c-view");
+  if(!el) return;
+  if(!v||(v.parts_agree!==false&&v.snapshot_is_current!==false)){el.hidden=true;return}
+  el.hidden=false;
+  if(v.parts_agree===false){
+    chip(el,"two cycles on this page","dead");
+    el.title=v.disagreement||"the cycle's parts disagree";
+  }else{
+    chip(el,"book carried forward","warn");
+    el.title="this cycle fetched no chain; the book shown is an earlier one";
+  }
+}
 function kv(el,rows){el.innerHTML="";for(const[a,b]of rows){const dt=document.createElement("dt");dt.textContent=a;
   const dd=document.createElement("dd");if(b instanceof Node)dd.appendChild(b);else dd.innerHTML=b;el.append(dt,dd)}}
 
@@ -1212,6 +1244,7 @@ async function refresh(){
      : (age!=null ? `stale ${Math.round(age)}s` : "bot not running"),
        runState==="live" ? "live" : runState==="starting" ? "warn" : "dead");
   chip($("c-level"),st.level||"—",st.level==="L4"?"live":st.level==="L0"?"dead":"warn");
+  renderViewChip(st.view);
   const sess=sessionChip(st.session,st.market_open);
   chip($("c-session"),sess.text,sess.cls);
   chip($("c-mode"),st.dry_run?"dry run":"simulated fills",st.dry_run?"":"warn");
@@ -1428,20 +1461,49 @@ async function refresh(){
   }
   const pb=$("positions");pb.innerHTML="";
   for(const p of (pos||[])){
+    // Distance to the trigger that fires, not to a number derived from the
+    // spread. It used to be measured against ten times the current friction,
+    // which on the 2026-09-10 position read "to go: $0.00" and drew a full bar
+    // at a $3.52 mark whose real target was $3.78 -- $26 a contract still to
+    // come, shown as arrived.
     const togo=p.target_price!=null&&p.mark!=null?money(p.target_price-p.mark):"—";
     const bar=p.progress!=null?`<div class="bar" style="height:5px;margin-top:2px">
       <i style="width:${(p.progress*100).toFixed(0)}%"></i></div>`:"";
+    const frac=v=>v==null?"":`<span class="muted" style="font-size:9.5px"> ${(v*100).toFixed(0)}%</span>`;
+    // The clock is an exit too, and it has closed as many of this bot's
+    // positions as the target has. Unknown stays a dash: a hold that could not
+    // be measured is not a hold of zero hours.
+    const held=p.hours_held==null?"—"
+      :`${p.hours_held.toFixed(1)}<span class="muted" style="font-size:9.5px">/${
+         p.max_hold_hours==null?"?":p.max_hold_hours.toFixed(1)}h</span>`;
     const tr=document.createElement("tr");
-    tr.innerHTML=`<td>${p.symbol.slice(-9)}</td><td>${p.quantity}</td>`
+    tr.innerHTML=`<td>${esc(String(p.symbol||"").slice(-9))}</td><td>${p.quantity}</td>`
       +`<td>${money(p.bought_at)}</td>`
       +`<td>${p.mark==null?'<span style="color:var(--warn)">unpriced</span>':money(p.mark)}</td>`
-      +`<td style="color:var(--accent)">${p.target_price==null?"—":money(p.target_price)}${bar}</td>`
+      +`<td style="color:var(--accent)">${p.target_price==null?"—":money(p.target_price)}`
+        +`${frac(p.target_fraction)}${bar}</td>`
+      +`<td class="neg">${p.stop_price==null?"—":money(p.stop_price)}${frac(p.stop_fraction)}</td>`
       +`<td class="muted">${togo}</td>`
+      +`<td class="muted">${held}</td>`
       +`<td class="${p.unrealised>0?'pos':p.unrealised<0?'neg':''}">${p.unrealised==null?"—":money(p.unrealised)}</td>`;
     pb.appendChild(tr);
   }
-  if(!(pos||[]).length)pb.innerHTML='<tr><td colspan="7" class="empty">no open positions</td></tr>';
-  $("targetwhy").textContent=(pos||[]).length&&pos[0].target_basis?"Target basis: "+pos[0].target_basis:"";
+  if(!(pos||[]).length)pb.innerHTML='<tr><td colspan="9" class="empty">no open positions</td></tr>';
+  // Two separate sentences, because they used to be one number. The first is
+  // the rule the engine exits on; the second is the cost gate that decided the
+  // contract could be bought at all, and it is never a trigger. `cost_floor_
+  // clears` is null when there is no quote to measure a spread from -- an
+  // unmeasured friction is reported as unmeasured, not as a cleared floor.
+  const p0=(pos||[])[0];
+  const tw=$("targetwhy");tw.innerHTML="";
+  if(p0){
+    const floor=p0.cost_floor_price==null
+      ? `cost floor: ${esc(p0.cost_floor_basis)}`
+      : `cost floor ${money(p0.cost_floor_price)} (${esc(p0.cost_floor_basis)}) — `
+        +(p0.cost_floor_clears==null?"not comparable"
+          :p0.cost_floor_clears?"the target clears it":"the target does NOT clear it");
+    tw.innerHTML=`Exit trigger: ${esc(p0.target_basis)}<br>${floor}`;
+  }
 
   const cd=$("closed");cd.innerHTML="";
   for(const c of (cl||[])){
