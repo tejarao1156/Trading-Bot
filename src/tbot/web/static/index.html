@@ -269,6 +269,14 @@
   </section>
 
   <section>
+    <h2>Book freshness</h2>
+    <dl class="kv" id="freshness"></dl>
+    <table id="freshmarks"><thead><tr><th>contract</th><th>recorded</th>
+      <th>corrected</th><th>basis</th><th>per contract</th></tr></thead>
+      <tbody id="freshrows"></tbody></table>
+  </section>
+
+  <section>
     <h2>Data accuracy</h2>
     <dl class="kv" id="accuracy"></dl>
     <div id="accnotes" style="margin-top:6px"></div>
@@ -912,6 +920,45 @@ function renderDrive(d){
   el.title=esc(d.why||"")+age;
 }
 
+function renderFreshness(f){
+  // "Stale data is always visibly stale." The chain is fifteen minutes behind
+  // and used to report itself as under a minute old, so this panel is the only
+  // place an operator can see the difference -- and the only reader of the
+  // correction, which is computed every cycle and deliberately not acted on.
+  const dl=$("freshness"), tb=$("freshrows"); if(!dl||!tb) return;
+  if(!f||!f.available){
+    dl.innerHTML='<dt>book</dt><dd class="empty">no chain this cycle</dd>';
+    tb.innerHTML='<tr><td colspan="5" class="empty">nothing to price yet</td></tr>';
+    return;
+  }
+  const age=f.book_age_s==null?"unknown":`${Math.round(f.book_age_s/60)} min`;
+  const measured=f.book_age_is_measured?"measured":"assumed";
+  const div=f.spot_divergence==null?"—":`$${f.spot_divergence>=0?"+":""}${f.spot_divergence.toFixed(2)}`;
+  const dis=f.spot_disagreement==null?"unknown":`$${f.spot_disagreement.toFixed(2)}`;
+  // The veto: above $0.75 the correction is measured to be worse than nothing.
+  const vetoed=f.spot_disagreement==null||f.spot_disagreement>0.75;
+  dl.innerHTML=
+     `<dt>option book</dt><dd class="${f.book_age_s>=600?"warn":""}">${esc(age)} old (${esc(measured)})</dd>`
+    +`<dt>book thinks TSLA is</dt><dd>${f.book_spot==null?"—":"$"+f.book_spot.toFixed(2)}</dd>`
+    +`<dt>TSLA actually</dt><dd>${f.underlying_last==null?"—":"$"+f.underlying_last.toFixed(2)}</dd>`
+    +`<dt>the book is behind by</dt><dd class="${Math.abs(f.spot_divergence||0)>1?"warn":""}">${esc(div)}</dd>`
+    +`<dt>spot sources differ</dt><dd class="${vetoed?"warn":""}">${esc(dis)}${vetoed?" — correction vetoed":""}</dd>`
+    +`<dt>decisions act on</dt><dd>${esc(f.acting_on||"recorded")} prices</dd>`;
+  if(!f.marks||!f.marks.length){
+    tb.innerHTML='<tr><td colspan="5" class="empty">no position held</td></tr>';
+    return;
+  }
+  tb.innerHTML=f.marks.map(m=>{
+    const moved=m.basis==="shifted";
+    return `<tr><td>${esc(m.occ_symbol)}</td>`
+      +`<td>$${m.recorded.toFixed(2)}</td>`
+      +`<td>${moved?"$"+m.corrected.toFixed(2):"—"}</td>`
+      +`<td>${esc(m.basis)}</td>`
+      +`<td class="${Math.abs(m.divergence_dollars)>15?"warn":""}">`
+      +`${moved?(m.divergence_dollars>=0?"+":"")+"$"+m.divergence_dollars.toFixed(2):"—"}</td></tr>`;
+  }).join("");
+}
+
 function renderQuote(q){
   const el=$("c-ext"); if(!el) return;
   if(!q||!q.available){el.textContent="—";el.className="chip";return}
@@ -1089,14 +1136,14 @@ async function refresh(){
   // /api/signals, /api/precedent and /api/refusals were served on every request
   // and read by nothing; tests/test_dashboard_render.py now enumerates the
   // routes so a new one cannot quietly join them.
-  const [sg,pr,rf,rt,od]=await Promise.all([get("/api/signals"),
+  const [sg,pr,rf,rt,od,fr]=await Promise.all([get("/api/signals"),
     get("/api/precedent"),get("/api/refusals"),get("/api/router"),
-    get("/api/opening_drive")]);
+    get("/api/opening_drive"),get("/api/freshness")]);
 
   renderBlockers(bl); renderResilience(rs); renderWatchlist(wl); renderFeatures(ft);
   renderLab(lb); renderPnl(pl); renderTrades(tr); renderPotential(pt);
   renderQuote(qt); renderSignals(sg); renderPrecedent(pr); renderRefusals(rf);
-  renderRouter(rt); renderDrive(od);
+  renderRouter(rt); renderDrive(od); renderFreshness(fr);
   if(!st){chip($("c-live"),"api unreachable","dead");return}
   // Three states, not two. "Bot not running" used to appear during an ordinary
   // startup, before the first cycle had finished, which is exactly when the

@@ -856,6 +856,70 @@ def create_app(state: DashboardState) -> FastAPI:
         rows.sort(key=lambda r: r["closed_at"] or "", reverse=True)
         return rows[:limit]
 
+    @app.get("/api/freshness")
+    def freshness() -> dict[str, Any]:
+        """How old the book really is, and what correcting it would say.
+
+        The rule this serves is "stale data is always visibly stale". The chain
+        is fifteen minutes behind -- measured four ways -- and until yesterday
+        it reported itself as under a minute old, so the dashboard was the last
+        place an operator could have found out.
+
+        The correction is computed every cycle and deliberately not acted on:
+        it improves the exit *decision* but not the *fill*, which is still
+        priced off the recorded bid. Showing the divergence is how a session's
+        worth of evidence gets collected before anything is switched on, and a
+        number nobody can see is not evidence.
+        """
+        snap = getattr(state, "snapshot", None)
+        detail = getattr(state, "marks_detail", None) or {}
+        q = getattr(state, "quote", None)
+
+        book_spot = getattr(snap, "spot", None) if snap is not None else None
+        live = getattr(snap, "underlying_last", None) if snap is not None else None
+        check = getattr(q, "last", None) if q is not None else None
+
+        rows = []
+        for occ, m in sorted(detail.items()):
+            value = getattr(m, "value", None)
+            recorded = getattr(m, "recorded", None)
+            if value is None or recorded is None:
+                continue
+            rows.append({
+                "occ_symbol": occ,
+                "recorded": round(recorded, 4),
+                "corrected": round(value, 4),
+                "basis": getattr(m, "basis", "recorded"),
+                "shift": round(getattr(m, "shift", 0.0), 4),
+                "effective_age_s": getattr(m, "effective_age_s", None),
+                # What acting on the correction would have changed, per
+                # contract, so the operator can price the decision rather than
+                # take it on faith.
+                "divergence_dollars": round((value - recorded) * 100.0, 2),
+            })
+
+        shifted = [r for r in rows if r["basis"] == "shifted"]
+        return {
+            "available": snap is not None,
+            "book_age_s": getattr(snap, "data_age_s", None) if snap else None,
+            "book_age_is_measured": (getattr(snap, "age_is_measured", None)
+                                     if snap else None),
+            "book_spot": book_spot,
+            "underlying_last": live,
+            "independent_quote": check,
+            # The veto. Above $0.75 nothing is corrected, because past that the
+            # correction is measured to be worse than doing nothing.
+            "spot_disagreement": (round(abs(live - check), 4)
+                                  if live is not None and check else None),
+            "spot_divergence": (round(live - book_spot, 4)
+                                if live is not None and book_spot else None),
+            "acting_on": "recorded",
+            "marks": rows,
+            "shifted_count": len(shifted),
+            "largest_divergence_dollars": (
+                max((abs(r["divergence_dollars"]) for r in shifted), default=0.0)),
+        }
+
     @app.get("/api/quote")
     def quote() -> dict[str, Any]:
         """The underlying, including the extended session.

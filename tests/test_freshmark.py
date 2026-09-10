@@ -448,3 +448,64 @@ def test_the_liveness_signal_reads_a_field_chain_selection_actually_has():
     assert "selection.chosen" in src
     assert "selection.source" not in src, (
         "app.py reads a ChainSelection field that does not exist")
+
+
+# ------------------------------------------- the correction is observable
+def test_the_freshness_endpoint_shows_the_book_against_the_live_underlying():
+    """Until this existed the correction was a writer with no reader.
+
+    "Stale data is always visibly stale" is a standing rule, and the chain was
+    reporting itself as under a minute old while being fifteen minutes behind --
+    so the dashboard was the last place an operator could have found out.
+    """
+    from fastapi.testclient import TestClient
+
+    from tbot.web.api import DashboardState, create_app
+
+    state = DashboardState()
+    client = TestClient(create_app(state))
+
+    empty = client.get("/api/freshness").json()
+    assert empty["available"] is False
+
+    class Snap:
+        spot = 368.00
+        underlying_last = 371.00
+        data_age_s = 900.0
+        age_is_measured = False
+
+    class Q:
+        last = 371.02
+
+    state.snapshot, state.quote = Snap(), Q()
+    state.marks_detail = {
+        "TSLA260918C00380000": Mark(value=4.80, basis="shifted",
+                                    effective_age_s=6.0, shift=1.35,
+                                    recorded=3.45),
+        "TSLA260918C00400000": Mark(value=0.42, basis="recorded",
+                                    effective_age_s=900.0, recorded=0.42),
+    }
+    body = client.get("/api/freshness").json()
+    assert body["available"] is True
+    assert body["book_age_s"] == 900.0
+    assert body["book_age_is_measured"] is False
+    assert body["spot_divergence"] == pytest.approx(3.00)
+    assert body["spot_disagreement"] == pytest.approx(0.02)
+    # The decision basis is stated, not implied.
+    assert body["acting_on"] == "recorded"
+    assert body["shifted_count"] == 1
+    # $1.35 a share is $135 a contract -- the number that prices the decision.
+    assert body["largest_divergence_dollars"] == pytest.approx(135.0)
+    rows = {r["occ_symbol"]: r for r in body["marks"]}
+    assert rows["TSLA260918C00380000"]["basis"] == "shifted"
+    assert rows["TSLA260918C00400000"]["corrected"] == pytest.approx(0.42)
+
+
+def test_the_freshness_endpoint_is_read_only():
+    from fastapi.testclient import TestClient
+
+    from tbot.web.api import DashboardState, create_app
+
+    client = TestClient(create_app(DashboardState()))
+    for verb in (client.post, client.put, client.delete, client.patch):
+        assert verb("/api/freshness").status_code in (404, 405)
