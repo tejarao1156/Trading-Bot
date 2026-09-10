@@ -41,6 +41,7 @@ from tbot.data.events import (
 from tbot.data.news import NewsCluster, score_cluster
 from tbot.engine import CycleResult
 from tbot.market_calendar import ET, session_for
+from tbot.ops import instance_lock
 from tbot.ops.health import SourceRegistry
 from tbot.risk.exits import ExitRules
 from tbot.risk.portfolio import Portfolio
@@ -716,6 +717,31 @@ def _put_call_summary(snap, asof: dt.date, budget: float) -> dict[str, Any]:
             "lean": "calls" if cv > pv else ("puts" if pv > cv else "even"),
         }
     return {"this_week": box(0, 7), "long_term": box(8, 65), "budget": budget}
+
+
+def _data_dir_owner(state: DashboardState) -> dict[str, Any]:
+    """Who holds the single-instance lock on the configured data directory.
+
+    Three answers, never two. "I could not find out" is reported as
+    `undetermined` and never folded into `free`: an unreadable lockfile that
+    renders as "nobody is running" is the optimistic reading of absent data on
+    the one question where being wrong means a second bot on a live account.
+
+    An unconfigured dashboard is not asked to guess a directory either. Falling
+    back to the default would have a test-constructed app inspecting the real
+    `~/.trading-bot`.
+    """
+    data_dir = (state.config or {}).get("data_dir")
+    if not data_dir:
+        return {"state": instance_lock.UNDETERMINED, "pid": None, "since": None,
+                "detail": "no data directory is configured on this dashboard"}
+    seen = instance_lock.peek(data_dir)
+    return {
+        "state": seen.state,
+        "pid": seen.holder.pid if seen.holder else None,
+        "since": seen.holder.acquired_at_et if seen.holder else None,
+        "detail": seen.describe(),
+    }
 
 
 def create_app(state: DashboardState) -> FastAPI:
@@ -1468,6 +1494,15 @@ def create_app(state: DashboardState) -> FastAPI:
         wd = state.watchdog
         return {
             "running": state.is_live,
+            # Which process owns the data directory, asked of the kernel rather
+            # than of a file: two bots on one directory both replay the ledger,
+            # both write fills and both trade, and nothing raises -- the account
+            # is otherwise the only place it shows up. `peek` is read-only in
+            # the strict sense the dashboard requires: it opens the lockfile
+            # O_RDONLY, creates neither directory nor file, and cannot release
+            # the lock it is reporting on. That last property is specific to
+            # `flock` and is pinned by test.
+            "data_dir_owner": _data_dir_owner(state),
             "last_heartbeat": (state.last_heartbeat.isoformat()
                                if state.last_heartbeat else None),
             "idle_s": round(wd.idle_s, 1) if wd else None,
