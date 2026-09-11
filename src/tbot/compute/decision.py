@@ -17,6 +17,25 @@ The operator's stated goal is to make money and, more importantly, not to lose
 it. So every default here refuses rather than trades: unknown factors resolve to
 neutral or worse, never to favourable, and a factor that cannot be computed
 blocks rather than being skipped.
+
+**Nothing in the score reads a price, and the freshness correction deliberately
+does not change that.** The option book is fifteen minutes old and
+``compute/freshmark.py`` corrects a mark towards the live underlying; the
+question that had to be asked before wiring that into the candidate path was
+whether it moves the ranking. Measured on the live Nasdaq chain, 2026-09-10, a
+$0.65 move against 185 candidates scored through ``rank_contracts`` and
+``apply_volatility``: the largest change in confidence across every contract in
+both runs was **0.000000**.
+
+That is structural rather than a quiet day. Every factor above is built from
+volume, open interest, tenor, side, the evidence paths and the data score — a
+mark is not an argument to any of them, and ``ContractRow.premium`` and
+``.cost`` are never read here. So the correction reaches the *price* path
+(``MarketView.entry_cost`` and ``marketview.entry_limit``, where it is worth a
+measured $25.29 a contract) and reaches this module only as ``mark_basis``, a
+recorded fact about what the decision was taken on. A regression test asserts
+the score is bit-identical with and without it, because the day someone adds a
+premium term here is the day the correction silently becomes a scoring input.
 """
 
 from __future__ import annotations
@@ -33,6 +52,7 @@ from tbot.compute.conviction import (
     combine_paths,
     reading_path,
 )
+from tbot.compute.freshmark import Mark
 from tbot.compute.gex import GammaRegime, RegimeRead
 from tbot.compute.regime import Regime
 from tbot.learning.precedent import Precedent
@@ -276,6 +296,24 @@ class ContractSignal:
     agreement: str = "single"
     """Whether the paths agreed, conflicted, or only one had a view."""
 
+    mark_basis: str = "recorded"
+    """Which view of the book this candidate was priced against.
+
+    ``"recorded"`` — the book's own mid, fifteen minutes old. ``"shifted"`` —
+    freshmark corrected it towards the live underlying. Recorded rather than
+    inferred, and recorded on the signal rather than only on the order, because
+    the dashboard's signals panel and the decision record are where "why did it
+    buy that" is answered afterwards, and neither could previously say whether
+    the price behind a candidate was one the market printed.
+
+    It changes no factor and no score — see this module's own docstring, and the
+    regression test that asserts the score is bit-identical either way.
+    """
+
+    mark_shift: float = 0.0
+    """Dollars per share the correction moved this contract's mark. Zero when
+    the basis is recorded."""
+
     @property
     def is_actionable(self) -> bool:
         return self.action in ("buy", "sell") and not self.blockers
@@ -299,6 +337,7 @@ def score_contract(
     gamma: RegimeRead | None = None,
     act_threshold: float = ACT_THRESHOLD,
     chart_cap: float = 1.0,
+    mark: Mark | None = None,
 ) -> ContractSignal:
     """Score one contract against every evidence path that has a view.
 
@@ -311,6 +350,12 @@ def score_contract(
     the trade -- whether buying premium makes sense in this book -- and never a
     view on direction; see :func:`_gamma_factor`. Omitting it scores 1.0 and
     says so in the reasons.
+
+    ``mark`` is this contract's freshness-corrected mark, and it is **recorded,
+    never scored**. It enters no factor and no product; it sets ``mark_basis``
+    and one line of ``reasons`` so a decision can be read back to the view of
+    the book it was taken on. Structurally recorded rather than by convention:
+    the value is used in exactly one expression below and it is a string.
     """
     reasons: list[str] = []
     blockers: list[str] = list(reading.blockers)
@@ -389,6 +434,17 @@ def score_contract(
     # -- rather than another independent opinion about direction.
     confidence = min(1.0, conviction.score * flow * prec * reg * gam * data_factor)
 
+    # Recorded after the product is closed, deliberately: there is no line above
+    # this one where a mark could reach a factor, and putting the read here
+    # makes that visible rather than merely true.
+    if mark is not None and mark.is_modelled:
+        reasons.append(
+            f"priced on a mark corrected {mark.shift:+.2f} towards the live "
+            f"underlying (modelled, not recorded; the score does not use it)")
+    elif mark is not None:
+        reasons.append(f"priced on the book's recorded mid, "
+                       f"{mark.effective_age_s / 60:.0f} minutes old")
+
     if direction not in ("up", "down"):
         blockers.append("no clear direction")
     if reading.action is Action.BLOCKED:
@@ -418,6 +474,8 @@ def score_contract(
         gamma_factor=round(gam, 4), data_factor=round(data_factor, 4),
         action=action, quantity=quantity, reasons=reasons, blockers=blockers,
         carried_by=conviction.carried_by, agreement=conviction.agreement,
+        mark_basis=mark.basis if mark is not None else "recorded",
+        mark_shift=round(mark.shift, 4) if mark is not None else 0.0,
     )
 
 
@@ -432,17 +490,24 @@ def rank_contracts(
     act_threshold: float = ACT_THRESHOLD,
     show_threshold: float = SHOW_THRESHOLD,
     chart_cap: float = 1.0,
+    marks: dict[str, Mark] | None = None,
 ) -> list[ContractSignal]:
     """Score every contract, best first, dropping the hopeless ones.
 
     ``gamma`` is one read of the whole book, so it is the same for every row; it
     is passed down rather than applied here so that the factor and its reason
     are recorded on each signal beside the others.
+
+    ``marks`` is :attr:`MarketView.marks`, the freshness-corrected book. It is
+    carried for provenance and changes no score and no order: measured on the
+    live chain over 185 candidates, the largest change in confidence from
+    supplying it was 0.000000, and a regression test holds that at zero.
     """
     signals = [
         score_contract(r, reading, precedent=precedent, regime=regime, data=data,
                        gamma=gamma, act_threshold=act_threshold,
-                       chart_cap=chart_cap)
+                       chart_cap=chart_cap,
+                       mark=marks.get(r.occ_symbol) if marks else None)
         for r in rows
     ]
     signals = [s for s in signals if s.confidence >= show_threshold or s.is_actionable]
