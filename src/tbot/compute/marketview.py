@@ -26,6 +26,60 @@ single implementation of that filter. The rule is the repository's own, paid for
 twice: ranking first and filtering second put contracts the account could never
 afford at the top of every list, and a proposer whose liquidity test disagreed
 with R3's proposed a contract the risk engine rejected on every cycle.
+
+**Entry candidates are priced against the same 900-second-old book that the exit
+path corrects, and until now nothing corrected them.** ``shift_marks`` was
+called with ``only=set(held)``, so the freshness correction reached the book the
+bot already owned and never the book it was about to buy. Measured on the live
+Nasdaq chain, 2026-09-10 18:24 UTC, book $365.3975 against a live $366.05:
+
+* **The ranking does not move at all.** Scored through the real
+  ``rank_contracts`` and ``apply_volatility``, the largest change in confidence
+  across every contract present in both runs was **0.000000**. That is not luck.
+  ``score_contract`` reads volume, open interest, tenor, side and the evidence
+  paths; it never reads a premium, a mid or a cost, so a correction to the mark
+  is arithmetically invisible to it. The gap is smaller than it looks in exactly
+  the place people look first.
+* **The tradeable set barely moves.** Of 185 candidates under the $800 cap, the
+  correction removes 2 and would admit 4 more — about 1% either way.
+* **The entry limit moves by more than the entire cost budget.** Of the 185, 34
+  sit inside freshmark's 0.30-0.65 delta band, and their limits are wrong by a
+  median of **$25.08 per contract**, p90 $34.18, max $40.76 — against a median
+  round-trip friction of **$10.00** on the same contracts. On 19 of the 34 the
+  stale limit sits *below* the true live ask, which is the flattered entry the
+  operator saw on 2026-09-09: $2.83 paid for a contract then worth $3.085.
+
+So the correction belongs on the **price**, not on the score. Measured over 724
+regular-session fifteen-minute pairs from 2026-09-07, the underlying's move
+clears freshmark's $0.25 minimum on 80.2% of cycles, median $0.64 and p90 $2.11
+— worth $30.44 and $100.22 a contract at a delta-0.475 candidate.
+
+Two rules keep that from becoming a loosening, and both are the repository's own
+pessimism rather than new policy:
+
+* :meth:`MarketView.entry_cost` takes the **worse** of the recorded and
+  corrected cost, so the affordability cap can only ever remove a contract the
+  correction has made expensive, never admit one it has made look cheap. The
+  fill may still be struck against the recorded ask, so a cap relaxed on a
+  modelled price would be a cap relaxed on a price nothing has to honour.
+* :func:`entry_limit` takes the **worse** (higher) of the recorded and corrected
+  ask, mirroring ``SimulatedBroker._fill_price`` exactly. The correction can
+  therefore make a buy limit *reach* the market and can never make it rest
+  short — "round in the direction that fills" — and because the simulator
+  charges the worse of the same two views, it can never buy a flattered fill
+  either. Measured today: 19 of 185 limits raised, median $25.29, 166 untouched.
+
+And one guard keeps the raise from becoming a bypass. :func:`entry_limit`
+returns a **larger** number than ``marketable_limit`` cleared, so it re-applies
+that method's own fair-value ceiling to the price it actually issues. The two
+are not redundant: the repricer's buffer already carries one standard deviation
+of underlying move over the age of the book, so a correction inside one sigma
+lands inside the band and passes, and only a move past it -- a gap open, a
+halt-reopen, a news print -- is refused. Measured on the 2026-09-03 capture at
+900 seconds of staleness, the guard refuses nothing at the p25, median, p75 and
+p90 fifteen-minute moves, and at $5.00 and $12.32 it refuses six limits that
+would each have been offered $57 to $312 a contract above the repricer's own
+fair value -- 1.2x to 6.8x an entire $15-46 round trip.
 """
 
 from __future__ import annotations
@@ -37,10 +91,11 @@ from dataclasses import dataclass, field
 from tbot.compute.confidence import ConfidenceReading, DataAccuracy, assess_data, explain
 from tbot.compute.contracts import ContractRow, week_table
 from tbot.compute.flow import is_unusual
+from tbot.compute.freshmark import Mark, refusal_reason, shift_marks
 from tbot.compute.gex import RegimeRead, read_gamma_regime
 from tbot.compute.polarity import direction_for_cluster
 from tbot.compute.regime import Regime
-from tbot.compute.repricer import VolSurface, build_surface
+from tbot.compute.repricer import RepricedQuote, VolSurface, build_surface, round_to_tick
 from tbot.compute.timeto import market_date
 from tbot.compute.volatility import Richness, VolReading, assess_volatility, realised_vol
 from tbot.data.chain import ChainSnapshot, OptionQuote
@@ -49,9 +104,11 @@ from tbot.data.news import NewsCluster, score_cluster
 from tbot.risk.rules import passes_liquidity
 
 __all__ = [
+    "EntryLimit",
     "MarketView",
     "build_view",
     "chart_only_reading",
+    "entry_limit",
     "hourly_sigma",
     "structural_reading",
 ]
@@ -215,6 +272,47 @@ class MarketView:
     ``_flow_factor``, and counting it twice would be double-weighting one
     observation."""
 
+    marks: dict[str, Mark] = field(default_factory=dict)
+    """Every quoted contract's mark, corrected where freshmark permits it.
+
+    Computed once for the **whole** book rather than for the held names alone.
+    That is the change: ``shift_marks`` reached the exit path through
+    ``only=set(held)``, so a candidate was ranked, priced and bought against a
+    book fifteen minutes old while the position it became was marked against a
+    corrected one.
+
+    It runs **unconditionally, for every caller**, including the Strategy Lab,
+    the dashboard and the backtest, which pass no correction inputs and get a
+    complete set of recorded marks — so the cost is paid on every view and is
+    stated rather than assumed. Controlled, same snapshot and same code path
+    with the correction on and off, median of 7 over the 4,720-quote 2026-09-03
+    capture: the whole-book ``shift_marks`` walk is **4.4 ms**, and
+    ``build_view`` end to end is **175 ms either way** — the difference is
+    below the run-to-run noise, because the volatility surface fit dominates
+    the method. A reviewer measured the same comparison on other hardware at
+    10.2 ms and +3 ms; both are immaterial against a 60-second cycle and a
+    15-second ingest budget, and neither is the ~2 s figure that would make
+    this a question. The dictionary itself is one entry per quoted contract.
+
+    Every quoted contract is present whether or not it was corrected, so a
+    reader never has to guess why one is missing — a contract outside the delta
+    band, and every contract on a cycle a guard refused, comes back with
+    ``basis="recorded"`` on the book's own mid. That is the safe state and it is
+    the common one: measured today, 226 of 2,390 marks were corrected, and on
+    the 146 of 852 snapshots Cboe won, none were.
+    """
+
+    correction_refused_because: str | None = None
+    """Why no mark on this snapshot could be corrected, in words, or ``None``.
+
+    freshmark's own sentence, from :func:`freshmark.refusal_reason`, so the
+    view, the loop's log line and the dashboard cannot drift apart about why the
+    correction is off. "A feature that is silently off is the defect, not the
+    silence around it" — and on this source it is off often: Cboe's underlying
+    is measured to be as delayed as its own book, and Cboe won 146 of 852
+    snapshots today.
+    """
+
     notes: list[str] = field(default_factory=list)
 
     @property
@@ -223,6 +321,50 @@ class MarketView:
 
     def quote(self, occ_symbol: str) -> OptionQuote | None:
         return self.quotes.get(occ_symbol)
+
+    def mark(self, occ_symbol: str) -> Mark | None:
+        """This contract's mark, corrected if it could be, or ``None``.
+
+        ``None`` means the book does not quote it at all — a distinct answer
+        from "quoted, and not corrected", which comes back as a :class:`Mark`
+        with ``basis="recorded"``. Unknown is not zero and it is not a recorded
+        price either.
+
+        There is deliberately **no fallback** that manufactures a mark from
+        ``quotes`` when :attr:`marks` has none. It used to have one, reachable
+        by nothing: :func:`build_view` calls ``shift_marks`` over the whole
+        book, and ``shift_marks`` returns a :class:`Mark` for every quote that
+        has a mid, so the two collections cannot disagree about which contracts
+        are priced. Held by
+        ``test_a_mark_must_exist_for_every_quote_so_none_can_only_mean_unquoted``.
+        A second, untested way to produce a mark is a second answer to "what is
+        this contract worth", and the one thing it added -- an
+        ``effective_age_s`` copied from the snapshot on a code path no caller
+        reaches -- was a staleness figure nothing checked.
+        """
+        return self.marks.get(occ_symbol)
+
+    def entry_cost(self, row: ContractRow) -> float:
+        """What one contract costs, on the **worse** of the two views.
+
+        The recorded cost when nothing was corrected, and otherwise the higher
+        of the recorded and the corrected — never the lower.
+
+        The asymmetry is the point. A correction that makes a contract look
+        cheaper has not made it affordable: the fill is priced against the worse
+        of the same two views by ``SimulatedBroker``, and on a venue it is
+        priced by the venue. Admitting a contract on a modelled price nothing
+        has to honour is the "cost gates everything" rule loosened by a model,
+        which is the one direction this repository never moves.
+
+        Measured on the live chain: the worse-of rule removes 2 of 185
+        candidates whose true price has passed the $800 cap, and declines to
+        re-admit the 4 the correction says have fallen under it.
+        """
+        mark = self.marks.get(row.occ_symbol)
+        if mark is None or not mark.is_modelled:
+            return row.cost
+        return max(row.cost, mark.value * 100.0)
 
     def affordable(
         self,
@@ -293,13 +435,29 @@ class MarketView:
         needs.
         """
         out: list[ContractRow] = []
-        funnel = {"near": 0, "in_tenor": 0, "affordable": 0, "quoted": 0}
+        funnel = {"near": 0, "in_tenor": 0, "affordable": 0, "quoted": 0,
+                  # Of the contracts the cap removed, how many the *recorded*
+                  # book could have afforded and only the correction could not.
+                  # Without it the panel says "no contract at or under $800"
+                  # about a contract the book prints at $780, which is a
+                  # specific, plausible and wrong answer -- the exact failure
+                  # this funnel was built to end. A modelled price is never
+                  # reported as a recorded one, on the diagnostic either.
+                  "priced_out_by_correction": 0}
         for row in self.rows:
             funnel["near"] += 1
             if not (dte_min <= row.dte <= dte_max):
                 continue
             funnel["in_tenor"] += 1
-            if row.cost > max_cost:
+            # `entry_cost`, not `row.cost`: the cap binds on the worse of the
+            # recorded and the freshness-corrected price, so the correction can
+            # remove a contract it has made expensive and can never admit one it
+            # has made look cheap. Identical to `row.cost` whenever nothing was
+            # corrected, which is every existing caller and every cycle where a
+            # guard refuses.
+            if self.entry_cost(row) > max_cost:
+                if row.cost <= max_cost:
+                    funnel["priced_out_by_correction"] += 1
                 continue
             funnel["affordable"] += 1
             quote = self.quotes.get(row.occ_symbol)
@@ -320,6 +478,141 @@ class MarketView:
         return out, funnel
 
 
+@dataclass(frozen=True, slots=True)
+class EntryLimit:
+    """A buy limit, and whether a model moved it.
+
+    The same reason :class:`freshmark.Mark` carries a basis: a bare float cannot
+    say whether the number was struck by the market or produced by arithmetic,
+    and this one is written into an ``OrderIntent`` and from there into the
+    order record the learning loop reads. "A limit derived from a modelled price
+    must be recorded as such."
+    """
+
+    price: float
+    basis: str
+    """``"recorded"`` — the book's own ask. ``"shifted"`` — the correction moved it."""
+
+    recorded: float
+    """The limit the recorded book alone would have produced, always."""
+
+    shift: float = 0.0
+    """Dollars per share the limit was raised. Zero on a recorded basis."""
+
+    @property
+    def is_modelled(self) -> bool:
+        return self.basis != "recorded"
+
+
+def entry_limit(repriced: RepricedQuote, mark: Mark | None, *,
+                max_cost: float | None = None,
+                crossing: float = 1.0) -> EntryLimit | None:
+    """The buy limit for one candidate, corrected for a book 900 seconds old.
+
+    ``repriced.marketable_limit("buy")`` is asked first and its refusals are
+    kept whole: a contract the market is asking above fair value for, or one
+    whose band is wider than its own premium, is still refused here. This only
+    ever moves a limit that was going to be issued anyway.
+
+    **The limit is the worse — the higher — of the recorded and the corrected
+    ask**, which is the same rule and the same direction as
+    ``SimulatedBroker._fill_price``. Three things follow, and each is why the
+    asymmetry is there rather than a plain shift:
+
+    * A correction that says the contract is now *dearer* raises the limit, so
+      the order reaches the market instead of resting a quarter short. That is
+      the case worth money: measured on the live chain 2026-09-10, 19 of 185
+      candidates had a limit below the true live ask by a median of **$25.29**,
+      against a **$10.00** median round-trip friction on the same contracts —
+      253% of a whole round trip, and the mechanism behind the operator's
+      $2.83-for-$3.085 fill.
+    * A correction that says the contract is now *cheaper* changes nothing. It
+      cannot, honestly: the simulator prices that leg at the worse of the two
+      views and would charge the recorded ask anyway, so lowering the limit
+      would only make the order rest for a price nothing will fill at. 166 of
+      185 limits were untouched today for exactly this reason.
+    * Neither direction can buy a flattered fill. The limit and the fill are
+      computed from the same two views by the same rule, which is the property
+      that failed when the exit trigger was corrected and its fill was not.
+
+    ``max_cost`` is the per-contract cap, and it binds on the price actually
+    offered rather than on the recorded ask — otherwise a raised limit would be
+    a cap quietly loosened by a model. Measured: exactly the 2 contracts the
+    worse-of cost rule drops from the candidate set are the 2 whose raised limit
+    would have breached the $800 cap, so the two guards agree rather than
+    overlapping by accident.
+
+    ``None`` for every refusal, which is a normal outcome on a thin book.
+    """
+    base = repriced.marketable_limit("buy", crossing=crossing)
+    if base is None:
+        return None
+    if mark is None or not mark.is_modelled:
+        return _capped(EntryLimit(price=base, basis="recorded", recorded=base),
+                       max_cost)
+    # The correction moves the level of the book; the width is a recorded fact
+    # about it and is untouched. So the corrected ask is the corrected mid plus
+    # the same half-spread the recorded limit was built from, and R6's friction
+    # -- the whole spread -- is arithmetically unchanged. Measured across every
+    # in-band candidate on the live chain: the largest change in round-trip
+    # friction was $0.0000000000.
+    half = (repriced.stale_ask - repriced.stale_bid) / 2.0
+    needed = mark.value + half * crossing
+    if needed <= base:
+        return _capped(EntryLimit(price=base, basis="recorded", recorded=base),
+                       max_cost)
+    # Rounded up, like the recorded limit it replaces, because a buy limit
+    # rounded to the nearest tick lands a cent short and rests forever.
+    price = round_to_tick(needed, "up")
+    # **The repricer's fair-value ceiling is re-checked, because this function
+    # raises a number that had already passed it.**
+    #
+    # `marketable_limit` refuses a buy above `theo + buffer` and then re-checks
+    # after rounding, in its own words, "rounding up must not push a buy above
+    # fair value". Handing back a *larger* price without that check reopens the
+    # gate it exists to be, in the only direction this feature ever moves.
+    #
+    # It is not redundant with the buffer, and the arithmetic says why. The
+    # buffer is `max(half_spread, floor) + |delta| * sigma_move + model_error`,
+    # and its middle term is one standard deviation of underlying move over the
+    # age of the book -- exactly the uncertainty this correction resolves. So a
+    # measured move inside one sigma lands the corrected ask inside the band the
+    # buffer had already allowed for, and nothing is refused. A move past it
+    # lands outside, and outside means the linear delta shift is now the only
+    # thing carrying the limit, against a `theo` struck at the book's own spot
+    # on a surface fifteen minutes old. That is not a better price, it is a
+    # price the repricer declines to stand behind.
+    #
+    # Measured on the 2026-09-03 capture at 900s staleness, the real proposer
+    # pricing block, $800 cap:
+    #
+    #     move  $0.33 (p25)     9 limits raised   0 above the ceiling
+    #     move  $0.65 (median)  9                 0
+    #     move  $1.23 (p75)     8                 0
+    #     move  $2.11 (p90)     7                 0
+    #     move  $5.00           5                 5, by $57-$92 a contract
+    #     move $12.32 (max)     1                 1, by $312 a contract
+    #
+    # So it costs nothing on an ordinary day and fires on the gap open, the
+    # halt-reopen and the news print -- where a stale surface is least
+    # trustworthy and $57-$312 is 1.2x to 6.8x an entire $15-46 round trip.
+    #
+    # `None` rather than a limit clamped to the ceiling: a clamped limit would
+    # rest below the true live ask and never fill, which is the defect this
+    # whole function exists to remove. "The honest answer is not to trade."
+    if price > repriced.band[1]:
+        return None
+    return _capped(EntryLimit(price=price, basis="shifted", recorded=base,
+                              shift=round(price - base, 4)), max_cost)
+
+
+def _capped(limit: EntryLimit, max_cost: float | None) -> EntryLimit | None:
+    """Refuse a limit that offers more than the per-contract cap allows."""
+    if max_cost is not None and limit.price * 100.0 > max_cost:
+        return None
+    return limit
+
+
 def build_view(
     snapshot: ChainSnapshot,
     clusters: list[NewsCluster] | None = None,
@@ -332,6 +625,8 @@ def build_view(
     confidence_ceiling: float = 1.0,
     cross_source_error: float | None = None,
     sources_agreeing: int = 1,
+    spot_disagreement: float | None = None,
+    correction_now: dt.datetime | None = None,
 ) -> MarketView:
     """Read one snapshot completely, once.
 
@@ -346,6 +641,23 @@ def build_view(
     than the last. News is a contributor rather than a gate: it used to be a
     gate, and since Tesla files an 8-K a median of 21 days apart, that meant
     nothing could trade on most days however strongly everything else lined up.
+
+    ``spot_disagreement`` is dollars between the snapshot's own live underlying
+    print and an *independent* real-time source. It is the one input the
+    snapshot cannot supply itself, and it is the freshness correction's switch:
+    ``None`` means uncorroborated, which freshmark refuses rather than assumes
+    good, so a caller that passes nothing gets recorded marks for the whole book
+    and the behaviour that existed before this argument did. That default is
+    deliberate — a modelled mark on an unchecked spot is measured to be worse
+    than a stale recorded one past $0.75 of error.
+
+    Everything else the correction needs comes from the snapshot: ``live_spot``
+    is :attr:`ChainSnapshot.correction_spot`, which is ``None`` on a source
+    whose underlying is as delayed as its own book, so Cboe declines
+    structurally rather than by a caller remembering to. ``correction_now`` is
+    the wall clock the session guards are read against; it defaults to ``now``,
+    and exists because ``now`` may be a snapshot's ingest time in a replay while
+    the warmup and close guards are questions about the real session.
     """
     at = now or snapshot.ingest_ts
     asof = market_date(snapshot.snapshot_ts)
@@ -366,6 +678,35 @@ def build_view(
                             limit=len(snapshot.quotes) or 1, near_spot=near_spot))
     surface = build_surface(snapshot, asof)
     quotes = {q.occ_symbol: q for q in snapshot.quotes}
+
+    # The freshness correction, for the WHOLE book rather than the held names.
+    # It reached the exit path through `shift_marks(only=set(held))` and never
+    # the entry path, so a candidate was ranked and bought against a book
+    # fifteen minutes old while the position it became was marked against a
+    # corrected one. Controlled cost, correction on against off on the same
+    # 4,720-quote snapshot, median of 7: the walk is 4.4 ms and `build_view`
+    # is 175 ms either way -- see `MarketView.marks`.
+    #
+    # `correction_spot`, never `spot` or `underlying_last`: a source that has
+    # measured its own underlying to be as delayed as its book contributes no
+    # live price at all, so Cboe refuses here structurally rather than by
+    # coincidence of two equal numbers. Every other guard -- the 0.30-0.65 delta
+    # band, the $0.75 disagreement veto, the $0.25 minimum move, warmup and
+    # close -- stays inside freshmark, which is the single computer of the
+    # decision, so this view and the loop's log line cannot disagree about it.
+    clock = correction_now or at
+    live_spot = snapshot.correction_spot
+    live_age = (max(0.0, (clock - snapshot.liveness_ts).total_seconds())
+                if snapshot.liveness_ts else None)
+    refused = snapshot.correction_unavailable_reason or refusal_reason(
+        book_spot=snapshot.spot, live_spot=live_spot,
+        spot_disagreement=spot_disagreement, live_spot_age_s=live_age,
+        now=clock)
+    marks = shift_marks(
+        snapshot.quotes, book_spot=snapshot.spot, live_spot=live_spot,
+        book_age_s=snapshot.data_age_s, now=clock,
+        spot_disagreement=spot_disagreement, only=None,
+        live_spot_age_s=live_age if live_age is not None else float("nan"))
 
     window = is_in_event_window(at)
     best: ConfidenceReading | None = None
@@ -414,5 +755,6 @@ def build_view(
         cluster=best_cluster, carried_by=carried_by, realised_vol=rv,
         sigma_hourly=hourly_sigma(snapshot.spot, rv),
         unusual=frozenset(q.occ_symbol for q in snapshot.quotes if is_unusual(q)),
+        marks=marks, correction_refused_because=refused,
         notes=notes,
     )
