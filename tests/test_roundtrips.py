@@ -114,6 +114,36 @@ def test_a_sell_with_no_recorded_buy_is_reported_not_dropped():
     assert "no recorded buy" in orphans[0]["note"]
 
 
+@pytest.mark.parametrize("bad", [None, 1757342819, 1757342819.5, b"2026-09-08",
+                                 "", "not a timestamp"])
+def test_one_unusable_filled_at_does_not_take_the_whole_endpoint_down(bad):
+    """It took `/api/pnl` and `/api/trades` down three times on 2026-09-13/14.
+
+    `TypeError: fromisoformat: argument must be str`, straight out of a handler,
+    so both panels returned 500 and rendered blank. SQLite does not enforce
+    column types: a column declared TEXT holds whatever was written to it, and
+    every value here raises rather than returning something wrong.
+
+    A row that cannot be dated is reported as an orphan, the same treatment a
+    sell with no buy gets and for the same reason -- a ledger disagreeing with
+    itself is a finding, not a row to drop in silence. The good rows around it
+    must still produce their round trip, because one bad stamp losing a day of
+    P&L is the failure this guards.
+    """
+    conn = _db()
+    t0 = dt.datetime(2026, 9, 8, 14, 0, tzinfo=dt.UTC)
+    _fill(conn, "good-buy", 1, 3.00, 0.04, t0)
+    _fill(conn, "good-sell", -1, 4.00, 0.04, t0 + dt.timedelta(hours=1))
+    conn.execute("INSERT INTO fill (order_id, contract_id, qty, price, fees, "
+                 "filled_at) VALUES ('broken',1,1,9.99,0.04,?)", (bad,))
+
+    trips, orphans = load_round_trips(conn)
+
+    assert len(trips) == 1, "the healthy round trip must survive the bad row"
+    assert trips[0].gross == pytest.approx(100.0)
+    assert any(o.get("reason") == "unusable filled_at" for o in orphans), orphans
+
+
 def test_the_windows_are_measured_on_the_markets_date():
     """Eastern, never UTC.
 

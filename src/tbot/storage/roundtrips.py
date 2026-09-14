@@ -171,6 +171,23 @@ def _why_sold(meta: dict) -> dict:
     }
 
 
+def _as_datetime(value: object) -> dt.datetime | None:
+    """A stored stamp as a datetime, or ``None`` when it cannot be one.
+
+    Never raises and never guesses. SQLite does not enforce column types, so a
+    column declared TEXT can hold a NULL, an int or a float, and
+    ``fromisoformat`` raises ``TypeError`` on every one of them.
+    """
+    if isinstance(value, dt.datetime):
+        return value
+    if not isinstance(value, str):
+        return None
+    try:
+        return dt.datetime.fromisoformat(value)
+    except ValueError:
+        return None
+
+
 def load_round_trips(conn: sqlite3.Connection) -> tuple[list[RoundTrip], list[dict]]:
     """Every closed round trip, oldest first, and any unmatched sells.
 
@@ -196,7 +213,28 @@ def load_round_trips(conn: sqlite3.Connection) -> tuple[list[RoundTrip], list[di
     orphans: list[dict] = []
 
     for order_id, qty, price, fees, filled_at, occ in rows:
-        at = dt.datetime.fromisoformat(filled_at)
+        # One unparseable stamp used to take the whole endpoint down with it.
+        # `/api/pnl` and `/api/trades` both read this, so a single bad row
+        # returned 500 and blanked two panels -- and it did, three times on
+        # 2026-09-13/14 with `TypeError: fromisoformat: argument must be str`.
+        # SQLite is untyped: a column declared TEXT holds whatever was written
+        # to it, so a NULL or a stray float arrives here as one. A row that
+        # cannot be dated is not a row to guess a date for; it is reported as
+        # an orphan, which is the same treatment a sell with no buy gets and
+        # for the same reason -- the ledger disagreeing with itself is a
+        # finding, not a row to drop in silence.
+        at = _as_datetime(filled_at)
+        if at is None:
+            log.warning("fill on %s has an unusable filled_at (%r); recorded "
+                        "as an orphan rather than dated by guesswork",
+                        occ, filled_at)
+            orphans.append({
+                "occ_symbol": occ, "order_id": order_id,
+                "quantity": int(qty) if qty is not None else 0,
+                "price": price, "fees": fees,
+                "reason": "unusable filled_at",
+            })
+            continue
         qty = int(qty)
         if qty > 0:
             # One lot per contract, so a two-lot fill is two lots and each is
