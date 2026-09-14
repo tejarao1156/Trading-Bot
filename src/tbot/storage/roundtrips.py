@@ -35,7 +35,7 @@ from dataclasses import dataclass, field
 
 from tbot.broker.base import VENUE_UNKNOWN
 from tbot.market_calendar import ET
-from tbot.storage.db import has_column
+from tbot.storage.db import has_column, write_lock
 
 log = logging.getLogger(__name__)
 
@@ -295,25 +295,43 @@ def load_round_trips(conn: sqlite3.Connection) -> tuple[list[RoundTrip], list[di
     # Asked rather than assumed: this reader is pointed at archived ledgers, and
     # a missing column would be caught below as "could not read the trade
     # ledger" and blank both `/api/trades` and `/api/pnl`.
-    venue_col = "f.venue" if has_column(conn, "fill", "venue") else "NULL AS venue"
-    try:
-        rows = conn.execute(
-            f"""SELECT f.order_id, f.qty, f.price, f.fees, f.filled_at,
-                      {venue_col}, c.occ_symbol
-                 FROM fill f
-                 JOIN option_contract c ON c.contract_id = f.contract_id
-             ORDER BY f.filled_at, f.fill_id"""
-        ).fetchall()
-    except sqlite3.Error as exc:
-        log.warning("could not read the trade ledger: %s", exc)
-        return [], []
-
-    meta = _meta_by_order(conn)
+    # Under the connection lock, and this is not belt-and-braces. `connect`
+    # opens with `check_same_thread=False` so the trading loop and a web request
+    # run on the SAME connection object; WAL lets separate connections overlap,
+    # but one connection's cursor state is shared, and two threads driving it at
+    # once returns torn rows. Measured on the live service at 11:29 on
+    # 2026-09-14: `ValueError: not enough values to unpack (expected 7, got 0)`
+    # -- an EMPTY row out of a seven-column SELECT, straight out of the handler,
+    # 500ing `/api/pnl` and `/api/trades`. `fetchall()` alone did not close it,
+    # because the tearing is inside the statement rather than around it.
+    with write_lock():
+        venue_col = ("f.venue" if has_column(conn, "fill", "venue")
+                     else "NULL AS venue")
+        try:
+            rows = conn.execute(
+                f"""SELECT f.order_id, f.qty, f.price, f.fees, f.filled_at,
+                          {venue_col}, c.occ_symbol
+                     FROM fill f
+                     JOIN option_contract c ON c.contract_id = f.contract_id
+                 ORDER BY f.filled_at, f.fill_id"""
+            ).fetchall()
+        except sqlite3.Error as exc:
+            log.warning("could not read the trade ledger: %s", exc)
+            return [], []
+        meta = _meta_by_order(conn)
     open_lots: dict[str, list[tuple]] = {}
     trips: list[RoundTrip] = []
     orphans: list[dict] = []
 
-    for order_id, qty, price, fees, filled_at, venue, occ in rows:
+    for row in rows:
+        if len(row) != 7:
+            # A shape nobody wrote is a shape nobody can read. Reported, not
+            # unpacked: an exception here reaches the handler and blanks the
+            # panel, which is the failure this guard exists to stop.
+            log.warning("ledger row has %d columns, expected 7; skipped",
+                        len(row))
+            continue
+        order_id, qty, price, fees, filled_at, venue, occ = row
         # One unparseable stamp used to take the whole endpoint down with it.
         # `/api/pnl` and `/api/trades` both read this, so a single bad row
         # returned 500 and blanked two panels -- and it did, three times on

@@ -93,6 +93,7 @@ from tbot.risk.drawdown import (
     float_state as drawdown_state,
 )
 from tbot.risk.order import Leg, OrderIntent, Side
+from tbot.risk.portfolio import affordable_cap
 from tbot.risk.rules import passes_liquidity
 from tbot.storage.config_sync import apply_overlay
 from tbot.storage.config_table import ConfigTable
@@ -1347,42 +1348,6 @@ def decision_levels(config: dict) -> tuple[float, float]:
         live_money=not bool(config.get("dry_run", True)),
         configured=float(config.get("chart_cap", CHART_CAP_WHEN_LIVE)))
     return chart_cap, act_threshold
-
-
-def affordable_cap(config: dict, portfolio: object | None = None,
-                   marks: dict[str, float] | None = None) -> float:
-    """What **this** account can pay for one contract, not what a fresh one could.
-
-    "Rank only what you can buy" is a standing rule here, and it was written
-    after ranking-then-filtering left the engine proposing nothing for a full
-    session while 23 affordable contracts sat in the delta band unexamined. The
-    cap that enforced it was computed from ``config["capital"]`` -- the float as
-    declared, not the float as it stands.
-
-    Those are the same number only on a book that has never traded. R2 sizes off
-    ``AccountState.equity``, which is live float equity, so a drawn-down account
-    ranks contracts it will then reject: at a $500 float down to $434.92 the
-    proposer offered $250 and R2 allowed $217.46. The gap widens with every
-    loss, which is precisely when proposing things that cannot be bought is
-    least affordable.
-
-    Falls back to the declared capital when there is no book yet -- the first
-    cycle of a fresh process, and every test that builds a proposer without one.
-    """
-    frac = float(config["max_position_fraction"])
-    hard = float(config.get("max_cost_per_contract", 1e9))
-    base = float(config["capital"])
-    if portfolio is not None:
-        try:
-            live = float(portfolio.float_equity(marks or None))
-        except Exception:
-            live = base                      # never raises: a cap is not a place to fail
-        else:
-            # A book that has grown past its float is already swept, so this is
-            # the float. A book below it is what we actually have.
-            if live > 0:
-                base = live
-    return min(base * frac, hard)
 
 
 def _make_proposer(config: dict, state: DashboardState,

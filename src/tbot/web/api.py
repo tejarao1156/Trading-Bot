@@ -49,7 +49,7 @@ from tbot.ops import instance_lock
 from tbot.ops.health import SourceRegistry
 from tbot.risk.drawdown import CLEAR_COMMAND, float_state
 from tbot.risk.exits import ExitRules, trading_hours_between
-from tbot.risk.portfolio import Portfolio
+from tbot.risk.portfolio import Portfolio, affordable_cap
 from tbot.risk.rules import passes_liquidity
 from tbot.storage.roundtrips import load_round_trips, order_details, pnl_summary
 from tbot.web.buystate import (
@@ -1009,7 +1009,8 @@ def _trigger_outcomes(state: DashboardState) -> dict[str, tuple[int, float | Non
     return out
 
 
-def _blocker_flow(view: CycleView, config: dict) -> tuple[float | None, str]:
+def _blocker_flow(view: CycleView, config: dict,
+                  portfolio: object | None = None) -> tuple[float | None, str]:
     """The flow factor of the best candidate the decision path would consider.
 
     This was the literal ``0.95`` for as long as the panel existed, on the one
@@ -1034,8 +1035,7 @@ def _blocker_flow(view: CycleView, config: dict) -> tuple[float | None, str]:
     if snap is None:
         return None, "no chain snapshot to measure volume against"
     cfg = {**DEFAULTS, **(config or {})}
-    cap = min(cfg["capital"] * cfg["max_position_fraction"],
-              cfg["max_cost_per_contract"])
+    cap = affordable_cap(cfg, portfolio)
     by_symbol = {q.occ_symbol: q for q in snap.quotes}
     rows = [
         r for r in week_table(snap, market_date(snap.snapshot_ts),
@@ -1113,8 +1113,8 @@ def _buy_context(state, view: CycleView) -> dict:
                       if view.signals_threshold is not None
                       else _threshold_in_force(state)),
         "cap": (view.signals_cap if view.signals_cap is not None
-                else min(cfg.get("capital", 0.0) * cfg.get("max_position_fraction", 1.0),
-                         cfg.get("max_cost_per_contract", 1e9))),
+                else affordable_cap(cfg, getattr(state, "portfolio", None),
+                                    view.marks)),
         "held": held,
         "config": cfg,
         "dry_run": bool(cfg.get("dry_run", True)),
@@ -2573,8 +2573,10 @@ def create_app(state: DashboardState) -> FastAPI:
         asof = market_date(snap.snapshot_ts)
         acc = assess_data(snap)
         cfg = state.config
-        cap = min(cfg.get("capital", 5000) * cfg.get("max_position_fraction", 0.25),
-                  cfg.get("max_cost_per_contract", 150))
+        # Marks come off the view, not off the state: a handler reading a
+        # per-cycle field directly can straddle two cycles, which is the whole
+        # reason CycleView exists.
+        cap = affordable_cap(cfg, getattr(state, "portfolio", None), view.marks)
         rows = [r for r in week_table(snap, asof, max_dte=45, limit=400,
                                       near_spot=0.25) if r.cost <= cap]
         if not rows:
@@ -2726,7 +2728,8 @@ def create_app(state: DashboardState) -> FastAPI:
             regime_factor, regime_why = view.regime.factor("up")
 
         data_factor = accuracy.score if accuracy else 0.0
-        flow_factor, flow_why = _blocker_flow(view, state.config)
+        flow_factor, flow_why = _blocker_flow(
+            view, state.config, getattr(state, "portfolio", None))
         # A flow factor that cannot be measured is carried through the product
         # at the same 0.5 the decision path uses for a contract with no open
         # interest to compare volume against. It is stated in the panel rather
