@@ -1,33 +1,84 @@
-"""Gamma exposure.
+"""Gamma exposure, computed here rather than read off a vendor's row.
 
     GEX_contract = gamma_per_share * open_interest * 100 * spot^2 * 0.01
                    signed +1 for calls, -1 for puts
 
-The result is dollars of dealer hedging flow per 1% move under the convention
-that dealers are short calls and long puts.
+The result is dollars of dealer hedging flow per 1% move.
 
-**That convention is a model, not an observation.** For a single name it can
-invert: heavy covered-call selling or put hedging by customers flips the sign of
-real dealer positioning. Every output of this module is labelled model output,
-and nothing downstream treats it as measured fact (EC, sign-convention ambiguity).
+**Gamma needs no premium.** It is analytic -- ``phi(d1) / (S * sigma * sqrt(T))``
+-- so the only thing a quoted price is needed for is backing out ``sigma``, and
+this repository already fits a surface for that. That matters because the
+vendor's ``gamma`` column is struck at the **vendor's** spot, and multiplying it
+by a different spot puts two prices inside one number, which is the thing
+"never mix sources inside one snapshot" exists to prevent.
+
+Measured at a $5.30 gap between a 365.48 book and a 360.18 live print,
+recomputing each row's gamma from its own implied volatility rather than reading
+the vendor's::
+
+    strike   gamma@book   gamma@live   error
+       345      0.00934      0.01502    +61%
+       360      0.02485      0.02735    +10%
+       365      0.02692      0.02619     -3%
+       380      0.01748      0.01187    -32%
+
+The gamma **peak moves from strike 365 to strike 360**, so the walls and the
+flip land on the wrong strike -- which is the entire product. See
+``tests/test_gex_flow.py::test_vendor_gamma_put_the_peak_on_the_wrong_strike``.
+
+Run live against the Cboe book on 2026-09-14 (4,738 quotes, spot $365.25), the
+two readings of one book::
+
+    vendor gamma column   3,300 rows   net +$204.8M   pooled walls 400 / 350
+    recomputed at spot    3,772 rows   net +$224.5M   pooled walls 370 / 350
+
+The pooled call wall differs **at the book's own spot**, with no gap in play at
+all: 3,622 of those rows price on the vendor's own implied volatility and 150 on
+a fitted one, and the 472 rows the vendor published no usable gamma for turn out
+to carry enough open interest around $370 to move the argmax. Hold that book
+fixed and move only the spot $5.30, and the 2026-09-14 expiry's call wall goes
+370 to 365 while 2026-09-21's put wall goes 365 to 345.
+
+Three things every number here is, and says it is:
+
+* **The sign convention is an assumption.** Calls positive and puts negative
+  assumes dealers are long calls and short puts from customer flow. Nobody can
+  observe real dealer positioning; every GEX product on the market makes this
+  assumption and ours says so rather than implying the map is fact
+  (:data:`DEALER_SIGN_ASSUMPTION`).
+* **Open interest is T-1.** The OCC publishes it once daily pre-open, for the
+  whole market. Today's position building is invisible here
+  (:data:`OPEN_INTEREST_ASSUMPTION`).
+* **A fitted implied volatility is not a vendor implied volatility.** Both are
+  used where they exist, never blended silently: :class:`Coverage` reports how
+  many rows came from each and how many were refused outright.
 """
 
 from __future__ import annotations
 
 import datetime as dt
+import math
 from dataclasses import dataclass
 from enum import StrEnum
 from itertools import pairwise
 
 from tbot.compute.greeks import bs_gamma
-from tbot.compute.timeto import years_to_expiry
+from tbot.compute.repricer import VolSurface, build_surface
+from tbot.compute.timeto import market_date, years_to_expiry
 from tbot.data.chain import ChainSnapshot, OptionQuote
 from tbot.data.rates import current_rate
+from tbot.market_calendar import is_trading_day
 
 __all__ = [
+    "DEALER_SIGN_ASSUMPTION",
     "MIN_DTE_DAYS",
+    "OPEN_INTEREST_ASSUMPTION",
+    "Coverage",
+    "GammaBasis",
     "GammaRegime",
     "GexResult",
+    "IvSource",
+    "PricedRow",
     "RegimeRead",
     "StrikeGex",
     "Walls",
@@ -35,6 +86,7 @@ __all__ = [
     "contract_gex",
     "flip_sensitivity",
     "gamma_profile",
+    "priced_rows",
     "read_gamma_regime",
     "walls_for_expiry",
     "zero_gamma_level",
@@ -46,10 +98,399 @@ __all__ = [
 # a fact about the market — see :func:`flip_sensitivity`.
 MIN_DTE_DAYS = 365.0 / 262.0
 
+DEALER_SIGN_ASSUMPTION = (
+    "calls positive, puts negative, which assumes dealers are long calls and "
+    "short puts from customer flow; real dealer positioning is unobservable by "
+    "anyone, and on a single name heavy covered-call selling or put hedging can "
+    "invert it"
+)
+"""The convention that turns gamma into *dealer* gamma. A model, not a reading.
 
-def contract_gex(q: OptionQuote, spot: float) -> float:
+It travels out on every :class:`GexResult` rather than living only in a
+docstring, because the map is published to a dashboard and a reader of the
+dashboard is not a reader of this module.
+"""
+
+OPEN_INTEREST_ASSUMPTION = (
+    "open interest is T-1: the OCC publishes it once daily pre-open for the "
+    "whole market, so today's position building is invisible in this figure"
+)
+"""Why a GEX map is never a picture of *now*.
+
+Not a defect of this feed or this bot -- it is how the OCC publishes, so every
+GEX product anywhere shares it. Stated because a map that does not say this
+implies a completeness it does not have.
+"""
+
+
+class GammaBasis(StrEnum):
+    """Where the gamma in a result came from."""
+
+    RECOMPUTED = "recomputed"
+    """Black-Scholes at the spot that was passed in, from each row's own IV.
+
+    The only basis that is correct at a spot other than the book's own.
+    """
+
+    VENDOR = "vendor"
+    """The vendor's published gamma, struck at the **vendor's** spot.
+
+    Kept so the recorded Appendix F figures stay reproducible and so the gap
+    between the two can be measured, never as a default. Passing a spot other
+    than ``snap.spot`` with this basis puts two prices in one number, and the
+    result says so in :attr:`GexResult.assumptions`.
+    """
+
+
+class IvSource(StrEnum):
+    """Where the implied volatility behind a recomputed gamma came from."""
+
+    VENDOR = "vendor"
+    """The row's own published implied volatility."""
+
+    FITTED = "fitted"
+    """Interpolated from a surface fitted to this same snapshot.
+
+    A modelled input, never quoted as a recorded one. It exists because the
+    vendor publishes a usable gamma on only part of the book: on the
+    2026-09-03 Cboe capture, 3,288 of 4,720 rows (69.7%), against 3,806 rows
+    that carry open interest and therefore carry exposure. Filling the gap from
+    the surface prices all 3,806 -- 3,503 on the vendor's own volatility and
+    303 on a fitted one.
+    """
+
+
+def _previous_session(day: dt.date) -> dt.date | None:
+    """The trading day before ``day``, from the exchange calendar.
+
+    Never a hard-coded list: July 3 2026 is a full closure, not the half day a
+    casual reading assumes. ``None`` when the calendar cannot answer, which is
+    reported as unknown rather than filled with ``day - 1``.
+    """
+    probe = day - dt.timedelta(days=1)
+    try:
+        for _ in range(10):
+            if is_trading_day(probe):
+                return probe
+            probe -= dt.timedelta(days=1)
+    except Exception:                      # a calendar failure is not a date
+        return None
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class PricedRow:
+    """One contract with everything needed to compute its exposure, and where it came from."""
+
+    quote: OptionQuote
+    gamma: float
+    iv: float
+    iv_source: IvSource
+    t: float | None
+    """Years to expiry this gamma was computed at. ``None`` on the vendor basis,
+    which is a number with no stated tenor at all."""
+    rate: float | None
+    """The rate it was discounted at, or ``None`` on the vendor basis."""
+
+
+@dataclass(frozen=True, slots=True)
+class Coverage:
+    """How much of a book a gamma reading actually covers, and on what.
+
+    Every count here was a number the old result could not answer. ``coverage``
+    was ``used / seen`` and nothing said whether a row was dropped because it
+    has no open interest (contributes nothing, correctly), because the vendor
+    published no volatility (excluded, and the total is then a floor), or
+    because the vendor published no open interest at all (unknown, which is not
+    zero).
+    """
+
+    quotes: int
+    """Rows in the snapshot."""
+
+    positionable: int
+    """Rows carrying a published open interest above zero -- the exposure that exists."""
+
+    priced: int
+    """Rows an exposure was computed for."""
+
+    vendor_iv: int
+    """Priced from the row's own published implied volatility."""
+
+    fitted_iv: int
+    """Priced from a volatility interpolated off this snapshot's own surface."""
+
+    no_iv: int
+    """Carried open interest but could not be priced.
+
+    Almost always no usable volatility from either source; also a non-positive
+    spot or strike, which is malformed rather than merely missing.
+
+    Excluded, never defaulted: a zero implied volatility divides by zero in the
+    gamma formula (EC-29), and substituting one would be inventing the number
+    the row is missing. Where this is above zero the totals are a **floor**.
+    """
+
+    oi_unpublished: int
+    """Rows whose open interest the source did not publish.
+
+    Measured on the live Nasdaq chain of 2026-09-09, 28.9% of rows with a usable
+    two-sided quote carry ``--`` for open interest. Their exposure is unknown,
+    not zero, so they are excluded and counted rather than priced at zero.
+    """
+
+    oi_zero: int
+    """Rows the source published a genuine zero open interest for. No exposure exists."""
+
+    @property
+    def fraction_of_quotes(self) -> float:
+        """Priced rows over every row in the book, the historic ``coverage``."""
+        return self.priced / self.quotes if self.quotes else 0.0
+
+    @property
+    def fraction_of_positionable(self) -> float:
+        """Priced rows over the rows that can carry exposure at all.
+
+        The honest denominator. A row with no open interest contributes exactly
+        zero and is not a gap in the map.
+        """
+        return self.priced / self.positionable if self.positionable else 0.0
+
+    @property
+    def complete(self) -> bool:
+        """Whether every row that can carry exposure was priced."""
+        return self.no_iv == 0 and self.oi_unpublished == 0
+
+    def describe(self) -> str:
+        parts = [
+            f"{self.priced} of {self.positionable} rows with open interest priced "
+            f"({self.fraction_of_positionable:.1%}; {self.fraction_of_quotes:.1%} of "
+            f"the {self.quotes}-row book)",
+            f"{self.vendor_iv} on vendor IV, {self.fitted_iv} on a fitted IV",
+        ]
+        if self.no_iv:
+            parts.append(f"{self.no_iv} excluded with no usable IV, so the total is a floor")
+        if self.oi_unpublished:
+            parts.append(f"{self.oi_unpublished} excluded with unpublished open interest")
+        return "; ".join(parts)
+
+
+def contract_gex(
+    q: OptionQuote,
+    spot: float,
+    *,
+    t: float | None = None,
+    now: dt.datetime | None = None,
+    iv: float | None = None,
+    r: float | None = None,
+    min_dte_days: float = MIN_DTE_DAYS,
+) -> float | None:
+    """Dollars of dealer hedging flow per 1% move, for one contract at ``spot``.
+
+    **Gamma is recomputed at ``spot``** whenever the tenor can be resolved --
+    from ``t`` directly, or from ``now`` and the contract's expiry. That is the
+    whole point: the vendor's ``gamma`` column is struck at the vendor's own
+    spot, so ``vendor_gamma * live_spot^2`` is two prices in one number. At a
+    $5.30 gap the per-strike error runs -32% to +61% and the gamma peak moves a
+    whole strike (see the module docstring).
+
+    Returns ``None`` when the row cannot be priced: a zero or absent implied
+    volatility divides by zero in ``phi(d1) / (S * sigma * sqrt(T))`` (EC-29),
+    and there is no conservative substitute for a missing volatility. ``None``,
+    never ``0.0`` -- a zero here is indistinguishable from a contract with no
+    exposure, and this one has unknown exposure.
+
+    With neither ``t`` nor ``now`` the vendor's own gamma is used, because
+    nothing else can be: ``OptionQuote`` carries no clock. **That reading is
+    only valid at the book's own spot.** It stays for the two call sites in
+    ``compute/contracts.py``, both of which pass ``snap.spot``, and the fix
+    there is one argument -- ``now=snap.snapshot_ts`` -- not a different
+    function.
+
+    ``r`` of ``None`` prices at the measured Treasury curve for this contract's
+    tenor, or at the documented default when no curve is loaded. The rate barely
+    moves gamma -- 19 basis points is worth 4.7 cents on the flip against the
+    dollar the ``min_dte_days`` floor is worth -- but it is read from one place
+    rather than typed as a literal that cannot correct itself.
+    """
+    if t is None and now is not None:
+        t = max(years_to_expiry(now, q.expiry), min_dte_days / 365.0)
+    if t is None:
+        if q.gamma <= 0:
+            return None
+        return _dollars(q, spot, q.gamma)
+    sigma = q.iv if iv is None else iv
+    if not sigma or sigma <= 0 or spot <= 0 or q.strike <= 0:
+        return None
+    rate = current_rate(t, now=now) if r is None else r
+    return _dollars(q, spot, bs_gamma(spot, q.strike, t, sigma, rate))
+
+
+def _dollars(q: OptionQuote, spot: float, gamma: float) -> float:
+    """The formula itself, written once.
+
+    ``+1`` for calls and ``-1`` for puts is :data:`DEALER_SIGN_ASSUMPTION`, not
+    arithmetic.
+    """
     sign = 1.0 if q.right == "C" else -1.0
-    return sign * q.gamma * q.open_interest * 100.0 * spot * spot * 0.01
+    return sign * gamma * q.open_interest * 100.0 * spot * spot * 0.01
+
+
+def priced_rows(
+    snap: ChainSnapshot,
+    spot: float,
+    *,
+    quotes: list[OptionQuote] | None = None,
+    now: dt.datetime | None = None,
+    r: float | None = None,
+    min_dte_days: float = MIN_DTE_DAYS,
+    surface: VolSurface | None = None,
+    fill_missing_iv: bool = True,
+    basis: GammaBasis = GammaBasis.RECOMPUTED,
+) -> tuple[list[PricedRow], Coverage]:
+    """Every row that can carry exposure, priced at ``spot``, with its provenance.
+
+    One row population for the exposure total, the walls and the flip. They used
+    to be three: ``compute_gex`` read the vendor's gamma column, ``gamma_profile``
+    recomputed from ``usable_for_gex()`` **and** ``iv > 0``, and
+    ``walls_for_expiry`` read the vendor column again. ``RegimeRead.agrees``
+    then compared two of them and reported a disagreement that was partly an
+    artefact of the populations differing.
+
+    The implied volatility is the row's own where the vendor published one, and
+    otherwise -- with ``fill_missing_iv`` -- one interpolated from a surface
+    fitted to **this same snapshot**, never another source. Which was used is
+    recorded per row and counted in the :class:`Coverage`; the two are never
+    silently blended.
+
+    The lookup is at ``log(strike / snap.spot)``, the moneyness the smile was
+    *observed* at, rather than at the live spot the way :func:`repricer.reprice`
+    does. The two answer different questions: ``reprice`` asks what a contract
+    is worth now and slides the whole smile with spot, while this asks what the
+    volatility of *that strike in this book* was, to fill a hole in the book it
+    was fitted to. Keeping the fitted rows on the same convention as the vendor
+    rows is what makes them comparable at all.
+
+    ``surface`` is built on demand and only when a row actually needs it, so a
+    book the vendor covers completely never pays for the fit. A caller looping
+    over expiries should build one surface and pass it: it costs 3.7 ms on the
+    4,720-row capture and ``walls_for_expiry`` would otherwise refit it per
+    expiry, 21 times on this book.
+    """
+    at = snap.snapshot_ts if now is None else now
+    rows = snap.quotes if quotes is None else quotes
+
+    oi_unpublished = sum(1 for q in rows if not q.open_interest_known)
+    oi_zero = sum(1 for q in rows if q.open_interest_known and q.open_interest <= 0)
+    live = [q for q in rows if q.open_interest_known and q.open_interest > 0]
+
+    if basis is GammaBasis.VENDOR:
+        out = [
+            PricedRow(q, q.gamma, q.iv, IvSource.VENDOR, None, None)
+            for q in live if q.gamma > 0
+        ]
+        return out, Coverage(
+            quotes=len(rows), positionable=len(live), priced=len(out),
+            vendor_iv=len(out), fitted_iv=0, no_iv=len(live) - len(out),
+            oi_unpublished=oi_unpublished, oi_zero=oi_zero,
+        )
+
+    # The tenor and the rate depend on the expiry alone, never on the strike or
+    # the side, so they are resolved once per expiry rather than once per row:
+    # 22 resolutions against 3,806 rows on this book.
+    floor_years = min_dte_days / 365.0
+    by_expiry: dict[dt.date, tuple[float, float]] = {}
+    for q in live:
+        if q.expiry in by_expiry:
+            continue
+        t = max(years_to_expiry(at, q.expiry), floor_years)
+        if r is not None:
+            rate = r
+        elif q.expiry in snap.solved_rates:
+            # The rate this book's own volatilities were solved at. Solving at
+            # one rate and pricing at another is worth a median $1.50 a
+            # contract; solving and pricing at the same one is worth $0.0001.
+            rate = snap.solved_rates[q.expiry]
+        else:
+            rate = current_rate(t, now=at)
+        by_expiry[q.expiry] = (t, rate)
+
+    # A non-positive spot cannot price anything and cannot even form a
+    # moneyness, so the fill is off rather than raising out of a cycle.
+    can_fill = fill_missing_iv and snap.spot > 0
+    fitted: VolSurface | None = surface
+    out: list[PricedRow] = []
+    vendor_iv = fitted_iv = no_iv = 0
+    for q in live:
+        if spot <= 0 or q.strike <= 0:
+            no_iv += 1                     # unpriceable, and not priced at zero
+            continue
+        t, rate = by_expiry[q.expiry]
+        if q.iv > 0:
+            iv, source = q.iv, IvSource.VENDOR
+        elif not can_fill:
+            no_iv += 1
+            continue
+        else:
+            if fitted is None:
+                fitted = build_surface(snap, market_date(snap.snapshot_ts))
+            found = fitted.iv_for(q.expiry, math.log(q.strike / snap.spot), q.right)
+            if not found or found <= 0:
+                no_iv += 1                 # EC-29: excluded, never defaulted
+                continue
+            iv, source = found, IvSource.FITTED
+        out.append(PricedRow(q, bs_gamma(spot, q.strike, t, iv, rate), iv, source, t, rate))
+        if source is IvSource.VENDOR:
+            vendor_iv += 1
+        else:
+            fitted_iv += 1
+
+    return out, Coverage(
+        quotes=len(rows), positionable=len(live), priced=len(out),
+        vendor_iv=vendor_iv, fitted_iv=fitted_iv, no_iv=no_iv,
+        oi_unpublished=oi_unpublished, oi_zero=oi_zero,
+    )
+
+
+def _assumptions(
+    *,
+    basis: GammaBasis,
+    spot: float,
+    book_spot: float | None,
+    min_dte_days: float,
+    oi_asof: dt.date | None,
+    detail: Coverage | None,
+) -> tuple[str, ...]:
+    """The modelling choices behind one reading, in words.
+
+    Written once and shared by :class:`GexResult` and :class:`Walls`, because a
+    second copy is how a stated assumption and the number it describes drift
+    apart.
+    """
+    out = [DEALER_SIGN_ASSUMPTION]
+    oi = OPEN_INTEREST_ASSUMPTION
+    if oi_asof is not None:
+        oi += f" (these positions are as of the {oi_asof} close)"
+    out.append(oi)
+    if basis is GammaBasis.RECOMPUTED:
+        out.append(
+            f"gamma recomputed at ${spot:.2f} with Black-Scholes from each row's "
+            f"implied volatility, floored at {min_dte_days:.2f} days to expiry "
+            f"because near-expiry gamma diverges"
+        )
+    else:
+        out.append(
+            "gamma is the vendor's own, struck at the vendor's spot rather than "
+            "recomputed"
+        )
+        if book_spot is not None and abs(spot - book_spot) > 1e-9:
+            out.append(
+                f"WARNING: two spots in one number -- vendor gamma struck at "
+                f"${book_spot:.2f} is being scaled by ${spot:.2f}"
+            )
+    if detail is not None:
+        out.append(detail.describe())
+    return tuple(out)
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +517,29 @@ class GexResult:
     contracts_used: int
     contracts_seen: int
 
+    basis: GammaBasis = GammaBasis.RECOMPUTED
+    """Whether the gamma was recomputed at :attr:`spot` or read off the vendor."""
+
+    detail: Coverage | None = None
+    """What was covered, on what volatility, and what was refused."""
+
+    book_spot: float | None = None
+    """The spot the snapshot itself carries, which :attr:`spot` may differ from."""
+
+    priced_at: dt.datetime | None = None
+    """The instant time to expiry was measured to. The snapshot's own, by default."""
+
+    oi_asof: dt.date | None = None
+    """The session whose close this open interest describes, per the T-1 assumption.
+
+    ``None`` when the exchange calendar could not say. Stated rather than
+    computed as ``today - 1``, which would be wrong every Monday and every
+    holiday.
+    """
+
+    min_dte_days: float = MIN_DTE_DAYS
+    """The near-expiry floor these gammas were computed under."""
+
     @property
     def call_wall(self) -> float | None:
         """Strike with the largest positive call gamma concentration."""
@@ -94,18 +558,92 @@ class GexResult:
     def coverage(self) -> float:
         return self.contracts_used / self.contracts_seen if self.contracts_seen else 0.0
 
+    @property
+    def vendor_iv_contracts(self) -> int:
+        return self.detail.vendor_iv if self.detail else 0
 
-def compute_gex(snap: ChainSnapshot, spot: float | None = None) -> GexResult:
-    """Aggregate gamma exposure from a snapshot's vendor greeks."""
-    spot = snap.spot if spot is None else spot
-    rows = snap.usable_for_gex()
+    @property
+    def fitted_iv_contracts(self) -> int:
+        return self.detail.fitted_iv if self.detail else 0
+
+    @property
+    def is_floor(self) -> bool:
+        """Whether rows with real exposure had to be left out.
+
+        When true the totals understate the book by an unknown amount, and a
+        reader must not treat them as the whole of it.
+        """
+        return bool(self.detail and not self.detail.complete)
+
+    @property
+    def assumptions(self) -> tuple[str, ...]:
+        """Every modelling choice inside these numbers, in words.
+
+        Published with the result rather than kept in this module's docstring:
+        the map reaches a dashboard, and a reader of the dashboard is not a
+        reader of this file. A GEX map that does not carry these reads as a
+        measurement of dealer positioning, which nobody can make.
+        """
+        return _assumptions(
+            basis=self.basis, spot=self.spot, book_spot=self.book_spot,
+            min_dte_days=self.min_dte_days, oi_asof=self.oi_asof, detail=self.detail,
+        )
+
+    def describe(self) -> str:
+        floor = " (a floor)" if self.is_floor else ""
+        return (f"net gamma exposure ${self.total / 1e6:+,.0f}M{floor} at "
+                f"${self.spot:.2f}, {self.basis} gamma. " + " | ".join(self.assumptions))
+
+
+def compute_gex(
+    snap: ChainSnapshot,
+    spot: float | None = None,
+    *,
+    now: dt.datetime | None = None,
+    r: float | None = None,
+    min_dte_days: float = MIN_DTE_DAYS,
+    surface: VolSurface | None = None,
+    fill_missing_iv: bool = True,
+    basis: GammaBasis = GammaBasis.RECOMPUTED,
+) -> GexResult:
+    """Aggregate gamma exposure at ``spot``, recomputing every gamma there.
+
+    ``spot`` of ``None`` is the snapshot's own. Anything else is a **live**
+    price, and the whole reason this function no longer reads the vendor's
+    gamma column: that column is struck at the vendor's spot, so scaling it by
+    a live one mixes two prices. Measured on the 2026-09-03 Cboe capture at its
+    own spot, where the defect is not in play and only the model differs, the
+    recomputed net is $734.6M against the vendor's $724.4M -- 1.4%. At a $5.30
+    spot gap the per-strike error runs -32% to +61% and moves the peak a strike.
+
+    ``fill_missing_iv`` prices the rows the vendor publishes no usable gamma or
+    volatility for, from this snapshot's own fitted surface. On the same
+    capture that takes the reading from 3,288 rows to 3,806 -- every row in the
+    book that carries open interest -- of which 3,503 are on the vendor's own
+    volatility and 303 on a fitted one. Which is which travels out on
+    :attr:`GexResult.detail`; the two are never blended silently.
+
+    ``basis=GammaBasis.VENDOR`` reproduces the pre-fix reading, and exists to
+    keep the recorded Appendix F figures reproducible and to measure the gap.
+    It is never the default.
+
+    ``now`` defaults to the snapshot's own observation instant, so time to
+    expiry is continuous to the 16:00 Eastern expiration moment rather than a
+    whole number of days.
+    """
+    s = snap.spot if spot is None else spot
+    rows, detail = priced_rows(
+        snap, s, now=now, r=r, min_dte_days=min_dte_days, surface=surface,
+        fill_missing_iv=fill_missing_iv, basis=basis,
+    )
 
     by_strike: dict[float, list[float]] = {}
     by_expiry: dict[object, float] = {}
     call_total = put_total = call_oi = put_oi = 0.0
 
-    for q in rows:
-        g = contract_gex(q, spot)
+    for row in rows:
+        q = row.quote
+        g = _dollars(q, s, row.gamma)
         cp = by_strike.setdefault(q.strike, [0.0, 0.0])
         if q.right == "C":
             cp[0] += g
@@ -118,8 +656,9 @@ def compute_gex(snap: ChainSnapshot, spot: float | None = None) -> GexResult:
         by_expiry[q.expiry] = by_expiry.get(q.expiry, 0.0) + g
 
     strikes = [StrikeGex(k, v[0], v[1]) for k, v in sorted(by_strike.items())]
+    at = snap.snapshot_ts if now is None else now
     return GexResult(
-        spot=spot,
+        spot=s,
         total=call_total + put_total,
         call_total=call_total,
         put_total=put_total,
@@ -129,6 +668,12 @@ def compute_gex(snap: ChainSnapshot, spot: float | None = None) -> GexResult:
         by_expiry=by_expiry,
         contracts_used=len(rows),
         contracts_seen=len(snap.quotes),
+        basis=basis,
+        detail=detail,
+        book_spot=snap.spot,
+        priced_at=at,
+        oi_asof=_previous_session(market_date(at)),
+        min_dte_days=min_dte_days,
     )
 
 
@@ -141,12 +686,22 @@ def gamma_profile(
     r: float | None = None,
     min_dte_days: float = MIN_DTE_DAYS,
     now: dt.datetime | None = None,
+    surface: VolSurface | None = None,
+    fill_missing_iv: bool = True,
 ) -> list[tuple[float, float]]:
     """Net gamma exposure recomputed across a range of hypothetical spot levels.
 
     Gamma is recomputed with Black-Scholes at each level rather than reusing the
     vendor value, because vendor gamma is only valid at the current spot. Rows
-    without a usable implied volatility are skipped (EC-29).
+    without a usable implied volatility are skipped (EC-29) unless
+    ``fill_missing_iv`` can interpolate one from this snapshot's own surface.
+
+    ``fill_missing_iv`` takes this book from 3,158 rows to 3,806 -- every row
+    carrying open interest -- and moves the flip 24 cents, from $343.5372 to
+    $343.2969 on the 2026-09-03 capture under the default floor. It defaults on
+    so that this profile and :func:`compute_gex` read the *same* book: they did
+    not, and ``RegimeRead.agrees`` was comparing two populations as well as two
+    methods. Pass ``False`` to reproduce the recorded figure.
 
     ``r`` of ``None`` discounts at the rate the snapshot's own volatilities
     were solved at where the source recorded one, and otherwise at the measured
@@ -163,8 +718,8 @@ def gamma_profile(
 
     ``min_dte_days`` floors time to expiry. This is a **modelling choice with a
     visible effect**: on the 2026-09-03 TSLA book, a 0.5-day floor puts the flip
-    at $344.54 and a 1.39-day floor (one business day, the research default) puts
-    it at $343.54. Near-expiry contracts carry enormous gamma, so the floor
+    at $344.29 and a 1.39-day floor (one business day, the research default) puts
+    it at $343.30. Near-expiry contracts carry enormous gamma, so the floor
     decides how much of tomorrow's expiry is allowed to dominate. Use
     :func:`flip_sensitivity` to report the range rather than a false-precision
     single number.
@@ -185,17 +740,24 @@ def gamma_profile(
     :func:`read_gamma_regime` -- the read the trading loop actually consumes --
     supplies the snapshot's own observation instant.
     """
-    rows = [q for q in snap.usable_for_gex() if q.iv > 0]
     spot = snap.spot
+    # One population and one provenance rule, shared with `compute_gex`. The
+    # gamma it returns is discarded: the whole point of a profile is that gamma
+    # is recomputed at each hypothetical level, inside the loop below.
+    rows, _ = priced_rows(
+        snap, spot, now=now if now is not None else snap.snapshot_ts, r=r,
+        min_dte_days=min_dte_days, surface=surface, fill_missing_iv=fill_missing_iv,
+    )
     # Time to expiry does not depend on the hypothetical spot, so it is solved
     # once per contract rather than once per contract per grid point: 25 points
-    # over ~3,300 usable rows, times four floors in `flip_sensitivity`. The
+    # over ~3,800 usable rows, times four floors in `flip_sensitivity`. The
     # rate is resolved on the same pass and for the same reason -- it depends
     # on the contract's tenor, never on the hypothetical spot.
     floor_years = min_dte_days / 365.0
     by_expiry: dict[dt.date, tuple[float, float]] = {}
-    priced: list[tuple[OptionQuote, float, float]] = []
-    for q in rows:
+    priced: list[tuple[OptionQuote, float, float, float]] = []
+    for row in rows:
+        q = row.quote
         if q.expiry not in by_expiry:
             t = (max(years_to_expiry(now, q.expiry), floor_years)
                  if now is not None
@@ -208,14 +770,15 @@ def gamma_profile(
                 rate = current_rate(t, now=now)
             by_expiry[q.expiry] = (t, rate)
         t, rr = by_expiry[q.expiry]
-        priced.append((q, t, rr))
+        priced.append((q, t, rr, row.iv))
+
     out: list[tuple[float, float]] = []
     for i in range(points):
         frac = -span + (2 * span) * i / (points - 1)
         s = spot * (1.0 + frac)
         total = 0.0
-        for q, t, rr in priced:
-            g = bs_gamma(s, q.strike, t, q.iv, rr)
+        for q, t, rr, iv in priced:
+            g = bs_gamma(s, q.strike, t, iv, rr)
             sign = 1.0 if q.right == "C" else -1.0
             total += sign * g * q.open_interest * 100.0 * s * s * 0.01
         out.append((s, total))
@@ -250,7 +813,13 @@ def flip_sensitivity(
     uncertainty instead of a number with false precision. ``kwargs`` reach
     :func:`gamma_profile` unchanged, ``now`` among them, so the whole band is
     priced on one clock.
+
+    The surface is fitted once and shared across the floors. It does not depend
+    on the floor, and refitting it four times cost 3.7 ms each on the
+    4,720-row capture for four identical answers.
     """
+    if kwargs.get("surface") is None and kwargs.get("fill_missing_iv", True):
+        kwargs["surface"] = build_surface(snap, market_date(snap.snapshot_ts))
     return {
         floor: zero_gamma_level(gamma_profile(snap, asof, min_dte_days=floor, **kwargs))
         for floor in floors
@@ -281,6 +850,10 @@ class RegimeRead:
     whether the stock goes up. It says whether dealer hedging is likely to damp
     moves or extend them, which bears on whether buying premium makes sense and
     on how wide a target is realistic — never on which way to bet.
+
+    And it is a reading under an assumption nobody can verify: that dealers are
+    long calls and short puts. :attr:`assumptions` carries that out with the
+    number rather than leaving it in a module docstring.
     """
 
     regime: GammaRegime
@@ -290,6 +863,12 @@ class RegimeRead:
     flip_high: float | None
     net_gex: float
     coverage: float
+
+    assumptions: tuple[str, ...] = ()
+    """The modelling choices behind the number, from :attr:`GexResult.assumptions`."""
+
+    is_floor: bool = False
+    """Whether rows with real exposure could not be priced, making ``net_gex`` a floor."""
 
     @property
     def distance(self) -> float | None:
@@ -311,10 +890,15 @@ class RegimeRead:
 
         There are two, and they can disagree. The **flip level** comes from
         recomputing the gamma profile across spot levels with a minimum
-        days-to-expiry floor; the **net GEX sign** is the raw sum of vendor
-        gamma at the current spot. Measured 2026-09-04: spot sat 0.7% above the
-        flip, implying positive gamma, while net GEX was -$101.8M, implying
-        negative. Both are defensible and they cannot both be right.
+        days-to-expiry floor; the **net GEX sign** is the sum of the same
+        recomputed gammas at the current spot. Measured 2026-09-04: spot sat
+        0.7% above the flip, implying positive gamma, while net GEX was
+        -$101.8M, implying negative. Both are defensible and they cannot both
+        be right.
+
+        They are now at least computed from the same rows on the same
+        volatilities -- before this they were not, and part of any disagreement
+        was the two populations differing rather than the two methods.
 
         The repository rule is that a source contradicting itself has the
         contradiction recorded rather than resolved by preference, so this is
@@ -365,6 +949,11 @@ def read_gamma_regime(
     much. When the resulting range straddles spot the regime is genuinely
     undetermined and ``UNKNOWN`` is returned.
 
+    ``spot`` is the price the exposure is struck at. Passing a **live** one is
+    now correct rather than corrupting: every gamma is recomputed there. It used
+    to scale the vendor's gamma, struck at the vendor's spot, by whatever was
+    handed in.
+
     This is the canonical flip: one level, one band, priced at the instant the
     quotes were observed rather than at a whole-day granularity. ``web/api.py``
     and ``storage/history.py`` each still run their own ``zero_gamma_level``
@@ -372,14 +961,20 @@ def read_gamma_regime(
     numbers exist for one book; both should read this instead.
     """
     s = spot if spot is not None else snap.spot
-    g = compute_gex(snap, s)
+    # One surface, fitted once from this snapshot, shared by the exposure total
+    # and by all four floors of the sensitivity band. Five fits of the same
+    # 4,057 points would be five identical answers at 3.7 ms each.
+    surface = build_surface(snap, market_date(snap.snapshot_ts))
+    g = compute_gex(snap, s, surface=surface)
     # The snapshot's own timestamp, not the wall clock: the profile has to be
     # priced at the instant the quotes were observed, or a delayed feed is
     # decayed by however long it took to arrive.
-    levels = [v for v in flip_sensitivity(snap, asof, now=snap.snapshot_ts).values()
+    levels = [v for v in flip_sensitivity(snap, asof, now=snap.snapshot_ts,
+                                          surface=surface).values()
               if v is not None]
     if not levels:
-        return RegimeRead(GammaRegime.UNKNOWN, s, None, None, None, g.total, g.coverage)
+        return RegimeRead(GammaRegime.UNKNOWN, s, None, None, None, g.total, g.coverage,
+                          assumptions=g.assumptions, is_floor=g.is_floor)
     lo, hi = min(levels), max(levels)
     mid = sorted(levels)[len(levels) // 2]
     if lo <= s <= hi:
@@ -388,7 +983,8 @@ def read_gamma_regime(
         regime = GammaRegime.POSITIVE
     else:
         regime = GammaRegime.NEGATIVE
-    return RegimeRead(regime, s, mid, lo, hi, g.total, g.coverage)
+    return RegimeRead(regime, s, mid, lo, hi, g.total, g.coverage,
+                      assumptions=g.assumptions, is_floor=g.is_floor)
 
 
 # ------------------------------------------------------------------- walls
@@ -401,6 +997,11 @@ class Walls:
     says nothing at all, while the individual expiries gave call walls of $360
     (0 days), $400 (5 days) and $370 (7 days). A trade expiring this week does
     not care where January's gamma sits.
+
+    The walls are the part of this module the vendor-gamma defect hit hardest:
+    a wall is an argmax over strikes, so it does not care about a scale error,
+    only about the *shape*, and recomputing at a spot $5.30 from the book's own
+    moves the peak a whole strike.
     """
 
     expiry: dt.date
@@ -408,6 +1009,9 @@ class Walls:
     call_wall: float | None
     put_wall: float | None
     net: float
+
+    assumptions: tuple[str, ...] = ()
+    """The modelling choices behind these walls."""
 
     @property
     def upside_room(self) -> float | None:
@@ -424,24 +1028,45 @@ class Walls:
 
 
 def walls_for_expiry(
-    snap: ChainSnapshot, expiry: dt.date, *, spot: float | None = None,
+    snap: ChainSnapshot,
+    expiry: dt.date,
+    *,
+    spot: float | None = None,
+    now: dt.datetime | None = None,
+    r: float | None = None,
+    min_dte_days: float = MIN_DTE_DAYS,
+    surface: VolSurface | None = None,
+    fill_missing_iv: bool = True,
+    basis: GammaBasis = GammaBasis.RECOMPUTED,
 ) -> Walls:
-    """Call and put walls for a single expiry."""
-    s = spot if spot is not None else snap.spot
+    """Call and put walls for a single expiry, recomputed at ``spot``.
+
+    A caller walking every expiry should fit one surface and pass it; otherwise
+    each call may fit its own.
+    """
+    s = snap.spot if spot is None else spot
+    at = snap.snapshot_ts if now is None else now
+    rows, detail = priced_rows(
+        snap, s, quotes=[q for q in snap.quotes if q.expiry == expiry],
+        now=now, r=r, min_dte_days=min_dte_days, surface=surface,
+        fill_missing_iv=fill_missing_iv, basis=basis,
+    )
     calls: dict[float, float] = {}
     puts: dict[float, float] = {}
     net = 0.0
-    for q in snap.usable_for_gex():
-        if q.expiry != expiry:
-            continue
-        v = contract_gex(q, s)
+    for row in rows:
+        q = row.quote
+        v = _dollars(q, s, row.gamma)
         net += v
-        (calls if q.right == "C" else puts)[q.strike] = (
-            (calls if q.right == "C" else puts).get(q.strike, 0.0) + v
-        )
+        side = calls if q.right == "C" else puts
+        side[q.strike] = side.get(q.strike, 0.0) + v
     return Walls(
         expiry=expiry, spot=s,
         call_wall=max(calls, key=lambda k: calls[k]) if calls else None,
         put_wall=min(puts, key=lambda k: puts[k]) if puts else None,
         net=net,
+        assumptions=_assumptions(
+            basis=basis, spot=s, book_spot=snap.spot, min_dte_days=min_dte_days,
+            oi_asof=_previous_session(market_date(at)), detail=detail,
+        ),
     )

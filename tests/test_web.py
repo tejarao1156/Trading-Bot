@@ -132,7 +132,9 @@ def test_positions_show_an_unpriced_mark_as_null(client, state):
 def test_market_reproduces_the_recorded_figures(client):
     body = client.get("/api/market").json()
     assert body["available"] is True
-    assert body["gex"]["net"] / 1e6 == pytest.approx(724.4, abs=0.1)
+    # $734.6M, our own gamma recomputed at the spot, not the vendor's $724.4M
+    # column scaled by it. See `test_gex_flow.py`, which asserts both.
+    assert body["gex"]["net"] / 1e6 == pytest.approx(734.6, abs=0.1)
     assert body["gex"]["call_wall"] == 400.0
     assert body["gex"]["put_wall"] == 350.0
 

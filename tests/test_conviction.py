@@ -670,8 +670,11 @@ def test_rank_contracts_carries_the_gamma_read_down_to_every_contract():
 def test_the_live_book_is_in_a_certain_positive_gamma_regime(snapshot):
     """Not a hypothetical: both books measured are the case that now bites.
 
-    The 2026-09-03 fixture: spot $372.81, flip $343.78 [$342.08-$343.78], net
-    GEX +$724.4M -- 7.8% above the flip with both measures agreeing. The live
+    The 2026-09-03 fixture: spot $372.81, flip $343.53 [$341.88-$343.53], net
+    GEX +$734.6M -- 7.9% above the flip with both measures agreeing. (Those
+    three figures were $343.78, $342.08-$343.78 and +$724.4M until gamma was
+    recomputed at the spot rather than read off the vendor's column; the reading
+    they produce is the same one.) The live
     bot on 2026-09-09: spot $368.23, flip $350.62, net GEX +$411.1M. On a book
     like either of these the factor is charged rather than skipped, which is
     why the wiring is worth having at all.
