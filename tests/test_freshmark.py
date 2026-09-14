@@ -7,6 +7,7 @@ the difference is enforced.
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 
 import pytest
@@ -48,12 +49,21 @@ def test_the_mark_moves_by_delta_times_the_underlyings_move():
     84.1% of in-band observations, taking the median error from $30.00 to
     $8.11. A 301-step binomial re-solve scores $10.96 -- worse -- and costs
     7.61ms per contract against this one's 0.49ms for the whole book.
+
+    The first-order term is still the whole of the correction where the
+    correction was measured. At the median $0.64 fifteen-minute gap the
+    convexity term beside it is $0.20 a contract on this fixture's 0.01 gamma
+    and $0.43 on the 0.021 of the contract in `freshmark`'s own docstring --
+    which is why the tolerance below is a nickel and not a hundredth. See
+    `test_the_mark_carries_the_convexity_the_first_order_slide_omitted` for the
+    term, and `MAX_MOVE` for where the first order stops being enough.
     """
     marks = _shift([_q(delta=0.45)])
     m = marks["TSLA260918C00380000"]
     assert m.basis == "shifted"
-    assert m.value == pytest.approx(3.45 + 0.45 * 3.00)
-    assert m.shift == pytest.approx(1.35)
+    assert m.slide == pytest.approx(0.45 * 3.00)
+    assert m.value == pytest.approx(3.45 + 0.45 * 3.00, abs=0.05)
+    assert m.shift == pytest.approx(1.35, abs=0.05)
 
 
 def test_a_shifted_mark_says_it_is_modelled_and_how_old_it_really_is():
@@ -107,8 +117,9 @@ def test_a_put_is_shifted_on_the_magnitude_of_its_delta():
         vega=0.2)
     m = _shift([p], book_spot=371.00, live_spot=368.00)["TSLA260918P00360000"]
     assert m.basis == "shifted"
-    # the stock fell $3, so a -0.45 delta put gains $1.35
-    assert m.value == pytest.approx(2.05 + 1.35)
+    # the stock fell $3, so a -0.45 delta put gains $1.35 to first order
+    assert m.slide == pytest.approx(1.35)
+    assert m.value == pytest.approx(2.05 + 1.35, abs=0.05)
 
 
 def test_nothing_is_shifted_when_the_spot_sources_disagree():
@@ -670,3 +681,454 @@ def test_the_delayed_underlying_flag_has_a_reader_in_the_trading_loop():
     src = inspect.getsource(build)
     assert "snap.correction_spot" in src
     assert "liveness_ts" in src
+
+
+# ================================================================= ageing
+# The correction slides a mark to a new spot. It does not age the option, and
+# for a long time nothing stopped it being applied to a gap it was never
+# measured against. Everything below is scored against this repository's own
+# `greeks.bs_price` rather than against a recalled number.
+
+# The contract, reconstructed 2026-09-14 by solving this repo's own Black-
+# Scholes for the three figures the live book published -- mid $7.925, delta
+# 0.5261, gamma 0.021 -- on TSLA's $365 call expiring 2026-09-18, from Friday's
+# closing book. The solve lands at $365.50 spot and 37.39% implied, and
+# `test_the_weekend_fixture_is_the_measured_contract` re-derives all three.
+WEEKEND_SPOT = 365.50
+WEEKEND_IV = 0.3739
+WEEKEND_STRIKE = 365.0
+WEEKEND_MOVE = -5.30                # TSLA fell 1.45% over the weekend
+WEEKEND_T_FRIDAY = 7.0 / 365.0      # Fri 16:00 ET -> expiry Fri 16:00 ET
+WEEKEND_AGE_DAYS = 2.729            # Fri 16:00 ET -> Mon 09:30 ET
+WEEKEND_BOOK_AGE_S = WEEKEND_AGE_DAYS * 86400.0
+# Monday 11:00 ET: past the warmup and well before the close, so the session
+# guards permit a correction and the ageing guards are the only thing between
+# the book and a confident wrong number.
+WEEKEND_NOW = dt.datetime(2026, 9, 14, 11, 0, tzinfo=ET)
+
+# The traded delta band, sampled for the two ceiling measurements. Kept small
+# on purpose: these are property checks on a documented constant, not a sweep.
+_BAND_DTES = (1, 3, 7, 21, 45)
+_BAND_IVS = (0.30, 0.45, 0.60)
+# A dollar grid rather than the chain's 2.50/5.00 one: at 1 DTE and 30%
+# implied the whole 0.30-0.65 delta band spans about six dollars of strike,
+# so a coarse grid samples one contract and misses the worst of it by $12 a
+# contract -- which is how a ceiling test can pass while proving nothing.
+_BAND_STRIKES = tuple(float(k) for k in range(330, 411))
+
+
+def _band_contracts(spot=365.0):
+    """Every (strike, right, t, iv, delta) this module would actually correct."""
+    from tbot.compute.greeks import bs_delta
+
+    for dte in _BAND_DTES:
+        t = dte / 365.0
+        for iv in _BAND_IVS:
+            for k in _BAND_STRIKES:
+                for right in ("C", "P"):
+                    d = bs_delta(spot, k, t, iv, right)
+                    if SHIFT_DELTA_MIN <= abs(d) <= SHIFT_DELTA_MAX:
+                        yield k, right, t, iv, d
+
+
+def _weekend_quote():
+    """Friday's recorded row for the contract the $132 was measured on."""
+    from tbot.compute.greeks import bs_delta, bs_gamma, bs_price
+
+    mid = bs_price(WEEKEND_SPOT, WEEKEND_STRIKE, WEEKEND_T_FRIDAY, WEEKEND_IV, "C")
+    return OptionQuote(
+        occ_symbol="TSLA260918C00365000", root="TSLA",
+        expiry=dt.date(2026, 9, 18), right="C", strike=WEEKEND_STRIKE,
+        bid=round(mid - 0.05, 2), ask=round(mid + 0.05, 2), bid_size=40,
+        ask_size=40, last=round(mid, 2), volume=12000, open_interest=8000,
+        iv=WEEKEND_IV,
+        delta=bs_delta(WEEKEND_SPOT, WEEKEND_STRIKE, WEEKEND_T_FRIDAY,
+                       WEEKEND_IV, "C"),
+        gamma=bs_gamma(WEEKEND_SPOT, WEEKEND_STRIKE, WEEKEND_T_FRIDAY, WEEKEND_IV),
+        theta=-0.57, vega=0.20)
+
+
+def test_the_weekend_fixture_is_the_measured_contract():
+    """The fixture must reproduce the live book, or the test below means nothing.
+
+    Friday's book published mid $7.925, delta 0.5261 and gamma 0.021 on TSLA's
+    $365 call expiring 2026-09-18. If a future change to `greeks` moves any of
+    them, the $132 below stops being a measurement of the real contract, and
+    this is the test that says so first.
+    """
+    q = _weekend_quote()
+    assert q.mid == pytest.approx(7.925, abs=0.02)
+    assert q.delta == pytest.approx(0.5261, abs=0.001)
+    assert q.gamma == pytest.approx(0.021, abs=0.0005)
+
+
+def test_a_weekend_gap_is_not_slid_into_a_confident_mark_132_dollars_high():
+    """The regression, measured 2026-09-14 on TSLA's $365 call.
+
+    Friday's book against Monday's opening spot, every line recomputed here
+    from this repository's own `bs_price` rather than recalled::
+
+        Friday recorded mid                          $7.925
+          spot move -$5.30 via delta 0.5261          -2.788
+          gamma convexity  0.5 * 0.021 * 5.30^2      +0.295
+          weekend decay + higher order (2.73 days)   -1.616
+          fair value at Monday's open                $3.816
+          what the first-order line alone says       $5.137
+                                too high by $132 a contract, 35%
+
+    Decay beat convexity better than five to one, so no amount of extra Taylor
+    order rescues this: the missing term is TIME, and the correction does not
+    age the option at all. Worse, it stamped its answer with the age of the
+    live spot -- five seconds -- so the wrongest mark of the session presented
+    itself as the freshest number in the system.
+
+    The honest output here is a range, not a point. Monday's implied volatility
+    is not in Friday's book and the stock fell, so real volatility probably
+    rose, which makes $3.816 a LOWER bound taken under static volatility; and
+    the market discounts days it is closed, so the $162 a contract of calendar
+    decay is an UPPER bound. So this refuses, and hands back the recorded mid
+    carrying the book's own 2.73 days -- wrong, and visibly so.
+    """
+    from tbot.compute.greeks import bs_price
+
+    q = _weekend_quote()
+    live = WEEKEND_SPOT + WEEKEND_MOVE
+
+    # What fair value really was on Monday: the same contract at the same
+    # volatility, at the new spot and 2.73 days older.
+    t_monday = (7.0 - WEEKEND_AGE_DAYS) / 365.0
+    fair = bs_price(live, WEEKEND_STRIKE, t_monday, WEEKEND_IV, "C")
+    assert fair == pytest.approx(3.816, abs=0.02)
+
+    # What the first-order line alone would have published.
+    linear = q.mid + q.delta * WEEKEND_MOVE
+    assert linear == pytest.approx(5.137, abs=0.02)
+    assert (linear - fair) * 100 == pytest.approx(132.0, abs=3.0), (
+        "the measured gap this guard exists to close")
+
+    # And what it publishes now.
+    marks = _shift([q], book_spot=WEEKEND_SPOT, live_spot=live,
+                   book_age_s=WEEKEND_BOOK_AGE_S, now=WEEKEND_NOW,
+                   live_spot_age_s=5.0)
+    m = marks["TSLA260918C00365000"]
+    assert m.basis == "recorded", (
+        f"a {WEEKEND_AGE_DAYS:.2f}-day book was slid into a modelled mark")
+    assert m.value == pytest.approx(q.mid)
+    assert m.shift == 0.0 and m.slide == 0.0
+    assert m.convexity is None and not m.is_second_order
+    # Visibly stale: the mark carries the BOOK's age, not the live spot's five
+    # seconds. A wrong number that says it is 2.73 days old can be refused by a
+    # caller. A wrong number that says it is five seconds old cannot.
+    assert m.effective_age_s == pytest.approx(WEEKEND_BOOK_AGE_S)
+
+
+def test_the_refusal_names_the_ageing_guard_rather_than_going_quiet():
+    """"Off" and "did not fire" have to stay distinguishable here too.
+
+    Every other guard in this module says why. An ageing guard that refused
+    silently would put the $132 case straight back into the class of failures
+    `refusal_reason` was written to end.
+    """
+    from tbot.compute.freshmark import refusal_reason
+
+    why = refusal_reason(
+        book_spot=WEEKEND_SPOT, live_spot=WEEKEND_SPOT + WEEKEND_MOVE,
+        spot_disagreement=0.01, live_spot_age_s=5.0, now=WEEKEND_NOW,
+        book_age_s=WEEKEND_BOOK_AGE_S)
+    assert why is not None
+    assert "60-minute ceiling" in why
+    assert "does not age" in why
+
+
+# ------------------------------------------------------------ the age ceiling
+def test_the_correction_ages_nothing_so_a_book_past_the_hour_is_refused():
+    """One hour, because that is where the omitted decay reaches materiality.
+
+    Measured 2026-09-14 with `bs_price`, worst case over the traded delta band
+    (1-45 DTE, 30-60% implied), dollars per contract of decay a correction that
+    does not age the option silently omits:
+
+          915s -> $2.4     1800s -> $4.8      3600s -> $9.7
+         7200s -> $19.6   14400s -> $40.2    86400s -> $365.8
+
+    $15 is the bottom of this repository's measured $15-46 round-trip friction
+    budget, so one hour is the last round age inside it and two hours is past
+    it. It is also four times the 915-second book the 84.1% win rate was
+    actually measured on.
+    """
+    from tbot.compute.freshmark import MAX_BOOK_AGE_S
+
+    q = _q(delta=0.45)
+    inside = _shift([q], book_age_s=MAX_BOOK_AGE_S)["TSLA260918C00380000"]
+    assert inside.basis == "shifted"
+    for age in (MAX_BOOK_AGE_S + 1.0, 7200.0, 86400.0):
+        m = _shift([q], book_age_s=age)["TSLA260918C00380000"]
+        assert m.basis == "recorded", f"a {age}s book was corrected"
+        assert m.effective_age_s == age, "and it must say how old it really is"
+
+
+def test_the_omitted_decay_stays_inside_the_friction_floor_at_the_age_ceiling():
+    """The measurement that puts MAX_BOOK_AGE_S where it is, re-run.
+
+    A constant justified only by a number in a docstring is a constant nobody
+    can check. This recomputes the ladder: at the ceiling the decay this
+    correction omits is inside MATERIAL_DOLLARS for every contract in the
+    traded band, and at twice the ceiling it is outside it for at least one.
+    """
+    from tbot.compute.freshmark import MATERIAL_DOLLARS, MAX_BOOK_AGE_S
+    from tbot.compute.greeks import bs_price
+
+    def worst(age_s):
+        out = 0.0
+        for k, right, t, iv, _ in _band_contracts():
+            aged = max(t - age_s / 86400.0 / 365.0, 1.0 / (365.0 * 24.0))
+            out = max(out, (bs_price(365.0, k, t, iv, right)
+                            - bs_price(365.0, k, aged, iv, right)) * 100.0)
+        return out
+
+    at_ceiling = worst(MAX_BOOK_AGE_S)
+    assert at_ceiling < MATERIAL_DOLLARS, (
+        f"${at_ceiling:.1f} a contract of omitted decay at the ceiling")
+    assert worst(2 * MAX_BOOK_AGE_S) > MATERIAL_DOLLARS, (
+        "the ceiling binds on nothing and is therefore not a ceiling")
+    # And the 915-second book it was measured on is nowhere near it.
+    assert worst(915.0) < MATERIAL_DOLLARS / 4.0
+
+
+def test_a_book_captured_before_the_bell_is_refused_even_inside_the_hour():
+    """The general statement of the weekend bug, which the seconds alone miss.
+
+    Between open+30 and open+60 a book can be younger than MAX_BOOK_AGE_S and
+    still predate the open -- at 10:05 Eastern a 58-minute-old book was
+    captured at 09:07, before the option had traded at all. Correcting across
+    that prices a move through a close.
+    """
+    from tbot.compute.freshmark import MAX_BOOK_AGE_S
+
+    at_1005 = dt.datetime(2026, 9, 9, 10, 5, tzinfo=ET)
+    pre_bell = 58 * 60.0
+    assert pre_bell < MAX_BOOK_AGE_S, "fixture must be inside the seconds ceiling"
+    m = _shift([_q()], now=at_1005, book_age_s=pre_bell)["TSLA260918C00380000"]
+    assert m.basis == "recorded"
+
+    # The same age later in the session: now the book is from this session, and
+    # the correction is allowed again.
+    at_1300 = dt.datetime(2026, 9, 9, 13, 0, tzinfo=ET)
+    ok = _shift([_q()], now=at_1300, book_age_s=pre_bell)["TSLA260918C00380000"]
+    assert ok.basis == "shifted"
+
+
+def test_a_book_age_that_is_not_a_number_lands_on_the_refusing_side():
+    """Unknown is not zero, and NaN defeats a bare inequality.
+
+    `nan > 3600.0` is False, so an age that is not a number would have walked
+    straight through a ceiling written as a comparison.
+    """
+    for bad in (float("nan"), float("inf")):
+        m = _shift([_q()], book_age_s=bad)["TSLA260918C00380000"]
+        assert m.basis == "recorded", f"book_age_s {bad} produced a modelled mark"
+
+
+# ----------------------------------------------------------- the move ceiling
+def test_a_move_past_the_measured_band_is_refused_rather_than_extrapolated():
+    """MIN_MOVE was a floor with no ceiling, and that is the hole.
+
+    The 84.1% win rate was measured on fifteen-minute drifts whose live-against
+    -book gap runs a median $0.64 and a p90 $2.11. Nothing stopped the same
+    arithmetic being applied to a $5.30 weekend gap, 2.5 times that p90, that
+    it had never been scored against.
+    """
+    from tbot.compute.freshmark import MAX_MOVE
+
+    at = _shift([_q()], book_spot=370.00,
+                live_spot=370.00 + MAX_MOVE)["TSLA260918C00380000"]
+    assert at.basis == "shifted", "the ceiling itself is inside the band"
+    for move in (MAX_MOVE + 0.01, 5.30, 10.00):
+        for signed in (move, -move):
+            m = _shift([_q()], book_spot=370.00,
+                       live_spot=370.00 + signed)["TSLA260918C00380000"]
+            assert m.basis == "recorded", f"a ${signed:+.2f} move was slid"
+
+
+def test_the_second_order_residual_stays_inside_the_friction_floor_at_the_ceiling():
+    """The measurement that puts MAX_MOVE where it is, re-run.
+
+    With convexity carried, the residual of this correction against exact
+    Black-Scholes at constant time and volatility, worst case over the traded
+    band: $1.6 a contract at $2.50, $13.4 at $5.00, $16.1 at $5.30 and $23.5 at
+    $6.00. $5.00 is the last whole dollar inside the $15 friction floor.
+
+    This is only half the reason for the ceiling, and deliberately not the
+    binding half -- past the measured band the static volatility this module
+    cannot observe is what breaks, not the order of the expansion -- but it is
+    the half that is checkable, so it is checked.
+    """
+    from tbot.compute.freshmark import MATERIAL_DOLLARS, MAX_MOVE
+    from tbot.compute.greeks import bs_gamma, bs_price
+
+    def worst(move):
+        out = 0.0
+        for k, right, t, iv, d in _band_contracts():
+            mid = bs_price(365.0, k, t, iv, right)
+            g = bs_gamma(365.0, k, t, iv)
+            for mv in (move, -move):
+                exact = bs_price(365.0 + mv, k, t, iv, right)
+                out = max(out,
+                          abs(mid + d * mv + 0.5 * g * mv * mv - exact) * 100.0)
+        return out
+
+    at_ceiling, past_it = worst(MAX_MOVE), worst(MAX_MOVE + 1.0)
+    assert at_ceiling < MATERIAL_DOLLARS, (
+        f"${at_ceiling:.1f} a contract of residual at the ceiling")
+    assert past_it > MATERIAL_DOLLARS, (
+        "the ceiling binds on nothing and is therefore not a ceiling")
+
+
+# --------------------------------------------------------- the convexity term
+def test_the_mark_carries_the_convexity_the_first_order_slide_omitted():
+    """`mid + delta*move + 0.5*gamma*move**2`, and the second term is not free.
+
+    The error the first-order line omits scales with the SQUARE of the move, so
+    it is nothing where the correction was measured and everything outside it.
+    Measured per contract on the weekend contract: $0.25 of move costs $0,
+    $2.50 costs $7, $5.30 costs $29 and $10.00 costs $105.
+
+    Gamma is the BOOK's, beside the book's own delta. Solving one here from the
+    book's volatility would mix a modelled term with a recorded one inside a
+    single snapshot, which is the same mistake as mixing two vendors.
+    """
+    q = _q(delta=0.45)          # gamma 0.01 on the fixture, move $3.00
+    m = _shift([q])["TSLA260918C00380000"]
+    assert m.basis == "shifted"
+    assert m.slide == pytest.approx(0.45 * 3.00)
+    assert m.convexity == pytest.approx(0.5 * 0.01 * 3.00 ** 2)
+    assert m.is_second_order
+    assert m.value == pytest.approx(3.45 + 0.45 * 3.00 + 0.5 * 0.01 * 9.0)
+    assert m.shift == pytest.approx(m.slide + m.convexity)
+    assert m.recorded == pytest.approx(3.45)
+
+
+def test_convexity_lifts_a_put_too_because_gamma_is_the_same_both_sides():
+    """Gamma is positive on both sides, so the term is positive on both sides.
+
+    A long option gains from the move whichever way the stock went. Signing the
+    term off the delta instead would have made every put's correction worse by
+    twice the term.
+    """
+    p = OptionQuote(
+        occ_symbol="TSLA260918P00360000", root="TSLA",
+        expiry=dt.date(2026, 9, 18), right="P", strike=360.0, bid=2.00,
+        ask=2.10, bid_size=10, ask_size=10, last=2.05, volume=800,
+        open_interest=500, iv=0.5, delta=-0.45, gamma=0.01, theta=-0.3,
+        vega=0.2)
+    m = _shift([p], book_spot=371.00, live_spot=368.00)["TSLA260918P00360000"]
+    assert m.basis == "shifted"
+    assert m.slide == pytest.approx(1.35)
+    assert m.convexity == pytest.approx(0.045)
+    assert m.value == pytest.approx(2.05 + 1.35 + 0.045)
+
+
+def test_the_convexity_term_is_unknown_rather_than_zero_without_a_gamma():
+    """Unknown is not zero, and here the two produce different marks.
+
+    `usable_for_gex` already documents that deep in-the-money and illiquid rows
+    carry `gamma=0` as a stand-in. Reading that as a real zero publishes a
+    first-order mark while claiming second order, which is the whole failure
+    this feature exists to stop.
+    """
+    small = _shift([_q(delta=0.45)], book_spot=370.0,
+                   live_spot=371.5)["TSLA260918C00380000"]
+    assert small.convexity is not None and small.is_second_order
+
+    for absent in (0.0, -1.0, float("nan")):
+        q = dataclasses.replace(_q(delta=0.45), gamma=absent)
+        m = _shift([q], book_spot=370.0, live_spot=371.5)["TSLA260918C00380000"]
+        assert m.basis == "shifted", f"gamma {absent} should still slide inside $2"
+        assert m.convexity is None, f"gamma {absent} was read as a real zero"
+        assert not m.is_second_order
+        assert m.value == pytest.approx(3.45 + 0.45 * 1.5)
+
+
+def test_a_quote_with_no_gamma_is_not_slid_past_the_linear_floor():
+    """The omission it carries is unbounded, so the move must be bounded.
+
+    Measured 2026-09-14, worst case over the traded band, dollars per contract
+    of first-order-only error: $3.5 at $1.00, $13.9 at $2.00, $21.7 at $2.50
+    and $31.2 at $3.00. $2.00 is the last whole quarter inside the $15 friction
+    floor, so a contract that cannot carry the convexity term is corrected only
+    that far.
+    """
+    from tbot.compute.freshmark import LINEAR_MOVE_MAX
+
+    blind = dataclasses.replace(_q(delta=0.45), gamma=0.0)
+    at = _shift([blind], book_spot=370.0,
+                live_spot=370.0 + LINEAR_MOVE_MAX)["TSLA260918C00380000"]
+    assert at.basis == "shifted"
+    past = _shift([blind], book_spot=370.0,
+                  live_spot=370.0 + LINEAR_MOVE_MAX + 0.01)["TSLA260918C00380000"]
+    assert past.basis == "recorded"
+    # A contract that DOES publish a gamma is unaffected by that floor.
+    seeing = _shift([_q(delta=0.45)], book_spot=370.0,
+                    live_spot=370.0 + LINEAR_MOVE_MAX + 0.01)["TSLA260918C00380000"]
+    assert seeing.basis == "shifted"
+
+
+def test_the_first_order_error_the_convexity_term_removes_is_the_measured_one():
+    """The $0 / $7 / $29 / $105 table, recomputed rather than recalled.
+
+    If the convexity term ever stops matching `0.5 * gamma * move**2` this is
+    the test that notices, because that table is what justifies both the term
+    and the ceiling above it.
+    """
+    q = _weekend_quote()
+    for move, expected in ((0.25, 0.0), (2.50, 7.0), (5.30, 29.0), (10.00, 105.0)):
+        omitted = 0.5 * q.gamma * move * move * 100.0
+        assert omitted == pytest.approx(expected, abs=1.0), f"at ${move}"
+
+
+# ------------------------------------------- the reason and the refusal agree
+def test_the_ageing_guards_are_reported_by_the_same_function_that_takes_them():
+    """`shift_marks` and the dashboard must not disagree about the new guards.
+
+    The existing property -- a reason exists if and only if the marks come back
+    recorded -- has to keep holding now that two guards read `book_age_s`. It
+    holds only for a caller that passes it, which is why `shift_marks` passes
+    its own and why `refusal_reason` says so in as many words.
+    """
+    from tbot.compute.freshmark import refusal_reason
+
+    base = dict(book_spot=370.00, live_spot=372.00, spot_disagreement=0.02,
+                live_spot_age_s=6.0)
+    for age in (0.0, 915.0, 3600.0, 3601.0, 86400.0, float("nan")):
+        for now in (MIDDAY, OPENING):
+            reason = refusal_reason(now=now, book_age_s=age, **base)
+            marks = shift_marks([_q()], book_age_s=age, now=now, **base)
+            shifted = marks["TSLA260918C00380000"].basis == "shifted"
+            assert shifted is (reason is None), f"age {age} at {now}"
+
+
+def test_every_new_refusal_says_something_an_operator_can_act_on():
+    """Distinct sentences, including the three the ageing guards added."""
+    from tbot.compute.freshmark import refusal_reason
+
+    base = dict(book_spot=370.00, live_spot=372.00, spot_disagreement=0.02,
+                live_spot_age_s=6.0, now=MIDDAY, book_age_s=900.0)
+    assert refusal_reason(**base) is None
+    cases = {
+        "book too old": {**base, "book_age_s": 7200.0},
+        "book age unknown": {**base, "book_age_s": float("nan")},
+        "move past the ceiling": {**base, "live_spot": 380.00},
+        "move under the floor": {**base, "live_spot": 370.10},
+        "captured before the bell": {
+            **base, "now": dt.datetime(2026, 9, 9, 10, 5, tzinfo=ET),
+            "book_age_s": 58 * 60.0},
+    }
+    reasons = {}
+    for label, kwargs in cases.items():
+        reason = refusal_reason(**kwargs)
+        assert reason is not None, label
+        reasons[label] = reason
+    assert len(set(reasons.values())) == len(reasons)
+    assert "$5.00 ceiling" in reasons["move past the ceiling"]
+    assert "60-minute ceiling" in reasons["book too old"]
+    assert "before this session opened" in reasons["captured before the bell"]

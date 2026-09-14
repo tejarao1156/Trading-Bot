@@ -56,6 +56,35 @@ MIN_T = 1.0 / (365.0 * 24.0)   # one hour: a division guard, not a model choice
 _SQRT_2PI = math.sqrt(2.0 * math.pi)
 
 
+def _is_call(right: str) -> bool:
+    """``True`` for a call, ``False`` for a put, and an error for anything else.
+
+    This used to be ``right.upper() == "C"`` written inline in three places,
+    which meant every string that was not a call silently *became a put*.
+    ``"call"`` was priced as a put during the 2026-09-14 freshmark
+    investigation and returned a confident wrong number -- on the reconstructed
+    TSLA $365 call it answers $7.1577 instead of $7.9376, **$78 a contract**,
+    with nothing anywhere saying a different contract had been priced. That gap
+    is the near-the-money one; it widens to the whole of put-call parity away
+    from the strike.
+
+    Every caller in this repository passes ``"C"`` or ``"P"``: ``OptionQuote``
+    documents its ``right`` as ``"C" | "P"``, both chain parsers build quotes
+    from those literals (``nasdaq_chain.py:317``, ``yahoo_chain.py:137``),
+    ``option_backtest`` assigns them the same way and ``repricer`` forwards
+    ``quote.right``. So this narrows nothing that was working; it only refuses
+    to guess. A raise is the right answer rather than a default because there
+    is no conservative side: a call and a put are opposite bets, and silently
+    delivering the wrong one is not a smaller error than stopping.
+    """
+    side = right.upper() if isinstance(right, str) else right
+    if side == "C":
+        return True
+    if side == "P":
+        return False
+    raise ValueError(f"right must be 'C' or 'P', not {right!r}")
+
+
 def _npdf(x: float) -> float:
     return math.exp(-0.5 * x * x) / _SQRT_2PI
 
@@ -77,14 +106,14 @@ def bs_price(s: float, k: float, t: float, sigma: float, right: str, r: float = 
     t = max(t, MIN_T)
     d1, d2 = d1_d2(s, k, t, sigma, r)
     disc = math.exp(-r * t)
-    if right.upper() == "C":
+    if _is_call(right):
         return s * _ncdf(d1) - k * disc * _ncdf(d2)
     return k * disc * _ncdf(-d2) - s * _ncdf(-d1)
 
 
 def bs_delta(s: float, k: float, t: float, sigma: float, right: str, r: float = DEFAULT_RATE) -> float:
     d1, _ = d1_d2(s, k, max(t, MIN_T), sigma, r)
-    return _ncdf(d1) if right.upper() == "C" else _ncdf(d1) - 1.0
+    return _ncdf(d1) if _is_call(right) else _ncdf(d1) - 1.0
 
 
 def bs_gamma(s: float, k: float, t: float, sigma: float, r: float = DEFAULT_RATE) -> float:
@@ -108,7 +137,7 @@ def implied_vol(
     t = max(t, MIN_T)
     if price <= 0:
         return None
-    intrinsic = max(0.0, (s - k) if right.upper() == "C" else (k - s))
+    intrinsic = max(0.0, (s - k) if _is_call(right) else (k - s))
     if price < intrinsic - tol:
         return None
     for _ in range(100):

@@ -74,3 +74,50 @@ def test_invalid_inputs_raise_rather_than_return_zero():
         bs_price(0.0, K, T, SIG, "C")
     with pytest.raises(ValueError):
         bs_price(S, K, T, 0.0, "C")
+
+
+def test_an_unrecognised_right_raises_instead_of_silently_pricing_a_put():
+    """`right.upper() == "C"` made every string that was not a call a PUT.
+
+    It was written inline in `bs_price`, `bs_delta` and `implied_vol`, and it
+    has no failing side: a caller that passes `"call"`, `"CALL"`, `"c "` or an
+    empty string gets a confidently wrong number back and nothing anywhere says
+    a different contract was priced. It produced one during the 2026-09-14
+    freshmark investigation.
+
+    Measured on the contract that investigation reconstructed -- TSLA $365.50
+    spot, $365 strike, 7 days, 37.39% implied -- the call is worth $7.9376 and
+    the put $7.1577, so the silent substitution is **$78 a contract** near the
+    money, and it widens to the whole of put-call parity away from it.
+
+    A raise rather than a default, because there is no conservative side: a
+    call and a put are opposite bets. Every caller in this repository passes
+    "C" or "P" already -- both chain parsers, `option_backtest` and `repricer`
+    -- so nothing that worked is narrowed.
+    """
+    for bad in ("call", "CALL", "put", "", "X", "c ", "Call"):
+        with pytest.raises(ValueError, match="must be 'C' or 'P'"):
+            bs_price(S, K, T, SIG, bad, R)
+        with pytest.raises(ValueError, match="must be 'C' or 'P'"):
+            bs_delta(S, K, T, SIG, bad, R)
+        with pytest.raises(ValueError, match="must be 'C' or 'P'"):
+            implied_vol(5.0, S, K, T, bad, R)
+
+    # The two that mean something still work, in either case, and still differ.
+    assert bs_price(S, K, T, SIG, "c", R) == pytest.approx(bs_price(S, K, T, SIG, "C", R))
+    assert bs_price(S, K, T, SIG, "p", R) == pytest.approx(bs_price(S, K, T, SIG, "P", R))
+    assert bs_price(S, K, T, SIG, "C", R) != pytest.approx(bs_price(S, K, T, SIG, "P", R))
+
+
+def test_the_silent_put_substitution_was_worth_seventy_eight_dollars_a_contract():
+    """The size of the answer the guard above stops being returned.
+
+    Left as its own test because the number is the reason the guard is a raise
+    rather than a log line.
+    """
+    spot, strike, t, sigma = 365.50, 365.0, 7.0 / 365.0, 0.3739
+    call = bs_price(spot, strike, t, sigma, "C", 0.04)
+    put = bs_price(spot, strike, t, sigma, "P", 0.04)
+    assert call == pytest.approx(7.9376, abs=0.001)
+    assert put == pytest.approx(7.1577, abs=0.001)
+    assert (call - put) * 100 == pytest.approx(78.0, abs=1.0)

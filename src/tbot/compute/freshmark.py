@@ -82,6 +82,60 @@ can refuse it, and so nothing downstream can mistake it for something the market
 printed. It is legitimate for exit and stop decisions, which is where the 13x
 lives. It must never reach realised P&L, a fill price, or the round-trip record:
 those are recorded-price fields and the market, not this module, sets them.
+
+**The correction slides a mark. It does not age it.** That is the second half of
+the arithmetic and it was missing, and for a long time nothing stopped the
+first-order line above being applied to a gap it was never measured against.
+Measured 2026-09-14 on a real contract -- TSLA $365 call, expiry 2026-09-18,
+Friday's closing book against Monday's opening spot, reconstructed exactly from
+this repository's own :func:`tbot.compute.greeks.bs_price` at 37.4% implied
+volatility and reproduced by :mod:`tests.test_freshmark`::
+
+    Friday recorded mid                            $7.925
+      spot move -$5.30 via delta 0.5261            -2.788
+      gamma convexity  0.5 * 0.021 * 5.30^2        +0.295
+      weekend decay + higher order (2.73 days)     -1.616
+      fair value at Monday's open                  $3.816
+      what the first-order line alone says         $5.137
+                               too high by $132 a contract, 35%
+
+Decay beat convexity better than five to one, and the line published the number
+as five seconds old. Three things follow, and each is a measurement rather than
+a preference.
+
+*The convexity term is now carried, because it is free and it is exact.* The
+error the first-order line omits scales with the **square** of the move, so it
+is nothing where the correction was measured and everything outside it. Measured
+per contract on the contract above: $0.25 of move costs $0, $2.50 costs $7,
+$5.30 costs $29 and $10.00 costs $105. The term that removes it is one
+multiplication, and the quote's own gamma pays for it -- the *book's* gamma,
+never a modelled one, because the delta it sits beside came from the same book
+and mixing a vendor delta with a solved gamma would mix two sources inside one
+snapshot.
+
+*There is now a ceiling on the move, and past it the mark is refused.* With
+convexity carried, the residual of a second-order correction against exact
+Black-Scholes stays inside ``MATERIAL_DOLLARS`` up to :data:`MAX_MOVE` for every
+contract in the traded delta band, and passes it immediately after. Past that
+the binding error is not the order of the expansion at all: it is the static
+volatility this module has no way to observe. A 1.4% fall in the underlying is a
+volatility event, vega on the contract above is $20 a contract per volatility
+point, and Monday's implied volatility is simply not in Friday's book.
+
+*There is now a ceiling on the age of the book, and past it the mark is
+refused.* A correction that ages nothing is only honest while the ageing it
+omits is immaterial, which is what a 915-second book buys it and nothing else
+does. See :data:`MAX_BOOK_AGE_S` for the measured decay ladder.
+
+**What this module refuses to invent.** Monday's implied volatility is
+unobservable from Friday's book, and the stock fell, so real volatility probably
+*rose*: $3.816 is a lower bound taken under static volatility. Weekend theta is
+not full calendar decay either, because the market discounts days it is closed,
+so the $162 a contract of decay above is an upper bound. The honest answer is a
+range, and picking a point inside a range the data does not determine is exactly
+the "missing data must never become invented data" mistake. So the correction
+refuses, and the caller gets the recorded mid back carrying the book's own age
+-- wrong, but wrong and visibly stale, which is a thing a caller can act on.
 """
 
 from __future__ import annotations
@@ -93,7 +147,12 @@ from dataclasses import dataclass
 from tbot.market_calendar import ET, session_for
 
 __all__ = [
+    "LINEAR_MOVE_MAX",
+    "MATERIAL_DOLLARS",
+    "MAX_BOOK_AGE_S",
+    "MAX_MOVE",
     "MAX_SPOT_DISAGREEMENT",
+    "MIN_MOVE",
     "SHIFT_DELTA_MAX",
     "SHIFT_DELTA_MIN",
     "WARMUP_MINUTES",
@@ -119,6 +178,31 @@ Unknown is not zero: with no corroborating source the caller passes ``None`` and
 gets recorded marks back.
 """
 
+WARMUP_MINUTES = 30.0
+"""Minutes after the open before any mark is shifted.
+
+The book does not reach the session until open+15 -- measured, 136 usable
+contracts until 09:45:33 ET and 2,196 one minute later -- and the opening quotes
+are the widest and least reliable of the day.
+"""
+
+MATERIAL_DOLLARS = 15.0
+"""Dollars a contract at which an omitted term stops being a rounding error.
+
+Not a new number and not a preference: it is the **bottom** of this repository's
+own measured round-trip friction budget, $15-46, the figure every cost gate is
+calibrated against and the yardstick this module's own opening paragraph already
+uses ("wrong by more than the entire $15-46 round-trip friction budget"). The
+bottom rather than the top, because a threshold justified by the widest spread
+in the book would let the tightest contracts carry error that dwarfs their own
+cost of trading.
+
+:data:`MAX_MOVE`, :data:`MAX_BOOK_AGE_S` and :data:`LINEAR_MOVE_MAX` are all
+derived from it by measurement rather than chosen. It is written once here
+because three copies of a materiality floor is how one of them quietly stops
+matching the other two.
+"""
+
 MIN_MOVE = 0.25
 """Dollars the underlying must have moved before anything is corrected.
 
@@ -127,14 +211,97 @@ Below this the correction is a wash or worse -- measured, it improves only
 $0.29. It also relabels an unchanged mark as ``"shifted"``, which inverts
 "stale data is always visibly stale" on the 18.7% of cycles that move less than
 this.
+
+Re-justified against the convexity term added alongside :data:`MAX_MOVE`: at
+$0.25 the term the first-order line omits is **$0.2 a contract** at worst across
+the traded band, four hundredths of the tightest tick this bot trades on, so
+nothing about this floor changes and it stays where it was measured.
 """
 
-WARMUP_MINUTES = 30.0
-"""Minutes after the open before any mark is shifted.
+LINEAR_MOVE_MAX = 2.00
+"""Dollars of move past which a mark with no published gamma is not corrected.
 
-The book does not reach the session until open+15 -- measured, 136 usable
-contracts until 09:45:33 ET and 2,196 one minute later -- and the opening quotes
-are the widest and least reliable of the day.
+Unknown is not zero. A quote whose gamma is absent, non-finite or the ``0.0``
+that :meth:`ChainSnapshot.usable_for_gex` already documents as a stand-in for
+"deep in the money or illiquid" cannot carry the convexity term, and the size of
+the term it is missing is *unknown*, not small. It is corrected only while that
+omission is bounded below :data:`MATERIAL_DOLLARS` by the move alone.
+
+Measured 2026-09-14 with this repository's own :func:`greeks.bs_price`, worst
+case over the traded delta band (calls and puts, 1-45 DTE, 30-60% implied), as
+dollars per contract of first-order-only error::
+
+    $1.00 ->  $3.5     $2.00 -> $13.9     $2.50 -> $21.7     $3.00 -> $31.2
+
+$2.00 is the last whole quarter inside the floor. This is a rare path: in the
+0.30-0.65 delta band a book that publishes a delta essentially always publishes
+a gamma beside it.
+"""
+
+MAX_MOVE = 5.00
+"""Dollars of move past which nothing is corrected, and the mark stays recorded.
+
+The floor had no ceiling, and that is the hole tonight's $132 a contract fell
+through: a band measured on fifteen-minute drifts, applied to a weekend gap.
+
+Three measurements put it here, and the third is the binding one.
+
+*The second-order residual.* With convexity carried, the residual of this
+correction against exact Black-Scholes at constant time and volatility, worst
+case over the traded delta band (calls and puts, 1-45 DTE, 30-60% implied),
+in dollars per contract::
+
+    $2.50 ->  $1.6    $5.00 -> $13.4    $5.30 -> $16.1    $6.00 -> $23.5
+
+$5.00 is the last whole dollar inside :data:`MATERIAL_DOLLARS`; tonight's $5.30
+is already past it.
+
+*The population it was measured on.* The 84.1% win rate was measured on
+fifteen-minute drifts whose live-against-book gap runs a median $0.64 and a p90
+$2.11. $5.00 is roughly 2.4 times that p90 -- already well outside the sample
+that produced the number this module is trusted on.
+
+*The volatility this module cannot see.* Past the measured band the order of the
+expansion stops being what breaks. A 1.4% fall in the underlying is a volatility
+event, and the correction holds volatility fixed at whatever the stale book
+solved. Vega on the contract in the module docstring is $20 a contract per
+volatility point, so one or two points of volatility repricing swamps every
+Taylor term above. Monday's implied volatility is not in Friday's book, it
+cannot be inferred from it, and a correction that pretends otherwise is
+inventing the one input it is missing.
+
+Refusing is not free -- the recorded mid is wrong by the whole first-order term,
+$279 a contract at tonight's move -- but it is wrong *and labelled*, carrying
+the book's own age, so a caller can refuse it. A modelled mark stamped five
+seconds old cannot be refused by anyone, because nothing about it says to.
+"""
+
+MAX_BOOK_AGE_S = 3600.0
+"""Seconds of book age past which nothing is corrected.
+
+The correction slides a mark to a new spot. It does not age the option, and an
+option is worth less at Monday's close than at Monday's open. That is honest
+only while the decay it omits is immaterial, which is a property of the
+**915-second** book it was measured on and of nothing else.
+
+Measured 2026-09-14 with :func:`greeks.bs_price`, worst case over the traded
+delta band (1-45 DTE, 30-60% implied), as dollars per contract of decay a
+correction that ages nothing silently omits::
+
+      915s ->   $2.4      1800s ->   $4.8      3600s ->   $9.7
+     7200s ->  $19.6     14400s ->  $40.2     86400s -> $365.8
+
+One hour is the last round age inside :data:`MATERIAL_DOLLARS`, and two hours is
+past it. It is also four times the age the correction was actually measured at,
+which is as far as an unmeasured extrapolation should reach. During a session a
+book older than this is a dead feed, not a slow one; the capability ladder is
+the right place for that, and a mark corrector is not.
+
+On the 2.73-day book that produced tonight's $132, this guard reads $162 a
+contract of omitted decay on that contract alone and $559 at the worst of the
+band -- and that $162 is an **upper** bound, because the market discounts days
+it is closed and does not charge full calendar theta across a weekend. The
+honest output is a range. This refuses rather than picking a point inside it.
 """
 
 
@@ -179,9 +346,43 @@ class Mark:
     learning loop needs thirty clean observations of.
     """
 
+    slide: float = 0.0
+    """The first-order dollars: ``delta * move``. Zero for a recorded mark.
+
+    Split out of :attr:`shift` rather than left implied in it. The two terms
+    answer different questions and fail differently -- the slide is the whole
+    correction's reason for existing, the convexity below is the term whose
+    absence cost $132 a contract -- and a single total cannot say which of them
+    a mark is leaning on.
+    """
+
+    convexity: float | None = None
+    """The second-order dollars: ``0.5 * gamma * move**2``, or ``None``.
+
+    ``None`` means the quote published no usable gamma, so the term is
+    **unknown** rather than zero, and the mark is first order only. The
+    distinction is not decorative: it is what :data:`LINEAR_MOVE_MAX` acts on,
+    and reading the absent term as zero is precisely how a first-order line gets
+    applied to a move it cannot survive.
+
+    ``0.0`` is a real measurement: gamma was published and the move was small
+    enough that the term rounds away.
+    """
+
     @property
     def is_modelled(self) -> bool:
         return self.basis != "recorded"
+
+    @property
+    def is_second_order(self) -> bool:
+        """Whether the convexity term is inside :attr:`value`.
+
+        A first-order mark and a second-order one are different claims about
+        the same contract, and at a $5 move they differ by $26 a contract. A
+        caller that cares which it was handed can ask; nothing has to infer it
+        from the arithmetic.
+        """
+        return self.convexity is not None
 
 
 def _usable(spot: float | None) -> bool:
@@ -195,13 +396,20 @@ def _usable(spot: float | None) -> bool:
     return spot is not None and math.isfinite(spot) and spot > 0.0
 
 
-def _window_reason(now: dt.datetime) -> str | None:
+def _window_reason(now: dt.datetime, book_age_s: float | None = None) -> str | None:
     """Why the clock forbids correcting right now, in words, or ``None``.
 
     Split out of the boolean it used to be so that the refusal can be *said*
     rather than merely taken. The three cases want three different operator
     readings -- no session at all, the opening warmup, and the frozen book
     after the close -- and a single ``True`` collapsed them into silence.
+
+    ``book_age_s`` adds the fourth: a book captured *before this session opened*
+    is a book from a session the option could not trade through, so the gap it
+    would be corrected across contains a close. That is the general statement of
+    the $132 in the module docstring, and :data:`MAX_BOOK_AGE_S` is only the
+    numeric half of it -- between open+30 and open+60 a book can be inside the
+    hour and still predate the bell.
     """
     local = now.astimezone(ET)
     session = session_for(local.date())
@@ -220,12 +428,25 @@ def _window_reason(now: dt.datetime) -> str | None:
     if elapsed < WARMUP_MINUTES:
         return (f"{WARMUP_MINUTES - elapsed:.0f} minutes still to run of the "
                 f"{WARMUP_MINUTES:.0f}-minute opening warmup")
+    if book_age_s is not None and math.isfinite(book_age_s):
+        # `now` stands in for the capture instant, which is what it is on the
+        # live loop and what `data_age_s` is measured against. Under a replay
+        # where `now` runs ahead of ingest this reads the book as *younger*
+        # than it was, so the skew can only ever make this guard lenient --
+        # never make it refuse a book it should have allowed.
+        taken = local - dt.timedelta(seconds=max(book_age_s, 0.0))
+        if taken < session.open:
+            return (f"the book was captured at {taken:%H:%M} Eastern, before "
+                    f"this session opened at {session.open:%H:%M}, so the gap "
+                    f"it would be corrected across contains a close the option "
+                    f"did not trade through")
     return None
 
 
 def refusal_reason(*, book_spot: float | None, live_spot: float | None,
                    spot_disagreement: float | None, live_spot_age_s: float | None,
-                   now: dt.datetime) -> str | None:
+                   now: dt.datetime,
+                   book_age_s: float | None = None) -> str | None:
     """Why nothing may be corrected this cycle, in words, or ``None`` if it may.
 
     :func:`shift_marks` computes its refusal by calling this, so the loop's
@@ -242,6 +463,18 @@ def refusal_reason(*, book_spot: float | None, live_spot: float | None,
 
     Order is the order of the guards themselves, most fundamental first, and
     every absent or non-finite input lands on the refusing side.
+
+    ``book_age_s`` is how old the option book is, and it is what the two
+    ageing guards -- :data:`MAX_BOOK_AGE_S` and the session boundary in
+    :func:`_window_reason` -- are read against. It is **optional only so that
+    the callers that merely report this sentence keep working while they are
+    wired**, and a caller that omits it gets an incomplete answer: the decision
+    that moves money always includes these guards, because
+    :func:`shift_marks` takes ``book_age_s`` as a required argument and always
+    passes it here. A reporting caller that does not pass it will say the
+    correction is live on a cycle where :func:`shift_marks` has refused it,
+    which is the one direction of drift this pair of functions exists to
+    prevent. Pass it.
     """
     if not _usable(book_spot):
         return "the book publishes no usable spot to measure a move from"
@@ -256,11 +489,27 @@ def refusal_reason(*, book_spot: float | None, live_spot: float | None,
                 f"past the ${MAX_SPOT_DISAGREEMENT:.2f} measured break-even")
     if live_spot_age_s is None or not math.isfinite(live_spot_age_s):
         return "the live print carries no usable clock, so its age is unknown"
+    if book_age_s is not None:
+        if not math.isfinite(book_age_s):
+            return ("the book carries no usable clock, so its own age is "
+                    "unknown and the decay this correction omits cannot be "
+                    "bounded")
+        if book_age_s > MAX_BOOK_AGE_S:
+            return (f"the book is {book_age_s / 60.0:.0f} minutes old, past "
+                    f"the {MAX_BOOK_AGE_S / 60.0:.0f}-minute ceiling: this "
+                    f"correction slides a mark to a new spot and does not age "
+                    f"it, and past that the decay it omits passes "
+                    f"${MATERIAL_DOLLARS:.0f} a contract")
     move = live_spot - book_spot
     if abs(move) < MIN_MOVE:
         return (f"the book and the underlying differ by ${move:+.2f}, under the "
                 f"${MIN_MOVE:.2f} minimum move")
-    return _window_reason(now)
+    if abs(move) > MAX_MOVE:
+        return (f"the book and the underlying differ by ${move:+.2f}, past the "
+                f"${MAX_MOVE:.2f} ceiling this correction was measured inside: "
+                f"a move that size reprices volatility, and the volatility it "
+                f"repriced to is not in this book")
+    return _window_reason(now, book_age_s)
 
 
 def shift_marks(
@@ -287,6 +536,11 @@ def shift_marks(
 
     ``only`` restricts the shift to named contracts -- the held book, in
     practice, since that is where a wrong mark fires a stop.
+
+    ``book_age_s`` is load-bearing rather than decorative. It is the age the
+    recorded marks are labelled with *and* the input to the two ageing guards,
+    because this correction moves a mark to a new spot without ageing the
+    option at all -- see :data:`MAX_BOOK_AGE_S`.
     """
     out: dict[str, Mark] = {}
     move = (0.0 if book_spot is None or live_spot is None
@@ -299,7 +553,8 @@ def shift_marks(
     refuse = refusal_reason(
         book_spot=book_spot, live_spot=live_spot,
         spot_disagreement=spot_disagreement,
-        live_spot_age_s=live_spot_age_s, now=now) is not None
+        live_spot_age_s=live_spot_age_s, now=now,
+        book_age_s=book_age_s) is not None
 
     for q in quotes:
         mid = getattr(q, "mid", None)
@@ -307,26 +562,44 @@ def shift_marks(
             continue
         occ = q.occ_symbol
         delta = getattr(q, "delta", None)
+        # The *book's* gamma, beside the book's own delta, never one solved
+        # here from the book's volatility: the two terms of one Taylor
+        # expansion have to come from one snapshot, and mixing a vendor delta
+        # with a modelled gamma is "never mix sources inside one snapshot" in
+        # miniature. A gamma that is absent, non-finite or the `0.0` that
+        # `usable_for_gex` already documents as a stand-in for "deep in the
+        # money or illiquid" is UNKNOWN, not zero -- so the term is None and
+        # the mark stays first order, inside `LINEAR_MOVE_MAX` only.
+        gamma = getattr(q, "gamma", None)
+        convexity = (
+            0.5 * gamma * move * move
+            if gamma is not None and math.isfinite(gamma) and gamma > 0.0
+            else None)
         eligible = (
             not refuse
             and delta is not None
             and SHIFT_DELTA_MIN <= abs(delta) <= SHIFT_DELTA_MAX
             and (only is None or occ in only)
+            and (convexity is not None or abs(move) <= LINEAR_MOVE_MAX)
         )
         if not eligible:
             out[occ] = Mark(value=mid, basis="recorded",
                             effective_age_s=book_age_s, recorded=mid)
             continue
 
-        shifted = mid + delta * move
+        slide = delta * move
+        shifted = mid + slide + (convexity or 0.0)
         if shifted <= 0:
             # A correction that prices a contract at or below zero has left the
-            # range where a first-order shift means anything. The recorded mid
-            # is wrong but it is at least a price the market printed.
+            # range where this expansion means anything. The recorded mid is
+            # wrong but it is at least a price the market printed.
             out[occ] = Mark(value=mid, basis="recorded",
                             effective_age_s=book_age_s, recorded=mid)
             continue
         out[occ] = Mark(value=round(shifted, 4), basis="shifted",
                         effective_age_s=live_spot_age_s,
-                        shift=round(shifted - mid, 4), recorded=mid)
+                        shift=round(shifted - mid, 4), recorded=mid,
+                        slide=round(slide, 4),
+                        convexity=(None if convexity is None
+                                   else round(convexity, 4)))
     return out
