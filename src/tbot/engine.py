@@ -32,7 +32,7 @@ from tbot.compute.timeto import market_date
 from tbot.data.chain import ChainSnapshot
 from tbot.data.news import NewsCluster, NewsItem, cluster_items, score_cluster
 from tbot.market_calendar import ET, session_for
-from tbot.ops.health import CapabilityLadder, Level
+from tbot.ops.health import CapabilityLadder, Level, venue_halt_reason
 from tbot.risk.exits import (
     ExitRules,
     exit_limit,
@@ -67,6 +67,19 @@ class CycleResult:
     errors: list[str] = field(default_factory=list)
     truncated: bool = False
     elapsed_s: float = 0.0
+    venue_halt: str | None = None
+    """Why the venue could not be reached on this cycle, or ``None``.
+
+    Set when the desk was stopped because the venue is unreachable, which is the
+    one condition that stops *exits* as well as entries. It is a separate field
+    from ``errors`` because the dashboard has to alarm on it specifically: an
+    open position during a halt stays open and cannot be closed, and a panel
+    that renders that as one more grey line in a list of cycle errors is a panel
+    that looks calm while a position is stranded.
+
+    ``None`` for every broker that is this process. See
+    :func:`tbot.ops.health.venue_halt_reason`.
+    """
 
     @property
     def traded(self) -> bool:
@@ -106,6 +119,10 @@ class CycleResult:
             bits.append(f"ORDERS {len(self.orders)} @{'+'.join(self.venues)}")
         elif self.rejections:
             bits.append("rejected " + ",".join(sorted(set(self.rejections))))
+        if self.venue_halt:
+            # First among the trailing flags and in capitals, because it is the
+            # only one that means an open position cannot be closed.
+            bits.append("VENUE HALTED")
         if self.errors:
             bits.append(f"errors {len(self.errors)}")
         if self.truncated:
@@ -270,10 +287,25 @@ class Engine:
         killed, kill_why = self._kill_switch(local.date(), marks)
         if killed:
             result.errors.append(kill_why)
+        # The venue's own last self-report, read and never re-taken. The loop
+        # takes exactly one liveness round trip per cycle, immediately before
+        # this tick, and a second one from in here would double the request rate
+        # at the venue for no more information -- the same reasoning that keeps
+        # the spot poll in `run_once` rather than in `get_marks`.
+        halt = self._venue_halt(now)
+        # Recorded as *this cycle's* halt only when it is the operative one.
+        # Outside the session the desk is shut for a reason that is not the
+        # venue, and a panel that blamed a closed market on a venue outage
+        # would be stating a false cause -- on the one panel whose whole job is
+        # to be believed when it alarms. The venue's reachability is still
+        # published every cycle through `VenueStatus`, which is where "is
+        # Webull working" is answered at 3am.
+        result.venue_halt = halt if market_open else None
         level = self.ladder.evaluate(
             now, market_open=market_open,
             has_unpriceable_position=bool(unpriceable),
             kill_switch=killed,
+            venue_halt=halt,
         )
         result.level = level
         if unpriceable:
@@ -289,7 +321,17 @@ class Engine:
                 for c in clusters
             )
 
-        if not market_open or level is Level.L0_HALTED:
+        if not market_open or level.is_halted:
+            # A halted desk says so, loudly, and names what is stranded by it.
+            #
+            # This return was silent, which is right for a closed market -- the
+            # market being shut is not a refusal, it is the absence of a
+            # question -- and wrong for a venue that has gone away, because then
+            # there are open positions that cannot be closed and nothing else
+            # in the cycle record would say so.
+            if result.venue_halt:
+                result.errors.append(self._halt_notice(halt, marks))
+                log.error("%s", result.errors[-1])
             result.elapsed_s = time.monotonic() - started
             return result
 
@@ -411,6 +453,62 @@ class Engine:
 
         result.elapsed_s = time.monotonic() - started
         return result
+
+    # ---------------------------------------------------------------- venue
+    def _venue_halt(self, now: dt.datetime) -> str | None:
+        """Why the venue cannot be reached, from its own last reading.
+
+        **This never calls the venue.** ``last_health`` is a cached attribute,
+        published by the one liveness round trip the trading loop takes per
+        cycle, and an adapter that does not have it is one that cannot go away.
+        A call from here would be a second request per cycle at best and, on the
+        cycle where the venue is already timing out, six more seconds spent
+        discovering what the loop discovered a moment ago.
+
+        Never raises. A halt that could itself fail the cycle would be a new way
+        to stop the bot rather than a control on it, and the failure mode it
+        would produce -- an exception on the path that decides whether it is
+        safe to trade -- is the worst-shaped one in this file.
+        """
+        try:
+            return venue_halt_reason(getattr(self.broker, "last_health", None), now)
+        except Exception:
+            log.exception("the venue halt check failed; the desk is shut for "
+                          "this cycle, because an unreadable answer about "
+                          "whether the venue is there is not a yes")
+            return "the venue halt check itself failed; treating that as unreachable"
+
+    def _halt_notice(self, halt: str, marks: dict[str, float]) -> str:
+        """One sentence an operator can act on, with the exposure in it.
+
+        The dangerous case is not the halt, it is the position inside it. It
+        stays open, it cannot be closed, and nothing this process can do will
+        change that until the venue comes back -- so the line says the symbol,
+        the quantity and the cost basis rather than a count, and it says the
+        consequence in words rather than leaving it to be inferred from a level.
+        """
+        venue = getattr(self.broker, "venue", None) or VENUE_UNKNOWN
+        head = (f"VENUE HALTED: {venue} is unreachable ({halt}). No order is "
+                f"attempted this cycle -- entries and exits alike.")
+        try:
+            held = list(self.portfolio.open_positions)
+        except Exception:
+            held = []
+        if not held:
+            return head + " Nothing is open, so nothing is stranded."
+        at_risk = []
+        for pos in held:
+            try:
+                basis = pos.cost_basis()
+            except Exception:
+                basis = None
+            mark = marks.get(pos.occ_symbol)
+            at_risk.append(
+                f"{pos.occ_symbol} x{pos.quantity} "
+                f"cost {'unknown' if basis is None else f'${basis:,.2f}'}"
+                f"{'' if mark is None else f' mark ${mark:,.2f}'}")
+        return (f"{head} {len(at_risk)} open position(s) CANNOT BE CLOSED "
+                f"while it is down: " + "; ".join(at_risk))
 
     # ------------------------------------------------------------ truncation
     def _record_truncation(self, result: CycleResult,

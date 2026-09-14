@@ -30,6 +30,7 @@ __all__ = [
     "Fill",
     "OrderStatus",
     "PlacedOrder",
+    "VenueHealth",
 ]
 
 VENUE_UNKNOWN = "unknown"
@@ -138,6 +139,57 @@ class PlacedOrder:
     @property
     def total_fees(self) -> float:
         return sum(f.fees for f in self.fills)
+
+
+@dataclass(frozen=True, slots=True)
+class VenueHealth:
+    """One liveness reading, taken by a real round trip against the venue.
+
+    Deliberately **not** on the :class:`Broker` ABC. ``app._venue_status``
+    decides what a venue is by asking whether it has a ``health`` method at all:
+    a broker that has one is on the far side of a socket and can go away; a
+    broker that has none *is this process*, and is reachable exactly when the
+    loop asking the question is running. Putting ``health`` on the base class
+    would erase that distinction and force the simulator to invent an answer --
+    and the answer it would have to invent is "connected", which is the one
+    claim that must never be made without evidence.
+
+    This dataclass exists so the shape the loop already duck-types is written
+    down in one place rather than agreed by three call sites, and so the halt in
+    :func:`tbot.ops.health.venue_halt_reason` reads a type rather than a bag of
+    attributes.
+
+    ``connected`` is a claim and is only ever true on evidence of a completed
+    round trip. A hostname that resolves, a socket that opens and an HTTP 200
+    are none of them evidence: this repository has already paid for reading a
+    200 as health, twice, on feeds whose newest content was a year old.
+    """
+
+    connected: bool
+    """Did a real, non-mutating request complete and parse? Nothing weaker."""
+
+    detail: str = ""
+    """What the check saw, in the checker's own words."""
+
+    checked_at: dt.datetime | None = None
+    """When the round trip finished. Timezone-aware; a naive stamp is an error.
+
+    ``None`` is possible only for a reading assembled by something that does not
+    keep a clock, and a reading with no time on it is treated as **not evidence
+    of reachability** by :func:`tbot.ops.health.venue_halt_reason`, because an
+    undateable reading cannot be shown to be current.
+    """
+
+    balance: float | None = None
+    """The venue's own reported balance, or ``None`` for not known.
+
+    Never the mandate, and never zero-for-unknown. See
+    :class:`tbot.web.api.VenueStatus`, which carries the same field and the same
+    warning: the paper account holds about $1,000,000 against a $1,000 mandate.
+    """
+
+    account: str | None = None
+    """The venue's account identifier, when it names one. Display only."""
 
 
 class Broker(ABC):

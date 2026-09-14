@@ -44,6 +44,24 @@
   .wbal{border:1px dashed var(--accent2);padding:6px 8px;margin:8px 0;
     font-size:10.5px;color:var(--dim);line-height:1.45}
   .wbal b{color:var(--accent)}
+  /* The venue halt. An alarm, not a chip.
+
+     When the venue is unreachable this desk stops entirely -- entries AND
+     exits -- because the position physically lives at the venue and no
+     simulator can sell it. So an open position during a halt stays open and
+     cannot be closed, which is the single most dangerous state this system has
+     and the one an operator must never have to go looking for. A panel that
+     looked calm while a position was stranded would be worse than one that was
+     obviously broken. Hence: full width, solid red, and moving. */
+  .halt{display:none;border:2px solid var(--bad);background:rgba(255,77,77,.12);
+    color:var(--bad);padding:8px 10px;margin:8px 0;font-size:11.5px;
+    line-height:1.5;animation:haltpulse 1.4s ease-in-out infinite}
+  .halt.on{display:block}
+  .halt b{color:var(--bad);letter-spacing:.06em}
+  .halt .held{color:var(--fg);font-variant-numeric:tabular-nums;
+    display:block;margin-top:5px}
+  .halt .why{color:var(--dim);display:block;margin-top:5px;font-size:10px}
+  @keyframes haltpulse{0%,100%{border-color:var(--bad)}50%{border-color:var(--warn)}}
   table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;font-size:11.5px}
   th{text-align:right;color:var(--dim);font-weight:400;font-size:9.5px;letter-spacing:.13em;
     text-transform:uppercase;padding:3px 5px;border-bottom:1px solid var(--line)}
@@ -414,6 +432,7 @@
       <span class="chip" id="c-webull">—</span>
       <span class="muted" id="webulldetail" style="font-size:10px"></span>
     </div>
+    <div class="halt" id="webullhalt"></div>
     <dl class="kv" id="webullmandate"></dl>
     <div class="wbal" id="webullbroker"></div>
     <table><thead><tr><th>Held here</th><th>Qty</th><th>Bought</th><th>Now</th>
@@ -933,13 +952,17 @@ function renderWebull(w){
   const pb=$("webullpos"); if(!pb) return;
   const tb=$("webulltrades"), chipEl=$("c-webull"), det=$("webulldetail"),
         kvEl=$("webullmandate"), bal=$("webullbroker"), note=$("webullnote"),
-        tag=$("t-webull");
+        tag=$("t-webull"), halt=$("webullhalt");
   if(!w){
     // The endpoint did not answer. That is not "nothing has traded": it is
     // "this panel knows nothing", and it has to read that way.
     chip(chipEl,"no answer","dead");
     det.textContent="/api/webull did not answer. Nothing below is current.";
     kvEl.innerHTML=""; bal.textContent=""; note.textContent="";
+    // Cleared rather than left standing. A halt banner from a previous refresh
+    // sitting above a panel that now knows nothing would be asserting a fact
+    // this page can no longer see.
+    if(halt){halt.className="halt"; halt.innerHTML="";}
     pb.innerHTML='<tr><td colspan="6" class="empty">no reading</td></tr>';
     tb.innerHTML='<tr><td colspan="9" class="empty">no reading</td></tr>';
     return;
@@ -958,6 +981,38 @@ function renderWebull(w){
   }
   det.textContent=w.detail||"";
   tag.textContent=(w.venue||"no venue named")+" · the mandate · every trade";
+
+  // ---- the venue halt. The dangerous case, said first and said loudly.
+  //
+  // The operator's decision was "halt everything until it returns", and they
+  // were told what it costs: an open position cannot be closed while the venue
+  // is unreachable. That consequence is made loud here rather than left to be
+  // inferred from a chip, and what is at risk is spelled out -- symbol,
+  // quantity, cost basis -- because a count is not something anyone can act on.
+  if(halt){
+    if(w.halted){
+      const held=w.stranded||[];
+      halt.className="halt on";
+      halt.innerHTML=`<b>⚠ VENUE HALTED — TRADING IS STOPPED</b><br>`
+        +`No order is being sent to ${esc(w.venue||"the venue")}: not an entry, `
+        +`and <b>not an exit</b>.`
+        +(held.length
+          ? `<span class="held">⚠ ${held.length} OPEN POSITION`
+            +`${held.length>1?"S":""} CANNOT BE CLOSED — `
+            // The WHOLE OCC symbol, not the tail the tables abbreviate to.
+            // This is the one row an operator may have to act on by hand, at
+            // the venue's own screen, and the expiry is half of what they
+            // would have to type.
+            +held.map(h=>`${esc(String(h.symbol||"unknown contract"))} `
+                +`×${h.quantity} at cost ${money(h.cost_basis)}`).join(" · ")
+            +` · ${money(w.stranded_cost_basis)} at risk in total</span>`
+          : `<span class="held">Nothing is open, so nothing is stranded.</span>`)
+        +`<span class="why">${esc(w.halt_reason||"no reason recorded")}`
+        +` · ${esc(w.halt_note||"")}</span>`;
+    }else{
+      halt.className="halt"; halt.innerHTML="";
+    }
+  }
 
   // ---- the mandate. The operator's money, and only the operator's money.
   const m=w.mandate||{};
