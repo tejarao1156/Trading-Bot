@@ -14,6 +14,7 @@ import pytest
 from tbot.compute.marketview import build_view
 from tbot.config import load_config
 from tbot.data.chain import ChainSnapshot, OptionQuote
+from tbot.market_calendar import ET
 from tbot.research.lab import (
     BOOKS,
     BookSpec,
@@ -849,14 +850,21 @@ def test_every_strategy_book_differs_from_the_control_in_one_place():
     A book that also varied its tenor, cap, hold or target would be two
     experiments at once, and the leaderboard could not say which half moved the
     number.
-    """
-    from tbot.research.lab import BOOKS
 
-    control = next(b for b in BOOKS if b.book_id == "C_middle")
+    Scoped to `SIGNAL_BOOKS`, which is the family C_middle is the control for.
+    The scheduled family has its own controls -- one per axis, at that axis's
+    own entry time -- and
+    ``test_every_scheduled_book_differs_from_its_control_in_one_place`` checks
+    them against those rather than against a book they were never meant to
+    resemble.
+    """
+    from tbot.research.lab import SIGNAL_BOOKS
+
+    control = next(b for b in SIGNAL_BOOKS if b.book_id == "C_middle")
     economics = ("dte_min", "dte_max", "max_cost_per_contract",
                  "max_hold_hours", "target_fraction", "capital",
                  "act_threshold", "dte_aware")
-    for book in BOOKS:
+    for book in SIGNAL_BOOKS:
         if book.book_id in ("A_short", "B_long", "C_middle"):
             continue
         for attr in economics:
@@ -871,11 +879,18 @@ def test_every_strategy_has_a_mirror_and_every_mirror_has_a_parent():
     A rule and its inverse trade the same cycles in opposite directions, so the
     difference between their P&L is the direction while the sum of their losses
     is the friction they both paid. A lone inverted book would measure neither.
+
+    Scoped to `SIGNAL_BOOKS`. A scheduled book cannot be mirrored by inverting a
+    reading -- it has no reading to invert, which is why ``invert`` raises on
+    one -- so its pair is a second book declaring the other side at the same
+    instant, and
+    ``test_the_untested_side_is_paired_with_a_call_at_the_same_instant`` checks
+    that instead.
     """
-    from tbot.research.lab import BOOKS
+    from tbot.research.lab import SIGNAL_BOOKS
 
     by_signal: dict[str, set[bool]] = {}
-    for book in BOOKS:
+    for book in SIGNAL_BOOKS:
         if book.book_id in ("A_short", "B_long"):
             continue      # the economics books, deliberately unmirrored
         by_signal.setdefault(book.signal, set()).add(book.invert)
@@ -1810,3 +1825,779 @@ def test_the_exemplar_rows_are_no_denser_than_the_heartbeat(lab, view, monkeypat
     assert len(skips) <= 2 * len(books), (
         f"{len(skips)} exemplar rows over two buckets for {len(books)} books: "
         f"these are keyed per minute again")
+
+
+# =====================================================================
+# Scheduled books: the clock is the trigger, and what that costs.
+#
+# Every test below is named for something that would otherwise go wrong
+# quietly -- a book that fires and is not distinguishable from one that
+# predicted something, a book that does not fire and says nothing, twelve
+# books at one instant counted as twelve draws, or a schedule that quietly
+# buys the lab a kinder fill.
+# =====================================================================
+OPEN_NOW = dt.datetime(2026, 9, 8, 13, 46, tzinfo=dt.UTC)   # 09:46 ET
+"""Sixteen minutes after the bell, which is ``K0946_call``'s own window."""
+
+EARLY_CLOSE = dt.date(2026, 11, 27)
+"""A real 13:00 Eastern close, from the exchange calendar rather than a list.
+
+2026 has exactly two -- this one and 2026-12-24 -- and the test that reads it
+asks the calendar rather than trusting the sentence.
+"""
+
+
+def _restamp(chain, ts):
+    """The same book, dated at ``ts``.
+
+    The quotes do not move; only the stamp does. That is enough for every
+    question here, which is about *when* a book enters and not about what the
+    entry was worth -- and inventing a price path to make it look like more
+    would be inventing data.
+    """
+    import dataclasses
+    return dataclasses.replace(chain, snapshot_ts=ts, ingest_ts=ts)
+
+
+@pytest.fixture()
+def view_at_0946(chain):
+    return build_view(_restamp(chain, OPEN_NOW), [], now=OPEN_NOW, chart=_Chart())
+
+
+@pytest.fixture()
+def session_chain():
+    """A chain with one contract in every band the scheduled roster reads.
+
+    Separate from `chain` rather than an extension of it, because widening the
+    shared fixture would change which contract every existing test picks -- and
+    a test that starts passing for a new reason is not a test any more.
+
+    Spreads are five cents throughout, matching `chain`'s, because the repriced
+    buy limit is the mid plus a quarter of the spread and the simulator fills a
+    buy at the ask: a wider book rests instead of filling, which is a real path
+    with its own test and not the one being exercised here.
+    """
+    spot = 356.55
+    quotes = [
+        # the anchor band, 8-21 days, ~0.35 delta -- call and put
+        _quote(MIDDLE, 365.0, "C", 4.00, 4.05, delta=0.35),
+        _quote(MIDDLE, 350.0, "P", 4.00, 4.05, delta=0.35),
+        # the moneyness axis
+        _quote(MIDDLE, 380.0, "C", 1.80, 1.85, delta=0.15),
+        _quote(MIDDLE, 357.5, "C", 7.00, 7.05, delta=0.50),
+        # the tenor axis
+        _quote(SHORT, 360.0, "C", 2.00, 2.05, delta=0.35),
+        _quote(LONG, 370.0, "C", 8.00, 8.05, delta=0.35),
+    ]
+    return ChainSnapshot(source="cboe_delayed", snapshot_ts=NOW, ingest_ts=NOW,
+                         spot=spot, quotes=quotes, publisher_stamped=True)
+
+
+def _scheduled_specs():
+    from tbot.research.lab import SCHEDULED_BOOKS
+    return SCHEDULED_BOOKS
+
+
+# ------------------------------------------------------- it fires on its clock
+def test_a_scheduled_book_fires_on_its_clock(lab, view_at_0946):
+    """The whole point, and the thing that was missing.
+
+    The signal books are correctly silent -- `Regime.direction` is strict, news
+    clusters are single-source -- and the desk produced one entry a day for four
+    consecutive sessions against a thirty-trade floor. A book triggered by the
+    clock fires on the session rather than on the extreme, and this is the test
+    that it actually does rather than merely being declared.
+    """
+    report = lab.run_cycle(view_at_0946, now=OPEN_NOW)
+    fired = {b for b, row in report["books"].items() if row.get("opened")}
+    assert "K0946_call" in fired, report["books"]["K0946_call"]
+    assert "K0946_put" in fired, report["books"]["K0946_put"]
+    # A book whose window is elsewhere in the session did not, and said so.
+    assert report["books"]["K1230_call"]["outcome"] == "off_schedule"
+    assert report["books"]["K1430_call"]["outcome"] == "off_schedule"
+
+
+def test_a_scheduled_book_that_did_not_fire_still_records_why(lab, view):
+    """Absence that is not written down is indistinguishable from a dead loop.
+
+    A scheduled book is deliberately absent for about 380 of the session's 390
+    minutes. Twelve books producing nothing for six hours is exactly the silence
+    the heartbeat exists to end -- a clean exit is a failure, and because nothing
+    raises, nothing looks wrong. Every one of those cycles names the window it
+    is waiting for.
+    """
+    # `view` is stamped 10:30 ET, which is inside no book's window.
+    report = lab.run_cycle(view, now=NOW)
+    for spec in _scheduled_specs():
+        row = report["books"][spec.book_id]
+        assert row["opened"] == []
+        assert row["outcome"] == "off_schedule", spec.book_id
+        assert spec.schedule.clock() in row["why"], (
+            f"{spec.book_id} did not name the window it is waiting for: "
+            f"{row['why']!r}")
+        # The window, and never the current time. The heartbeat counts these
+        # sentences, so a reason carrying the clock is a different string on
+        # every cycle and none of them ever reaches `most_common` -- measured
+        # on a 78-cycle replay, 71 off_schedule cycles produced 71 distinct
+        # reasons and the bucket reported the four flatten cycles as the book's
+        # commonest reason instead.
+        assert f"{NOW.astimezone(ET):%H:%M}" not in row["why"]
+
+
+def test_the_heartbeat_records_the_scheduled_books_that_did_not_fire(lab, view):
+    """Counted per cycle and written to the journal, not merely returned.
+
+    The report is read by a caller that is still running. The journal is what
+    survives the restart and what `/api/lab` rebuilds the diagnosis from, and a
+    book absent from it reads as a book that stopped.
+
+    The reason has to *aggregate*, which is the part that is easy to get wrong:
+    a bucket keeps only its three commonest sentences, so a reason carrying the
+    current clock is a different string every cycle and the true reason is
+    crowded out by whatever else the book happened to say. Measured on a
+    78-cycle replay before the time was taken out of it: 71 off_schedule cycles
+    produced 71 distinct reasons and the bucket reported the four flatten cycles
+    as the book's commonest reason instead.
+    """
+    from tbot.research.lab_heartbeat import summarise
+
+    for i in range(3):
+        lab.run_cycle(view, now=NOW + dt.timedelta(seconds=30 * i))
+    lab.flush_heartbeat()
+    diag = summarise(lab.journal.rows, book_id="K1230_call")
+    assert diag["cycles"] == 3
+    assert diag["outcomes"].get("off_schedule") == 3
+    top_reason, count = next(iter(diag["why"].items()))
+    assert "12:30" in top_reason, diag["why"]
+    assert count == 3, f"the reason did not aggregate: {diag['why']}"
+
+
+# --------------------------------------------- one entry a session, and only one
+def test_a_scheduled_book_fires_once_a_session_not_once_a_cycle(lab, view_at_0946):
+    """Thirty entries in one window would be one afternoon, thirty times.
+
+    The readiness gate's Wilson interval assumes its trades are separate draws,
+    and `MIN_TRADING_DAYS` exists because thirty trades in two sessions is one
+    market condition sampled thirty times. A ten-minute window ticked once a
+    minute would reach the floor from three sessions of the same tape, which is
+    the sample floor defeated rather than reached.
+    """
+    lab.run_cycle(view_at_0946, now=OPEN_NOW)
+    book = lab.book("K0946_call")
+    assert len(book.portfolio.open_positions) == 1
+
+    opened_later = 0
+    for minute in range(1, 10):                 # the rest of the same window
+        at = OPEN_NOW + dt.timedelta(minutes=minute)
+        report = lab.run_cycle(view_at_0946, now=at)
+        row = report["books"]["K0946_call"]
+        opened_later += len(row["opened"])
+        assert row["outcome"] == "already_fired", (minute, row)
+    assert opened_later == 0
+    assert len(book.portfolio.open_positions) == 1
+
+
+def test_a_restart_does_not_hand_a_scheduled_book_a_second_entry(tmp_path,
+                                                                 view_at_0946):
+    """The supervisor restarted six times in four days once.
+
+    `fired_on` is derived from the book's own replayed state rather than from a
+    counter, so a restart mid-window cannot give a book a second entry on the
+    same session -- which a counter would, every single time.
+    """
+    cfg = load_config({"TBOT_DATA_DIR": str(tmp_path)})
+    path = tmp_path / "lab.jsonl"
+    first = StrategyLab.build(cfg, journal_path=path, now=OPEN_NOW)
+    first.run_cycle(view_at_0946, now=OPEN_NOW)
+    assert first.book("K0946_call").portfolio.open_positions
+
+    revived = StrategyLab.build(cfg, journal_path=path, now=OPEN_NOW)
+    report = revived.run_cycle(view_at_0946,
+                               now=OPEN_NOW + dt.timedelta(minutes=2))
+    row = report["books"]["K0946_call"]
+    assert row["opened"] == []
+    assert row["outcome"] == "already_fired"
+
+
+def test_the_sample_floor_was_not_lowered_to_reach_it_faster():
+    """The point is to reach thirty faster, never to pretend thirty is reached.
+
+    Every number a scheduled book could have been tempted to move is checked
+    here rather than assumed: the trade floor, the separate-sessions floor, and
+    the config key a gate profile is forbidden to contain.
+    """
+    from tbot.research.lab_gates import NEVER_LOOSENED
+    from tbot.research.metrics import MIN_SAMPLE
+    from tbot.research.readiness import MIN_TRADING_DAYS
+
+    assert MIN_SAMPLE == 30
+    assert MIN_TRADING_DAYS == 15
+    assert "min_sample" in NEVER_LOOSENED
+    # And one entry a session means a book's own thirty trades cannot come from
+    # fewer than thirty sessions, which clears the fifteen-day floor outright.
+    assert MIN_SAMPLE >= MIN_TRADING_DAYS
+
+
+# ----------------------------------------------- the record says what fired it
+def test_a_clock_triggered_entry_is_distinguishable_from_a_signal_one(
+        lab, view_at_0946):
+    """Provenance travels, and a trigger is the strongest piece of it.
+
+    A clock entry makes no claim about direction at all: the side was declared
+    before the session started. Read later beside a rule-selected trade at the
+    same confidence it would be the same evidence, which it is not -- so the
+    trigger is on the journal row, on the trade, and on the reading itself.
+
+    It is also what keeps `act_threshold` honest. A scheduled book records a bar
+    of 0.00 and 0.00 already means "written before the bar existed"; without the
+    trigger the two are the same row.
+    """
+    lab.run_cycle(view_at_0946, now=OPEN_NOW)
+    opens = {r["book"]: r for r in lab.journal.rows if r.get("event") == "open"}
+
+    clock_row = opens["K0946_call"]
+    assert clock_row["trigger"] == "clock"
+    assert clock_row["scheduled_at"] == "09:46"
+    assert clock_row["carried_by"] == "clock", (
+        "the reading itself must say a clock carried it, not a rule")
+    assert clock_row["act_threshold"] == 0.0
+
+    signal_rows = [r for r in opens.values() if r["trigger"] == "signal"]
+    assert signal_rows, "no rule-driven book opened, so the contrast is untested"
+    assert all(r["carried_by"] != "clock" for r in signal_rows)
+    assert all(r["scheduled_at"] == "" for r in signal_rows)
+
+
+def test_the_trigger_survives_the_close_and_the_replay(tmp_path, view_at_0946):
+    """A closed trade is what the leaderboard grades, so it has to carry it too.
+
+    The open row had the trigger and the close row did not, once. Everything the
+    gate reads comes off `LabTrade`, and a trade rebuilt from the journal that
+    lost its trigger would be graded as a rule's record.
+    """
+    cfg = load_config({"TBOT_DATA_DIR": str(tmp_path)})
+    path = tmp_path / "lab.jsonl"
+    lab = StrategyLab.build(cfg, journal_path=path, now=OPEN_NOW)
+    lab.run_cycle(view_at_0946, now=OPEN_NOW)
+    # Past the one-hour clock, so the shared exit rules close it.
+    later = OPEN_NOW + dt.timedelta(hours=1, minutes=5)
+    lab.run_cycle(build_view(_restamp(view_at_0946.snapshot, later), [],
+                             now=later, chart=_Chart()), now=later)
+    trades = lab.book("K0946_call").trades
+    assert trades, "the one-hour clock did not close the position"
+    assert trades[0].trigger == "clock"
+    assert trades[0].scheduled_at == "09:46"
+    assert trades[0].as_result().provenance == "M"
+
+    revived = StrategyLab.build(cfg, journal_path=path, now=OPEN_NOW)
+    assert revived.book("K0946_call").trades[0].trigger == "clock"
+
+
+def test_a_row_written_before_the_trigger_existed_reads_as_a_signal():
+    """Silence here means a rule, because no scheduled book existed to write one.
+
+    The opposite reading of the opposite default: an absent `act_threshold` is
+    read as 0.0 because an unknown bar must never be assumed to be the strict
+    one, while an absent trigger is known rather than unknown.
+    """
+    from tbot.research.lab import _trade_from_row
+
+    trade = _trade_from_row({
+        "book": "A_short", "occ": "TSLA260911C00360000",
+        "opened_at": "2026-09-08T14:00:00+00:00", "ts": "2026-09-08T15:00:00+00:00",
+        "entry": 3.0, "exit": 3.4, "quantity": 1})
+    assert trade.trigger == "signal"
+    assert trade.scheduled_at == ""
+    assert trade.act_threshold == 0.0
+
+
+def test_the_readiness_gate_refuses_a_clock_triggered_book_and_says_so_first(lab):
+    """A book with a perfect record of clock entries has still measured nothing
+    about a signal, and `summary()` quotes `failures[0]`.
+
+    A qualification that sits in a field nobody opens is how a scheduled book's
+    record gets quoted as a reason to let the desk act.
+    """
+    book = lab.book("K0946_call")
+    day = dt.date(2026, 6, 1)
+    book.trades = [
+        _trade(book.spec.book_id, net=140.0 if i % 10 < 8 else -60.0,
+               opened=day + dt.timedelta(days=i))
+        for i in range(40)]
+    verdict = book.readiness(n_trials=1)
+    assert verdict.ready is False
+    assert "CLOCK-TRIGGERED" in verdict.summary()
+    assert "CLOCK-TRIGGERED" in verdict.failures[0]
+
+
+def test_the_leaderboard_row_says_a_clock_bought_it(lab):
+    """A bar of 0.00 read on its own is the loosest row on the board.
+
+    It is not a threshold that was cleared; it is a book whose threshold is not
+    the gate. The row has to say which, because the eye goes to the number.
+    """
+    board = {s.spec.book_id: s for s in lab.leaderboard()}
+    assert "CLOCK 09:46 C" in board["K0946_call"].summary()
+    assert "CLOCK" not in board["C_middle"].summary()
+
+
+# ----------------------------------------------- execution is not flattered
+def test_execution_is_not_flattered_for_a_clock_triggered_book(lab,
+                                                               view_at_0946):
+    """A kind simulator produces a strategy that dies on contact with a venue.
+
+    The clock loosens what gates *entry*. It may not touch what models a fill,
+    and this reads the fill the book actually got rather than the constructor's
+    defaults: the spread was crossed in full and the real fee schedule was
+    charged on invented money.
+    """
+    from tbot.research.lab_gates import NEVER_LOOSENED, SCHEDULED
+
+    lab.run_cycle(view_at_0946, now=OPEN_NOW)
+    row = next(r for r in lab.journal.rows
+               if r.get("event") == "open" and r["book"] == "K0946_call")
+    quote = view_at_0946.quote(row["occ"])
+    assert row["entry"] == quote.ask, "a fill must pay the whole displayed spread"
+    assert row["fees"] > 0.0, "the venue's fee schedule applies to invented money"
+
+    broker = lab.book("K0946_call").broker
+    assert broker.crossing == 1.0
+    assert broker.respect_quote_size is True
+    assert broker.assumed_size_when_unknown == 1
+    assert broker.commission_per_contract is None
+
+    # And the profile itself cannot reach any execution key.
+    base = {"target_friction_multiple": 10.0, "max_spread_fraction": 0.05}
+    out = SCHEDULED.config(dict(base), target_fraction=0.35)
+    touched = {k for k in out if out[k] != base.get(k, out[k])}
+    assert not (touched & NEVER_LOOSENED)
+
+
+def test_the_live_desk_settings_are_untouched_by_the_scheduled_books():
+    """The lab is a side desk. The scheduled family is a side desk on a clock.
+
+    Named one at a time rather than asserted in a sentence: the threshold, the
+    chart cap, the float, both halts and the live gate profile.
+    """
+    from tbot.config import DEFAULTS
+    from tbot.research.lab_gates import LIVE
+
+    assert DEFAULTS["learning_act_threshold"] == 0.44
+    assert DEFAULTS["chart_cap"] == 0.35
+    assert DEFAULTS["capital"] == 500.0
+    assert DEFAULTS["drawdown_halt_fraction"] == 0.5
+    assert DEFAULTS["kill_switch_daily_loss_fraction"] == 0.5
+    assert DEFAULTS["consecutive_loss_days"] == 2
+    assert LIVE.act_threshold == 0.44
+    assert LIVE.max_concurrent_positions == 1
+
+    base = load_config({})
+    for spec in _scheduled_specs():
+        out = spec.config(base)
+        for key in ("learning_act_threshold", "chart_cap",
+                    "drawdown_halt_fraction", "kill_switch_daily_loss_fraction",
+                    "consecutive_loss_days", "target_friction_multiple"):
+            assert out[key] == base[key], (
+                f"{spec.book_id} moved {key}, which belongs to the live desk")
+
+
+# ------------------------------------------------- correlated is not independent
+def test_no_more_than_three_scheduled_books_share_one_instant_and_side():
+    """Twelve books in one minute are one market event written down twelve times.
+
+    This is the correlation decision, enforced. Three is a control plus two arms,
+    which is what an axis needs; beyond that the session's twelve observations
+    collapse towards a handful of instants and the leaderboard would be reading
+    one tape repeatedly.
+
+    Books that *do* share an instant must at least differ in the order they
+    would place or in how long they hold it -- otherwise they are the same trade
+    recorded twice under two names.
+    """
+    from collections import Counter
+
+    from tbot.research.lab import MAX_SCHEDULED_PER_INSTANT
+
+    specs = _scheduled_specs()
+    instants = Counter((s.schedule.minutes_after_open, s.schedule.side)
+                       for s in specs)
+    for key, n in instants.items():
+        assert n <= MAX_SCHEDULED_PER_INSTANT, f"{key} carries {n} books"
+    assert len(instants) >= 6, (
+        f"twelve books at {len(instants)} instants is not a spread session")
+
+    groups: dict[tuple, list] = {}
+    for spec in specs:
+        groups.setdefault((spec.schedule.minutes_after_open,
+                           spec.schedule.side), []).append(spec)
+    for key, books in groups.items():
+        shapes = {(b.dte_min, b.dte_max, b.effective_delta_min,
+                   b.effective_delta_max, b.max_hold_hours) for b in books}
+        assert len(shapes) == len(books), (
+            f"{key}: two books would place the identical order and hold it the "
+            f"identical time, which is one observation with two names")
+
+
+def test_the_report_states_how_many_instants_the_scheduled_books_share(lab):
+    """A reader counting twelve rows will count twelve observations unless told.
+
+    The number of distinct instants is what bounds how much independent evidence
+    one session can contain, so it goes on the page with the leaderboard rather
+    than into a docstring.
+    """
+    text = lab.report()
+    assert "CLOCK-TRIGGERED at 6 distinct instant(s)" in text
+    assert "correlated" in text and "never pooled" in text
+    # And the exploring line counts the twelve books it describes rather than
+    # the whole roster. It read the profile off the first exploring book, which
+    # was right while there was one profile and wrong the moment there were two:
+    # "24 books EXPLORING on the 'explore' profile" for a roster where half of
+    # them run 'scheduled'.
+    assert "12 book(s) EXPLORING on the 'explore' profile" in text
+    assert "24 book(s) EXPLORING" not in text
+
+
+def test_every_scheduled_configuration_is_counted_as_its_own_trial(tmp_path):
+    """Twelve more books raise the bar for every book, including the control.
+
+    A lab that tries twenty-four configurations and reports the best without
+    saying it tried twenty-four is the overfitting this repository has already
+    documented. The scheduled family's five axes are all in the trial key, so
+    moving a book from 09:46 to 14:30 is the new configuration it is.
+    """
+    from tbot.research.lab import BOOKS
+
+    registry = TrialRegistry(path=tmp_path / "trials.json")
+    cfg = load_config({"TBOT_DATA_DIR": str(tmp_path)})
+    lab = StrategyLab.build(cfg, journal_path=tmp_path / "lab.jsonl",
+                            registry=registry, now=NOW)
+    assert registry.n == len(BOOKS) == 24
+    keys = [s.trial_key() for s in BOOKS]
+    assert len(set(keys)) == len(keys), "two books register as one configuration"
+    for spec in _scheduled_specs():
+        assert "schedule=" in spec.trial_key()
+        assert spec.trial()["trigger"] == "clock"
+    # The widening actually reaches a book's interval.
+    book = lab.book("K0946_call")
+    day = dt.date(2026, 6, 1)
+    book.trades = [_trade(book.spec.book_id, net=120.0 if i % 10 < 7 else -60.0,
+                          opened=day + dt.timedelta(days=i)) for i in range(40)]
+    assert book.readiness(n_trials=lab.n_trials).wilson_low < \
+        book.readiness(n_trials=1).wilson_low
+
+
+# ------------------------------------------------------------- the roster
+def test_every_scheduled_book_differs_from_its_control_in_one_place():
+    """An axis with two things moving measures neither.
+
+    Each axis has its control at its *own* entry time, so the moneyness books
+    are compared with the 11:00 call and the tenor books with the 12:30 call --
+    never with a book at a different time of day, which would confound the axis
+    with the minute it happened to be measured at.
+    """
+    specs = {s.book_id: s for s in _scheduled_specs()}
+    axes = {
+        "K1100_call": ("K0946_call", "minute"),
+        "K1230_call": ("K0946_call", "minute"),
+        "K1430_call": ("K0946_call", "minute"),
+        "K0946_put": ("K0946_call", "side"),
+        "K1430_put": ("K1430_call", "side"),
+        "K0946_call_hold30m": ("K0946_call", "hold"),
+        "K0946_call_hold3h": ("K0946_call", "hold"),
+        "K1100_call_delta15": ("K1100_call", "delta"),
+        "K1100_call_delta50": ("K1100_call", "delta"),
+        "K1230_call_dte1_7": ("K1230_call", "dte"),
+        "K1230_call_dte22_45": ("K1230_call", "dte"),
+    }
+    assert set(axes) | {"K0946_call"} == set(specs), (
+        "a scheduled book exists with no control to be read against")
+
+    def shape(s):
+        return {
+            "minute": s.schedule.minutes_after_open,
+            "side": s.schedule.side,
+            "hold": s.max_hold_hours,
+            "delta": (s.effective_delta_min, s.effective_delta_max),
+            "dte": (s.dte_min, s.dte_max),
+            "cap": s.max_cost_per_contract,
+            "target": s.target_fraction,
+            "capital": s.capital,
+            "gates": s.gates,
+            "window": s.schedule.window_minutes,
+            "dte_aware": s.dte_aware,
+        }
+
+    for book_id, (control_id, axis) in axes.items():
+        mine, theirs = shape(specs[book_id]), shape(specs[control_id])
+        differ = {k for k in mine if mine[k] != theirs[k]}
+        assert differ == {axis}, (
+            f"{book_id} differs from {control_id} in {sorted(differ)}, not only "
+            f"in {axis}")
+
+
+def test_the_untested_side_is_paired_with_a_call_at_the_same_instant():
+    """The book has never bought a put, so the downside is completely untested.
+
+    Every book this repository has run buys calls: the mirrors invert a reading
+    which on most days does not exist, so no put has ever reached a fill. A
+    declared side is the only thing that tests it without waiting for a rule to
+    read "down", and a lone put book would measure the side and the minute at
+    once -- so each is paired with a call identical in every other parameter.
+    """
+    specs = _scheduled_specs()
+    puts = [s for s in specs if s.schedule.side == "P"]
+    assert len(puts) >= 2, "the downside is still barely tested"
+    for put in puts:
+        twins = [c for c in specs
+                 if c.schedule.side == "C"
+                 and c.schedule.minutes_after_open == put.schedule.minutes_after_open
+                 and c.max_hold_hours == put.max_hold_hours
+                 and (c.dte_min, c.dte_max) == (put.dte_min, put.dte_max)
+                 and (c.effective_delta_min, c.effective_delta_max)
+                 == (put.effective_delta_min, put.effective_delta_max)]
+        assert len(twins) == 1, f"{put.book_id} has no call to be read against"
+
+
+def test_a_scheduled_put_book_buys_a_put_and_never_a_call(lab, view_at_0946):
+    """A declared side is a hard constraint, not a penalty on the wrong one.
+
+    `_flow_factor` returns 0.35 for a contract on the wrong side of the view --
+    a penalty, which at a bar of 0.00 stops being fatal. The side filter runs
+    before scoring, and this is the test that it still does when nothing else
+    could stop it.
+    """
+    lab.run_cycle(view_at_0946, now=OPEN_NOW)
+    for book_id, right in (("K0946_put", "P"), ("K0946_call", "C")):
+        row = next(r for r in lab.journal.rows
+                   if r.get("event") == "open" and r["book"] == book_id)
+        assert view_at_0946.quote(row["occ"]).right == right, book_id
+
+
+def test_a_scheduled_hold_fires_from_its_own_window_not_from_the_bell():
+    """B_long's six-hour clock could fire on 3% of the minutes it could open in.
+
+    The generic version of this test averages over every openable minute, which
+    is meaningless for a book that opens in exactly one ten-minute window. The
+    question for a scheduled book is whether its hold fits from the *latest*
+    minute of its own window, and a hold that does not is a parameter that does
+    nothing while the bell decides every exit.
+    """
+    from tbot.market_calendar import session_for
+    from tbot.risk.exits import too_late_to_open, trading_hours_between
+
+    day = dt.date(2026, 9, 8)
+    session = session_for(day)
+    for spec in _scheduled_specs():
+        rules = spec.exit_rules()
+        window = spec.schedule.window(day)
+        assert window is not None, f"{spec.book_id} has no window on a full day"
+        opens, closes = window
+        assert not too_late_to_open(opens, rules), (
+            f"{spec.book_id} opens inside the flatten window")
+        flatten = session.close - dt.timedelta(minutes=rules.close_before_end_min)
+        assert trading_hours_between(closes, flatten) >= spec.max_hold_hours, (
+            f"{spec.book_id}: a {spec.max_hold_hours:.1f}h hold entered at the "
+            f"end of its window is closed by the bell, so the hold is not what "
+            f"is being tested")
+
+
+def test_a_short_session_gives_a_scheduled_book_no_window_rather_than_a_moved_one():
+    """Holidays and early closes come from the exchange calendar, never a list.
+
+    A 13:00 close is 210 minutes long, so a book declared 300 minutes after the
+    open has no window at all. Clamping it to the close would run the afternoon
+    experiment at 12:59 and report it under the morning book's name.
+    """
+    from tbot.market_calendar import session_for
+
+    session = session_for(EARLY_CLOSE)
+    assert session is not None
+    assert (session.close - session.open) == dt.timedelta(minutes=210), (
+        "the calendar no longer calls this an early close; re-read it")
+
+    specs = {s.book_id: s for s in _scheduled_specs()}
+    assert specs["K0946_call"].schedule.window(EARLY_CLOSE) is not None
+    assert specs["K1430_call"].schedule.window(EARLY_CLOSE) is None
+    assert specs["K1430_put"].schedule.window(EARLY_CLOSE) is None
+    # And a day the market is shut has no window for anything.
+    assert specs["K0946_call"].schedule.window(dt.date(2026, 9, 5)) is None
+
+
+# ------------------------------------------------- the declaration is checked
+def test_a_scheduled_book_cannot_also_name_a_rule():
+    """Two triggers with no record of which one fired is not a configuration.
+
+    Every one of these produced a book whose description and whose behaviour
+    could come apart, which is worse than a book that does not exist: it
+    produces evidence under the wrong name.
+    """
+    from tbot.research.lab import SCHEDULED_CAP
+    from tbot.research.lab_gates import SCHEDULED
+    from tbot.research.lab_schedule import ScheduledEntry
+
+    def build(**kw):
+        base = dict(book_id="X", name="x", dte_min=8, dte_max=21,
+                    max_cost_per_contract=SCHEDULED_CAP, max_hold_hours=1.0,
+                    target_fraction=0.35, hypothesis="a test", gates=SCHEDULED.name)
+        return BookSpec(**{**base, **kw})
+
+    with pytest.raises(ValueError, match="go together"):
+        build(signal="momentum", schedule=ScheduledEntry(16, "C"))
+    with pytest.raises(ValueError, match="go together"):
+        build(signal="clock")
+    with pytest.raises(ValueError, match="written twice"):
+        build(signal="clock", schedule=ScheduledEntry(16, "C"), invert=True)
+    # And the one that is right builds.
+    assert build(signal="clock", schedule=ScheduledEntry(16, "C")).trigger == "clock"
+
+
+def test_a_book_may_narrow_its_delta_band_and_never_widen_it():
+    """A book running on gates its profile does not describe is a book reporting
+    a result from a search nobody registered.
+
+    Raised rather than clamped: clamping would run a different experiment under
+    the declared name, which is the failure `ScheduledEntry.window` refuses in
+    the other direction.
+    """
+    from tbot.research.lab_gates import SCHEDULED
+    from tbot.research.lab_schedule import ScheduledEntry
+
+    def build(**kw):
+        base = dict(book_id="X", name="x", dte_min=8, dte_max=21,
+                    max_cost_per_contract=1000.0, max_hold_hours=1.0,
+                    target_fraction=0.35, hypothesis="a test",
+                    gates=SCHEDULED.name, signal="clock",
+                    schedule=ScheduledEntry(16, "C"))
+        return BookSpec(**{**base, **kw})
+
+    with pytest.raises(ValueError, match="never widen"):
+        build(delta_min=SCHEDULED.single_leg_delta_min - 0.01)
+    with pytest.raises(ValueError, match="never widen"):
+        build(delta_max=SCHEDULED.single_leg_delta_max + 0.01)
+    with pytest.raises(ValueError, match="inverted"):
+        build(delta_min=0.40, delta_max=0.30)
+    narrowed = build(delta_min=0.25, delta_max=0.45)
+    assert narrowed.config(load_config({}))["single_leg_delta_min"] == 0.25
+    assert narrowed.config(load_config({}))["single_leg_delta_max"] == 0.45
+
+
+def test_a_schedule_refuses_a_side_that_is_not_a_side():
+    from tbot.research.lab_schedule import ScheduledEntry
+
+    with pytest.raises(ValueError, match="'C' or 'P'"):
+        ScheduledEntry(16, "X")
+    with pytest.raises(ValueError, match="width"):
+        ScheduledEntry(16, "C", window_minutes=0)
+    with pytest.raises(ValueError, match="timezone-aware"):
+        ScheduledEntry(16, "C").is_open(dt.datetime(2026, 9, 8, 9, 46))
+
+
+def test_a_clock_reading_is_not_a_conviction_and_cannot_pick_a_contract(
+        view_at_0946):
+    """The number in the confidence field is a constant, and it cancels out.
+
+    Every contract in a scheduled book's band receives the identical reading, so
+    what orders them is flow, the volatility re-weighting and reachability --
+    never this number. It is carried by "clock" so no downstream record can
+    credit a rule for it, and the act threshold it feeds is 0.00, so it is
+    compared against nothing.
+    """
+    from tbot.research.lab_gates import SCHEDULED
+    from tbot.research.lab_signals import CLOCK_READING, clock, reading_for
+
+    up = clock(view_at_0946, side="C")
+    down = clock(view_at_0946, side="P")
+    assert up.confidence == down.confidence == CLOCK_READING
+    assert up.direction == "up" and down.direction == "down"
+    assert up.carried_by == "clock" and down.carried_by == "clock"
+    assert not up.blockers, "a clock reading must not be blocked as a news event"
+    assert SCHEDULED.act_threshold == 0.0
+
+    with pytest.raises(ValueError):
+        clock(view_at_0946, side="X")
+    with pytest.raises(ValueError, match="supply the side"):
+        reading_for(view_at_0946, "clock")
+    with pytest.raises(ValueError, match="cannot be imposed"):
+        reading_for(view_at_0946, "momentum", side="C")
+
+
+def test_a_clock_book_still_refuses_to_trade_on_data_it_cannot_price(chain):
+    """The clock decides *whether*, and it does not decide *anything else*.
+
+    A book that cannot price a contract must not buy one, so the data-quality
+    gate every other signal passes through applies here too -- and when it
+    fires, the heartbeat says so rather than reporting the schedule.
+    """
+    import dataclasses
+
+    from tbot.research.lab_signals import clock
+
+    # The *book* is six hours old and the fetch is now, which is what staleness
+    # means: `_restamp` moves both stamps together and would report an age of
+    # zero. Age alone bottoms out at 0.62, just above the 0.60 bar, so the
+    # second half of the scenario is a measured disagreement with an independent
+    # source -- which is a real way to be unpriceable rather than a contrived
+    # one.
+    stale = dataclasses.replace(chain, snapshot_ts=OPEN_NOW - dt.timedelta(hours=6),
+                                ingest_ts=OPEN_NOW)
+    view = build_view(stale, [], now=OPEN_NOW, chart=_Chart(),
+                      cross_source_error=0.10)
+    assert view.accuracy is not None and not view.accuracy.is_tradeable, (
+        "the fixture is no longer stale enough to exercise the gate")
+    assert clock(view, side="C") is None
+    # And a side that is not a side still raises here, rather than being
+    # swallowed by the market check above: a misconfigured book must not look
+    # like a quiet one on a degraded feed and raise only on the good days.
+    with pytest.raises(ValueError, match="'C' or 'P'"):
+        clock(view, side="X")
+
+
+# --------------------------------------------------- a whole simulated session
+def test_a_simulated_session_produces_one_observation_from_every_scheduled_book(
+        tmp_path, session_chain):
+    """The count the whole change exists for, measured end to end.
+
+    Twelve books, twelve entries, twelve closes, from one session ticked minute
+    by minute -- against the zero the twelve signal books produce on a chain
+    with no extreme in it. It also checks the two halves of the claim that are
+    easy to assert and hard to satisfy: every position is closed inside the
+    session, and no book entered twice.
+    """
+    from tbot.market_calendar import session_for
+
+    day = dt.date(2026, 9, 8)
+    session = session_for(day)
+    cfg = load_config({"TBOT_DATA_DIR": str(tmp_path)})
+    lab = StrategyLab.build(cfg, journal_path=tmp_path / "lab.jsonl",
+                            now=session.open)
+    minute = session.open
+    while minute < session.close:
+        view = build_view(_restamp(session_chain, minute), [], now=minute)
+        lab.run_cycle(view, now=minute)
+        minute += dt.timedelta(minutes=1)
+    lab.flush_heartbeat()
+
+    entries, closes = {}, {}
+    for spec in _scheduled_specs():
+        book = lab.book(spec.book_id)
+        entries[spec.book_id] = len(book.trades) + len(book.portfolio.open_positions)
+        closes[spec.book_id] = len(book.trades)
+
+    assert sum(entries.values()) == 12, (
+        f"{sum(entries.values())} entries from twelve scheduled books: "
+        f"{entries}")
+    assert all(n == 1 for n in entries.values()), entries
+    assert sum(closes.values()) == 12, (
+        f"{sum(closes.values())} closed round trips; a position carried past "
+        f"the bell breaks the books' own rule that this universe is never held "
+        f"overnight: {closes}")
+    # No chart is supplied, so every rule-driven book is correctly silent --
+    # which is the contrast the scheduled family exists to remove.
+    assert all(not lab.book(s.book_id).trades for s in BOOKS
+               if s.schedule is None)
+    # Every trade is modelled and clock-triggered, and says so.
+    for spec in _scheduled_specs():
+        trade = lab.book(spec.book_id).trades[0]
+        assert trade.trigger == "clock"
+        assert trade.as_result().provenance == "M"
+        assert trade.opened == day

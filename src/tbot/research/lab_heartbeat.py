@@ -18,17 +18,24 @@ exceptions.
 So every book records an outcome on every cycle. Exactly one, chosen by the
 precedence in :data:`OUTCOMES`, with the reason and the numbers behind it.
 
-**The volume, and what is done about it.** Twelve books over a 390-cycle session
-is about 4,700 rows a day into an append-only file that is read back in full at
-every start. Over a two-week run that is 65,000 rows, and the cost is not the
+**The volume, and what is done about it.** Twenty-four books over a 390-cycle
+session is about 9,400 rows a day into an append-only file that is read back in
+full at every start -- it was 4,700 at twelve books, and the scheduled roster
+doubled it. Over a two-week run that is 131,000 rows, and the cost is not the
 disk: it is that the entries and closes the leaderboard is rebuilt from would be
 buried under fifty times their number in heartbeats, and `lab_journal`'s own
 docstring is already about exactly this arithmetic.
 
 The rows are therefore **aggregated into five-minute buckets**, one row per book
-per bucket, written when the bucket closes. That bounds a session at 12 x 78 =
-936 rows -- a fifth of the raw count -- while losing no count: every cycle is
+per bucket, written when the bucket closes. That bounds a session at 24 x 78 =
+1,872 rows -- a fifth of the raw count -- while losing no count: every cycle is
 still in ``cycles``, and every outcome is still in ``outcomes``.
+
+The ratio is what matters and it does not move with the roster: a book added is
+78 rows a session rather than 390, whatever the roster is. The absolute figures
+above are restated when the count changes, because a stated measurement that
+silently goes stale is the failure this file exists to end in the other
+direction.
 
 Five minutes rather than fifteen for two measured reasons. It is the cadence of
 the five-minute bars the chart is read from, so the heartbeat can never be
@@ -80,6 +87,8 @@ OUTCOMES: tuple[str, ...] = (
     "below_bar",
     "no_candidate",
     "no_signal",
+    "off_schedule",
+    "already_fired",
     "no_chain",
     "flatten",
     "unrecorded",
@@ -104,6 +113,19 @@ entry is the decision under test, and the exit was taken by the shared rules.
 * ``no_candidate`` -- the rule had a view and no contract cleared tenor, cost,
   liquidity and delta.
 * ``no_signal`` -- the rule had no view. Frequent and valid; never a default.
+* ``off_schedule`` -- a clock-triggered book, outside its own entry window. By
+  far the commonest outcome for a scheduled book and the one it would be
+  easiest to leave unwritten: a book that fires in one ten-minute window is
+  deliberately absent for the other 380 minutes, and absence that is not
+  recorded is indistinguishable from a book that has stopped working. The
+  reason names the window, so "it is 11:04 and this book fires at 09:46" is
+  readable off the row.
+* ``already_fired`` -- a clock-triggered book still inside its window, which
+  has already taken its one entry for the session. Separate from
+  ``off_schedule`` on purpose: the two are the difference between a schedule
+  that has not come round and a schedule that has been honoured, and reporting
+  the second as the first would hide the once-a-session rule that makes a
+  scheduled book's observations independent of each other.
 * ``no_chain`` -- the view carried no rows at all, so nothing was examined.
 * ``flatten`` -- inside the session-end window, where entries are shut by the
   book's own rules. Exits still ran.

@@ -3192,6 +3192,19 @@ def create_app(state: DashboardState) -> FastAPI:
                     # which is the whole comparison the pairs exist to make.
                     "signal": s.spec.signal,
                     "invert": s.spec.invert,
+                    # What decided the entry. A clock-triggered book reports an
+                    # act threshold of 0.00, which on its own reads as the
+                    # loosest row on the board; it is not a threshold that was
+                    # cleared, it is a book whose threshold is not the gate, and
+                    # a payload that carried only the bar could not say which.
+                    "trigger": s.spec.trigger,
+                    "scheduled_at": (s.spec.schedule.clock()
+                                     if s.spec.schedule else None),
+                    "side": s.spec.schedule.side if s.spec.schedule else None,
+                    "schedule": (s.spec.schedule.describe()
+                                 if s.spec.schedule else None),
+                    "delta": [s.spec.effective_delta_min,
+                              s.spec.effective_delta_max],
                     "hypothesis": s.spec.hypothesis,
                     "dte": [s.spec.dte_min, s.spec.dte_max],
                     "max_cost_per_contract": s.spec.max_cost_per_contract,

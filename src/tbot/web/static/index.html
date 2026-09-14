@@ -1358,7 +1358,12 @@ function renderLab(d){
   tb.innerHTML=books.map(b=>{
     const net=b.net||0;
     const col=net>0?"var(--good)":net<0?"var(--bad)":"";
-    const sig=(b.signal||"conviction")+(b.invert?" (inverted)":"");
+    // A clock-triggered book's "signal" is the word "clock", which says nothing
+    // on its own. The minute and the side are what separate one scheduled book
+    // from another, and this column is the only place the reader sees them.
+    const sig=b.trigger==="clock"
+      ? `clock ${b.scheduled_at||"?"} ${b.side||"?"}`
+      : (b.signal||"conviction")+(b.invert?" (inverted)":"");
     const v=(b.verdict||"review").toUpperCase();
     // Below the sample floor nothing is scored, and the panel must not imply
     // otherwise: a book on $0.00 with no trades is not leading anything.
@@ -1368,7 +1373,12 @@ function renderLab(d){
     // A book on a looser bar than the desk says so on its own row. A
     // leaderboard line that does not carry the threshold will be read as
     // though it cleared the desk's.
-    const bar=b.exploring
+    // A clock book reports a threshold of 0.00, which as "explore 0" reads as
+    // the loosest row on the board. It is not a threshold that was cleared; the
+    // threshold is not the gate at all, and the badge has to say which.
+    const bar=b.trigger==="clock"
+      ? `<span class="muted" title="${esc(b.schedule||"")}">clock</span>`
+      : b.exploring
       ? `<span class="muted" title="acts at ${b.act_threshold}; `
         +`${b.cleared_live_bar||0} of ${b.trades} trades also cleared the live `
         +`bar">explore ${b.act_threshold}</span>` : "";

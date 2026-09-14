@@ -36,6 +36,14 @@ lose: measured on this chain a round trip costs 2.8% of premium, so the mirror
 of a book losing 2% is not a book making 2%, it is a book losing about 0.8%.
 Inversion is only worth taking when the parent's loss is larger than the round
 trip that produced it, and that is exactly what the gate measures.
+
+**One of these is not a rule at all.** :func:`clock` reads no market state and
+has no opinion; it returns the side its book was *told* to buy, at a stated
+constant, because a scheduled book's trigger is the clock and the shared scorer
+still needs a reading to multiply. It is in this registry so that ``signal``
+stays one piece of data the trial registry and the specification can be written
+from -- not because it is comparable evidence. Everything that keeps it from
+being read as evidence is in :data:`CLOCK_READING` and in `lab_schedule`.
 """
 
 from __future__ import annotations
@@ -48,7 +56,9 @@ from tbot.compute.gex import GammaRegime
 from tbot.compute.marketview import MarketView, chart_only_reading
 
 __all__ = [
+    "CLOCK_READING",
     "SIGNALS",
+    "clock",
     "invert_reading",
     "opposite",
     "reading_for",
@@ -262,12 +272,69 @@ def negative_gamma(view: MarketView) -> ConfidenceReading | None:
     return momentum(view)
 
 
+CLOCK_READING = 0.50
+"""What a clock-triggered book puts in the confidence field, and it is not one.
+
+A number is required because the shared scorer multiplies a reading by flow,
+precedent, the regime and data quality; the alternative was a second scoring
+path for scheduled books, and a book with its own scorer would be testing its
+scorer. So this is a constant, it is **stated rather than measured**, and three
+things make it impossible for it to pretend otherwise.
+
+It cannot decide anything. Every contract in a scheduled book's band receives
+exactly this reading, so it cancels out of the ordering entirely: what actually
+ranks the candidates is `_flow_factor`, `apply_volatility` and reachability. And
+`lab_gates.SCHEDULED` sets the act threshold to 0.0, so the product it feeds is
+compared against nothing -- the clock already decided.
+
+It cannot be read as conviction. The reading is carried by ``"clock"``, which
+travels through `combine_paths` into `ContractSignal.carried_by`, onto the
+journal row and onto `LabTrade.carried_by`; the trade also carries
+``trigger="clock"`` outright. A record that says a clock bought it cannot later
+be quoted as a signal that predicted something.
+
+0.50 rather than 0.90 or 1.0 because those are claims. 0.50 is `Band`'s own
+midpoint and the honest description of a rule with no directional evidence at
+all: the book asserts *when*, not *how sure*.
+"""
+
+
+def clock(view: MarketView, *, side: str) -> ConfidenceReading | None:
+    """The side this book was told to buy, at a stated non-measurement.
+
+    No market state is read except the one thing that must be: data quality. A
+    book that cannot price a contract must not buy one, and `assess_data`'s
+    tradeable test is the same gate every other signal here passes through --
+    so a scheduled book goes quiet on a degraded feed exactly as the rest do,
+    and the heartbeat records why.
+
+    Returns ``None`` rather than a blocked reading when the data is unusable, so
+    the caller's ``no_signal`` path reports the real constraint. The *schedule*
+    is checked by the caller before this is ever called; this function has no
+    view of the clock and cannot acquire one, which is what keeps the trigger in
+    one place.
+    """
+    # The side is checked first, and the order matters: a side that is not a
+    # side is a programming error, and validating it after the market check
+    # would let a misconfigured book look like a quiet one on every degraded
+    # feed and raise only on the good ones.
+    if side not in ("C", "P"):
+        raise ValueError(f"a scheduled side must be 'C' or 'P', not {side!r}")
+    if view.accuracy is None or not view.accuracy.is_tradeable:
+        return None
+    direction = "up" if side == "C" else "down"
+    return explain(
+        CLOCK_READING, direction=direction, timing="unscheduled", components={},
+        sources=["the clock"], data=view.accuracy, carried_by="clock")
+
+
 SIGNALS = {
     "conviction": conviction,
     "momentum": momentum,
     "mean_reversion": mean_reversion,
     "macd_cross": macd_cross,
     "negative_gamma": negative_gamma,
+    "clock": clock,
 }
 """Every direction generator a book may name, by name.
 
@@ -280,18 +347,35 @@ it never ran.
 
 
 def reading_for(view: MarketView, signal: str, *, invert: bool = False,
-                chart_cap: float = 1.0) -> ConfidenceReading | None:
+                chart_cap: float = 1.0, side: str | None = None
+                ) -> ConfidenceReading | None:
     """One book's full conviction for this cycle, mirrored if it is a mirror.
 
     Every signal returns a reading carrying its **own** strength, so the caller
     scores it as a single evidence path. See :func:`conviction` for why that
     matters.
+
+    ``side`` is required by, and only by, ``"clock"``: a scheduled book's
+    direction is declared rather than read, so it has to arrive from the book.
+    Passing it for any other signal is a caller error and raises, rather than
+    being ignored -- a silently dropped argument is how a book ends up running
+    a configuration it does not describe.
     """
     try:
         fn = SIGNALS[signal]
     except KeyError:
         raise KeyError(
             f"unknown lab signal {signal!r}; known: {sorted(SIGNALS)}") from None
-    reading = (fn(view, chart_cap=chart_cap) if signal == "conviction"
-               else fn(view))
+    if signal == "clock":
+        if side is None:
+            raise ValueError("the 'clock' signal has no view of its own: the "
+                             "book must supply the side it was told to buy")
+        reading = fn(view, side=side)
+    elif side is not None:
+        raise ValueError(f"signal {signal!r} reads its own direction; a side "
+                         f"cannot be imposed on it")
+    elif signal == "conviction":
+        reading = fn(view, chart_cap=chart_cap)
+    else:
+        reading = fn(view)
     return invert_reading(reading) if invert else reading

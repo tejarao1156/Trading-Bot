@@ -3,8 +3,9 @@
 Every other durable record in this project is small enough to rewrite whole —
 the lessons file, the calibration, the trial registry. This one is not, and the
 arithmetic says so plainly. A 60-second loop over a 6.5-hour session is 390
-cycles a day; twelve books each writing entries, exits, skips and refusals is on
-the order of several thousand rows a day, and the run is two weeks.
+cycles a day; twenty-four books each writing entries, exits, skips, refusals and
+a heartbeat is on the order of ten thousand rows a day, and the run is two
+weeks.
 Rewriting the whole file on every append makes the work quadratic in the number
 of rows: by the end of the run each cycle would serialise everything the lab had
 ever done in order to add one line to it, inside a cycle budget that already
