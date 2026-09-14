@@ -248,6 +248,67 @@ been conflated with `learning_mode`. Measured: an RSI-99 chart-only signal score
 
 ---
 
+## 8. The operator's plan, recorded 2026-09-14
+
+### Phase 1 — the next two weeks (now)
+Run and learn as much as possible, and try to be in profit.
+
+Ten trading days. At the lab's measured **12 observations a session** that is ~120
+observations, comfortably past the `MIN_SAMPLE` floor of 30 and the
+`MIN_TRADING_DAYS` floor of 15 — so **the readiness gate should return real
+verdicts for the first time**, on the scheduled books at least.
+
+The live desk at ~1 trade a day gives ~10 trades in the same window. That is
+**not** enough to conclude anything about the live path, and the readiness gate
+will correctly say so.
+
+**A tension worth naming rather than discovering.** "Learn as much as possible"
+and "must be in profit" pull against each other: learning requires taking trades
+that may lose, because that is how a hypothesis is falsified. Maximising profit
+means taking only high-conviction trades, which is few trades and slow learning.
+The current structure serves both by separating them — the live desk is
+conservative and the lab explores on invented money — and that separation should
+survive any pressure to make the live desk trade more.
+
+### Phase 2 — two real accounts, after two weeks
+
+**Robinhood · $500 · 3-4 trades a week · must make money**
+
+Three things to settle BEFORE that date, not on it:
+
+1. **Robinhood has no official public trading API.** Everything usable is
+   unofficial and reverse-engineered, which means it can break without notice and
+   may breach their terms. This has to be established as fact before any work is
+   planned against it — if it cannot be automated within the rules, the plan needs
+   a different broker, and that is much cheaper to learn now.
+2. **PDT applies under $25,000.** At $500, a margin account is limited to three
+   day trades per five rolling business days. "3-4 trades a week" fits only if
+   some are held overnight — and this book's own `ExitReason.SESSION_END` forbids
+   holding this universe overnight, so the two rules collide head-on. A cash
+   account avoids PDT but settles T+1, which halves the effective turns.
+3. **$500 with a $217 ticket buys ~0.25 delta.** That is the same regime the
+   paper desk is in, and its first live trade lost 45% in five minutes.
+
+**IBKR · day trading · no stated limit · maximise**
+
+IBKR has a genuine, supported, documented API (TWS / Client Portal), which makes
+it the better first real venue on engineering grounds alone. PDT still applies
+below $25,000 unless it is a cash account.
+
+The `Broker` ABC already makes a second venue mostly an adapter exercise — the
+Webull one is the template, and its five hard-won lessons carry over: synchronous
+submit, cancel in a `finally`, `spread_at_fill` from the quote the intent was
+priced against, a deterministic client order id, and explicit timeouts bounded by
+the cycle budget.
+
+### What must be true before any real money
+The readiness gate's own bar, unchanged: **two strategies, each with 30+ trades
+over 15+ trading days, net positive after costs and a 10% slippage haircut, with
+a Wilson lower bound above breakeven.** Today: 0 of 24 books qualify, and the
+live desk has 1 trade on the current ledger.
+
+---
+
 ## Credentials
 
 `.env` is mode 600 and gitignored. `SUPABASE_DB_URL`, `OPENROUTER_API_KEY` and a
