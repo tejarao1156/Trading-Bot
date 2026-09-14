@@ -23,12 +23,14 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 
 __all__ = [
+    "VENUE_READING_MAX_AGE_S",
     "CapabilityLadder",
     "CircuitBreaker",
     "Level",
     "SourceHealth",
     "SourceRegistry",
     "Status",
+    "venue_halt_reason",
 ]
 
 
@@ -55,11 +57,24 @@ class Level(StrEnum):
     L3_REDUCED = "L3"     # a non-critical source down: trade, smaller, lower ceiling
     L2_DEFENSIVE = "L2"   # degraded, or the kill switch fired: manage and exit only
     L1_FROZEN = "L1"      # an open position cannot be priced: no new risk, exits still run
-    L0_HALTED = "L0"      # the market is shut: there is nothing to trade into
+    L0_HALTED = "L0"      # nowhere to send an order: shut market, or dead venue
 
     @property
     def may_open(self) -> bool:
         return self in (Level.L4_FULL, Level.L3_REDUCED)
+
+    @property
+    def is_halted(self) -> bool:
+        """Nothing may be sent anywhere: not an entry, and not an exit.
+
+        One level rather than two, and the reason string says which of the two
+        conditions produced it -- a shut market, or a venue that cannot be
+        reached. The precedent is the kill switch, which shares ``L2_DEFENSIVE``
+        with a degraded feed for the reason written beside it: "adding a sixth
+        level would renumber a ladder that other code orders by index. The
+        reason string carries which event fired."
+        """
+        return self is Level.L0_HALTED
 
     @property
     def may_close(self) -> bool:
@@ -172,6 +187,80 @@ class SourceHealth:
         return Status.HEALTHY
 
 
+VENUE_READING_MAX_AGE_S = 300.0
+"""How old a venue liveness reading may be and still count as evidence.
+
+The loop publishes one per cycle and a cycle is budgeted at 60 seconds, so five
+minutes is several missed publishes rather than a slow afternoon. It is the same
+number the dashboard ages the chip against (``WEBULL_CHECK_STALE_S`` in
+``index.html``) and the same number the watchdog calls a stall, on purpose: one
+definition of "this has stopped being refreshed", visible in all three places.
+
+A reading older than this is **not** read as "still connected". That is the
+whole shape of the failure this repository keeps paying for -- a dashboard that
+looks fine while the feed is dead -- applied to the venue instead of to a feed.
+
+It is a **floor**, not the whole rule. ``Engine._venue_reading_max_age`` raises
+it to five of this bot's own cycles where the cadence is slower than a minute,
+because a fixed limit below the cadence would expire every reading on arrival
+and halt the desk for ever on a venue that was answering.
+"""
+
+
+def venue_halt_reason(reading: object | None, now: dt.datetime, *,
+                      max_age_s: float = VENUE_READING_MAX_AGE_S) -> str | None:
+    """Why the desk must be stopped for the venue, or ``None`` to carry on.
+
+    The operator's decision, in their words: if the venue goes down mid-session,
+    **halt everything until it returns**. They were told that an open position
+    then cannot be closed, and chose it anyway -- which is correct rather than
+    merely strict. Once the venue is authoritative the position physically lives
+    there, so there is no degraded mode that could exit it: a simulator cannot
+    sell a contract it does not hold, and pretending otherwise would put a
+    fictional flat book in front of a real one.
+
+    **``None`` in, ``None`` out, and that is the safety property, not an
+    oversight.** The argument is whatever the broker last published about
+    itself. A broker that publishes nothing -- the in-process simulator, the
+    Strategy Lab's own simulator, every test double -- is not a venue that can
+    go away: it *is* this process, reachable exactly when the loop asking is
+    running. So F4 is structurally incapable of halting a simulator desk, rather
+    than being prevented from it by a name check that a rename would defeat.
+
+    Three things halt, and all three are the absence of evidence rather than the
+    presence of a failure:
+
+    * the venue answered and said it is not connected;
+    * the venue's reading carries no time, so it cannot be shown to be current;
+    * the reading is older than ``max_age_s``, so whatever it says is about a
+      moment that has passed. A cached "connected" that has stopped being
+      refreshed is exactly the dashboard-looks-fine-while-the-feed-is-dead
+      failure, and it is the one an operator cannot see.
+    """
+    if reading is None:
+        return None
+    detail = str(getattr(reading, "detail", "") or "").strip()
+    if not bool(getattr(reading, "connected", False)):
+        return f"the venue did not answer: {detail}" if detail else (
+            "the venue did not answer")
+    checked_at = getattr(reading, "checked_at", None)
+    if checked_at is None:
+        return ("the venue's last reading carries no timestamp, so it cannot be "
+                "shown to describe now")
+    try:
+        age = (now - checked_at).total_seconds()
+    except TypeError:
+        # A naive stamp against an aware clock. An error, not a default-to-UTC:
+        # guessing a zone is how sessions end up an hour wrong, and a liveness
+        # reading guessed an hour wrong is a dead venue that reads alive.
+        return ("the venue's last reading is not timezone-aware, so its age "
+                "cannot be measured")
+    if age > max_age_s:
+        return (f"the venue has not been checked for {age:.0f}s, against a "
+                f"{max_age_s:.0f}s limit; the last reading is no longer evidence")
+    return None
+
+
 class CircuitBreaker:
     """Per-host breaker so one bad source cannot consume the cycle budget."""
 
@@ -242,12 +331,35 @@ class CapabilityLadder:
         return self._level
 
     def _target(self, now: dt.datetime, *, market_open: bool,
-                kill_switch: bool, has_unpriceable_position: bool) -> tuple[Level, str]:
+                kill_switch: bool, has_unpriceable_position: bool,
+                venue_halt: str | None = None) -> tuple[Level, str]:
         # The market being shut comes first, because when there is nothing to
         # trade into there is nothing to close into either, and L0 is the only
         # level that stops both.
         if not market_open:
             return Level.L0_HALTED, "market closed"
+        # The venue being unreachable comes next, ahead of the kill switch and
+        # ahead of every source, because it is the only other condition under
+        # which an *exit* must not be attempted.
+        #
+        # Every other impairment in this ladder leaves closing available, and
+        # the reasoning for that is written twice above: "a bot that loses a
+        # data feed and can therefore no longer sell what it already holds has
+        # the failure exactly backwards." A dead venue is the case where that
+        # reasoning does not apply and the opposite is true. The position is
+        # *at* the venue. There is no other party to sell it to, no simulator
+        # that can stand in, and an order aimed at a venue that is not there is
+        # not a smaller risk than no order -- it is an order whose outcome
+        # nobody can establish, which is the one state `WebullBroker._unsettled`
+        # exists to make rare.
+        #
+        # This is why registering the venue as a *critical source* is not the
+        # answer, even though the machinery is right there. A dead critical
+        # source yields L2_DEFENSIVE, whose `may_close` is True by design -- so
+        # the desk would go on submitting exits into a venue that cannot take
+        # them, all session, which is the exact opposite of what was asked for.
+        if venue_halt:
+            return Level.L0_HALTED, f"venue unreachable: {venue_halt}"
         # The kill switch is a ban on *new risk*, not on closing.
         #
         # It used to return L0_HALTED, sharing a level with "market closed" --
@@ -297,15 +409,25 @@ class CapabilityLadder:
 
     def evaluate(self, now: dt.datetime, *, market_open: bool = True,
                  kill_switch: bool = False,
-                 has_unpriceable_position: bool = False) -> Level:
+                 has_unpriceable_position: bool = False,
+                 venue_halt: str | None = None) -> Level:
         """Recompute the level.
 
         A downgrade applies at once. An upgrade must be confirmed on consecutive
         evaluations, so a flapping feed cannot oscillate the bot into trading.
+
+        ``venue_halt`` inherits that asymmetry rather than reimplementing it,
+        which is the reason the halt is expressed as a ladder input at all. A
+        venue that stops answering shuts the desk on the same cycle; a venue
+        that answers once does **not** re-open it, because the way back up is
+        the confirmed-upgrade path every other recovery takes. On a 60-second
+        cadence that is one extra minute of being shut against the risk of a
+        desk that opens and closes with a flapping socket.
         """
         target, reason = self._target(
             now, market_open=market_open, kill_switch=kill_switch,
             has_unpriceable_position=has_unpriceable_position,
+            venue_halt=venue_halt,
         )
         order = [Level.L0_HALTED, Level.L1_FROZEN, Level.L2_DEFENSIVE,
                  Level.L3_REDUCED, Level.L4_FULL]

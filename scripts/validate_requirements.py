@@ -141,6 +141,46 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRC = ROOT / "src"
 PACKAGE = "tbot"
 
+
+def _venue_halt_stops_everything() -> bool:
+    """F4's whole point, asserted rather than described.
+
+    Every other impairment in the ladder leaves closing available, because "a
+    bot that loses a data feed and can therefore no longer sell what it already
+    holds has the failure exactly backwards". A dead venue is the one case
+    where the opposite is true: the position physically lives at the venue, so
+    there is no other party to sell it to.
+
+    Checked as a pair, because either half alone is satisfiable by accident: a
+    level that refuses both, and an unreachable venue that actually targets it.
+    """
+    import datetime as _dt
+
+    from tbot.broker.base import VenueHealth
+    from tbot.ops.health import (
+        CapabilityLadder,
+        Level,
+        SourceRegistry,
+        venue_halt_reason,
+    )
+
+    if Level.L0_HALTED.may_close or Level.L0_HALTED.may_open:
+        return False
+    now = _dt.datetime.now(_dt.UTC)
+    reason = venue_halt_reason(
+        VenueHealth(connected=False, detail="no answer", checked_at=now), now)
+    if not reason:
+        return False
+    ladder = CapabilityLadder(SourceRegistry())
+    target, why = ladder._target(
+        now, market_open=True, kill_switch=False,
+        has_unpriceable_position=False, venue_halt=reason)
+    # And it must be inert when nothing published a reading, which is what
+    # every simulator desk looks like.
+    if venue_halt_reason(None, now) is not None:
+        return False
+    return target is Level.L0_HALTED and "venue unreachable" in why
+
 # The console script is ``tbot = tbot.app:main``; ``build`` is the wiring
 # function every deployment and every end-to-end test goes through. A symbol
 # unreachable from both of these is not in the running system.
@@ -1553,6 +1593,18 @@ def build_checks(reach: Reachability, config: dict[str, Setting]) -> list[Check]
     behaviour("Yahoo gated behind an explicit operator decision",
               lambda: not __import__("tbot.data.bars", fromlist=["x"]).yahoo_allowed())
     text("A 304 no longer deletes a feed's news", "_LAST_ITEMS", "src/tbot/data/sources.py")
+
+    # -- the venue halt (F4) -----------------------------------------------
+    # The operator's decision: if the venue goes down mid-session, halt
+    # everything until it returns. Two things have to hold, and neither is
+    # provable by reading one file.
+    wired("Venue halt reaches the trading decision",
+          f"{PACKAGE}.ops.health:venue_halt_reason", site_in={ENGINE})
+    behaviour(
+        "A venue halt stops EXITS as well as entries",
+        lambda: _venue_halt_stops_everything(),
+        "L0_HALTED refuses may_close as well as may_open, and an unreachable "
+        "venue targets L0 -- every other impairment leaves closing available")
 
     # -- decision-path invariants -----------------------------------------
     reads_attr("Capability ceiling reaches the decision", APP, "confidence_ceiling")

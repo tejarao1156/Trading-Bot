@@ -160,7 +160,14 @@ import time
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
-from tbot.broker.base import Broker, BrokerError, Fill, OrderStatus, PlacedOrder
+from tbot.broker.base import (
+    Broker,
+    BrokerError,
+    Fill,
+    OrderStatus,
+    PlacedOrder,
+    VenueHealth,
+)
 from tbot.broker.fees import schedule_for
 from tbot.compute.repricer import round_to_tick
 from tbot.compute.timeto import market_date
@@ -230,6 +237,14 @@ slow submit is refused before it is placed rather than run, and the engine's own
 deadline stops the candidate loop. Worst case on a 30-second engine deadline is
 two overrunning submits and about 41 seconds, inside a 60-second cadence and
 well inside the watchdog's 300.
+"""
+
+_HEALTH_DETAIL_CHARS = 180
+"""How much of a liveness failure reaches the panel.
+
+`VenueStatus.detail` is clipped to 200 by `app._venue_status` and rendered on
+one line beside the chip, so anything past this is invisible anyway. 180 leaves
+room for the prefix `reconcile: ` that the other writer adds.
 """
 
 POLL_INTERVAL_S = 0.35
@@ -452,6 +467,23 @@ class WebullBroker(Broker):
         venue with nobody watching it. It is swept at the top of every submit and
         reported by :meth:`reconcile`, and while an id is in here a second
         placement of that decision is refused outright.
+        """
+
+        self._last_health: VenueHealth | None = None
+        """The last liveness reading, and the only one anything downstream reads.
+
+        Written by :meth:`health` and by :meth:`reconcile`, which are the two
+        calls the trading loop makes that are unambiguous evidence either way.
+        Deliberately **not** written by ``submit``, ``cancel`` or ``_poll``: a
+        failure there is ambiguous -- HTTP 417 ``OPENAPI_PARAM_ERR`` for a
+        strike the venue does not list is the venue answering perfectly well --
+        and a liveness signal that fires on a rejected order would halt the desk
+        for a bad contract.
+
+        ``None`` until the first check. ``None`` never halts anything: see
+        :func:`tbot.ops.health.venue_halt_reason`. The first cycle of a fresh
+        process is protected by ``reconcile`` instead, which raises rather than
+        returning an empty book.
         """
 
     def __repr__(self) -> str:          # pragma: no cover - diagnostics only
@@ -1046,6 +1078,79 @@ class WebullBroker(Broker):
         self._record(fresh)
         return fresh
 
+    # ---------------------------------------------------------------- health
+    @property
+    def last_health(self) -> VenueHealth | None:
+        """The last reading taken, never a fresh call.
+
+        This is what the engine reads to decide whether the desk is halted, and
+        it is a plain attribute read on purpose: the decision must cost nothing
+        and must never be able to block. The round trip behind it is
+        :meth:`health`, taken once per cycle by the trading loop.
+        """
+        return self._last_health
+
+    def health(self) -> VenueHealth:
+        """One real, non-mutating round trip against the venue.
+
+        **A 200 is not health, and a hostname that resolves is not either.** The
+        probe is ``list_order_open`` on the operator's own account -- the same
+        call :meth:`reconcile` makes first, so it adds no endpoint this adapter
+        has not already exercised, and it is the weakest request that still
+        proves every link in the chain: the socket opened, the App Key and the
+        HMAC signature were accepted, the account id resolved, and the body
+        parsed. Measured against ``api.sandbox.webull.com`` on 2026-09-14 it
+        answered ``{"data": []}`` in 0.11-0.26s.
+
+        It is **non-mutating**. Nothing here places, cancels or amends anything.
+
+        **Never raises.** A reading has to be produced on every call, because
+        the cached reading is what the halt is computed from and a call that
+        raised would leave the previous -- possibly healthy -- one standing,
+        which is the dead-venue-reads-alive failure this whole feature exists
+        to prevent. A failure is therefore a ``VenueHealth(connected=False)``
+        with the exception in ``detail``.
+
+        **Called by the trading loop, once per cycle, and never from a request
+        thread.** ``_serve`` runs the server and the loop in separate threads
+        sharing only the dashboard state; a venue call per dashboard refresh
+        would put a network round trip on the critical path of a 60-second
+        cycle, and the page polls every five seconds.
+
+        ``balance`` and ``account`` stay ``None``. This adapter holds only the
+        SDK's ``order_v3`` operations, and no account-balance endpoint on this
+        venue has been exercised from this process -- so the honest answer is
+        "not known", which the panel renders as "not reported" rather than as
+        $0. Inventing a zero here would be the absent-bid-size mistake against
+        the one figure that must never be confused with the mandate.
+        """
+        started = self._monotonic()
+        try:
+            self._body(self._api().list_order_open(self._account_id))
+        except Exception as exc:
+            return self._note_health(False, f"{type(exc).__name__}: {exc}")
+        return self._note_health(
+            True, f"list_order_open answered in "
+                  f"{self._monotonic() - started:.2f}s")
+
+    def _note_health(self, connected: bool, detail: str) -> VenueHealth:
+        """Record what was just observed. One writer per observation.
+
+        The detail is clipped to what a panel row can hold. It is clipped with
+        an ellipsis rather than cut mid-token, because the live failure string
+        is an SDK exception wrapping a urllib3 message wrapping a socket error
+        and a hard cut lands in the middle of a hostname -- which reads as a
+        mangled answer rather than as a long one.
+        """
+        if len(detail) > _HEALTH_DETAIL_CHARS:
+            detail = detail[:_HEALTH_DETAIL_CHARS - 1].rstrip() + "\u2026"
+        reading = VenueHealth(connected=connected, detail=detail,
+                              checked_at=self.now())
+        self._last_health = reading
+        if not connected:
+            log.error("webull is not answering: %s", detail)
+        return reading
+
     # ------------------------------------------------------------- reconcile
     def reconcile(self) -> list[PlacedOrder]:
         """Ask the venue what exists. Raises when it cannot be asked.
@@ -1068,9 +1173,15 @@ class WebullBroker(Broker):
             rows.extend(self._order_rows(
                 self._body(api.list_order_open(self._account_id))))
         except Exception as exc:
+            # Evidence, taken on the way past. A reconcile that cannot read the
+            # venue's open orders is the same round trip `health` makes, and
+            # letting it raise without recording what it saw would leave the
+            # halt deciding on a reading older than the failure it is about.
+            self._note_health(False, f"reconcile: {type(exc).__name__}: {exc}")
             raise BrokerError(
                 f"webull: the venue's open orders could not be read: "
                 f"{type(exc).__name__}: {exc}") from exc
+        self._note_health(True, "reconcile read the venue's open orders")
         try:
             rows.extend(self._order_rows(
                 self._body(api.list_order_history(self._account_id))))

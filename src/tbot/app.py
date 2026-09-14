@@ -356,6 +356,32 @@ class Application:
             except Exception:
                 log.exception("spot poll failed; the cycle continues without it")
 
+        # The venue's liveness, taken once, here, and before the decision.
+        #
+        # It used to be taken *after* `engine.tick` as part of the dashboard
+        # publish, which made the panel's reading and the desk's reading two
+        # different cycles: the engine would have been halting on a check up to
+        # a full cadence old. One round trip, before the tick, read by both.
+        #
+        # This is the only place the venue is asked. `/api/webull` serves the
+        # cached reading and never calls out, because the page polls every five
+        # seconds and a venue call per refresh would put the trading loop behind
+        # an open browser tab -- the shape that took 8 of 22 live cycles past
+        # 601 seconds against a 60-second budget.
+        #
+        # Guarded on its own rather than inside the dashboard block: a venue
+        # that cannot be asked must still leave a reading behind, and
+        # `_venue_status` already turns a raising `health()` into a measured
+        # disconnection rather than into silence.
+        try:
+            status = self._venue_status(at)
+        except Exception:
+            log.exception("the venue check itself failed; this cycle has no "
+                          "reading and the desk halts rather than assuming")
+            status = None
+        if self.dashboard is not None:
+            self.dashboard.venue_status = status
+
         result = self.engine.tick(at)
         log.info(result.summary())
         for err in result.errors:
@@ -397,7 +423,8 @@ class Application:
                 self.dashboard.marks = self.engine.marks()
                 self.dashboard.snapshot = self.engine.last_snapshot
                 self.dashboard.clusters = self.engine.last_clusters
-                self.dashboard.venue_status = self._venue_status(at)
+                # `venue_status` is NOT re-taken here. It was published above,
+                # before the tick, from the one round trip this cycle makes.
             except Exception:
                 log.exception("dashboard update failed; cycle unaffected")
         return result
@@ -440,6 +467,12 @@ class Application:
                 detail=str(getattr(reading, "detail", ""))[:200],
                 balance=getattr(reading, "balance", None),
                 account=getattr(reading, "account", None),
+                # A broker with a `health()` is one on the far side of a socket,
+                # which is exactly the kind that can go away mid-session and
+                # strand an open position. The panel alarms on that pairing, and
+                # it reads this flag rather than the venue's *name*, so a rename
+                # or a second venue cannot quietly switch the alarm off.
+                remote=True,
             )
         # No health method: the only venue in that position today is the
         # simulator, which is this process. Balance stays None because the
@@ -449,6 +482,9 @@ class Application:
             venue=venue, connected=True, checked_at=at,
             detail="in-process simulator: this venue is the bot, so it is "
                    "reachable exactly when the loop is running",
+            # Not remote, and therefore not haltable. A venue that is this
+            # process cannot become unreachable while the process is asking.
+            remote=False,
         )
 
     def run(self, *, max_cycles: int | None = None) -> list[CycleResult]:
@@ -1195,6 +1231,12 @@ def _refusal_code(err: str) -> str:
     different responses, and an operator reading a column of NO_CANDIDATE
     cannot see which they have.
     """
+    if err.startswith("VENUE HALTED"):
+        # Its own code, because it is its own problem and has its own response.
+        # Filed as LEVEL_SHUT it would sit in a column beside a dead news feed,
+        # and the two could not look more different: one is a quieter desk, the
+        # other is an open position that cannot be closed.
+        return "VENUE_HALT"
     if "forbids opening" in err:
         return "LEVEL_SHUT"
     if err.startswith("ingest over budget"):

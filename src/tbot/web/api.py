@@ -151,6 +151,12 @@ FEATURES: list[tuple[str, str, str | None, str]] = [
     ("LLM rotation", DERIVED, None, "read from the running process"),
     ("LLM agent panel", DERIVED, None, "read from the running process"),
     ("strategy lab", DERIVED, None, "read from the running process"),
+    # Derived rather than written down, because whether the halt is armed is a
+    # property of *this* process and not of the code: it is live against a
+    # remote venue and inert against the in-process simulator, and both are
+    # supported configurations. A hand-written "LIVE" here would be the same
+    # claim that reported the strategy lab as PLANNED while it served books.
+    ("venue halt", DERIVED, None, "read from the running process"),
     ("opening drive", "LIVE", "2026-09-08",
      "fires 09:46-09:58 ET on a +/-0.30% move from the official open, capped at "
      "half the per-contract budget, graded on its own; measured evidence is "
@@ -483,6 +489,26 @@ class VenueStatus:
 
     account: str | None = None
     """The venue's account identifier, when it gives one. Display only."""
+
+    remote: bool = False
+    """Is this venue on the far side of a network, or is it this process?
+
+    The distinction is the whole of F4. A venue that is this process -- the
+    simulator -- is reachable exactly when the loop asking the question is
+    running, so it cannot go away mid-session and cannot strand a position. A
+    venue that is somewhere else can, and when it does the position physically
+    lives there: it stays open, it cannot be closed, and no simulator can stand
+    in for the venue that holds it.
+
+    Written by ``app._venue_status`` from whether the broker has a ``health()``
+    at all, not from the venue's *name*: a rename, a second venue or a paper
+    endpoint must not be able to switch the alarm off by accident.
+
+    ``False`` is the default so that every existing construction stays valid and
+    so that nothing is ever declared haltable without evidence. It is safe in
+    that direction because the halt itself is decided in the engine from the
+    broker's own reading; this flag only decides whether the *panel* alarms.
+    """
 
 
 @dataclass
@@ -842,6 +868,31 @@ def _derived_feature_rows(
             f"{books} books scored every cycle against the proposer's own "
             f"view, {getattr(lab, 'cycles', 0)} cycles run; /api/lab serves "
             f"the leaderboard with a readiness verdict per row")
+
+    # The venue halt. Armed only against a venue that can go away.
+    status = getattr(state, "venue_status", None)
+    path = ("app.run_once takes one liveness reading per cycle before "
+            "Engine.tick, which reads it through ops.health.venue_halt_reason "
+            "into CapabilityLadder.evaluate")
+    if status is None:
+        rows["venue halt"] = (
+            "OFF", today,
+            f"{path}; nothing has published a venue reading to this dashboard, "
+            f"so no venue is being watched in this process")
+    elif not getattr(status, "remote", False):
+        rows["venue halt"] = (
+            "OFF", today,
+            f"{path}; the venue in this process is {status.venue}, which is "
+            f"the bot itself -- it publishes no liveness reading and cannot "
+            f"go away, so the halt has nothing to fire on")
+    else:
+        live = bool(getattr(status, "connected", False))
+        rows["venue halt"] = (
+            "LIVE", today,
+            f"{path}; {status.venue} is remote and last read as "
+            f"{'answering' if live else 'NOT ANSWERING'}. While it is "
+            f"unreachable the desk sends nothing at all -- entries and exits "
+            f"alike -- and an open position cannot be closed")
 
     agents = getattr(state, "agents", None)
     wired = "reached from app.build through _build_agents into state.agents"
@@ -1332,6 +1383,44 @@ def _webull_mandate(state: DashboardState, positions: list[dict]) -> dict[str, A
             "spendable cash, which carries realised profit and fees and is "
             "shown separately. None of these is the venue's own balance."),
     }
+
+
+def _venue_halt(state: DashboardState) -> dict[str, Any]:
+    """Whether the desk is stopped because the venue is unreachable.
+
+    Two sources, and they answer different questions, so both are read.
+
+    The **cycle** is what the desk actually did: ``CycleResult.venue_halt`` is
+    written by ``Engine.tick`` on the cycle it refused to send anything, and it
+    is the only authoritative record that entries *and* exits were withheld.
+
+    The **reading** is what the venue last said about itself. It is needed as
+    well because the cycle record can be missing exactly when it matters most:
+    before the first tick of a fresh process, and when the trading loop has
+    itself stopped. A venue that is remote and not connected is an alarm whether
+    or not a cycle has got round to recording one.
+
+    ``remote`` is what keeps this inert for the simulator. The in-process
+    simulator publishes ``connected: True`` and ``remote: False``, so neither
+    branch can fire -- and a dashboard with no reading at all is "unknown",
+    which raises no alarm here because "nobody has checked" is not evidence that
+    anything is down. The panel already paints that state as visibly not-live.
+    """
+    cycle = state.view.cycle
+    recorded = getattr(cycle, "venue_halt", None) if cycle is not None else None
+    status = state.venue_status
+    remote = bool(getattr(status, "remote", False)) if status is not None else False
+    unreachable = remote and not bool(getattr(status, "connected", False))
+    if recorded:
+        return {"halted": True, "reason": str(recorded), "basis": "cycle"}
+    if unreachable:
+        return {
+            "halted": True,
+            "reason": (str(getattr(status, "detail", "")) or
+                       "the venue's last check did not answer"),
+            "basis": "reading",
+        }
+    return {"halted": False, "reason": None, "basis": None}
 
 
 def _webull_positions(state: DashboardState) -> list[dict[str, Any]]:
@@ -1965,6 +2054,13 @@ def create_app(state: DashboardState) -> FastAPI:
         venue, venue_basis = _venue_in_play(state)
         positions = _webull_positions(state)
         trades = _webull_trades(state, limit)
+        halt = _venue_halt(state)
+        # What a halt is actually costing. Not a count -- the symbol, the size
+        # and the money, because "1 position stranded" is not something an
+        # operator can act on and "TSLA260918C00380000 x1, $200 at cost" is.
+        stranded = positions if halt["halted"] else []
+        stranded_cost = round(sum(p["cost_basis"] for p in stranded
+                                  if p["cost_basis"] is not None), 2)
 
         if status is None:
             connection, connected, detail = "unknown", False, (
@@ -1987,6 +2083,19 @@ def create_app(state: DashboardState) -> FastAPI:
             "checked_at": checked_at.isoformat() if checked_at else None,
             "checked_age_s": _age(checked_at),
             "detail": detail,
+            # ---- F4: the venue halt, and what it has stranded.
+            "halted": halt["halted"],
+            "halt_reason": halt["reason"],
+            "halt_basis": halt["basis"],
+            "stranded": stranded,
+            "stranded_cost_basis": stranded_cost,
+            "halt_note": (
+                "this desk halts entirely while the venue is unreachable --"
+                " entries and exits alike. An open position stays open and"
+                " CANNOT be closed until the venue answers again, because the"
+                " position lives at the venue and no simulator can sell it."
+                " The bot recovers by itself: the check is retaken every"
+                " cycle."),
             "mandate": _webull_mandate(state, positions),
             "positions": positions,
             "trades": trades["trades"],
