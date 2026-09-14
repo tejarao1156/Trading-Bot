@@ -32,6 +32,18 @@
   h2.big{font-size:11px;color:var(--accent);border-bottom-color:var(--accent2)}
   .kv{display:grid;grid-template-columns:1fr auto;gap:1px 12px}
   .kv dt{color:var(--dim)} .kv dd{margin:0;text-align:right;font-variant-numeric:tabular-nums}
+  /* A value that is not what it should be says so where it is read. A figure
+     that renders identically whether or not it is wrong is the dashboard
+     equivalent of a feed that looks healthy while it is a year stale. */
+  .kv dd.warn{color:var(--warn)} .kv dd.bad{color:var(--bad)}
+  /* The venue's OWN balance. Deliberately not a .kv row and deliberately not
+     beside the mandate: the Webull paper account holds about $1,000,000 and
+     the operator's mandate is $1,000, and every risk cap in this system is a
+     fraction of the second. Two numbers a thousandfold apart must never be
+     readable as one column of the same list. */
+  .wbal{border:1px dashed var(--accent2);padding:6px 8px;margin:8px 0;
+    font-size:10.5px;color:var(--dim);line-height:1.45}
+  .wbal b{color:var(--accent)}
   table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;font-size:11.5px}
   th{text-align:right;color:var(--dim);font-weight:400;font-size:9.5px;letter-spacing:.13em;
     text-transform:uppercase;padding:3px 5px;border-bottom:1px solid var(--line)}
@@ -394,6 +406,23 @@
     <h2>Closed trades <span class="tag">bought · sold · made</span></h2>
     <table><thead><tr><th>Contract</th><th>Venue</th><th>Realised</th><th>Fees</th><th>Closed</th></tr></thead>
     <tbody id="closed"></tbody></table>
+  </section>
+
+  <section class="s6">
+    <h2>Webull Trading <span class="tag" id="t-webull">the mandate · every trade at the venue</span></h2>
+    <div style="margin:0 0 8px;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+      <span class="chip" id="c-webull">—</span>
+      <span class="muted" id="webulldetail" style="font-size:10px"></span>
+    </div>
+    <dl class="kv" id="webullmandate"></dl>
+    <div class="wbal" id="webullbroker"></div>
+    <table><thead><tr><th>Held here</th><th>Qty</th><th>Bought</th><th>Now</th>
+      <th>Committed</th><th>P&amp;L</th></tr></thead>
+    <tbody id="webullpos"></tbody></table>
+    <table style="margin-top:9px"><thead><tr><th>Trade</th><th>Side</th><th>Qty</th>
+      <th>Limit</th><th>Fill</th><th>Fees</th><th>Status</th><th>Venue ref</th><th>Net</th></tr></thead>
+    <tbody id="webulltrades"></tbody></table>
+    <div id="webullnote" class="muted" style="font-size:10px;margin-top:6px"></div>
   </section>
 
   <section>
@@ -894,6 +923,141 @@ function renderTrades(d){
   };
 }
 
+// How old a venue check may be before the panel calls it stale. The loop
+// publishes one per cycle and a cycle is budgeted at 60s, so five minutes is
+// several missed publishes and not a slow afternoon. A check with no age at all
+// is not aged against this: unknown is not fresh.
+const WEBULL_CHECK_STALE_S=300;
+
+function renderWebull(w){
+  const pb=$("webullpos"); if(!pb) return;
+  const tb=$("webulltrades"), chipEl=$("c-webull"), det=$("webulldetail"),
+        kvEl=$("webullmandate"), bal=$("webullbroker"), note=$("webullnote"),
+        tag=$("t-webull");
+  if(!w){
+    // The endpoint did not answer. That is not "nothing has traded": it is
+    // "this panel knows nothing", and it has to read that way.
+    chip(chipEl,"no answer","dead");
+    det.textContent="/api/webull did not answer. Nothing below is current.";
+    kvEl.innerHTML=""; bal.textContent=""; note.textContent="";
+    pb.innerHTML='<tr><td colspan="6" class="empty">no reading</td></tr>';
+    tb.innerHTML='<tr><td colspan="9" class="empty">no reading</td></tr>';
+    return;
+  }
+  // Three states, never two. "nobody has checked" is not "up", and it is not a
+  // measured "down" either -- so it gets its own label and its own colour, and
+  // neither of the two non-connected states can ever be painted live.
+  const age=w.checked_age_s, stale=age!=null&&age>WEBULL_CHECK_STALE_S;
+  if(w.connection==="connected"){
+    chip(chipEl, stale?`connected · check ${ago(age)} old`:`connected · checked ${ago(age)} ago`,
+         stale?"warn":"live");
+  }else if(w.connection==="disconnected"){
+    chip(chipEl,"NOT CONNECTED","dead");
+  }else{
+    chip(chipEl,"never checked","warn");
+  }
+  det.textContent=w.detail||"";
+  tag.textContent=(w.venue||"no venue named")+" · the mandate · every trade";
+
+  // ---- the mandate. The operator's money, and only the operator's money.
+  const m=w.mandate||{};
+  const over=m.capital!=null&&m.remaining!=null&&m.remaining<0;
+  const rows=[
+    ["Mandate (ours)", money(m.capital), m.capital==null?"warn":""],
+    ["Bought — committed here", money(m.committed), ""],
+    ["Remaining of mandate", money(m.remaining), over?"bad":""],
+    ["Cash (spendable)", money(m.cash), ""],
+    ["Equity", money(m.equity), ""],
+    ["Realised", money(m.realised),
+     m.realised>0?"pos":m.realised<0?"bad":""],
+    ["Fees paid", money(m.fees_paid), ""],
+  ];
+  // Never folded into "committed" and never dropped. Cost basis sitting at some
+  // other venue is real risk that "remaining of mandate" does not see.
+  if(m.committed_elsewhere)
+    rows.push(["Committed at another venue", money(m.committed_elsewhere), "warn"]);
+  kvEl.innerHTML=rows.map(([a,b,c])=>
+    `<dt>${a}</dt><dd${c?` class="${c}"`:""}>${b}</dd>`).join("");
+
+  // ---- the VENUE's balance, in its own box, saying what it is not.
+  // The Webull paper account is funded with about $1,000,000 and the mandate
+  // above is $1,000. If those are ever read as the same number every risk cap
+  // in the system is wrong by a factor of a thousand.
+  bal.innerHTML = w.broker_balance==null
+    ? `<b>Webull account balance: not reported.</b> The venue has not told this `
+      +`bot what it holds, so nothing is shown here — not $0. Separate from the `
+      +`mandate above either way.`
+    : `<b>Webull account balance ${money(w.broker_balance)}</b> — the VENUE's `
+      +`own paper money${w.broker_balance_account
+          ? " · account "+esc(w.broker_balance_account) : ""}`
+      +`${w.broker_balance_as_of
+          ? " · as of "+esc(String(w.broker_balance_as_of).slice(0,16).replace("T"," "))+" UTC"
+          : ""}. `
+      +`<b>This is NOT the mandate.</b> The mandate above is what this bot may `
+      +`trade; this figure is never a risk cap and is never added to anything.`;
+
+  // ---- what is held here
+  const pos=w.positions||[];
+  pb.innerHTML = pos.length ? pos.map(p=>
+      `<tr><td>${esc(String(p.symbol||"").slice(-9))}</td><td>${p.quantity}</td>`
+      +`<td>${money(p.entry)}</td>`
+      +`<td>${p.mark==null?'<span style="color:var(--warn)">unpriced</span>':money(p.mark)}</td>`
+      +`<td class="muted">${money(p.cost_basis)}</td>`
+      +`<td class="${p.unrealised>0?'pos':p.unrealised<0?'neg':''}">`
+        +`${p.unrealised==null?"—":money(p.unrealised)}</td></tr>`
+      // Two venues inside one position is a disagreement the label names
+      // rather than resolves. It is shown, not smoothed over.
+      +(p.venue_split
+        ? `<tr><td colspan="6" style="color:var(--warn);font-size:10px">⚠ this `
+          +`position's fills disagree on where they executed: ${esc(p.venue)}</td></tr>`
+        : "")).join("")
+    : '<tr><td colspan="6" class="empty">nothing is held at this venue</td></tr>';
+
+  // ---- every trade, entry beside exit
+  const trades=w.trades||[];
+  const leg=x=>`<td class="muted">${x.side==="buy"?"BUY":"SELL"}</td>`
+    +`<td>${x.quantity}</td>`
+    // An unrecorded limit is unknown, not "at market". This desk sends limit
+    // orders only, so a dash here means the order event is missing.
+    +`<td class="muted">${x.limit==null?"—":money(x.limit)}</td>`
+    +`<td>${money(x.fill)}</td>`
+    +`<td class="muted">${x.fees==null?"—":"-$"+Number(x.fees).toFixed(2)}</td>`
+    +`<td class="muted">${esc(x.status||"unrecorded")}</td>`
+    // The venue's own order id. "none recorded" is not "there isn't one".
+    +`<td class="muted" style="font-size:10px">${esc(x.venue_order_id||"none recorded")}</td>`;
+  if(!trades.length){
+    // An empty table must not read like a failure. Nothing traded yet is a
+    // fact about the account, not about the panel.
+    tb.innerHTML=`<tr><td colspan="9" class="empty">${
+      w.trades_available===false
+        ? "no trade ledger is attached to this dashboard"
+        : "nothing has traded at this venue yet"}</td></tr>`;
+  }else{
+    tb.innerHTML=trades.map(t=>{
+      const net=t.net;
+      return `<tr><td>${esc(String(t.symbol||"").slice(-9))}</td>${leg(t.entry||{})}`
+        +`<td class="muted">—</td></tr>`
+        +`<tr><td class="muted">↳ ${esc(t.closed_by||"unknown")}</td>${leg(t.exit||{})}`
+        +`<td class="${net>0?'pos':net<0?'neg':''}">${signed(net)}</td></tr>`
+        +(t.wholly_at_venue===false
+          ? `<tr><td colspan="9" style="color:var(--warn);font-size:10px">`
+            +`⚠ only one half of this trade executed here: ${esc(t.venue)}</td></tr>`
+          : "");
+    }).join("");
+  }
+
+  const bits=[];
+  if(w.unmatched_sells&&w.unmatched_sells.length)
+    bits.push(`WARNING: ${w.unmatched_sells.length} sell(s) at this venue with `
+      +`no recorded buy — the ledger and the venue disagree about what was open.`);
+  bits.push("Venue: "+(w.venue||"none named")+" — "+(w.venue_basis||""));
+  if(w.trades_note) bits.push(w.trades_note);
+  if(m.basis) bits.push(m.basis);
+  bits.push("Read from cached state written by the trading loop. This page "
+    +"never calls the venue; the chip above is the age of the loop's last check.");
+  note.textContent=bits.join(" ");
+}
+
 // ---- Buy-intent scale. The state is computed SERVER-SIDE, in one function,
 // from what the cycle actually ranked. Nothing here decides anything: it looks
 // up a class and prints a label. A second implementation of a decision is a
@@ -1219,10 +1383,10 @@ async function refresh(){
     get("/api/market"),get("/api/cycles?limit=30"),get("/api/rejections"),
     get("/api/news"),get("/api/contracts"),get("/api/confidence"),get("/api/learning"),
     get("/api/closed"),get("/api/regime")]);
-  const [bl,rs,wl,ft,lb,pl,tr,pt,qt]=await Promise.all([get("/api/blockers"),
+  const [bl,rs,wl,ft,lb,pl,tr,pt,qt,wb]=await Promise.all([get("/api/blockers"),
     get("/api/resilience"),get("/api/watchlist"),get("/api/features"),
     get("/api/lab"),get("/api/pnl"),get("/api/trades"),get("/api/potential"),
-    get("/api/quote")]);
+    get("/api/quote"),get("/api/webull")]);
   // Every endpoint the API serves is fetched by exactly one panel.
   // /api/signals, /api/precedent and /api/refusals were served on every request
   // and read by nothing; tests/test_dashboard_render.py now enumerates the
@@ -1234,7 +1398,7 @@ async function refresh(){
   renderBlockers(bl); renderResilience(rs); renderWatchlist(wl); renderFeatures(ft);
   renderLab(lb); renderPnl(pl); renderTrades(tr); renderPotential(pt);
   renderQuote(qt); renderSignals(sg); renderPrecedent(pr); renderRefusals(rf);
-  renderRouter(rt); renderDrive(od); renderFreshness(fr);
+  renderRouter(rt); renderDrive(od); renderFreshness(fr); renderWebull(wb);
   if(!st){chip($("c-live"),"api unreachable","dead");return}
   // Three states, not two. "Bot not running" used to appear during an ordinary
   // startup, before the first cycle had finished, which is exactly when the

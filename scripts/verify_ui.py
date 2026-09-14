@@ -48,6 +48,16 @@ PANELS = [
     ("Strategy lab",        "lab",          False),
     ("Trading days",        "days",         True),
     ("Every trade",         "trades",       True),
+    # The Webull box. None of these may be empty even when nothing has traded
+    # there: the mandate always has figures, the balance box always states what
+    # it is and is not, and both tables carry an explicit "nothing has traded at
+    # this venue yet" row. A blank one of these is the panel failing, not the
+    # account being quiet -- which is the distinction the operator has to be
+    # able to make at a glance.
+    ("Webull mandate",      "webullmandate", False),
+    ("Webull balance box",  "webullbroker", False),
+    ("Webull positions",    "webullpos",    False),
+    ("Webull trades",       "webulltrades", False),
 ]
 
 

@@ -39,7 +39,7 @@ from tbot.storage.db import has_column
 
 log = logging.getLogger(__name__)
 
-__all__ = ["RoundTrip", "load_round_trips", "pnl_summary"]
+__all__ = ["RoundTrip", "load_round_trips", "order_details", "pnl_summary"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +65,22 @@ class RoundTrip:
     separate fields for the same reason the entry and exit prices are: a round
     trip is two executions, and collapsing them into one label before anything
     has looked at them is how a disagreement becomes invisible.
+    """
+
+    entry_order_id: str | None = None
+    exit_order_id: str | None = None
+    """Our own order id for each half, so the submission can be found again.
+
+    The fill says what executed; the order event says what was *offered* -- the
+    limit, the status the order ended on, and the venue's own order id, which is
+    the identifier Webull cancels and queries by. The pairing already had both
+    ids in hand and dropped them, so nothing downstream could join a round trip
+    back to the order that made it: `/api/webull` has to show the operator the
+    limit and the venue's reference beside the fill, and re-pairing the fills a
+    second time to recover them would be a second implementation of this
+    module's matching rule.
+
+    `None` when the ledger has no order event for that half.
     """
 
     @property
@@ -136,6 +152,8 @@ class RoundTrip:
             "venue": self.venue,
             "entry_venue": self.entry_venue,
             "exit_venue": self.exit_venue,
+            "entry_order_id": self.entry_order_id,
+            "exit_order_id": self.exit_order_id,
         }
 
 
@@ -161,6 +179,56 @@ def _meta_by_order(conn: sqlite3.Connection) -> dict[str, dict]:
             continue
         if meta:
             out[order_id] = meta
+    return out
+
+
+def order_details(conn: sqlite3.Connection) -> dict[str, dict]:
+    """What was *submitted* for each order, as the ledger recorded it.
+
+    The fill answers "what executed"; this answers "what was offered, and what
+    does the venue call it". Both are needed to show a trade honestly: a limit
+    and a fill that differ is the repricer working, and the venue's own order id
+    is the only handle the operator (or ``reconcile``) has on the order at the
+    venue -- it dies with the process if it is only ever held in memory.
+
+    Read from the newest event per order, like :func:`_meta_by_order`: an order
+    that was accepted and later filled has two rows and the later one describes
+    what happened.
+
+    The ``venue`` column is asked for rather than assumed, because this reader
+    is pointed at archived ledgers written before that column existed. A missing
+    column raises, and raising here would blank the panel rather than say the
+    provenance is unknown.
+    """
+    out: dict[str, dict] = {}
+    venue_col = "venue" if has_column(conn, "order_events", "venue") else "NULL AS venue"
+    try:
+        rows = conn.execute(
+            f"""SELECT order_id, event_type, payload_json, occurred_at, {venue_col}
+                  FROM order_events ORDER BY event_id"""
+        ).fetchall()
+    except sqlite3.Error as exc:
+        log.warning("could not read order events: %s", exc)
+        return out
+    for order_id, event_type, payload, occurred_at, venue in rows:
+        try:
+            data = json.loads(payload) or {}
+        except (TypeError, ValueError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        out[order_id] = {
+            # The event the order ended on -- 'filled', 'partially_filled',
+            # 'rejected', 'cancelled', 'accepted'. Passed through in the
+            # ledger's own vocabulary rather than re-worded here.
+            "status": event_type,
+            "limit_price": data.get("limit_price"),
+            "quantity": data.get("quantity"),
+            "venue": data.get("venue") or venue,
+            "venue_order_id": data.get("venue_order_id"),
+            "reject_reason": data.get("reject_reason"),
+            "submitted_at": occurred_at,
+        }
     return out
 
 
@@ -276,7 +344,8 @@ def load_round_trips(conn: sqlite3.Connection) -> tuple[list[RoundTrip], list[di
             # not an allocation.
             for _ in range(qty):
                 open_lots.setdefault(occ, []).append(
-                    (price, fees / qty, at, meta.get(order_id, {}), venue))
+                    (price, fees / qty, at, meta.get(order_id, {}), venue,
+                     order_id))
             continue
         for _ in range(abs(qty)):
             lots = open_lots.get(occ) or []
@@ -289,7 +358,7 @@ def load_round_trips(conn: sqlite3.Connection) -> tuple[list[RoundTrip], list[di
                             "venue disagree about what was open",
                 })
                 continue
-            e_price, e_fees, e_at, e_meta, e_venue = lots.pop(0)
+            e_price, e_fees, e_at, e_meta, e_venue, e_order = lots.pop(0)
             trips.append(RoundTrip(
                 occ_symbol=occ, quantity=1,
                 entry_price=e_price, exit_price=price,
@@ -298,6 +367,7 @@ def load_round_trips(conn: sqlite3.Connection) -> tuple[list[RoundTrip], list[di
                 why_bought=_why_bought(e_meta),
                 why_sold=_why_sold(meta.get(order_id, {})),
                 entry_venue=e_venue, exit_venue=venue,
+                entry_order_id=e_order, exit_order_id=order_id,
             ))
     return trips, orphans
 
