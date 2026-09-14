@@ -44,6 +44,16 @@ class Category(StrEnum):
     FLOW = "flow"
     GAMMA = "gamma"
     MULTI_FACTOR = "multi_factor"
+    SCHEDULE = "schedule"
+    """A rule whose entry is a time of session rather than a market state.
+
+    Added rather than filed under ``EVENT``, which means a scheduled *news*
+    event -- an earnings date, a Fed meeting -- and carries the opposite
+    handling: `confidence.explain` blocks a reading whose timing is SCHEDULED
+    because the market has already priced the uncertainty. A clock entry is not
+    that. Sharing the label would have made the two indistinguishable on the
+    leaderboard and in `diversity_check`, which is where a category is read.
+    """
 
 
 class Horizon(StrEnum):

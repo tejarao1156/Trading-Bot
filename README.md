@@ -65,7 +65,12 @@ expiry, matching a product event the news pipeline surfaced independently.
 
 ## The Strategy Lab
 
-**Twelve books, not three** (`BOOKS`, `src/tbot/research/lab.py:455`). Three set the
+**Twenty-four books** (`BOOKS`, `src/tbot/research/lab.py`): twelve that wait for a
+market state (`SIGNAL_BOOKS`) and twelve that wait for a clock (`SCHEDULED_BOOKS`).
+
+### The twelve that wait for a market state
+
+Three set the
 economics — a short-dated control, a middle tenor and a longer-dated book — and nine run
 the *middle* economics unchanged so that the only thing separating any two of them is the
 rule that supplies the direction. They form **five mirrored pairs**: the middle-tenor
@@ -85,6 +90,36 @@ comparison.
 
 A mirror is not a rescue. The mirror of a book losing 2% is a book losing about 0.8%,
 because both sides pay the round trip, and a pair can lose together.
+
+### The twelve that wait for a clock
+
+Those twelve are correctly silent, and that is the problem: the live desk produced **one
+entry a day for four consecutive sessions** against a thirty-trade, fifteen-session floor.
+`SCHEDULED_BOOKS` (`src/tbot/research/lab_schedule.py`) enter on a **time of session and a
+structure** instead — "buy a 0.30-delta call at 09:46 and hold it an hour" is a
+falsifiable claim that generates an observation every session rather than every few weeks.
+Five axes, one variable between any two books, each axis with its control at its own entry
+time: the minute (09:46 / 11:00 / 12:30 / 14:30), the **side** (the book had never bought
+a put, so the whole downside was untested), the hold (0.5h / 1h / 3h), the moneyness
+(0.15 / 0.35 / 0.50 delta) and the tenor (1-7 / 8-21 / 22-45 days).
+
+**Measured on the live Cboe chain of 2026-09-14** replayed minute by minute across a full
+session (`scripts/measure_lab_session.py`): **12 entries and 12 closed round trips** from
+the scheduled books against **0** from the twelve signal books, at a friction floor of
+$5-15 a round trip.
+
+Nothing about execution is loosened for them — the spread is crossed in full, size is
+capped at what is displayed, and the real fee schedule is charged. What changes is what
+gates *entry*, and the price of that is carried on every row: `trigger="clock"` on the
+journal entry and on the trade, a reading carried by `"clock"`, and a readiness verdict
+whose first line says the entry was clock-triggered. A scheduled book can never be READY.
+
+**One entry per book per session**, so a book's own thirty observations must come from
+thirty separate sessions. Across books they are *not* independent — twelve positions in
+one day's tape — and that is not pretended away: at most three books share an entry minute
+and side, every book counts as its own configuration so N widens every book's interval,
+`diversity()` measures the realised correlation between every pair, and the readiness gate
+is per book and never pools them.
 
 ## Design constraints, and where they came from
 

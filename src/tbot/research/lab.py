@@ -33,7 +33,26 @@ the same experiment. `MarketView` is built once and shared frozen.
 *Append-only rows.* See `lab_journal`; rewriting a whole JSON file each cycle is
 quadratic in a run measured in thousands of rows.
 
-**Twelve books: three economics and nine strategies.** The three below vary
+**Twenty-four books: twelve that wait for a market state and twelve that wait
+for a clock.** The first twelve are `SIGNAL_BOOKS` and are described below. The
+second twelve are `SCHEDULED_BOOKS`, and they exist because the first twelve
+were correctly, structurally silent: the live desk opened one position a day for
+four consecutive sessions, `Regime.direction` is strict by design and must stay
+so, news clusters are single-source, and the only strategy in this repository
+with any record at all is the Opening Drive -- which fires on a clock. A
+scheduled book produces an observation every session instead of every few weeks,
+and it is a falsifiable claim rather than a shortcut: "buy a 0.30-delta call at
+09:46 and hold it an hour" is either worth its own round trip or it is not.
+
+Nothing about *execution* is loosened for them. What is loosened is what gates
+entry, which is the line `lab_gates.NEVER_LOOSENED` draws and a test reads. The
+price of the change is stated on every row they produce: `BookSpec.trigger`, a
+``trigger`` field on the journal and on `LabTrade`, and a reading carried by
+``"clock"`` -- so a clock entry can never later be quoted as a rule that
+predicted something. See `lab_schedule` for the once-a-session rule and
+`MAX_SCHEDULED_PER_INSTANT` for what is and is not claimed about independence.
+
+**Three economics and nine strategies.** The three below vary
 tenor, cost cap, hold and target together and all run the desk's own direction.
 The other nine hold `C_middle`'s economics fixed and vary the *rule* that
 supplies the direction, in mirror pairs -- see `BOOKS` and
@@ -94,7 +113,7 @@ from tbot.compute.gex import GammaRegime
 from tbot.compute.marketview import MarketView
 from tbot.compute.repricer import reprice
 from tbot.market_calendar import ET
-from tbot.research.lab_gates import EXPLORE, LIVE, LabGates, gates_for
+from tbot.research.lab_gates import EXPLORE, LIVE, SCHEDULED, LabGates, gates_for
 from tbot.research.lab_heartbeat import (
     BUCKET_SECONDS,
     BookBeat,
@@ -105,6 +124,7 @@ from tbot.research.lab_heartbeat import (
 )
 from tbot.research.lab_heartbeat import sentence as hb_sentence
 from tbot.research.lab_journal import LabJournal
+from tbot.research.lab_schedule import ScheduledEntry
 from tbot.research.lab_signals import reading_for
 from tbot.research.metrics import MIN_SAMPLE, Metrics, TradeResult, compute_metrics
 from tbot.research.readiness import Readiness, assess_readiness
@@ -134,6 +154,9 @@ log = logging.getLogger(__name__)
 
 __all__ = [
     "BOOKS",
+    "MAX_SCHEDULED_PER_INSTANT",
+    "SCHEDULED_BOOKS",
+    "SIGNAL_BOOKS",
     "BookSpec",
     "BookStanding",
     "LabBook",
@@ -191,6 +214,10 @@ _SIGNAL_RULES: dict[str, tuple[Category, str]] = {
         Category.GAMMA,
         "the same chart direction, taken only while spot is below the "
         "zero-gamma flip and dealer hedging runs with the move"),
+    "clock": (
+        Category.SCHEDULE,
+        "the clock alone: the side is declared by the book and the entry is "
+        "taken at a fixed time of session, so no market state selected it"),
 }
 """Each signal's Arena category and the sentence that describes what it reads.
 
@@ -296,6 +323,99 @@ class BookSpec:
     its tenor, and the leaderboard would be reading the multiplier.
     """
 
+    schedule: ScheduledEntry | None = None
+    """A clock trigger, or ``None`` for a book whose entry is a market state.
+
+    When this is set the book is **clock-triggered**: the schedule decides
+    whether it enters, the declared side decides which way, and no rule is
+    consulted for either. Everything downstream of that decision is unchanged --
+    the same funnel, the same risk engine, the same pessimistic simulator.
+
+    Setting it is not free and the constraints are structural rather than
+    conventional. ``signal`` must be ``"clock"`` and nothing else, because a
+    scheduled book that also named a rule would be two triggers with no record
+    of which one fired; ``invert`` must be False, because a schedule declares a
+    side outright and inverting a declaration is just the other declaration
+    written twice. Both are enforced in ``__post_init__``.
+
+    See `lab_schedule` for why these books exist, and for the once-a-session
+    rule that keeps a book's own observations from being one session's tape
+    sampled repeatedly.
+    """
+
+    delta_min: float | None = None
+    delta_max: float | None = None
+    """This book's own delta band, or ``None`` to take the gate profile's.
+
+    The moneyness axis. A 0.15-delta contract and a 0.55-delta one are not the
+    same trade in any sense that matters -- the first is mostly extrinsic and
+    needs a large move, the second tracks the underlying and costs several times
+    as much -- and until now nothing in the lab could vary it, because the band
+    arrived from the gate profile and the profile is shared.
+
+    **It may only narrow the profile's band, never widen it**, and
+    ``__post_init__`` raises rather than clamping. Widening would be a book
+    quietly running on gates its profile does not describe, and clamping would
+    run a different experiment under the declared name -- the failure
+    `lab_schedule.ScheduledEntry.window` refuses in the other direction.
+    """
+
+    def __post_init__(self) -> None:
+        """Refuse a configuration that could not be read back from its record.
+
+        Every check here is about a book whose *description* and whose
+        *behaviour* could come apart. A component that is built and never called
+        is not a feature; a book that is declared one way and runs another is
+        worse, because it produces evidence under the wrong name.
+        """
+        if (self.schedule is not None) != (self.signal == "clock"):
+            raise ValueError(
+                f"{self.book_id}: a schedule and the 'clock' signal go together "
+                f"or neither does -- got schedule={self.schedule!r}, "
+                f"signal={self.signal!r}")
+        if self.schedule is not None and self.invert:
+            raise ValueError(
+                f"{self.book_id}: a scheduled book declares its side outright, "
+                f"so inverting it is the other declaration written twice")
+        g = self.gate_profile
+        if self.delta_min is not None and self.delta_min < g.single_leg_delta_min:
+            raise ValueError(
+                f"{self.book_id}: delta floor {self.delta_min} is below the "
+                f"'{g.name}' profile's {g.single_leg_delta_min}; a book may "
+                f"narrow its band, never widen it")
+        if self.delta_max is not None and self.delta_max > g.single_leg_delta_max:
+            raise ValueError(
+                f"{self.book_id}: delta ceiling {self.delta_max} is above the "
+                f"'{g.name}' profile's {g.single_leg_delta_max}; a book may "
+                f"narrow its band, never widen it")
+        if (self.delta_min is not None and self.delta_max is not None
+                and self.delta_min >= self.delta_max):
+            raise ValueError(f"{self.book_id}: delta band is inverted")
+
+    @property
+    def trigger(self) -> str:
+        """``"clock"`` or ``"signal"`` -- what decided that this book entered.
+
+        The one word that has to travel with every result this book produces.
+        A clock-triggered trade and a signal-triggered one at the same
+        confidence are different evidence in exactly the way a trade at 0.30 and
+        a trade at 0.44 are, and `LabTrade.act_threshold` already exists because
+        of the second. This is the first, and it is stronger: a scheduled entry
+        makes **no claim at all** about direction, so a record that did not say
+        so could be read as a rule that predicted something.
+        """
+        return "clock" if self.schedule is not None else "signal"
+
+    @property
+    def effective_delta_min(self) -> float:
+        return (self.delta_min if self.delta_min is not None
+                else self.gate_profile.single_leg_delta_min)
+
+    @property
+    def effective_delta_max(self) -> float:
+        return (self.delta_max if self.delta_max is not None
+                else self.gate_profile.single_leg_delta_max)
+
     @property
     def gate_profile(self) -> LabGates:
         """The named profile, resolved. Raises on a name that does not exist."""
@@ -359,7 +479,7 @@ class BookSpec:
         is then the rule that fires on precisely the day the first change was
         meant to produce. `lab_gates` carries the arithmetic for both.
         """
-        return self.gate_profile.config(
+        cfg = self.gate_profile.config(
             {
                 **base,
                 "capital": self.capital,
@@ -368,6 +488,16 @@ class BookSpec:
             },
             target_fraction=self.target_fraction,
         )
+        # Overlaid after the profile, so a book's own band narrows what the
+        # profile admits rather than the other way round. Written into the
+        # config rather than only passed to `affordable` because R4 reads these
+        # keys too: a funnel and a risk rule disagreeing about the delta band is
+        # the desync this repository has already paid for, where the proposer's
+        # liquidity test disagreed with R3's and it proposed a rejected contract
+        # on every tick.
+        cfg["single_leg_delta_min"] = self.effective_delta_min
+        cfg["single_leg_delta_max"] = self.effective_delta_max
+        return cfg
 
     # The parameters that define the experiment. Anything not here -- the name,
     # the hypothesis, whatever a later release adds to describe a book -- is a
@@ -379,9 +509,17 @@ class BookSpec:
     # profile was registered with -- the search would have widened and N would
     # not have moved, which is the error `trial_key` already records in the
     # other direction.
+    #
+    # ``schedule``, ``delta_min`` and ``delta_max`` are here for the same
+    # reason. A book moved from 09:46 to 14:30, or from a 0.30-delta band to a
+    # 0.60-delta one, is a different bet with the same name, and two of the
+    # roster's five axes are exactly those two fields. Leaving either out would
+    # let the whole scheduled family register as one configuration, and N is
+    # what the readiness gate widens every interval by.
     _IDENTITY = ("dte_min", "dte_max", "max_cost_per_contract", "max_hold_hours",
                  "target_fraction", "capital", "gates", "act_threshold",
-                 "signal", "invert", "dte_aware")
+                 "signal", "invert", "dte_aware", "schedule", "delta_min",
+                 "delta_max")
 
     def trial_key(self) -> str:
         """The natural key this configuration is counted under in the registry.
@@ -429,6 +567,10 @@ class BookSpec:
             "dte_aware": self.dte_aware,
             "signal": self.signal,
             "invert": self.invert,
+            "trigger": self.trigger,
+            "schedule": (None if self.schedule is None
+                         else self.schedule.describe()),
+            "delta": [self.effective_delta_min, self.effective_delta_max],
         }
 
     def strategy_spec(self) -> StrategySpec:
@@ -453,13 +595,32 @@ class BookSpec:
         """
         category, rule = _SIGNAL_RULES[self.signal]
         g = self.gate_profile
-        entry = (
-            f"buy one contract -- a call when the rule reads up, a put when it "
-            f"reads down -- when {rule}, scaled by this contract's flow and by "
-            f"data quality, reaches {self.bar:.2f}, within "
-            f"{self.dte_min}-{self.dte_max} days to expiry and at or under "
-            f"${self.max_cost_per_contract:.0f}"
-        )
+        if self.schedule is not None:
+            # The hold belongs in the entry rule of a scheduled book, and only
+            # of a scheduled book. For a rule-driven book the hold is the exit
+            # policy applied to a position the rule chose; here the entry time
+            # and the hold length *are* the hypothesis -- "buy at 09:46 and
+            # hold an hour" is one claim, and three books that differ only in
+            # how long they hold would otherwise register three identical entry
+            # rules and be unreadable against each other.
+            entry = (
+                f"{self.schedule.describe()}, then hold it for "
+                f"{self.max_hold_hours:.1f} trading hours. No market state is "
+                f"read and no threshold is met: the clock is the entire entry "
+                f"condition, and the scoring below only orders the contracts "
+                f"the funnel already admitted. Within "
+                f"{self.dte_min}-{self.dte_max} days to expiry, delta "
+                f"{self.effective_delta_min:.2f}-{self.effective_delta_max:.2f} "
+                f"and at or under ${self.max_cost_per_contract:.0f}"
+            )
+        else:
+            entry = (
+                f"buy one contract -- a call when the rule reads up, a put when "
+                f"it reads down -- when {rule}, scaled by this contract's flow "
+                f"and by data quality, reaches {self.bar:.2f}, within "
+                f"{self.dte_min}-{self.dte_max} days to expiry and at or under "
+                f"${self.max_cost_per_contract:.0f}"
+            )
         if self.invert:
             entry = ("take the opposite side of the same reading at the same "
                      "confidence, through the same gate: " + entry)
@@ -474,13 +635,23 @@ class BookSpec:
             f"{self.target_fraction / 10.0:.2%} of mid -- R6's own ceiling for "
             f"a {self.target_fraction:.0%} target, so the liquidity gate and "
             f"the cost gate state one thing. Delta "
-            f"{g.single_leg_delta_min:.2f}-{g.single_leg_delta_max:.2f}. "
+            f"{self.effective_delta_min:.2f}-{self.effective_delta_max:.2f}. "
             f"Scored on the one evidence path the rule above supplies: the "
             f"contract scorer is given no separate chart path and no "
             f"precedent, so both of those factors are 1.0 and the confidence "
             f"is the rule's own."
         )
-        if self.is_exploring:
+        if self.schedule is not None:
+            filters += (
+                " THIS BOOK IS CLOCK-TRIGGERED: it enters once a session in "
+                "its own window and is deliberately absent for the rest of the "
+                "day, so its threshold is 0.00 because the threshold is not "
+                "what admits it. Nothing here selected the direction, and the "
+                "record carries trigger='clock' so no reader can take it for a "
+                "rule that predicted something. Its money is invented, and the "
+                "readiness gate refuses it as an answer about the live desk."
+            )
+        elif self.is_exploring:
             filters += (
                 f" THIS BOOK EXPLORES: it acts at {self.bar:.2f} against the "
                 f"live desk's {LIVE.act_threshold:.2f}, holds up to "
@@ -512,14 +683,18 @@ class BookSpec:
             filters=filters,
             position_sizing=("one contract; size comes from the threshold being "
                              "cleared, not from how far above it the score sits"),
-            when_not_to_trade=("outside the regular session, inside an earnings "
-                               "blackout, on a contract expiring today, or when "
-                               "data accuracy is under 60%"),
+            when_not_to_trade=(
+                ("outside this book's own entry window, after it has already "
+                 "taken its one entry for the session, " if self.schedule
+                 is not None else "")
+                + "outside the regular session, inside an earnings blackout, "
+                  "on a contract expiring today, or when data accuracy is "
+                  "under 60%"),
             hypothesis=self.hypothesis,
             why_edge=self._why_edge(),
             main_risk=self._main_risk(),
-            delta_min=g.single_leg_delta_min,
-            delta_max=g.single_leg_delta_max,
+            delta_min=self.effective_delta_min,
+            delta_max=self.effective_delta_max,
             dte_min=self.dte_min,
             dte_max=self.dte_max,
             params={
@@ -534,13 +709,25 @@ class BookSpec:
         )
 
     def _why_edge(self) -> str:
-        """What could make this particular book pay. Three claims, not one.
+        """What could make this particular book pay. Four claims, not one.
 
         The tenor argument belongs to the books that vary tenor. A strategy book
         holds C_middle's economics fixed and varies the rule, so its claim is
         about the rule; a mirror's claim is arithmetic about friction. One
         sentence covering all three said the wrong thing about eight books.
         """
+        if self.schedule is not None:
+            return ("nothing about direction, and that is the claim. If the "
+                    "underlying's drift over this window is not reliably larger "
+                    "than the round trip plus the decay the hold pays, this "
+                    "book loses on most sessions and the run says so quickly -- "
+                    "which is worth more than a rule that fires once a "
+                    "fortnight and cannot be graded for six weeks. What could "
+                    "make it pay is a time-of-day effect large enough to "
+                    "survive its own friction, and the twelve scheduled books "
+                    "differ in exactly the parameters such an effect would live "
+                    "in: the minute, the side, the hold, the moneyness and the "
+                    "tenor")
         if self.invert:
             return ("both sides pay the same spread and the same decay, so a "
                     "mirror pays only where its parent's loss is larger than "
@@ -561,6 +748,15 @@ class BookSpec:
                 "than the spread paid for it")
 
     def _main_risk(self) -> str:
+        if self.schedule is not None:
+            return ("a clock entry has no view, so it pays the full round trip "
+                    "and the whole hold's decay for a move it never predicted; "
+                    "the expected outcome of every book here is a small loss "
+                    "per session, and the run exists to find out whether any "
+                    "minute of the day is an exception. One entry a session "
+                    "also means thirty observations take thirty sessions, and "
+                    "the twelve books share a tape, so their results are "
+                    "correlated and are never pooled")
         if self.signal == "conviction" and not self.invert:
             return ("a longer hold buys a cheaper decay rate and pays for it "
                     "with exposure to a move it cannot exit; at these sample "
@@ -571,7 +767,7 @@ class BookSpec:
                 "sizes neither result is separable from noise")
 
 
-BOOKS: tuple[BookSpec, ...] = (
+SIGNAL_BOOKS: tuple[BookSpec, ...] = (
     BookSpec(
         book_id="A_short",
         gates=LAB_GATES,
@@ -743,7 +939,267 @@ holds.
 
 At four hours it reaches 35% of entries and still holds longer than either
 other book, which is the ordering the tenors argue for.
+
+Every book here waits for a market state, and that is why the lab was silent:
+see `SCHEDULED_BOOKS` for the twelve that do not.
 """
+
+
+# ---------------------------------------------------------------------------
+# The scheduled books. Everything above waits for a market state; these wait
+# for a clock. See `lab_schedule` for why, and for the once-a-session rule.
+# ---------------------------------------------------------------------------
+
+SCHEDULED_CAP = 1_000.0
+"""Per-contract cap for every scheduled book, and one number for all twelve.
+
+Constant across the roster on purpose: the cap is not one of the five axes, and
+a book whose cap moved with its tenor would vary two things at once -- which is
+what the three economics books above already do deliberately and what these
+must not, because their whole value is that one parameter separates any two of
+them.
+
+$1,000 is the largest cap `BOOK_CAPITAL` supports without R2 binding: the
+per-position ceiling is 25% of $5,000, which is $1,250, and a cap at the
+ceiling would be refused the moment a losing session took equity below par.
+
+Measured on the live Cboe chain of 2026-09-14 16:58 ET -- spot $359.60, 4,856
+quotes, data accuracy 0.605, 912 rows in the view -- candidates surviving tenor,
+cost, R3 and the delta band at this cap:
+
+| dte   | delta       | calls | puts | cheapest call |
+|-------|-------------|-------|------|---------------|
+| 1-7   | 0.10-0.20   | 9     | 8    | $70           |
+| 1-7   | 0.25-0.45   | 11    | 10   | $186          |
+| 8-21  | 0.10-0.20   | 13    | 10   | $126          |
+| 8-21  | 0.25-0.45   | 12    | 11   | $390          |
+| 8-21  | 0.45-0.60   | 4     | 3    | $758          |
+| 22-45 | 0.25-0.45   | 8     | 5    | $642          |
+
+Two rows decided a value. The high-delta band is **0.45-0.60 and not
+0.55-0.75**: at 0.55-0.75 this cap admits *zero* contracts at 8-21 days, and a
+book with no candidate on the day it was written is a book that would have
+recorded ``no_candidate`` for a session and looked like a market condition. And
+the anchor's tenor stays at 8-21 because 22-45 at a 0.25-0.45 delta only reaches
+8 calls here and 1 at a $700 cap -- the band is thin at the long end, which is
+itself the finding the tenor axis exists to expose.
+
+The thin row is stated rather than hidden: 4 candidates is few, and on a quieter
+chain that band can reach zero. It is recorded as ``no_candidate`` when it does,
+which is the visible outcome rather than the silent one.
+"""
+
+SCHEDULED_TARGET = 0.35
+"""Profit target and stop for every scheduled book, symmetric as always.
+
+C_middle's number, taken unchanged so the scheduled family is comparable with
+the tenor books rather than being a third set of economics nobody can line up.
+It also fixes R6's spread ceiling at ``0.35 / 10`` -- 3.5% of mid -- for all
+twelve at once, so the liquidity gate and the cost gate state one thing across
+the whole roster.
+"""
+
+SCHEDULED_DTE = (8, 21)
+SCHEDULED_DELTA = (0.25, 0.45)
+SCHEDULED_HOLD = 1.0
+"""The anchor's contract band and hold: 8-21 days, around 0.30 delta, one hour.
+
+This is the operator's own sentence -- "buying a 0.30-delta call at 09:46 and
+holding two hours" -- with the hold shortened to one hour so that the *same*
+hold fits from every entry time on the roster. A position may be opened across
+the 370 minutes from the bell to the flatten window; a one-hour hold still fires
+its TIME exit from an entry at 14:30 (300 + 60 = 360), where two hours would be
+closed by SESSION_END from anything past 11:40 and the time-of-day axis would
+have been comparing four different exit reasons.
+
+0.25-0.45 rather than a point at 0.30 because a chain does not publish a
+contract at exactly 0.30 delta, and a band is what `affordable` and R4 both
+read.
+"""
+
+MAX_SCHEDULED_PER_INSTANT = 3
+"""How many scheduled books may share one entry minute and one side.
+
+**This is the correlation decision, written where it binds.** Twelve books
+firing in one minute would be one market event recorded twelve times, and the
+readiness gate's Wilson interval assumes the observations in it are separate
+draws. Three is what the design requires and not one more: an axis is a control
+plus two arms, so the moneyness axis is three books at 11:00 and the tenor axis
+is three books at 12:30.
+
+Three is also the point at which the roster still spreads: twelve books at six
+distinct (minute, side) instants -- 09:46 call x3, 09:46 put, 11:00 call x3,
+12:30 call x3, 14:30 call, 14:30 put.
+
+What this rule does **not** claim is that twelve scheduled observations in one
+session are twelve independent draws. They are not. They are twelve positions in
+one day's tape, and three existing mechanisms carry that rather than a new one:
+
+* every book is a separate configuration in `TrialRegistry`, so N rises and the
+  Sidak-widened bound and the noise benchmark move for **every** book;
+* `StrategyLab.diversity` measures the realised daily-return correlation
+  between every pair and names any pair at or above 0.8 as one strategy in two
+  costumes;
+* `assess_readiness` is computed per book and never pools them, and
+  `MIN_TRADING_DAYS` is 15 -- which, at one entry a session, means a book's
+  thirty trades must come from thirty different sessions.
+
+The within-book half is the one that can be fixed by construction, and it is:
+see `lab_schedule` and `LabBook.fired_on`.
+"""
+
+
+def _scheduled(book_id: str, name: str, *, minute: int, side: str,
+               hypothesis: str, hold: float = SCHEDULED_HOLD,
+               delta: tuple[float, float] = SCHEDULED_DELTA,
+               dte: tuple[int, int] = SCHEDULED_DTE) -> BookSpec:
+    """One scheduled book, with the anchor's values for everything not named.
+
+    A factory rather than twelve written-out declarations, and the reason is the
+    experiment rather than the typing: the anchor is defined exactly once, so a
+    reader can see at a glance that a book differs from it in the one argument
+    it passes. Twelve hand-written copies is how a second parameter drifts into
+    an axis without anybody noticing -- which is what
+    ``test_every_scheduled_book_differs_from_its_control_in_one_place`` exists
+    to catch, and a factory makes that test cheap rather than aspirational.
+    """
+    return BookSpec(
+        book_id=book_id, name=name, gates=SCHEDULED.name, signal="clock",
+        schedule=ScheduledEntry(minutes_after_open=minute, side=side),
+        dte_min=dte[0], dte_max=dte[1],
+        max_cost_per_contract=SCHEDULED_CAP,
+        max_hold_hours=hold, target_fraction=SCHEDULED_TARGET,
+        delta_min=delta[0], delta_max=delta[1], dte_aware=True,
+        hypothesis=hypothesis)
+
+
+SCHEDULED_BOOKS: tuple[BookSpec, ...] = (
+    # --- the anchor, and the control for the side and hold axes -------------
+    _scheduled(
+        "K0946_call", "09:46 call, one hour", minute=16, side="C",
+        hypothesis=("the operator's own sentence, made falsifiable: buying a "
+                    "0.30-delta call sixteen minutes after the bell and holding "
+                    "it an hour pays for its own round trip. It is the control "
+                    "for every other scheduled book and it produces an "
+                    "observation on every session rather than on the few where "
+                    "an indicator is at an extreme")),
+    # --- axis 1: the time of day. One variable: the minute. -----------------
+    _scheduled(
+        "K1100_call", "11:00 call, one hour", minute=90, side="C",
+        hypothesis=("the opening auction's imbalance has cleared by 11:00 and "
+                    "the session's range is mostly set, so an hour held here "
+                    "should behave differently from the same hour held at the "
+                    "open; it is also the control for the moneyness axis")),
+    _scheduled(
+        "K1230_call", "12:30 call, one hour", minute=180, side="C",
+        hypothesis=("midday is the quietest hour of the session and decay is "
+                    "charged at the same rate through it, so this is where a "
+                    "clock entry should be at its worst; it is the control for "
+                    "the tenor axis")),
+    _scheduled(
+        "K1430_call", "14:30 call, one hour", minute=300, side="C",
+        hypothesis=("the last full hour before the flatten window carries the "
+                    "closing auction's positioning, and a one-hour hold from "
+                    "14:30 still fires its own clock at 15:30 rather than being "
+                    "closed by the bell")),
+    # --- axis 2: the side. The book has never bought a put. -----------------
+    _scheduled(
+        "K0946_put", "09:46 put, one hour", minute=16, side="P",
+        hypothesis=("the whole downside is untested: every book this repository "
+                    "has ever run buys calls, and the mirrors invert a reading "
+                    "that on most days does not exist, so no put has ever been "
+                    "bought. Paired with K0946_call at the same instant, the "
+                    "difference between the two is the side and the sum of "
+                    "their losses is the friction both paid")),
+    _scheduled(
+        "K1430_put", "14:30 put, one hour", minute=300, side="P",
+        hypothesis=("the same untested side at the other end of the session, "
+                    "paired with K1430_call. Two call/put pairs rather than one "
+                    "so that a side effect can be told from a time-of-day "
+                    "effect")),
+    # --- axis 3: the hold. One variable: max_hold_hours. --------------------
+    _scheduled(
+        "K0946_call_hold30m", "09:46 call, half an hour", minute=16, side="C",
+        hold=0.5,
+        hypothesis=("half an hour of the opening drive and no more. Decay over "
+                    "it is a sixth of what the three-hour book pays, and the "
+                    "pair says whether the move or the theta dominates")),
+    _scheduled(
+        "K0946_call_hold3h", "09:46 call, three hours", minute=16, side="C",
+        hold=3.0,
+        hypothesis=("three hours from the open, which is the longest hold that "
+                    "still fires its own clock from this entry. If the opening "
+                    "direction persists, this is the book that captures it; if "
+                    "it does not, this is the book that pays the most decay to "
+                    "find out")),
+    # --- axis 4: moneyness. One variable: the delta band. -------------------
+    _scheduled(
+        "K1100_call_delta15", "11:00 call, 0.15 delta", minute=90, side="C",
+        delta=(0.10, 0.20),
+        hypothesis=("a far out-of-the-money call is nearly all extrinsic value, "
+                    "so it needs a large move and costs a fraction of the "
+                    "money; measured on the live chain it is the cheapest band "
+                    "available at $126 against $390 for the anchor's")),
+    _scheduled(
+        "K1100_call_delta50", "11:00 call, 0.50 delta", minute=90, side="C",
+        delta=(0.45, 0.60),
+        hypothesis=("a near-the-money call tracks the underlying roughly one "
+                    "for two and carries the least extrinsic value per dollar "
+                    "of delta, so if a clock entry can pay at all it should pay "
+                    "here first. The band is thin at this cap -- 4 calls on the "
+                    "live chain -- and a session with none is recorded as "
+                    "no_candidate rather than as a market condition")),
+    # --- axis 5: the tenor. One variable: the dte band. ---------------------
+    _scheduled(
+        "K1230_call_dte1_7", "12:30 call, 1-7 days", minute=180, side="C",
+        dte=(1, 7),
+        hypothesis=("decay runs 11.6% of premium a day at this tenor against "
+                    "2.3% at a month, so an hour of it costs about 1.8% of the "
+                    "premium; against that the contract carries the most gamma "
+                    "on the board. This is the book where the two effects are "
+                    "largest and most nearly cancel")),
+    _scheduled(
+        "K1230_call_dte22_45", "12:30 call, 22-45 days", minute=180, side="C",
+        dte=(22, 45),
+        hypothesis=("at a fifth of the decay rate an hour costs almost nothing "
+                    "in time, and the contract moves least per dollar of "
+                    "premium. If a clock entry's problem is decay this book is "
+                    "the one that survives it; if the problem is that there is "
+                    "no move to capture, this book shows that instead")),
+)
+"""Twelve clock-triggered books, five axes, one variable between any two.
+
+Each axis has its control at its *own* entry time, which is what lets a result
+be read at all: the moneyness books sit at 11:00 beside ``K1100_call`` and the
+tenor books at 12:30 beside ``K1230_call``, so neither axis is confounded with
+the time of day it happens to be measured at. The time-of-day axis is the four
+calls at 09:46, 11:00, 12:30 and 14:30, which are identical in every other
+parameter.
+
+Expected observations per session: **twelve entries and twelve closes**, one per
+book. Every entry minute plus its hold fits inside the session -- a position may
+be opened across the 370 minutes from the bell to the flatten window, and the
+latest exit on the roster is 15:30 from the 14:30 entry -- so no book's clock is
+decoration the way ``B_long``'s six-hour hold once was.
+
+What can reduce the count on a given session is stated rather than assumed: a
+band with no candidate under the cap (measured at 4 calls for the 0.45-0.60
+band, which can reach zero on a quieter chain), a repricer veto, a risk refusal,
+a data feed below the accuracy floor, or a 13:00 early close, which removes the
+12:30 and 14:30 books entirely. All five are recorded as their own heartbeat
+outcome, so a session that produced fewer than twelve says which.
+"""
+
+BOOKS: tuple[BookSpec, ...] = SIGNAL_BOOKS + SCHEDULED_BOOKS
+"""Every book the lab runs: twelve that wait for a market state and twelve that
+wait for a clock.
+
+The two halves answer different questions and are never evidence about each
+other, so the distinction travels on every row rather than living in a comment:
+`BookSpec.trigger`, the ``trigger`` field on every journal row and every
+`LabTrade`, and the ``carried_by="clock"`` the reading itself is stamped with.
+"""
+
 
 MAX_OPENS_PER_CYCLE = 1
 """How many positions one book may open in a single cycle.
@@ -914,6 +1370,33 @@ class LabTrade:
     gates: str = "live"
     """Which gate profile was in force. See `lab_gates`."""
 
+    trigger: str = "signal"
+    """What decided this entry: ``"signal"`` or ``"clock"``.
+
+    Provenance travels with the result, and this is the strongest piece of it on
+    the record. A clock-triggered trade makes **no claim about direction at
+    all** -- the side was declared by the book, at a fixed minute, before the
+    session started -- so pooling it with a trade a rule selected would be
+    reading a schedule as a prediction.
+
+    It is also the field that keeps ``act_threshold`` honest. A scheduled book
+    records a bar of 0.0, and 0.0 already means "written before the bar was
+    recorded" on an old row; without this the two would be indistinguishable.
+    ``"signal"`` is the default for exactly that reason: a row written before
+    this field existed came from a rule, because no scheduled book existed to
+    write one.
+    """
+
+    scheduled_at: str = ""
+    """The clock time this book was declared to fire at, ``""`` for a rule book.
+
+    The *declared* minute, not the minute taken. The minute actually taken is
+    ``opened_at``, and the two differ by however long the window waited for a
+    cycle that cleared every other gate -- which is a measurement of the loop
+    rather than of the strategy, and a record that carried only the intent could
+    not show it.
+    """
+
     repriced_theo: float | None = None
     """What the repricer thought the contract was worth at entry.
 
@@ -960,6 +1443,7 @@ class LabTrade:
             "confidence": self.confidence, "unusual": self.unusual,
             "theo": self.repriced_theo,
             "act_threshold": self.act_threshold, "gates": self.gates,
+            "trigger": self.trigger, "scheduled_at": self.scheduled_at,
         }
 
 
@@ -982,6 +1466,28 @@ class LabBook:
 
     def equity(self, marks: dict[str, float]) -> float:
         return self.portfolio.equity(marks)
+
+    def fired_on(self, day: dt.date) -> bool:
+        """Whether this book has already taken an entry on ``day`` (Eastern).
+
+        The once-a-session rule, and it is derived from the book's own state
+        rather than held in a counter. That is what makes it survive a restart:
+        the supervisor restarted six times in four days once, and a counter
+        would have let every one of those restarts hand a scheduled book a
+        second entry in the same window -- three sessions of one afternoon
+        reaching the thirty-trade floor, which is precisely the sample the gate
+        refuses to treat as evidence.
+
+        Both an open position and a closed trade count, because a book that
+        entered at 09:46 and exited at 10:46 has spent its entry for the day;
+        looking only at open positions would let it re-enter at 10:47 inside a
+        long window. The day is Eastern -- the market's date is never UTC.
+        """
+        if any(t.opened == day for t in self.trades):
+            return True
+        return any(p.opened_at is not None
+                   and p.opened_at.astimezone(ET).date() == day
+                   for p in self.portfolio.open_positions)
 
     def metrics(self) -> Metrics:
         return compute_metrics([t.as_result() for t in self.trades],
@@ -1017,6 +1523,19 @@ class LabBook:
         than having to take the refusal as a dead end.
         """
         extra: list[str] = []
+        if self.spec.schedule is not None:
+            # First, because `summary()` quotes `failures[0]` and this is the
+            # one qualification that changes what the whole record means. A
+            # book whose entries were chosen by a clock has measured a time of
+            # day and an exit policy; it has not measured a view, and a line
+            # that led with the bar instead would leave that to a field nobody
+            # opens.
+            extra.append(
+                f"this book is CLOCK-TRIGGERED -- {self.spec.schedule.describe()} "
+                f"-- so no market state selected any of these entries. Its "
+                f"record measures the time of day and the exit rules, never a "
+                f"rule that predicted a direction, and it can never be a reason "
+                f"to let the live desk act")
         if self.spec.is_exploring:
             strict = len(self.cleared_live_bar())
             extra.append(
@@ -1067,7 +1586,13 @@ class BookStanding:
                 f"{self.metrics.n_trades:>3} trades  "
                 f"net ${self.metrics.total_pnl:>9,.2f}  "
                 f"equity ${self.equity:>9,.2f}")
-        if self.is_exploring:
+        if self.spec.schedule is not None:
+            # Ahead of the bar, because it is the larger qualification: a bar of
+            # 0.00 read on its own looks like the loosest book on the board,
+            # when in fact the threshold is not what admitted it at all.
+            head += (f"  [CLOCK {self.spec.schedule.clock()} "
+                     f"{self.spec.schedule.side}, no view]")
+        elif self.is_exploring:
             # On the row, not in a footnote. A leaderboard line that does not
             # say the bar was lower is a line that will be read as if it was
             # not.
@@ -1372,6 +1897,12 @@ class StrategyLab:
                 # record every time the profile changed.
                 act_threshold=float(meta.get("act_threshold", 0.0) or 0.0),
                 gates=str(meta.get("gates", "live")),
+                # From the open row for the same reason the bar is: what
+                # triggered the entry is a fact about the entry, and reading
+                # today's spec would relabel yesterday's record the moment a
+                # book gained or lost a schedule.
+                trigger=str(meta.get("trigger", "signal")),
+                scheduled_at=str(meta.get("scheduled_at", "")),
             )
             book.trades.append(trade)
             book.open_meta.pop(pos.occ_symbol, None)
@@ -1412,6 +1943,45 @@ class StrategyLab:
                         f"inside the flatten window for a "
                         f"{book.spec.max_hold_hours:.1f}h hold; exits still ran")
             return []
+        schedule = book.spec.schedule
+        if schedule is not None:
+            # The clock, before anything expensive. A scheduled book is absent
+            # for about 380 of the session's 390 minutes by design, and running
+            # the funnel for it on every one of those cycles would be the waste
+            # `MarketView` exists to remove -- twelve books filtering 900 rows
+            # apiece for a decision the calendar already made.
+            #
+            # Both refusals are *recorded*, and they are recorded separately.
+            # "This book fires at 09:46 and it is 11:04" and "this book fired at
+            # 09:47 and has had its entry" are different facts, and a book that
+            # wrote neither would be indistinguishable from one that has stopped
+            # working -- a clean exit is a failure, and nothing raises.
+            day = at.astimezone(ET).date()
+            if not schedule.is_open(at):
+                window = schedule.window(day)
+                when = (f"{window[0]:%H:%M}-{window[1]:%H:%M} ET"
+                        if window else
+                        "no window at all on this session, which is shorter "
+                        "than its declared minute")
+                # The *window*, and deliberately not the current time. The
+                # heartbeat counts these sentences, so a reason carrying the
+                # clock is a different string on every cycle: 71 off_schedule
+                # cycles produced 71 distinct reasons, none of which ever
+                # reached `most_common(3)`, and the bucket reported the four
+                # flatten cycles as the book's commonest reason instead. The
+                # current time is already on the row's `ts` and in the bucket
+                # key; what is not recoverable from those is which window the
+                # book was waiting for.
+                beat.record("off_schedule",
+                            f"outside this book's entry window ({when})")
+                return []
+            if book.fired_on(day):
+                beat.record("already_fired",
+                            f"inside the window, and this book has already "
+                            f"taken its one entry for {day}; one a session is "
+                            f"what keeps its observations from being one "
+                            f"session sampled repeatedly")
+                return []
         cfg = book.spec.config(self.config)
         rows = view.affordable(
             config=cfg, max_cost=min(book.spec.max_cost_per_contract,
@@ -1429,7 +1999,8 @@ class StrategyLab:
         # control and returns exactly `view.reading`, so the control book is
         # the live path unchanged rather than a reimplementation of it.
         reading = reading_for(view, book.spec.signal, invert=book.spec.invert,
-                              chart_cap=self.chart_cap)
+                              chart_cap=self.chart_cap,
+                              side=schedule.side if schedule else None)
         if reading is None:
             # The commonest outcome by far, and the one that was never written
             # down. Measured on the live chain 2026-09-14 15:07 ET with 302 real
@@ -1660,6 +2231,13 @@ class StrategyLab:
                 # travels with the result, and a threshold is provenance: the
                 # same confidence is different evidence at 0.30 and at 0.44.
                 "act_threshold": bar, "gates": book.spec.gates,
+                # What decided the entry, written on the entry. A bar of 0.00
+                # on a scheduled book is not a loose threshold that happened to
+                # be cleared, it is a book whose threshold is not the gate --
+                # and a row that recorded only the bar could not say which.
+                "trigger": book.spec.trigger,
+                "scheduled_at": (book.spec.schedule.clock()
+                                 if book.spec.schedule else ""),
             }
             book.open_meta[sig.row.occ_symbol] = row
             self.journal.append(row)
@@ -1680,7 +2258,7 @@ class StrategyLab:
         six orders through on a budget with room for fewer. The *marks* are the
         part that does not change inside a cycle, and building that dictionary
         out of 2,200 live quotes for each of a hundred candidates in each of
-        twelve books is the same waste `MarketView` exists to remove.
+        twenty-four books is the same waste `MarketView` exists to remove.
         """
         equity = book.portfolio.equity(marks)
         day = at.astimezone(ET).date()
@@ -1708,7 +2286,11 @@ class StrategyLab:
         candidates across twelve books on a single tick, so every one of those
         books can now be refused on every cycle of a session: 3 reasons x 390
         cycles x 12 books is about 14,000 rows a day, fifteen times the
-        heartbeat this release added to bound exactly that.
+        heartbeat this release added to bound exactly that. The twelve scheduled
+        books can only reach this path inside their own ten-minute windows, so
+        they add about 3 x 10 x 12 = 360 a day rather than another 14,000 --
+        but the bound is the bucket either way, which is why it holds without
+        anybody having to check that arithmetic again.
 
         Keyed on the bucket instead, these become one exemplar per reason per
         book per five minutes -- the same cadence as the heartbeat, which is the
@@ -1879,11 +2461,35 @@ class StrategyLab:
         if not diag.get("cycles"):
             lines.append("   nothing is recorded for any book, which means the "
                          "lab has not run -- not that no book qualified")
-        exploring = [b for b in self.books if b.spec.is_exploring]
-        if exploring:
-            g = exploring[0].spec.gate_profile
-            lines.append(f"   {len(exploring)} book(s) EXPLORING on the "
-                         f"'{g.name}' profile ({g.describe()}); their records "
+        scheduled = [b for b in self.books if b.spec.schedule is not None]
+        if scheduled:
+            # The correlation statement, on the page rather than in a docstring.
+            # Twelve rows of clock-triggered results read as twelve independent
+            # observations unless the report says how many instants they came
+            # from, and the number of instants is the thing that bounds how
+            # much independent evidence a session can possibly contain.
+            instants = {(b.spec.schedule.minutes_after_open, b.spec.schedule.side)
+                        for b in scheduled}
+            lines.append(
+                f"   {len(scheduled)} book(s) CLOCK-TRIGGERED at "
+                f"{len(instants)} distinct instant(s), one entry each a "
+                f"session; observations sharing an instant are correlated and "
+                f"are never pooled -- each book is graded alone and counted as "
+                f"its own configuration")
+        # Grouped by profile, and the scheduled books left out: they are counted
+        # on their own line above, and lumping them in produced "24 books
+        # EXPLORING on the 'explore' profile" for a roster where twelve of them
+        # run 'scheduled'. The profile was read off the *first* exploring book,
+        # which was correct while there was only one profile to read and became
+        # a wrong sentence the moment there were two.
+        by_profile: dict[str, list[LabBook]] = {}
+        for book in self.books:
+            if book.spec.is_exploring and book.spec.schedule is None:
+                by_profile.setdefault(book.spec.gates, []).append(book)
+        for name, books in sorted(by_profile.items()):
+            g = books[0].spec.gate_profile
+            lines.append(f"   {len(books)} book(s) EXPLORING on the "
+                         f"'{name}' profile ({g.describe()}); their records "
                          f"are modelled and cannot be read as the desk's")
         if all(s.score is None for s in board):
             lines.append(f"   no book has reached the {MIN_SAMPLE}-trade floor; "
@@ -1989,4 +2595,11 @@ def _trade_from_row(row: dict) -> LabTrade:
         # having cleared the live one. Unknown is not the favourable value.
         act_threshold=float(row.get("act_threshold", 0.0) or 0.0),
         gates=str(row.get("gates", "live")),
+        # Absent means the row predates the field, and every row that predates
+        # it came from a rule: no scheduled book existed to write one. So
+        # "signal" is the correct reading of silence here rather than the
+        # favourable one, which is the opposite of the case for `act_threshold`
+        # directly above.
+        trigger=str(row.get("trigger", "signal")),
+        scheduled_at=str(row.get("scheduled_at", "")),
     )

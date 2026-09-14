@@ -76,6 +76,15 @@ simulator caps at the **displayed** ``ask_size``, assumes one contract when a
 source publishes no size, crosses to the ask and charges fees the paper venue
 does not. A thin contract is therefore modelled as thin whatever this gate says.
 
+**A third profile, and it is not a looser bar.** :data:`SCHEDULED` carries an
+``act_threshold`` of 0.0, which reads like the loosest gate in the file and is
+not a gate at all: a scheduled book's entry is decided by a clock, so its
+threshold is not what admits it and writing a number there would invent a
+selectivity the book does not have. Everything that is *not* a threshold still
+binds -- R3, R4's delta band, R6, the repricer's fair-value veto and every risk
+rule -- and every execution key is untouched. See `lab_schedule` for why a
+clock-triggered book exists and what it is and is not allowed to claim.
+
 **R6 stays at ten times friction and that is deliberate.** Dropping it would
 have taken the pool from 171 to 261. It is not dropped, because it is the one
 gate whose loosening changes what the result *means* rather than how much of it
@@ -89,7 +98,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-__all__ = ["EXPLORE", "LIVE", "NEVER_LOOSENED", "PROFILES", "LabGates"]
+__all__ = ["EXPLORE", "LIVE", "NEVER_LOOSENED", "PROFILES", "SCHEDULED",
+           "LabGates"]
 
 
 NEVER_LOOSENED = frozenset({
@@ -263,7 +273,55 @@ top of this module carries the tables) or derived from another number here, and
 none of them touches how a fill is priced.
 """
 
-PROFILES: dict[str, LabGates] = {LIVE.name: LIVE, EXPLORE.name: EXPLORE}
+SCHEDULED = LabGates(
+    name="scheduled",
+    # Zero, and it is not a loosening of the bar -- it is the statement that
+    # **this book's bar is not what gates it**. A scheduled book enters because
+    # the clock says so; the score exists only to *order* the candidates the
+    # funnel already admitted, and every contract in a scheduled book's band
+    # receives the identical reading, so the ordering is entirely flow, the
+    # volatility re-weighting and reachability.
+    #
+    # Written as 0.0 rather than as a small positive number because a small
+    # positive number would be a threshold nobody could justify: there is no
+    # measurement that says 0.05 or 0.12 is the right bar for a rule that is not
+    # measuring anything. Zero says the truth, which is that the threshold is
+    # not the gate here. What still gates is everything that is not a
+    # threshold: `score_contract` blockers (no direction, data accuracy too low
+    # to price a trade, friction not computable), R3, R6, R4's delta band, the
+    # repricer's fair-value veto, and every risk rule.
+    #
+    # The consequence travels: `BookSpec.is_exploring` is true at any bar below
+    # the desk's 0.44, so a scheduled book can never be READY, its record is
+    # never readable as the desk's, and `cleared_live_bar` counts none of it.
+    act_threshold=0.0,
+    # The profile's band is the explore band; every scheduled book then narrows
+    # it to the moneyness it is testing. A *narrower* band is a tightening, and
+    # `BookSpec.delta_min`/`delta_max` may only tighten -- see its own note.
+    single_leg_delta_min=0.05,
+    single_leg_delta_max=0.80,
+    min_open_interest=10,
+    min_premium=0.50,
+    # Three, the same as EXPLORE, and deliberately not 1 even though a book that
+    # fires once a session holds at most one position. One would make a single
+    # stuck position -- a contract that vanished from the snapshot, which is
+    # what `_run_exits` records as ``stuck`` -- permanently fatal: the book
+    # could never open again, and it would look like a book that stopped
+    # qualifying rather than one that is jammed. Three degrades instead of
+    # dying, and the once-a-session rule is what actually bounds the count.
+    max_concurrent_positions=3,
+    max_total_exposure_fraction=0.90,
+    daily_friction_budget_fraction=0.20,
+)
+"""Entry gates for a book whose entry is decided by the clock.
+
+Identical to :data:`EXPLORE` apart from the threshold, and the threshold is the
+whole point: see the comment on ``act_threshold``. Nothing here touches how a
+fill is priced -- `NEVER_LOOSENED` names those keys and a test reads the set.
+"""
+
+PROFILES: dict[str, LabGates] = {LIVE.name: LIVE, EXPLORE.name: EXPLORE,
+                                 SCHEDULED.name: SCHEDULED}
 """Every profile a book may name, by name.
 
 A registry rather than a chain of ``if``s, for the reason `lab_signals.SIGNALS`
