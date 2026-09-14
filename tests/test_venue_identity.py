@@ -416,3 +416,81 @@ def test_the_page_serves_a_venue_it_never_renders():
     assert "t.venue" in html, "the trades panel never reads the venue"
     # Every server-authored string is escaped before it reaches innerHTML.
     assert "esc(p.venue" in html and "esc(t.venue" in html
+
+
+# ------------------------------------------------ one connection, two threads
+def test_a_concurrent_reader_tore_a_pragma_row_and_returned_500(tmp_path):
+    """`/api/trades` returned 500 at 10:44 on 2026-09-14, a second after it was fine.
+
+    `IndexError: tuple index out of range` from `has_column`, raised through
+    `load_round_trips` and out of the handler. `connect` opens with
+    `check_same_thread=False` so the trading loop and a web request share one
+    connection object, and `any(... for r in conn.execute(...))` held that
+    cursor open across the reader's own work. A statement arriving from the
+    other thread mid-iteration yielded a short row.
+
+    WAL lets the readers overlap. One cursor may not straddle them.
+    """
+    import threading
+
+    from tbot.storage.db import connect, has_column, migrate
+
+    conn = connect(tmp_path / "torn.sqlite3")
+    migrate(conn)
+
+    errors: list[BaseException] = []
+    answers: list[bool] = []
+    stop = threading.Event()
+
+    def hammer():
+        # Stands in for the trading loop: another thread, same connection.
+        while not stop.is_set():
+            try:
+                conn.execute("SELECT COUNT(*) FROM fill").fetchall()
+                conn.execute("PRAGMA table_info(order_events)").fetchall()
+            except BaseException as exc:
+                errors.append(exc)
+
+    threads = [threading.Thread(target=hammer, daemon=True) for _ in range(4)]
+    for t in threads:
+        t.start()
+    try:
+        for _ in range(400):
+            try:
+                answers.append(has_column(conn, "fill", "venue"))
+            except BaseException as exc:
+                errors.append(exc)
+    finally:
+        stop.set()
+        for t in threads:
+            t.join(timeout=5)
+
+    assert not errors, f"a shared connection must not raise: {errors[:3]}"
+    assert all(answers), "the column is there; every reader must say so"
+
+
+def test_a_short_pragma_row_is_not_a_crash(tmp_path):
+    """The row that actually arrived had fewer than two columns.
+
+    Guarding the length rather than the exception keeps the answer honest: a
+    row that cannot name a column has not named this one.
+    """
+    import sqlite3
+
+    from tbot.storage.db import has_column
+
+    class _Short:
+        def execute(self, _sql):
+            class _C:
+                def fetchall(self):
+                    return [(), ("x",), ("0", "venue")]
+            return _C()
+
+    assert has_column(_Short(), "fill", "venue") is True
+
+    class _Broken:
+        def execute(self, _sql):
+            raise sqlite3.OperationalError("no such table")
+
+    assert has_column(_Broken(), "fill", "venue") is False, \
+        "an unreadable schema answers 'not safe to select', never a crash"

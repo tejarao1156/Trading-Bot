@@ -101,15 +101,30 @@ def has_column(conn: sqlite3.Connection, table: str, column: str) -> bool:
     not there would report thousands of recorded fills as a flat account, in
     silence, which is the failure mode this whole module is built against.
     """
+    # Drained in one statement, never iterated lazily. `connect` opens with
+    # `check_same_thread=False`, so the trading loop and a web request run on
+    # this same connection object at the same time. A generator over
+    # `conn.execute(...)` holds that cursor open across the reader's own work,
+    # and a statement arriving from the other thread mid-iteration yields a
+    # short row: `IndexError: tuple index out of range` on `r[1]`, raised from
+    # inside `/api/trades` at 10:44 on 2026-09-14 and returning 500 for a panel
+    # that had been fine a second earlier. `fetchall()` closes that window --
+    # WAL lets the readers overlap, but one cursor may not straddle them.
+    #
     # Indexed by position, not by name. `connect` sets `row_factory`, but this
-    # is now called on connections it did not open -- a reader handed an
+    # is also called on connections it did not open -- a reader handed an
     # archived ledger, a test's bare `sqlite3.connect` -- and a plain tuple row
     # raises `TypeError: tuple indices must be integers` on `r["name"]`. That is
     # not a `sqlite3.Error`, so the callers' guards would not catch it and the
     # whole endpoint would 500. `PRAGMA table_info` has put the column name in
     # position 1 since it was introduced.
-    return any(r[1] == column
-               for r in conn.execute(f"PRAGMA table_info({table})"))
+    try:
+        rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    except sqlite3.Error:
+        # An unreadable schema is not a claim that the column is absent, but a
+        # caller asking "is it safe to select this" is answered honestly by no.
+        return False
+    return any(len(r) > 1 and r[1] == column for r in rows)
 
 
 def _add_column(conn: sqlite3.Connection, table: str, column: str,
