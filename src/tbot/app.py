@@ -60,6 +60,7 @@ from tbot.data.fetch import Fetcher
 from tbot.data.nasdaq_chain import NasdaqChainClient
 from tbot.data.news import NewsCluster, NewsItem
 from tbot.data.quote import StockAnalysisQuoteClient
+from tbot.data.rates import refresh_rates
 from tbot.data.sources import CHAIN_SOURCES, NEWS_SOURCES, fetch_chain, fetch_news
 from tbot.data.spot import (
     MIN_POLL_INTERVAL_S,
@@ -220,6 +221,19 @@ class Application:
 
     def run_once(self, now: dt.datetime | None = None) -> CycleResult:
         at = now or dt.datetime.now(dt.UTC)
+        # The declared wiring, and until now it did not exist: `rates.py` was
+        # built, tested and imported by nobody, so the curve was refreshed
+        # lazily by whichever pricing call happened to touch it first. The
+        # module said so itself, in a warning on every cycle. It never waits
+        # and fetches at most twice an Eastern date, so calling it here is the
+        # cheap half of the fix; the expensive half was that nothing did.
+        try:
+            refresh_rates(now=at)
+        except Exception:
+            # A cycle never raises. The curve falls back to its last good
+            # value, which is what the lazy path was already relying on.
+            log.exception("rate refresh failed; the cycle continues on the "
+                          "last good curve")
         # The chart is read BEFORE the cycle, because the proposer reads
         # ``state.regime`` and this is the only thing that sets it. Refreshing
         # it afterwards left the first cycle with no chart read at all and every

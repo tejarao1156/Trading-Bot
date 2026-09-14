@@ -690,6 +690,46 @@ def test_a_spot_source_that_raises_does_not_stop_the_cycle(app):
     assert app.run_once(dt.datetime(2026, 9, 3, 20, 0, tzinfo=dt.UTC)) is not None
 
 
+# ------------------------------------------------------ the risk-free curve
+@respx.mock
+def test_the_rate_curve_is_refreshed_once_a_cycle_not_lazily_by_a_pricing_call(
+        app, monkeypatch):
+    """`rates.py` was built, tested and imported by nobody.
+
+    Every option in the system was priced off a curve refreshed by whichever
+    pricing call happened to touch it first, and the module said so on every
+    cycle: "nothing has called refresh_rates()". It is the signature defect of
+    this repository -- a component that is built, tested and never called is
+    not a feature -- and it was sitting in the service log in plain sight.
+    """
+    calls = []
+    monkeypatch.setattr("tbot.app.refresh_rates",
+                        lambda **kw: calls.append(kw) or True)
+    for spec in NEWS_SOURCES:
+        if spec.enabled:
+            respx.get(spec.url).mock(return_value=httpx.Response(200, content=RSS))
+
+    at = dt.datetime(2026, 9, 3, 20, 0, tzinfo=dt.UTC)
+    app.run_once(at)
+
+    assert len(calls) == 1, "one cycle, one refresh"
+    assert calls[0].get("now") == at, \
+        "the cycle's own instant, never the wall clock: the market's date is Eastern"
+
+
+@respx.mock
+def test_a_failing_rate_refresh_does_not_stop_the_cycle(app, monkeypatch):
+    """A cycle never raises. The Treasury host was measured at 19.4 seconds."""
+    def _boom(**kw):
+        raise RuntimeError("treasury unreachable")
+
+    monkeypatch.setattr("tbot.app.refresh_rates", _boom)
+    for spec in NEWS_SOURCES:
+        if spec.enabled:
+            respx.get(spec.url).mock(return_value=httpx.Response(200, content=RSS))
+    assert app.run_once(dt.datetime(2026, 9, 3, 20, 0, tzinfo=dt.UTC)) is not None
+
+
 # --------------------------------------------------------------------- loop
 @respx.mock
 def test_a_single_cycle_runs_with_every_feed_mocked(app):
