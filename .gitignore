@@ -3,6 +3,14 @@
 .env.*
 !.env.example
 
+# The Webull SDK writes a live bearer token to ./conf/token.txt, relative to the
+# working directory -- which the launchd plist sets to this repository. Nothing
+# in the SDK asks before doing it, so the only defence is that the path is never
+# committable. Its own logs land in the repo root the same way; they carry no
+# credential today, but they are the SDK's output and not ours to track.
+conf/
+webull_*.log
+
 # python
 __pycache__/
 *.py[cod]
