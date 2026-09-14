@@ -594,6 +594,40 @@ def test_an_unreadable_ledger_books_nothing_rather_than_minting_a_fresh_key():
     assert any("double-count" in line for line in result.discovered)
 
 
+def test_the_ledger_refuses_a_second_key_for_one_venue_order(ledger):
+    """The independent guard under the key resolution, measured rather than hoped.
+
+    `order_events` carries `UNIQUE (order_id, seq)` as well as a unique
+    idempotency key, so one venue order cannot be filed under two keys even if
+    the resolution above it went wrong: the insert fails, `record_order` catches
+    it and returns False, and **no fill row is written under the second key**.
+
+    The asymmetry is stated rather than assumed away. The in-memory book would
+    already have applied that fill, so book and ledger would disagree until the
+    next restart replayed the single recorded fill. That is why the resolution
+    is the guard and this is the backstop.
+    """
+    coid = "dead" * 8
+    q = quote()
+    def order(key):
+        return PlacedOrder(
+            order_id=coid, idempotency_key=key, status=OrderStatus.FILLED,
+            intent=OrderIntent(legs=[Leg(quote=q, side=Side.BUY)], quantity=1,
+                               limit_price=1.22, submitted_at=OPEN),
+            submitted_at=OPEN,
+            fills=[Fill(occ_symbol=OCC, quantity=1, price=1.22, fees=0.05,
+                        filled_at=OPEN, spread_at_fill=0.04, venue="webull")],
+            venue="webull")
+
+    assert record_order(ledger, order("entry|2026-09-03|x#0")) is True
+    assert record_order(ledger, order("entry|2026-09-03|x#0")) is True, \
+        "the same key twice is a no-op, not a failure"
+    assert record_order(ledger, order(f"{VENUE_FILL_KEY_PREFIX}|webull|{coid}")) \
+        is False, "one venue order was filed under two keys"
+
+    assert [k for _oid, k, _f in load_fills(ledger)] == ["entry|2026-09-03|x#0:0"]
+
+
 def test_order_key_for_answers_none_for_an_order_it_has_never_seen(ledger):
     assert order_key_for(ledger, "an-id-nobody-recorded") is None
 
