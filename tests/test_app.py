@@ -5,6 +5,7 @@ No network: every source is mocked, so this runs anywhere.
 import datetime as dt
 import threading
 import time
+import types
 
 import httpx
 import pytest
@@ -1355,3 +1356,62 @@ def test_the_previous_tests_dotenv_does_not_reprice_this_ones_fees():
     assert commission_per_contract() == DEFAULTS["commission_per_contract"], \
         ("fees are priced at the configured commission, not at whatever value "
          "some earlier test happened to stamp into the module")
+
+
+# ------------------------------------------------- the venue's self-report
+def test_the_venue_status_has_a_writer_and_the_panel_stops_saying_never_checked(app):
+    """`venue_status` shipped with no writer, so the panel read "never checked".
+
+    Its own docstring said the edit belonged beside the other per-cycle
+    publishes. A field declared, served, rendered and never written is the
+    defect this repository keeps paying for.
+    """
+    at = dt.datetime(2026, 9, 14, 14, 0, tzinfo=dt.UTC)
+    status = app._venue_status(at)
+
+    assert status is not None, "the loop must publish a reading"
+    assert status.venue == "simulator"
+    assert status.connected is True
+    assert status.checked_at == at, "the cycle's instant, not the wall clock"
+    assert status.balance is None, \
+        "the simulator has no venue-side balance, and None is not zero"
+
+
+def test_a_venue_whose_health_check_raises_reads_disconnected_not_healthy(app):
+    """Keeping the last good reading is how a dead venue looks alive.
+
+    A venue that raises did not answer, and not answering is evidence of
+    disconnection. The panel must say so on the cycle it happened.
+    """
+    class _Dead:
+        venue = "webull"
+
+        def health(self):
+            raise RuntimeError("token expired")
+
+    app.engine.broker = _Dead()
+    status = app._venue_status(dt.datetime(2026, 9, 14, 14, 0, tzinfo=dt.UTC))
+
+    assert status is not None
+    assert status.connected is False
+    assert "token expired" in status.detail
+
+
+def test_a_venues_own_balance_never_becomes_the_mandate(app):
+    """The paper account holds about $1,000,000 against a $1,000 mandate.
+
+    A figure that crossed from the venue into a risk cap would be wrong by a
+    factor of a thousand, so it travels in its own field and is never folded in.
+    """
+    class _Rich:
+        venue = "webull"
+
+        def health(self):
+            return types.SimpleNamespace(connected=True, detail="ok",
+                                         balance=1_000_000.0, account="PGIK")
+
+    app.engine.broker = _Rich()
+    status = app._venue_status(dt.datetime(2026, 9, 14, 14, 0, tzinfo=dt.UTC))
+
+    assert status.balance == 1_000_000.0
+    assert app.config["capital"] == 1000.0, "the mandate is untouched by it"

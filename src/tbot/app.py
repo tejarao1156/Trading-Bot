@@ -94,7 +94,7 @@ from tbot.storage.trades import (
     record_order,
     record_rejection,
 )
-from tbot.web.api import DashboardState
+from tbot.web.api import DashboardState, VenueStatus
 
 __all__ = ["Application", "build", "main"]
 
@@ -337,9 +337,59 @@ class Application:
                 self.dashboard.marks = self.engine.marks()
                 self.dashboard.snapshot = self.engine.last_snapshot
                 self.dashboard.clusters = self.engine.last_clusters
+                self.dashboard.venue_status = self._venue_status(at)
             except Exception:
                 log.exception("dashboard update failed; cycle unaffected")
         return result
+
+    def _venue_status(self, at: dt.datetime) -> VenueStatus | None:
+        """The venue's own answer about itself, taken once by the loop.
+
+        Taken here and cached, never asked from a request: `_serve` runs the
+        server and the loop in separate threads sharing only the dashboard
+        state, so a venue that answers slowly must not be able to put a cycle
+        behind an open browser tab.
+
+        An adapter states its own health through an optional `health()`, which
+        is duck-typed rather than added to the `Broker` ABC so a venue that
+        cannot be asked is simply a venue with no method, not a subclass forced
+        to invent an answer. `connected` is a claim and is only ever made on
+        evidence: for the simulator the evidence is that it *is* this process,
+        which is as reachable as the loop asking the question.
+        """
+        broker = getattr(self.engine, "broker", None)
+        if broker is None:
+            return None
+        venue = getattr(broker, "venue", None)
+        if not venue:
+            return None
+        health = getattr(broker, "health", None)
+        if callable(health):
+            try:
+                reading = health()
+            except Exception as exc:
+                # A venue that raises is a venue that did not answer. That is
+                # evidence of disconnection, and the panel must say so rather
+                # than keeping the last good reading and looking healthy.
+                return VenueStatus(venue=venue, connected=False, checked_at=at,
+                                   detail=f"{type(exc).__name__}: {exc}"[:200])
+            return VenueStatus(
+                venue=venue,
+                connected=bool(getattr(reading, "connected", False)),
+                checked_at=at,
+                detail=str(getattr(reading, "detail", ""))[:200],
+                balance=getattr(reading, "balance", None),
+                account=getattr(reading, "account", None),
+            )
+        # No health method: the only venue in that position today is the
+        # simulator, which is this process. Balance stays None because the
+        # simulator has no venue-side balance -- and None is "not known", never
+        # zero, and never the mandate.
+        return VenueStatus(
+            venue=venue, connected=True, checked_at=at,
+            detail="in-process simulator: this venue is the bot, so it is "
+                   "reachable exactly when the loop is running",
+        )
 
     def run(self, *, max_cycles: int | None = None) -> list[CycleResult]:
         """Loop until stopped.
