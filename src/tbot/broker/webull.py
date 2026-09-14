@@ -240,6 +240,14 @@ well inside the watchdog's 300.
 """
 
 _HEALTH_DETAIL_CHARS = 180
+
+_BALANCE_REFRESH_S = 300.0
+"""How stale the venue's own balance may be before it is asked for again.
+
+Five minutes. It is display-only -- nothing decides on it -- and it moves only
+when we trade, so asking every cycle would put a second network round trip on
+the critical path before every tick to refresh a number no rule reads.
+"""
 """How much of a liveness failure reaches the panel.
 
 `VenueStatus.detail` is clipped to 200 by `app._venue_status` and rendered on
@@ -455,6 +463,10 @@ class WebullBroker(Broker):
         self._clock = clock
         self._monotonic = monotonic
         self._sleep = sleep
+        self._sdk_client: Any = None
+        self._account_api: Any = None
+        self._balance: float | None = None
+        self._balance_at: float | None = None
 
         self._orders: dict[str, PlacedOrder] = {}
         self._by_key: dict[str, str] = {}
@@ -532,8 +544,61 @@ class WebullBroker(Broker):
         )
         client.add_endpoint(self._region, self._endpoint)
         self._silence_sdk_logging(client)
+        self._sdk_client = client
         self._orders_api = TradeClient(client).order_v3
         return self._orders_api
+
+    def _accounts(self) -> Any:
+        """The SDK's v2 account operations, built once, on the same client.
+
+        Separate from :meth:`_api` because it is used for one display-only
+        figure and must never become a dependency of the order path. It reuses
+        the client :meth:`_api` built, so the SDK's logging is already silenced
+        before anything is sent.
+        """
+        if self._account_api is not None:
+            return self._account_api
+        if self._sdk_client is None:
+            self._api()                       # builds and silences the client
+        from webull.trade.trade.v2.account_info_v2 import AccountV2
+        self._account_api = AccountV2(self._sdk_client)
+        return self._account_api
+
+    def _refresh_balance(self) -> None:
+        """The venue's own cash figure, for the panel only. Never for a rule.
+
+        **This number must never reach a risk rule.** The sandbox account holds
+        $1,000,000 against a $1,000 mandate: measured on 2026-09-14,
+        ``total_cash_balance`` is exactly that, with ``day_buying_power``
+        $4,000,000. R2 sizes a position at a fraction of equity, so this figure
+        crossing into ``AccountState`` turns a $233 cap into $250,000. It is
+        kept here, served under its own key, and rendered in its own box.
+
+        Refreshed at most every :data:`_BALANCE_REFRESH_S`, not every cycle. It
+        is display-only and moves only when we trade, so asking each minute
+        would put a second network round trip on the critical path before every
+        tick for a number nothing decides on.
+
+        Never raises, and a failure does not disturb the health verdict: the
+        venue answering ``list_order_open`` and not answering this is still a
+        venue that is answering. The balance simply goes back to ``None``, which
+        the panel renders as "not reported" rather than as $0.
+        """
+        now = self._monotonic()
+        if (self._balance_at is not None
+                and now - self._balance_at < _BALANCE_REFRESH_S):
+            return
+        self._balance_at = now
+        try:
+            body = self._body(
+                self._accounts().get_account_balance(self._account_id))
+            raw = (body or {}).get("total_cash_balance")
+            self._balance = None if raw is None else float(raw)
+        except Exception as exc:
+            # Unknown is not zero, and it is emphatically not the mandate.
+            self._balance = None
+            log.info("webull balance unavailable (%s); the panel will say so",
+                     type(exc).__name__)
 
     @staticmethod
     def _silence_sdk_logging(client: Any) -> None:
@@ -1117,18 +1182,23 @@ class WebullBroker(Broker):
         would put a network round trip on the critical path of a 60-second
         cycle, and the page polls every five seconds.
 
-        ``balance`` and ``account`` stay ``None``. This adapter holds only the
-        SDK's ``order_v3`` operations, and no account-balance endpoint on this
-        venue has been exercised from this process -- so the honest answer is
-        "not known", which the panel renders as "not reported" rather than as
-        $0. Inventing a zero here would be the absent-bid-size mistake against
-        the one figure that must never be confused with the mandate.
+        ``balance`` carries the **venue's own** cash, refreshed at most every
+        :data:`_BALANCE_REFRESH_S` and never on the order path. It is for the
+        panel alone: the account holds $1,000,000 against a $1,000 mandate, so
+        a figure that crossed into a risk rule would size a position at
+        $250,000 instead of $233. A balance that cannot be read stays ``None``,
+        which the panel renders as "not reported" rather than as $0 -- the
+        absent-bid-size mistake, against the one number that must never be
+        confused with the mandate.
         """
         started = self._monotonic()
         try:
             self._body(self._api().list_order_open(self._account_id))
         except Exception as exc:
             return self._note_health(False, f"{type(exc).__name__}: {exc}")
+        # After the verdict is decided, never before it: a balance that will
+        # not load is not a venue that is down.
+        self._refresh_balance()
         return self._note_health(
             True, f"list_order_open answered in "
                   f"{self._monotonic() - started:.2f}s")
@@ -1145,7 +1215,9 @@ class WebullBroker(Broker):
         if len(detail) > _HEALTH_DETAIL_CHARS:
             detail = detail[:_HEALTH_DETAIL_CHARS - 1].rstrip() + "\u2026"
         reading = VenueHealth(connected=connected, detail=detail,
-                              checked_at=self.now())
+                              checked_at=self.now(),
+                              balance=self._balance,
+                              account=self._account_id)
         self._last_health = reading
         if not connected:
             log.error("webull is not answering: %s", detail)

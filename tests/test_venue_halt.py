@@ -479,9 +479,12 @@ def test_the_liveness_check_was_a_hostname_that_resolved():
     assert reading.checked_at is not None and reading.checked_at.tzinfo is not None
     # Non-mutating: nothing was placed, nothing was cancelled.
     assert venue.placed == [] and venue.cancelled == []
-    # Unknown is not zero. No account-balance endpoint has been exercised from
-    # this process, so the honest answer is that it is not known.
-    assert reading.balance is None and reading.account is None
+    # Unknown is not zero. This venue answers `list_order_open` and has no
+    # balance to give, so the balance is *not known* -- which the panel renders
+    # as "not reported" rather than as $0. The account id is display-only and
+    # is known, so it travels; it is an identifier, never an amount.
+    assert reading.balance is None, "an unreadable balance is None, never zero"
+    assert reading.account == wb._account_id
 
 
 def test_a_health_check_that_raised_left_the_last_good_reading_standing():
@@ -848,3 +851,48 @@ def test_a_slower_cadence_welded_the_desk_shut_for_ever():
     broken = engine_for(venue, propose=lambda *_: [entry_intent()])
     broken.config = {**broken.config, "cycle_seconds": "not a number"}
     assert broken.tick(OPEN).venue_halt, VENUE_READING_MAX_AGE_S
+
+
+def test_the_venues_million_dollar_balance_never_reaches_a_risk_rule():
+    """The sandbox holds $1,000,000 against a $1,000 mandate.
+
+    Measured 2026-09-14: `total_cash_balance` is exactly that, with
+    `day_buying_power` $4,000,000. R2 sizes a position at a fraction of equity,
+    so this figure crossing into `AccountState` turns a $233 cap into $250,000.
+    It travels in its own field on the reading, and nothing else.
+    """
+    from tests.test_webull_broker import FakeVenue, Resp, broker
+
+    class _Accounts:
+        def get_account_balance(self, account_id, *a, **kw):
+            return Resp({"total_cash_balance": "1000000.00",
+                         "total_net_liquidation_value": "1000000.00"})
+
+    wb = broker(FakeVenue())
+    wb._account_api = _Accounts()    # the balance call goes to the fake too
+    reading = wb.health()
+
+    assert reading.connected is True
+    assert reading.balance == 1_000_000.0, "the venue's own figure, carried"
+    # and it is the ONLY place it appears
+    assert reading.detail is not None and "1000000" not in reading.detail
+
+
+def test_a_balance_that_will_not_load_is_not_a_venue_that_is_down():
+    """A venue answering one call and not another is still answering.
+
+    Folding a display-only failure into the health verdict would halt the desk
+    -- refusing entries AND exits -- over a number no rule reads.
+    """
+    from tests.test_webull_broker import FakeVenue, broker
+
+    class _Broken:
+        def get_account_balance(self, account_id, *a, **kw):
+            raise RuntimeError("404 not found")
+
+    wb = broker(FakeVenue())
+    wb._account_api = _Broken()
+    reading = wb.health()
+
+    assert reading.connected is True, "the order endpoint answered; that is health"
+    assert reading.balance is None, "and the balance is not known, not zero"
