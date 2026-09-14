@@ -123,17 +123,17 @@ DEFAULTS: dict[str, Any] = {
     # daily budget ever drops below the per-contract cap again, because the
     # inconsistency is silent: it looks like the bot is being disciplined and it
     # is being prevented.
-    "daily_trading_budget": 500.0,
-    "max_trades_per_day": 30,
-    "max_cost_per_contract": 250.0,
-    "max_position_fraction": 0.25,
+    "daily_trading_budget": 900.0,
+    "max_trades_per_day": 500,
+    "max_cost_per_contract": 500.0,
+    "max_position_fraction": 0.50,
     # Two, not three, and the reason is arithmetic rather than taste. A
     # position is capped at 25% of the account and total exposure at 60%, so at
     # $1,000 a third position at the cap would ask for $750 against a $600
     # ceiling and R15 would refuse it. A third slot that can only ever produce
     # a rejection is not a limit, it is a limit that looks like permission.
     # Two at $250 is $500, inside the 60% cap with the day's friction to spare.
-    "max_concurrent_positions": 2,
+    "max_concurrent_positions": 1,
     # Measured need: four positions each inside the 25% per-position cap
     # together committed 88% of the account. A per-position limit says nothing
     # about the portfolio.
@@ -204,7 +204,7 @@ DEFAULTS: dict[str, Any] = {
     # 4.0% is $40: 60% of headroom over the $25 ceiling, above the $30.00 the
     # busiest live session actually cost, and below the 5% of capital that the
     # profile test calls churn.
-    "daily_friction_budget_fraction": 0.04,
+    "daily_friction_budget_fraction": 0.05,
     # --- freshness (PRD 7.2 R9) ---
     "max_underlying_staleness_s": 120,
     "max_chain_staleness_s": 1200,
@@ -327,7 +327,7 @@ DEFAULTS: dict[str, Any] = {
     # smallest event at this size that genuinely means the day has gone wrong
     # rather than gone normally. Both positions lost in full is 50%, so the
     # switch still halts well before the account is halved.
-    "kill_switch_daily_loss_fraction": 0.25,
+    "kill_switch_daily_loss_fraction": 0.32,
     # --- the opening drive (F23), a lab strategy ---
     # Every number here is a policy, not a measurement, and the module docstring
     # in compute/opening_drive.py says what the measurements actually were: an

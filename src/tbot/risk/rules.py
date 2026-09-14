@@ -257,7 +257,7 @@ def r6_profit_target(intent: OrderIntent, ctx: RuleContext) -> Verdict:
 
 
 def r7_friction_budget(intent: OrderIntent, ctx: RuleContext) -> Verdict:
-    """The day's bid-ask spend is capped at 4.0% of capital.
+    """The day's bid-ask spend is capped at 5.0% of capital.
 
     This is what replaces a fixed trades-per-day number. Thirty trades a day at
     measured friction would cost several times the account.
@@ -266,14 +266,15 @@ def r7_friction_budget(intent: OrderIntent, ctx: RuleContext) -> Verdict:
     2026-09-09 -- two single legs cost 1.5% of a $2,000 account in bid-ask and
     one 15-30 wide debit spread costs 2.0%, so a 1% budget blocked every wide
     spread, the instrument the friction measurements say to prefer -- and it is
-    4.0% since the account became $1,000.
+    5.0% since the per-trade cap became $500.
 
     The fraction is applied to equity, so it is not the same rule at every
-    size. At $1,000, 2.5% is $25, and $25 is exactly what a fully compliant day
-    is allowed to cost: R3 refuses a bid-ask above ``max_spread_fraction`` of
-    mid, R16 caps the day's premium at ``daily_trading_budget``, and a round
-    trip costs one full spread, so the day cannot exceed $500 * 5%. A budget
-    equal to that ceiling fires on the last trade of precisely the day the
+    size, and it has to clear what the other limits already permit: R3 refuses
+    a bid-ask above ``max_spread_fraction`` of mid, R16 caps the day's premium
+    at ``daily_trading_budget``, and a round trip costs one full spread, so a
+    fully compliant day cannot exceed ``daily_trading_budget * 5%`` -- $45 at
+    today's $900. A budget equal to that ceiling fires on the last trade of
+    precisely the day the
     other rules allow, and fires silently. ``config.py`` carries the
     measurements; a guard test fails if the pair ever contradicts itself again.
     """

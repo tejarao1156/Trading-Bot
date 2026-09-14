@@ -16,7 +16,7 @@ from tbot.config import DEFAULTS, ConfigError, load_config
 def test_defaults_load_without_env():
     cfg = load_config(env={})
     assert cfg["capital"] == 1000.0
-    assert cfg["max_position_fraction"] == 0.25
+    assert cfg["max_position_fraction"] == 0.50
     assert cfg["symbol"] == "TSLA"
 
 
@@ -133,10 +133,10 @@ def test_the_defaults_describe_the_account_that_actually_exists():
     """
     cfg = load_config(env={})
     assert cfg["capital"] == 1000.0
-    assert cfg["max_concurrent_positions"] == 2
-    assert cfg["max_cost_per_contract"] == 250.0
-    assert cfg["daily_trading_budget"] == 500.0
-    assert cfg["kill_switch_daily_loss_fraction"] == 0.25
+    assert cfg["max_concurrent_positions"] == 1
+    assert cfg["max_cost_per_contract"] == 500.0
+    assert cfg["daily_trading_budget"] == 900.0
+    assert cfg["kill_switch_daily_loss_fraction"] == 0.32
     # Two positions at the cap, inside the 60% portfolio ceiling. A third would
     # ask for $750 against $600 and R15 would refuse it.
     committed = cfg["max_concurrent_positions"] * cfg["max_cost_per_contract"]
@@ -144,17 +144,18 @@ def test_the_defaults_describe_the_account_that_actually_exists():
 
 
 def test_operator_limits_are_present():
-    """$500 of capital deployed a day, at most 30 trades, $250 per contract.
+    """$900 of premium a day, $500 per contract, no practical trade count.
 
     The per-contract cap has moved four times -- $150, $400, $800, and now $250
     for the $1,000 account -- and twice the decision was made and never applied.
     That is why this pins the numbers rather than trusting the comment beside
-    them. $250 is the 25% position cap exactly, and $500 is two contracts at it.
+    them. $500 is the 50% position cap at a $1,000 book exactly, and the count
+    is parked at the top of its bound because what bounds the day is money.
     """
     cfg = load_config(env={})
-    assert cfg["daily_trading_budget"] == 500.0
-    assert cfg["max_trades_per_day"] == 30
-    assert cfg["max_cost_per_contract"] == 250.0
+    assert cfg["daily_trading_budget"] == 900.0
+    assert cfg["max_trades_per_day"] == 500
+    assert cfg["max_cost_per_contract"] == 500.0
 
 
 def test_the_delta_band_reaches_what_the_contract_cap_allows():

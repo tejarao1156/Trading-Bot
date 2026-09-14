@@ -423,9 +423,22 @@ def test_r16_rejects_once_the_daily_budget_is_spent():
 
 
 def test_r16_rejects_beyond_the_daily_trade_count():
-    busy = account(trades_today=30)
+    """The count is deliberately not the day's real limit any more.
+
+    The operator asked for no trade-count cap: what bounds the day is money --
+    `daily_trading_budget`, the friction budget, and the kill switch -- not an
+    arbitrary number of tickets. `max_trades_per_day` is therefore parked at
+    the top of its own bound rather than removed, because the rule still has to
+    be able to fire: a config that silently could not reject is worse than a
+    limit set high on purpose.
+    """
+    from tbot.config import DEFAULTS
+
+    limit = DEFAULTS["max_trades_per_day"]
+    assert limit >= 500, "parked high on purpose, not lowered by accident"
+    busy = account(trades_today=limit)
     d = evaluate(single_leg(), ctx(account=busy))
-    assert "R16" in d.reason_codes
+    assert "R16" in d.reason_codes, "the rule must still be able to fire"
 
 
 def test_r16_allows_a_normal_trade():

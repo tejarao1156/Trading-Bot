@@ -117,7 +117,10 @@ def test_the_rows_the_live_service_was_running_on_are_reported_as_drift():
         "kill_switch_daily_loss_fraction": 0.05,
         "daily_friction_budget_fraction": 0.025,
         "llm_timeout_s": 25,
-        # An echo of a default that did not move, so not drift.
+        # It was an echo of an unmoved default when this test was written. The
+        # $500-a-trade change parked the count at the top of its bound, so the
+        # stored 30 now outranks a 500 nobody would see -- which is the whole
+        # point of the report.
         "max_trades_per_day": 30,
     }
     drifted = config_sync.drift(load_config(env={}), live)
@@ -126,6 +129,7 @@ def test_the_rows_the_live_service_was_running_on_are_reported_as_drift():
         "capital", "max_concurrent_positions", "max_cost_per_contract",
         "daily_trading_budget", "kill_switch_daily_loss_fraction",
         "daily_friction_budget_fraction", "llm_timeout_s",
+        "max_trades_per_day",
     }
     assert drifted["capital"] == (5000.0, 1000.0)
     assert drifted["llm_timeout_s"] == (25, 10)
