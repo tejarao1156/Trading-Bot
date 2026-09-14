@@ -364,7 +364,7 @@
   <section class="s6">
     <h2>Every trade <span class="tag" id="t-trades">click a row for why</span></h2>
     <div class="scroll" style="max-height:340px">
-      <table><thead><tr><th></th><th>Contract</th><th>In</th><th>Out</th>
+      <table><thead><tr><th></th><th>Contract</th><th>Venue</th><th>In</th><th>Out</th>
         <th>Held</th><th>Net</th><th>Closed by</th></tr></thead>
         <tbody id="trades"></tbody></table>
     </div>
@@ -383,8 +383,8 @@
   </section>
 
   <section class="s6">
-    <h2>Open positions <span class="tag">bought · now · the exit that fires</span></h2>
-    <table><thead><tr><th>Contract</th><th>Qty</th><th>Bought</th><th>Now</th>
+    <h2>Open positions <span class="tag">venue · bought · now · the exit that fires</span></h2>
+    <table><thead><tr><th>Contract</th><th>Venue</th><th>Qty</th><th>Bought</th><th>Now</th>
       <th>Target</th><th>Stop</th><th>To go</th><th>Held</th><th>P&amp;L</th></tr></thead>
     <tbody id="positions"></tbody></table>
     <div id="targetwhy" class="muted" style="font-size:10px;margin-top:5px"></div>
@@ -392,7 +392,7 @@
 
   <section class="s6">
     <h2>Closed trades <span class="tag">bought · sold · made</span></h2>
-    <table><thead><tr><th>Contract</th><th>Realised</th><th>Fees</th><th>Closed</th></tr></thead>
+    <table><thead><tr><th>Contract</th><th>Venue</th><th>Realised</th><th>Fees</th><th>Closed</th></tr></thead>
     <tbody id="closed"></tbody></table>
   </section>
 
@@ -838,7 +838,7 @@ function renderTrades(d){
   const tb=$("trades"); if(!tb) return;
   const rows=(d&&d.trades)||null;
   if(!rows||!rows.length){
-    tb.innerHTML='<tr><td colspan="7" class="empty">no closed trades yet</td></tr>';
+    tb.innerHTML='<tr><td colspan="8" class="empty">no closed trades yet</td></tr>';
     $("tradesnote").textContent=""; return;
   }
   $("tradesnote").textContent=
@@ -852,6 +852,9 @@ function renderTrades(d){
       : `${(t.held_minutes/60).toFixed(1)}h`;
     const conf=b.confidence==null?null:Number(b.confidence).toFixed(3);
     const why=whyList([
+      // A fact about the whole trade rather than about either half, so it
+      // leads. "entry->exit" when the two halves disagree.
+      ["venue", esc(t.venue||"unknown")],
       ["why bought", esc(b.headline||"—")],
       ["carried by", b.carried_by],
       ["confidence", conf],
@@ -869,12 +872,17 @@ function renderTrades(d){
       ["opened", t.opened_at], ["closed", t.closed_at],
       ["gross / fees", `${signed(t.gross)} / -$${Number(t.fees).toFixed(3)}`],
     ]);
+    // A round trip is two executions. `t.venue` is the one venue when both
+    // halves agree and "entry->exit" when they do not, because naming one of
+    // the two would be false about the other half of the trade.
     return `<tr class="trade" data-i="${i}"><td class="caret">+</td>`
-      +`<td>${t.occ_symbol}</td><td>$${t.entry_price.toFixed(2)}</td>`
+      +`<td>${esc(t.occ_symbol)}</td>`
+      +`<td class="muted">${esc(t.venue||"unknown")}</td>`
+      +`<td>$${t.entry_price.toFixed(2)}</td>`
       +`<td>$${t.exit_price.toFixed(2)}</td><td class="muted">${held}</td>`
       +`<td class="${c}">${signed(t.net)}</td>`
       +`<td class="muted">${esc(sold.reason||"—")}</td></tr>`
-      +`<tr class="why" id="why-${i}" hidden><td colspan="7">${why}</td></tr>`;
+      +`<tr class="why" id="why-${i}" hidden><td colspan="8">${why}</td></tr>`;
   }).join("");
   // Delegated, so it survives every refresh without accumulating listeners.
   tb.onclick=(ev)=>{
@@ -1491,7 +1499,12 @@ async function refresh(){
       :`${p.hours_held.toFixed(1)}<span class="muted" style="font-size:9.5px">/${
          p.max_hold_hours==null?"?":p.max_hold_hours.toFixed(1)}h</span>`;
     const tr=document.createElement("tr");
-    tr.innerHTML=`<td>${esc(String(p.symbol||"").slice(-9))}</td><td>${p.quantity}</td>`
+    // Which venue is holding this. `null` is a position replayed off a ledger
+    // written before the venue column existed: it reads "unknown", never
+    // "simulator", because a label nobody recorded is not evidence that the
+    // paper venue filled it.
+    tr.innerHTML=`<td>${esc(String(p.symbol||"").slice(-9))}</td>`
+      +`<td class="muted">${esc(p.venue||"unknown")}</td><td>${p.quantity}</td>`
       +`<td>${money(p.bought_at)}</td>`
       +`<td>${p.mark==null?'<span style="color:var(--warn)">unpriced</span>':money(p.mark)}</td>`
       +`<td style="color:var(--accent)">${p.target_price==null?"—":money(p.target_price)}`
@@ -1502,7 +1515,7 @@ async function refresh(){
       +`<td class="${p.unrealised>0?'pos':p.unrealised<0?'neg':''}">${p.unrealised==null?"—":money(p.unrealised)}</td>`;
     pb.appendChild(tr);
   }
-  if(!(pos||[]).length)pb.innerHTML='<tr><td colspan="9" class="empty">no open positions</td></tr>';
+  if(!(pos||[]).length)pb.innerHTML='<tr><td colspan="10" class="empty">no open positions</td></tr>';
   // Two separate sentences, because they used to be one number. The first is
   // the rule the engine exits on; the second is the cost gate that decided the
   // contract could be bought at all, and it is never a trigger. `cost_floor_
@@ -1522,13 +1535,14 @@ async function refresh(){
   const cd=$("closed");cd.innerHTML="";
   for(const c of (cl||[])){
     const tr=document.createElement("tr");
-    tr.innerHTML=`<td>${c.symbol.slice(-9)}</td>`
+    tr.innerHTML=`<td>${esc(String(c.symbol||"").slice(-9))}</td>`
+      +`<td class="muted">${esc(c.venue||"unknown")}</td>`
       +`<td class="${c.realised>0?'pos':c.realised<0?'neg':''}">${money(c.realised)}</td>`
       +`<td class="muted">${money(c.fees)}</td>`
       +`<td class="muted">${c.closed_at?c.closed_at.slice(11,19):"—"}</td>`;
     cd.appendChild(tr);
   }
-  if(!(cl||[]).length)cd.innerHTML='<tr><td colspan="4" class="empty">nothing closed yet</td></tr>';
+  if(!(cl||[]).length)cd.innerHTML='<tr><td colspan="5" class="empty">nothing closed yet</td></tr>';
   const rb=$("rejections");rb.innerHTML="";
   const ent=Object.entries(rj||{});
   for(const[c,v]of ent){const tr=document.createElement("tr");tr.innerHTML=`<td>${c}</td><td class="muted">${v}</td>`;rb.appendChild(tr)}

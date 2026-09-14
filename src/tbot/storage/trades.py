@@ -38,11 +38,12 @@ import json
 import logging
 import sqlite3
 
-from tbot.broker.base import Fill, PlacedOrder
+from tbot.broker.base import VENUE_UNKNOWN, Fill, PlacedOrder
 from tbot.storage.db import (
     NO_CANDIDATE,
     REJECTION_KEY,
     STAGE_ERROR,
+    has_column,
     looks_like_a_raised_stage,
     utcnow_iso,
     write_lock,
@@ -109,6 +110,14 @@ def record_order(conn: sqlite3.Connection, order: PlacedOrder, *,
 
     The order event and every fill go in under a single lock so a reader can
     never see fills belonging to an order that is not there yet.
+
+    **The venue goes on both tables.** On the order because that is what was
+    submitted where, and on each fill because that is what actually executed --
+    and a partial filled at one venue and cancelled while another is being
+    stood up must not have to be inferred from its parent. The venue's own order
+    id rides on the event payload: it is the identifier a venue cancels and
+    queries by, and holding it only in process memory loses it at exactly the
+    restart that makes `reconcile` necessary.
     """
     now = utcnow_iso()
     try:
@@ -116,17 +125,20 @@ def record_order(conn: sqlite3.Connection, order: PlacedOrder, *,
             conn.execute(
                 """INSERT INTO order_events
                      (order_id, seq, event_type, payload_json, occurred_at,
-                      recorded_at, idempotency_key)
-                   VALUES (?,?,?,?,?,?,?)
+                      recorded_at, idempotency_key, venue)
+                   VALUES (?,?,?,?,?,?,?,?)
                    ON CONFLICT(idempotency_key) DO NOTHING""",
                 (order.order_id, 0, _event_type(order),
                  json.dumps({
                      "quantity": order.intent.quantity,
                      "limit_price": order.intent.limit_price,
                      "reject_reason": order.reject_reason,
+                     "venue": order.venue,
+                     "venue_order_id": order.venue_order_id,
                      "meta": order.intent.meta,
                  }, default=str),
-                 order.submitted_at.isoformat(), now, order.idempotency_key),
+                 order.submitted_at.isoformat(), now, order.idempotency_key,
+                 order.venue),
             )
             for i, fill in enumerate(order.fills):
                 cid = _contract_id(conn, fill.occ_symbol, underlying, now)
@@ -135,13 +147,13 @@ def record_order(conn: sqlite3.Connection, order: PlacedOrder, *,
                 conn.execute(
                     """INSERT INTO fill
                          (order_id, contract_id, qty, price, fees, spread_at_fill,
-                          repriced_estimate, filled_at, idempotency_key)
-                       VALUES (?,?,?,?,?,?,?,?,?)
+                          repriced_estimate, filled_at, idempotency_key, venue)
+                       VALUES (?,?,?,?,?,?,?,?,?,?)
                        ON CONFLICT(idempotency_key) DO NOTHING""",
                     (order.order_id, cid, fill.quantity, fill.price, fill.fees,
                      fill.spread_at_fill, fill.repriced_estimate,
                      fill.filled_at.isoformat(),
-                     f"{order.idempotency_key}:{i}"),
+                     f"{order.idempotency_key}:{i}", fill.venue),
                 )
         return True
     except sqlite3.Error as exc:
@@ -289,12 +301,27 @@ def load_fills(conn: sqlite3.Connection) -> list[tuple[str, str, Fill]]:
     Ordered by `filled_at` then `fill_id`, so a replay is deterministic even when
     several fills share a timestamp — which they do, because the engine stamps
     one submission time across a cycle.
+
+    **The venue is read back.** `record_order` writes it, and a reader that
+    dropped it left every fill coming off disk on `Fill.venue`'s default -- so a
+    Webull execution replayed as a positive claim that the paper simulator had
+    filled it, which is worse than no label at all. A restart is the only thing
+    between a trade and that claim, and a restart happens on every deploy.
+
+    A row whose venue is NULL, written before the column existed, reads as
+    `VENUE_UNKNOWN`. Unknown provenance is not the simulator either.
+
+    The column is *asked for* rather than assumed. An archived ledger opened by
+    a script that never migrated would otherwise raise `sqlite3.Error` here, be
+    caught below, and report a book of thousands of fills as a flat account --
+    in silence, because a bookkeeping failure is logged and the cycle continues.
     """
+    venue_col = "f.venue" if has_column(conn, "fill", "venue") else "NULL AS venue"
     try:
         rows = conn.execute(
-            """SELECT f.order_id, f.qty, f.price, f.fees, f.spread_at_fill,
+            f"""SELECT f.order_id, f.qty, f.price, f.fees, f.spread_at_fill,
                       f.repriced_estimate, f.filled_at, f.idempotency_key,
-                      c.occ_symbol
+                      {venue_col}, c.occ_symbol
                  FROM fill f
                  JOIN option_contract c ON c.contract_id = f.contract_id
              ORDER BY f.filled_at, f.fill_id"""
@@ -314,6 +341,7 @@ def load_fills(conn: sqlite3.Connection) -> list[tuple[str, str, Fill]]:
                 filled_at=dt.datetime.fromisoformat(r["filled_at"]),
                 spread_at_fill=r["spread_at_fill"],
                 repriced_estimate=r["repriced_estimate"],
+                venue=r["venue"] or VENUE_UNKNOWN,
             ),
         ))
     return out
