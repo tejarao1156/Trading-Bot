@@ -115,9 +115,9 @@ def test_every_book_scores_the_same_view_object(lab, view):
     seen = []
     original = lab._run_entries
 
-    def spy(book, v, marks, at):
+    def spy(book, v, marks, at, **kw):
         seen.append(v)
-        return original(book, v, marks, at)
+        return original(book, v, marks, at, **kw)
 
     lab._run_entries = spy
     lab.run_cycle(view, now=NOW)
@@ -599,10 +599,10 @@ def test_one_failing_book_does_not_stop_the_others(lab, view, monkeypatch):
     continues."""
     original = lab._run_entries
 
-    def explode(book, v, marks, at):
+    def explode(book, v, marks, at, **kw):
         if book.spec.book_id == "A_short":
             raise RuntimeError("boom")
-        return original(book, v, marks, at)
+        return original(book, v, marks, at, **kw)
 
     lab._run_entries = explode
     report = lab.run_cycle(view, now=NOW)
@@ -1313,3 +1313,500 @@ def test_a_parameter_left_at_its_default_is_not_a_new_configuration():
         control, max_hold_hours=4.0).trial_key() != control.trial_key()
     assert len({b.trial_key() for b in BOOKS}) == len(BOOKS), \
         "two books share a trial key, so one of them is not counted"
+
+
+# =====================================================================
+# The heartbeat: "0 trades" has to be a diagnosis, not an absence.
+#
+# The journal held twelve rows for a whole live session -- all
+# `{"event":"skip","why":"repricer"}`, stamped 09:35-09:39 ET -- and then
+# nothing. `_record_skip` fires only after a signal exists, so a book whose
+# rule had no view wrote no row at all, and "no book qualified" was
+# indistinguishable from "the lab stopped running".
+# =====================================================================
+def test_a_book_with_no_signal_is_recorded_rather_than_silent(lab, view):
+    """The mistake: nine of twelve books wrote nothing for a whole session.
+
+    Measured on the live journal 2026-09-14: only A_short, C_middle and B_long
+    ever appeared, because only they reached a line that records anything. The
+    other nine returned at `reading is None` and left no trace, so the operator
+    could not tell them from books that were never run.
+    """
+    import dataclasses
+
+    class _Quiet:
+        is_known = True
+        rsi = 50.9
+        direction = "unclear"
+        momentum = "flat"
+        just_crossed = None
+        macd_histogram = 0.0
+
+        def factor(self, d):
+            return (1.0, "")
+
+    quiet = dataclasses.replace(view, chart=_Quiet())
+    lab.run_cycle(quiet, now=NOW)
+    lab.flush_heartbeat()
+
+    beats = [r for r in lab.journal.rows if r.get("event") == "beat"]
+    assert len(beats) == len(lab.books), (
+        f"{len(beats)} heartbeat rows for {len(lab.books)} books: a book that "
+        f"found nothing is still a book that ran")
+    for row in beats:
+        assert row["cycles"] == 1
+        assert sum(row["outcomes"].values()) == 1, \
+            "exactly one outcome per book per cycle"
+        assert row["why"], "an outcome with no reason is not a diagnosis"
+
+
+def test_the_journal_tells_did_not_qualify_from_did_not_run(lab, view):
+    """Two failures that looked identical, and the whole operator complaint.
+
+    A bucket with no row means the lab did not run in it. A bucket whose row
+    says `{"no_signal": 3}` means it ran three times and no rule had a view.
+    Without the second, silence meant both.
+    """
+    from tbot.research.lab_heartbeat import summarise
+
+    assert summarise(lab.journal.rows)["cycles"] == 0, \
+        "nothing has run, and the journal must not claim otherwise"
+
+    for i in range(3):
+        lab.run_cycle(view, now=NOW + dt.timedelta(seconds=30 * i))
+    lab.flush_heartbeat()
+
+    ran = summarise(lab.journal.rows)
+    assert ran["cycles"] == 3, "three cycles ran and the journal has to say so"
+    assert ran["outcomes"], "an outcome count of nothing is the old silence"
+
+
+def test_a_failing_book_still_records_that_it_ran(lab, view):
+    """A book that raises must not vanish from the diagnosis.
+
+    A cycle never raises, so a failing book is recorded and the loop continues
+    -- and if the recording is what it skipped, the failure is invisible in
+    exactly the file built to make failures visible.
+    """
+    original = lab._run_entries
+
+    def explode(book, v, marks, at, **kw):
+        if book.spec.book_id == "A_short":
+            raise RuntimeError("boom")
+        return original(book, v, marks, at, **kw)
+
+    lab._run_entries = explode
+    lab.run_cycle(view, now=NOW)
+    lab.flush_heartbeat()
+
+    beat = next(r for r in lab.journal.rows
+                if r.get("event") == "beat" and r["book"] == "A_short")
+    assert beat["outcomes"] == {"error": 1}
+    assert "RuntimeError" in next(iter(beat["why"]))
+
+
+def test_below_the_bar_says_how_far_below(lab, view):
+    """"Did not qualify" is not a diagnosis until it carries the distance.
+
+    Zero trades beside a best score of 0.395 against a 0.30 bar is a different
+    problem from the same zero beside a best of 0.12, and the panel could make
+    neither statement.
+    """
+    import dataclasses
+
+    from tbot.research.lab import LabBook
+
+    strict = [dataclasses.replace(b.spec, act_threshold=0.99) for b in lab.books]
+    lab.books = [LabBook.build(s) for s in strict]
+    lab.run_cycle(view, now=NOW)
+    lab.flush_heartbeat()
+
+    beats = [r for r in lab.journal.rows if r.get("event") == "beat"]
+    scored = [r for r in beats if r["scored"]]
+    assert scored, "the fixture scored nothing, so it cannot show the defect"
+    for row in scored:
+        assert row["outcomes"] == {"below_bar": 1}
+        assert row["best_confidence"] is not None
+        assert row["bar"] == 0.99
+        assert "against a 0.99 bar" in next(iter(row["why"]))
+
+
+def test_the_heartbeat_is_bounded_rather_than_one_row_a_cycle(lab, view):
+    """Twelve books over a 390-cycle session is ~4,700 rows a day, unbucketed.
+
+    Aggregated into five-minute buckets it is 12 x 78 = 936 at worst, and no
+    count is lost: `cycles` and `outcomes` still add up to every cycle.
+    """
+    from tbot.research.lab_heartbeat import BUCKET_SECONDS, summarise
+
+    # Ten cycles inside one five-minute window, then one past it.
+    for i in range(10):
+        lab.run_cycle(view, now=NOW + dt.timedelta(seconds=20 * i))
+    beats = [r for r in lab.journal.rows if r.get("event") == "beat"]
+    assert beats == [], "a bucket is written when it closes, not per cycle"
+
+    lab.run_cycle(view, now=NOW + dt.timedelta(seconds=BUCKET_SECONDS + 1))
+    beats = [r for r in lab.journal.rows if r.get("event") == "beat"]
+    assert len(beats) == len(lab.books), "one row per book per closed bucket"
+    assert all(r["cycles"] == 10 for r in beats), \
+        "the bucket lost cycles, so the aggregation is not lossless"
+
+    lab.flush_heartbeat()
+    assert summarise(lab.journal.rows)["cycles"] == 11
+
+
+def test_a_replayed_bucket_is_not_counted_twice(tmp_path, view):
+    """Every write is idempotent on a deterministic natural key.
+
+    A restart re-reads the journal, and a heartbeat counted twice would
+    overstate the run on the one panel whose job is to report it honestly.
+    """
+    from tbot.research.lab_heartbeat import summarise
+
+    cfg = load_config({"TBOT_DATA_DIR": str(tmp_path)})
+    path = tmp_path / "lab.jsonl"
+    first = StrategyLab.build(cfg, journal_path=path, now=NOW)
+    for i in range(4):
+        first.run_cycle(view, now=NOW + dt.timedelta(seconds=30 * i))
+    first.flush_heartbeat()
+    assert summarise(first.journal.rows)["cycles"] == 4
+
+    again = StrategyLab.build(cfg, journal_path=path, now=NOW)
+    assert summarise(again.journal.rows)["cycles"] == 4, \
+        "a replay double counted the heartbeat"
+    # And the same bucket, offered again, is refused on its key.
+    again.run_cycle(view, now=NOW + dt.timedelta(seconds=10))
+    again.flush_heartbeat()
+    assert summarise(again.journal.rows)["cycles"] == 4, \
+        "re-running a bucket that is already written added a second row"
+
+
+def test_the_cycle_count_survives_a_restart(tmp_path, view):
+    """`/api/lab` reported `cycles: 2` for a session that had run hundreds.
+
+    The counter is per process and the supervisor restarts, so the panel whose
+    job is to explain an empty leaderboard understated the work behind it.
+    """
+    cfg = load_config({"TBOT_DATA_DIR": str(tmp_path)})
+    path = tmp_path / "lab.jsonl"
+    first = StrategyLab.build(cfg, journal_path=path, now=NOW)
+    for i in range(6):
+        first.run_cycle(view, now=NOW + dt.timedelta(seconds=30 * i))
+    first.flush_heartbeat()
+
+    restarted = StrategyLab.build(cfg, journal_path=path, now=NOW)
+    assert restarted.cycles == 0, "a fresh process has run nothing itself"
+    assert restarted.cycles_run == 6, (
+        f"{restarted.cycles_run} cycles reported after a restart that followed "
+        f"6: the run is being understated")
+
+
+# =====================================================================
+# Exploration: looser entry, identical execution.
+# =====================================================================
+def test_the_lab_never_loosens_execution():
+    """A kind simulator produces a strategy that dies on contact with a venue.
+
+    The dividing line is the simulator's: entry gates are the lab's to set, and
+    anything that models a fill or charges for one is not. Read off the profile
+    rather than trusted.
+    """
+    from tbot.research.lab_gates import EXPLORE, LIVE, NEVER_LOOSENED, PROFILES
+
+    base = {"target_friction_multiple": 10.0, "max_spread_fraction": 0.05}
+    for profile in PROFILES.values():
+        out = profile.config(dict(base), target_fraction=0.35)
+        touched = {k for k in out if out[k] != base.get(k, out[k])}
+        assert not (touched & NEVER_LOOSENED), (
+            f"{profile.name} moves {sorted(touched & NEVER_LOOSENED)}: a gate "
+            f"profile may not touch execution, the fee schedule, R6 or the "
+            f"desk's own bar")
+    # R6 itself, named, because it is the one an "explore" instinct reaches for.
+    assert "target_friction_multiple" in NEVER_LOOSENED
+    assert EXPLORE.act_threshold < LIVE.act_threshold
+
+
+def test_the_simulator_is_as_pessimistic_as_it_ever_was(lab):
+    """Cross the spread, cap at displayed size, charge fees, assume one contract.
+
+    The lab constructs its broker with no arguments, and every default here is
+    the pessimistic one. A lab that filled more kindly than a venue would
+    produce a record that cannot predict a live result -- which is the only
+    thing the record is for.
+    """
+    for book in lab.books:
+        b = book.broker
+        assert b.crossing == 1.0, "a fill must pay the whole displayed spread"
+        assert b.respect_quote_size is True, "a fill must cap at displayed size"
+        assert b.assumed_size_when_unknown == 1, \
+            "unknown liquidity must never become assumed liquidity"
+        assert b.commission_per_contract is None, \
+            "the venue's own fee schedule applies, unchanged"
+
+
+def test_the_liquidity_gate_agrees_with_the_cost_gate(lab):
+    """A proposer whose liquidity test disagreed with R3's proposed a contract
+    the risk engine rejected on every single tick.
+
+    R6 reduces to `spread_fraction <= target_fraction / 10`, and it is stricter
+    than R3's 5% for every book with a target under 50%. Leaving R3 above it
+    hands the scorer candidates R6 then throws away.
+    """
+    for book in lab.books:
+        cfg = book.spec.config(lab.config)
+        permitted = book.spec.target_fraction / cfg["target_friction_multiple"]
+        assert cfg["max_spread_fraction"] <= permitted + 1e-12, (
+            f"{book.spec.book_id}: R3 admits a {cfg['max_spread_fraction']:.2%} "
+            f"spread that R6 refuses above {permitted:.2%}")
+
+
+def test_the_live_desk_thresholds_are_untouched_by_the_lab(lab):
+    """The lab is a side desk. It may not reach into the desk it sits beside.
+
+    Measured by running a book's config overlay and checking the keys the live
+    desk decides on came back unchanged.
+    """
+    from tbot.config import DEFAULTS
+
+    base = load_config({})
+    for book in lab.books:
+        out = book.spec.config(base)
+        for key in ("learning_act_threshold", "chart_cap",
+                    "drawdown_halt_fraction", "target_friction_multiple",
+                    "kill_switch_daily_loss_fraction", "max_trades_per_day"):
+            assert out[key] == base[key] == DEFAULTS[key], (
+                f"the lab moved {key}, which belongs to the live desk")
+    # And the shipped defaults themselves are where the operator left them.
+    assert DEFAULTS["learning_act_threshold"] == 0.44
+    assert DEFAULTS["chart_cap"] == 0.35
+    assert DEFAULTS["capital"] == 500.0
+
+
+def test_a_looser_bar_is_carried_into_the_verdict(lab):
+    """A book that only looked good because its bar was lower must say so.
+
+    The readiness gate asks whether a strategy has earned real money. A record
+    collected at a threshold the desk does not use is not an answer to that
+    question, and the refusal has to be in the line people read -- not in a
+    field nobody opens.
+    """
+    book = lab.book("C_middle")
+    assert book.spec.is_exploring, "the fixture is not exploring; nothing to show"
+
+    book.trades = [
+        LabTrade(book_id="C_middle", occ_symbol="TSLA260918C00362500",
+                 opened=ASOF - dt.timedelta(days=i % 20), opened_at=NOW,
+                 closed_at=NOW, entry_price=6.0, exit_price=9.0, quantity=1,
+                 fees=0.1, friction=5.0, held_hours=1.0, exit_reason="target",
+                 dte=10, delta=0.45, carried_by="news", confidence=0.6,
+                 unusual=False, act_threshold=0.30, gates="explore")
+        for i in range(60)
+    ]
+    r = book.readiness(n_trials=12)
+    assert not r.ready, "an exploring book reached READY on a lower bar"
+    assert "explores" in r.summary(), \
+        f"the bar is not in the line anyone reads: {r.summary()}"
+    assert "0 of 60" in r.failures[0], \
+        "the count that cleared the live bar has to travel with the refusal"
+
+
+def test_the_bar_a_trade_cleared_is_written_on_the_trade(lab, view):
+    """Provenance travels with every result, and a threshold is provenance.
+
+    Two trades at the same confidence are different evidence if one was taken
+    at 0.30 and the other at the desk's 0.44, and nothing recorded which.
+    """
+    import tbot.research.lab as lab_mod
+
+    lab.run_cycle(view, now=NOW)
+    opens = [r for r in lab.journal.rows if r.get("event") == "open"]
+    assert opens, "the fixture opened nothing, so it cannot show the defect"
+    for row in opens:
+        assert row["act_threshold"] == lab.book(row["book"]).spec.bar
+        assert row["gates"] == "explore"
+
+    # And it survives a replay, which is where it would otherwise be lost.
+    trade = lab_mod._trade_from_row({**opens[0], "event": "close",
+                                     "opened_at": NOW.isoformat(),
+                                     "exit": 7.0, "reason": "target"})
+    assert trade.act_threshold == lab.book(opens[0]["book"]).spec.bar
+    assert trade.gates == "explore"
+
+
+def test_an_unknown_bar_is_never_read_as_the_strict_one(lab):
+    """A row written before the field existed says nothing about the bar.
+
+    Unknown is not the favourable value: a trade whose threshold was never
+    recorded must not be counted as one that cleared the desk's.
+    """
+    book = lab.book("C_middle")
+    book.trades = [
+        LabTrade(book_id="C_middle", occ_symbol="X", opened=ASOF,
+                 opened_at=NOW, closed_at=NOW, entry_price=1.0, exit_price=2.0,
+                 quantity=1, fees=0.1, friction=1.0, held_hours=1.0,
+                 exit_reason="target", dte=10, delta=0.4, carried_by="news",
+                 confidence=0.9, unusual=False)      # no act_threshold
+    ]
+    assert book.cleared_live_bar() == [], \
+        "a trade with no recorded bar was counted as clearing the live one"
+
+
+def test_a_gate_profile_is_part_of_the_configurations_identity():
+    """A book on a looser bar is a different configuration, and N must move.
+
+    Without this the roster could move to an explore profile under the keys the
+    live profile was registered with: the search would have widened and the
+    readiness gate would not have widened its interval for it.
+    """
+    import dataclasses
+
+    control = next(b for b in BOOKS if b.book_id == "A_short")
+    assert "gates" in BookSpec._IDENTITY
+    assert dataclasses.replace(
+        control, gates="live").trial_key() != control.trial_key()
+    assert control.trial()["gates"] == control.gates
+    assert control.trial()["exploring"] is True
+
+
+def test_a_book_never_buys_the_side_that_contradicts_its_own_view(lab, view):
+    """The mistake the lower bar exposed: an "up" book bought puts.
+
+    `_run_entries` buys every actionable signal, because a book expresses
+    "down" by buying a put -- and nothing enforced the pairing. The only thing
+    keeping a put out of an up book was `_flow_factor`'s 0.35 penalty for "a P
+    does not express a up view", which happened to be fatal at the old 0.55 bar
+    and is not at an exploring one. Measured the moment the bar moved:
+    `C_middle` and `C_middle_inv` both held calls and puts, so a rule and its
+    mirror took the same sides and the pair measured nothing.
+    """
+    for i in range(4):
+        lab.run_cycle(view, now=NOW + dt.timedelta(minutes=i))
+    traded = 0
+    for book in lab.books:
+        held = {p.occ_symbol for p in book.portfolio.open_positions}
+        if not held:
+            continue
+        traded += 1
+        rights = {sym[-9] for sym in held}
+        assert len(rights) == 1, (
+            f"{book.spec.book_id} holds both calls and puts at once, so its "
+            f"position does not express the direction under test")
+    assert traded, "no book traded, so the fixture cannot show the defect"
+
+
+def test_a_book_opens_one_position_a_cycle_not_a_whole_slate(lab, view):
+    """Three fills in one second on adjacent strikes are one observation.
+
+    Raising `max_concurrent_positions` to three filled every slot on the first
+    cycle that produced a signal: measured on the live chain 2026-09-14, 36
+    positions across twelve books in one tick, same expiry, same instant, same
+    reading. That reaches the sample floor three times faster having learned
+    nothing three times over.
+    """
+    from tbot.compute.marketview import build_view
+    from tbot.research.lab import MAX_OPENS_PER_CYCLE
+
+    assert MAX_OPENS_PER_CYCLE == 1
+
+    # A band with several tradeable calls in it, because the shared fixture has
+    # exactly one per expiry and a book cannot hold two lots of one contract.
+    wide = ChainSnapshot(
+        source="cboe_delayed", snapshot_ts=NOW, ingest_ts=NOW, spot=356.55,
+        quotes=[_quote(MIDDLE, k, "C", 5.95, 6.00)
+                for k in (360.0, 362.5, 365.0, 367.5)]
+        + [_quote(MIDDLE, 350.0, "P", 5.95, 6.00)],
+        publisher_stamped=True)
+    v = build_view(wide, [], now=NOW, chart=_Chart())
+    book = lab.book("C_middle")
+    assert book.spec.config(lab.config)["max_concurrent_positions"] == 3
+
+    for i in range(5):
+        report = lab.run_cycle(v, now=NOW + dt.timedelta(minutes=i))
+        assert len(report["books"]["C_middle"]["opened"]) <= MAX_OPENS_PER_CYCLE, (
+            "a book opened a whole slate in one tick, which is one market "
+            "condition counted several times")
+    held = len(book.portfolio.open_positions)
+    assert held > 1, "the concurrency was raised and then never used"
+    assert held <= 3, f"{held} positions against a limit of 3"
+
+
+def test_the_flatten_window_is_not_reported_as_having_no_view(lab, view):
+    """The mistake, found by simulating a whole session: a default that
+    outranked a real outcome overwrote it.
+
+    `BookBeat.outcome` started at `"no_signal"`, which ranks above `"no_chain"`
+    and `"flatten"`, so `record` refused both. Every cycle inside the twenty
+    minutes when entries are shut by the book's own clock was filed as "the
+    rule had no view" -- 240 book-cycles over one simulated session, all of
+    them under a reason that was not the reason.
+    """
+    late = NOW.replace(hour=19, minute=50)          # 15:50 ET, inside flatten
+    lab.run_cycle(view, now=late)
+    lab.flush_heartbeat()
+    beats = [r for r in lab.journal.rows if r.get("event") == "beat"]
+    assert beats
+    assert all(r["outcomes"] == {"flatten": 1} for r in beats), \
+        f"the flatten window is being reported as something else: {beats[0]}"
+
+
+def test_every_path_out_of_a_cycle_records_a_reason(lab, view):
+    """`unrecorded` is the weakest outcome and must never reach the journal.
+
+    A beat that arrives still saying it is a code path that ran and wrote
+    nothing -- a gap in the diagnosis rather than a state of the market. It is
+    in the taxonomy so that such a gap is visible, not so that it is normal.
+    """
+    import dataclasses
+
+    class _Quiet:
+        is_known = True
+        rsi = 50.9
+        direction = "unclear"
+        momentum = "flat"
+        just_crossed = None
+        macd_histogram = 0.0
+
+        def factor(self, d):
+            return (1.0, "")
+
+    cases = [
+        view,                                                  # a full view
+        dataclasses.replace(view, chart=_Quiet()),             # no direction
+        dataclasses.replace(view, rows=[]),                    # no chain
+    ]
+    for i, v in enumerate(cases):
+        lab.run_cycle(v, now=NOW + dt.timedelta(minutes=10 * i))
+    lab.run_cycle(view, now=NOW.replace(hour=19, minute=50))   # flatten
+    lab.flush_heartbeat()
+
+    beats = [r for r in lab.journal.rows if r.get("event") == "beat"]
+    assert beats
+    for row in beats:
+        assert "unrecorded" not in row["outcomes"], (
+            f"{row['book']} left a cycle without recording why: {row}")
+
+
+def test_the_exemplar_rows_are_no_denser_than_the_heartbeat(lab, view, monkeypatch):
+    """A diagnostic denser than the thing it explains is a second log.
+
+    `_record_skip` and `_record_rejection` were keyed on the minute, which was
+    bounded while a book almost never had a candidate to refuse. At the explore
+    bar they do: measured on the live chain 2026-09-14 the profile produced 187
+    actionable candidates across twelve books on a single tick, so a refusal
+    every cycle is about 14,000 rows a day -- fifteen times the heartbeat added
+    to bound exactly that.
+    """
+    import tbot.research.lab as lab_mod
+    from tbot.research.lab_heartbeat import BUCKET_SECONDS
+
+    monkeypatch.setattr(lab_mod, "reprice", lambda *a, **k: None)
+    per_bucket = int(BUCKET_SECONDS // 60)
+    for i in range(per_bucket * 2):
+        lab.run_cycle(view, now=NOW + dt.timedelta(minutes=i))
+
+    skips = [r for r in lab.journal.rows if r["event"] == "skip"]
+    assert skips, "the refusal was not recorded at all"
+    books = {r["book"] for r in skips}
+    assert len(skips) <= 2 * len(books), (
+        f"{len(skips)} exemplar rows over two buckets for {len(books)} books: "
+        f"these are keyed per minute again")

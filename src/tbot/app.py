@@ -806,6 +806,23 @@ class Application:
     def close(self) -> None:
         if self.learning is not None:
             self.learning.save()
+        # The lab's heartbeat is written when a five-minute bucket closes, so
+        # the last bucket of a run is still open here. Without this flush a
+        # `--once` evaluation records no heartbeat at all and the final five
+        # minutes of a session are missing from the journal -- which reads as a
+        # lab that stopped early, the exact misreport the heartbeat exists to
+        # prevent.
+        #
+        # Guarded, because this is a shutdown path and everything below it has
+        # to run: the fetcher's client, the bar clients, the venue adapter and
+        # the mirror all close in `_closers`, and a raise here would leak every
+        # one of them to save a diagnostic row.
+        try:
+            flush = getattr(self.lab, "flush_heartbeat", None)
+            if callable(flush):
+                flush()
+        except Exception:
+            log.exception("the lab's final heartbeat bucket was not written")
         self.fetcher.close()
         for closer in self._closers:
             closer()
