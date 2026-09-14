@@ -225,6 +225,18 @@ DEFAULTS: dict[str, Any] = {
     "cycle_seconds": 60,
     "chain_poll_seconds": 120,
     "news_poll_seconds": 60,
+    # The floor on how often any ONE real-time spot source is asked. The
+    # rotation already asks a single source per cycle, so with Pyth the only
+    # keyed source a 60-second loop asks it about 390 times across a 6.5-hour
+    # session. The operator states Pyth's bandwidth is limited and asked for the
+    # interval to be doubled so the quota lasts the day: 120 seconds is about
+    # 195 asks a session.
+    #
+    # It is honoured by *skipping* a source that is not yet due and trying the
+    # next in rotation, never by sleeping. Read by tbot.data.spot.RotatingSpot,
+    # whose MAX_READING_AGE_S is sized against this number so a gated source
+    # keeps voting between its own turns rather than aging out of the vote.
+    "spot_poll_min_interval_s": 120.0,
     # --- safety ---
     "dry_run": True,                    # never places an order until explicitly disabled
     # Learning mode risks no money and exists to find out which evidence paths
@@ -278,6 +290,29 @@ DEFAULTS: dict[str, Any] = {
     # Ignored entirely once learning_mode is false, where the operator's 0.75
     # stands.
     "learning_act_threshold": 0.44,
+    # The chart path's ceiling once real money is at risk, and it is read
+    # against `dry_run` rather than `learning_mode`. Those two were conflated:
+    # the cap was lifted to 1.0 whenever learning_mode was on, learning stays on
+    # permanently at the operator's request, so the ceiling that exists for real
+    # money was off at exactly the moment real money could move.
+    #
+    # 0.35 is 0.80 x 0.44, which is the ratio the original pair already had:
+    # CHART_CAP_WHEN_LIVE was 0.60 against the operator's 0.75 action threshold,
+    # and 0.60 / 0.75 = 0.80. The relationship is what matters, not the number.
+    # A cap at or above the acting threshold means a chart-only cycle can open a
+    # position alone -- `combine_paths` returns a lone path's score unchanged --
+    # which is precisely what CHART_CAP_WHEN_LIVE's own docstring said it must
+    # never do, while the threshold sat at 0.44 and the cap at 0.60.
+    #
+    # 0.44 is the only workable threshold, measured rather than argued: the six
+    # real trades in ~/.trading-bot/tbot.sqlite3 scored 0.5264-0.5500, and
+    # /api/blockers reports a ceiling of 0.621 with perfect news, so 0.60 or
+    # 0.75 makes trading arithmetically impossible.
+    #
+    # `tbot.compute.conviction.effective_chart_cap` takes the lower of this and
+    # 0.80 of the threshold in force, so lowering the bar cannot leave this
+    # standing above it and raising this by hand cannot lift it past the bar.
+    "chart_cap": 0.35,
     # 25%, not 5%, and the change is entirely a consequence of the account size.
     # The switch halts the day when the day's realised loss plus friction
     # reaches this fraction of equity. At $1,000, 5% is $50 -- a fifth of one

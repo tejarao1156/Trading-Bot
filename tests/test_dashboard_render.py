@@ -492,6 +492,56 @@ def test_chain_staleness_reaches_the_page_and_says_whether_the_age_was_measured(
     assert _node_eval(["chainChip", "ago"], "chainChip(null)")["cls"] != "dead"
 
 
+# --------------------------------------------------- the gamma map's provenance
+def test_the_gamma_maps_provenance_reaches_the_page_rather_than_only_the_payload():
+    """Computed in `GexResult`, and until now read by nobody at all.
+
+    `basis`, `spot_used`, `is_floor`, the vendor/fitted IV split, `oi_asof` and
+    `assumptions` were every one of them computed on every request and served
+    nowhere. A gamma map without them reads as a measurement of dealer
+    positioning, and dealer positioning is unobservable by anyone -- the first
+    assumption the result carries says so in those words.
+
+    Two of them are not decoration. `is_floor` means rows with real exposure
+    could not be priced, so the totals understate the book by an unknown amount;
+    `oi_asof` names the session whose close the open interest describes, which
+    is stated rather than computed as today-minus-one because that is wrong
+    every Monday and every holiday.
+    """
+    src = script_source()
+    assert 'id="gexprov"' in INDEX.read_text(encoding="utf-8"), \
+        "a renderer with no element to render into draws nothing"
+    for field in ("spot_used", "basis", "coverage", "vendor_iv", "fitted_iv",
+                  "oi_asof", "is_floor", "assumptions"):
+        assert f"gx.{field}" in src, f"/api/market serves {field} and nothing reads it"
+
+
+def test_the_api_publishes_every_provenance_field_the_gamma_map_computes(snapshot):
+    """The other half: the page cannot read what the route does not send.
+
+    Answered against a real chain fixture rather than by grepping the route, so
+    a field that is published as a permanent ``None`` fails here too.
+    """
+    from fastapi.testclient import TestClient
+
+    from tbot.web.api import DashboardState, create_app
+
+    body = TestClient(create_app(DashboardState(snapshot=snapshot))).get(
+        "/api/market").json()
+    g = body["gex"]
+    for field in ("basis", "spot_used", "is_floor", "vendor_iv", "fitted_iv",
+                  "oi_asof", "assumptions"):
+        assert field in g, f"{field} is computed and never published"
+    assert g["basis"] == "recomputed"
+    assert g["spot_used"] > 0
+    assert g["vendor_iv"] + g["fitted_iv"] > 0, (
+        "the IV split is what says how much of this map is the vendor's "
+        "volatility and how much is our own fitted surface")
+    assert g["assumptions"], "a GEX map with no assumptions reads as a fact"
+    assert any("dealers are long calls" in a for a in g["assumptions"]), (
+        "the one assumption nobody can verify must travel with the number")
+
+
 # ------------------------------------------------------------- the half day
 def test_a_half_day_is_distinguishable_from_a_full_session():
     """`/api/status` has always shipped `session.early_close`. Nothing read it.

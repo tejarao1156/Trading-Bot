@@ -26,7 +26,10 @@ from urllib.parse import urlsplit
 from tbot.agents.panel import AgentPanel
 from tbot.broker.base import Broker
 from tbot.broker.simulator import SimulatedBroker
-from tbot.compute.conviction import CHART_CAP_WHEN_LIVE
+from tbot.compute.conviction import (
+    CHART_CAP_WHEN_LIVE,
+    effective_chart_cap,
+)
 from tbot.compute.decision import ACT_THRESHOLD, apply_volatility, rank_contracts
 from tbot.compute.freshmark import Mark, refusal_reason, shift_marks
 from tbot.compute.marketview import (
@@ -58,6 +61,11 @@ from tbot.data.nasdaq_chain import NasdaqChainClient
 from tbot.data.news import NewsCluster, NewsItem
 from tbot.data.quote import StockAnalysisQuoteClient
 from tbot.data.sources import CHAIN_SOURCES, NEWS_SOURCES, fetch_chain, fetch_news
+from tbot.data.spot import (
+    MIN_POLL_INTERVAL_S,
+    RotatingSpot,
+    pyth_source,
+)
 from tbot.data.yahoo_chain import YahooChainClient
 from tbot.engine import CycleResult, Engine
 from tbot.learning.loop import LearningLoop
@@ -73,6 +81,7 @@ from tbot.research.lab import StrategyLab
 from tbot.research.trials import TrialRegistry
 from tbot.risk.order import Leg, OrderIntent, Side
 from tbot.risk.rules import passes_liquidity
+from tbot.storage.config_sync import apply_overlay
 from tbot.storage.config_table import ConfigTable
 from tbot.storage.db import connect, migrate, utcnow_iso
 from tbot.storage.history import record_snapshot
@@ -103,6 +112,16 @@ class Application:
     restarts: list[Restart] = field(default_factory=list)
     learning: LearningLoop | None = None
     quote_reader: object | None = None
+    spot_rotation: object | None = None
+    """The rotating real-time underlying, polled once a cycle in ``run_once``.
+
+    Held here rather than inside ``get_marks`` because ``get_marks`` is called
+    twice a cycle -- once by the engine for the exit rules and once by the
+    dashboard -- and polling there would double the request rate at every
+    source, which is the behaviour that got this project 429'd off Yahoo.
+    ``run_once`` asks; everything else reads the readings already taken.
+    """
+
     lab: StrategyLab | None = None
     """The Strategy Lab, run after the cycle and never inside it.
 
@@ -241,6 +260,28 @@ class Application:
                 self.dashboard.quote = self.quote_reader()
             except Exception:
                 log.exception("quote read failed; the cycle continues without it")
+
+        # The corroborating spot, asked here and nowhere else. `get_marks` runs
+        # twice a cycle -- the engine reads it for the exit rules and the
+        # dashboard reads it for its panel -- so polling there would double
+        # every source's request rate for no more information. One cycle, one
+        # ask, and the readings already taken are what the rest of the cycle
+        # votes on.
+        #
+        # The quote just read is *noted* rather than fetched again: the
+        # dashboard has already paid for that request, and asking stockanalysis
+        # a second time for a price sitting in memory is exactly the behaviour
+        # that got this project 429'd off Yahoo on 2026-09-04.
+        if self.spot_rotation is not None:
+            try:
+                self.spot_rotation.poll(at)          # exactly one request
+                q = getattr(self.dashboard, "quote", None) if self.dashboard else None
+                if q is not None and not q.is_stale:
+                    self.spot_rotation.note("stockanalysis", q.last, at)
+                log.info("spot: %s", self.spot_rotation.describe(at))
+            except Exception:
+                log.exception("spot poll failed; the cycle continues without it")
+
         result = self.engine.tick(at)
         log.info(result.summary())
         for err in result.errors:
@@ -1090,6 +1131,40 @@ def _seed_todays_spend(engine, conn, *, now: dt.datetime) -> None:
                  spent, day)
 
 
+def decision_levels(config: dict) -> tuple[float, float]:
+    """``(chart_cap, act_threshold)`` for one configuration.
+
+    Two settings that were read off one flag and are not the same question.
+
+    ``learning_act_threshold`` is a *learning mode* decision: it lowers the bar
+    while the run's purpose is to exercise the machinery and collect graded
+    outcomes, and the operator's 0.75 stands the moment learning is switched
+    off. That is unchanged.
+
+    The chart ceiling is a *money* decision, and it was read off
+    ``learning_mode`` too. Learning mode is on permanently at the operator's
+    request, so the ceiling that exists for real money was lifted to 1.0 at
+    exactly the moment real money could move -- and with the threshold at 0.44
+    and ``CHART_CAP_WHEN_LIVE`` at 0.60, even the un-lifted cap sat *above* the
+    bar it was documented to sit below. Either way a chart-only cycle could open
+    a position by itself, which ``combine_paths`` permits: a lone directional
+    path's score is returned unchanged, so on a cycle where the chart is the
+    only path with a view, the chart's score is the conviction.
+
+    So the two are computed separately, the cap is read against ``dry_run``, and
+    :func:`~tbot.compute.conviction.effective_chart_cap` keeps it strictly below
+    whatever threshold this configuration ends up acting on.
+    """
+    learning = bool(config.get("learning_mode", True))
+    act_threshold = (float(config.get("learning_act_threshold", 0.44))
+                     if learning else ACT_THRESHOLD)
+    chart_cap = effective_chart_cap(
+        act_threshold=act_threshold,
+        live_money=not bool(config.get("dry_run", True)),
+        configured=float(config.get("chart_cap", CHART_CAP_WHEN_LIVE)))
+    return chart_cap, act_threshold
+
+
 def _make_proposer(config: dict, state: DashboardState,
                    drive_log: OpeningDriveLog | None = None):
     """Turn the whole signal set into order intents.
@@ -1120,10 +1195,7 @@ def _make_proposer(config: dict, state: DashboardState,
     A language model never enters this path. It classifies news upstream; the
     price, the size and the decision are all computed here.
     """
-    learning = bool(config.get("learning_mode", True))
-    chart_cap = 1.0 if learning else CHART_CAP_WHEN_LIVE
-    act_threshold = (float(config.get("learning_act_threshold", 0.55)) if learning
-                     else ACT_THRESHOLD)
+    chart_cap, act_threshold = decision_levels(config)
 
     def propose(snapshot: ChainSnapshot, clusters: list[NewsCluster],
                 result: CycleResult) -> list[OrderIntent]:
@@ -1420,12 +1492,17 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
     # for type and against a hard bound before it is believed: a settings table
     # feeds the risk engine rather than bypassing it, and a bad value there does
     # not look like an order -- it looks like a policy, and is obeyed silently.
-    # How many configurations this project has ever evaluated. The readiness
-    # gate widens its interval by it, so a result selected from many attempts is
-    # not read as though it were the only one tried.
-    overlay = settings.load(config)
-    if overlay:
-        config = {**config, **overlay}
+    #
+    # `apply_overlay` rather than `{**config, **overlay}`, and the difference is
+    # a measured one: `seed` writes rows ON CONFLICT DO NOTHING so an operator's
+    # edit survives a redeploy, which also means a row seeded from an *old*
+    # default is never revisited. On the operator's own service 2026-09-14 the
+    # model timeout was 25 in the table against a default of 10 lowered six days
+    # earlier, and nothing anywhere said so. A row still wins -- that is what an
+    # editable table is for -- but it can no longer win in silence, and a
+    # TBOT_* variable set on this host is no longer overruled by a shared table
+    # that cannot know about this host.
+    config = apply_overlay(config, settings.load(config), env=env)
 
     registry = SourceRegistry()
     _register_sources(registry)
@@ -1453,6 +1530,28 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
     latest: dict[str, ChainSnapshot | None] = {"chain": None}
     intraday_client = StockAnalysisIntradayClient()
     quote_client = StockAnalysisQuoteClient()
+
+    # The corroborating real-time spot. One source is asked per cycle, in turn,
+    # and every source's last reading keeps voting between its own turns -- so
+    # the consensus is computed from all of them while the *asking* stays at one
+    # request a cycle. Pyth is the only permitted keyed source and is simply
+    # absent when the operator has configured no key, which costs the mark
+    # correction and is a stated degraded mode rather than a failure.
+    #
+    # `spot_poll_min_interval_s` is the operator's bandwidth decision: at the
+    # 60-second loop Pyth would be asked ~390 times a session, and 120 seconds
+    # halves that to ~195. The rotation honours it by *skipping* a source that
+    # is not yet due and trying the next one, never by sleeping -- a
+    # `time.sleep` honouring a crawl delay once stopped this whole loop for ten
+    # minutes.
+    spot_rotation = RotatingSpot(
+        min_interval_s=float(config.get("spot_poll_min_interval_s",
+                                        MIN_POLL_INTERVAL_S)))
+    pyth = pyth_source()                 # None when no key is configured
+    spot_closers = []
+    if pyth is not None:
+        spot_rotation.sources.append(pyth)
+        spot_closers.append(pyth[1].close)
     bars_client = YahooBarClient()
     daily_client = StockAnalysisBarClient()
     bars_allowed = yahoo_allowed()
@@ -1586,11 +1685,11 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
             # **The number used is the snapshot's own.** `underlying_last`
             # ships in the same payload as the book, from the same vendor, so
             # correcting with it introduces no second source and the
-            # never-mix-sources rule is untouched. The independent quote above
-            # is a *veto only*: if the two disagree by more than the measured
-            # break-even of $0.75, nothing is shifted at all. A second opinion
-            # that can refuse but cannot contribute a number is a check, not a
-            # blend.
+            # never-mix-sources rule is untouched. The independent readings
+            # the rotation holds are a *veto only*: if they disagree with it by
+            # more than the measured break-even of $0.75, nothing is shifted at
+            # all. A second opinion that can refuse but cannot contribute a
+            # number is a check, not a blend.
             # `correction_spot`, not `underlying_last`: the field is only
             # offered as something to correct *towards* when it is a live
             # print. Cboe ships an underlying that is measured to be exactly as
@@ -1598,9 +1697,13 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
             # newest of 4,216 contract stamps -- so correcting towards it would
             # be correcting a number towards itself.
             live = snap.correction_spot
-            check = getattr(getattr(dashboard, "quote", None), "last", None)
-            disagreement = (abs(live - check)
-                            if live is not None and check else None)
+            # The corroboration is the *widest* gap between this number and
+            # every fresh reading the rotation holds, not the gap to one
+            # hand-picked quote. A check that quotes its friendliest source is
+            # not a check, and with a single source it returned None -- which
+            # `refusal_reason` reads as uncorroborated, correctly -- only
+            # because that one source happened to be the dashboard's.
+            disagreement = spot_rotation.gap_against(live, now_)
             # None, not 0.0. Outside the session Nasdaq's line is date-only
             # -- `LAST TRADE: $367.81 (AS OF SEP 9, 2026)` -- so the price has
             # no clock at all, and stamping it zero seconds old was "unknown is
@@ -1617,7 +1720,8 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
             # say the exchange is shut.
             why = snap.correction_unavailable_reason or refusal_reason(
                 book_spot=snap.spot, live_spot=live,
-                spot_disagreement=disagreement, live_spot_age_s=age, now=now_)
+                spot_disagreement=disagreement, live_spot_age_s=age, now=now_,
+                book_age_s=snap.data_age_s)
             if why is not None and held:
                 log.info("marks not corrected this cycle: %s", why)
 
@@ -1969,6 +2073,12 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
         # The books trade against the same view the proposer builds, so the lab
         # costs one chain fetch of nothing: it adds scoring and simulated fills,
         # never a request.
+        # Still read against `learning_mode` rather than `dry_run`, and that is
+        # not an oversight: the desk's cap exists because an order can reach a
+        # venue, and the lab's cannot -- its broker is the internal simulator
+        # and its money is invented. Capping the chart here would stop the one
+        # component that is supposed to collect chart-carried observations from
+        # collecting them, which is the same defect in the other direction.
         lab = StrategyLab.build(
             config, journal_path=Path(config["data_dir"]) / "lab_events.jsonl",
             registry=trials,
@@ -2022,12 +2132,14 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
     return Application(
         checkpoint=ckpt, learning=learning, lab=lab, conn=conn, mirror=mirror,
         quote_reader=lambda: quote_client.fetch(config["symbol"]),
+                       spot_rotation=spot_rotation,
                        config=config, engine=engine, fetcher=fetcher,
                        registry=registry, dashboard=dashboard,
                        _closers=[yahoo.close, bars_client.close,
                                  intraday_client.close, daily_client.close,
                                  quote_client.close,
-                                 nasdaq.close, mirror.close, *agent_closers])
+                                 nasdaq.close, mirror.close, *agent_closers,
+                                 *spot_closers])
 
 
 def main(argv: list[str] | None = None) -> int:

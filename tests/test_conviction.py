@@ -285,6 +285,84 @@ def test_under_the_live_cap_the_chart_can_never_open_a_position_alone():
     assert s.action == "hold"
 
 
+def test_the_chart_cap_sat_above_the_act_threshold_and_could_open_a_position_alone():
+    """The invariant, asserted as a relationship rather than as two numbers.
+
+    `CHART_CAP_WHEN_LIVE` is documented as sitting "below the 0.75 action
+    threshold on purpose: the chart cannot open a position on its own". Two
+    things broke that and neither raised anything.
+
+    First, the cap was read off `learning_mode`: `1.0 if learning else
+    CHART_CAP_WHEN_LIVE`. Learning mode is on permanently at the operator's
+    request, so the ceiling that exists for real money was lifted to 1.0 at
+    exactly the moment real money could move.
+
+    Second, the threshold moved and the cap did not. 0.44 is the only workable
+    one -- the six real trades in the ledger scored 0.5264-0.5500 against a
+    ceiling of 0.621 with perfect news, so 0.60 or 0.75 makes trading
+    arithmetically impossible -- and against 0.44 the 0.60 cap is *above* the
+    bar. `combine_paths` returns a lone directional path's score unchanged, so
+    on a chart-only cycle the chart's score is the conviction, and a cap above
+    the bar means it can clear it by itself.
+
+    So the check is not "is the cap 0.35". It is: whenever `dry_run` is False,
+    for whatever threshold that configuration ends up acting on, the chart's
+    ceiling is strictly below it.
+    """
+    from tbot.app import decision_levels
+    from tbot.compute.decision import ACT_THRESHOLD
+    from tbot.config import load_config
+
+    # Every combination that can put money at risk, including a settings row
+    # that tries to raise the ceiling past the bar by hand.
+    for learning in (True, False):
+        for configured in (0.35, 0.60, 0.95, 0.001):
+            for threshold in (0.30, 0.44, 0.55, 0.75, 0.99):
+                cfg = {"dry_run": False, "learning_mode": learning,
+                       "chart_cap": configured,
+                       "learning_act_threshold": threshold}
+                cap, bar = decision_levels(cfg)
+                assert bar == (threshold if learning else ACT_THRESHOLD)
+                assert cap < bar, (
+                    f"learning={learning} chart_cap={configured} "
+                    f"threshold={threshold}: a cap of {cap} against a bar of "
+                    f"{bar} lets the chart act alone")
+
+    # The shipped configuration, named so the regression is legible: the exact
+    # pair that was live when this was found.
+    shipped = load_config(env={})
+    cap, bar = decision_levels({**shipped, "dry_run": False})
+    assert bar == 0.44 and cap == 0.35
+    assert cap < bar
+
+    # And learning mode keeps its other effects. With no money at risk the cap
+    # is lifted, because collecting the thirty graded outcomes the readiness
+    # gate needs is the entire point of running uncapped.
+    assert decision_levels({**shipped, "dry_run": True}) == (1.0, 0.44)
+
+
+def test_under_the_live_cap_the_chart_cannot_act_alone_at_the_learning_threshold():
+    """The same invariant at the level that actually places the order.
+
+    The test above is arithmetic on two floats. This one runs the scorer at the
+    threshold the bot really acts on, with a chart pinned at RSI 99 -- the
+    strongest reading the path can produce -- and no other path holding a view.
+    """
+    from tbot.app import decision_levels
+    from tbot.compute.decision import score_contract
+    from tbot.config import load_config
+
+    extreme = Regime(momentum=Momentum.RISING, extension=Extension.OVERBOUGHT,
+                     rsi=99, macd_line=0.9, macd_signal=0.1,
+                     macd_histogram=0.8, bars_used=300)
+    cfg = {**load_config(env={}), "dry_run": False}
+    cap, bar = decision_levels(cfg)
+    s = score_contract(_row(), _quiet_news(), regime=extreme, data=_Data(),
+                       chart_cap=cap, act_threshold=bar)
+    assert s.action == "hold", (
+        f"a chart-only cycle cleared {bar} at a cap of {cap}")
+
+
 # ------------------------------------ the volatility re-weight and its threshold
 def _signal(confidence, action, *, expiry):
     from tbot.compute.contracts import ContractRow

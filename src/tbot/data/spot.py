@@ -92,6 +92,7 @@ __all__ = [
     "MAX_PYTH_CONF",
     "MAX_PYTH_STAMP_AGE_S",
     "MAX_READING_AGE_S",
+    "MIN_POLL_INTERVAL_S",
     "PYTH_BREAKER_COOLDOWN_S",
     "PYTH_BREAKER_FAILURES",
     "PYTH_FEEDS_URL",
@@ -108,13 +109,49 @@ __all__ = [
     "pyth_source",
 ]
 
-MAX_READING_AGE_S = 180.0
+MIN_POLL_INTERVAL_S = 120.0
+"""Seconds that must pass before the *same* source is asked again.
+
+The operator's decision, not a measurement: Pyth's bandwidth is limited and the
+quota has to last the session. Rotation alone asks one source per cycle, so with
+Pyth as the only keyed source a 60-second loop asks it once a cycle -- about 390
+times across a 6.5-hour session. At 120 seconds that is about 195, and the
+default is this number for exactly that reason.
+
+Honoured by **not asking**, never by waiting. A source that is not yet due is
+skipped and the next one in rotation is tried, so a cycle still gets a reading
+where one is available. This project has already paid for the other reading of
+"honour the interval": a ``Crawl-delay: 600`` obeyed with ``time.sleep`` stopped
+the whole trading loop for ten minutes, 8 of 22 live cycles took 601 seconds
+against a 60-second budget, and the dashboard reported the bot as not running.
+
+Overridable per deployment through ``spot_poll_min_interval_s`` in
+:data:`tbot.config.DEFAULTS`, which also gives it a ``TBOT_*`` override.
+"""
+
+MAX_READING_AGE_S = 300.0
 """How old a source's last reading may be and still join the vote.
 
-Three minutes, which is one full rotation of three sources on a sixty-second
-loop plus a cycle's slack. A reading older than that means the source has failed
-its whole turn, and a stale price voting against fresh ones is the opposite of
-what the agreement check is for.
+This has to outlive the poll gate above, or a source would age out of the vote
+before it was next allowed to speak, and gating the *asking* would silently gate
+the *voting* too. The arithmetic, for the loop this runs in:
+
+* :data:`MIN_POLL_INTERVAL_S` is 120s and ``cycle_seconds`` is 60. A source
+  becomes due 120s after its last ask and is asked at the first cycle at or
+  after that, so a cycle landing at 119s finds it not due and the next one asks
+  at 179s: **120 + one cycle = 180s** in the worst alignment.
+* One ask per cycle, so with ``N`` sources in the rotation a due source can wait
+  another cycle behind one of its peers: **120 + N x 60**, which is 240s at the
+  two sources this deployment can configure.
+* 300s leaves one further cycle of margin on that 240.
+
+Five minutes was three before the gate existed, when rotation alone meant a
+source was asked every N cycles. What it still means is unchanged: a reading
+older than this is a source that has failed its turn rather than one waiting for
+it, and a stale price voting against fresh ones is the opposite of what the
+agreement check is for. A source whose fetch *fails* is retried 120s later and
+its previous reading is by then 240-360s old, so it drops out -- which is the
+gate working, not the schedule breaking it.
 """
 
 
@@ -230,31 +267,76 @@ class RotatingSpot:
     can state it rather than have it dropped on the way in.
     """
 
+    min_interval_s: float = MIN_POLL_INTERVAL_S
+    """Seconds before the *same* source may be asked again. See
+    :data:`MIN_POLL_INTERVAL_S` for why it exists and what the default costs."""
+
     _last: dict[str, SpotReading] = field(default_factory=dict)
+    _asked: dict[str, dt.datetime] = field(default_factory=dict)
+    """When each source was last *asked*, which is not when it last answered.
+
+    The budget this gate spends is requests, so a request that failed, that the
+    breaker declined to make, or that came back unusable still counts. Keying it
+    off the last successful reading instead would let a failing host be
+    hammered every cycle -- precisely the host least able to take it.
+    """
+
     _turn: int = 0
 
+    def due(self, name: str, now: dt.datetime) -> bool:
+        """Whether ``name`` may be asked again yet. A source never asked is."""
+        last = self._asked.get(name)
+        if last is None:
+            return True
+        return (now - last).total_seconds() >= self.min_interval_s
+
     def poll(self, now: dt.datetime) -> SpotReading | None:
-        """Ask exactly one source -- the next in rotation -- and record it.
+        """Ask at most one source -- the next in rotation that is due.
 
         One call per cycle is the whole point. Asking every source every minute
         is what a rate limiter exists to stop, and the 429 that removed Yahoo
         from this project is what it looks like when you lose that argument.
+
+        :data:`MIN_POLL_INTERVAL_S` narrows that further, per source. A source
+        that is not yet due is **skipped and the next one tried**, never waited
+        on: a cycle that could have had a reading from another host must not
+        come back empty because one host is on a timer, and a ``time.sleep``
+        that honoured an interval by blocking once cost this bot ten minutes a
+        cycle. When nothing is due the poll simply asks nobody, and every
+        source's last reading keeps voting -- which is what
+        :data:`MAX_READING_AGE_S` is sized for.
         """
         if not self.sources:
             return None
-        name, fetch = self.sources[self._turn % len(self.sources)]
-        self._turn += 1
-        try:
-            answer = fetch()
-        except Exception as exc:
-            log.info("spot source %s failed: %s", name, type(exc).__name__)
-            return None
-        if answer is None:
-            return None
-        # A bare price, or an answer that carries its own band. `getattr` rather
-        # than a type check so any source able to state its uncertainty can.
-        return self._record(name, getattr(answer, "price", answer), now,
-                            conf=getattr(answer, "conf", None))
+        n = len(self.sources)
+        for offset in range(n):
+            index = (self._turn + offset) % n
+            name, fetch = self.sources[index]
+            if not self.due(name, now):
+                continue
+            # The turn advances past the source actually asked, so a skipped
+            # one keeps its place at the front of the queue and is taken the
+            # moment it comes due rather than losing its slot to the rotation.
+            self._turn = index + 1
+            # Recorded before the call, not after: a request that raises, times
+            # out or is refused by the breaker has still been made, or has still
+            # cost the decision not to make it, and either way the next one is
+            # not due any sooner.
+            self._asked[name] = now
+            try:
+                answer = fetch()
+            except Exception as exc:
+                log.info("spot source %s failed: %s", name, type(exc).__name__)
+                return None
+            if answer is None:
+                return None
+            # A bare price, or an answer that carries its own band. `getattr`
+            # rather than a type check so any source able to state its
+            # uncertainty can.
+            return self._record(name, getattr(answer, "price", answer), now,
+                                conf=getattr(answer, "conf", None))
+        log.debug("no spot source is due this cycle; the last readings stand")
+        return None
 
     def note(self, name: str, price: object, now: dt.datetime, *,
              conf: float | None = None) -> SpotReading | None:

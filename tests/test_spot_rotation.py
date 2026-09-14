@@ -13,6 +13,7 @@ import pytest
 
 from tbot.data.spot import (
     MAX_READING_AGE_S,
+    MIN_POLL_INTERVAL_S,
     RotatingSpot,
     SpotReading,
     nasdaq_allowed,
@@ -293,3 +294,124 @@ def test_a_noted_price_is_validated_exactly_like_a_polled_one(bad):
     r = RotatingSpot()
     assert r.note("stockanalysis", bad, T0) is None
     assert r.fresh(T0) == []
+
+
+# ------------------------------------------- the operator's request budget
+def _counting(name, price):
+    """A source that records every time it is actually asked."""
+    calls = []
+
+    def f():
+        calls.append(name)
+        return price
+    return calls, f
+
+
+def test_a_source_polled_at_T_is_not_asked_again_at_T_plus_60_only_at_T_plus_120():
+    """The operator's Pyth quota has to last the session.
+
+    Rotation alone asks one source per cycle, so with Pyth the only keyed source
+    a 60-second loop asks it about 390 times across a 6.5-hour session. The
+    operator states Pyth's bandwidth is limited and asked for the interval to be
+    doubled: at 120 seconds it is about 195.
+
+    T+120 exactly, not T+121. The gate is "at least this long has passed", and a
+    strict comparison would slip a whole cycle every time a poll landed on the
+    boundary -- which, on a loop whose period is a divisor of the interval, is
+    every single time.
+    """
+    calls, f = _counting("pyth", 360.50)
+    r = RotatingSpot(sources=[("pyth", f)], min_interval_s=120.0)
+
+    r.poll(T0)
+    assert calls == ["pyth"]
+    r.poll(T0 + dt.timedelta(seconds=60))
+    assert calls == ["pyth"], "asked again inside the interval"
+    r.poll(T0 + dt.timedelta(seconds=119))
+    assert calls == ["pyth"], "one second early is still early"
+    r.poll(T0 + dt.timedelta(seconds=120))
+    assert calls == ["pyth", "pyth"], "and due on the boundary, not after it"
+
+
+def test_the_default_interval_is_the_one_the_operator_asked_for():
+    """120 seconds, and a RotatingSpot built with no argument uses it."""
+    assert MIN_POLL_INTERVAL_S == 120.0
+    assert RotatingSpot().min_interval_s == MIN_POLL_INTERVAL_S
+
+
+def test_a_source_that_is_not_due_is_skipped_so_the_cycle_is_not_wasted():
+    """Honour the interval by not asking, never by waiting.
+
+    A `Crawl-delay: 600` honoured with `time.sleep` stopped this whole trading
+    loop for ten minutes -- 8 of 22 live cycles took 601 seconds against a
+    60-second budget -- so a source on a timer must cost nothing at all. The
+    next source in rotation is tried instead, and the skipped one keeps its
+    place rather than losing its slot.
+    """
+    a_calls, a = _counting("a", 360.50)
+    b_calls, b = _counting("b", 360.60)
+    r = RotatingSpot(sources=[("a", a), ("b", b)], min_interval_s=120.0)
+
+    r.poll(T0)                                    # a
+    r.poll(T0 + dt.timedelta(seconds=60))         # b
+    assert (a_calls, b_calls) == (["a"], ["b"])
+
+    # Neither is due, and the cycle costs nothing rather than blocking.
+    assert r.poll(T0 + dt.timedelta(seconds=90)) is None
+    assert (a_calls, b_calls) == (["a"], ["b"])
+
+    # a comes due first, and is taken even though the turn had moved past it.
+    reading = r.poll(T0 + dt.timedelta(seconds=120))
+    assert reading is not None and reading.source == "a"
+    assert (a_calls, b_calls) == (["a", "a"], ["b"])
+
+
+def test_a_request_that_failed_still_spends_the_interval():
+    """The budget is requests made, not readings obtained.
+
+    Keying the gate off the last successful reading would leave a failing host
+    asked every single cycle -- the one host least able to take it, and the
+    behaviour a per-host breaker exists to stop.
+    """
+    calls = []
+
+    def boom():
+        calls.append("x")
+        raise RuntimeError("vendor down")
+
+    r = RotatingSpot(sources=[("x", boom)], min_interval_s=120.0)
+    assert r.poll(T0) is None
+    r.poll(T0 + dt.timedelta(seconds=60))
+    assert calls == ["x"], "a failure must not license an immediate retry"
+    r.poll(T0 + dt.timedelta(seconds=120))
+    assert calls == ["x", "x"]
+
+
+def test_a_gated_source_keeps_voting_until_its_next_turn():
+    """Gating the *asking* must not silently gate the *voting* too.
+
+    The arithmetic is in MAX_READING_AGE_S's own docstring: a source becomes due
+    `MIN_POLL_INTERVAL_S` after its last ask and is asked at the first cycle at
+    or after that, so with N sources on a 60-second loop the worst gap between
+    two asks is `interval + N x 60`. The reading has to outlive that, or a
+    source would age out of the vote while waiting for permission to speak, and
+    the spot would read as uncorroborated on the cycles the gate itself created.
+    """
+    worst_gap = MIN_POLL_INTERVAL_S + 2 * 60.0
+    assert worst_gap < MAX_READING_AGE_S, (
+        f"a reading dies at {MAX_READING_AGE_S:.0f}s and its source cannot be "
+        f"asked again for up to {worst_gap:.0f}s")
+
+    calls, f = _counting("pyth", 360.50)
+    r = RotatingSpot(sources=[("pyth", f)], min_interval_s=MIN_POLL_INTERVAL_S)
+    r.poll(T0)
+    r.note("stockanalysis", 360.60, T0)
+    # Every cycle up to the next ask: the polled source is still in the vote,
+    # so the spot stays corroborated rather than falling to one reading.
+    for seconds in range(60, int(MIN_POLL_INTERVAL_S) + 1, 60):
+        at = T0 + dt.timedelta(seconds=seconds)
+        r.poll(at)
+        r.note("stockanalysis", 360.60, at)
+        assert {x.source for x in r.fresh(at)} == {"pyth", "stockanalysis"}
+        assert r.disagreement(at) is not None
+    assert calls == ["pyth", "pyth"], "asked exactly twice across 120 seconds"

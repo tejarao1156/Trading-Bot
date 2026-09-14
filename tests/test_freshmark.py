@@ -672,6 +672,53 @@ def test_the_freshness_endpoint_says_why_a_live_source_did_not_correct():
     assert "minimum move" in body["correction_refused_because"]
 
 
+def test_the_freshness_panel_stayed_silent_about_a_book_past_the_decay_ceiling():
+    """The panel reported the correction as live while the marks refused it.
+
+    `shift_marks` takes `book_age_s` as a required argument and hands it to
+    `refusal_reason`, where `MAX_BOOK_AGE_S` is read. This route called the same
+    function without it, so on a book past the one-hour ceiling -- where the
+    decay a sliding correction omits passes $15 a contract -- every mark came
+    back recorded and the panel printed no reason at all.
+
+    It is the one direction of drift this pair of functions exists to prevent:
+    a reporting caller saying a correction is live on a cycle where the decision
+    that moves money said it is not.
+    """
+    from fastapi.testclient import TestClient
+
+    from tbot.web.api import DashboardState, create_app
+
+    class Snap:
+        source = "nasdaq_chain"
+        spot = 370.00
+        underlying_last = 371.00          # a dollar: well past the minimum move
+        underlying_last_ts = dt.datetime.now(dt.UTC)
+        underlying_realtime = True
+        data_age_s = 7200.0               # two hours, past the 3,600s ceiling
+        age_is_measured = True
+        correction_available = True
+        correction_unavailable_reason = None
+
+    class Q:
+        last = 371.02
+
+    state = DashboardState()
+    state.snapshot, state.quote = Snap(), Q()
+    body = TestClient(create_app(state)).get("/api/freshness").json()
+    assert body["correction_refused_because"] is not None
+    assert "minutes old" in body["correction_refused_because"]
+
+    # The control: the same book inside the ceiling no longer refuses *for its
+    # age*, so the assertion above is about the age and not about some other
+    # guard. Not asserted as `None`: this route reads the wall clock, so which
+    # of the later guards speaks depends on when the suite runs, and pinning it
+    # would make the test about the hour rather than about the book.
+    Snap.data_age_s = 900.0
+    body = TestClient(create_app(state)).get("/api/freshness").json()
+    assert "minutes old" not in (body["correction_refused_because"] or "")
+
+
 def test_the_delayed_underlying_flag_has_a_reader_in_the_trading_loop():
     """A component that is built, tested and never called is not a feature."""
     import inspect

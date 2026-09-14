@@ -136,6 +136,12 @@ BOUNDS: dict[str, tuple[float, float]] = {
     # conviction at all, which would make it not a threshold. The upper bound is
     # unchanged.
     "learning_act_threshold": (0.30, 0.99),
+    # The chart path's ceiling once money can move. The effective cap is the
+    # lower of this and 0.80 of the acting threshold, so a row here can only
+    # ever tighten it -- but a row of 0.0 would silence the chart entirely and a
+    # row of 1.0 would read as permission it cannot actually grant, and neither
+    # is a setting anyone should be able to write by accident.
+    "chart_cap": (0.05, 0.95),
     "min_premium": (0.05, 50.0),
     "max_spread_fraction": (0.005, 0.50),
     "max_dte": (0, 365),
@@ -144,6 +150,15 @@ BOUNDS: dict[str, tuple[float, float]] = {
     "max_chain_staleness_s": (30, 7_200),
     "max_underlying_staleness_s": (5, 3_600),
     "cycle_seconds": (5, 3_600),
+    # How rarely one spot source may be asked. The upper bound is arithmetic,
+    # not taste: a source's reading must still be young enough to vote when its
+    # next turn comes, and `tbot.data.spot.MAX_READING_AGE_S` is 300s against a
+    # worst gap of `interval + N x cycle_seconds`, which at two sources on a
+    # 60-second loop leaves 300 - 120 = 180. Past that a gated source ages out
+    # of the vote between its own turns, the spot stops being corroborated, and
+    # the mark correction silently switches itself off. The floor is one cycle,
+    # below which the rotation already asks no more often anyway.
+    "spot_poll_min_interval_s": (60.0, 180.0),
     "expiry_close_before_end_min": (1.0, 240.0),
     # The model layer, bounded because the loop has to fit around it. A row
     # setting the timeout to 600 would be obeyed silently and would stop the

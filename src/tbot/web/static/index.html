@@ -260,6 +260,7 @@
   <section class="s6">
     <h2>Gamma by strike <span class="tag">$M per 1% move</span></h2>
     <div id="gex"></div>
+    <div id="gexprov" class="muted" style="font-size:10.5px;margin-top:8px;line-height:1.5"></div>
   </section>
 
   <section>
@@ -1395,6 +1396,19 @@ async function refresh(){
       row.append(s,bar,v);g.appendChild(row);
     }
     if(!rows.length)g.innerHTML='<div class="empty">no strikes near spot</div>';
+    // Provenance, because a GEX map without it reads as a measurement of dealer
+    // positioning and nobody can make that measurement. Every field here is
+    // computed inside GexResult and was served to this page and read by nothing.
+    const gx=mk.gex,gprov=$("gexprov");
+    const gline=[`struck at ${money(gx.spot_used)} (${esc(gx.basis||"")})`,
+      `${pct(gx.coverage)} of the book`,
+      `${gx.vendor_iv} on vendor IV, ${gx.fitted_iv} fitted`,
+      gx.oi_asof?`open interest as of ${esc(gx.oi_asof)}`
+                :`<span style="color:var(--warn)">open-interest date unknown</span>`];
+    if(gx.is_floor)gline.push('<span style="color:var(--warn)">a floor: rows with'
+      +' real exposure could not be priced, so these totals understate the book</span>');
+    gprov.innerHTML='<div>'+gline.join(" · ")+'</div>'
+      +(gx.assumptions||[]).map(x=>`<div>· ${esc(x)}</div>`).join("");
   }
 
   // ---- confidence bands

@@ -1438,7 +1438,7 @@ def create_app(state: DashboardState) -> FastAPI:
                                    if live is not None and check else None),
                 live_spot_age_s=(max(0.0, (now_ - stamp).total_seconds())
                                  if stamp is not None else None),
-                now=now_)
+                now=now_, book_age_s=getattr(snap, "data_age_s", None))
         return {
             "available": snap is not None,
             "book_age_s": getattr(snap, "data_age_s", None) if snap else None,
@@ -1646,6 +1646,25 @@ def create_app(state: DashboardState) -> FastAPI:
                 "net": g.total, "call": g.call_total, "put": g.put_total,
                 "call_wall": g.call_wall, "put_wall": g.put_wall,
                 "flip": flip, "coverage": g.coverage,
+                # Provenance travels with the number. Every field below is
+                # already computed inside `GexResult` and was read by nobody, so
+                # a GEX map reached the page looking like a measurement of
+                # dealer positioning -- which nobody can make. `is_floor` says
+                # rows with real exposure could not be priced and the totals
+                # understate the book by an unknown amount; the two IV counts
+                # say how much of it is the vendor's volatility and how much is
+                # this repository's fitted surface; `oi_asof` names the session
+                # whose close the open interest describes, stated rather than
+                # computed as today-minus-one, which is wrong every Monday and
+                # every holiday; `assumptions` carries the modelling choices in
+                # words, including the unverifiable one that dealers are long
+                # calls and short puts.
+                "basis": str(g.basis), "spot_used": g.spot,
+                "is_floor": g.is_floor,
+                "vendor_iv": g.vendor_iv_contracts,
+                "fitted_iv": g.fitted_iv_contracts,
+                "oi_asof": g.oi_asof.isoformat() if g.oi_asof else None,
+                "assumptions": list(g.assumptions),
                 "by_strike": [
                     {"strike": s.strike, "call": s.call_gex, "put": s.put_gex,
                      "net": s.net}

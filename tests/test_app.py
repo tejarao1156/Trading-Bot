@@ -555,6 +555,141 @@ def test_no_account_figure_can_reach_a_prompt(snapshot, tmp_path):
         ledger.close()
 
 
+# --------------------------------------------------- the settings overlay
+def _overlaid(tmp_path, monkeypatch, row, **env):
+    """`build` with the settings table forced to return one row."""
+    from tbot.storage.config_table import ConfigTable
+
+    monkeypatch.setattr(ConfigTable, "load", lambda self, defaults: dict(row))
+    return build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true",
+                  **env})
+
+
+def test_a_settings_row_still_wins_but_can_no_longer_win_in_silence(
+        tmp_path, monkeypatch):
+    """A changed default reached nothing, and nothing anywhere said so.
+
+    `ConfigTable.seed` writes rows ON CONFLICT DO NOTHING so an operator's edit
+    survives a redeploy, which also means a row seeded from an *old* default is
+    never revisited. Measured on the operator's own service 2026-09-14 from
+    `~/.trading-bot/config_cache.json`: `llm_timeout_s` was 25 against a default
+    of 10, lowered on 2026-09-08 because two free models answered in 60s and
+    167s inside a 60-second loop. The live bot ran the old timeout for six days.
+
+    The fix is not to make the table lose -- an editable settings table is
+    supposed to win. It is that `build` merges through `apply_overlay`, which
+    names every row that changes something and names the command that clears it.
+    """
+    import logging
+
+    # A handler on the module's own logger rather than `caplog`. `configure_logging`
+    # calls `basicConfig(force=True)`, which removes every root handler -- caplog's
+    # included -- so a suite in which anything has called it captures nothing here
+    # and the assertion would pass for the wrong reason.
+    said = []
+    handler = logging.Handler()
+    handler.emit = lambda record: said.append(record.getMessage())
+    log = logging.getLogger("tbot.storage.config_sync")
+    log.addHandler(handler)
+    try:
+        a = _overlaid(tmp_path, monkeypatch, {"llm_timeout_s": 25})
+    finally:
+        log.removeHandler(handler)
+    try:
+        assert a.config["llm_timeout_s"] == 25, "the table is supposed to win"
+        told = " ".join(said)
+        assert "llm_timeout_s" in told and "25" in told and "10" in told
+        assert "config_sync" in told, "a warning that names no remedy is read once"
+    finally:
+        a.close()
+
+
+def test_a_variable_this_host_sets_is_not_overruled_by_a_shared_settings_row(
+        tmp_path, monkeypatch):
+    """A TBOT_* variable is this host speaking about this host.
+
+    A row in a table shared between deployments cannot know that, so it is
+    dropped rather than obeyed. Without this the one place the operator had
+    deliberately spoken about this machine was silently outranked.
+    """
+    a = _overlaid(tmp_path, monkeypatch, {"llm_timeout_s": 25},
+                  TBOT_LLM_TIMEOUT_S="7")
+    try:
+        assert a.config["llm_timeout_s"] == 7
+    finally:
+        a.close()
+
+
+# ------------------------------------------------------ the rotating spot
+def test_the_spot_rotation_is_wired_into_the_application(app):
+    """A component that is built, tested and never called is not a feature."""
+    from tbot.data.spot import RotatingSpot
+
+    assert isinstance(app.spot_rotation, RotatingSpot)
+    assert app.spot_rotation.min_interval_s == app.config[
+        "spot_poll_min_interval_s"], \
+        "the operator's request budget must reach the object that honours it"
+
+
+class _Recorder:
+    """A spot rotation that answers nothing and counts every ask."""
+
+    def __init__(self):
+        self.polls = 0
+        self.notes = []
+
+    def poll(self, now):
+        self.polls += 1
+        return None
+
+    def note(self, name, price, now, **kw):
+        self.notes.append(name)
+        return None
+
+    def gap_against(self, price, now):
+        return None
+
+    def describe(self, now):
+        return "recorder"
+
+
+@respx.mock
+def test_the_spot_is_asked_once_a_cycle_and_never_from_get_marks(app):
+    """`get_marks` runs twice a cycle, so polling there doubles the rate.
+
+    The engine reads it for the exit rules and the dashboard reads it for its
+    panel. A poll inside it would ask every source twice a minute for no more
+    information -- the behaviour that got this project 429'd off Yahoo on
+    2026-09-04 and has kept it off since.
+    """
+    rec = _Recorder()
+    app.spot_rotation = rec
+    for spec in NEWS_SOURCES:
+        if spec.enabled:
+            respx.get(spec.url).mock(return_value=httpx.Response(200, content=RSS))
+    app.run_once(dt.datetime(2026, 9, 3, 20, 0, tzinfo=dt.UTC))
+    assert rec.polls == 1, "one cycle, one ask"
+
+    before = rec.polls
+    app.engine.marks()
+    app.engine.marks()
+    assert rec.polls == before, "get_marks must read the readings, never take them"
+
+
+@respx.mock
+def test_a_spot_source_that_raises_does_not_stop_the_cycle(app):
+    """A cycle never raises. A failing stage is recorded and the loop goes on."""
+    class _Boom:
+        def poll(self, now):
+            raise RuntimeError("vendor down")
+
+    app.spot_rotation = _Boom()
+    for spec in NEWS_SOURCES:
+        if spec.enabled:
+            respx.get(spec.url).mock(return_value=httpx.Response(200, content=RSS))
+    assert app.run_once(dt.datetime(2026, 9, 3, 20, 0, tzinfo=dt.UTC)) is not None
+
+
 # --------------------------------------------------------------------- loop
 @respx.mock
 def test_a_single_cycle_runs_with_every_feed_mocked(app):

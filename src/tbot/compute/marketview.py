@@ -665,7 +665,36 @@ def build_view(
 
     accuracy = assess_data(snapshot, cross_source_error=cross_source_error,
                            sources_agreeing=sources_agreeing)
-    gamma = read_gamma_regime(snapshot, asof)
+
+    # Read here rather than beside the mark correction below, because the gamma
+    # map now needs them too. They describe one thing -- whether there is a live
+    # underlying print this snapshot may be measured against -- and two
+    # consumers of that answer must not compute it twice.
+    clock = correction_now or at
+    live_spot = snapshot.correction_spot
+    live_age = (max(0.0, (clock - snapshot.liveness_ts).total_seconds())
+                if snapshot.liveness_ts else None)
+
+    # The gamma map is struck at the live print when the same guard that lets
+    # freshmark shift a mark says it can be trusted -- one computer of the
+    # decision. Every gamma is recomputed there, so this no longer mixes two
+    # spots.
+    #
+    # `book_age_s` is deliberately not passed, and this is the one place in the
+    # file where that is right. The book's own age is the *decay* guard: it
+    # bounds what a correction omits by sliding a mark without ageing the
+    # option. Nothing is slid here -- every gamma is recomputed from scratch at
+    # `gamma_spot` -- so the question is only whether the live print may be
+    # believed, which is what the remaining guards answer. It differs from the
+    # marks' decision solely on a book past MAX_BOOK_AGE_S, an hour, where the
+    # marks refuse and the map still strikes live.
+    gamma_spot = snapshot.correction_spot
+    if gamma_spot is None or refusal_reason(
+            book_spot=snapshot.spot, live_spot=gamma_spot,
+            spot_disagreement=spot_disagreement, live_spot_age_s=live_age,
+            now=clock) is not None:
+        gamma_spot = snapshot.spot
+    gamma = read_gamma_regime(snapshot, asof, spot=gamma_spot)
     vols = assess_volatility(snapshot, asof, daily_closes=daily_closes)
     rv = realised_vol(daily_closes or [], 21)
     if rv is None:
@@ -694,14 +723,14 @@ def build_view(
     # band, the $0.75 disagreement veto, the $0.25 minimum move, warmup and
     # close -- stays inside freshmark, which is the single computer of the
     # decision, so this view and the loop's log line cannot disagree about it.
-    clock = correction_now or at
-    live_spot = snapshot.correction_spot
-    live_age = (max(0.0, (clock - snapshot.liveness_ts).total_seconds())
-                if snapshot.liveness_ts else None)
+    # `book_age_s` is not optional in spirit. `shift_marks` always passes it,
+    # so a reporting caller that omits it says the correction is live on a cycle
+    # where the marks were refused for the book's own age -- the one direction
+    # of drift this pair of functions exists to prevent.
     refused = snapshot.correction_unavailable_reason or refusal_reason(
         book_spot=snapshot.spot, live_spot=live_spot,
         spot_disagreement=spot_disagreement, live_spot_age_s=live_age,
-        now=clock)
+        now=clock, book_age_s=snapshot.data_age_s)
     marks = shift_marks(
         snapshot.quotes, book_spot=snapshot.spot, live_spot=live_spot,
         book_age_s=snapshot.data_age_s, now=clock,

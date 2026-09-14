@@ -589,6 +589,72 @@ def test_a_refusal_that_is_reported_must_also_be_a_refusal_that_happened(
     assert not any(m.is_modelled for m in view.marks.values())
 
 
+def test_a_book_past_the_decay_ceiling_was_refused_in_the_marks_and_not_in_the_sentence(
+        snapshot):
+    """The other direction of the same drift, and the one nothing tested.
+
+    The test above proves a *reported* refusal is a real one. This proves a real
+    refusal is a reported one. `shift_marks` takes `book_age_s` as a required
+    argument and always passes it to `refusal_reason`; `build_view` called the
+    same function without it, so for a book past `MAX_BOOK_AGE_S` the marks were
+    correctly left recorded while `correction_refused_because` said nothing at
+    all -- a feature silently off, which is the defect rather than the silence
+    around it.
+
+    Measured with the captured book aged to 8,100 seconds, past the 3,600-second
+    ceiling where the decay a sliding correction omits passes $15 a contract.
+    """
+    live = _live(snapshot, last=LIVE_LAST)
+    fresh = _view(live, spot_disagreement=0.01)
+    assert fresh.correction_refused_because is None
+    assert any(m.is_modelled for m in fresh.marks.values()), \
+        "the control must actually correct, or the comparison proves nothing"
+
+    aged = dataclasses.replace(
+        live, ingest_ts=live.snapshot_ts + dt.timedelta(hours=2, minutes=15))
+    assert aged.data_age_s > 3600.0
+    view = _view(aged, spot_disagreement=0.01)
+    assert not any(m.is_modelled for m in view.marks.values())
+    assert view.correction_refused_because is not None, \
+        "the marks refused for the book's age and the sentence stayed silent"
+    assert "minutes old" in view.correction_refused_because
+
+
+def test_the_gamma_map_was_struck_at_the_book_spot_while_the_marks_used_the_live_one(
+        snapshot):
+    """One view, two spots, and nothing said which number the map belonged to.
+
+    `read_gamma_regime` was called with no spot, so every gamma was struck at
+    the snapshot's own delayed underlying while the marks beside it in the same
+    `MarketView` had been slid to the live print. Two prices in one reading is
+    the never-mix-sources rule broken inside a single object.
+
+    The guard is the same one, not a second one: whatever lets freshmark shift a
+    mark is what lets the map be struck live, so the two cannot diverge. When it
+    refuses -- here, an uncorroborated spot with no second source agreeing -- the
+    map falls back to the book's own spot rather than to a number nobody
+    checked.
+    """
+    live = _live(snapshot, last=LIVE_LAST)
+    assert live.correction_spot == pytest.approx(LIVE_LAST)
+    assert live.spot != pytest.approx(LIVE_LAST)
+
+    corroborated = _view(live, spot_disagreement=0.01)
+    assert corroborated.gamma.spot == pytest.approx(LIVE_LAST), \
+        "the marks moved to the live print and the gamma map did not"
+
+    # No second source agreed, so freshmark refuses -- and so does the map.
+    alone = _view(live)
+    assert alone.correction_refused_because is not None
+    assert alone.gamma.spot == pytest.approx(live.spot), \
+        "an uncorroborated spot must not strike the gamma map either"
+
+    # And a source whose own underlying is as delayed as its book contributes
+    # no live price at all, so there is nothing to strike at but the book's.
+    assert _view(snapshot, spot_disagreement=0.01).gamma.spot == pytest.approx(
+        snapshot.spot)
+
+
 def test_the_session_guards_must_read_the_replayed_instant_not_the_wall_clock(
         snapshot):
     """Replay is pure, and the warmup and close guards are questions about a date.

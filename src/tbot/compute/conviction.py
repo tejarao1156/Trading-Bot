@@ -63,15 +63,18 @@ loop: measure it, then let the measurement decide.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 __all__ = [
+    "CHART_CAP_RATIO",
     "CHART_CAP_WHEN_LIVE",
     "INSTRUMENT_READ_BY",
     "Conviction",
     "EvidencePath",
     "chart_path",
     "combine_paths",
+    "effective_chart_cap",
     "news_path",
     "reading_path",
 ]
@@ -90,15 +93,78 @@ independent witness let one chart read corroborate itself -- see
 :func:`combine_paths`.
 """
 
+CHART_CAP_RATIO = 0.80
+"""The chart's ceiling as a fraction of whatever threshold is acting.
+
+0.80 is not a new number: it is what the original pair already was. 0.60 against
+the operator's 0.75 is exactly 0.80 of it, and writing the ratio down is what
+makes the relationship survive a change of threshold. See
+:func:`effective_chart_cap`.
+
+Strictly below 1.0 is the whole content of it. A ratio of 1.0 would let the
+chart clear the bar alone on an exactly-maximal reading, and
+:func:`combine_paths` returns a lone path's score unchanged -- so on a cycle
+where the chart is the only path with a direction, its score *is* the
+conviction.
+"""
+
 CHART_CAP_WHEN_LIVE = 0.60
 """Ceiling on the chart path once real money is at risk.
 
-Below the 0.75 action threshold on purpose: the chart cannot open a position on
-its own until the readiness gate has promoted it. It can still raise a trade the
-news path was already close on, which is the tiebreaker role its own measurement
-supports. In learning mode the cap does not apply, because the entire point of
-learning mode is to find out whether it deserves to be lifted.
+**The invariant is the relationship, not this number.** The cap must sit
+strictly below whatever threshold is acting, because the chart cannot open a
+position on its own until the readiness gate has promoted it -- it may raise a
+trade another path was already close on, which is the tiebreaker role its own
+measurement supports, and 1 of 42 indicator rules surviving over 4,626
+five-minute bars is the measurement.
+
+0.60 was written against the operator's 0.75 and is 0.80 of it. That pairing
+broke the moment the acting threshold moved: with the learning threshold at
+0.44 -- which is the only workable one, since the six real trades in the ledger
+scored 0.5264-0.5500 against a ceiling of 0.621 with perfect news -- a cap of
+0.60 sits *above* the bar, and a chart-only cycle could open a position alone
+while the docstring said it could not. :func:`effective_chart_cap` computes the
+cap from the threshold in force so the two cannot drift apart again, and this
+stays as the default ceiling rather than as the guarantee.
+
+Which mode the bot is in does not enter it. It used to: the cap was lifted
+whenever ``learning_mode`` was on, and learning mode is on permanently at the
+operator's request, so the ceiling that exists for real money was off while real
+money was at risk. ``dry_run`` is the flag that says whether money can move, and
+it is the one this is read against.
 """
+
+
+def effective_chart_cap(*, act_threshold: float, live_money: bool,
+                        configured: float | None = None) -> float:
+    """The chart's ceiling for one configuration, below the bar by construction.
+
+    ``live_money`` is ``not dry_run`` -- whether an order can actually reach a
+    venue -- and nothing else. With no money at risk the cap is lifted to 1.0,
+    because the point of running uncapped is to accumulate the thirty graded
+    outcomes the readiness gate needs before it can rule on the chart path at
+    all, and refusing to measure it would be as dishonest as trusting it.
+
+    With money at risk the answer is the lower of the configured ceiling and
+    :data:`CHART_CAP_RATIO` of the acting threshold. The second term is what
+    makes the invariant hold *whatever the threshold is*: a configuration that
+    lowers the bar to 0.44 cannot leave a 0.60 ceiling standing above it, and an
+    operator who raises the ceiling by hand cannot raise it past the bar.
+
+    Non-finite or non-positive inputs land on the refusing side and produce the
+    ratio of the threshold, never the configured value: a cap that cannot be
+    computed must not default to the permissive answer.
+    """
+    if not live_money:
+        return 1.0
+    if not math.isfinite(act_threshold) or act_threshold <= 0:
+        # No usable bar to sit below. The chart contributes nothing rather than
+        # everything -- an uncomputable ceiling is not an absent one.
+        return 0.0
+    ceiling = CHART_CAP_RATIO * act_threshold
+    if configured is None or not math.isfinite(configured) or configured <= 0:
+        return ceiling
+    return min(float(configured), ceiling)
 
 CONFLICT_PENALTY = 0.70
 """Applied to the stronger path when two paths point opposite ways.
