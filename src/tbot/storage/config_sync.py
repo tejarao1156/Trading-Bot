@@ -1,0 +1,307 @@
+"""Making a changed default reach the running bot, or say why it did not.
+
+``ConfigTable`` has the last word on every setting. ``app.py`` reads the
+built-in defaults, overlays the environment, and then merges the settings table
+over both, so a row in ``bot_config`` outranks a default in ``config.py`` *and*
+a ``TBOT_*`` variable in this host's launchd plist. ``seed`` writes rows
+``ON CONFLICT DO NOTHING``, deliberately -- an operator's edit must survive a
+redeploy -- and the two together mean a row seeded from an *old* default is
+never revisited.
+
+So editing a default changes nothing on a service whose table was seeded before
+the edit, and nothing anywhere says so.
+
+That is not hypothetical. Measured on the operator's own service, 2026-09-14,
+from ``~/.trading-bot/config_cache.json``, which ``ConfigTable._to_cache``
+writes only after a successful Postgres read and is therefore a copy of what
+``bot_config`` held while the bot traded: the model timeout was 25 in the table
+against a default of 10. The default was lowered on 2026-09-08 on a
+measurement -- two free models answered in 60s and 167s inside a 60-second
+loop -- and the live bot has run at 25 ever since, with no warning in any log.
+Every one of the account-size settings was likewise sitting at its pre-$1,000
+value.
+
+Two halves, and both are needed:
+
+**Reporting.** :func:`apply_overlay` is what ``app.py`` merges with. It drops
+rows for keys the environment has explicitly set, because a variable on this
+host is a statement about this host that a shared table cannot make, and it
+logs every remaining row that disagrees with the built-in value. A row still
+wins -- that is what the table is for -- but it can no longer win in silence.
+
+**Clearing.** :func:`clear_rows` deletes rows so the built-in default (or the
+environment override) stands again, and ``python -m tbot.storage.config_sync``
+is the operator's way to run it. Cleared rather than rewritten: ``seed``
+re-inserts an absent key from the built-in defaults at the next start, so one
+mechanism does the writing and there is no second path that could write
+something different. The local last-known-good cache is cleared with it, or the
+first Postgres outage after a sync restores exactly the value that was removed.
+
+Nothing here names a config key. The audit in ``tests/test_config.py`` reads
+string constants out of the AST to find keys nothing honours, so a maintenance
+tool that spelled one out would make an unread key look wired up.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
+from typing import Any
+
+from tbot.config import DEFAULTS, env_set_keys, load_config
+
+log = logging.getLogger(__name__)
+
+__all__ = ["REMEDY", "Cleared", "apply_overlay", "clear_rows", "describe",
+           "drift", "main"]
+
+REMEDY = "python -m tbot.storage.config_sync --apply"
+"""How an operator makes the built-in value stand again.
+
+Named in every drift warning. A warning that reports a problem and not its
+remedy gets read once, which this project has already paid for: a dead settings
+row was logged as refused on every cycle until the log stopped being read.
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class Cleared:
+    """What a sync actually did. Reported, never inferred from success."""
+
+    rows: int = 0
+    """Rows deleted from the settings table."""
+    cached: int = 0
+    """Keys dropped from the local last-known-good cache."""
+    complaints: tuple[str, ...] = field(default_factory=tuple)
+    """What could not be done, and why. Empty is the only clean result."""
+
+
+# ------------------------------------------------------------------ reading
+def drift(config: Mapping[str, Any],
+          overlay: Mapping[str, Any]) -> dict[str, tuple[Any, Any]]:
+    """Rows that disagree with the configuration they are about to outrank.
+
+    ``config`` is the built-in defaults with the environment already applied,
+    which is what the row is really competing with. Returns
+    ``{key: (row value, built-in value)}`` and nothing for a row that merely
+    echoes the value it would replace -- most rows do, and reporting those
+    trains the reader to ignore the warning.
+
+    Compared by value, not by type. ``validate_overlay`` has already refused a
+    row of the wrong type by the time one gets here, and a hand-edited row
+    holding ``1600`` where the default is ``1600.0`` changes nothing about what
+    the bot does; reporting it would be noise in a warning that has to stay
+    worth reading.
+    """
+    return {key: (value, config[key]) for key, value in overlay.items()
+            if key in config and value != config[key]}
+
+
+def describe(drifted: Mapping[str, tuple[Any, Any]]) -> list[str]:
+    """One line per disagreement, naming both values and the remedy."""
+    return [
+        f"{key}: the settings table says {row!r}, the built-in configuration "
+        f"says {built_in!r}, and the table wins. Clear it with: {REMEDY}"
+        for key, (row, built_in) in sorted(drifted.items())
+    ]
+
+
+# ------------------------------------------------------------------ merging
+def apply_overlay(config: Mapping[str, Any], overlay: Mapping[str, Any], *,
+                  env: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """Merge the settings table over the configuration, out loud.
+
+    Two things happen that a plain ``{**config, **overlay}`` did not do.
+
+    A key the environment has explicitly set keeps the environment's value: a
+    ``TBOT_*`` variable is this host speaking about this host, and a shared
+    table has no way to know that. The row is dropped and named.
+
+    Every remaining row that changes something is logged at WARNING with both
+    values. The row still wins -- that is what an editable settings table is
+    for -- but a default that has been quietly overruled for weeks is exactly
+    the failure this module exists to end.
+
+    Never raises: this runs inside ``build`` and a malformed table must degrade
+    to the previous configuration rather than stop the bot.
+    """
+    merged = dict(config)
+    if not overlay:
+        return merged
+
+    try:
+        pinned = env_set_keys(env)
+        usable = {k: v for k, v in overlay.items() if k not in pinned}
+        for key in sorted(set(overlay) & pinned):
+            log.warning(
+                "settings row for %r ignored: the environment sets it "
+                "explicitly on this host (%r), and a shared table does not get "
+                "to overrule that", key, config.get(key))
+        for line in describe(drift(config, usable)):
+            log.warning("%s", line)
+        merged.update(usable)
+    except Exception as exc:                        # pragma: no cover - guard
+        log.warning("could not reconcile the settings table (%s); using it "
+                    "unchanged", type(exc).__name__)
+        merged.update(overlay)
+    return merged
+
+
+# ----------------------------------------------------------------- clearing
+def clear_rows(table: Any, keys: Iterable[str], *,
+               defaults: Mapping[str, Any] | None = None) -> Cleared:
+    """Delete settings rows so the built-in configuration stands again.
+
+    ``table`` is a :class:`~tbot.storage.config_table.ConfigTable`. The delete
+    is by primary key and therefore idempotent: a retry after a half-finished
+    run removes nothing and says so.
+
+    A key no default declares is refused rather than deleted. Nothing reads it,
+    so deleting it is at best a no-op and at worst a typo reporting success for
+    work it did not do -- the same reason the settings table refuses an unknown
+    key on the way in.
+    """
+    known = DEFAULTS if defaults is None else defaults
+    complaints: list[str] = []
+    wanted: list[str] = []
+    for key in sorted(set(keys)):
+        if key in known:
+            wanted.append(key)
+        else:
+            complaints.append(
+                f"{key}: no such setting, so there is nothing to clear; "
+                f"check the spelling against config.py")
+    if not wanted:
+        return Cleared(complaints=tuple(complaints))
+
+    rows = 0
+    mirror = getattr(table, "mirror", None)
+    if mirror is None:
+        # Postgres is a mirror and the bot runs indefinitely without it. There
+        # is no table to clear, which is not a failure.
+        complaints.append("no settings table configured; nothing to clear "
+                          "there")
+    elif not mirror.connect():
+        complaints.append(
+            "the settings table is unreachable, so its rows still stand; "
+            "run this again when Postgres answers")
+    else:
+        try:
+            with mirror._conn.cursor() as cur:
+                cur.execute(
+                    f'DELETE FROM "{table.TABLE}" WHERE key = ANY(%s)',
+                    (wanted,))
+                rows = cur.rowcount or 0
+        except Exception as exc:
+            complaints.append(
+                f"could not clear the settings table: {type(exc).__name__}")
+
+    cached, cache_complaint = _clear_cache(
+        getattr(table, "cache_path", None), wanted)
+    if cache_complaint:
+        complaints.append(cache_complaint)
+
+    if rows or cached:
+        log.warning("cleared %d settings row(s) and %d cached key(s); the "
+                    "built-in configuration stands for: %s",
+                    rows, cached, ", ".join(wanted))
+    return Cleared(rows=rows, cached=cached, complaints=tuple(complaints))
+
+
+def _clear_cache(cache_path: Any, keys: list[str]) -> tuple[int, str | None]:
+    """Drop the same keys from the local last-known-good settings.
+
+    ``ConfigTable.load`` falls back to this file when Postgres is unreachable,
+    which is the right behaviour -- reverting to built-in defaults mid-outage
+    would move position sizing exactly when the operator can least see why --
+    and it means a row deleted from Postgres and left here comes back on the
+    first outage.
+    """
+    if cache_path is None or not cache_path.exists():
+        return 0, None
+    try:
+        cached = json.loads(cache_path.read_text())
+    except (OSError, ValueError) as exc:
+        return 0, f"could not read the local settings cache: {exc}"
+    if not isinstance(cached, dict):
+        return 0, "the local settings cache does not hold an object"
+    remaining = {k: v for k, v in cached.items() if k not in keys}
+    removed = len(cached) - len(remaining)
+    if not removed:
+        return 0, None
+    try:
+        tmp = cache_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(remaining, indent=1, default=str))
+        tmp.replace(cache_path)
+    except OSError as exc:
+        return 0, f"could not rewrite the local settings cache: {exc}"
+    return removed, None
+
+
+# ---------------------------------------------------------------------- CLI
+def _open_table(config: Mapping[str, Any]) -> Any:
+    """The same settings table ``app.py`` builds, built the same way."""
+    from pathlib import Path
+
+    from tbot.storage.config_table import ConfigTable
+    from tbot.storage.postgres import PostgresMirror, load_dotenv
+
+    load_dotenv()
+    data_dir = Path(config["data_dir"])
+    return ConfigTable(
+        mirror=PostgresMirror(queue_path=data_dir / "mirror_queue.db"),
+        cache_path=data_dir / "config_cache.json")
+
+
+def main(argv: list[str] | None = None, *, table: Any = None,
+         overlay: Mapping[str, Any] | None = None) -> int:
+    """Report what the settings table is overruling, and optionally clear it.
+
+    Without ``--apply`` it only reads, and exits non-zero when anything is
+    being overruled, so it can run as a check before a deploy. ``table`` and
+    ``overlay`` are injection points for the tests; the operator supplies
+    neither.
+    """
+    parser = argparse.ArgumentParser(
+        prog="python -m tbot.storage.config_sync",
+        description="Report, and optionally clear, settings rows that are "
+                    "overruling the built-in configuration.")
+    parser.add_argument(
+        "keys", nargs="*",
+        help="settings to clear; the default is every one that disagrees")
+    parser.add_argument(
+        "--apply", action="store_true",
+        help="actually delete the rows (without this, nothing is written)")
+    args = parser.parse_args(argv)
+
+    config = load_config()
+    if table is None:
+        table = _open_table(config)
+    rows = table.load(config) if overlay is None else dict(overlay)
+
+    disagreeing = drift(config, rows)
+    for line in describe(disagreeing):
+        print(line)
+    if not disagreeing:
+        print("the settings table agrees with the built-in configuration")
+        return 0
+
+    if not args.apply:
+        print(f"\nnothing was written. To clear these rows: {REMEDY}")
+        return 1
+
+    wanted = args.keys or sorted(disagreeing)
+    result = clear_rows(table, wanted, defaults=config)
+    print(f"cleared {result.rows} settings row(s) and {result.cached} "
+          f"cached key(s)")
+    for complaint in result.complaints:
+        print(f"  ! {complaint}")
+    remaining = {k: v for k, v in disagreeing.items() if k not in set(wanted)}
+    return 1 if remaining or result.complaints else 0
+
+
+if __name__ == "__main__":                          # pragma: no cover
+    raise SystemExit(main())

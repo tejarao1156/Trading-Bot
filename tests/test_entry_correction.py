@@ -79,8 +79,22 @@ def config():
 
 @pytest.fixture
 def cap(config):
-    return min(config["capital"] * config["max_position_fraction"],
-               config.get("max_cost_per_contract", 1e9))
+    """$800: the cap the measurement in this module's docstring was taken under.
+
+    It used to be derived from `config`, and that is the wrong source for a
+    regression against a particular book. When the account became $1,000 the
+    derived cap fell to $250, the affordable set on the captured fixture no
+    longer contained a single contract the freshness correction had touched,
+    and two tests failed with "no candidate was corrected, so the comparison
+    proves nothing" -- which was true, and had nothing to do with the defect
+    they are named for.
+
+    The tests that are about the cap *as a rule* -- that a correction may not
+    relax it, and must bite when a price moves past it -- pass their own
+    figures and do not read this.
+    """
+    del config
+    return 800.0
 
 
 def _repriced(*, bid=3.40, ask=3.60, theo=3.50, buffer=1.00):

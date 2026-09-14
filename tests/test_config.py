@@ -15,12 +15,14 @@ from tbot.config import DEFAULTS, ConfigError, load_config
 
 def test_defaults_load_without_env():
     cfg = load_config(env={})
-    assert cfg["capital"] == 5000.0
+    assert cfg["capital"] == 1000.0
     assert cfg["max_position_fraction"] == 0.25
     assert cfg["symbol"] == "TSLA"
 
 
 def test_env_overrides_by_type():
+    """The value differs from the default on purpose, so a coercion that did
+    nothing could not pass by accident."""
     cfg = load_config(env={"TBOT_CAPITAL": "5000", "TBOT_SYMBOL": "AAPL"})
     assert cfg["capital"] == 5000.0
     assert isinstance(cfg["capital"], float)
@@ -71,32 +73,88 @@ def test_trading_rules_present_and_sane():
     assert 0 < cfg["max_spread_fraction"] <= 0.05
     assert cfg["min_open_interest"] >= 200
     assert cfg["target_friction_multiple"] >= 10
-    assert 0 < cfg["daily_friction_budget_fraction"] <= 0.03
+    assert 0 < cfg["daily_friction_budget_fraction"] <= 0.05
 
 
 def test_thresholds_permit_the_intended_trade_profile():
-    """Measured against the live chain.
+    """The friction budget must buy a day's trading without licensing churn.
 
-    The budget must cover at least one 15-30 wide debit spread, whose cheapest
-    observed round-trip friction was $40, or the rule preferring wide spreads is
-    unreachable. It must still be small enough to prevent churn.
+    The floor used to be "one 15-30 wide debit spread, cheapest observed
+    round-trip friction $40". That requirement is gone at $1,000, and saying so
+    matters more than the number: R1 refuses every spread below the $2,000 Reg
+    T margin floor, so a budget sized to afford one would be sized for an
+    instrument this account cannot hold. The book here is single legs.
+
+    What replaces it is measured. This bot's own fills, 2026-09-08 to 09-11,
+    cost $6.50 to $12.50 a round trip with a busiest session of $30.00, so a
+    budget that cannot reach $30 cannot pay for a day the bot has really had.
+    The ceiling is unchanged: above 5% of capital a day, the budget stops
+    capping churn and starts funding it.
     """
     cfg = load_config(env={})
     budget = cfg["capital"] * cfg["daily_friction_budget_fraction"]
-    assert budget >= 40.0, "must permit at least one wide debit spread"
+    assert budget >= 30.0, (
+        "the busiest measured session cost $30.00 of friction")
     assert budget <= 0.05 * cfg["capital"], "must still prevent churn"
 
 
-def test_operator_limits_are_present():
-    """Stated by the operator: $500 a day, 30 trades; $800 per contract.
+def test_the_friction_budget_covers_the_day_the_other_limits_allow():
+    """R7 must not become the limit that silently prevents the rest.
 
-    The per-contract cap was $150 and the operator raised it to $400. The change
-    had been decided and never applied, which is why this test now pins it.
+    The most a compliant day can cost is exact, not estimated. R3 refuses any
+    contract whose bid-ask exceeds `max_spread_fraction` of mid, R16 caps the
+    premium deployed in a day at `daily_trading_budget`, and one round trip
+    costs one full spread -- so whatever the mix of contracts, the day cannot
+    cost more than ``daily_trading_budget * max_spread_fraction``.
+
+    At $1,000 the old 2.5% budget was $25 and that product is $25. Equal is not
+    safe: R7 then fires on the last trade of precisely the day the other limits
+    allow, and it fires silently, looking like discipline while being
+    prevention. That is the same self-contradicting pair as the $500 daily
+    budget against the $800 per-contract cap, which cost this repository 14 of
+    27 candidates on the live chain and now has a guard of its own above.
     """
     cfg = load_config(env={})
-    assert cfg["daily_trading_budget"] == 1600.0
+    budget = cfg["capital"] * cfg["daily_friction_budget_fraction"]
+    ceiling = cfg["daily_trading_budget"] * cfg["max_spread_fraction"]
+    assert budget > ceiling, (
+        f"a ${budget:,.2f} friction budget cannot pay for the ${ceiling:,.2f} "
+        f"a fully compliant day is allowed to cost")
+
+
+def test_the_defaults_describe_the_account_that_actually_exists():
+    """$1,000, and every limit sized from it rather than from $5,000.
+
+    The audit that prompted this found the defaults still describing the
+    $5,000 virtual training account: a $250 position limit against an $800
+    per-contract cap, a $500-a-day intent against a $1,600 budget. Each number
+    is argued where it is declared; this pins the set of them together, because
+    the failure was never one wrong number, it was five that no longer agreed.
+    """
+    cfg = load_config(env={})
+    assert cfg["capital"] == 1000.0
+    assert cfg["max_concurrent_positions"] == 2
+    assert cfg["max_cost_per_contract"] == 250.0
+    assert cfg["daily_trading_budget"] == 500.0
+    assert cfg["kill_switch_daily_loss_fraction"] == 0.25
+    # Two positions at the cap, inside the 60% portfolio ceiling. A third would
+    # ask for $750 against $600 and R15 would refuse it.
+    committed = cfg["max_concurrent_positions"] * cfg["max_cost_per_contract"]
+    assert committed <= cfg["capital"] * cfg["max_total_exposure_fraction"]
+
+
+def test_operator_limits_are_present():
+    """$500 of capital deployed a day, at most 30 trades, $250 per contract.
+
+    The per-contract cap has moved four times -- $150, $400, $800, and now $250
+    for the $1,000 account -- and twice the decision was made and never applied.
+    That is why this pins the numbers rather than trusting the comment beside
+    them. $250 is the 25% position cap exactly, and $500 is two contracts at it.
+    """
+    cfg = load_config(env={})
+    assert cfg["daily_trading_budget"] == 500.0
     assert cfg["max_trades_per_day"] == 30
-    assert cfg["max_cost_per_contract"] == 800.0
+    assert cfg["max_cost_per_contract"] == 250.0
 
 
 def test_the_delta_band_reaches_what_the_contract_cap_allows():
@@ -116,6 +174,12 @@ def test_the_delta_band_reaches_what_the_contract_cap_allows():
     is 0.017: the purchasable universe is still dominated by far out-of-the-money
     contracts, and a floor set where the operator would like it to be would
     simply stop the bot proposing anything.
+
+    Re-measured on the live chain 2026-09-14 at the $1,000 account's $250 cap:
+    101 contracts affordable and through the liquidity gate, 47 of them in the
+    0.08-0.65 band, and the highest |delta| purchasable is 0.356. So the floor
+    still has to be low, and the top half of the band is now unreachable -- a
+    real cost of the account size, recorded rather than hidden.
     """
     cfg = load_config(env={})
     assert cfg["single_leg_delta_min"] <= 0.12
@@ -290,12 +354,68 @@ def test_the_daily_budget_can_afford_at_least_one_contract_at_the_cap():
 
 
 def test_the_position_cap_can_also_afford_a_contract_at_the_cap():
-    """The same coupling one level up: 25% of $5,000 is $1,250, so an $800
-    contract fits. A cap above the per-position limit would be unreachable for
-    the same reason and just as quietly."""
+    """The same coupling one level up: 25% of $1,000 is $250, which is the
+    per-contract cap exactly. A cap above the per-position limit would be
+    unreachable for the same reason and just as quietly."""
     cfg = load_config(env={})
     per_position = cfg["capital"] * cfg["max_position_fraction"]
     assert per_position >= cfg["max_cost_per_contract"]
+
+
+def test_a_changed_default_is_not_silently_overridden_by_a_stale_settings_row():
+    """Changing a default here changed nothing on the live service.
+
+    ``app.py`` merges the ``bot_config`` overlay over this configuration, and
+    ``ConfigTable.seed`` writes rows ``ON CONFLICT DO NOTHING`` so an
+    operator's edit survives a redeploy. Together that means a row seeded from
+    an old default is never revisited: the default moves, the table does not,
+    and the bot keeps the old number without a word anywhere.
+
+    Measured on the operator's own service, 2026-09-14, reading
+    ``~/.trading-bot/config_cache.json`` -- which ``ConfigTable`` writes only
+    after a successful Postgres read, so it is a copy of what ``bot_config``
+    held while the bot traded. ``llm_timeout_s`` was 25 there against a default
+    of 10, lowered on 2026-09-08 because two free models answered in 60s and
+    167s inside a 60-second loop. The live bot had been running the old timeout
+    for six days.
+
+    The fix is not to make the table lose -- an editable settings table is
+    supposed to win, that is what it is for -- but to make it impossible for it
+    to win in silence, and to give the operator one command that clears the
+    row. This asserts both halves.
+    """
+    from tbot.storage import config_sync
+
+    cfg = load_config(env={})
+    stale = {"capital": 5000.0, "max_cost_per_contract": 800.0,
+             "llm_timeout_s": 25}
+
+    drifted = config_sync.drift(cfg, stale)
+    assert set(drifted) == set(stale), "every disagreement must be reported"
+
+    reported = " ".join(config_sync.describe(drifted))
+    assert "5000.0" in reported and "1000.0" in reported
+    assert config_sync.REMEDY in reported, "a warning must name its remedy"
+
+    # And the merge that app.py performs still lets the row win, loudly.
+    merged = config_sync.apply_overlay(cfg, stale, env={})
+    assert merged["capital"] == 5000.0
+
+
+def test_an_explicit_env_override_is_not_outranked_by_a_settings_row():
+    """`TBOT_CAPITAL` in this host's launchd plist is about this host.
+
+    A row in a table shared between machines cannot know that, and the merge
+    put it on top anyway -- so the one lever the operator has on a running
+    service was answered with silence. The row is dropped and named instead.
+    """
+    from tbot.storage import config_sync
+
+    env = {"TBOT_CAPITAL": "1000"}
+    merged = config_sync.apply_overlay(
+        load_config(env=env), {"capital": 5000.0}, env=env)
+
+    assert merged["capital"] == 1000.0
 
 
 def test_the_dashboard_binds_loopback_unless_told_otherwise():

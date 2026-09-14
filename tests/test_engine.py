@@ -68,6 +68,23 @@ def make_engine(ladder, snapshot, *, propose=None, dry_run=True, **kw):
     return Engine(**defaults)
 
 
+def the_live_september_configuration() -> dict:
+    """The settings the 2026-09-08 session these regressions describe really ran.
+
+    They reproduce a live book of $345-$615 contracts against a $1,600 daily
+    budget on a $5,000 account. Read from `load_config`, those numbers moved
+    when the account became $1,000, and the regressions stopped reproducing
+    anything: every proposal was refused by the $250 per-contract cap long
+    before it reached the budget accounting the tests exist to check, and they
+    failed for a reason that had nothing to do with the defect they name.
+
+    A regression against a particular day belongs with that day's settings.
+    """
+    return {**load_config(env={}), "capital": 5000.0,
+            "max_cost_per_contract": 800.0, "daily_trading_budget": 1600.0,
+            "max_concurrent_positions": 3}
+
+
 # ------------------------------------------------------------------ sessions
 def test_a_closed_market_does_not_trade_but_still_ingests(ladder, snapshot):
     seen = []
@@ -654,6 +671,7 @@ def test_the_daily_budget_counts_todays_spend_not_open_exposure(ladder, snapshot
     pf = Portfolio(starting_cash=5000.0)
     eng = make_engine(
         ladder, snapshot, dry_run=False, portfolio=pf,
+        config=the_live_september_configuration(),
         propose=lambda snap, clusters, result: [
             _priced(f"TSLA260918C0038{i:04d}", bid=4.30, ask=4.40)
             for i in range(3)
@@ -684,6 +702,7 @@ def test_a_closed_position_does_not_give_back_the_days_budget(ladder, snapshot):
     """
     pf = Portfolio(starting_cash=5000.0)
     eng = make_engine(ladder, snapshot, dry_run=False, portfolio=pf,
+                      config=the_live_september_configuration(),
                       propose=lambda snap, clusters, result: [
                           _priced("TSLA260918C00380000", bid=4.30, ask=4.40)])
     eng.tick(OPEN)
@@ -749,6 +768,7 @@ def test_a_second_entry_in_the_same_contract_counts_as_a_second_trade(
         return [_priced("TSLA260918C00380000", bid=bid, ask=ask)]
 
     eng = make_engine(ladder, snapshot, dry_run=False, portfolio=pf,
+                      config=the_live_september_configuration(),
                       propose=same_contract)
     eng.tick(OPEN)
     assert eng.trades_today(OPEN) == 1

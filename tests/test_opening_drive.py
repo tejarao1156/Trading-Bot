@@ -398,6 +398,25 @@ def _quote(strike: float, right: str, expiry: dt.date, *, bid: float, ask: float
     )
 
 
+def _at(fraction: float, config: dict, *, spread: float = 0.01) -> dict:
+    """A bid and ask priced a fraction of the way to the lab's own budget.
+
+    These quotes used to carry literal prices -- $1.00, $2.00, $3.06 a
+    contract -- chosen when the lab could spend $400 on one. At the $1,000
+    account `lab_budget` is $125 and every one of them was over it, so five
+    tests failed outright and three more kept passing for the wrong reason:
+    each asserts that nothing is selected, and nothing was, on price rather
+    than on the expiry, spread or delta the test is named for.
+
+    Priced off the budget, the book stays affordable at any account size and
+    every test goes on measuring its own rule. ``spread`` is the half-width as
+    a fraction of mid, so the default sits well inside the 5% liquidity gate.
+    """
+    mid = lab_budget(config) * fraction / 100.0
+    return {"bid": round(mid * (1.0 - spread), 2),
+            "ask": round(mid * (1.0 + spread), 2)}
+
+
 def _snapshot(quotes: list[OptionQuote], *, spot: float = 400.0) -> ChainSnapshot:
     ts = _et(DAY, 9, 46)
     return ChainSnapshot(source="cboe_delayed", snapshot_ts=ts, ingest_ts=ts,
@@ -416,9 +435,9 @@ def test_it_never_selects_a_contract_expiring_today(config):
     contract that can never pass -- and TSLA lists an expiry every session, so
     "nearest expiry" would be 0DTE most days and the strategy would never trade
     at all."""
-    today = _quote(402.0, "C", DAY, bid=1.00, ask=1.02, delta=0.45)
+    today = _quote(402.0, "C", DAY, delta=0.45, **_at(0.6, config))
     tomorrow = _quote(402.0, "C", DAY + dt.timedelta(days=1),
-                      bid=1.50, ask=1.53, delta=0.45)
+                      delta=0.45, **_at(0.8, config))
     chosen = select_contract(_snapshot([today, tomorrow]), _reading(),
                              asof=DAY, config=config)
     assert chosen is not None
@@ -427,8 +446,10 @@ def test_it_never_selects_a_contract_expiring_today(config):
 
 
 def test_it_takes_the_nearest_tradeable_expiry(config):
-    near = _quote(402.0, "C", DAY + dt.timedelta(days=2), bid=2.00, ask=2.04, delta=0.45)
-    far = _quote(402.0, "C", DAY + dt.timedelta(days=9), bid=3.00, ask=3.06, delta=0.45)
+    near = _quote(402.0, "C", DAY + dt.timedelta(days=2), delta=0.45,
+                  **_at(0.6, config))
+    far = _quote(402.0, "C", DAY + dt.timedelta(days=9), delta=0.45,
+                 **_at(0.9, config))
     chosen = select_contract(_snapshot([near, far]), _reading(),
                              asof=DAY, config=config)
     assert chosen is not None and chosen.expiry == near.expiry
@@ -436,14 +457,16 @@ def test_it_takes_the_nearest_tradeable_expiry(config):
 
 def test_it_will_not_reach_past_the_dte_cap(config):
     beyond = _quote(402.0, "C", DAY + dt.timedelta(days=config["max_dte"] + 5),
-                    bid=3.00, ask=3.06, delta=0.45)
+                    delta=0.45, **_at(0.7, config))
     assert select_contract(_snapshot([beyond]), _reading(),
                            asof=DAY, config=config) is None
 
 
 def test_a_downward_drive_buys_a_put(config):
-    call = _quote(402.0, "C", DAY + dt.timedelta(days=2), bid=2.00, ask=2.04, delta=0.45)
-    put = _quote(398.0, "P", DAY + dt.timedelta(days=2), bid=2.00, ask=2.04, delta=-0.45)
+    call = _quote(402.0, "C", DAY + dt.timedelta(days=2), delta=0.45,
+                  **_at(0.7, config))
+    put = _quote(398.0, "P", DAY + dt.timedelta(days=2), delta=-0.45,
+                 **_at(0.7, config))
     chosen = select_contract(_snapshot([call, put]), _reading("down"),
                              asof=DAY, config=config)
     assert chosen is not None and chosen.right == "P"
@@ -458,9 +481,8 @@ def test_affordability_is_applied_before_the_choice_not_after(config):
     """
     expiry = DAY + dt.timedelta(days=2)
     budget = lab_budget(config)
-    rich = _quote(400.0, "C", expiry, bid=budget / 100.0 + 1.0,
-                  ask=budget / 100.0 + 1.05, delta=0.60)
-    cheap = _quote(410.0, "C", expiry, bid=1.50, ask=1.53, delta=0.30)
+    rich = _quote(400.0, "C", expiry, delta=0.60, **_at(1.2, config))
+    cheap = _quote(410.0, "C", expiry, delta=0.30, **_at(0.6, config))
     chosen = select_contract(_snapshot([rich, cheap]), _reading(),
                              asof=DAY, config=config)
     assert chosen is not None and chosen.occ_symbol == cheap.occ_symbol
@@ -471,8 +493,8 @@ def test_the_highest_delta_the_lab_can_afford_is_chosen(config):
     """A delta-0.11 contract needs TSLA to move $4.61 to gain $50, which is not
     available inside a two-hour hold."""
     expiry = DAY + dt.timedelta(days=2)
-    low = _quote(430.0, "C", expiry, bid=0.60, ask=0.62, delta=0.12)
-    high = _quote(404.0, "C", expiry, bid=2.00, ask=2.04, delta=0.48)
+    low = _quote(430.0, "C", expiry, delta=0.12, **_at(0.5, config))
+    high = _quote(404.0, "C", expiry, delta=0.48, **_at(0.9, config))
     chosen = select_contract(_snapshot([low, high]), _reading(),
                              asof=DAY, config=config)
     assert chosen is not None and chosen.occ_symbol == high.occ_symbol
@@ -481,10 +503,12 @@ def test_the_highest_delta_the_lab_can_afford_is_chosen(config):
 def test_the_liquidity_gate_is_r3s_own_predicate(config):
     """The proposer and R3 must not be able to disagree again."""
     expiry = DAY + dt.timedelta(days=2)
-    wide = _quote(404.0, "C", expiry, bid=1.00, ask=1.40, delta=0.48)   # 33% spread
+    wide = _quote(404.0, "C", expiry, delta=0.48,
+                  **_at(0.7, config, spread=0.15))   # 30% of mid
     assert select_contract(_snapshot([wide]), _reading(),
                            asof=DAY, config=config) is None
-    thin = _quote(404.0, "C", expiry, bid=2.00, ask=2.04, delta=0.48, oi=10.0)
+    thin = _quote(404.0, "C", expiry, delta=0.48, oi=10.0,
+                  **_at(0.7, config))
     assert select_contract(_snapshot([thin]), _reading(),
                            asof=DAY, config=config) is None
 
@@ -492,7 +516,7 @@ def test_the_liquidity_gate_is_r3s_own_predicate(config):
 def test_the_delta_band_is_applied(config):
     """R4 rejects anything outside it, so selecting it wastes the candidate."""
     expiry = DAY + dt.timedelta(days=2)
-    deep = _quote(340.0, "C", expiry, bid=2.00, ask=2.04, delta=0.95)
+    deep = _quote(340.0, "C", expiry, delta=0.95, **_at(0.7, config))
     assert select_contract(_snapshot([deep]), _reading(),
                            asof=DAY, config=config) is None
 
