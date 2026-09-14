@@ -940,3 +940,62 @@ def test_an_order_recorded_after_a_halt_still_updates_the_book(tmp_path):
     assert applied == 1
     assert not pf.open_positions
     assert halt.is_halted(), "booking an exit does not lift the halt"
+
+
+# --------------------------------------------- rank only what you can buy
+def test_the_proposer_ranked_contracts_r2_would_then_reject():
+    """A drawn-down float ranks against money it no longer has.
+
+    "Rank only what you can buy" was written after ranking-then-filtering left
+    the engine proposing nothing for a full session. The cap that enforced it
+    read `config["capital"]` -- the float as declared. R2 sizes off live float
+    equity. On a $500 float down to $434.92 the proposer offered $250 and R2
+    allowed $217.46, and the gap widens with every loss.
+    """
+    from tbot.app import affordable_cap
+    from tbot.config import load_config
+
+    cfg = load_config(env={})
+    cfg["capital"] = 500.0
+    cfg["max_position_fraction"] = 0.50
+    cfg["max_cost_per_contract"] = 250.0
+
+    pf = Portfolio(starting_cash=500.0, float_amount=500.0)
+    assert affordable_cap(cfg, pf) == 250.0, "a whole float buys the full cap"
+
+    # Now lose $65.08, exactly what the live book had lost.
+    pf.cash = 434.92
+    drawn = affordable_cap(cfg, pf)
+    assert drawn == pytest.approx(217.46), \
+        "a drawn-down float must rank against what it has"
+    assert drawn < cfg["max_cost_per_contract"], \
+        "and that is below the configured cap, which is the whole point"
+
+
+def test_a_swept_profit_does_not_raise_the_proposers_cap():
+    """The reserve must not buy anything, including a bigger candidate."""
+    from tbot.app import affordable_cap
+    from tbot.config import load_config
+
+    cfg = load_config(env={})
+    cfg.update(capital=500.0, max_position_fraction=0.50,
+               max_cost_per_contract=250.0)
+
+    pf = Portfolio(starting_cash=500.0, float_amount=500.0)
+    pf.cash = 900.0          # a big win, not yet swept
+    pf._sweep()
+
+    assert pf.reserve == pytest.approx(400.0)
+    assert affordable_cap(cfg, pf) == 250.0, \
+        "the cap follows the float, never the reserve"
+
+
+def test_no_book_yet_falls_back_to_the_declared_float():
+    """The first cycle of a fresh process has no portfolio to ask."""
+    from tbot.app import affordable_cap
+    from tbot.config import load_config
+
+    cfg = load_config(env={})
+    cfg.update(capital=500.0, max_position_fraction=0.50,
+               max_cost_per_contract=250.0)
+    assert affordable_cap(cfg, None) == 250.0
