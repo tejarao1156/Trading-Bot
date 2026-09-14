@@ -19,6 +19,7 @@ import os
 import signal
 import threading
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -26,6 +27,7 @@ from urllib.parse import urlsplit
 from tbot.agents.panel import AgentPanel
 from tbot.broker.base import Broker
 from tbot.broker.simulator import SimulatedBroker
+from tbot.broker.webull import WebullBroker, webull_armed, webull_credentials
 from tbot.compute.conviction import (
     CHART_CAP_WHEN_LIVE,
     effective_chart_cap,
@@ -99,6 +101,64 @@ from tbot.web.api import DashboardState, VenueStatus
 __all__ = ["Application", "build", "main"]
 
 log = logging.getLogger("tbot")
+
+_WEBULL_ARMED_AT_START: bool = webull_armed(os.environ)
+"""Was the live venue asked for by the *host*, before anything read a file?
+
+Read at import, which is before ``build`` calls ``load_dotenv()`` and therefore
+before ``.env`` has been merged into ``os.environ``. That ordering is the entire
+safety property, and it is not theoretical: the operator's ``.env`` on this
+machine contains ``TBOT_ALLOW_WEBULL=1``, so a switch read after the merge would
+have pointed the bot at a real venue on the next unattended restart, with nobody
+having decided anything.
+
+Credentials are meant to come from ``.env`` -- that is how they reach a launchd
+process, and ``webull_credentials`` still reads the merged environment for them.
+The switch that points those credentials at a market is a host decision:
+``launchctl setenv TBOT_ALLOW_WEBULL 1``, an ``EnvironmentVariables`` entry in
+the plist, or an ``export`` in the shell that starts the bot.
+
+A module-level constant rather than a call inside ``build`` because ``build`` is
+called many times in one test session, and after the first call ``.env`` is
+already in ``os.environ``; a later read would see what an earlier build wrote.
+"""
+
+
+def _live_broker(env: Mapping[str, str], *, armed: bool) -> Broker | None:
+    """The Webull adapter, or ``None`` -- and a line saying which, and why.
+
+    ``None`` is the answer unless the host asked for the venue *and* every
+    credential is present. Both halves are required and neither is inferred.
+
+    Nothing here is silent. A half-configured venue that quietly falls back to
+    the simulator is the same failure as a dashboard that looks fine while the
+    feed is dead: the operator believes one thing is happening and another is.
+    """
+    if not armed:
+        if webull_armed(env):
+            log.warning(
+                "TBOT_ALLOW_WEBULL is set in .env but not in this process's own "
+                "environment, so the Webull adapter stays OFF and the simulator "
+                "trades. Arming a real venue is a host decision, not a file's: "
+                "`launchctl setenv TBOT_ALLOW_WEBULL 1`, an EnvironmentVariables "
+                "entry in the launchd plist, or an export in the shell that "
+                "starts the bot.")
+        return None
+    creds = webull_credentials(env)
+    if creds is None:
+        log.error("TBOT_ALLOW_WEBULL is set, but WEBULL_APP_KEY, "
+                  "WEBULL_APP_SECRET and WEBULL_ACCOUNT_ID are not all present. "
+                  "The simulator trades; nothing reaches a venue.")
+        return None
+    try:
+        broker = WebullBroker(**creds)
+    except Exception as exc:
+        log.error("the Webull adapter could not be constructed (%s: %s); the "
+                  "simulator trades", type(exc).__name__, exc)
+        return None
+    log.warning("LIVE VENUE ARMED: orders go to Webull at %s, account "
+                "<redacted>. The simulator is not in the path.", creds["endpoint"])
+    return broker
 
 
 @dataclass
@@ -2159,10 +2219,15 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
         _note_opening_drive(drive_log, order)
         record_order(conn, order, underlying=config["symbol"])
 
+    # Explicit `or` chain, and the order is the policy: an injected broker wins
+    # (that is how the tests and the lab supply their own), then the live venue
+    # if and only if the host armed it, and the simulator otherwise. The
+    # simulator is the default that needs no decision; Webull needs one.
     engine = Engine(
         ladder=CapabilityLadder(registry),
         portfolio=rebuild_portfolio(conn, float(config["capital"])),
-        broker=broker or SimulatedBroker(
+        broker=broker or _live_broker(
+            os.environ, armed=_WEBULL_ARMED_AT_START) or SimulatedBroker(
             # The decision may act on a corrected mark, so the fill is priced
             # against the same view -- the worse of the two, never the better.
             # Without this the error is one-sided: an exit triggers exactly when

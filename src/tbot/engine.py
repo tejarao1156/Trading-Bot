@@ -320,7 +320,7 @@ class Engine:
         # backwards.
         if level.may_close:
             try:
-                result.exits = self._run_exits(now, marks, snapshot)
+                result.exits = self._run_exits(now, marks, snapshot, started)
             except Exception as exc:
                 result.errors.append(f"exits: {type(exc).__name__}: {exc}")
 
@@ -390,6 +390,7 @@ class Engine:
                 continue
             key = self._idempotency_key(intent, now)
             try:
+                self._offer_budget(started)
                 order = self.broker.submit(intent, key)
                 # Before the book is touched, so what is recorded is what the
                 # venue is left holding rather than what it briefly held.
@@ -439,8 +440,29 @@ class Engine:
                     elapsed, len(dropped))
 
     # ------------------------------------------------------------------ exits
+    def _offer_budget(self, started: float | None) -> None:
+        """Tell the broker how much of this cycle is left, before it is spent.
+
+        A no-op for the simulator, which does no I/O. It matters for a venue on
+        the other side of a socket: a submit late in a crowded cycle has less
+        time than one early in an empty cycle, and only the engine knows the
+        difference. Guarded because a broker that fails to *take* a budget must
+        not be able to stop the order that was about to be gated.
+
+        ``started`` is ``None`` when the exit path is driven directly by a test
+        rather than by :meth:`tick`; the broker then keeps its own ceiling.
+        """
+        if started is None:
+            return
+        try:
+            self.broker.set_cycle_budget(self.deadline_s - (time.monotonic() - started))
+        except Exception:
+            log.exception("broker refused a cycle budget; the submit goes ahead "
+                          "on whatever ceiling it has of its own")
+
     def _run_exits(self, now: dt.datetime, marks: dict[str, float],
-                   snapshot: ChainSnapshot | None) -> list[str]:
+                   snapshot: ChainSnapshot | None,
+                   started: float | None = None) -> list[str]:
         """Close what should be closed. Never gated by the entry rules.
 
         Before this existed the engine only ever bought. Every position was held
@@ -530,6 +552,7 @@ class Engine:
                     continue
                 key = self._idempotency_key(intent, now, kind="exit")
                 try:
+                    self._offer_budget(started)
                     order = self.broker.submit(intent, key)
                     order = self._cancel_remainder(order)
                     self._attempt_settled(key, order)

@@ -75,6 +75,29 @@ def _agent_layer_off_unless_a_test_asks(monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", "")
 
 
+@pytest.fixture(autouse=True)
+def _the_suite_never_reaches_a_real_venue(monkeypatch):
+    """No test arms the Webull adapter, whatever this machine's ``.env`` says.
+
+    The same shape as the OpenRouter fixture above and written for the same
+    measured reason: ``build`` calls ``load_dotenv``, and the operator's ``.env``
+    on this machine contains ``TBOT_ALLOW_WEBULL=1`` together with live App Key,
+    App Secret and account id. Present-but-empty is the switch that stays off; a
+    delete would be refilled from the file.
+
+    ``app._WEBULL_ARMED_AT_START`` is what ``build`` actually reads, and it was
+    computed at import from whatever the environment held when pytest started.
+    It is forced False here so that a suite run on the operator's own machine
+    cannot construct a client against a real venue, make network calls inside
+    ``build``, or place anything. Tests that are *about* the arming gate set it
+    deliberately, through this same attribute.
+    """
+    monkeypatch.setenv("TBOT_ALLOW_WEBULL", "")
+    import tbot.app
+
+    monkeypatch.setattr(tbot.app, "_WEBULL_ARMED_AT_START", False, raising=False)
+
+
 @pytest.fixture(scope="session")
 def chain_bytes() -> bytes:
     return gzip.open(CHAIN_GZ, "rb").read()

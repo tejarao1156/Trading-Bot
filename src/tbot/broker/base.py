@@ -152,6 +152,25 @@ class Broker(ABC):
     executions under the paper venue.
     """
 
+    def set_cycle_budget(self, seconds: float) -> None:
+        """How much of this cycle is left for the next ``submit``.
+
+        Ignored by default, which is exactly right for a broker that does no
+        I/O: the simulator answers in microseconds and has nothing to budget.
+
+        It exists because a *remote* venue does. One submit against Webull is a
+        place, some polls and a cancel, and at that SDK's own default timeouts
+        that is about forty seconds -- against a 30-second engine deadline, a
+        60-second cadence and a watchdog that declares a stall at 300. A constant
+        ceiling inside the adapter would be the same mistake as a single account
+        snapshot per tick: the quantity being budgeted moves *within* the tick,
+        as each candidate is priced, gated and sent. So the engine tells the
+        broker what is actually left, immediately before every submission, and
+        an adapter that cannot finish inside it refuses before placing anything
+        rather than running the cycle over.
+        """
+        return None
+
     @abstractmethod
     def submit(self, intent: OrderIntent, idempotency_key: str) -> PlacedOrder:
         """Place an order. Must be idempotent on ``idempotency_key``."""
