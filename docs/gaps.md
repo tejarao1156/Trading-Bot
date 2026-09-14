@@ -1,8 +1,9 @@
 # Open gaps
 
-Everything known to be missing or wrong, with the measurement behind it. Written
-2026-09-14, before the Webull cutover. Nothing here is forgotten; each item is
-deferred with a reason.
+Everything known to be missing or wrong, with the measurement behind it.
+Written 2026-09-14 before the $1,000 cutover, **revised 05:55 the same morning**
+once eight features had merged. Nothing here is forgotten; each item is deferred
+with a reason, and a closed item says what closed it rather than vanishing.
 
 A gap is listed here whether or not anyone intends to fix it. An item that cannot
 be fixed at any price is still recorded, so it is not chased again.
@@ -47,16 +48,21 @@ The simulator is the only counterparty and it always agrees with us.
 `reconcile()` — whose entire purpose is to ask the venue what exists — asks the
 same Python process that placed the order.
 
-**Being addressed** by the Webull adapter.
+**Closed.** `WebullBroker` is merged, and its preview gate passed against the
+sandbox at 05:15 — `HTTP 200`, estimated cost $100, open orders unchanged
+afterwards. It ships **disarmed**: the arming switch is read from the process
+environment *before* `load_dotenv()` runs, so a `.env` line cannot point the bot
+at a market. See §7.
 
 ### 1.4 Only one clearly-permitted real-time spot
 Corroboration for the freshness correction comes from `api.nasdaq.com`, which
 publishes a blanket `User-agent: * / Disallow: /`. Drop it on principle and the
 correction refuses entirely as uncorroborated.
 
-**Being addressed** by Pyth (`Equity.US.TSLA/USD`, median age **0.49s**, ten
-distinct ticks in ten polls, ±$0.065–0.115 confidence, `fixed_rate@50ms`).
-`hermes.pyth.network` serves no robots.txt and access is by an issued key.
+**Closed.** Pyth is merged and live: `Equity.US.TSLA/USD`, median age **0.49s**,
+ten distinct ticks in ten polls, ±$0.065–0.115 confidence. The band is used, not
+discarded — a reading wider than `MAX_PYTH_CONF` does not vote. Polled at most
+every 120s (~195 calls a session) to stay inside the operator's bandwidth.
 
 ---
 
@@ -69,9 +75,12 @@ vendor's spot — by whatever spot is passed in. Two different spots inside one
 number.
 
 Measured at a $5.30 gap: per-strike error **−32% to +61%**, and the gamma peak
-moves from strike 365 to strike 360, so the walls and the flip land on the wrong
-strike. `gamma_profile` (`gex.py:135`) already recomputes correctly with
-`bs_gamma`; `compute_gex` simply does not use it.
+moved from strike 365 to strike 360.
+
+**Closed.** Gamma is recomputed at the live spot and a fitted surface fills the
+strikes with no vendor IV. Coverage **66.1% → 70.7%** live, `basis: recomputed`,
+and the dealer-positioning assumption is published in the payload rather than
+implied.
 
 ### 2.2 Ingest over budget
 Friday: **157 breaches**, worst **73.4s** against a 15s budget. This is what
@@ -91,10 +100,10 @@ A component that is built, tested and never called is not a feature.
 
 | Component | State |
 |---|---|
-| `refresh_rates` | merged, **0 callers** in `app.py`; rates refresh lazily from whichever pricing call touches the curve first |
+| ~~`refresh_rates`~~ | **fixed** — called once a cycle in `run_once`. The module had been warning about this on every cycle of every session, into a log nobody read |
 | `CycleView.publish_cycle()` | reader landed (12 refs in `api.py`), writer side still four raw rebinds at `app.py:281-284`, so every request takes the `_capture_view` fallback |
 | `Portfolio.replay()` | pure, tested, **no caller**; startup uses `rebuild_portfolio` instead |
-| Staleness gate | written, `.claude/worktrees/wf_791da024-306-1`, ships switched off |
+| Staleness gate | written, `.claude/worktrees/wf_791da024-306-1`, ships switched off. Partly superseded by F7's move ceiling |
 | Degraded mode | written, `.claude/worktrees/wf_791da024-306-4`, four reviewer items open |
 
 ---
@@ -114,11 +123,18 @@ Read at `rules.py:353`, missing from `config.py`'s `DEFAULTS`. Since
 exists and the value silently falls back to 0.15 forever. This is the identical
 bug `max_dte` already caused once.
 
-### 4.3 The `bot_config` overlay outranks everything
+### 4.3 The `bot_config` overlay outranks everything — **FIXED, and it mattered**
 `app.py:1426-1428` applies `overlay = settings.load(config)` *after* `load_config`,
 so the `bot_config` table wins over both `DEFAULTS` and every `TBOT_*` env var.
 Any setting believed to have been changed in `config.py` may never have taken
-effect. **Audit what is actually in that table before trusting any config value.**
+effect.
+
+**This was live on 2026-09-14.** `~/.trading-bot/config_cache.json` held
+`capital 5000.0` against a $1,000 mandate, so editing `config.py` alone would
+have sized positions at **$800 a contract** with every test green. Six stale rows
+were cleared; `llm_timeout_s: 25` was kept, because it was a deliberate operator
+override from 09-08 and a blunt fix would have discarded it. `config_sync` now
+reports drift rather than letting a row win in silence.
 
 ### 4.4 The kill switch is realised-only
 It bounds realised loss, not exposure. At full exposure the day can lose
@@ -168,6 +184,67 @@ in which TSLA moved ~$0.20 net. No put has ever been bought. Learning has resolv
 5W/1L and +$667 came from buying calls in a tape that went nowhere, scored by a
 simulator that fills every order. **The downside has never been tested.** This
 cannot be bought or coded — only traded.
+
+---
+
+## 7. Found on the night of the cutover
+
+Each of these was live, and none appeared in any plan.
+
+### 7.1 A `.env` line could have armed a live venue
+`TBOT_ALLOW_WEBULL=1` sat in `.env`, and `build()` calls `load_dotenv()`, which
+writes every absent key straight into `os.environ`. A gate reading the
+environment after that point would have pointed the bot at a real market on the
+next unattended restart. The plist not setting it was irrelevant.
+
+**The rule, now enforced:** credentials may come from a file, because that is how
+they reach a launchd process. The switch that aims them at a market may not. The
+arming flag is read at import, before `.env` loads, and a difference between the
+two is logged rather than obeyed.
+
+### 7.2 The SDK logs the App Key
+Webull's client installs a DEBUG handler on stdout and writes
+`./webull_trade_sdk.log` relative to the working directory — which the plist sets
+to this repository — logging `json.dumps(vars(request))` on every HTTP error. A
+30KB file from an early probe contained the App Key and 18 request signatures.
+Silenced at source. `conf/` and `webull_*.log` are gitignored.
+
+### 7.3 One bad timestamp took two panels down
+`/api/pnl` and `/api/trades` returned 500 three times on 09-13/14 —
+`TypeError: fromisoformat` out of a handler. SQLite does not enforce column
+types. An undateable row is now reported as an orphan, never guessed at.
+
+### 7.4 The book would have opened at $1,666
+`rebuild_portfolio` replays realised profit onto the new starting cash, so last
+week's $667 would have made the 25% cap $416 and the kill switch $416. The
+$5,000-era ledger is archived beside the live one; `lessons.json`,
+`calibration.json` and `trials.json` are separate files and survived.
+
+### 7.5 The act threshold cannot be raised
+Measured from the ledger: the six real trades scored **0.5264–0.5500**, and
+`/api/blockers` reports a ceiling of **0.621** with a perfect story. A 0.75 or
+0.60 threshold makes trading arithmetically impossible, not merely unlikely.
+
+It stays at 0.44. The risk that carries — `combine_paths` returns a lone path's
+score directly, so a chart-only signal can open a position alone — is closed by
+putting the chart cap **below** the threshold at 0.35. That is the invariant
+`CHART_CAP_WHEN_LIVE = 0.60` always expressed against a 0.75 bar; it had simply
+been conflated with `learning_mode`. Measured: an RSI-99 chart-only signal scores
+0.7695 (buy) at cap 1.00 and 0.2992 (hold) at 0.35.
+
+### 7.6 Still open
+- **The Strategy Lab stops during a venue halt.** `_run_lab` is gated on
+  `may_close`, which L0 refuses, so simulated books stop when a real venue is
+  down. Defensible under "periods when the system was degraded are excluded",
+  but a simulated side-desk being stopped by a real outage is a real change.
+- **A venue that dies mid-cycle is caught on the next one.** The health reading
+  is taken once, before the tick.
+- **No Webull order has ever been placed.** Every fill-shaped path is mock-only.
+  The first live order is the measurement that closes it.
+- **`stranded` lists only positions whose recorded venue names Webull.** One
+  replayed from a pre-venue ledger reads `unknown` and shows under
+  `committed_elsewhere` rather than in the alarm. Inventing a provenance is what
+  `VENUE_UNKNOWN` exists to prevent.
 
 ---
 
