@@ -134,6 +134,26 @@ BOUNDS: dict[str, tuple[float, float]] = {
     # own; `TBOT_DRAWDOWN_HALT_FRACTION=0` on the host still does it, which is
     # this host speaking about this host.
     "drawdown_halt_fraction": (0.05, 0.95),
+    # The consecutive-losing-days halt, and both bounds are load-bearing.
+    #
+    # The fraction floors at 0.02 because below that ordinary friction trips it
+    # -- a day of round trips runs $15-46, which is 3-9% of a $500 float -- and
+    # a halt that fires on the cost of trading is a halt an operator clears
+    # daily and then stops reading. It ceilings at 0.50 because a day losing
+    # half the float has already armed the cumulative halt, so anything above
+    # that is unreachable code wearing the name of a safety rule.
+    #
+    # The day count floors at **2** because 1 would turn this into a permanent
+    # version of the daily kill switch: one bad day would stop the desk until a
+    # human cleared it, which is a different control with a different remedy and
+    # is not what the operator asked for. It ceilings at 30, past which a streak
+    # is a drawdown and the other halt has long since fired.
+    #
+    # Zero is outside both ranges, deliberately, so a shared settings table
+    # cannot disable the control. `TBOT_CONSECUTIVE_LOSS_DAYS=0` on the host
+    # still does, which is this host speaking about this host.
+    "consecutive_loss_day_fraction": (0.02, 0.50),
+    "consecutive_loss_days": (2, 30),
     # Decision quality.
     #
     # The floor was 0.50, on the reasoning that "a threshold at or below a coin

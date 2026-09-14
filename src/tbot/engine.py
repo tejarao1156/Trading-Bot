@@ -46,6 +46,13 @@ from tbot.risk.exits import (
     should_exit,
     too_late_to_open,
 )
+from tbot.risk.losing_streak import (
+    CLEAR_COMMAND as STREAK_CLEAR_COMMAND,
+)
+from tbot.risk.losing_streak import (
+    ConsecutiveLossHalt,
+    losing_streak,
+)
 from tbot.risk.order import AccountState, Leg, OrderIntent, Side
 from tbot.risk.portfolio import Portfolio, Position
 from tbot.risk.rules import RiskDecision, RuleContext, Verdict, evaluate
@@ -99,6 +106,19 @@ class CycleResult:
     so the record of the session says the desk was shut rather than merely
     saying nothing was bought.
     """
+    consecutive_loss_halt: str | None = None
+    """Why no position was opened, when the bot has bled for N days running.
+
+    Its own field beside ``drawdown_halt`` rather than folded into it, because
+    they are different conditions with different remedies and different clear
+    commands. One says "half the float is gone"; this one says "the float is
+    not yet halved and the *shape* of the last two sessions says it is going
+    to be". An operator who saw them as one line could not tell which command
+    to run, and running the wrong one lifts nothing.
+
+    Both stop entries and neither stops exits. See
+    :mod:`tbot.risk.losing_streak`.
+    """
 
     @property
     def traded(self) -> bool:
@@ -144,6 +164,8 @@ class CycleResult:
             bits.append("VENUE HALTED")
         if self.drawdown_halt:
             bits.append("DRAWDOWN HALT")
+        if self.consecutive_loss_halt:
+            bits.append("LOSING STREAK HALT")
         if self.errors:
             bits.append(f"errors {len(self.errors)}")
         if self.truncated:
@@ -214,6 +236,16 @@ class Engine:
     call path is short and stated: ``build`` constructs it, ``tick`` reads it
     after exits and before the open gate, and
     ``python -m tbot.risk.drawdown --clear`` is the only thing that lifts it.
+    """
+    consecutive_loss_halt: ConsecutiveLossHalt | None = None
+    """The consecutive-losing-days latch, or ``None`` for an engine without one.
+
+    Optional for the same reason ``drawdown_halt`` is, and wired the same way:
+    ``app.build`` constructs it pointed at the data directory, ``tick`` reads it
+    after exits and before the open gate, and
+    ``python -m tbot.risk.losing_streak --clear`` is the only thing that lifts
+    it. Nothing else constructs one, and a component that is built, tested and
+    never called is not a feature.
     """
     on_order: Callable[[PlacedOrder], None] | None = None
     """Called after every successful submit, entry and exit alike.
@@ -329,6 +361,15 @@ class Engine:
         result.drawdown_halt = self._drawdown_gate(marks)
         if result.drawdown_halt:
             result.errors.append(result.drawdown_halt)
+        # The consecutive-losing-days halt, read and armed on the same cycle and
+        # for the same reason. It reads nothing but the book's own
+        # `realised_by_day`, so it needs no marks and gives the same answer
+        # overnight, at a weekend and mid-session -- which is what makes the
+        # numbers still be on the dashboard on Sunday when an operator has time
+        # to act on them.
+        result.consecutive_loss_halt = self._consecutive_loss_gate()
+        if result.consecutive_loss_halt:
+            result.errors.append(result.consecutive_loss_halt)
         # The venue's own last self-report, read and never re-taken. The loop
         # takes exactly one liveness round trip per cycle, immediately before
         # this tick, and a second one from in here would double the request rate
@@ -421,7 +462,14 @@ class Engine:
         # halt that took the loop down would be a second outage rather than a
         # control. The reason names the remedy, because a warning that names a
         # problem and not its remedy gets read once.
-        if result.drawdown_halt:
+        #
+        # Two conditions share this gate and neither is folded into the other.
+        # The drawdown halt asks how much of the float is gone; the streak halt
+        # asks what shape the last few sessions were. Both wait for a person and
+        # each has its own command, so `result` carries them as two fields and
+        # the refusal log files them under two codes -- an operator who cannot
+        # tell which halt they have cannot tell which command lifts it.
+        if result.drawdown_halt or result.consecutive_loss_halt:
             result.elapsed_s = time.monotonic() - started
             return result
 
@@ -919,6 +967,54 @@ class Engine:
             return None
         return (f"DRAWDOWN HALT: {record.reason or state.describe()} "
                 f"(now: {state.describe()})")
+
+    def _consecutive_loss_gate(self) -> str | None:
+        """Latch the losing-streak halt if the run is there, and report it.
+
+        The same shape as :meth:`_drawdown_gate`, deliberately: a string on
+        **every** cycle the halt stands rather than only the one that armed it,
+        because a session record that showed a halt once and then went quiet
+        reads as though the desk had recovered, and no later cycle lifts this.
+
+        It takes no ``marks``. The streak is read entirely off
+        ``Portfolio.realised_by_day``, which is closed-out money and cannot
+        move on a quote -- so unlike the drawdown split there is no marked
+        figure to report beside it and no gap between the two readings to
+        explain. That is also why it gives the same answer on a Sunday.
+
+        Never raises, and a failure here does **not** open the desk. An engine
+        with no latch wired is the only case that returns no halt on an error,
+        which is the pre-existing behaviour of an engine that was never given
+        one. With a latch present, a read that fails reports as halted, because
+        :meth:`ConsecutiveLossHalt.record` treats an unreadable file as a
+        standing halt.
+        """
+        if self.consecutive_loss_halt is None:
+            return None
+        try:
+            streak = losing_streak(self.portfolio, self.config)
+            # `breached` first. `arm` refuses an unqualified streak as well, and
+            # both checks exist because the drawdown halt shipped with neither
+            # and shut a whole undrawn $500 float on its first cycle.
+            if streak.breached:
+                self.consecutive_loss_halt.arm(streak, dt.datetime.now(dt.UTC))
+            record = self.consecutive_loss_halt.record()
+        except Exception as exc:
+            log.exception("the consecutive losing days halt could not be read")
+            return (f"LOSING STREAK HALT: the streak or the halt file could "
+                    f"not be read ({type(exc).__name__}: {exc}); no position "
+                    f"is opened until it can be. {STREAK_CLEAR_COMMAND}")
+        if not record.halted:
+            return None
+        # A short "now" clause rather than the whole reading again. The armed
+        # reason already carries the days and the remedy, and this line is cut
+        # at 400 characters in the rejection table -- the drawdown gate can
+        # afford to restate its split because the marked and realised figures
+        # genuinely differ, and here there is no second reading to give. What a
+        # later cycle *can* add is that the run has grown since it armed.
+        return (f"LOSING STREAK HALT: {record.reason or streak.describe()} "
+                f"(now: {len(streak.days)} day(s), "
+                f"${streak.total_lost:,.2f} lost)")
 
     def _safe_marks(self, result: CycleResult) -> dict[str, float]:
         try:

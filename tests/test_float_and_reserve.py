@@ -890,19 +890,32 @@ def test_the_clear_command_the_message_names_is_a_command_that_exists():
     """
     import importlib
 
-    assert CLEAR_COMMAND.startswith("python -m ")
-    module = CLEAR_COMMAND.split()[2]
-    assert importlib.import_module(module).main is not None
+    from tbot.risk.losing_streak import CLEAR_COMMAND as STREAK_CLEAR
+
+    # Both approval halts, because there are now two conditions that wait for a
+    # person and each names its own command. A command that no entry point
+    # answers is worse than none in either case.
+    for command in (CLEAR_COMMAND, STREAK_CLEAR):
+        assert command.startswith("python -m ")
+        assert importlib.import_module(command.split()[2]).main is not None
 
     # And the `tbot` entry point offers the same act, delegating rather than
-    # reimplementing, so the two cannot diverge.
+    # reimplementing, so the two cannot diverge. Asserted on the modules it
+    # reaches for rather than on one literal call, because `--clear-halt` now
+    # runs both of them in a loop and a spelling match would break on a
+    # refactor that kept the property intact.
     import inspect
 
     import tbot.app as app_mod
 
     src = inspect.getsource(app_mod.main)
     assert "--clear-halt" in src
-    assert "drawdown.main" in src
+    assert "from tbot.risk import drawdown, losing_streak" in src
+    assert 'main(["--clear"])' in src
+    # No second implementation of the write. Clearing a halt happens in exactly
+    # one place per halt, and a copy here would be a path that could diverge
+    # from the one the halt message names.
+    assert "_write(" not in src and ".clear(" not in src
 
 
 def test_a_float_state_reports_a_book_it_cannot_halt_without_pretending(tmp_path):
