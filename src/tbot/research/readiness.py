@@ -234,15 +234,24 @@ def assess_readiness(
     haircut: float = SLIPPAGE_HAIRCUT,
     max_dd: float = MAX_DRAWDOWN,
     starting_capital: float = 5000.0,
+    extra_failures: list[str] | None = None,
 ) -> Readiness:
     """Judge whether a strategy has earned real money.
 
     ``trades`` are objects exposing ``net`` (after costs), ``opened`` (a date)
     and ``won``. Every condition must hold; each failure is named, because a
     verdict a person cannot check is not much better than no verdict.
+
+    ``extra_failures`` are conditions the caller knows about and this function
+    cannot see from the trades alone -- the Strategy Lab passes the one that
+    matters, which is that a book ran on a looser bar than the desk. They are
+    placed **first**, because ``summary()`` quotes ``failures[0]`` and a book
+    that only looked good because its bar was lower must say so in the line
+    anyone actually reads, not in a field nobody opens. They are otherwise
+    ordinary failures: any one of them makes the verdict NOT READY.
     """
     n = len(trades)
-    failures: list[str] = []
+    failures: list[str] = list(extra_failures or [])
     notes: list[str] = []
 
     if n < min_trades:

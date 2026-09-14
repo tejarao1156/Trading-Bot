@@ -313,6 +313,12 @@ def test_the_unread_list_only_holds_keys_that_are_really_unread():
     module are skipped: a key named in `BOUNDS`, `NEVER_SHARED` or
     `NOT_YET_READ` is being described, not read. Wiring a key up means deleting
     its line, and this fails until it is deleted.
+
+    ``research/lab_gates.py`` is skipped on the same ground. Its
+    ``NEVER_LOOSENED`` is a prohibition list -- the keys a Strategy Lab gate
+    profile may never set, the fee schedule among them -- and a key forbidden
+    by name is being described, not read. Counting it would let a key be marked
+    wired by banning it, which is backwards.
     """
     import ast
     import pathlib
@@ -323,7 +329,7 @@ def test_the_unread_list_only_holds_keys_that_are_really_unread():
     src = pathlib.Path(tbot.__file__).parent
     named: set[str] = set()
     for path in sorted(src.rglob("*.py")):
-        if path.name in {"config.py", "config_table.py"}:
+        if path.name in {"config.py", "config_table.py", "lab_gates.py"}:
             continue
         for node in ast.walk(ast.parse(path.read_text())):
             if isinstance(node, ast.Constant) and node.value in NOT_YET_READ:

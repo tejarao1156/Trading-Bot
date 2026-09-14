@@ -296,9 +296,17 @@ def _keys_named_outside_config() -> set[str]:
     the settings table at all. `supabase_url` and `parquet_dir` are listed there
     precisely so that nothing reads them. Counting those mentions as readers
     would let a key be marked wired by forbidding it, which is exactly backwards.
+
+    ``research/lab_gates.py`` is skipped on exactly that precedent. Its
+    ``NEVER_LOOSENED`` is a prohibition list -- the keys a Strategy Lab gate
+    profile may never set, the fee schedule and the fill model among them --
+    and counting a key as wired because a test asserts nothing may touch it is
+    the same backwards reading. The keys that file genuinely *reads* it reads
+    off the config dict it is handed, and every one of them is named by
+    `risk/rules.py` as well.
     """
     src = pathlib.Path(tbot.__file__).parent
-    skip = {"config.py", "config_table.py"}
+    skip = {"config.py", "config_table.py", "lab_gates.py"}
     named: set[str] = set()
     for path in sorted(src.rglob("*.py")):
         if path.name in skip:

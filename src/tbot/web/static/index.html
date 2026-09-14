@@ -419,7 +419,7 @@
     <div class="muted" style="font-size:10.5px;margin-bottom:6px" id="labnote"></div>
     <div class="scroll" style="max-height:300px">
       <table><thead><tr><th>Book</th><th>Signal</th><th>Trades</th><th>Net</th>
-        <th>Open</th><th>Equity</th><th>Verdict</th></tr></thead>
+        <th>Open</th><th>Equity</th><th>Verdict</th><th>Why</th></tr></thead>
         <tbody id="lab"></tbody></table>
     </div>
     <div class="muted" style="font-size:10px;margin-top:6px" id="labgate"></div>
@@ -1333,19 +1333,28 @@ function renderLab(d){
   const tb=$("lab"); if(!tb) return;
   const books=(d&&d.books)||null;
   if(!books||!books.length){
-    tb.innerHTML='<tr><td colspan="7" class="empty">the lab is not running</td></tr>';
+    tb.innerHTML='<tr><td colspan="8" class="empty">the lab is not running</td></tr>';
     $("t-lab").textContent=""; $("labnote").textContent=""; return;
   }
   const traded=books.filter(b=>b.trades>0).length;
+  // `d.cycles` is now the whole run, recovered from the journal's heartbeat,
+  // not this process's counter. It read "2 cycles" on a session that had run
+  // hundreds, because the supervisor restarts -- understating the work behind
+  // the zeros on the one panel whose job is to explain them.
   $("t-lab").textContent=`${books.length} books · ${traded} have traded · `
     +`${d.cycles||0} cycles`;
   // N is stated beside the result, always. The benchmark a Sharpe has to beat
   // grows with the number of configurations tried, so a leaderboard that does
   // not report its own trial count cannot be read.
+  // Twelve rows of "0 trades" is an absence, not a result, and this panel had
+  // no way to say which absence: a book that examined a thousand contracts and
+  // refused every one looked exactly like a book whose rule had no view, and
+  // both looked exactly like a lab that had stopped running.
   $("labnote").textContent=
     `Every book trades the same view under its own rules. N = ${d.n_trials||0} `
     +`configurations ever evaluated: the more that were tried, the higher the `
-    +`bar any one of them has to clear. Prices are modelled, never recorded.`;
+    +`bar any one of them has to clear. Prices are modelled, never recorded. `
+    +(d.diagnosis||"");
   tb.innerHTML=books.map(b=>{
     const net=b.net||0;
     const col=net>0?"var(--good)":net<0?"var(--bad)":"";
@@ -1356,11 +1365,19 @@ function renderLab(d){
     const verdict=b.trades>=30
       ? `<span style="color:${b.ready?"var(--good)":"var(--warn)"}">${v}</span>`
       : `<span class="muted">n=${b.trades}/30</span>`;
-    return `<tr><td>${b.book}</td><td class="muted">${sig}</td>`
+    // A book on a looser bar than the desk says so on its own row. A
+    // leaderboard line that does not carry the threshold will be read as
+    // though it cleared the desk's.
+    const bar=b.exploring
+      ? `<span class="muted" title="acts at ${b.act_threshold}; `
+        +`${b.cleared_live_bar||0} of ${b.trades} trades also cleared the live `
+        +`bar">explore ${b.act_threshold}</span>` : "";
+    return `<tr><td>${b.book}${bar?" "+bar:""}</td><td class="muted">${sig}</td>`
       +`<td>${b.trades}</td>`
       +`<td style="color:${col}">${net>=0?"+":""}$${Math.abs(net).toFixed(2)}</td>`
       +`<td>${b.open_positions}</td><td>$${(b.equity||0).toFixed(0)}</td>`
-      +`<td>${verdict}</td></tr>`;
+      +`<td>${verdict}</td>`
+      +`<td class="muted" style="font-size:10px">${esc(b.why||"")}</td></tr>`;
   }).join("");
   const ready=books.filter(b=>b.ready).length;
   $("labgate").textContent = ready>=2

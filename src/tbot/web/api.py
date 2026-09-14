@@ -47,6 +47,7 @@ from tbot.engine import CycleResult
 from tbot.market_calendar import ET, session_for
 from tbot.ops import instance_lock
 from tbot.ops.health import SourceRegistry
+from tbot.research.lab_heartbeat import sentence as lab_sentence
 from tbot.risk.drawdown import CLEAR_COMMAND, float_state
 from tbot.risk.exits import ExitRules, trading_hours_between
 from tbot.risk.losing_streak import (
@@ -897,8 +898,10 @@ def _derived_feature_rows(
         rows["strategy lab"] = (
             "LIVE", today,
             f"{books} books scored every cycle against the proposer's own "
-            f"view, {getattr(lab, 'cycles', 0)} cycles run; /api/lab serves "
-            f"the leaderboard with a readiness verdict per row")
+            f"view, {getattr(lab, 'cycles_run', getattr(lab, 'cycles', 0))} "
+            f"cycles recorded across every restart; /api/lab serves the "
+            f"leaderboard with a readiness verdict and a per-cycle heartbeat "
+            f"per row")
 
     # The venue halt. Armed only against a venue that can go away.
     status = getattr(state, "venue_status", None)
@@ -3146,15 +3149,39 @@ def create_app(state: DashboardState) -> FastAPI:
         leaderboard whose top line reads as a winner while the qualification
         sits in a field nobody opens is how a book with eleven trades gets
         quoted as a result.
+
+        And it reports the **heartbeat** beside the zeros, which is the half
+        that was missing. Twelve rows of "0 trades" is not a result, it is an
+        absence, and this panel had no way to say which absence: a book that
+        examined a thousand contracts and refused every one looked exactly like
+        a book whose rule had no view, and both looked exactly like a lab that
+        had stopped running. Each row now carries what it actually did, counted
+        per cycle -- see `research/lab_heartbeat`.
         """
         board = getattr(state, "lab", None)
         if board is None:
             return {"available": False, "note": "the strategy lab is not running"}
         marks = state.view.marks
+        try:
+            diag = board.diagnosis()
+            per_book = {b.spec.book_id: board.book_diagnosis(b.spec.book_id)
+                        for b in board.books}
+        except Exception:                      # never break the panel
+            log.debug("lab heartbeat unreadable", exc_info=True)
+            diag, per_book = {}, {}
         return {
             "available": True,
-            "cycles": board.cycles,
+            # The whole run, from the journal, not this process's counter. It
+            # read `cycles: 2` on a session that had run hundreds, because the
+            # supervisor restarts and the counter does not survive it --
+            # understating the work done on the one panel whose job is to
+            # explain an empty leaderboard.
+            "cycles": getattr(board, "cycles_run", board.cycles),
+            "cycles_this_process": board.cycles,
             "n_trials": board.n_trials,
+            "heartbeat": diag,
+            "diagnosis": lab_sentence(diag, books=len(board.books)) if diag
+            else "no heartbeat recorded yet",
             "books": [
                 {
                     "book": s.spec.book_id,
@@ -3176,11 +3203,26 @@ def create_app(state: DashboardState) -> FastAPI:
                     "equity": round(s.equity, 2),
                     "open_positions": s.open_positions,
                     "provenance": s.metrics.provenance,
+                    # Provenance is not only the price tier. A book acting at a
+                    # lower bar than the desk is different evidence at the same
+                    # confidence, so the bar travels with the row and the count
+                    # that would also have cleared the desk travels beside it.
+                    "gates": s.spec.gates,
+                    "act_threshold": s.spec.bar,
+                    "exploring": s.is_exploring,
+                    "cleared_live_bar": s.cleared_live_bar,
                     "verdict": str(s.verdict),
                     "score": s.score,
                     "ready": s.readiness.ready,
                     "readiness": s.readiness.summary(),
                     "failures": s.readiness.failures,
+                    # Why this row reads zero. Counted per cycle rather than
+                    # inferred from the absence of trades.
+                    "heartbeat": per_book.get(s.spec.book_id, {}),
+                    "why": lab_sentence(per_book[s.spec.book_id], books=1,
+                                        bar=s.spec.bar)
+                    if per_book.get(s.spec.book_id, {}).get("cycles")
+                    else "no cycle recorded for this book",
                 }
                 for s in board.leaderboard(marks=marks)
             ],

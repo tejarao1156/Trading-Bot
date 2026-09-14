@@ -90,9 +90,20 @@ from pathlib import Path
 from tbot.broker.base import Fill
 from tbot.broker.simulator import SimulatedBroker
 from tbot.compute.decision import ContractSignal, apply_volatility, rank_contracts
+from tbot.compute.gex import GammaRegime
 from tbot.compute.marketview import MarketView
 from tbot.compute.repricer import reprice
 from tbot.market_calendar import ET
+from tbot.research.lab_gates import EXPLORE, LIVE, LabGates, gates_for
+from tbot.research.lab_heartbeat import (
+    BUCKET_SECONDS,
+    BookBeat,
+    Heartbeat,
+    bucket_key,
+    cycles_recorded,
+    summarise,
+)
+from tbot.research.lab_heartbeat import sentence as hb_sentence
 from tbot.research.lab_journal import LabJournal
 from tbot.research.lab_signals import reading_for
 from tbot.research.metrics import MIN_SAMPLE, Metrics, TradeResult, compute_metrics
@@ -130,6 +141,16 @@ __all__ = [
     "StrategyLab",
     "reachability",
 ]
+
+LAB_GATES = EXPLORE.name
+"""Which gate profile every book in `BOOKS` runs on, named once.
+
+A constant rather than a literal repeated twelve times, so switching the roster
+back to the live bar is one edit and a grep finds every book it moves. It is
+still written out on each book -- see `BookSpec.gates` -- because the profile is
+part of the configuration's identity and a book that inherited it silently could
+change experiment without changing its trial key.
+"""
 
 BOOK_CAPITAL = 5_000.0
 """Capital each book is given, and it is the same for every book on purpose.
@@ -211,7 +232,35 @@ class BookSpec:
     target_fraction: float
     hypothesis: str
     capital: float = BOOK_CAPITAL
-    act_threshold: float = 0.55
+    gates: str = "live"
+    """Which entry-gate profile this book runs on, by name. See `lab_gates`.
+
+    ``"live"`` is the default so that an omitted value means "the desk's own
+    bar", and a book exploring on a looser one has to say so in its own
+    declaration. That is not decoration: ``gates`` is in `_IDENTITY`, so the
+    profile is part of the configuration's key, the registry counts a book on a
+    looser bar as the different configuration it is, and the readiness gate
+    widens every interval for it.
+
+    Nothing in a profile can reach the live desk. `lab_gates.NEVER_LOOSENED`
+    names the keys a profile may not contain -- the fill model, the fee
+    schedule, R6, the desk's own threshold and cap, and the sample floor -- and
+    a test reads that set rather than trusting this sentence.
+    """
+
+    act_threshold: float | None = None
+    """This book's own bar, or ``None`` to take the gate profile's.
+
+    ``None`` rather than a number, so that the bar and the profile cannot
+    disagree. It used to be 0.55, which was **above the live desk's own 0.44**:
+    the side desk that risks invented money against its own simulator was
+    stricter than the desk that can reach a venue. Measured on the live Cboe
+    chain of 2026-09-14 15:07 ET, no reading any lab signal can emit reached it
+    -- the strongest, 0.90, scored 0.579 after `score_contract` closes its
+    product with a 0.616 data factor, and a 0.55 bar admitted nothing at any
+    strength. See `lab_gates` for the table.
+    """
+
     signal: str = "conviction"
     """Which direction generator this book expresses, by name.
 
@@ -248,6 +297,35 @@ class BookSpec:
     """
 
     @property
+    def gate_profile(self) -> LabGates:
+        """The named profile, resolved. Raises on a name that does not exist."""
+        return gates_for(self.gates)
+
+    @property
+    def bar(self) -> float:
+        """The act threshold actually applied, from this book or its profile.
+
+        One computer of the number, read everywhere it is needed, for the reason
+        `apply_volatility`'s own docstring gives: ``rank_contracts`` and
+        ``apply_volatility`` were once called at two different thresholds and a
+        signal was scored "buy", re-weighted, and silently turned back to
+        "hold" -- by exactly the range the run existed to explore.
+        """
+        if self.act_threshold is not None:
+            return float(self.act_threshold)
+        return self.gate_profile.act_threshold
+
+    @property
+    def is_exploring(self) -> bool:
+        """Whether this book's bar is below the live desk's own.
+
+        The fact that has to travel into the verdict. A book that only looked
+        good because its bar was lower must not be readable as one that cleared
+        the desk's.
+        """
+        return self.bar < LIVE.act_threshold or self.gates != LIVE.name
+
+    @property
     def stop_fraction(self) -> float:
         """Symmetric with the target, always.
 
@@ -267,25 +345,43 @@ class BookSpec:
         )
 
     def config(self, base: dict) -> dict:
-        """The risk engine's config, with this book's economics overlaid.
+        """The risk engine's config, with this book's economics and gates overlaid.
 
-        The rules are the live ones — R2 through R18, unchanged — reading this
-        book's capital and caps. A book with its own risk rules would be testing
-        its risk rules.
+        The *rules* are the live ones — R2 through R18, unchanged — and so is
+        everything that models a fill or charges for one. What this book sets
+        are the thresholds those rules read: its capital and caps, and the entry
+        gates its profile names.
+
+        Two of those matter more than the rest and neither is about the lab's
+        strategy. ``max_concurrent_positions`` is 1 on the live desk because a
+        $500 float cannot fund a second position; inherited here it capped a
+        book at two observations a session. ``daily_friction_budget_fraction``
+        is then the rule that fires on precisely the day the first change was
+        meant to produce. `lab_gates` carries the arithmetic for both.
         """
-        return {
-            **base,
-            "capital": self.capital,
-            "max_cost_per_contract": self.max_cost_per_contract,
-            "daily_trading_budget": _budget_for(self.max_cost_per_contract),
-        }
+        return self.gate_profile.config(
+            {
+                **base,
+                "capital": self.capital,
+                "max_cost_per_contract": self.max_cost_per_contract,
+                "daily_trading_budget": _budget_for(self.max_cost_per_contract),
+            },
+            target_fraction=self.target_fraction,
+        )
 
     # The parameters that define the experiment. Anything not here -- the name,
     # the hypothesis, whatever a later release adds to describe a book -- is a
     # description of the configuration rather than part of it.
+    #
+    # ``gates`` is here because a book run at a looser bar is a different
+    # configuration, whatever else it shares with its old self. Leaving it out
+    # would let the roster move to an explore profile under the keys the live
+    # profile was registered with -- the search would have widened and N would
+    # not have moved, which is the error `trial_key` already records in the
+    # other direction.
     _IDENTITY = ("dte_min", "dte_max", "max_cost_per_contract", "max_hold_hours",
-                 "target_fraction", "capital", "act_threshold", "signal",
-                 "invert", "dte_aware")
+                 "target_fraction", "capital", "gates", "act_threshold",
+                 "signal", "invert", "dte_aware")
 
     def trial_key(self) -> str:
         """The natural key this configuration is counted under in the registry.
@@ -327,7 +423,9 @@ class BookSpec:
             "capital": self.capital,
             "max_hold_hours": self.max_hold_hours,
             "target_fraction": self.target_fraction,
-            "act_threshold": self.act_threshold,
+            "gates": self.gates,
+            "act_threshold": self.bar,
+            "exploring": self.is_exploring,
             "dte_aware": self.dte_aware,
             "signal": self.signal,
             "invert": self.invert,
@@ -354,23 +452,43 @@ class BookSpec:
         specification, because it is what the result gets read against.
         """
         category, rule = _SIGNAL_RULES[self.signal]
+        g = self.gate_profile
         entry = (
             f"buy one contract -- a call when the rule reads up, a put when it "
             f"reads down -- when {rule}, scaled by this contract's flow and by "
-            f"data quality, reaches {self.act_threshold:.2f}, within "
+            f"data quality, reaches {self.bar:.2f}, within "
             f"{self.dte_min}-{self.dte_max} days to expiry and at or under "
             f"${self.max_cost_per_contract:.0f}"
         )
         if self.invert:
             entry = ("take the opposite side of the same reading at the same "
                      "confidence, through the same gate: " + entry)
+        # Written from the profile rather than typed, because this sentence is
+        # what a result gets read against and a hand-written copy of a threshold
+        # goes stale silently. It already had: it said "at or under 5% of mid"
+        # for every book while R6 held B_long to 2.5%.
         filters = (
-            "R3 liquidity: premium at or above $0.50, bid-ask at or under 5% of "
-            "mid, open interest at or above 200. Scored on the one evidence "
-            "path the rule above supplies: the contract scorer is given no "
-            "separate chart path and no precedent, so both of those factors are "
-            "1.0 and the confidence is the rule's own."
+            f"R3 liquidity on the {g.name} gate profile: premium at or above "
+            f"${g.min_premium:.2f}, open interest at or above "
+            f"{g.min_open_interest}, and bid-ask at or under "
+            f"{self.target_fraction / 10.0:.2%} of mid -- R6's own ceiling for "
+            f"a {self.target_fraction:.0%} target, so the liquidity gate and "
+            f"the cost gate state one thing. Delta "
+            f"{g.single_leg_delta_min:.2f}-{g.single_leg_delta_max:.2f}. "
+            f"Scored on the one evidence path the rule above supplies: the "
+            f"contract scorer is given no separate chart path and no "
+            f"precedent, so both of those factors are 1.0 and the confidence "
+            f"is the rule's own."
         )
+        if self.is_exploring:
+            filters += (
+                f" THIS BOOK EXPLORES: it acts at {self.bar:.2f} against the "
+                f"live desk's {LIVE.act_threshold:.2f}, holds up to "
+                f"{g.max_concurrent_positions} positions against the desk's "
+                f"{LIVE.max_concurrent_positions}, and its money is invented. "
+                f"Its record is not a record of what the desk would have done, "
+                f"and the readiness gate refuses it on that ground."
+            )
         if self.dte_aware:
             filters += (
                 " Candidates are then reordered by reachability -- how many "
@@ -400,17 +518,18 @@ class BookSpec:
             hypothesis=self.hypothesis,
             why_edge=self._why_edge(),
             main_risk=self._main_risk(),
-            delta_min=0.08,
-            delta_max=0.65,
+            delta_min=g.single_leg_delta_min,
+            delta_max=g.single_leg_delta_max,
             dte_min=self.dte_min,
             dte_max=self.dte_max,
             params={
+                "gates": self.gates, "exploring": self.is_exploring,
                 "signal": self.signal, "invert": self.invert,
                 "dte_aware": self.dte_aware, "capital": self.capital,
                 "max_cost_per_contract": self.max_cost_per_contract,
                 "max_hold_hours": self.max_hold_hours,
                 "target_fraction": self.target_fraction,
-                "act_threshold": self.act_threshold,
+                "act_threshold": self.bar,
             },
         )
 
@@ -455,6 +574,7 @@ class BookSpec:
 BOOKS: tuple[BookSpec, ...] = (
     BookSpec(
         book_id="A_short",
+        gates=LAB_GATES,
         name="Short-dated control",
         dte_min=1,
         dte_max=7,
@@ -466,6 +586,7 @@ BOOKS: tuple[BookSpec, ...] = (
     ),
     BookSpec(
         book_id="C_middle",
+        gates=LAB_GATES,
         name="Middle tenor, reachability-ranked",
         dte_min=8,
         dte_max=21,
@@ -478,6 +599,7 @@ BOOKS: tuple[BookSpec, ...] = (
     ),
     BookSpec(
         book_id="B_long",
+        gates=LAB_GATES,
         name="Longer-dated, DTE-aware",
         dte_min=22,
         dte_max=45,
@@ -508,6 +630,7 @@ BOOKS: tuple[BookSpec, ...] = (
     # ---------------------------------------------------------------------
     BookSpec(
         book_id="C_middle_inv",
+        gates=LAB_GATES,
         name="Middle tenor, inverted",
         dte_min=8, dte_max=21, max_cost_per_contract=700.0,
         max_hold_hours=3.5, target_fraction=0.35, dte_aware=True,
@@ -519,6 +642,7 @@ BOOKS: tuple[BookSpec, ...] = (
     ),
     BookSpec(
         book_id="D_momentum",
+        gates=LAB_GATES,
         name="Chart momentum",
         dte_min=8, dte_max=21, max_cost_per_contract=700.0,
         max_hold_hours=3.5, target_fraction=0.35, dte_aware=True,
@@ -531,6 +655,7 @@ BOOKS: tuple[BookSpec, ...] = (
     ),
     BookSpec(
         book_id="D_momentum_inv",
+        gates=LAB_GATES,
         name="Chart momentum, inverted",
         dte_min=8, dte_max=21, max_cost_per_contract=700.0,
         max_hold_hours=3.5, target_fraction=0.35, dte_aware=True,
@@ -539,6 +664,7 @@ BOOKS: tuple[BookSpec, ...] = (
     ),
     BookSpec(
         book_id="E_meanrev",
+        gates=LAB_GATES,
         name="RSI mean reversion",
         dte_min=8, dte_max=21, max_cost_per_contract=700.0,
         max_hold_hours=3.5, target_fraction=0.35, dte_aware=True,
@@ -550,6 +676,7 @@ BOOKS: tuple[BookSpec, ...] = (
     ),
     BookSpec(
         book_id="E_meanrev_inv",
+        gates=LAB_GATES,
         name="RSI mean reversion, inverted",
         dte_min=8, dte_max=21, max_cost_per_contract=700.0,
         max_hold_hours=3.5, target_fraction=0.35, dte_aware=True,
@@ -560,6 +687,7 @@ BOOKS: tuple[BookSpec, ...] = (
     ),
     BookSpec(
         book_id="F_macd",
+        gates=LAB_GATES,
         name="MACD crossover",
         dte_min=8, dte_max=21, max_cost_per_contract=700.0,
         max_hold_hours=3.5, target_fraction=0.35, dte_aware=True,
@@ -571,6 +699,7 @@ BOOKS: tuple[BookSpec, ...] = (
     ),
     BookSpec(
         book_id="F_macd_inv",
+        gates=LAB_GATES,
         name="MACD crossover, inverted",
         dte_min=8, dte_max=21, max_cost_per_contract=700.0,
         max_hold_hours=3.5, target_fraction=0.35, dte_aware=True,
@@ -579,6 +708,7 @@ BOOKS: tuple[BookSpec, ...] = (
     ),
     BookSpec(
         book_id="G_neggamma",
+        gates=LAB_GATES,
         name="Momentum, only while dealers are short gamma",
         dte_min=8, dte_max=21, max_cost_per_contract=700.0,
         max_hold_hours=3.5, target_fraction=0.35, dte_aware=True,
@@ -591,6 +721,7 @@ BOOKS: tuple[BookSpec, ...] = (
     ),
     BookSpec(
         book_id="G_neggamma_inv",
+        gates=LAB_GATES,
         name="Short-gamma momentum, inverted",
         dte_min=8, dte_max=21, max_cost_per_contract=700.0,
         max_hold_hours=3.5, target_fraction=0.35, dte_aware=True,
@@ -612,6 +743,28 @@ holds.
 
 At four hours it reaches 35% of entries and still holds longer than either
 other book, which is the ordering the tenors argue for.
+"""
+
+MAX_OPENS_PER_CYCLE = 1
+"""How many positions one book may open in a single cycle.
+
+One, and this is the other half of raising `max_concurrent_positions`. Raising
+the concurrency to three without this made every book fill all three slots on
+the *first* cycle that produced a signal: measured through `_run_entries` on the
+live Cboe chain of 2026-09-14, 36 positions opened across twelve books in one
+tick, on adjacent strikes of the same expiry, at the same instant, from the same
+reading.
+
+Three fills in one second on three neighbouring contracts are not three
+observations. They are one market condition sampled three times, which is
+exactly what `assess_readiness` already refuses to treat as evidence -- and
+worse here, because the sample floor would be reached three times faster by a
+book that had learned nothing three times over.
+
+One per cycle keeps every slot and spends them across the session instead: the
+loop ticks every sixty seconds, so three slots still fill, at three different
+instants, on three different readings. The concurrency buys sample size; this
+keeps the sample independent.
 """
 
 _MIN_DTE_FLOOR = 1
@@ -743,6 +896,24 @@ class LabTrade:
     richer by being restarted is measuring the supervisor, not the strategy.
     """
 
+    act_threshold: float = 0.0
+    """The bar this trade actually cleared, carried on the trade itself.
+
+    Provenance travels with the result, and a threshold is provenance: two
+    trades at the same confidence are different evidence if one of them was
+    taken at 0.30 and the other at the desk's 0.44. Without it a book's record
+    could be read as the desk's record, which is the exact failure the
+    ``provenance: "M"`` tier already guards on the price side.
+
+    Zero on a row written before this field existed. Read that way by
+    `LabBook.readiness`, which counts a trade as clearing the live bar only when
+    the number it holds says so -- an unknown bar is never assumed to be the
+    strict one.
+    """
+
+    gates: str = "live"
+    """Which gate profile was in force. See `lab_gates`."""
+
     repriced_theo: float | None = None
     """What the repricer thought the contract was worth at entry.
 
@@ -788,6 +959,7 @@ class LabTrade:
             "dte": self.dte, "delta": self.delta, "carried_by": self.carried_by,
             "confidence": self.confidence, "unusual": self.unusual,
             "theo": self.repriced_theo,
+            "act_threshold": self.act_threshold, "gates": self.gates,
         }
 
 
@@ -815,9 +987,47 @@ class LabBook:
         return compute_metrics([t.as_result() for t in self.trades],
                                starting_equity=self.spec.capital)
 
+    def cleared_live_bar(self) -> list[LabTrade]:
+        """The subset of this book's trades that would also have cleared the desk.
+
+        The honest sub-sample. A book exploring at 0.30 collects the 0.30-0.44
+        band as extra learning *and* keeps a clean, live-comparable record
+        inside it, so loosening the bar costs the strict sample nothing -- it
+        only adds evidence beside it.
+
+        A trade whose recorded bar is 0.0 -- a row written before the field
+        existed -- is excluded. Unknown is not the favourable value.
+        """
+        return [t for t in self.trades
+                if t.act_threshold >= LIVE.act_threshold > 0.0]
+
     def readiness(self, *, n_trials: int) -> Readiness:
+        """The same gate every book is graded by, plus the bar it ran on.
+
+        A book on an explore profile **cannot be READY**, and that is the point.
+        The gate's question is "has this earned real money", and a record
+        collected at a bar the desk does not use, with a concurrency the float
+        cannot fund, is not an answer to it. Without this a book that only
+        looked good because its bar was lower would read exactly like one that
+        cleared the desk's -- which is how a loosening turns into a green light.
+
+        The refusal is not the end of the road. The count of trades that *did*
+        clear the live bar travels in the same failure line, so the operator can
+        see how far the strict sub-sample is from the thirty-trade floor rather
+        than having to take the refusal as a dead end.
+        """
+        extra: list[str] = []
+        if self.spec.is_exploring:
+            strict = len(self.cleared_live_bar())
+            extra.append(
+                f"this book explores: it acts at {self.spec.bar:.2f} against "
+                f"the desk's {LIVE.act_threshold:.2f} on the "
+                f"'{self.spec.gates}' gate profile, so its record is not a "
+                f"record of what the desk would have done. {strict} of "
+                f"{len(self.trades)} of its trades also cleared the live bar")
         return assess_readiness(self.trades, n_trials=n_trials,
-                                starting_capital=self.spec.capital)
+                                starting_capital=self.spec.capital,
+                                extra_failures=extra)
 
 
 @dataclass(frozen=True, slots=True)
@@ -839,12 +1049,30 @@ class BookStanding:
     one is worse than no leaderboard, because the eye goes to the top row.
     """
 
+    cleared_live_bar: int = 0
+    """How many of this book's trades also cleared the live desk's bar.
+
+    Carried on the row rather than recomputed by the reader, because it is the
+    number that says what an explore book's record is worth as evidence about
+    the desk. Zero on a book that is not exploring is not a defect -- see
+    :attr:`is_exploring`, where the whole record already counts."""
+
+    @property
+    def is_exploring(self) -> bool:
+        return self.spec.is_exploring
+
     def summary(self) -> str:
         head = (f"{self.spec.book_id:<9} {self.spec.dte_min:>2}-{self.spec.dte_max:<2}d "
                 f"${self.spec.max_cost_per_contract:>6,.0f} cap  "
                 f"{self.metrics.n_trades:>3} trades  "
                 f"net ${self.metrics.total_pnl:>9,.2f}  "
                 f"equity ${self.equity:>9,.2f}")
+        if self.is_exploring:
+            # On the row, not in a footnote. A leaderboard line that does not
+            # say the bar was lower is a line that will be read as if it was
+            # not.
+            head += (f"  [{self.spec.gates} bar {self.spec.bar:.2f}, "
+                     f"{self.cleared_live_bar} at the live bar]")
         if self.score is not None:
             head += f"  score {self.score:.3f}"
         return f"{head}\n{'':11}{self.readiness.summary()}"
@@ -866,6 +1094,14 @@ class StrategyLab:
     registry: TrialRegistry | None = None
     chart_cap: float = 1.0
     cycles: int = 0
+    """Cycles run **by this process**. See :attr:`cycles_run` for the whole run."""
+
+    heartbeat: Heartbeat = field(default_factory=Heartbeat)
+    """Per-book, per-cycle outcomes, folded into five-minute rows.
+
+    The component that turns "0 trades" into a diagnosis. See `lab_heartbeat`
+    for the taxonomy, the volume arithmetic and why a bucket is five minutes.
+    """
 
     @classmethod
     def build(cls, config: dict, *, specs: tuple[BookSpec, ...] = BOOKS,
@@ -897,6 +1133,27 @@ class StrategyLab:
         """Configurations ever evaluated, never fewer than the books running."""
         registered = self.registry.n if self.registry is not None else 0
         return max(len(self.books), registered)
+
+    @property
+    def cycles_run(self) -> int:
+        """Cycles this lab has run across every process, from the journal.
+
+        ``cycles`` is a per-process counter and the supervisor restarts, so
+        ``/api/lab`` reported ``cycles: 2`` for a session that had run hundreds
+        -- understating the work done, which on a panel whose job is to explain
+        an empty leaderboard is the opposite of what it is for.
+
+        Recovered from the heartbeat rows, which are written on a natural key
+        and therefore survive the restart. The open bucket is added from this
+        process so the current five minutes are not missing from the count.
+        """
+        written = cycles_recorded(self.journal.rows)
+        pending = max((int(r.get("cycles", 0) or 0)
+                       for r in self.heartbeat.pending()), default=0)
+        # `max` rather than a sum with `cycles`: a replayed journal already
+        # contains this process's flushed buckets, so adding the counter would
+        # double-count everything written since the start.
+        return max(written + pending, self.cycles)
 
     def book(self, book_id: str) -> LabBook | None:
         return next((b for b in self.books if b.spec.book_id == book_id), None)
@@ -998,19 +1255,64 @@ class StrategyLab:
         marks = {sym: q.mid for sym, q in view.quotes.items() if q.mid is not None}
         report: dict = {"at": at, "books": {}}
         for book in self.books:
+            # Made before the try, so a book that raises still has a beat to
+            # record. A failing book that vanished from the heartbeat would be
+            # the exact silence this record exists to end.
+            beat = BookBeat(book_id=book.spec.book_id, bar=book.spec.bar)
             try:
                 closed = self._run_exits(book, view, marks, at)
-                opened = self._run_entries(book, view, marks, at)
+                opened = self._run_entries(book, view, marks, at, beat=beat)
+                beat.opened, beat.closed = len(opened), len(closed)
+                if opened:
+                    beat.record("traded", f"opened {len(opened)}")
+                elif closed:
+                    beat.record("exited", f"closed {len(closed)}")
             except Exception as exc:                       # never stops the lab
                 log.exception("lab book %s failed this cycle", book.spec.book_id)
+                beat.record("error", f"{type(exc).__name__}: {exc}")
                 report["books"][book.spec.book_id] = {"error": f"{type(exc).__name__}: {exc}"}
                 continue
+            finally:
+                # In `finally` rather than after the body, so the error path
+                # records too. `_beat` never raises; see its own note.
+                self._beat(book, beat, at)
             report["books"][book.spec.book_id] = {
                 "opened": opened, "closed": closed,
+                "outcome": beat.outcome, "why": beat.why,
                 "open_positions": len(book.portfolio.open_positions),
                 "equity": round(book.equity(marks), 2),
             }
         return report
+
+    def _beat(self, book: LabBook, beat: BookBeat, at: dt.datetime) -> None:
+        """Fold one book's outcome into the heartbeat and write closed buckets.
+
+        Never raises, whatever the journal does. This is the record of why
+        nothing happened; it must not become a reason nothing happens.
+        """
+        try:
+            for row in self.heartbeat.record(beat, at, gates=book.spec.gates):
+                self.journal.append(row)
+        except Exception:
+            log.exception("lab heartbeat not recorded for %s; this cycle will "
+                          "be missing from the diagnosis", book.spec.book_id)
+
+    def flush_heartbeat(self) -> int:
+        """Close and write every open bucket. Returns how many rows were written.
+
+        For a shutdown or a one-shot run. Without it a ``--once`` evaluation and
+        the last bucket of a session are never written, and a session whose
+        final five minutes are absent reads as a lab that stopped early --
+        which is the misreport, in miniature.
+        """
+        n = 0
+        try:
+            for row in self.heartbeat.flush():
+                if self.journal.append(row):
+                    n += 1
+        except Exception:
+            log.exception("lab heartbeat flush failed")
+        return n
 
     def _run_exits(self, book: LabBook, view: MarketView,
                    marks: dict[str, float], at: dt.datetime) -> list[str]:
@@ -1064,6 +1366,12 @@ class StrategyLab:
                 confidence=float(meta.get("confidence", 0.0)),
                 unusual=bool(meta.get("unusual", False)),
                 repriced_theo=meta.get("theo"),
+                # From the open row, not from the spec: the bar the trade
+                # actually cleared is the one that was in force when it was
+                # opened, and reading today's spec would relabel yesterday's
+                # record every time the profile changed.
+                act_threshold=float(meta.get("act_threshold", 0.0) or 0.0),
+                gates=str(meta.get("gates", "live")),
             )
             book.trades.append(trade)
             book.open_meta.pop(pos.occ_symbol, None)
@@ -1072,7 +1380,8 @@ class StrategyLab:
         return closed
 
     def _run_entries(self, book: LabBook, view: MarketView,
-                     marks: dict[str, float], at: dt.datetime) -> list[str]:
+                     marks: dict[str, float], at: dt.datetime,
+                     *, beat: BookBeat | None = None) -> list[str]:
         """Score, gate and fill this book's candidates.
 
         The hard constraints run first, in `MarketView.affordable`, and the
@@ -1080,8 +1389,18 @@ class StrategyLab:
         cycle: cash and the day's friction move as orders fill, and a single
         snapshot of account state once let six orders through on a budget with
         room for fewer.
+
+        ``beat`` is the cycle's heartbeat for this book, and every early return
+        below writes an outcome into it before taking. That is the whole point
+        of it existing: each of these returns used to be indistinguishable from
+        the others and from the lab never having run at all. It is optional so
+        that a caller evaluating one book -- a test, a dry run -- need not
+        construct one, and the returned list is unchanged either way.
         """
+        beat = beat if beat is not None else BookBeat(book_id=book.spec.book_id,
+                                                      bar=book.spec.bar)
         if not view.rows:
+            beat.record("no_chain", "the view carried no contract rows at all")
             return []
         rules = book.spec.exit_rules()
         if too_late_to_open(at, rules):
@@ -1089,6 +1408,9 @@ class StrategyLab:
             # by the next tick for SESSION_END. A round trip of spread to hold a
             # contract for under twenty minutes is churn, and it would fill the
             # journal with outcomes the clock decided rather than the thesis.
+            beat.record("flatten",
+                        f"inside the flatten window for a "
+                        f"{book.spec.max_hold_hours:.1f}h hold; exits still ran")
             return []
         cfg = book.spec.config(self.config)
         rows = view.affordable(
@@ -1096,7 +1418,12 @@ class StrategyLab:
                                      book.spec.capital * cfg["max_position_fraction"]),
             dte_min=max(book.spec.dte_min, _MIN_DTE_FLOOR), dte_max=book.spec.dte_max,
             delta_min=cfg["single_leg_delta_min"], delta_max=cfg["single_leg_delta_max"])
+        beat.candidates = len(rows)
         if not rows:
+            beat.record("no_candidate",
+                        f"no contract at {book.spec.dte_min}-{book.spec.dte_max} "
+                        f"days under ${book.spec.max_cost_per_contract:,.0f} "
+                        f"cleared the liquidity gate and the delta band")
             return []
         # This book's own direction, not the desk's. `conviction` is the
         # control and returns exactly `view.reading`, so the control book is
@@ -1104,6 +1431,40 @@ class StrategyLab:
         reading = reading_for(view, book.spec.signal, invert=book.spec.invert,
                               chart_cap=self.chart_cap)
         if reading is None:
+            # The commonest outcome by far, and the one that was never written
+            # down. Measured on the live chain 2026-09-14 15:07 ET with 302 real
+            # news clusters: `view.reading` was None and all twelve books
+            # returned here, so every threshold below was irrelevant. A lab that
+            # records nothing on this path cannot tell that from not running.
+            beat.record("no_signal", _no_view_reason(view, book.spec))
+            return []
+
+        # Only the side that expresses this book's view, and this is a hard
+        # constraint applied BEFORE scoring rather than a preference inside it.
+        #
+        # `_run_entries` buys every actionable signal -- `Side.BUY`, always --
+        # because a book expresses "down" by buying a put. Nothing enforced the
+        # pairing. The only thing keeping a put out of an "up" book was
+        # `_flow_factor`, which returns 0.35 for "a P does not express a up
+        # view": a penalty, not a blocker. At the old 0.55 bar that penalty
+        # happened to be fatal, so the bug was invisible; at an exploring bar it
+        # is not. Measured through this method on the test chain the moment the
+        # bar moved to 0.30: `C_middle` and `C_middle_inv` both held calls AND
+        # puts, so a rule and its mirror took the same sides and the pair --
+        # the thing that makes an inverted book interpretable -- measured
+        # nothing.
+        #
+        # Rank only what you can buy. A contract this book would never express
+        # its view with is not a candidate whose slot a tradeable one should
+        # lose, and a 0.35 multiplier is not a gate.
+        want = "C" if reading.direction == "up" else "P"
+        rows = [r for r in rows if r.right == want]
+        beat.candidates = len(rows)
+        if not rows:
+            beat.record("no_candidate",
+                        f"the rule reads {reading.direction}, and no {want} in "
+                        f"{book.spec.dte_min}-{book.spec.dte_max} days cleared "
+                        f"the gates")
             return []
 
         # The chart is a second evidence path for the CONTROL book only.
@@ -1146,13 +1507,30 @@ class StrategyLab:
         # own evidence". That is the right control for comparing signals, and
         # it is no longer bit-identical to the live desk, which is stated here
         # rather than left to be discovered.
+        bar = book.spec.bar
         signals = rank_contracts(rows, reading, regime=None,
                                  data=view.accuracy, chart_cap=self.chart_cap,
-                                 act_threshold=book.spec.act_threshold)
-        signals = apply_volatility(signals, view.vols,
-                                   act_threshold=book.spec.act_threshold)
+                                 act_threshold=bar)
+        signals = apply_volatility(signals, view.vols, act_threshold=bar)
         if book.spec.dte_aware:
             signals = _reorder_by_reachability(signals, view, book.spec)
+
+        beat.scored = len(signals)
+        beat.actionable = sum(1 for s in signals if s.is_actionable)
+        beat.best_confidence = max((s.confidence for s in signals), default=None)
+        if not beat.actionable:
+            # "Did not qualify", and now it says by how much. A book reporting
+            # zero trades beside a best score of 0.395 against a 0.30 bar is a
+            # different diagnosis from the same zero beside a best of 0.12, and
+            # the panel could make neither.
+            best = beat.best_confidence
+            beat.record(
+                "below_bar",
+                f"{len(signals)} contracts scored, best "
+                f"{best:.3f} against a {bar:.2f} bar"
+                if best is not None else
+                f"{len(signals)} contracts scored and none reached "
+                f"the {bar:.2f} bar")
 
         opened: list[str] = []
         held = {p.occ_symbol for p in book.portfolio.open_positions}
@@ -1208,6 +1586,8 @@ class StrategyLab:
                 # half hour of every session should be readable as that, not as
                 # a book that had no candidates.
                 self._record_skip(book, sig, "repricer", at)
+                beat.record("refused", "the repricer refused the offer: the "
+                                       "market is asking above fair value")
                 continue
             # The target R6 gates on is the one the exit rules will actually
             # take, not `friction * 10` restated as a target so the rule can
@@ -1230,6 +1610,10 @@ class StrategyLab:
                 account=account, config=cfg, now=at, asof=at.astimezone(ET).date()))
             if not decision.allowed:
                 self._record_rejection(book, sig, decision, at)
+                codes = sorted(set(decision.reason_codes))
+                beat.codes = tuple(sorted({*beat.codes, *codes}))
+                beat.record("refused",
+                            "the risk rules refused it: " + ", ".join(codes))
                 continue
             order = book.broker.submit(
                 intent,
@@ -1247,6 +1631,9 @@ class StrategyLab:
                 # whole diagnosis.
                 self._record_skip(book, sig, "rested", at,
                                   detail=f"limit {limit:.2f} vs ask {quote.ask:.2f}")
+                beat.record("refused",
+                            f"the order rested: limit {limit:.2f} against a "
+                            f"{quote.ask:.2f} ask")
                 continue
             if book.portfolio.apply_order(order) == 0:
                 # The broker returned an order it had already filled. The
@@ -1269,10 +1656,19 @@ class StrategyLab:
                 "unusual": sig.row.occ_symbol in view.unusual,
                 "theo": repriced.theo, "limit": limit,
                 "spot": view.snapshot.spot,
+                # The bar this entry cleared, written on the entry. Provenance
+                # travels with the result, and a threshold is provenance: the
+                # same confidence is different evidence at 0.30 and at 0.44.
+                "act_threshold": bar, "gates": book.spec.gates,
             }
             book.open_meta[sig.row.occ_symbol] = row
             self.journal.append(row)
             opened.append(f"{sig.row.occ_symbol} @ {fill.price:.2f}")
+            if len(opened) >= MAX_OPENS_PER_CYCLE:
+                # One per cycle. See MAX_OPENS_PER_CYCLE: the remaining slots
+                # are not lost, they are spent on later cycles against later
+                # readings, which is what makes them separate observations.
+                break
         return opened
 
     def _account_state(self, book: LabBook, marks: dict[str, float],
@@ -1301,17 +1697,42 @@ class StrategyLab:
                 and p.opened_at.astimezone(ET).date() == day),
         )
 
+    def _example_key(self, at: dt.datetime) -> str:
+        """The heartbeat bucket these exemplar rows are keyed on.
+
+        They used to be keyed on the *minute*, which bounded them at three rows
+        a book a minute -- fine while a book almost never had a candidate to
+        refuse, and not fine once the gates explore. At the live bar a book
+        reached an actionable candidate on almost no cycle; measured on the
+        chain of 2026-09-14 the explore profile produced 187 actionable
+        candidates across twelve books on a single tick, so every one of those
+        books can now be refused on every cycle of a session: 3 reasons x 390
+        cycles x 12 books is about 14,000 rows a day, fifteen times the
+        heartbeat this release added to bound exactly that.
+
+        Keyed on the bucket instead, these become one exemplar per reason per
+        book per five minutes -- the same cadence as the heartbeat, which is the
+        right one: the beat carries the *counts* and these carry one contract to
+        go and look at. A diagnostic that is denser than the thing it explains
+        is not a diagnostic, it is a second log.
+        """
+        return f"{bucket_key(at, BUCKET_SECONDS):%Y%m%dT%H%M}"
+
     def _record_skip(self, book: LabBook, sig: ContractSignal, why: str,
                      at: dt.datetime, *, detail: str = "") -> None:
-        """A candidate the book wanted and did not get. One row a minute.
+        """A candidate the book wanted and did not get. One exemplar a bucket.
 
         One row rather than one per candidate for the same reason the rejection
         log keeps one: a book can want two dozen contracts a cycle, and writing
         every near-identical refusal would bury the entries in a journal the
         leaderboard is rebuilt from.
+
+        The *count* of these lives in the heartbeat, which is where a count
+        belongs. This row exists to name a contract, so one is enough. See
+        :meth:`_example_key`.
         """
         self.journal.append({
-            "key": f"{book.spec.book_id}|skip|{why}|{at:%Y%m%dT%H%M}",
+            "key": f"{book.spec.book_id}|skip|{why}|{self._example_key(at)}",
             "event": "skip", "book": book.spec.book_id, "ts": at.isoformat(),
             "occ": sig.row.occ_symbol, "confidence": sig.confidence, "why": why,
             "detail": detail,
@@ -1319,15 +1740,15 @@ class StrategyLab:
 
     def _record_rejection(self, book: LabBook, sig: ContractSignal,
                           decision, at: dt.datetime) -> None:
-        """Why a book did nothing, kept per minute rather than per candidate.
+        """Why a book did nothing, kept per bucket rather than per candidate.
 
         A book that never trades looks identical to a book that is never
-        offered anything, and the difference is the whole diagnosis. One row a
-        minute per book bounds the log: recording every rejected candidate would
-        write hundreds of near-identical rows a cycle.
+        offered anything, and the difference is the whole diagnosis. The counts
+        and the rule codes are in the heartbeat; this names one contract that
+        met them. See :meth:`_example_key`.
         """
         self.journal.append({
-            "key": f"{book.spec.book_id}|reject|{at:%Y%m%dT%H%M}",
+            "key": f"{book.spec.book_id}|reject|{self._example_key(at)}",
             "event": "reject", "book": book.spec.book_id, "ts": at.isoformat(),
             "occ": sig.row.occ_symbol, "confidence": sig.confidence,
             "codes": sorted(set(decision.reason_codes)),
@@ -1359,7 +1780,8 @@ class StrategyLab:
                 spec=book.spec, metrics=metrics,
                 readiness=book.readiness(n_trials=n), verdict=verdict,
                 verdict_reasons=reasons, equity=book.equity(marks),
-                open_positions=len(book.portfolio.open_positions))
+                open_positions=len(book.portfolio.open_positions),
+                cleared_live_bar=len(book.cleared_live_bar()))
 
         ranked = rank_survivors(evaluations, min_sample=MIN_SAMPLE)
         if ranked:
@@ -1427,15 +1849,50 @@ class StrategyLab:
             "insufficient": days < MIN_SAMPLE,
         }
 
+    def diagnosis(self) -> dict:
+        """What the books actually did, from the heartbeat. Pure.
+
+        The answer to "why zero trades", counted rather than guessed. Reads the
+        written buckets and the open one together, so the current five minutes
+        are not missing from a panel refreshed inside them.
+        """
+        return summarise([*self.journal.rows, *self.heartbeat.pending()])
+
+    def book_diagnosis(self, book_id: str) -> dict:
+        return summarise([*self.journal.rows, *self.heartbeat.pending()],
+                         book_id=book_id)
+
     def report(self, *, marks: dict[str, float] | None = None) -> str:
         board = self.leaderboard(marks=marks)
-        lines = [f"Strategy Lab -- {len(self.books)} books, {self.cycles} cycles, "
+        lines = [f"Strategy Lab -- {len(self.books)} books, "
+                 f"{self.cycles_run} cycles recorded "
+                 f"({self.cycles} in this process), "
                  f"N={self.n_trials} configurations counted"]
+        # The diagnosis comes before the leaderboard, because on a run that has
+        # traded nothing the leaderboard is twelve rows of zero and the reason
+        # is the only content on the page.
+        diag = self.diagnosis()
+        bars = {b.spec.bar for b in self.books}
+        lines.append("   " + hb_sentence(
+            diag, books=len(self.books),
+            bar=next(iter(bars)) if len(bars) == 1 else None))
+        if not diag.get("cycles"):
+            lines.append("   nothing is recorded for any book, which means the "
+                         "lab has not run -- not that no book qualified")
+        exploring = [b for b in self.books if b.spec.is_exploring]
+        if exploring:
+            g = exploring[0].spec.gate_profile
+            lines.append(f"   {len(exploring)} book(s) EXPLORING on the "
+                         f"'{g.name}' profile ({g.describe()}); their records "
+                         f"are modelled and cannot be read as the desk's")
         if all(s.score is None for s in board):
             lines.append(f"   no book has reached the {MIN_SAMPLE}-trade floor; "
                          f"ordered by evidence, not by result")
         for i, standing in enumerate(board, 1):
             lines.append(f"{i}. {standing.summary()}")
+            why = self.book_diagnosis(standing.spec.book_id)
+            if why.get("cycles"):
+                lines.append(f"{'':11}{hb_sentence(why, books=1, bar=standing.spec.bar)}")
         d = self.diversity()
         if d["days"]:
             head = (f"   {len(d['pairs'])} pair(s) move together at or above "
@@ -1448,6 +1905,53 @@ class StrategyLab:
                 lines.append(f"      {a} and {b} at {c:+.2f}: one strategy in "
                              f"two costumes unless the run separates them")
         return "\n".join(lines)
+
+
+def _no_view_reason(view: MarketView, spec: BookSpec) -> str:
+    """Which of the several ways of having no view actually happened.
+
+    "No signal" is a category, not a diagnosis. Five rules can return ``None``
+    and they do it for completely different reasons: the desk's own reading was
+    absent, the chart is not at an extreme, the histogram did not turn, the
+    gamma regime is wrong, or the data is not good enough to price anything.
+    An operator told only "no signal" for four days cannot tell a book that is
+    structurally near-unable to fire from a market that was simply quiet.
+
+    Read off the view rather than inferred, and never a guess: where the reason
+    cannot be established from what the view carries, this says so.
+    """
+    acc = view.accuracy
+    if acc is None or not acc.is_tradeable:
+        score = f"{acc.score:.0%}" if acc is not None else "unknown"
+        return (f"data accuracy {score} is below the bar to price a trade, so "
+                f"no rule may originate a view")
+    chart = view.chart
+    known = chart is not None and getattr(chart, "is_known", False)
+    if not known:
+        return "the chart is unreadable, so no chart-derived rule has a view"
+    rsi = getattr(chart, "rsi", None)
+    rsi_s = f"RSI {rsi:.0f}" if rsi is not None else "RSI unknown"
+    if spec.signal == "conviction":
+        return (f"no news cluster cleared the floor, no structural thesis, and "
+                f"the chart reads '{getattr(chart, 'direction', 'unclear')}' "
+                f"({rsi_s}), so the desk itself has no direction")
+    if spec.signal == "mean_reversion":
+        return f"{rsi_s} is not at or past 30/70"
+    if spec.signal == "macd_cross":
+        return "the MACD histogram did not change sign on this bar"
+    if spec.signal == "negative_gamma":
+        gamma = view.gamma
+        if gamma is None or gamma.flip is None:
+            return "no zero-gamma flip could be located, so the regime is unknown"
+        if gamma.regime is not GammaRegime.NEGATIVE:
+            return (f"dealers are {gamma.regime} gamma, and this rule trades "
+                    f"only while they are short it")
+        return (f"the regime allows it but the chart has no direction "
+                f"({rsi_s}, momentum {getattr(chart, 'momentum', 'unknown')})")
+    if spec.signal == "momentum":
+        return (f"the chart is not both rising and overbought "
+                f"({rsi_s}, momentum {getattr(chart, 'momentum', 'unknown')})")
+    return f"the '{spec.signal}' rule returned no view"
 
 
 def _expiry_of(quote, occ_symbol: str) -> dt.date:
@@ -1480,4 +1984,9 @@ def _trade_from_row(row: dict) -> LabTrade:
         confidence=float(row.get("confidence", 0.0)),
         unusual=bool(row.get("unusual", False)), repriced_theo=row.get("theo"),
         exit_fees=float(row.get("exit_fees", 0.0)),
+        # Absent means "written before the bar was recorded", and that reads as
+        # 0.0 -- an unknown bar, which `readiness` then refuses to count as
+        # having cleared the live one. Unknown is not the favourable value.
+        act_threshold=float(row.get("act_threshold", 0.0) or 0.0),
+        gates=str(row.get("gates", "live")),
     )
