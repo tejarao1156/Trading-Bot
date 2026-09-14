@@ -1,0 +1,467 @@
+"""The cumulative drawdown halt: the one refusal that waits for a human.
+
+Nothing else in this system waits for a person. Every other control resolves
+itself -- the capability ladder recomputes from live health each cycle, the
+venue halt clears when the venue answers, the daily kill switch resets with the
+Eastern date. That is correct for a condition the machine can observe the end
+of. It is wrong for this one, because the condition here is not "something is
+broken", it is "the strategy has lost half the float", and no amount of waiting
+tells you whether that is variance or a broken thesis. Only the operator can
+say, so only the operator clears it.
+
+Three properties, and each exists because the alternative has a named failure:
+
+**Cumulative, not daily.** ``Engine._kill_switch`` measures one Eastern date of
+realised loss and resumes the next morning. A strategy losing 10% a day is
+inside that gate every single day and is gone in a fortnight. This one measures
+against the float itself, so every day's loss is still on the books tomorrow.
+
+**Durable.** The latch is a file, written the way ``Checkpoint.save`` writes --
+temporary file in the same directory, ``fsync``, ``os.replace`` -- so a halt
+survives the restart, and a crash mid-write leaves either the whole old file or
+the whole new one. This bot has restarted twenty-two times in a fortnight. A
+halt held in memory is a halt that lasts until the next crash, which is not a
+halt.
+
+**It stops opens and never exits.** A halted desk may not add risk and must
+still be able to shed it. ``F4``'s venue halt stops both, and correctly -- there
+the venue is unreachable, so an exit cannot be sent either -- but here the venue
+is reachable and we are simply choosing not to buy. A bot that cannot close what
+it holds has the failure backwards.
+
+What the halt trips on
+----------------------
+``realised_float_equity``: cash plus open positions **at cost**, less the
+reserve. Not the marked figure, and the reason is the reserve. The sweep
+ratchets on realised profit only -- an unrealised gain swept into a reserve that
+cannot give it back would shrink the float on noise -- so a halt that tripped on
+an unrealised *loss* would be measuring the two sides of the same account with
+different rulers. It would also mean one bad print could latch the desk shut
+until a human noticed.
+
+The gap between the two readings is bounded and small: it is the unrealised
+profit and loss on the open positions, and at a $500 float with
+``max_concurrent_positions`` 1 and a $250 per-position cap the most it can ever
+be is $250. The exit rules run every cycle and are never gated by this halt, so
+a position that really has collapsed is closed on its stop, which realises the
+loss, which arms the halt. The halt is at most one exit behind the truth, and
+the marked figure is reported beside it so the gap is visible rather than
+implied.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import logging
+import os
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+log = logging.getLogger(__name__)
+
+__all__ = ["CLEAR_COMMAND", "DrawdownHalt", "FloatState", "float_state", "main"]
+
+CLEAR_COMMAND = "python -m tbot.risk.drawdown --clear"
+"""The operator's act. Named in the halt message, the log and the dashboard.
+
+A warning that names a problem and not its remedy gets read once -- this
+repository has already paid for that with a settings row logged as refused on
+every cycle until nobody read the log any more. ``config_sync.REMEDY`` is the
+same idea and the same shape, deliberately: one module, one command, printed
+everywhere the condition is mentioned.
+"""
+
+FILENAME = "drawdown_halt.json"
+"""Beside ``lessons.json`` and ``checkpoint.json`` in the data directory."""
+
+
+# ------------------------------------------------------------- the reading
+@dataclass(frozen=True, slots=True)
+class FloatState:
+    """The operator's three numbers, and where they stand against the halt.
+
+    Pure and computed fresh. Nothing here is cached, because every one of these
+    moves as orders fill, and this project has already paid for a single
+    snapshot of account state taken once per tick.
+    """
+
+    float_amount: float
+    """The mandate. The only money that ever trades, and it never grows."""
+    reserve: float
+    """Profit swept out. Ratchets up; never returns money to the float."""
+    equity: float
+    """The whole book, marked. Float plus reserve plus what is up or down."""
+    float_equity: float
+    """``equity - reserve``, marked. What every risk rule sizes off."""
+    realised_float_equity: float
+    """``equity at cost - reserve``. What the halt below trips on."""
+    halt_fraction: float
+    halt_level: float
+    """``float_amount * (1 - halt_fraction)``. At or below it, the desk stops."""
+
+    @property
+    def breached(self) -> bool:
+        # `<=`, so the operator's worked example halts at exactly 250 against a
+        # 250 level rather than one cent short of it.
+        return self.realised_float_equity <= self.halt_level
+
+    @property
+    def distance_to_halt(self) -> float:
+        """Dollars of further realised loss the float can take. Negative once
+        the halt is breached, which is how far past it the book is."""
+        return self.realised_float_equity - self.halt_level
+
+    @property
+    def drawdown_fraction(self) -> float:
+        """How much of the float is gone, as a share of it. Zero when whole."""
+        if self.float_amount <= 0:
+            return 0.0
+        return max(0.0, (self.float_amount - self.realised_float_equity)
+                   / self.float_amount)
+
+    def describe(self) -> str:
+        return (
+            f"float ${self.float_amount:,.2f}, reserve ${self.reserve:,.2f}, "
+            f"float equity ${self.realised_float_equity:,.2f} "
+            f"(${self.float_equity:,.2f} marked), "
+            f"{self.drawdown_fraction:.1%} of the float drawn down against a "
+            f"{self.halt_fraction:.0%} limit, halt level "
+            f"${self.halt_level:,.2f}"
+        )
+
+    def as_json(self) -> dict[str, Any]:
+        return {
+            "float": round(self.float_amount, 2),
+            "reserve": round(self.reserve, 2),
+            "equity": round(self.equity, 2),
+            "float_equity": round(self.float_equity, 2),
+            "realised_float_equity": round(self.realised_float_equity, 2),
+            "halt_fraction": self.halt_fraction,
+            "halt_level": round(self.halt_level, 2),
+            "distance_to_halt": round(self.distance_to_halt, 2),
+            "drawdown_fraction": round(self.drawdown_fraction, 4),
+            "breached": self.breached,
+        }
+
+
+def float_state(portfolio, config: dict,
+                marks: dict[str, float] | None = None) -> FloatState:
+    """Read the split off a book. Pure, and it never raises on a missing key.
+
+    ``drawdown_halt_fraction`` of zero disables the halt, which is the one
+    reading of "no limit" that cannot be confused with "halt immediately". It
+    is not the default and a guard test fails if it ever becomes one.
+    """
+    fraction = float(config.get("drawdown_halt_fraction", 0.0) or 0.0)
+    amount = float(getattr(portfolio, "float_amount", None)
+                   or portfolio.starting_cash)
+    reserve = float(getattr(portfolio, "reserve", 0.0))
+    return FloatState(
+        float_amount=amount,
+        reserve=reserve,
+        equity=portfolio.equity(marks),
+        float_equity=portfolio.equity(marks) - reserve,
+        realised_float_equity=portfolio.equity() - reserve,
+        halt_fraction=fraction,
+        # A zero fraction puts the level below any equity a halt could mean, so
+        # `breached` is false rather than "everything is at or below zero".
+        halt_level=(amount * (1.0 - fraction)) if fraction > 0 else float("-inf"),
+    )
+
+
+# -------------------------------------------------------------- the latch
+@dataclass(frozen=True, slots=True)
+class HaltRecord:
+    """One halt episode, as it stands on disk."""
+
+    halted: bool
+    armed_at: str | None = None
+    reason: str = ""
+    cleared_at: str | None = None
+    cleared_by: str = ""
+    state: dict[str, Any] | None = None
+    resume_below: float | None = None
+    """Float equity under which a cleared halt arms again. See :meth:`clear`.
+
+    ``None`` on a record that has never been cleared, which means the ordinary
+    halt level applies.
+    """
+
+    def describe(self) -> str:
+        if not self.halted:
+            if self.cleared_at:
+                resume = ("" if self.resume_below is None else
+                          f", and arms again below ${self.resume_below:,.2f}")
+                return (f"not halted (last halt cleared at {self.cleared_at}"
+                        f"{' by ' + self.cleared_by if self.cleared_by else ''}"
+                        f"{resume})")
+            return "not halted"
+        return f"HALTED since {self.armed_at}: {self.reason}"
+
+
+class DrawdownHalt:
+    """A latched, durable refusal to open new positions.
+
+    One episode at a time. ``arm`` on a book that is already halted writes
+    nothing and returns ``False``: the natural key of a halt is the episode it
+    belongs to, and an episode is open from the moment it is armed until an
+    operator clears it, so re-arming is the same event and a second write would
+    move ``armed_at`` forward every cycle -- turning "halted since 10:14" into
+    "halted since a moment ago", which is the one fact the record exists to
+    keep. Restarts and retries therefore cannot duplicate it.
+
+    Never raises. A latch that could fail a cycle would be a new way to stop
+    trading rather than a control on it -- but an unreadable file is treated as
+    **halted**, not as absent, which is the opposite of how ``Checkpoint``
+    treats a damaged file and is deliberate. A checkpoint that cannot be read
+    costs some memory of the last run; a halt that cannot be read and is assumed
+    clear puts money back in the market on the strength of a corrupt file.
+    """
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:                       # never fatal
+            log.warning("drawdown halt directory unavailable: %s", exc)
+
+    # ------------------------------------------------------------- reading
+    def record(self) -> HaltRecord:
+        """What the file says. A damaged file reads as halted."""
+        try:
+            if not self.path.exists():
+                return HaltRecord(halted=False)
+            raw = json.loads(self.path.read_text())
+            if not isinstance(raw, dict):
+                raise ValueError("not an object")
+            return HaltRecord(
+                halted=bool(raw.get("halted", False)),
+                armed_at=raw.get("armed_at"),
+                reason=str(raw.get("reason", "")),
+                cleared_at=raw.get("cleared_at"),
+                cleared_by=str(raw.get("cleared_by", "")),
+                state=raw.get("state") if isinstance(raw.get("state"), dict) else None,
+                resume_below=(None if raw.get("resume_below") is None
+                              else float(raw["resume_below"])),
+            )
+        except Exception as exc:
+            log.error("the drawdown halt file is unreadable (%s); the desk "
+                      "stays shut until it is cleared with: %s", exc,
+                      CLEAR_COMMAND)
+            return HaltRecord(
+                halted=True, armed_at=None,
+                reason=(f"the halt file at {self.path} could not be read "
+                        f"({type(exc).__name__}). A halt that cannot be read "
+                        f"is treated as standing, never as absent."))
+
+    def is_halted(self) -> bool:
+        return self.record().halted
+
+    # ------------------------------------------------------------- writing
+    def arm(self, state: FloatState, now: dt.datetime) -> bool:
+        """Latch the halt. ``False`` if one was already standing.
+
+        Idempotent on the episode, which is the natural key: see the class
+        docstring. The state that tripped it is written with it, so the message
+        an operator reads hours later carries the numbers as they were rather
+        than as they have since become.
+
+        **A state that is not breached is refused, loudly.** The first version
+        of this armed on whatever it was handed, because the caller was trusted
+        to have tested ``breached`` and did not -- so the very first cycle
+        halted a whole, undrawn $500 float at 0.0% drawdown, wrote the latch to
+        disk, and every later run started shut. It was caught by the Opening
+        Drive's tests rather than by anything here, which is the argument for
+        the condition living with the latch as well as at the gate: a control
+        that can shut the desk on no evidence is worse than no control.
+        """
+        if not state.breached:
+            log.error("refused to arm a drawdown halt on a book that is not "
+                      "drawn down: %s", state.describe())
+            return False
+        current = self.record()
+        if current.halted:
+            return False
+        if (current.resume_below is not None
+                and state.realised_float_equity >= current.resume_below):
+            # The operator has already seen this drawdown and said continue.
+            # Re-arming on it would make the clear a no-op: the desk would stop
+            # again on the next cycle, having moved no money, and the one
+            # documented remedy in the system would do nothing. See
+            # :meth:`clear` for what the acknowledgement actually means.
+            log.info("drawdown halt not re-armed: %s was cleared at "
+                     "$%.2f and the book has not fallen below it",
+                     current.cleared_at, current.resume_below)
+            return False
+        reason = (
+            f"cumulative drawdown halt: {state.describe()}. No new position "
+            f"will be opened. Exits still run. This survives restarts and the "
+            f"turn of the trading day. Clear it with: {CLEAR_COMMAND}"
+        )
+        written = self._write({
+            "halted": True,
+            "armed_at": now.astimezone(dt.UTC).isoformat(),
+            "reason": reason,
+            "state": state.as_json(),
+        })
+        if written:
+            log.error("%s", reason)
+        return written
+
+    def clear(self, *, by: str = "operator",
+              now: dt.datetime | None = None) -> bool:
+        """The operator's act. ``False`` if nothing was halted.
+
+        Deliberately not callable from the dashboard, from a cycle, or from any
+        code path the bot itself can reach. The dashboard is read-only and
+        enforced so by test; a route that cleared this would be a second path
+        into the market, which is precisely what that rule exists to prevent.
+
+        **What a clear means, and why it is not simply "off".** The condition
+        that armed the halt is usually still true at the moment it is lifted:
+        the float really is down by half, and lifting the latch does not undo
+        that. Left there, the next cycle would arm it again, having moved no
+        money, and the one documented remedy in the whole system would be a
+        no-op that looked like an action -- which is worse than no remedy,
+        because the operator would have to discover the uselessness themselves.
+
+        So a clear is an acknowledgement of **this** drawdown and no further
+        one. ``resume_below`` records the float equity it was acknowledged at,
+        and the halt arms again the moment the book falls under that. The desk
+        gets to trade from where it stands; it does not get a second free half
+        of the float.
+
+        The figure comes from the state the halt was armed with, because that
+        is the number the operator was shown. Between arming and clearing only
+        an exit can have moved the book -- entries were refused the whole time
+        -- so if an exit realised a further loss the book is now *below* the
+        acknowledged level and arms again at once, which is the right answer: a
+        loss taken after the operator looked is a fact they have not seen.
+
+        A record with no stored state is hand-edited; it falls back to the halt
+        level, which is the conservative reading and is stated rather than
+        guessed at silently.
+        """
+        current = self.record()
+        if not current.halted:
+            return False
+        at = (now or dt.datetime.now(dt.UTC)).astimezone(dt.UTC).isoformat()
+        armed_state = current.state or {}
+        resume = armed_state.get("realised_float_equity",
+                                 armed_state.get("halt_level"))
+        ok = self._write({
+            "halted": False,
+            "armed_at": current.armed_at,
+            "reason": current.reason,
+            "state": current.state,
+            "cleared_at": at,
+            "cleared_by": by,
+            "resume_below": None if resume is None else float(resume),
+        })
+        if ok:
+            log.warning("drawdown halt cleared by %s at %s; the desk may open "
+                        "positions again, and this halt arms again below %s",
+                        by, at,
+                        "the halt level" if resume is None else f"${resume:,.2f}")
+        return ok
+
+    def _write(self, payload: dict[str, Any]) -> bool:
+        """Atomic, on the ``Checkpoint.save`` pattern.
+
+        A half-written halt file is worse than none: it looks valid and is not,
+        and this one is read to decide whether money may move. Temporary file in
+        the same directory, ``fsync``, then ``os.replace`` -- a rename inside one
+        filesystem is atomic, so a reader sees the whole old file or the whole
+        new one and never a prefix.
+        """
+        try:
+            fd, tmp = tempfile.mkstemp(dir=self.path.parent, suffix=".tmp")
+            with os.fdopen(fd, "w") as fh:
+                json.dump(payload, fh, indent=2, default=str)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, self.path)
+            return True
+        except Exception as exc:
+            log.error("could not write the drawdown halt file at %s (%s). "
+                      "The halt still stands for this process; it may not "
+                      "survive a restart.", self.path, exc)
+            return False
+
+
+# ------------------------------------------------------------------- CLI
+def _default_path(config: dict | None = None) -> Path:
+    from tbot.config import load_config
+
+    cfg = config if config is not None else load_config()
+    return Path(cfg["data_dir"]) / FILENAME
+
+
+def main(argv: list[str] | None = None, *, halt: DrawdownHalt | None = None) -> int:
+    """Report the halt, and clear it when the operator says so.
+
+    Without ``--clear`` it only reads, and exits non-zero while a halt stands,
+    so it can be used as a check. ``halt`` is an injection point for the tests;
+    the operator supplies none.
+    """
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        prog="python -m tbot.risk.drawdown",
+        description="Report, and optionally clear, the cumulative drawdown "
+                    "halt. Clearing is an operator decision: the bot cannot "
+                    "clear it, and neither can the dashboard.")
+    parser.add_argument("--clear", action="store_true",
+                        help="lift the halt so the bot may open positions again")
+    parser.add_argument("--by", default=os.environ.get("USER", "operator"),
+                        help="who is clearing it, recorded in the file")
+    args = parser.parse_args(argv)
+
+    if halt is None:
+        halt = DrawdownHalt(_default_path())
+    current = halt.record()
+    print(f"drawdown halt file: {halt.path}")
+    print(f"  {current.describe()}")
+    if current.state:
+        # Labelled, because on a cleared halt this is the book as it was when
+        # the halt was armed, not the book now -- and an unlabelled table of
+        # numbers under "not halted" reads as the current state, which is the
+        # kind of quiet wrongness this project treats as a defect.
+        print("  the book as it was when that halt was armed:"
+              if not current.halted else "  the book that tripped it:")
+        for key, value in current.state.items():
+            print(f"    {key:<24} {value}")
+
+    if not current.halted:
+        return 0
+    if not args.clear:
+        print(f"\nnothing was written. To lift this halt: {CLEAR_COMMAND}")
+        return 1
+    if halt.clear(by=args.by):
+        after = halt.record()
+        print(f"\ncleared by {args.by}. The bot may open positions again on "
+              f"its next cycle; exits were never stopped.")
+        if after.resume_below is not None:
+            # Said plainly, because the alternative reading -- "the halt is off"
+            # -- is wrong and would be discovered at the worst moment.
+            print(f"\nThis acknowledges THIS drawdown and no further one: the "
+                  f"halt arms again the moment float equity falls below "
+                  f"${after.resume_below:,.2f}.")
+            state = after.state or {}
+            fl = state.get("float")
+            if fl:
+                print(f"The float is still ${float(fl):,.2f}. If you mean to go "
+                      f"on trading at the size that is actually left, lower it "
+                      f"-- TBOT_CAPITAL, or the capital row in the settings "
+                      f"table -- rather than leaving a float the book can no "
+                      f"longer fill.")
+        return 0
+    print("\nthe halt could not be cleared; it still stands")
+    return 1
+
+
+if __name__ == "__main__":                          # pragma: no cover
+    raise SystemExit(main())

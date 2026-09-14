@@ -15,7 +15,7 @@ from tbot.config import DEFAULTS, ConfigError, load_config
 
 def test_defaults_load_without_env():
     cfg = load_config(env={})
-    assert cfg["capital"] == 1000.0
+    assert cfg["capital"] == 500.0
     assert cfg["max_position_fraction"] == 0.50
     assert cfg["symbol"] == "TSLA"
 
@@ -80,21 +80,36 @@ def test_thresholds_permit_the_intended_trade_profile():
     """The friction budget must buy a day's trading without licensing churn.
 
     The floor used to be "one 15-30 wide debit spread, cheapest observed
-    round-trip friction $40". That requirement is gone at $1,000, and saying so
-    matters more than the number: R1 refuses every spread below the $2,000 Reg
-    T margin floor, so a budget sized to afford one would be sized for an
+    round-trip friction $40". That requirement is gone at this size, and saying
+    so matters more than the number: R1 refuses every spread below the $2,000
+    Reg T margin floor, so a budget sized to afford one would be sized for an
     instrument this account cannot hold. The book here is single legs.
 
-    What replaces it is measured. This bot's own fills, 2026-09-08 to 09-11,
-    cost $6.50 to $12.50 a round trip with a busiest session of $30.00, so a
-    budget that cannot reach $30 cannot pay for a day the bot has really had.
-    The ceiling is unchanged: above 5% of capital a day, the budget stops
-    capping churn and starts funding it.
+    The floor then became $30.00, "the busiest measured session", and **that
+    floor is wrong at a $500 float and is replaced rather than lowered**. The
+    $30.00 session was 2026-09-08..09-11: three concurrent positions under an
+    $800 per-contract cap on a $1,000 book. This float allows one position at
+    $250, so a day like that is not expensive here, it is arithmetically
+    impossible -- and a budget sized for a day the account cannot have is no
+    budget at all. Holding the old number would have forced
+    `daily_friction_budget_fraction` to 6% of a $500 float, which is above the
+    ceiling the same test enforces two lines down.
+
+    What replaces it is the round trip this float can actually buy, measured on
+    the two books that describe it: $4 median across the 47 affordable
+    contracts in the delta band on the live chain 2026-09-14, and $10.00 for
+    the one real fill this bot has made inside the $250 cap. $25.00 buys
+    between two and six of those, which is more round trips than one
+    concurrent position has any business making in a session.
+
+    The ceiling is unchanged and is the binding one: above 5% of capital a day
+    the budget stops capping churn and starts funding it.
     """
     cfg = load_config(env={})
     budget = cfg["capital"] * cfg["daily_friction_budget_fraction"]
-    assert budget >= 30.0, (
-        "the busiest measured session cost $30.00 of friction")
+    assert budget >= 2 * 10.00, (
+        "the budget must pay for at least two round trips at the $10.00 this "
+        "bot's own fill inside the per-contract cap actually cost")
     assert budget <= 0.05 * cfg["capital"], "must still prevent churn"
 
 
@@ -123,39 +138,53 @@ def test_the_friction_budget_covers_the_day_the_other_limits_allow():
 
 
 def test_the_defaults_describe_the_account_that_actually_exists():
-    """$1,000, and every limit sized from it rather than from $5,000.
+    """$500 of float, and every limit sized from it rather than from $1,000.
 
     The audit that prompted this found the defaults still describing the
     $5,000 virtual training account: a $250 position limit against an $800
     per-contract cap, a $500-a-day intent against a $1,600 budget. Each number
     is argued where it is declared; this pins the set of them together, because
     the failure was never one wrong number, it was five that no longer agreed.
+
+    ``capital`` is now the **float** -- the only money that ever trades. Profit
+    above it is swept into a reserve that ratchets up and never comes back, so
+    these limits keep meaning the same thing however well the book does.
     """
     cfg = load_config(env={})
-    assert cfg["capital"] == 1000.0
+    assert cfg["capital"] == 500.0
+    assert cfg["drawdown_halt_fraction"] == 0.50
     assert cfg["max_concurrent_positions"] == 1
-    assert cfg["max_cost_per_contract"] == 500.0
-    assert cfg["daily_trading_budget"] == 900.0
-    assert cfg["kill_switch_daily_loss_fraction"] == 0.32
-    # Two positions at the cap, inside the 60% portfolio ceiling. A third would
-    # ask for $750 against $600 and R15 would refuse it.
+    assert cfg["max_cost_per_contract"] == 250.0
+    assert cfg["daily_trading_budget"] == 450.0
+    assert cfg["kill_switch_daily_loss_fraction"] == 0.50
+    # One position at the cap, inside the 60% portfolio ceiling. A second would
+    # ask for $500 against $300 and R15 would refuse it.
     committed = cfg["max_concurrent_positions"] * cfg["max_cost_per_contract"]
     assert committed <= cfg["capital"] * cfg["max_total_exposure_fraction"]
+    # The per-contract cap is the per-position limit exactly, so neither makes
+    # the other unreachable.
+    assert cfg["capital"] * cfg["max_position_fraction"] == cfg["max_cost_per_contract"]
 
 
 def test_operator_limits_are_present():
-    """$900 of premium a day, $500 per contract, no practical trade count.
+    """$450 of premium a day, $250 per contract, no practical trade count.
 
-    The per-contract cap has moved four times -- $150, $400, $800, and now $250
-    for the $1,000 account -- and twice the decision was made and never applied.
-    That is why this pins the numbers rather than trusting the comment beside
-    them. $500 is the 50% position cap at a $1,000 book exactly, and the count
-    is parked at the top of its bound because what bounds the day is money.
+    The per-contract cap has moved five times -- $150, $400, $800, $500 and now
+    $250 for the $500 float -- and twice the decision was made and never
+    applied. That is why this pins the numbers rather than trusting the comment
+    beside them.
+
+    $250 is the 50% position cap at a $500 float exactly. $450 is the largest
+    daily budget the friction guard leaves available: the most a compliant day
+    can cost is ``daily_trading_budget * max_spread_fraction``, and that has to
+    stay strictly under R7's ``capital * daily_friction_budget_fraction`` of
+    $25.00, which puts the budget under $500. The count is parked at the top of
+    its bound because what bounds the day is money.
     """
     cfg = load_config(env={})
-    assert cfg["daily_trading_budget"] == 900.0
+    assert cfg["daily_trading_budget"] == 450.0
     assert cfg["max_trades_per_day"] == 500
-    assert cfg["max_cost_per_contract"] == 500.0
+    assert cfg["max_cost_per_contract"] == 250.0
 
 
 def test_the_delta_band_reaches_what_the_contract_cap_allows():
@@ -395,7 +424,7 @@ def test_a_changed_default_is_not_silently_overridden_by_a_stale_settings_row():
     assert set(drifted) == set(stale), "every disagreement must be reported"
 
     reported = " ".join(config_sync.describe(drifted))
-    assert "5000.0" in reported and "1000.0" in reported
+    assert "5000.0" in reported and "500.0" in reported
     assert config_sync.REMEDY in reported, "a warning must name its remedy"
 
     # And the merge that app.py performs still lets the row win, loudly.

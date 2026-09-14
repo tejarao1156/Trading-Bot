@@ -38,6 +38,7 @@ from tbot.ops.health import (
     Level,
     venue_halt_reason,
 )
+from tbot.risk.drawdown import CLEAR_COMMAND, DrawdownHalt, float_state
 from tbot.risk.exits import (
     ExitRules,
     exit_limit,
@@ -85,6 +86,19 @@ class CycleResult:
     ``None`` for every broker that is this process. See
     :func:`tbot.ops.health.venue_halt_reason`.
     """
+    drawdown_halt: str | None = None
+    """Why no position was opened on this cycle, when the float is drawn down.
+
+    A separate field from ``venue_halt`` because they are opposite failures and
+    the difference is the whole point. The venue halt stops entries *and* exits,
+    because the venue cannot be reached at all. This one stops entries only: the
+    venue is reachable and the desk is choosing not to add risk, so the exit
+    stage runs exactly as it would on any other cycle.
+
+    Set on every cycle the halt stands, whether or not it was armed on this one,
+    so the record of the session says the desk was shut rather than merely
+    saying nothing was bought.
+    """
 
     @property
     def traded(self) -> bool:
@@ -128,6 +142,8 @@ class CycleResult:
             # First among the trailing flags and in capitals, because it is the
             # only one that means an open position cannot be closed.
             bits.append("VENUE HALTED")
+        if self.drawdown_halt:
+            bits.append("DRAWDOWN HALT")
         if self.errors:
             bits.append(f"errors {len(self.errors)}")
         if self.truncated:
@@ -186,6 +202,19 @@ class Engine:
     last_snapshot: ChainSnapshot | None = None
     last_clusters: list[NewsCluster] = field(default_factory=list)
     exit_rules: ExitRules | None = field(default_factory=ExitRules)
+    drawdown_halt: DrawdownHalt | None = None
+    """The cumulative drawdown latch, or ``None`` for an engine without one.
+
+    Optional so every existing construction -- the tests, the lab, a replay --
+    behaves exactly as before, and so the halt is a deliberate wiring decision
+    rather than something a Portfolio acquires by existing. ``app.build``
+    supplies one pointed at the data directory; nothing else does.
+
+    A component that is built, tested and never called is not a feature, so the
+    call path is short and stated: ``build`` constructs it, ``tick`` reads it
+    after exits and before the open gate, and
+    ``python -m tbot.risk.drawdown --clear`` is the only thing that lifts it.
+    """
     on_order: Callable[[PlacedOrder], None] | None = None
     """Called after every successful submit, entry and exit alike.
 
@@ -292,6 +321,14 @@ class Engine:
         killed, kill_why = self._kill_switch(local.date(), marks)
         if killed:
             result.errors.append(kill_why)
+        # The cumulative drawdown halt, read and armed here rather than at the
+        # gate it controls. The float does not move while the market is shut, so
+        # the answer is the same either way -- but recording it on every cycle
+        # means the dashboard carries the numbers overnight and through a
+        # weekend, which is exactly when an operator has time to act on them.
+        result.drawdown_halt = self._drawdown_gate(marks)
+        if result.drawdown_halt:
+            result.errors.append(result.drawdown_halt)
         # The venue's own last self-report, read and never re-taken. The loop
         # takes exactly one liveness round trip per cycle, immediately before
         # this tick, and a second one from in here would double the request rate
@@ -370,6 +407,23 @@ class Engine:
                 result.exits = self._run_exits(now, marks, snapshot, started)
             except Exception as exc:
                 result.errors.append(f"exits: {type(exc).__name__}: {exc}")
+
+        # 5a. The approval gate. **After the exits, deliberately.**
+        #
+        # A halted desk may not add risk and must still be able to shed it. The
+        # exit stage above has already run on this cycle and is gated on
+        # `may_close` alone, so nothing here can reach it -- which is the whole
+        # distinction from the venue halt, where the venue is unreachable and an
+        # exit cannot be sent at all. Here the venue is reachable and the desk
+        # is choosing not to buy.
+        #
+        # A recorded refusal, never an exception: a cycle never raises, and a
+        # halt that took the loop down would be a second outage rather than a
+        # control. The reason names the remedy, because a warning that names a
+        # problem and not its remedy gets read once.
+        if result.drawdown_halt:
+            result.elapsed_s = time.monotonic() - started
+            return result
 
         if not level.may_open or snapshot is None:
             # Say why, every time.
@@ -803,7 +857,14 @@ class Engine:
         """
         try:
             fraction = float(self.config.get("kill_switch_daily_loss_fraction", 0.05))
-            equity = self.portfolio.equity(marks)
+            # Float equity, not equity. A day's loss has to be measured against
+            # the money that was at risk that day, and swept profit is not:
+            # counting it would make the same dollar loss read as a smaller
+            # fraction every time the reserve grew, so the switch would loosen
+            # exactly as the account accumulated profit it is forbidden to
+            # trade. At a $500 float with a $1,000 reserve the daily brake would
+            # be sized off $1,500 the bot may never touch.
+            equity = self.portfolio.float_equity(marks)
             lost = self.portfolio.day_loss_fraction(day, equity=equity)
             if lost >= fraction > 0:
                 return True, (f"kill switch: {lost:.1%} of equity lost today, "
@@ -811,6 +872,53 @@ class Engine:
         except Exception:
             return False, ""
         return False, ""
+
+    def _drawdown_gate(self, marks) -> str | None:
+        """Latch the cumulative halt if the float is breached, and report it.
+
+        Returns why no position may be opened, or ``None``. It is a string on
+        **every** cycle the halt stands, not only the one that armed it: a
+        session record that showed the halt once and then went quiet would read
+        as though the desk had recovered, and this is the one refusal no later
+        cycle will lift on its own.
+
+        The numbers travel inside that sentence rather than in a field of their
+        own, and that is deliberate. `_record_refusals` writes the message to
+        the rejection table and `summary()` puts it in the log, so the split at
+        the moment of refusal is durable; a separate structured field would have
+        had no reader, and the live split is served fresh by `/api/drawdown`
+        straight off the book.
+
+        Never raises, and a failure here does **not** open the desk. An engine
+        with no latch wired is the only case that returns no halt on an error,
+        and that is the pre-existing behaviour of an engine that was never given
+        one. With a latch present, a read that fails reports as halted, because
+        :meth:`DrawdownHalt.record` treats an unreadable file as a standing halt
+        -- putting money back in the market on the strength of a file nobody
+        could read is the one outcome worth refusing.
+        """
+        if self.drawdown_halt is None:
+            # A real configuration -- the lab, a replay, every test that does
+            # not ask for one -- and not a halt that failed to fire.
+            return None
+        try:
+            state = float_state(self.portfolio, self.config, marks)
+            # `breached` first. `arm` refuses an undrawn book as well, and both
+            # checks exist because the version without either shut a whole $500
+            # float on its first cycle at 0.0% drawdown and wrote the latch to
+            # disk, so every later run started halted.
+            if state.breached:
+                self.drawdown_halt.arm(state, dt.datetime.now(dt.UTC))
+            record = self.drawdown_halt.record()
+        except Exception as exc:
+            log.exception("the drawdown halt could not be read")
+            return (f"DRAWDOWN HALT: the float split or the halt file could "
+                    f"not be read ({type(exc).__name__}: {exc}); no position "
+                    f"is opened until it can be. {CLEAR_COMMAND}")
+        if not record.halted:
+            return None
+        return (f"DRAWDOWN HALT: {record.reason or state.describe()} "
+                f"(now: {state.describe()})")
 
     def _safe_marks(self, result: CycleResult) -> dict[str, float]:
         try:
@@ -876,8 +984,24 @@ class Engine:
 
     def _account_state(self, now: dt.datetime, marks: dict[str, float]) -> AccountState:
         day = market_date(now)
-        cash = self.portfolio.cash
-        equity = self.portfolio.equity(marks)
+        # **Float cash and float equity, never the book's own.**
+        #
+        # Every rule that sizes a position reads `AccountState.equity` -- R2's
+        # per-position cap, R7's friction budget, R15's exposure ceiling, R1's
+        # margin floor -- so a swept profit reaching this field would grow the
+        # float by exactly the amount the sweep removed, and the model would be
+        # defeated rather than bent. On the operator's own example that is the
+        # difference between a $500 float and an $850 one after two winners.
+        #
+        # `cash` is reduced by the same reserve, and it has to be. Realised
+        # profit lands in cash, so a reserve carved out of equity and left in
+        # cash would be counted as swept and still be spendable -- and R15 and
+        # R16 measure exposure as `equity - cash`, which only stays equal to the
+        # marked value of the open positions while both sides move together.
+        # Take it out of one and that difference becomes "positions minus
+        # reserve", which understates exposure and can go negative.
+        cash = self.portfolio.float_cash
+        equity = self.portfolio.float_equity(marks)
 
         # Buying power and maintenance excess are two different broker facts,
         # and they were one expression -- `max(cash, 0.0)` -- passed twice, so
@@ -887,7 +1011,9 @@ class Engine:
         # option has no loan value (Reg T grants it none under nine months, and
         # nothing here is held that long), so the maintenance requirement is
         # 100% of its market value and `equity - held_at_market` reduces to
-        # cash. That is a property of a fully paid long-premium book, not an
+        # cash -- to *float* cash now, on both sides, which is the reading that
+        # keeps buying power from spending a reserve that has been swept out of
+        # the float. That is a property of a fully paid long-premium book, not an
         # accident of the code, and it stops being true the moment the account
         # holds anything on margin -- at which point both figures must come
         # from the broker's own reported fields rather than from this book.

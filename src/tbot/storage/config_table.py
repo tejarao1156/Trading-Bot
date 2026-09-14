@@ -122,6 +122,18 @@ BOUNDS: dict[str, tuple[float, float]] = {
     "max_trades_per_day": (1, 500),
     "daily_friction_budget_fraction": (0.001, 0.25),
     "kill_switch_daily_loss_fraction": (0.005, 0.50),
+    # The cumulative drawdown halt, as a share of the float. The floor is the
+    # part that matters: below about 5% the halt fires on ordinary variance and
+    # an operator who has to clear it several times a week stops reading it,
+    # which is how a control becomes a formality. The ceiling leaves it able to
+    # protect something -- at 0.95 the float is all but gone before it speaks.
+    #
+    # Zero is deliberately *outside* the range, so a row cannot disable the
+    # halt. Turning the one control that waits for a human into a no-op is a
+    # larger decision than a shared settings table should be able to make on its
+    # own; `TBOT_DRAWDOWN_HALT_FRACTION=0` on the host still does it, which is
+    # this host speaking about this host.
+    "drawdown_halt_fraction": (0.05, 0.95),
     # Decision quality.
     #
     # The floor was 0.50, on the reasoning that "a threshold at or below a coin

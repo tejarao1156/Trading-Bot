@@ -47,6 +47,7 @@ from tbot.engine import CycleResult
 from tbot.market_calendar import ET, session_for
 from tbot.ops import instance_lock
 from tbot.ops.health import SourceRegistry
+from tbot.risk.drawdown import CLEAR_COMMAND, float_state
 from tbot.risk.exits import ExitRules, trading_hours_between
 from tbot.risk.portfolio import Portfolio
 from tbot.risk.rules import passes_liquidity
@@ -657,6 +658,20 @@ class DashboardState:
 
     lab: object | None = None
     """The Strategy Lab, for the leaderboard the readiness gate grades."""
+
+    drawdown_halt: object | None = None
+    """The cumulative drawdown latch, **read only**.
+
+    ``/api/drawdown`` asks it whether a halt stands and renders the numbers it
+    was armed with. Nothing here writes it and no route can: clearing a halt is
+    an operator act on the command line, and a button that did it from this page
+    would be the second path into the market that the read-only rule exists to
+    prevent.
+
+    ``None`` means the page has no latch to read, which is the honest state for
+    an engine built without one and is rendered as "not wired", never as "not
+    halted".
+    """
 
     venue_status: VenueStatus | None = None
     """The venue's last self-report, cached by the loop. **Nothing writes it.**
@@ -1374,14 +1389,27 @@ def _webull_mandate(state: DashboardState, positions: list[dict]) -> dict[str, A
         "committed_elsewhere": round(elsewhere, 2),
         "cash": pf.cash if pf is not None else None,
         "equity": pf.equity(marks) if pf is not None else None,
+        # The two the mandate panel would otherwise be read wrongly without.
+        # `equity` here is the **whole book**, which after a winning run is the
+        # float plus a reserve the bot may never touch -- so an operator
+        # reading it as money to trade with would be reading it as the number
+        # it was before the float model existed. `reserve` names the part that
+        # is out, and `float_equity` is what every risk rule actually sizes off.
+        # The full split, and the halt, are on their own panel.
+        "reserve": pf.reserve if pf is not None else None,
+        "float_equity": pf.float_equity(marks) if pf is not None else None,
         "realised": pf.realised_pnl if pf is not None else None,
         "fees_paid": pf.fees_paid if pf is not None else None,
         "basis": (
-            "capital is the operator's mandate from configuration. committed "
-            "is the cost basis of the open positions at this venue, so "
-            "remaining is the part of the mandate not in the market -- not "
-            "spendable cash, which carries realised profit and fees and is "
-            "shown separately. None of these is the venue's own balance."),
+            "capital is the operator's FLOAT from configuration -- the only "
+            "money that ever trades. committed is the cost basis of the open "
+            "positions at this venue, so remaining is the part of the float "
+            "not in the market -- not spendable cash, which carries realised "
+            "profit and fees and is shown separately. equity is the whole "
+            "book; reserve is the swept profit inside it that may never be "
+            "traded, and float_equity is equity less that reserve, which is "
+            "what every risk rule sizes off. None of these is the venue's own "
+            "balance."),
     }
 
 
@@ -1573,25 +1601,98 @@ def create_app(state: DashboardState) -> FastAPI:
             "cycles": len(view.cycles),
         }
 
+    @app.get("/api/drawdown")
+    def drawdown() -> dict[str, Any]:
+        """The float, the reserve, how far the halt is, and how to clear it.
+
+        Four numbers and a command, and every one is here because a warning that
+        states a condition without the numbers behind it or the act that ends it
+        gets read once. The panel is the operator's only view of a control that
+        deliberately does not resolve itself.
+
+        ``available`` false is "this page has nothing to tell you", which is not
+        the same as "nothing is halted" and must not render as calm.
+
+        Read only. There is no route that arms or clears this, by design.
+        """
+        pf = state.portfolio
+        halt = state.drawdown_halt
+        if pf is None:
+            return {"available": False,
+                    "why": "no book is published to this page yet",
+                    "clear_command": CLEAR_COMMAND}
+        fs = float_state(pf, state.config, state.view.marks)
+        payload: dict[str, Any] = {
+            "available": True,
+            "clear_command": CLEAR_COMMAND,
+            **fs.as_json(),
+        }
+        if halt is None:
+            # Not wired, and said so. An engine with the numbers and no latch
+            # cannot halt, and rendering that as "not halted" would be the
+            # dashboard asserting a safety property nobody had built.
+            payload.update({"latched": None, "armed": False,
+                            "why": "no drawdown latch is wired to this page"})
+            return payload
+        record = halt.record()
+        payload.update({
+            "latched": record.halted,
+            "armed": record.halted,
+            "armed_at": record.armed_at,
+            "reason": record.reason,
+            "cleared_at": record.cleared_at,
+            "cleared_by": record.cleared_by,
+            # What a past clear acknowledged. The halt arms again below it, so
+            # a page that showed "not halted" without it would be describing a
+            # desk as free when it is one loss from stopping.
+            "resume_below": record.resume_below,
+            # The state as it was when the halt latched, which is not the state
+            # now. Both are served: an operator reading this hours later needs
+            # to know what tripped it as well as where the book stands.
+            "armed_state": record.state,
+            "path": str(getattr(halt, "path", "")),
+        })
+        return payload
+
     @app.get("/api/account")
     def account() -> dict[str, Any]:
         pf = state.portfolio
         if pf is None:
             return {"available": False}
         today = market_date(dt.datetime.now(dt.UTC))
-        budget = float(state.config.get("capital", 0)) * float(
+        # One marks mapping for every answer below, and it is taken first for
+        # that reason. Read twice from the state they can be two different
+        # cycles', which is how equity and the list of contracts that could not
+        # be priced end up disagreeing about the same book -- an equity that
+        # counts a position the line beneath it calls unpriceable. The friction
+        # budget now depends on the same mapping, so it had to join them rather
+        # than take a read of its own.
+        marks = state.view.marks
+        # The budget R7 actually applies, which is the fraction of **float
+        # equity**, not of the configured float. The two are equal only while
+        # the book is exactly whole; after any loss the panel's figure was the
+        # larger of the two, so the page showed room the gate would refuse.
+        # This repository has already fixed the same class of thing on the
+        # profit target: show the number that fires.
+        budget = pf.float_equity(marks) * float(
             state.config.get("daily_friction_budget_fraction", 0)
         )
-        # One marks mapping for both answers below. Read twice from the state
-        # they can be two different cycles', which is how equity and the list of
-        # contracts that could not be priced end up disagreeing about the same
-        # book -- an equity that counts a position the line beneath it calls
-        # unpriceable.
-        marks = state.view.marks
         return {
             "available": True,
             "cash": pf.cash,
             "equity": pf.equity(marks),
+            # The split, beside the totals rather than instead of them. `cash`
+            # and `equity` stay the whole book, because that is what the account
+            # holds and a panel that quietly renamed them would be answering a
+            # question about the mandate with a number about the account -- the
+            # mistake the venue-balance box already exists to prevent. What the
+            # risk engine actually sizes off is `float_equity`, and it is here
+            # so the page can never show a gate against a figure it does not
+            # display.
+            "reserve": pf.reserve,
+            "float": pf.float_amount,
+            "float_cash": pf.float_cash,
+            "float_equity": pf.float_equity(marks),
             "realised_pnl": pf.realised_pnl,
             "fees_paid": pf.fees_paid,
             "friction_today": pf.friction_spent(today),

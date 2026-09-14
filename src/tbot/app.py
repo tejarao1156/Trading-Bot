@@ -82,6 +82,16 @@ from tbot.ops.health import CapabilityLadder, SourceRegistry
 from tbot.ops.supervisor import Checkpoint, Restart, Supervisor, Watchdog
 from tbot.research.lab import StrategyLab
 from tbot.research.trials import TrialRegistry
+from tbot.risk.drawdown import (
+    CLEAR_COMMAND,
+    DrawdownHalt,
+)
+from tbot.risk.drawdown import (
+    FILENAME as DRAWDOWN_FILE,
+)
+from tbot.risk.drawdown import (
+    float_state as drawdown_state,
+)
 from tbot.risk.order import Leg, OrderIntent, Side
 from tbot.risk.rules import passes_liquidity
 from tbot.storage.config_sync import apply_overlay
@@ -1237,6 +1247,14 @@ def _refusal_code(err: str) -> str:
         # and the two could not look more different: one is a quieter desk, the
         # other is an open position that cannot be closed.
         return "VENUE_HALT"
+    if err.startswith("DRAWDOWN HALT"):
+        # Its own code as well, and for the opposite reason to VENUE_HALT. That
+        # one means an open position cannot be closed. This one means the desk
+        # is refusing to *add* risk while everything it holds can still be
+        # sold, and it is the only refusal in this list that a new cycle will
+        # never lift: it stands until an operator clears it, so a column of
+        # these is not a quiet day, it is a stopped desk waiting on a person.
+        return "DRAWDOWN_HALT"
     if "forbids opening" in err:
         return "LEVEL_SHUT"
     if err.startswith("ingest over budget"):
@@ -2261,6 +2279,19 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
         _note_opening_drive(drive_log, order)
         record_order(conn, order, underlying=config["symbol"])
 
+    # The cumulative drawdown latch, on disk beside `lessons.json` and
+    # `checkpoint.json`. Constructed here and read by `Engine.tick`; the only
+    # thing that lifts it is an operator running the command it names, which
+    # this process cannot do to itself.
+    #
+    # Said at ERROR on the way up, before a single cycle runs. A bot that comes
+    # back from a restart and quietly opens nothing looks exactly like a quiet
+    # tape, and this is the one state where that reading is wrong and expensive.
+    drawdown = DrawdownHalt(Path(config["data_dir"]) / DRAWDOWN_FILE)
+    standing = drawdown.record()
+    if standing.halted:
+        log.error("starting HALTED: %s", standing.reason or standing.describe())
+
     # Explicit `or` chain, and the order is the policy: an injected broker wins
     # (that is how the tests and the lab supply their own), then the live venue
     # if and only if the host armed it, and the simulator otherwise. The
@@ -2268,6 +2299,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
     engine = Engine(
         ladder=CapabilityLadder(registry),
         portfolio=rebuild_portfolio(conn, float(config["capital"])),
+        drawdown_halt=drawdown,
         broker=broker or _live_broker(
             os.environ, armed=_WEBULL_ARMED_AT_START) or SimulatedBroker(
             # The decision may act on a corrected mark, so the fill is priced
@@ -2291,6 +2323,12 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
     )
     _seed_todays_spend(engine, conn, now=dt.datetime.now(dt.UTC))
     dashboard.portfolio = engine.portfolio
+    # Read-only, like everything else the dashboard holds. The panel needs the
+    # record to render the halt and the command that lifts it; there is no route
+    # that writes it, and there never will be -- an interface that could clear a
+    # halt would be a second path into the market, which is the reason the
+    # dashboard is read-only in the first place.
+    dashboard.drawdown_halt = drawdown
     ckpt = Checkpoint(Path(config["sqlite_path"]).with_name("checkpoint.json"))
     learning = LearningLoop(
         path=Path(config["sqlite_path"]).with_name("lessons.json"))
@@ -2336,9 +2374,25 @@ def main(argv: list[str] | None = None) -> int:
                         help="start automatically at login and after a crash")
     parser.add_argument("--uninstall-service", action="store_true")
     parser.add_argument("--service-status", action="store_true")
+    parser.add_argument("--clear-halt", action="store_true",
+                        help="lift a cumulative drawdown halt so the bot may "
+                             "open positions again. The same act as "
+                             f"`{CLEAR_COMMAND}`, which is the command the "
+                             "halt message itself names; both run one "
+                             "implementation so they cannot diverge")
     args = parser.parse_args(argv)
     if args.dry_run and args.live:
         parser.error("--dry-run and --live contradict each other; pick one")
+
+    if args.clear_halt:
+        # Before `build()`, deliberately. Clearing a halt has to work on a host
+        # whose Postgres is unreachable, whose sources are all down, or whose
+        # settings table is refusing rows -- none of which has anything to do
+        # with the operator's decision, and every one of which `build` does work
+        # that can fail on.
+        from tbot.risk import drawdown
+
+        return drawdown.main(["--clear"])
 
     if args.install_service or args.uninstall_service or args.service_status:
         from tbot.ops import service
@@ -2561,8 +2615,37 @@ def _print_status(app: Application) -> None:
     session = session_for(now.astimezone(ET).date())
     print("Trading-Bot status")
     print(f"  symbol            {cfg['symbol']}")
-    print(f"  capital           ${cfg['capital']:,.0f} ({cfg['account_type']})")
+    print(f"  float             ${cfg['capital']:,.0f} ({cfg['account_type']}) "
+          f"-- the only money that trades")
     print(f"  dry run           {cfg['dry_run']}")
+    # The float split and the halt, near the top, because a halted desk whose
+    # status reports its liquidity gate first is a status nobody reads to the
+    # end. Guarded: a status print must never be the thing that fails.
+    # Named `split`, not `state`. `state` is this module's name for the
+    # DashboardState throughout, and `test_the_proposer_reads_only_fields_the_
+    # dashboard_state_declares` walks the AST for every attribute read off a
+    # local called `state` -- so a second meaning for the name here reads as the
+    # proposer reaching for fields the dashboard does not declare, which is a
+    # defect that has already cost this bot 26 consecutive live cycles.
+    try:
+        split = drawdown_state(app.engine.portfolio, cfg, {})
+        record = (app.engine.drawdown_halt.record()
+                  if app.engine.drawdown_halt is not None else None)
+        print(f"  reserve           ${split.reserve:,.2f} swept out of the "
+              f"float (ratchets up; never funds a loss)")
+        print(f"  float equity      ${split.realised_float_equity:,.2f} "
+              f"realised -- what every risk rule sizes off")
+        if record is not None and record.halted:
+            print(f"  DRAWDOWN HALT     armed {record.armed_at}. No position "
+                  f"will be opened. Exits still run.")
+            print(f"                    clear it with: {CLEAR_COMMAND}")
+        else:
+            print(f"  drawdown halt     not armed: ${split.distance_to_halt:,.2f} "
+                  f"of further realised loss reaches the "
+                  f"${split.halt_level:,.2f} level "
+                  f"({split.halt_fraction:.0%} of the float)")
+    except Exception as exc:                          # pragma: no cover - guard
+        print(f"  drawdown halt     could not be read: {type(exc).__name__}")
     print(f"  max position      {cfg['max_position_fraction']:.0%}")
     print(f"  liquidity gate    premium >= ${cfg['min_premium']:.2f}, "
           f"spread <= {cfg['max_spread_fraction']:.0%}, OI >= {cfg['min_open_interest']}")

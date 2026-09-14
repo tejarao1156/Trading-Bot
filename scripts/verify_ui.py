@@ -58,6 +58,14 @@ PANELS = [
     ("Webull balance box",  "webullbroker", False),
     ("Webull positions",    "webullpos",    False),
     ("Webull trades",       "webulltrades", False),
+    # The float, the reserve and the drawdown halt. The numbers and the note may
+    # never be empty -- a halt this operator cannot see is a halt that stops the
+    # desk in silence, and "no reading" is itself something the panel has to
+    # say. The banner is empty exactly when nothing is halted, which is the one
+    # of these four that is legitimately blank most of the time.
+    ("Float split",         "ddkv",         False),
+    ("Drawdown note",       "ddnote",       False),
+    ("Drawdown banner",     "ddhalt",       True),
 ]
 
 

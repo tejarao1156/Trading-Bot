@@ -212,6 +212,19 @@
 </header>
 
 <main>
+  <!-- The float, the reserve and the halt. First on the page, above the news,
+       because a halted desk is the one thing that changes how everything below
+       it should be read -- and because this halt, unlike every other control in
+       the system, does not resolve itself. It waits for the operator, so the
+       operator has to see it without going to look. -->
+  <section class="s12">
+    <h2 class="big">The float <span class="tag" id="t-float">the only money that trades · reserve ratchets up · halt waits for you</span></h2>
+    <div class="halt" id="ddhalt"></div>
+    <dl class="kv" id="ddkv"></dl>
+    <div class="bar" style="margin-top:8px"><i id="ddbar"></i></div>
+    <div class="muted" id="ddnote" style="font-size:10px;margin-top:6px"></div>
+  </section>
+
   <section class="s12">
     <h2 class="big">Breaking news <span class="tag" id="t-news"></span></h2>
     <div class="cols">
@@ -1018,11 +1031,19 @@ function renderWebull(w){
   const m=w.mandate||{};
   const over=m.capital!=null&&m.remaining!=null&&m.remaining<0;
   const rows=[
-    ["Mandate (ours)", money(m.capital), m.capital==null?"warn":""],
+    ["Float (ours) — the only money that trades", money(m.capital), m.capital==null?"warn":""],
     ["Bought — committed here", money(m.committed), ""],
-    ["Remaining of mandate", money(m.remaining), over?"bad":""],
+    ["Remaining of float", money(m.remaining), over?"bad":""],
     ["Cash (spendable)", money(m.cash), ""],
-    ["Equity", money(m.equity), ""],
+    // Equity is the WHOLE book. After a winning run that is the float plus a
+    // reserve the bot may never touch, so it is labelled as such and the two
+    // numbers that qualify it sit directly underneath. Read as "money to trade
+    // with" it is the pre-float-model number, which is the misreading the
+    // reserve exists to prevent.
+    ["Equity (whole book, float + reserve)", money(m.equity), ""],
+    ["— of which reserve, swept out and untradeable", money(m.reserve),
+     m.reserve>0?"pos":""],
+    ["— float equity, what the risk rules size off", money(m.float_equity), ""],
     ["Realised", money(m.realised),
      m.realised>0?"pos":m.realised<0?"bad":""],
     ["Fees paid", money(m.fees_paid), ""],
@@ -1432,6 +1453,97 @@ function newsCard(r){
   return d;
 }
 
+// The float split and the cumulative drawdown halt.
+//
+// Five things, and every one is here because the alternative has a name. The
+// numbers, because a banner that says "halted" and not how far or from what
+// cannot be acted on. The remedy, because a warning that names a problem and
+// not its remedy gets read once -- this project has already paid for that with
+// a settings row logged as refused on every cycle until nobody read the log.
+// And the fact that exits still run, because a reader who assumes this is the
+// venue halt would believe an open position is stranded when it is not.
+function renderDrawdown(d){
+  const kv=$("ddkv"), banner=$("ddhalt"), bar=$("ddbar"), note=$("ddnote");
+  if(!kv) return;
+  if(!d||!d.available){
+    // "This page knows nothing" is not "nothing is wrong", and must not read
+    // as calm.
+    kv.innerHTML='<dt>float</dt><dd class="warn">no reading</dd>';
+    banner.className="halt"; banner.innerHTML=""; bar.style.width="0%";
+    note.textContent=(d&&d.why)||"/api/drawdown did not answer. Nothing here is current.";
+    return;
+  }
+  const level=d.halt_level, fe=d.realised_float_equity, mfe=d.float_equity;
+  const near=d.distance_to_halt!=null&&d.float!=null&&d.distance_to_halt<=d.float*0.15;
+  const rows=[
+    ["Float — the only money that trades", money(d.float), ""],
+    ["Reserve — swept out, never comes back", money(d.reserve), d.reserve>0?"pos":""],
+    ["Float equity (realised) — what the rules size off", money(fe),
+     d.breached?"bad":near?"warn":""],
+    ["Float equity (marked, open positions at last price)", money(mfe), ""],
+    ["Drawn down", (d.drawdown_fraction*100).toFixed(1)+"%", d.breached?"bad":near?"warn":""],
+    ["Halt level ("+Math.round(d.halt_fraction*100)+"% of the float)", money(level), ""],
+    ["Further realised loss before the halt", money(d.distance_to_halt),
+     d.breached?"bad":near?"warn":""],
+  ];
+  kv.innerHTML=rows.map(([a,b,c])=>
+    `<dt>${a}</dt><dd${c?` class="${c}"`:""}>${b}</dd>`).join("");
+
+  // How much of the float is left, against the halt level. Full is whole.
+  //
+  // `d.armed` colours it, not `d.breached`: a latch stands until an operator
+  // lifts it, so a book that has since recovered is still a stopped desk. A
+  // green bar under a red banner would invite exactly the wrong reading.
+  const span=d.float-level;
+  const left=span>0?Math.max(0,Math.min(1,(fe-level)/span)):0;
+  bar.style.width=(left*100).toFixed(1)+"%";
+  bar.style.background=(d.breached||d.armed)?"var(--bad)":near?"var(--warn)":"var(--good)";
+
+  if(d.latched===null){
+    // An engine with the numbers and no latch cannot halt. Saying "not halted"
+    // would be this page asserting a safety property nobody built.
+    banner.className="halt"; banner.innerHTML="";
+    note.textContent=(d.why||"no drawdown latch is wired")
+      +" — these numbers are a reading, not a control.";
+    return;
+  }
+  if(d.armed){
+    banner.className="halt on";
+    const armed=d.armed_state||{};
+    banner.innerHTML=`<b>⚠ DRAWDOWN HALT — NO NEW POSITION WILL BE OPENED</b><br>`
+      +`This is <b>not</b> a venue outage. The venue is reachable and `
+      +`<b>exits still run</b>: everything held can still be closed. `
+      +`What has stopped is buying.`
+      +`<span class="held">float ${money(d.float)} · reserve ${money(d.reserve)} `
+      +`· float equity ${money(fe)} · halt level ${money(level)} `
+      +`· ${(d.drawdown_fraction*100).toFixed(1)}% drawn down`
+      +(armed.realised_float_equity!=null
+        ? ` · armed at ${money(armed.realised_float_equity)}` : "")
+      +`</span>`
+      +`<span class="why">Armed ${esc(String(d.armed_at||"").slice(0,19).replace("T"," "))} UTC. `
+      +`It survives restarts and the turn of the trading day, and only you can lift it:`
+      +`<br><b>${esc(d.clear_command||"")}</b></span>`;
+    note.textContent="Read-only, like the rest of this page. There is no button "
+      +"here that lifts a halt — an interface that could act on the bot would be "
+      +"a second path into the market.";
+    return;
+  }
+  banner.className="halt"; banner.innerHTML="";
+  // A cleared halt acknowledged ONE drawdown. It arms again below the level it
+  // was cleared at, so "not halted" without that level would describe a desk as
+  // free when it is one loss away from stopping.
+  note.textContent=(d.cleared_at
+      ? `Last halt cleared ${String(d.cleared_at).slice(0,19).replace("T"," ")} UTC`
+        +`${d.cleared_by?" by "+d.cleared_by:""}`
+        +`${d.resume_below!=null
+            ? `, which acknowledged that drawdown only — it arms again below `
+              +`${money(d.resume_below)}. `
+            : ". "}`
+      : "")
+    +`Not halted. ${money(d.distance_to_halt)} of further realised loss reaches `
+    +`the halt, which would stop new positions until you run: ${d.clear_command}`;
+}
+
 async function refresh(){
   const [st,acct,pos,hp,mk,cy,rj,nw,ct,cf,lr,cl,rg]=await Promise.all([
     get("/api/status"),get("/api/account"),get("/api/positions"),get("/api/health"),
@@ -1446,10 +1558,11 @@ async function refresh(){
   // /api/signals, /api/precedent and /api/refusals were served on every request
   // and read by nothing; tests/test_dashboard_render.py now enumerates the
   // routes so a new one cannot quietly join them.
-  const [sg,pr,rf,rt,od,fr]=await Promise.all([get("/api/signals"),
+  const [sg,pr,rf,rt,od,fr,dd]=await Promise.all([get("/api/signals"),
     get("/api/precedent"),get("/api/refusals"),get("/api/router"),
-    get("/api/opening_drive"),get("/api/freshness")]);
+    get("/api/opening_drive"),get("/api/freshness"),get("/api/drawdown")]);
 
+  renderDrawdown(dd);
   renderBlockers(bl); renderResilience(rs); renderWatchlist(wl); renderFeatures(ft);
   renderLab(lb); renderPnl(pl); renderTrades(tr); renderPotential(pt);
   renderQuote(qt); renderSignals(sg); renderPrecedent(pr); renderRefusals(rf);

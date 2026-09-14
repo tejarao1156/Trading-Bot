@@ -131,7 +131,11 @@ def test_the_rows_the_live_service_was_running_on_are_reported_as_drift():
         "daily_friction_budget_fraction", "llm_timeout_s",
         "max_trades_per_day",
     }
-    assert drifted["capital"] == (5000.0, 1000.0)
+    # $500 now, not $1,000: `capital` became the operator's **float** -- the
+    # only money that ever trades -- and every limit beside it was re-derived
+    # from it. The live row is still 5,000, which is the point: the gap this
+    # report exists to make visible has widened by a factor of ten.
+    assert drifted["capital"] == (5000.0, 500.0)
     assert drifted["llm_timeout_s"] == (25, 10)
 
 

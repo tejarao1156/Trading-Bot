@@ -17,9 +17,18 @@ options. Research and simulation only. Not financial advice, and not connected t
 
 ```bash
 uv venv --python 3.12 .venv && uv pip install -e ".[dev]"
-.venv/bin/tbot --status     # configuration and source health
+.venv/bin/tbot --status     # configuration, the float split, and source health
 .venv/bin/tbot --once       # one cycle against live feeds, dry run
 .venv/bin/python -m pytest  # the suite
+```
+
+**If the desk has halted on drawdown**, it will not open a position again until you
+say so — it survives restarts and the turn of the trading day, by design. Exits keep
+running the whole time, so everything held can still be closed.
+
+```bash
+.venv/bin/python -m tbot.risk.drawdown           # what the halt says, and why
+.venv/bin/python -m tbot.risk.drawdown --clear   # lift it. This is your decision
 ```
 
 ## Start here
@@ -81,15 +90,16 @@ because both sides pay the round trip, and a pair can lose together.
 
 Every rule below is measured, not chosen. The arithmetic is in `docs/PRD.md` section 7.
 
-Values as of 2026-09-09; the authoritative copy with its arithmetic is `src/tbot/config.py`.
+Values as of 2026-09-14; the authoritative copy with its arithmetic is `src/tbot/config.py`.
 
 | Rule | Value | Because |
 |---|---|---|
-| Capital | $5,000 | At $2,000 with a 25% position cap, **zero** contracts on the live TSLA chain fell in the delta 0.40-0.65 band; at $5,000 there are 14. It also clears the $2,000 Reg T floor that spreads require |
+| Float | $500 | The only money that ever trades. Profit above it is swept into a reserve that ratchets up and never returns, so the float does not compound and every limit below keeps meaning the same thing however well the book does. Below the $2,000 Reg T floor, so the book is single legs only |
+| Cumulative drawdown halt | float equity <= 50% of the float | $250, which is one whole position at the cap lost completely. It persists across days **and across restarts**, stops new positions, never stops exits, and is lifted only by `python -m tbot.risk.drawdown --clear`. The daily kill switch is set equal to it so a bad day cannot stop short of it and then reset overnight |
 | Liquidity gate | premium >= $0.50, spread <= 5% of mid, open interest >= 200 | A $2.00 floor left **zero** tradeable contracts. $0.50 leaves 39, at a 3.4% median spread. Below $0.25 the median spread is 100% of mid, which the spread filter rejects anyway |
-| Per-contract cap | $800 | $400 reached 25 candidates at 8.61% theta a day; $800 reaches 75 at 5.54%, for the same $26 of dollar decay. A universe of 25 is too thin to rank |
+| Per-contract cap | $250 | Exactly 50% of the float, which is the per-position limit, so neither makes the other unreachable. Reaches 101 affordable contracts and 47 inside the delta band on the live chain 2026-09-14; the highest purchasable delta is 0.356 |
 | Profit target | >= 10x measured round-trip friction | A $100 target loses 15-46% of itself to the spread |
-| Friction budget | 2.5% of capital a day, at most 30 trades | 1% blocked every wide spread, which is the instrument the friction measurements say to prefer. At a small account, one spread a day really is 2% of capital in spread |
+| Friction budget | 5% of float equity a day ($25.00), at most $450 of premium | The most a compliant day can cost is `daily_trading_budget x max_spread_fraction` = $22.50, and the budget has to clear that strictly or R7 fires on the last trade of precisely the day the other rules allow. 5% is the ceiling above which a budget stops capping churn and starts funding it |
 | Spread width | 15-30 points for multi-day holds | Narrow spreads lose 66% of max profit to friction; wide ones lose 4% |
 | Pricing | Repriced off the real-time underlying, limit orders only, crossing the full half-spread | A 15-minute-stale quote is wrong by $103, nearly 3x the bid-ask. At half the spread only 2.6% of 4,369 limits reached the ask; the rest rest forever while the strategy believes it is in the market |
 
