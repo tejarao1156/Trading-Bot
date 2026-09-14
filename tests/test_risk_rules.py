@@ -196,7 +196,19 @@ def test_r6_rejects_a_missing_target():
 
 
 def test_r7_rejects_once_the_daily_friction_budget_is_spent():
-    d = evaluate(single_leg(), ctx(account=account(friction_spent_today=124.0)))
+    """Spent up to a dollar short of the budget, derived rather than written.
+
+    This held a literal $124, which was a dollar under 2.5% of the $5,000
+    account these helpers build. When the fraction moved to 4.0% for the
+    $1,000 account the budget became $200, the same $124 was comfortably
+    inside it, and a test named for a rejection stopped exercising one while
+    still passing for the trade it allowed.
+    """
+    cfg = load_config(env={})
+    acct = account()
+    almost_spent = (acct.equity * cfg["daily_friction_budget_fraction"]) - 1.0
+    d = evaluate(single_leg(),
+                 ctx(account=account(friction_spent_today=almost_spent)))
     assert "R7" in d.reason_codes
 
 
