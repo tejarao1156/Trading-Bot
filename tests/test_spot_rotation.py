@@ -182,3 +182,114 @@ def test_the_reading_carries_its_own_source_so_provenance_travels():
     assert r.age_s(T0 + dt.timedelta(seconds=30)) == pytest.approx(30.0)
     # A clock that goes backwards is never a negative age.
     assert r.age_s(T0 - dt.timedelta(seconds=30)) == 0.0
+
+
+# ------------------------------------------------- a source's own error bar
+def test_a_source_may_answer_with_its_own_error_bar_and_the_reading_keeps_it():
+    """Pyth publishes a confidence band with every price.
+
+    A source that states its own uncertainty and a caller that stores only the
+    midpoint is "unknown is not zero" run backwards: the number arrives
+    carrying how sure the publisher is, and throwing that away reports it as
+    certain. `poll` takes either a bare price or an object with `.price` and
+    `.conf`, so a source that measures its own error can say so.
+    """
+    class _WithBand:
+        price = 360.4950
+        conf = 0.03
+
+    r = RotatingSpot(sources=[("pyth", lambda: _WithBand())])
+    reading = r.poll(T0)
+    assert reading.price == pytest.approx(360.4950)
+    assert reading.conf == pytest.approx(0.03)
+    assert "0.03" in r.describe(T0), "the band is shown, not hidden"
+
+
+def test_a_source_with_no_band_reports_none_rather_than_a_zero_one():
+    """stockanalysis publishes no error bar. That is unknown, not zero.
+
+    Recording 0.0 would claim the vendor asserted perfect certainty, which it
+    never did -- the same defect as reading Yahoo's absent bid size as a size
+    of zero and making every order unfillable.
+    """
+    r = _rot(360.50)
+    reading = r.poll(T0)
+    assert reading.conf is None
+    assert "+/-" not in r.describe(T0)
+
+
+# --------------------------------------------- corroborating an outside price
+def test_gap_against_measures_an_outside_price_against_the_live_sources():
+    """What `freshmark` actually needs.
+
+    The number the correction moves *towards* is the chain snapshot's own
+    underlying -- same vendor as the book, so nothing is mixed inside the
+    snapshot. What this class supplies is the second opinion that decides
+    whether that number may be trusted, and that is a gap between the
+    snapshot's price and the live sources, not a gap among the live sources
+    alone.
+    """
+    r = _rot(360.50, 360.70)
+    r.poll(T0)
+    r.poll(T0 + dt.timedelta(seconds=60))
+    now = T0 + dt.timedelta(seconds=60)
+    # Widest, not nearest: a corroboration check that quotes its friendliest
+    # source is not a check.
+    assert r.gap_against(360.40, now) == pytest.approx(0.30)
+    assert r.gap_against(360.60, now) == pytest.approx(0.10)
+
+
+def test_gap_against_is_none_when_there_is_nothing_left_to_corroborate_with():
+    """`None` means uncorroborated, and freshmark refuses on it.
+
+    Never 0.0: a snapshot price compared against no live source at all has not
+    been checked, and reporting perfect agreement would switch the correction
+    on with nothing behind it.
+    """
+    r = _rot(360.50)
+    assert r.gap_against(360.50, T0) is None, "nothing polled yet"
+    r.poll(T0)
+    stale = T0 + dt.timedelta(seconds=MAX_READING_AGE_S + 1)
+    assert r.gap_against(360.50, stale) is None, "the only reading aged out"
+
+
+@pytest.mark.parametrize("bad", [None, 0.0, -1.0, float("nan"), float("inf")])
+def test_gap_against_an_unusable_price_is_uncorroborated_not_a_huge_number(bad):
+    """A gap of 360 dollars would read as violent disagreement.
+
+    It is not disagreement; it is a missing input, and the two must not look
+    the same to the guard that reads them.
+    """
+    r = _rot(360.50)
+    r.poll(T0)
+    assert r.gap_against(bad, T0) is None
+
+
+# ------------------------------------- a reading that cost no extra request
+def test_a_reading_already_fetched_elsewhere_joins_the_vote_without_asking():
+    """The dashboard already fetches stockanalysis every cycle.
+
+    Adding it to the rotation as a *source* would ask the same host a second
+    time for a price the process is already holding -- more requests for no
+    more information, from the one project that has already been 429'd off a
+    vendor for exactly that. `note` records what was fetched elsewhere.
+    """
+    calls = []
+
+    def _pyth():
+        calls.append("pyth")
+        return 360.50
+
+    r = RotatingSpot(sources=[("pyth", _pyth)])
+    r.poll(T0)
+    r.note("stockanalysis", 360.70, T0)
+    assert calls == ["pyth"], "noting a reading asks nobody"
+    assert {x.source for x in r.fresh(T0)} == {"pyth", "stockanalysis"}
+    assert r.disagreement(T0) == pytest.approx(0.20)
+
+
+@pytest.mark.parametrize("bad", [None, 0.0, -1.0, float("nan"), "oops"])
+def test_a_noted_price_is_validated_exactly_like_a_polled_one(bad):
+    r = RotatingSpot()
+    assert r.note("stockanalysis", bad, T0) is None
+    assert r.fresh(T0) == []
