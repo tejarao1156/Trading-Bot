@@ -25,13 +25,14 @@ __all__ = [
     "connect",
     "cycle_seconds",
     "declare_cycle_seconds",
+    "has_column",
     "journal_mode",
     "migrate",
     "utcnow_iso",
     "write_lock",
 ]
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 _SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
 
@@ -91,8 +92,23 @@ def journal_mode(conn: sqlite3.Connection) -> str:
     return str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
 
 
-def _has_column(conn: sqlite3.Connection, table: str, column: str) -> bool:
-    return any(r["name"] == column
+def has_column(conn: sqlite3.Connection, table: str, column: str) -> bool:
+    """Whether a table really has a column, asked rather than assumed.
+
+    Public because readers need it too, not only migrations. An archived ledger
+    opened by a script that never migrated is a real case, and `load_fills`
+    catches `sqlite3.Error` and returns `[]` -- so selecting a column that is
+    not there would report thousands of recorded fills as a flat account, in
+    silence, which is the failure mode this whole module is built against.
+    """
+    # Indexed by position, not by name. `connect` sets `row_factory`, but this
+    # is now called on connections it did not open -- a reader handed an
+    # archived ledger, a test's bare `sqlite3.connect` -- and a plain tuple row
+    # raises `TypeError: tuple indices must be integers` on `r["name"]`. That is
+    # not a `sqlite3.Error`, so the callers' guards would not catch it and the
+    # whole endpoint would 500. `PRAGMA table_info` has put the column name in
+    # position 1 since it was introduced.
+    return any(r[1] == column
                for r in conn.execute(f"PRAGMA table_info({table})"))
 
 
@@ -104,7 +120,7 @@ def _add_column(conn: sqlite3.Connection, table: str, column: str,
     invention this migration exists to stop: rows written before the column
     existed do not know their own provenance and must read NULL.
     """
-    if not _has_column(conn, table, column):
+    if not has_column(conn, table, column):
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
 
 
@@ -521,7 +537,7 @@ def _migrate_v3(conn: sqlite3.Connection) -> None:
     Idempotent, like every other migration here: it is the presence of the
     column that decides, so a second start does nothing.
     """
-    if _has_column(conn, "chain_summary", "snapshot_key"):
+    if has_column(conn, "chain_summary", "snapshot_key"):
         return
 
     survivor, collapsed = _legacy_chain_keys(conn)
@@ -599,6 +615,30 @@ def _migrate_v3(conn: sqlite3.Connection) -> None:
                 "deterministic natural key", len(survivor), len(gex_keep))
 
 
+def _migrate_v4(conn: sqlite3.Connection) -> None:
+    """The venue on every execution row.
+
+    There was no venue label anywhere in this system, because the simulator was
+    the only `Broker` and so every trade was implicitly its. That implicitness
+    is only harmless while there is one venue: the moment a second one exists, a
+    row with no venue is indistinguishable from a row the simulator wrote, and
+    the ledger answers "where did this happen?" with a guess that reads as a
+    fact.
+
+    Additive and **defaultless**, exactly like `gex_levels.source` before it.
+    The operator's live ledger is fresh as of tonight's cutover so there is
+    nothing here to backfill, but the archived ledgers beside it hold real
+    fills, and a `DEFAULT 'simulator'` would answer for every one of them. Those
+    rows do not know their own provenance; they read NULL, and
+    `tbot.broker.base.VENUE_UNKNOWN` is what the reader turns that into.
+
+    Idempotent, like every migration here: `_add_column` is a no-op once the
+    column exists, so a second start does nothing.
+    """
+    _add_column(conn, "order_events", "venue", "TEXT")
+    _add_column(conn, "fill", "venue", "TEXT")
+
+
 def migrate(conn: sqlite3.Connection) -> int:
     """Apply the schema. Idempotent: safe to call on every start.
 
@@ -607,6 +647,7 @@ def migrate(conn: sqlite3.Connection) -> int:
     conn.executescript(_SCHEMA_PATH.read_text())
     _migrate_v2(conn)
     _migrate_v3(conn)
+    _migrate_v4(conn)
     # Every version that has been applied is recorded, not just the first. The
     # previous form only ever inserted into an empty table, so a store carrying
     # version 1 would have gone on reporting 1 after this migration ran.

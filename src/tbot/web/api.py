@@ -1288,6 +1288,13 @@ def create_app(state: DashboardState) -> FastAPI:
             out.append({
                 "symbol": pos.occ_symbol,
                 "quantity": pos.quantity,
+                # Which venue is holding this, from the fill that opened it.
+                # `None` on a position replayed off a ledger written before the
+                # venue column existed; the page renders that as unknown rather
+                # than as the simulator, because a label nobody recorded is not
+                # evidence that the paper venue filled it. A position whose
+                # fills disagree carries both names -- see `Position.venue`.
+                "venue": pos.venue,
                 "bought_at": entry,
                 "avg_cost": entry,
                 "cost_basis": pos.cost_basis(),
@@ -1333,6 +1340,7 @@ def create_app(state: DashboardState) -> FastAPI:
         rows = [
             {
                 "symbol": p.occ_symbol,
+                "venue": p.venue,
                 "bought_at": None,
                 "sold_at": None,
                 "realised": p.realised,

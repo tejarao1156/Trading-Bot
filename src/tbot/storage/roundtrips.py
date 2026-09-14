@@ -33,7 +33,9 @@ import logging
 import sqlite3
 from dataclasses import dataclass, field
 
+from tbot.broker.base import VENUE_UNKNOWN
 from tbot.market_calendar import ET
+from tbot.storage.db import has_column
 
 log = logging.getLogger(__name__)
 
@@ -54,6 +56,30 @@ class RoundTrip:
     closed_at: dt.datetime
     why_bought: dict = field(default_factory=dict)
     why_sold: dict = field(default_factory=dict)
+    entry_venue: str | None = None
+    exit_venue: str | None = None
+    """Where each half was executed, kept apart rather than averaged.
+
+    `None` means the ledger row carried no venue -- written before the column
+    existed -- and is reported as unknown rather than filled in. The two are
+    separate fields for the same reason the entry and exit prices are: a round
+    trip is two executions, and collapsing them into one label before anything
+    has looked at them is how a disagreement becomes invisible.
+    """
+
+    @property
+    def venue(self) -> str | None:
+        """The venue this round trip happened at, or a label naming both.
+
+        `None` when neither half recorded one. When the two halves disagree the
+        label is `"<entry>-><exit>"`: it cannot be mistaken for a venue name,
+        and naming one of the two would be a false statement about the other
+        half of the trade. Provenance travels with the result and tiers -- here,
+        venues -- are never blended.
+        """
+        if self.entry_venue == self.exit_venue:
+            return self.entry_venue
+        return f"{self.entry_venue or VENUE_UNKNOWN}->{self.exit_venue or VENUE_UNKNOWN}"
 
     @property
     def opened_on(self) -> dt.date:
@@ -107,6 +133,9 @@ class RoundTrip:
             "held_minutes": round(self.held_minutes, 1),
             "why_bought": self.why_bought,
             "why_sold": self.why_sold,
+            "venue": self.venue,
+            "entry_venue": self.entry_venue,
+            "exit_venue": self.exit_venue,
         }
 
 
@@ -195,10 +224,14 @@ def load_round_trips(conn: sqlite3.Connection) -> tuple[list[RoundTrip], list[di
     ledger disagrees with the venue about what was open, which is a finding
     rather than a row to drop.
     """
+    # Asked rather than assumed: this reader is pointed at archived ledgers, and
+    # a missing column would be caught below as "could not read the trade
+    # ledger" and blank both `/api/trades` and `/api/pnl`.
+    venue_col = "f.venue" if has_column(conn, "fill", "venue") else "NULL AS venue"
     try:
         rows = conn.execute(
-            """SELECT f.order_id, f.qty, f.price, f.fees, f.filled_at,
-                      c.occ_symbol
+            f"""SELECT f.order_id, f.qty, f.price, f.fees, f.filled_at,
+                      {venue_col}, c.occ_symbol
                  FROM fill f
                  JOIN option_contract c ON c.contract_id = f.contract_id
              ORDER BY f.filled_at, f.fill_id"""
@@ -212,7 +245,7 @@ def load_round_trips(conn: sqlite3.Connection) -> tuple[list[RoundTrip], list[di
     trips: list[RoundTrip] = []
     orphans: list[dict] = []
 
-    for order_id, qty, price, fees, filled_at, occ in rows:
+    for order_id, qty, price, fees, filled_at, venue, occ in rows:
         # One unparseable stamp used to take the whole endpoint down with it.
         # `/api/pnl` and `/api/trades` both read this, so a single bad row
         # returned 500 and blanked two panels -- and it did, three times on
@@ -231,7 +264,7 @@ def load_round_trips(conn: sqlite3.Connection) -> tuple[list[RoundTrip], list[di
             orphans.append({
                 "occ_symbol": occ, "order_id": order_id,
                 "quantity": int(qty) if qty is not None else 0,
-                "price": price, "fees": fees,
+                "price": price, "fees": fees, "venue": venue,
                 "reason": "unusable filled_at",
             })
             continue
@@ -243,7 +276,7 @@ def load_round_trips(conn: sqlite3.Connection) -> tuple[list[RoundTrip], list[di
             # not an allocation.
             for _ in range(qty):
                 open_lots.setdefault(occ, []).append(
-                    (price, fees / qty, at, meta.get(order_id, {})))
+                    (price, fees / qty, at, meta.get(order_id, {}), venue))
             continue
         for _ in range(abs(qty)):
             lots = open_lots.get(occ) or []
@@ -251,12 +284,12 @@ def load_round_trips(conn: sqlite3.Connection) -> tuple[list[RoundTrip], list[di
                 orphans.append({
                     "occ_symbol": occ, "order_id": order_id,
                     "closed_at": at.astimezone(ET).isoformat(),
-                    "price": price,
+                    "price": price, "venue": venue,
                     "note": "a sell with no recorded buy; the ledger and the "
                             "venue disagree about what was open",
                 })
                 continue
-            e_price, e_fees, e_at, e_meta = lots.pop(0)
+            e_price, e_fees, e_at, e_meta, e_venue = lots.pop(0)
             trips.append(RoundTrip(
                 occ_symbol=occ, quantity=1,
                 entry_price=e_price, exit_price=price,
@@ -264,6 +297,7 @@ def load_round_trips(conn: sqlite3.Connection) -> tuple[list[RoundTrip], list[di
                 opened_at=e_at, closed_at=at,
                 why_bought=_why_bought(e_meta),
                 why_sold=_why_sold(meta.get(order_id, {})),
+                entry_venue=e_venue, exit_venue=venue,
             ))
     return trips, orphans
 

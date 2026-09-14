@@ -77,6 +77,18 @@ def _limit_is_reached(net: float, mid_net: float, limit: float) -> bool:
 class SimulatedBroker(Broker):
     """A deliberately pessimistic paper venue."""
 
+    venue = "simulator"
+    """Stamped onto every order and every fill this broker returns.
+
+    Explicitly, at each construction site, never by relying on the dataclass
+    default. The default exists so that historical fills replayed off the ledger
+    stay valid; the stamp is a *claim* that this venue executed this fill. A
+    fill whose provenance was never set must stay distinguishable from one that
+    genuinely came from here, and leaning on the default erases exactly that
+    difference -- it would also hand this venue's name to any future adapter
+    that forgot to declare its own.
+    """
+
     def __init__(
         self,
         *,
@@ -234,6 +246,7 @@ class SimulatedBroker(Broker):
                     order_id=order_id, idempotency_key=idempotency_key,
                     status=OrderStatus.REJECTED, intent=intent, submitted_at=ts,
                     reject_reason=f"{leg.quote.occ_symbol} has no two-sided quote",
+                    venue=self.venue,
                 )
                 self._record(order)
                 return order
@@ -247,7 +260,7 @@ class SimulatedBroker(Broker):
             order = PlacedOrder(
                 order_id=order_id, idempotency_key=idempotency_key,
                 status=OrderStatus.ACCEPTED, intent=intent, submitted_at=ts,
-                reject_reason=None,
+                reject_reason=None, venue=self.venue,
             )
             self._record(order)
             return order   # resting, unfilled: the limit did not reach the market
@@ -257,7 +270,7 @@ class SimulatedBroker(Broker):
             order = PlacedOrder(
                 order_id=order_id, idempotency_key=idempotency_key,
                 status=OrderStatus.REJECTED, intent=intent, submitted_at=ts,
-                reject_reason="no size available at the quote",
+                reject_reason="no size available at the quote", venue=self.venue,
             )
             self._record(order)
             return order
@@ -281,6 +294,7 @@ class SimulatedBroker(Broker):
                     filled_at=ts,
                     spread_at_fill=leg.quote.spread,
                     repriced_estimate=intent.meta.get("repriced", {}).get(leg.quote.occ_symbol),
+                    venue=self.venue,
                 )
             )
 
@@ -288,7 +302,7 @@ class SimulatedBroker(Broker):
                   else OrderStatus.PARTIALLY_FILLED)
         order = PlacedOrder(
             order_id=order_id, idempotency_key=idempotency_key, status=status,
-            intent=intent, submitted_at=ts, fills=fills,
+            intent=intent, submitted_at=ts, fills=fills, venue=self.venue,
         )
         self._record(order)
         return order

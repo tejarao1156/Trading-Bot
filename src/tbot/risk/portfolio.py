@@ -32,6 +32,23 @@ class Position:
     fees_paid: float = 0.0
     opened_at: dt.datetime | None = None
     closed_at: dt.datetime | None = None
+    venue: str | None = None
+    """Which venue this position is held at, from the fill that opened it.
+
+    `None` until an opening fill sets it, and on a position replayed off a
+    ledger written before the venue column existed -- rendered as unknown, never
+    as the simulator, because that would be a claim about where money moved made
+    on no evidence.
+
+    Set by the fill that takes the quantity off zero and not overwritten by the
+    fills that add to it. If a later fill on the same open position reports a
+    different venue that is a real disagreement rather than a tie to break, and
+    :meth:`Portfolio.apply_fill` records it as `"<first>+<other>"` -- a label
+    that cannot be mistaken for a venue name -- and logs it at ERROR. Keeping
+    the first silently would file half the position under a venue that never saw
+    it; taking the last would file the other half. A position closed and opened
+    again is a new position, and its venue is that of its own opening fill.
+    """
 
     @property
     def is_open(self) -> bool:
@@ -123,15 +140,31 @@ class Portfolio:
             return False
 
         if pos.quantity == 0:
-            # Opening a new position.
+            # Opening a new position, at whichever venue filled it. Reset rather
+            # than kept: a contract closed at one venue and bought again at
+            # another is a new position, and inheriting the old label would
+            # outlive the position it described.
             pos.avg_cost = price
             pos.opened_at = fill.filled_at
             pos.closed_at = None
+            pos.venue = fill.venue
         elif (pos.quantity > 0) == (qty > 0):
             # Adding to the same side: weighted-average the cost.
             pos.avg_cost = (
                 (pos.avg_cost * pos.quantity + price * qty) / (pos.quantity + qty)
             )
+            if pos.venue is not None and fill.venue != pos.venue:
+                # Two venues inside one position. It should not happen -- the
+                # bot runs against one venue at a time -- but a price can be
+                # averaged and a provenance cannot, and a silent choice between
+                # the two would put half the position under a venue that never
+                # saw it. Named rather than picked, and logged because the thing
+                # to repair is upstream of the book.
+                log.error("position %s now holds fills from two venues, %s and "
+                          "%s; the label names both rather than choosing",
+                          fill.occ_symbol, pos.venue, fill.venue)
+                if fill.venue not in pos.venue.split("+"):
+                    pos.venue = f"{pos.venue}+{fill.venue}"
         else:
             # Reducing or closing: realise the part that closes.
             closing = min(abs(qty), abs(pos.quantity))

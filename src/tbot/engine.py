@@ -27,7 +27,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
-from tbot.broker.base import Broker, PlacedOrder
+from tbot.broker.base import VENUE_UNKNOWN, Broker, PlacedOrder
 from tbot.compute.timeto import market_date
 from tbot.data.chain import ChainSnapshot
 from tbot.data.news import NewsCluster, NewsItem, cluster_items, score_cluster
@@ -76,6 +76,17 @@ class CycleResult:
     def rejections(self) -> list[str]:
         return [code for d in self.decisions for code in d.reason_codes]
 
+    @property
+    def venues(self) -> list[str]:
+        """Every venue this cycle's orders went to, sorted, without repeats.
+
+        Usually exactly one. More than one is not something to average away:
+        the operator's requirement is that a trade says where it happened, and
+        a cycle that reports "webull" while one of its orders went somewhere
+        else is a statement that is false about that order.
+        """
+        return sorted({o.venue or VENUE_UNKNOWN for o in self.orders})
+
     def summary(self) -> str:
         if not self.market_open:
             return f"{self.at:%H:%M:%S} {self.level}: market closed"
@@ -88,7 +99,11 @@ class CycleResult:
         if self.exits:
             bits.append(f"EXITS {len(self.exits)}")
         if self.orders:
-            bits.append(f"ORDERS {len(self.orders)}")
+            # `ORDERS 2` was the entire record a trade left in the log: no
+            # symbol, no price, and nothing saying which venue took it. The
+            # venue is the operator's explicit ask, and `+` joins them when one
+            # cycle spanned more than one rather than picking the first.
+            bits.append(f"ORDERS {len(self.orders)} @{'+'.join(self.venues)}")
         elif self.rejections:
             bits.append("rejected " + ",".join(sorted(set(self.rejections))))
         if self.errors:
@@ -521,10 +536,16 @@ class Engine:
                     self.portfolio.apply_order(order)
                     self._record(order)
                     self._log_exit(closed, pos, decision,
-                                   "closed" if order.fills else "did not fill; cancelled")
+                                   "closed" if order.fills else "did not fill; cancelled",
+                                   venue=order.venue)
                 except Exception as exc:
+                    # The venue the submission was *attempted* at, which is the
+                    # one that refused it. The position's own venue answers a
+                    # different question here and would name the wrong party if
+                    # the two ever differed.
                     self._log_exit(closed, pos, decision,
-                                   f"submit failed: {type(exc).__name__}")
+                                   f"submit failed: {type(exc).__name__}",
+                                   venue=getattr(self.broker, "venue", None))
             except Exception as exc:
                 log.exception("exit check failed for %s; other positions "
                               "continue", pos.occ_symbol)
@@ -589,13 +610,36 @@ class Engine:
             log.exception("order not recorded; trading unaffected")
 
     @staticmethod
-    def _log_exit(sink: list[str], pos, decision, outcome: str) -> None:
-        # `decision` is None when the exit check itself raised, which is the
-        # one case where there is no decision to describe. The position still
-        # has to appear in the record: a position that could not be evaluated
-        # is exactly the one an operator needs to see.
+    def _log_exit(sink: list[str], pos, decision, outcome: str,
+                  venue: str | None = None) -> None:
+        """Record one exit, and say it out loud.
+
+        `decision` is None when the exit check itself raised, which is the one
+        case where there is no decision to describe. The position still has to
+        appear in the record: a position that could not be evaluated is exactly
+        the one an operator needs to see.
+
+        **The venue is named.** `venue` is the venue that executed the order
+        where there is an order, and the venue the position is held at where
+        there is not -- a dry run, a missing quote, a submission that failed.
+        Both answer the one question the line is being extended to answer, and
+        `VENUE_UNKNOWN` is what a position replayed off a pre-venue ledger
+        reads as rather than a guess.
+
+        **It reaches the log.** These sentences went into `CycleResult.exits`,
+        which is read for a count in `summary()` and by nothing else: the rule
+        that fired, the numbers it fired on, the outcome and now the venue were
+        assembled every time an exit was considered and then discarded. Logging
+        here rather than at the call sites means no branch can be added later
+        that records an exit without saying so, and it is cheap -- this runs
+        only when a position actually triggered, which on the live tape is a
+        handful of lines a session.
+        """
         what = decision.describe() if decision is not None else "not evaluated"
-        sink.append(f"{pos.occ_symbol} {what} [{outcome}]")
+        at = venue or getattr(pos, "venue", None) or VENUE_UNKNOWN
+        line = f"{pos.occ_symbol} {what} [{outcome}] @{at}"
+        sink.append(line)
+        log.info("exit: %s", line)
 
     # ----------------------------------------------------------------- utils
     def _kill_switch(self, day, marks) -> tuple[bool, str]:

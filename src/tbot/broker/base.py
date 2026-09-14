@@ -23,7 +23,24 @@ from enum import StrEnum
 
 from tbot.risk.order import OrderIntent
 
-__all__ = ["Broker", "BrokerError", "Fill", "OrderStatus", "PlacedOrder"]
+__all__ = [
+    "VENUE_UNKNOWN",
+    "Broker",
+    "BrokerError",
+    "Fill",
+    "OrderStatus",
+    "PlacedOrder",
+]
+
+VENUE_UNKNOWN = "unknown"
+"""Provenance that was never recorded, stated rather than guessed.
+
+Not a venue and never to be rendered as one. It is what a fill replayed off a
+ledger written before the venue column existed reads as, and what a `Broker`
+that has not named itself declares. The alternative -- defaulting an unlabelled
+row to "simulator" -- is the exact failure this module's venue field exists to
+prevent: a positive claim about where money moved, made on no evidence.
+"""
 
 
 class BrokerError(RuntimeError):
@@ -51,6 +68,20 @@ class Fill:
     filled_at: dt.datetime
     spread_at_fill: float | None = None
     repriced_estimate: float | None = None
+    venue: str = "simulator"
+    """Which venue executed this fill.
+
+    Defaulted so that every historical fill replayed out of the ledger and every
+    construction that predates a second venue stays valid -- the simulator was
+    the only `Broker` when those were written, so "simulator" is the truth for
+    them rather than a convenience.
+
+    The default is compatibility. It is **not** a licence to omit the stamp: a
+    venue that never names itself would silently inherit the paper venue's, and
+    a fill whose provenance was never set must stay distinguishable from one
+    that genuinely came from the simulator. Every implementation stamps this
+    explicitly, and `VENUE_UNKNOWN` is what an unrecorded provenance reads as.
+    """
 
     @property
     def divergence(self) -> float | None:
@@ -73,6 +104,21 @@ class PlacedOrder:
     submitted_at: dt.datetime
     fills: list[Fill] = field(default_factory=list)
     reject_reason: str | None = None
+    venue: str = "simulator"
+    """Which venue this order was placed at. See `Fill.venue`."""
+    venue_order_id: str | None = None
+    """The venue's **own** identifier for this order, as it returned it.
+
+    `order_id` is ours: deterministic, derived from the idempotency key, and
+    meaningless to anybody else. Webull cancels and queries by its identifier,
+    not ours, and a mapping held only in process memory dies with the process --
+    which is precisely the moment `reconcile` needs it, because a restart is the
+    one event that makes the venue's view and ours disagree.
+
+    `None` while the venue has not issued one (a rejection before submission,
+    the simulator, a replayed historical order). `None` means not known, never
+    "there isn't one".
+    """
 
     @property
     def filled_quantity(self) -> int:
@@ -96,6 +142,15 @@ class PlacedOrder:
 
 class Broker(ABC):
     """What every venue must provide."""
+
+    venue: str = VENUE_UNKNOWN
+    """This venue's name, stamped onto every order and fill it produces.
+
+    `VENUE_UNKNOWN` on the base class on purpose. An adapter that forgets to
+    name itself then produces fills that say "unknown", which is true and
+    visible, rather than inheriting the simulator's name and quietly filing live
+    executions under the paper venue.
+    """
 
     @abstractmethod
     def submit(self, intent: OrderIntent, idempotency_key: str) -> PlacedOrder:

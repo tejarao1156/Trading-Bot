@@ -211,6 +211,7 @@ CREATE TABLE IF NOT EXISTS order_events (
     occurred_at     TEXT NOT NULL,
     recorded_at     TEXT NOT NULL,
     idempotency_key TEXT NOT NULL UNIQUE,
+    venue           TEXT,                     -- NULL on rows written before v4
     UNIQUE (order_id, seq)
 );
 
@@ -225,6 +226,12 @@ CREATE TABLE IF NOT EXISTS fill (
     repriced_estimate REAL,                   -- for divergence measurement (PRD 6.6)
     filled_at       TEXT NOT NULL,
     idempotency_key TEXT NOT NULL UNIQUE,
+    -- Which venue executed this fill. NULL on rows written before v4, and read
+    -- back as `VENUE_UNKNOWN` rather than as the simulator: those rows do not
+    -- know their own provenance, and answering for them would be a positive
+    -- claim about where money moved, made on no evidence. Provenance travels
+    -- with every result (PRD rule 5) and the venue is the provenance of a fill.
+    venue           TEXT,
     FOREIGN KEY (contract_id) REFERENCES option_contract(contract_id)
 );
 

@@ -371,7 +371,7 @@ def test_no_server_authored_string_reaches_innerhtml_unescaped():
     author goes through `esc()` before it reaches the DOM as markup.
     """
     untrusted = ("headline", "event_class", "band", "action", "blockers[0]",
-                 "needs", "why", "label", "reason", "detail")
+                 "needs", "why", "label", "reason", "detail", "venue")
     bad = []
     for line in _without_comments(script_source()).splitlines():
         # `textContent` never parses markup, so a string assigned to it cannot
