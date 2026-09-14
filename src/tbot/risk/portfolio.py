@@ -92,11 +92,49 @@ class Portfolio:
     Both dicts are keyed by the **Eastern** date, which is the date every caller
     asks with. A day is a session, not a slice of UTC.
     """
+    float_amount: float | None = None
+    """The only money that ever trades. ``None`` means ``starting_cash``.
+
+    The operator's model has three quantities and this book previously held one.
+
+        float         what may be put at risk, and it never grows
+        reserve       profit swept out of the float, ratcheting upwards
+        float_equity  ``equity - reserve``, what every risk rule sizes off
+
+    ``starting_cash`` and the float come from the same place -- ``capital`` in
+    configuration, by way of ``rebuild_portfolio`` -- so the default keeps every
+    existing construction correct without a second config key that could drift
+    away from the first. It is named separately because the two mean different
+    things: ``starting_cash`` is where the replay began, and the float is the
+    mandate. A book seeded from a broker balance would have them differ.
+    """
+    reserve: float = 0.0
+    """Profit swept out of the float. Monotonic: it never decreases.
+
+    The ratchet is the whole point of the model. Once a dollar of realised
+    profit has been swept it is no longer available to lose, so a losing trade
+    comes out of the float and shows up immediately in ``float_equity`` rather
+    than being cushioned by money the operator has already banked. Reserve that
+    could fall would fund the loss, and the float would quietly grow.
+
+    Maintained by :meth:`_sweep`, which runs on every fill, so this is a
+    **projection of the fill log** exactly as the positions are: replaying the
+    same ledger reproduces the same reserve, because a running maximum over an
+    ordered sequence is deterministic. Nothing has to persist it, and replay
+    stays pure.
+    """
     _seen_fills: set[str] = field(default_factory=set)
 
     def __post_init__(self) -> None:
         if self.cash == 0.0:
             self.cash = self.starting_cash
+        if self.float_amount is None:
+            self.float_amount = float(self.starting_cash)
+        # A book handed a reserve at construction still has to satisfy the
+        # ratchet against what it actually holds, and the first fill would do
+        # it anyway; doing it here means a portfolio that never trades still
+        # reports the right split.
+        self._sweep()
 
     # ------------------------------------------------------------- ingestion
     def apply_fill(self, fill: Fill, *, fill_key: str | None = None) -> bool:
@@ -242,7 +280,70 @@ class Portfolio:
                 self.friction_by_day.get(day, 0.0)
                 + abs(fill.spread_at_fill) * 100.0 * abs(qty) / 2.0
             )
+        # Last, after the book is whole. Sweeping mid-fill would ratchet off a
+        # state that existed for three statements and never described the
+        # account.
+        self._sweep()
         return True
+
+    # ------------------------------------------------------- the float split
+    def _sweep(self) -> None:
+        """``reserve = max(reserve, equity - float)``. Monotonic, never refunds.
+
+        **Realised equity, not marked equity, and that is the load-bearing
+        choice.** :meth:`equity` with no marks prices every open position at
+        what was paid for it, so this figure moves only when money is actually
+        closed out or a fee is actually paid. It is identical to
+        ``starting_cash + realised_pnl - fees_paid``.
+
+        Sweeping a *marked* gain would be a ratchet on noise. A position $100 up
+        on the screen and back to flat an hour later would move $100 into a
+        reserve that cannot give it back, and the float would be $100 smaller
+        for ever, having earned nothing. Four ordinary round trips like that
+        reach a 50% drawdown halt with no money lost at all. The same reasoning
+        already keeps the daily kill switch on realised losses only: an
+        unrealised swing on an option is normal and reverses routinely.
+
+        The consequence in the other direction is stated rather than hidden: a
+        profit that is up on the screen is not swept, so it is still at risk,
+        which is what "not yet realised" means.
+        """
+        floor = self.starting_cash if self.float_amount is None else self.float_amount
+        self.reserve = max(self.reserve, self.equity() - float(floor))
+
+    @property
+    def float_cash(self) -> float:
+        """Spendable cash with the reserve taken out of it.
+
+        Realised profit lands in ``cash``, so a reserve carved out of equity has
+        to come out of cash as well or the money would be counted as swept and
+        still be available to spend. Keeping the two in step is also what keeps
+        ``float_equity - float_cash`` equal to the marked value of the open
+        positions, which is the quantity R15 and R16 measure exposure with.
+
+        May go negative when open positions are worth less than the swept
+        profit. Reported with its sign; the clamp belongs at the one caller that
+        needs it (buying power, where no power is not negative power).
+        """
+        return self.cash - self.reserve
+
+    def float_equity(self, marks: dict[str, float] | None = None) -> float:
+        """Equity minus the reserve: the money the risk rules may size against.
+
+        This is what ``AccountState.equity`` carries. Every rule that sizes a
+        position reads that field -- R2's per-position cap, R7's friction
+        budget, R15's exposure ceiling -- so if swept profit reached it the
+        float would silently grow by exactly the amount the sweep was supposed
+        to remove, and the model would be defeated rather than merely bent.
+
+        Marked, unlike the sweep above. Sizing against the value the book
+        actually has is the point of marking, and an unrealised gain that
+        loosens a gate is temporary by construction: the moment it is realised
+        the sweep takes it, and the moment it evaporates it was never there.
+        An unrealised loss tightens every gate immediately, which is the
+        conservative direction and is the one that matters.
+        """
+        return self.equity(marks) - self.reserve
 
     def apply_order(self, order: PlacedOrder) -> int:
         applied = 0

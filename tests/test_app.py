@@ -1398,10 +1398,12 @@ def test_a_venue_whose_health_check_raises_reads_disconnected_not_healthy(app):
 
 
 def test_a_venues_own_balance_never_becomes_the_mandate(app):
-    """The paper account holds about $1,000,000 against a $1,000 mandate.
+    """The paper account holds about $1,000,000 against a $500 float.
 
     A figure that crossed from the venue into a risk cap would be wrong by a
-    factor of a thousand, so it travels in its own field and is never folded in.
+    factor of two thousand, so it travels in its own field and is never folded
+    in. The gap has doubled since this was written, which is the direction that
+    makes the confusion more expensive, not less.
     """
     class _Rich:
         venue = "webull"
@@ -1414,4 +1416,4 @@ def test_a_venues_own_balance_never_becomes_the_mandate(app):
     status = app._venue_status(dt.datetime(2026, 9, 14, 14, 0, tzinfo=dt.UTC))
 
     assert status.balance == 1_000_000.0
-    assert app.config["capital"] == 1000.0, "the mandate is untouched by it"
+    assert app.config["capital"] == 500.0, "the mandate is untouched by it"

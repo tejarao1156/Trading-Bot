@@ -30,17 +30,26 @@ class ConfigError(ValueError):
 DEFAULTS: dict[str, Any] = {
     # --- instrument and account ---
     "symbol": "TSLA",
-    # $1,000, and unlike every figure below it this one is not chosen. $5,000
-    # was the virtual training account, picked because the universe measured
-    # better there: at $2,000 with a 25% position cap, ZERO contracts on the
-    # live TSLA chain fell in the delta 0.40-0.65 band -- the cheapest
-    # delta-0.40 contract cost $690, which needs $2,760 of capital -- and at
-    # $5,000 there were 14. This is the account that actually exists, so the
-    # number is a constraint and what follows is the measured cost of it.
+    # $500 since 2026-09-14, and the meaning of the key changed with the number.
+    # It is no longer "the account"; it is **the float** -- the only money that
+    # is ever allowed to trade. Profit above it is swept into
+    # `Portfolio.reserve`, which ratchets up and never funds a loss, so the
+    # float does not compound and every risk rule keeps sizing off $500 however
+    # well the book does. See `tbot.risk.drawdown` for the model and
+    # `Portfolio._sweep` for the arithmetic.
     #
-    # Measured on the live Nasdaq TSLA chain, 2026-09-14: spot $365.44, 1,779
-    # quotes, 352 through the liquidity gate. Contracts inside 45 days that
-    # pass R3 and sit in the 0.08-0.65 delta band, by per-contract cap:
+    # Halving it halves every figure derived from it, and each of those is
+    # re-derived below rather than left at its $1,000 value -- that mismatch is
+    # the exact failure this file has already had twice, where a $250 position
+    # limit sat against an $800 per-contract cap and a $500-a-day intent against
+    # a $1,600 budget.
+    #
+    # What $250 a trade reaches is unchanged from the $1,000 book, whose
+    # per-position limit was also $250 -- 25% of it then, 50% of the float now.
+    # The account got smaller; the tradeable universe did not. Measured on the
+    # live Nasdaq TSLA chain 2026-09-14: spot $365.44, 1,779 quotes, 352 through
+    # the liquidity gate. Of the contracts inside 45 days that pass R3 and sit
+    # in the 0.08-0.65 delta band, by per-contract cap:
     #
     #     cap     affordable   in the delta band   highest |delta|
     #     $150         67              18               0.255
@@ -48,32 +57,44 @@ DEFAULTS: dict[str, Any] = {
     #     $400        133              79               0.531
     #     $800        188             132               0.646
     #
-    # $1,000 at the 25% position cap reaches $250, so 47 candidates. Thin, but
-    # not the empty set $2,000 produced. The price is the top half of the delta
-    # band: nothing above |delta| 0.356 is purchasable, so every position this
-    # account takes is further out of the money, and needs a larger move, than
-    # the same rules bought at $5,000. The market was closed when this was
-    # taken, so these are counts against the closing book; what the same
-    # snapshot says about spreads is recorded beside
-    # `daily_friction_budget_fraction` and is not treated as intraday.
+    # The price of this size is the top half of the delta band: nothing above
+    # |delta| 0.356 is purchasable, so every position this float takes is
+    # further out of the money, and needs a larger move, than the same rules
+    # bought at $5,000. The market was closed when this was taken, so these are
+    # counts against the closing book; what the same snapshot says about
+    # spreads is recorded beside `daily_friction_budget_fraction` and is not
+    # treated as intraday.
     #
-    # $1,000 is below the $2,000 Reg T margin floor, so R1 refuses every spread
+    # $500 is below the $2,000 Reg T margin floor, so R1 refuses every spread
     # and the book here is single legs only. The floor is not lowered to match:
-    # a margin account may not hold a spread below the Reg T minimum.
-    "capital": 1000.0,
+    # a margin account may not hold a spread below the Reg T minimum. R1 reads
+    # float equity rather than the whole book, which is stricter and is meant to
+    # be: a reserve is money the operator has taken off the table, and a spread
+    # funded from it would be the float growing by another name.
+    "capital": 500.0,
+    # Half the float, and the halt is cumulative rather than daily: it measures
+    # `float_equity` against the float itself, persists across days and across
+    # restarts, and is lifted only by an operator running
+    # `python -m tbot.risk.drawdown --clear`. $500 x (1 - 0.50) = $250, which is
+    # one whole position at the per-position cap, lost completely.
+    #
+    # It is the number the operator chose, and the reason it is not lower is
+    # arithmetic: with one concurrent position at $250, any fraction above 0.50
+    # could be reached by a single trade going to zero, and a halt a single
+    # ordinary loser can trip is not a halt, it is a one-trade-a-day rule
+    # wearing one. Any fraction below 0.50 cannot be reached by one trade at
+    # all, so the first thing it stops is the second trade.
+    #
+    # Read by `tbot.risk.drawdown.float_state`. Zero disables it, which is the
+    # one reading of "no limit" that cannot be confused with "halt immediately";
+    # a guard test fails if the default ever becomes zero.
+    "drawdown_halt_fraction": 0.50,
     "account_type": "margin",           # "margin" | "cash"
     "day_trade_policy": "intraday_margin",  # intraday_margin | legacy_pdt | cash_account
     # --- position sizing ---
-    # Every figure in this block is set by the $1,000 account above, and the
-    # history underneath each is kept because it records what a larger account
-    # bought and therefore what this one gives up.
-    #
-    # The per-contract cap is $250: exactly 25% of $1,000, which is the
-    # per-position limit, so the cap and the fraction agree rather than one
-    # quietly making the other unreachable. Measured on the live chain
-    # 2026-09-14, $250 reaches 101 affordable contracts and 47 inside the delta
-    # band, against 188 and 132 at $800, and caps the reachable delta at 0.356
-    # against 0.646 -- the table beside `capital` has the rest.
+    # Every figure in this block is set by the $500 float above, and the history
+    # underneath each is kept because it records what a larger account bought
+    # and therefore what this one gives up.
     #
     # Operator's stated limits (2026-09-04): $500 of capital deployed per day,
     # at most 30 trades. The per-contract cap was $150 and the operator raised it
@@ -123,16 +144,49 @@ DEFAULTS: dict[str, Any] = {
     # daily budget ever drops below the per-contract cap again, because the
     # inconsistency is silent: it looks like the bot is being disciplined and it
     # is being prevented.
-    "daily_trading_budget": 900.0,
+    # $450, and it is the largest number the other limits leave available.
+    #
+    # Two constraints bracket it and both are enforced by tests in
+    # `tests/test_config.py`:
+    #
+    #   floor    >= max_cost_per_contract, or no trade at the per-contract cap
+    #            could ever be placed: R16 checks both, and the first contract
+    #            would exhaust a budget it was individually allowed to reach.
+    #            That pair was left contradicting itself once before and
+    #            rejected 14 of 27 live candidates in silence. $450 >= $250.
+    #
+    #   ceiling  daily_trading_budget * max_spread_fraction is the most a fully
+    #            compliant day can cost in friction, exactly: R3 refuses a
+    #            bid-ask above `max_spread_fraction` of mid and a round trip
+    #            costs one full spread. That ceiling must stay strictly under
+    #            R7's budget of `capital * daily_friction_budget_fraction`, or
+    #            R7 fires on the last trade of precisely the day the other rules
+    #            allow -- silently, looking like discipline. At a $500 float the
+    #            friction budget is $25, so the budget must be under $500.
+    #
+    # $450 x 5% = $22.50 against a $25.00 friction budget: 11% of headroom,
+    # which is the same ratio the $1,000 book had ($45 against $50). $500 would
+    # make the two exactly equal, which is the contradiction itself.
+    "daily_trading_budget": 450.0,
     "max_trades_per_day": 500,
-    "max_cost_per_contract": 500.0,
+    # $250: the per-position limit exactly, so the cap and the fraction agree
+    # rather than one quietly making the other unreachable.
+    # `capital x max_position_fraction` = $500 x 0.50 = $250, and
+    # `config_table.BOUNDS` caps `max_position_fraction` at 0.50 -- no position
+    # over half the account -- so $250 is the most a $500 float can put into one
+    # trade under any setting a row could ask for.
+    #
+    # Unchanged in dollars from the $1,000 book, where it was $250 at a 25%
+    # cap. The measured universe is therefore unchanged too: 101 affordable
+    # contracts through the liquidity gate and 47 in the delta band on the live
+    # chain 2026-09-14, with the highest reachable |delta| 0.356.
+    "max_cost_per_contract": 250.0,
     "max_position_fraction": 0.50,
-    # Two, not three, and the reason is arithmetic rather than taste. A
-    # position is capped at 25% of the account and total exposure at 60%, so at
-    # $1,000 a third position at the cap would ask for $750 against a $600
-    # ceiling and R15 would refuse it. A third slot that can only ever produce
-    # a rejection is not a limit, it is a limit that looks like permission.
-    # Two at $250 is $500, inside the 60% cap with the day's friction to spare.
+    # One, and at a $500 float it is the only count the other limits permit. A
+    # position is capped at $250 and total exposure at 60% of the float, which
+    # is $300, so a second position at the cap would ask for $500 against that
+    # $300 ceiling and R15 would refuse it. A slot that can only ever produce a
+    # rejection is not a limit, it is a limit that looks like permission.
     "max_concurrent_positions": 1,
     # Measured need: four positions each inside the 25% per-position cap
     # together committed 88% of the account. A per-position limit says nothing
@@ -168,23 +222,28 @@ DEFAULTS: dict[str, Any] = {
     "max_dte": 45,
     # --- profit target and cost budget (PRD 7.2 R6/R7) ---
     "target_friction_multiple": 10.0,
-    # 4.0%. It was 2.5%, which was measured against a $2,000-$5,000 account --
-    # two single legs cost 1.5% of a $2,000 account in bid-ask and one 15-30
-    # wide debit spread costs 2.0%, so a 1% budget blocked every wide spread,
-    # the instrument the friction measurements say to prefer. The fraction is
-    # applied to equity, so at $5,000 it was $125 a day and at $1,000 it is $25,
-    # and at $25 it stops being a cap on churn and becomes the binding limit.
+    # 5.0%, which is the ceiling `tests/test_config.py` calls churn, and at a
+    # $500 float it is also the floor -- the two have met, and that is stated
+    # rather than left to be discovered. It was 1%, then 2.5% against a
+    # $2,000-$5,000 account, then 5.0% when the per-trade cap became $500.
+    #
+    # The fraction is applied to float equity, so the same percentage is a
+    # different rule at every size: $125 a day at $5,000, $50 at $1,000, and
+    # **$25.00 at the $500 float**. R7 is therefore closer to binding than it
+    # has ever been here, and there is no room above it: the profile test
+    # refuses anything over 5% of capital because above that the budget stops
+    # capping churn and starts funding it.
     #
     # The ceiling a compliant day can cost is exact rather than estimated. R3
     # refuses any contract whose bid-ask exceeds `max_spread_fraction` of mid,
     # R16 caps the premium deployed in a day at `daily_trading_budget`, and a
     # round trip costs one full spread, so the day cannot cost more than
-    # daily_trading_budget * max_spread_fraction = $500 * 5% = $25 whatever the
-    # mix of contracts. 2.5% of $1,000 is exactly that $25: R7 would fire on the
-    # last trade of precisely the day the other limits allow, and fire silently,
-    # looking like discipline. This is the same self-contradicting pair that
-    # `daily_trading_budget` and `max_cost_per_contract` were left in above, and
-    # it is guarded by a test in the same spirit.
+    # daily_trading_budget * max_spread_fraction = $450 * 5% = $22.50 whatever
+    # the mix of contracts. $25.00 clears that by 11%. Equal would be the
+    # self-contradicting pair: R7 firing on the last trade of precisely the day
+    # the other limits allow, silently, looking like discipline -- which is why
+    # `daily_trading_budget` is $450 and not $500, and why a test guards the
+    # inequality rather than the numbers.
     #
     # What a round trip actually costs was measured in three places that do not
     # agree, recorded rather than reconciled away:
@@ -201,9 +260,17 @@ DEFAULTS: dict[str, Any] = {
     # They disagree because they measure different books. The structural ceiling
     # above does not depend on which is right, and it is the one that binds.
     #
-    # 4.0% is $40: 60% of headroom over the $25 ceiling, above the $30.00 the
-    # busiest live session actually cost, and below the 5% of capital that the
-    # profile test calls churn.
+    # $25.00 buys between 2 and 6 round trips at the two measurements that
+    # describe the book this float can actually reach: $4 median on the live
+    # chain inside the $250 cap, and $10.00 for the one real fill this bot has
+    # made inside it. It does **not** cover the $30.00 the busiest session of
+    # 2026-09-08..09-11 cost, and it cannot: that session ran three concurrent
+    # positions under an $800 cap on a $1,000 book, which is three times this
+    # float's per-trade size and three times its concurrency. A budget sized for
+    # a day this account is structurally unable to have would be no budget at
+    # all. The honest statement is that at a $500 float the friction budget is
+    # the binding limit on a busy day, by arithmetic, and the day it binds is a
+    # day of six round trips on one position -- which is churn.
     "daily_friction_budget_fraction": 0.05,
     # --- freshness (PRD 7.2 R9) ---
     "max_underlying_staleness_s": 120,
@@ -313,21 +380,34 @@ DEFAULTS: dict[str, Any] = {
     # 0.80 of the threshold in force, so lowering the bar cannot leave this
     # standing above it and raising this by hand cannot lift it past the bar.
     "chart_cap": 0.35,
-    # 25%, not 5%, and the change is entirely a consequence of the account size.
-    # The switch halts the day when the day's realised loss plus friction
-    # reaches this fraction of equity. At $1,000, 5% is $50 -- a fifth of one
-    # position at the $250 cap -- so a single ordinary losing trade closed at
-    # -20% ends the session, and the exit rules close positions at losses far
-    # larger than that by design. A switch that fires on the first ordinary
-    # loser is not a kill switch, it is a one-trade-a-day rule wearing one, and
-    # it would have stopped the run collecting the graded outcomes the
-    # readiness gate needs.
+    # 50%, and it is set **equal to `drawdown_halt_fraction` on purpose**, which
+    # is the whole reconciliation between the two brakes.
     #
-    # 25% is $250: one whole position at the cap, lost completely. That is the
-    # smallest event at this size that genuinely means the day has gone wrong
-    # rather than gone normally. Both positions lost in full is 50%, so the
-    # switch still halts well before the account is halved.
-    "kill_switch_daily_loss_fraction": 0.32,
+    # They are different controls. This one is daily: it halts when the day's
+    # realised loss plus friction reaches this fraction of *float equity*, and
+    # it resets with the Eastern date. The other is cumulative: it measures
+    # float equity against the float itself, and it persists across days and
+    # restarts until an operator clears it.
+    #
+    # Set below the cumulative fraction, the daily brake stops the bleed short
+    # of the halt and then lets it resume in the morning. At 0.32 against a
+    # 0.50 halt that is exactly what happened: a day could lose $160 of a $500
+    # float, stop, reset overnight, lose $109 more, stop again -- $269 gone, the
+    # float down 54%, and the cumulative halt never reached because no single
+    # day was allowed to reach it. Two brakes that between them let the account
+    # bleed out is worse than either alone.
+    #
+    # At 0.50 the daily brake cannot stop short of the halt. A day's loss of 50%
+    # of float equity leaves float equity halved, and float equity never exceeds
+    # the float by more than an unrealised gain, so halving it lands at or below
+    # `float x 0.50` -- the cumulative halt level -- and the halt latches on the
+    # same cycle. The daily switch is then what it should be: the thing that
+    # stops the *rest of today* in the cases the cumulative halt does not cover,
+    # and never the thing that hides a drawdown from it.
+    #
+    # `config_table.BOUNDS` caps this key at 0.50, so it cannot be raised above
+    # the halt from a settings row either.
+    "kill_switch_daily_loss_fraction": 0.50,
     # --- the opening drive (F23), a lab strategy ---
     # Every number here is a policy, not a measurement, and the module docstring
     # in compute/opening_drive.py says what the measurements actually were: an

@@ -106,7 +106,33 @@ class AccountState:
     """What the risk manager needs to know about the account right now."""
 
     equity: float
+    """**Float equity, never the book's total.** ``equity - reserve``.
+
+    The name is the one every rule already reads and is kept for that reason;
+    what it carries is not. The operator's model has a float that never grows, a
+    reserve of swept profit that ratchets upwards and never comes back, and
+    ``float_equity = equity - reserve`` as the only figure anything is sized
+    against. R1's margin floor, R2's per-position cap, R7's friction budget and
+    R15's exposure ceiling all read this field, so swept profit arriving here
+    would grow the float by exactly what the sweep removed -- silently, and in
+    the direction that loosens every gate at once.
+
+    Producers: :meth:`tbot.engine.Engine._account_state` passes
+    ``Portfolio.float_equity(marks)``. ``LabRunner._account_state`` passes its
+    book's plain equity, deliberately: the lab's money is invented, its broker
+    is the internal simulator, and it has no float to protect.
+
+    Guarded by ``test_a_swept_profit_never_reaches_account_state_equity``.
+    """
     cash: float
+    """**Float cash**: ``cash - reserve``, on the same reasoning.
+
+    Realised profit lands in cash, so a reserve taken out of equity and left in
+    cash would be swept and spendable at once. It also has to move with equity
+    because R15 and R16 measure deployed exposure as ``equity - cash``, and that
+    difference is the marked value of the open positions only while both sides
+    carry the same reserve.
+    """
     buying_power: float
     account_type: str = "margin"            # "margin" | "cash"
     friction_spent_today: float = 0.0

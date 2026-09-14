@@ -334,7 +334,14 @@ def test_the_friction_budget_bites_within_a_single_tick(ladder, snapshot):
                   "daily_trading_budget": 100000.0, "max_trades_per_day": 999,
                   "daily_friction_budget_fraction": 0.004}
     r = eng.tick(OPEN)
-    budget = eng.config["capital"] * eng.config["daily_friction_budget_fraction"]
+    # R7 sizes the day's budget off **float equity**, which is what
+    # `AccountState.equity` carries, not off the configured float. The two are
+    # equal only at the moment a book is seeded, and this engine's book is
+    # seeded at $2,000 while `load_config` now declares a $500 float -- so
+    # reading `config["capital"]` here measured a budget the rule never used
+    # and the assertion was about the wrong number.
+    budget = (eng.portfolio.float_amount
+              * eng.config["daily_friction_budget_fraction"])
     spent = eng.portfolio.friction_spent(OPEN.date())
     assert r.candidates == 12
     assert len(r.orders) < 12, "the budget must stop the run"
