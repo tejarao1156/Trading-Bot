@@ -151,6 +151,19 @@ request conflicts with one, say so before building.
   received news clusters as an argument and ignored them. Every one had passing
   tests. Trace the call path from the entry point before believing a subsystem
   is wired in.
+- **Upstream and downstream in sync is part of done, not a later check.** Before
+  a feature is called finished, name four things: the writer that produces its
+  input and the cycle that writer runs on; the reader that consumes its output
+  and where that reader is visible; what happens to the value across a restart;
+  and, for anything per-venue, whether the consumer knows *which* venue is
+  asking. Then guard it with a test named after the mistake.
+  `test_every_endpoint_the_api_serves_has_a_reader_in_the_page` is the model:
+  it fails the build rather than asking anyone to remember. One day produced
+  five instances of the same defect — `refresh_rates` merged with zero callers,
+  `venue_status` served and rendered with nothing writing it, restored learning
+  loaded but never published to the view, `reconcile()`'s return value
+  discarded, GEX provenance computed and read by nobody. All five passed their
+  tests. Tests prove a component works; they do not prove anyone calls it.
 - **A clean exit is a failure.** A loop that returns without being asked has
   stopped working, and because nothing raised, nothing looks wrong. Supervise
   for silence, not only for exceptions.
