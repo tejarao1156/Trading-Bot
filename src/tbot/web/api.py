@@ -50,7 +50,7 @@ from tbot.ops.health import SourceRegistry
 from tbot.risk.exits import ExitRules, trading_hours_between
 from tbot.risk.portfolio import Portfolio
 from tbot.risk.rules import passes_liquidity
-from tbot.storage.roundtrips import load_round_trips, pnl_summary
+from tbot.storage.roundtrips import load_round_trips, order_details, pnl_summary
 from tbot.web.buystate import (
     CONSIDERED,
     ORDER,
@@ -60,7 +60,7 @@ from tbot.web.buystate import (
 
 log = logging.getLogger(__name__)
 
-__all__ = ["FEATURES", "CycleView", "DashboardState", "create_app"]
+__all__ = ["FEATURES", "CycleView", "DashboardState", "VenueStatus", "create_app"]
 
 _STATIC = Path(__file__).parent / "static"
 _STALE_AFTER_S = 180.0
@@ -435,6 +435,56 @@ def _capture_view(state: DashboardState, *, reads: int = 2) -> CycleView:
     return view
 
 
+@dataclass(frozen=True, slots=True)
+class VenueStatus:
+    """A venue's own answer about itself, taken by the loop and cached here.
+
+    **Written by the trading loop, never by a request.** ``_serve`` runs the
+    server in the foreground and the loop in a background thread, and its
+    docstring says they share only the dashboard state so a stalled request
+    cannot delay a cycle. A dashboard that asked Webull how it was doing on
+    every refresh would put the trading loop behind an open browser tab -- the
+    same shape as the ``Crawl-delay`` sleep that took 8 of 22 live cycles past
+    601 seconds against a 60-second budget. So this is a *reading*, with the
+    time it was taken on it, and the panel shows its age.
+
+    ``connected`` is a claim and is only ever true on evidence. A venue nobody
+    has asked about is not connected and is not disconnected either: that is
+    ``DashboardState.venue_status is None``, which ``/api/webull`` reports as
+    ``connection: "unknown"``. Folding "never checked" into "connected: false"
+    would be the same lie in the safe direction, and folding it into ``true``
+    would be the unsafe one.
+    """
+
+    venue: str
+    """The venue this reading is about, as the broker names itself."""
+
+    connected: bool
+    """Whether the venue answered the loop's last check. Evidence, not a hope."""
+
+    checked_at: dt.datetime | None = None
+    """When that check was made. Timezone-aware; a naive stamp is an error."""
+
+    detail: str = ""
+    """What the check saw, in the checker's own words. Shown on the panel."""
+
+    balance: float | None = None
+    """The **venue's** own reported account balance, or ``None`` when unknown.
+
+    Never the mandate. The Webull paper account is funded with about
+    $1,000,000 and the operator's mandate is $1,000: a figure that crossed from
+    here into a risk cap would be wrong by a factor of a thousand. It is kept
+    in its own field, served under its own key, and rendered in its own box
+    with its own label, so there is no arithmetic and no panel row in which the
+    two can be confused.
+
+    ``None`` is "not known", never "zero".
+    """
+
+    account: str | None = None
+    """The venue's account identifier, when it gives one. Display only."""
+
+
 @dataclass
 class DashboardState:
     """What the API is allowed to see. Written by the bot, read by the API."""
@@ -581,6 +631,33 @@ class DashboardState:
 
     lab: object | None = None
     """The Strategy Lab, for the leaderboard the readiness gate grades."""
+
+    venue_status: VenueStatus | None = None
+    """The venue's last self-report, cached by the loop. **Nothing writes it.**
+
+    Declared here rather than left to be invented later, because the shape is
+    the contract: ``/api/webull`` reads this and never calls the venue, so the
+    dashboard cannot put a cycle behind a browser refresh. Until the loop
+    publishes one this stays ``None`` and the panel says, in as many words,
+    that nobody has checked -- which is the honest reading of absent data and
+    the one the operator can act on.
+
+    The edit that fills it belongs beside the other per-cycle publishes in
+    ``app.TradingLoop.run_once``, and is one statement::
+
+        self.dashboard.venue_status = VenueStatus(
+            venue=self.engine.broker.venue,
+            connected=<what the adapter's own health check returned>,
+            checked_at=dt.datetime.now(dt.UTC),
+            detail=<the adapter's own words>,
+            balance=<the venue's reported balance, or None>,
+            account=<the venue's account id, or None>,
+        )
+
+    ``connected`` must come from something the adapter actually asked the venue
+    -- a 200 is not health, here as everywhere -- and ``balance`` must be the
+    venue's figure and never the mandate.
+    """
 
     exit_rules: ExitRules | None = None
     """The rules the engine is actually exiting on, when it has published them.
@@ -1128,6 +1205,252 @@ def _data_dir_owner(state: DashboardState) -> dict[str, Any]:
     }
 
 
+WEBULL = "webull"
+"""The venue name this panel is about, matched as a prefix and case-folded.
+
+Matched rather than compared, because the adapter names itself and this module
+does not own that name: ``"webull"``, ``"Webull"`` and ``"webull-paper"`` are
+all the same venue to an operator, and a panel that showed an empty table
+because the adapter spelled itself with a capital W would read as "nothing has
+traded" -- an optimistic reading of a label mismatch, on the one panel whose
+job is saying where the money went.
+
+It is still a prefix and not a substring: a hypothetical ``"not-webull"`` is
+not this venue.
+"""
+
+
+def _venue_parts(venue: str | None) -> list[str]:
+    """The venue names inside one label, case-folded.
+
+    Three shapes reach this, all of them already defined elsewhere and none of
+    them a plain name:
+
+    * ``"webull"`` -- one venue, the ordinary case;
+    * ``"simulator+webull"`` -- ``Position.venue`` when the fills that built one
+      position disagreed;
+    * ``"simulator->webull"`` -- ``RoundTrip.venue`` when the two halves of a
+      trade were executed in different places.
+
+    Both compound forms exist precisely so a disagreement cannot be silently
+    resolved into one name, so this splits them rather than string-matching the
+    whole label: a round trip half-executed at Webull is a Webull trade for the
+    purpose of showing it to the operator, and it says which half.
+    """
+    if not venue:
+        return []
+    return [part.strip().lower()
+            for part in venue.replace("->", "+").split("+") if part.strip()]
+
+
+def _is_webull(venue: str | None) -> bool:
+    """Whether any part of this venue label names Webull.
+
+    ``None`` and ``VENUE_UNKNOWN`` are both false, and that is deliberate: a row
+    whose provenance was never recorded is not evidence that Webull executed it.
+    """
+    return any(part.startswith(WEBULL) for part in _venue_parts(venue))
+
+
+def _venue_in_play(state: DashboardState) -> tuple[str | None, str]:
+    """Which venue is trading, and how that was established.
+
+    Two answers, and the basis is served beside the name because they are not
+    equally good. The loop publishing :class:`VenueStatus` is the venue naming
+    itself, which is the only direct evidence there is. Failing that this reads
+    the labels already on the book -- the venues the fills recorded -- which is
+    a statement about where money has *been* moved and not about what the
+    engine would submit to next.
+
+    There is no third answer. ``DashboardState`` holds no broker and this does
+    not invent one: the engine owns it, ``app.build`` never publishes it, and a
+    dashboard reaching into the engine is the coupling ``_serve`` exists to
+    forbid.
+    """
+    status = state.venue_status
+    if status is not None and getattr(status, "venue", None):
+        return str(status.venue), "the venue named itself to the trading loop"
+    seen: list[str] = []
+    pf = state.portfolio
+    if pf is not None:
+        for pos in pf.open_positions:
+            for part in _venue_parts(pos.venue):
+                if part not in seen:
+                    seen.append(part)
+    if not seen:
+        return None, ("nothing has published a venue and no open position "
+                      "carries one")
+    return ("+".join(sorted(seen)),
+            "inferred from the venues recorded on the open positions; no "
+            "broker has named itself to the dashboard")
+
+
+def _webull_mandate(state: DashboardState, positions: list[dict]) -> dict[str, Any]:
+    """The operator's $1,000, and what is left of it.
+
+    ``capital`` is the mandate from configuration -- the money the operator said
+    to trade with. It is **not** the venue's balance: the Webull paper account
+    holds about $1,000,000, and the two are never added, compared or rendered in
+    the same box.
+
+    ``committed`` is the cost basis of the open positions *at this venue*, so
+    ``remaining`` is the part of the mandate that is not in the market. That is
+    not the same as spendable cash, which is why ``cash`` is served separately
+    and labelled: cash also carries realised profit and every fee paid, and a
+    panel that showed one and called it the other would be answering a question
+    about the mandate with a number about the account.
+
+    Positions held somewhere other than this venue are counted in their own
+    field rather than folded into ``committed`` or ignored. Folding them in
+    would attribute another venue's risk to this one; ignoring them would make
+    ``remaining`` overstate what is free.
+    """
+    pf = state.portfolio
+    raw_capital = state.config.get("capital")
+    capital = float(raw_capital) if raw_capital is not None else None
+    committed = sum(p["cost_basis"] for p in positions
+                    if p["cost_basis"] is not None)
+    elsewhere = 0.0
+    if pf is not None:
+        elsewhere = sum(p.cost_basis() for p in pf.open_positions
+                        if not _is_webull(p.venue))
+    marks = state.view.marks
+    return {
+        "capital": capital,
+        "committed": round(committed, 2),
+        "remaining": (round(capital - committed, 2)
+                      if capital is not None else None),
+        "committed_elsewhere": round(elsewhere, 2),
+        "cash": pf.cash if pf is not None else None,
+        "equity": pf.equity(marks) if pf is not None else None,
+        "realised": pf.realised_pnl if pf is not None else None,
+        "fees_paid": pf.fees_paid if pf is not None else None,
+        "basis": (
+            "capital is the operator's mandate from configuration. committed "
+            "is the cost basis of the open positions at this venue, so "
+            "remaining is the part of the mandate not in the market -- not "
+            "spendable cash, which carries realised profit and fees and is "
+            "shown separately. None of these is the venue's own balance."),
+    }
+
+
+def _webull_positions(state: DashboardState) -> list[dict[str, Any]]:
+    """Open positions this venue is holding, priced off one cycle's marks.
+
+    ``state.view.marks`` rather than ``state.marks``: read twice from the live
+    attributes, two rows can describe two different cycles, and a panel about
+    how much of the mandate is committed must not mark half its book on one
+    cycle and half on another.
+    """
+    pf = state.portfolio
+    if pf is None:
+        return []
+    marks = state.view.marks
+    out = []
+    for pos in pf.open_positions:
+        if not _is_webull(pos.venue):
+            continue
+        mark = marks.get(pos.occ_symbol)
+        out.append({
+            "symbol": pos.occ_symbol,
+            "quantity": pos.quantity,
+            "entry": pos.avg_cost,
+            "mark": mark,
+            "cost_basis": pos.cost_basis(),
+            "unrealised": pos.unrealised(mark),
+            "opened_at": pos.opened_at.isoformat() if pos.opened_at else None,
+            "venue": pos.venue,
+            # True when this position's own fills disagreed about where they
+            # executed. `Position.venue` names both rather than choosing, and
+            # the row says so rather than presenting the label as a venue.
+            "venue_split": len(_venue_parts(pos.venue)) > 1,
+        })
+    return out
+
+
+def _webull_trades(state: DashboardState, limit: int) -> dict[str, Any]:
+    """Round trips with a Webull half, newest first, with the order behind each.
+
+    The fill prices and the profit come from ``load_round_trips``, which is the
+    one place in this system that pairs a buy to a sell; re-pairing them here
+    would be a second implementation of that rule and the two would drift. The
+    limit that was offered, the status the order ended on and the venue's own
+    order id come from the order event the same ledger recorded, joined on the
+    order id the pairing now carries.
+
+    A trip is included when **either** half was executed here, and both venues
+    are on the row. A trade opened at the simulator and closed at Webull is a
+    Webull trade for half its life, and dropping it because the pair does not
+    agree would hide exactly the disagreement the two fields exist to surface.
+    """
+    if state.conn is None:
+        return {"available": False, "trades": [],
+                "note": "no ledger is attached to this dashboard"}
+    trips, orphans = load_round_trips(state.conn)
+    orders = order_details(state.conn)
+
+    def leg(side: str, order_id: str | None, venue: str | None,
+            price: float, fees: float, quantity: int) -> dict[str, Any]:
+        rec = orders.get(order_id or "", {})
+        return {
+            "side": side,
+            "quantity": quantity,
+            # What was offered. `None` when the ledger has no order event for
+            # this half -- an unrecorded limit is unknown, not "at market",
+            # and this desk never sends a market order.
+            "limit": rec.get("limit_price"),
+            "fill": round(price, 4),
+            "fees": round(fees, 4),
+            # The ledger's own event vocabulary: filled, partially_filled,
+            # rejected, cancelled, accepted.
+            "status": rec.get("status"),
+            # The identifier the venue cancels and queries by. `None` means the
+            # venue never issued one that was recorded, never "there isn't one".
+            "venue_order_id": rec.get("venue_order_id"),
+            "order_id": order_id,
+            "venue": venue,
+        }
+
+    rows = []
+    for trip in reversed(trips):
+        if not (_is_webull(trip.entry_venue) or _is_webull(trip.exit_venue)):
+            continue
+        rows.append({
+            "symbol": trip.occ_symbol,
+            "quantity": trip.quantity,
+            "opened_at": trip.opened_at.astimezone(ET).isoformat(),
+            "closed_at": trip.closed_at.astimezone(ET).isoformat(),
+            "held_minutes": round(trip.held_minutes, 1),
+            "gross": round(trip.gross, 2),
+            "fees": round(trip.fees, 4),
+            "net": round(trip.net, 2),
+            "won": trip.won,
+            "venue": trip.venue,
+            # Both halves are Webull's. False means one of them was not, and
+            # `venue` then reads "<entry>-><exit>" rather than naming one.
+            "wholly_at_venue": (_is_webull(trip.entry_venue)
+                                and _is_webull(trip.exit_venue)),
+            "closed_by": (trip.why_sold or {}).get("reason") or "unknown",
+            "entry": leg("buy", trip.entry_order_id, trip.entry_venue,
+                         trip.entry_price, trip.entry_fees, trip.quantity),
+            "exit": leg("sell", trip.exit_order_id, trip.exit_venue,
+                        trip.exit_price, trip.exit_fees, trip.quantity),
+        })
+        if len(rows) >= limit:
+            break
+    return {
+        "available": True,
+        "trades": rows,
+        "count": len(rows),
+        # A sell with no recorded buy means the ledger and the venue disagree
+        # about what was open. Surfaced rather than dropped, as everywhere else.
+        "unmatched_sells": [o for o in orphans if _is_webull(o.get("venue"))],
+        "note": ("closed round trips only. The buy that opened a position "
+                 "still held is in the positions table above, and appears "
+                 "here when that position closes."),
+    }
+
+
 def create_app(state: DashboardState) -> FastAPI:
     app = FastAPI(title="Trading-Bot command centre", docs_url="/api/docs")
 
@@ -1609,6 +1932,80 @@ def create_app(state: DashboardState) -> FastAPI:
         rows = [t.as_row() for t in reversed(trips)][:limit]
         return {"available": True, "trades": rows,
                 "count": len(trips), "unmatched_sells": orphans}
+
+    @app.get("/api/webull")
+    def webull(limit: int = 100) -> dict[str, Any]:
+        """The Webull box: what was bought, what is left, and whether it is up.
+
+        **This handler never calls Webull.** ``_serve`` runs the trading loop in
+        a background thread and this server in the foreground, sharing only the
+        dashboard state, "so a stalled request cannot delay a cycle". One live
+        venue call per refresh would undo that: the page polls every five
+        seconds, so an open browser tab would put a network round trip on the
+        critical path of a 60-second cycle budget -- the same shape as the
+        ``Crawl-delay`` sleep that pushed 8 of 22 live cycles past 601 seconds
+        and had the dashboard reporting the bot as not running. Everything here
+        is read off ``state``: the cached :class:`VenueStatus` the loop
+        publishes, the portfolio, and the local ledger.
+
+        **The mandate and the venue's balance are different money.** The
+        operator is trading $1,000. The Webull paper account is funded with
+        about $1,000,000. Every risk cap in this system is a fraction of the
+        first, so the second appearing anywhere a cap is computed from would be
+        wrong by three orders of magnitude. They are served under separate keys,
+        the venue's figure is never summed with anything, and the panel puts it
+        in its own box under its own heading.
+
+        Three connection states, not two. ``connected`` is a claim and is only
+        true on evidence the loop gathered; a venue nobody has checked is
+        ``connection: "unknown"``, which the page renders as visibly dead rather
+        than as a quiet default.
+        """
+        status = state.venue_status
+        venue, venue_basis = _venue_in_play(state)
+        positions = _webull_positions(state)
+        trades = _webull_trades(state, limit)
+
+        if status is None:
+            connection, connected, detail = "unknown", False, (
+                "nothing has published a venue check to this dashboard, so "
+                "whether Webull is reachable is unknown -- not 'yes', and not "
+                "a measured 'no'")
+            checked_at = None
+        else:
+            connected = bool(status.connected)
+            connection = "connected" if connected else "disconnected"
+            detail = status.detail or ""
+            checked_at = status.checked_at
+
+        return {
+            "venue": venue,
+            "venue_basis": venue_basis,
+            "is_webull": _is_webull(venue),
+            "connected": connected,
+            "connection": connection,
+            "checked_at": checked_at.isoformat() if checked_at else None,
+            "checked_age_s": _age(checked_at),
+            "detail": detail,
+            "mandate": _webull_mandate(state, positions),
+            "positions": positions,
+            "trades": trades["trades"],
+            "trades_available": trades["available"],
+            "trades_note": trades["note"],
+            "unmatched_sells": trades.get("unmatched_sells", []),
+            # The VENUE's own money, kept apart from every figure above it.
+            # `None` is "the venue has not told us", never zero -- an account
+            # rendered as $0 reads as a funding failure that has not happened.
+            "broker_balance": (status.balance if status is not None else None),
+            "broker_balance_account": (status.account if status is not None
+                                       else None),
+            "broker_balance_as_of": checked_at.isoformat() if checked_at else None,
+            "broker_balance_note": (
+                "the venue's own reported account balance. The Webull paper "
+                "account is funded with about $1,000,000; the mandate above is "
+                "the operator's $1,000. These are different money and are "
+                "never added, compared or used as a risk cap together."),
+        }
 
     @app.get("/api/health")
     def health() -> list[dict[str, Any]]:
