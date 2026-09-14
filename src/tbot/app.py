@@ -2337,7 +2337,22 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
     if restored:
         log.info("restored %d prior lessons across %d event classes",
                  restored, len(learning.precedent.classes()))
+    # Published, not merely restored. `learning.load()` puts the lessons and
+    # the calibration back into the loop -- `_restore_calibration` exists for
+    # exactly that -- but the only code that hands them to the dashboard runs
+    # inside `if lessons:` in `_learn`, and in an ordinary session nothing
+    # settles for the length of the holding window. So after every restart
+    # `/api/learning` answered "no calibration yet; every threshold at its
+    # prior" and the readiness gate answered "NOT READY: no resolved trades
+    # yet" -- with four graded lessons and a calibration sitting on disk.
+    #
+    # On a bot that restarted six times in four days, that is the difference
+    # between an operator who can see the loop working and one who concludes it
+    # is not. The learning was never lost; it was only ever invisible.
     dashboard.precedent = learning.precedent
+    dashboard.calibration = learning.calibration
+    dashboard.learning = learning.summary()
+    dashboard.learning_loop = learning
 
     return Application(
         checkpoint=ckpt, learning=learning, lab=lab, conn=conn, mirror=mirror,

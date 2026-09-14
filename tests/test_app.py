@@ -1417,3 +1417,48 @@ def test_a_venues_own_balance_never_becomes_the_mandate(app):
 
     assert status.balance == 1_000_000.0
     assert app.config["capital"] == 500.0, "the mandate is untouched by it"
+
+
+# ------------------------------------------------- the loop must be visible
+def test_restored_learning_was_invisible_until_something_new_settled(tmp_path):
+    """`/api/learning` said "no calibration yet" with lessons on disk.
+
+    `learning.load()` restores the lessons and the calibration into the loop --
+    `_restore_calibration` exists for exactly that -- but the only code that
+    hands them to the dashboard runs inside `if lessons:` in `_learn`, and in
+    an ordinary session nothing settles for the length of the holding window.
+    So every restart reported "NOT READY: no resolved trades yet" while four
+    graded lessons sat in the file beside it.
+
+    The learning was never lost. It was only ever invisible, which on a bot
+    that restarted six times in four days is the difference between an operator
+    who can see the loop working and one who concludes it is not.
+    """
+    import json
+
+    from tbot.app import build
+
+    data = tmp_path / "lessons.json"
+    data.write_text(json.dumps({
+        "resolved": [{
+            "decision_id": "entry|2026-09-14|TSLA260916C00385000:buy:1|1|1.22#0",
+            "resolved_at": "2026-09-14T14:47:47.640847+00:00",
+            "direction": "up", "event_class": "opening_drive",
+            "sources": ["opening_drive"], "lesson": "wrong on direction",
+            "impaired": False, "provisional": False,
+            "carried_by": "opening_drive",
+            "outcome": {"realised_pnl": -65.0, "friction": 4.0, "fees": 0.08,
+                        "holding_s": 300.9, "benchmark_move": -0.0259},
+        }],
+        "observations": [],
+    }))
+
+    a = build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true"})
+    try:
+        assert a.learning is not None
+        assert a.dashboard.learning_loop is a.learning, \
+            "the readiness gate reads the loop; without it every restart says zero trades"
+        assert a.dashboard.learning is not None, \
+            "the summary must survive a restart, not wait for the next settle"
+    finally:
+        a.close()
