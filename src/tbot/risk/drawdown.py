@@ -189,15 +189,30 @@ class HaltRecord:
     ``None`` on a record that has never been cleared, which means the ordinary
     halt level applies.
     """
+    acknowledged_days: tuple[str, ...] = ()
+    """Eastern dates a clear has already been signed off on. See
+    :meth:`tbot.risk.losing_streak.ConsecutiveLossHalt.clear`.
+
+    Empty for this halt, always: a cumulative drawdown is a level and is
+    acknowledged with ``resume_below``. It lives on the shared record because
+    the losing-streak latch is the same file format written by the same atomic
+    writer, and a streak has no equity level to resume below -- what it has is
+    a set of days the operator has already looked at. Two fields rather than
+    one overloaded one, because "below $250" and "those two days" are not the
+    same kind of fact and a reader that confused them would re-arm a halt the
+    operator had just cleared.
+    """
 
     def describe(self) -> str:
         if not self.halted:
             if self.cleared_at:
                 resume = ("" if self.resume_below is None else
                           f", and arms again below ${self.resume_below:,.2f}")
+                seen = ("" if not self.acknowledged_days else
+                        f", acknowledging {', '.join(self.acknowledged_days)}")
                 return (f"not halted (last halt cleared at {self.cleared_at}"
                         f"{' by ' + self.cleared_by if self.cleared_by else ''}"
-                        f"{resume})")
+                        f"{resume}{seen})")
             return "not halted"
         return f"HALTED since {self.armed_at}: {self.reason}"
 
@@ -220,6 +235,17 @@ class DrawdownHalt:
     costs some memory of the last run; a halt that cannot be read and is assumed
     clear puts money back in the market on the strength of a corrupt file.
     """
+
+    what: str = "drawdown halt"
+    """What this latch is, in the log lines and the unreadable-file message.
+
+    A class attribute rather than a literal because
+    :class:`tbot.risk.losing_streak.ConsecutiveLossHalt` is the same latch over
+    a different condition, and a streak halt that logged itself as a drawdown
+    halt would send an operator to the wrong numbers and the wrong command.
+    """
+    clear_command: str = CLEAR_COMMAND
+    """The operator act that lifts *this* latch. Overridden by the subclass."""
 
     def __init__(self, path: str | Path):
         self.path = Path(path)
@@ -246,16 +272,19 @@ class DrawdownHalt:
                 state=raw.get("state") if isinstance(raw.get("state"), dict) else None,
                 resume_below=(None if raw.get("resume_below") is None
                               else float(raw["resume_below"])),
+                acknowledged_days=tuple(
+                    str(d) for d in (raw.get("acknowledged_days") or ())),
             )
         except Exception as exc:
-            log.error("the drawdown halt file is unreadable (%s); the desk "
-                      "stays shut until it is cleared with: %s", exc,
-                      CLEAR_COMMAND)
+            log.error("the %s file is unreadable (%s); the desk "
+                      "stays shut until it is cleared with: %s", self.what, exc,
+                      self.clear_command)
             return HaltRecord(
                 halted=True, armed_at=None,
-                reason=(f"the halt file at {self.path} could not be read "
-                        f"({type(exc).__name__}). A halt that cannot be read "
-                        f"is treated as standing, never as absent."))
+                reason=(f"the {self.what} file at {self.path} could not be "
+                        f"read ({type(exc).__name__}). A halt that cannot be "
+                        f"read is treated as standing, never as absent. "
+                        f"{self.clear_command}"))
 
     def is_halted(self) -> bool:
         return self.record().halted
@@ -299,7 +328,7 @@ class DrawdownHalt:
         reason = (
             f"cumulative drawdown halt: {state.describe()}. No new position "
             f"will be opened. Exits still run. This survives restarts and the "
-            f"turn of the trading day. Clear it with: {CLEAR_COMMAND}"
+            f"turn of the trading day. Clear it with: {self.clear_command}"
         )
         written = self._write({
             "halted": True,
@@ -386,9 +415,9 @@ class DrawdownHalt:
             os.replace(tmp, self.path)
             return True
         except Exception as exc:
-            log.error("could not write the drawdown halt file at %s (%s). "
+            log.error("could not write the %s file at %s (%s). "
                       "The halt still stands for this process; it may not "
-                      "survive a restart.", self.path, exc)
+                      "survive a restart.", self.what, self.path, exc)
             return False
 
 
@@ -398,6 +427,33 @@ def _default_path(config: dict | None = None) -> Path:
 
     cfg = config if config is not None else load_config()
     return Path(cfg["data_dir"]) / FILENAME
+
+
+def _streak_halt_standing() -> str | None:
+    """The consecutive-losing-days halt's reason, if it stands.
+
+    A function-local import, and it has to be: ``losing_streak`` imports
+    :class:`DrawdownHalt` from here at module load, so the dependency can only
+    run the other way inside a call. Kept rather than dropped because clearing
+    one of the two approval halts and reporting success while the other still
+    shuts the desk is a false statement made by an exit code.
+    """
+    try:
+        from tbot.risk.losing_streak import CLEAR_COMMAND as STREAK_CLEAR
+        from tbot.risk.losing_streak import FILENAME as STREAK_FILE
+        from tbot.risk.losing_streak import ConsecutiveLossHalt
+
+        record = ConsecutiveLossHalt(
+            _default_path().with_name(STREAK_FILE)).record()
+        if not record.halted:
+            return None
+        return (f"the consecutive losing days halt is ALSO standing and this "
+                f"command did not touch it: {record.reason or record.describe()}"
+                f"\nLift that one separately with: {STREAK_CLEAR}")
+    except Exception as exc:                                # pragma: no cover
+        return (f"the consecutive losing days halt could not be read "
+                f"({type(exc).__name__}); check it with: "
+                f"python -m tbot.risk.losing_streak")
 
 
 def main(argv: list[str] | None = None, *, halt: DrawdownHalt | None = None) -> int:
@@ -420,6 +476,7 @@ def main(argv: list[str] | None = None, *, halt: DrawdownHalt | None = None) -> 
                         help="who is clearing it, recorded in the file")
     args = parser.parse_args(argv)
 
+    cross_check = halt is None
     if halt is None:
         halt = DrawdownHalt(_default_path())
     current = halt.record()
@@ -458,6 +515,16 @@ def main(argv: list[str] | None = None, *, halt: DrawdownHalt | None = None) -> 
                       f"-- TBOT_CAPITAL, or the capital row in the settings "
                       f"table -- rather than leaving a float the book can no "
                       f"longer fill.")
+        if cross_check:
+            other = _streak_halt_standing()
+            if other:
+                # Non-zero after a *successful* clear, on purpose. This command
+                # lifts one of two conditions that wait for a person, and an
+                # exit code of zero while the other still stands would tell a
+                # script -- and an operator reading the last line -- that the
+                # desk is trading when it is not.
+                print(f"\nTHE DESK IS STILL SHUT: {other}")
+                return 1
         return 0
     print("\nthe halt could not be cleared; it still stands")
     return 1

@@ -92,6 +92,16 @@ from tbot.risk.drawdown import (
 from tbot.risk.drawdown import (
     float_state as drawdown_state,
 )
+from tbot.risk.losing_streak import (
+    CLEAR_COMMAND as STREAK_CLEAR_COMMAND,
+)
+from tbot.risk.losing_streak import (
+    FILENAME as STREAK_FILE,
+)
+from tbot.risk.losing_streak import (
+    ConsecutiveLossHalt,
+    losing_streak,
+)
 from tbot.risk.order import Leg, OrderIntent, Side
 from tbot.risk.portfolio import affordable_cap
 from tbot.risk.rules import passes_liquidity
@@ -1256,6 +1266,14 @@ def _refusal_code(err: str) -> str:
         # never lift: it stands until an operator clears it, so a column of
         # these is not a quiet day, it is a stopped desk waiting on a person.
         return "DRAWDOWN_HALT"
+    if err.startswith("LOSING STREAK HALT"):
+        # Its own code again, and not folded into DRAWDOWN_HALT even though
+        # both stop entries and wait for a person. They have different clear
+        # commands, so an operator reading a column of DRAWDOWN_HALT would run
+        # the drawdown clear against a streak halt and lift nothing -- a remedy
+        # that silently does not work, which is the failure this project has
+        # already paid for with a settings row logged as refused every cycle.
+        return "LOSING_STREAK_HALT"
     if "forbids opening" in err:
         return "LEVEL_SHUT"
     if err.startswith("ingest over budget"):
@@ -2293,6 +2311,17 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
     if standing.halted:
         log.error("starting HALTED: %s", standing.reason or standing.describe())
 
+    # The consecutive-losing-days latch, in its own file beside it. Two
+    # conditions, two latches, two clear commands: clearing one must never
+    # silently lift a condition the operator has not been shown. Same treatment
+    # on the way up, and for the same reason -- a bot that comes back from a
+    # restart and quietly opens nothing looks exactly like a quiet tape.
+    streak_halt = ConsecutiveLossHalt(Path(config["data_dir"]) / STREAK_FILE)
+    streak_standing = streak_halt.record()
+    if streak_standing.halted:
+        log.error("starting HALTED: %s",
+                  streak_standing.reason or streak_standing.describe())
+
     # Explicit `or` chain, and the order is the policy: an injected broker wins
     # (that is how the tests and the lab supply their own), then the live venue
     # if and only if the host armed it, and the simulator otherwise. The
@@ -2301,6 +2330,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
         ladder=CapabilityLadder(registry),
         portfolio=rebuild_portfolio(conn, float(config["capital"])),
         drawdown_halt=drawdown,
+        consecutive_loss_halt=streak_halt,
         broker=broker or _live_broker(
             os.environ, armed=_WEBULL_ARMED_AT_START) or SimulatedBroker(
             # The decision may act on a corrected mark, so the fill is priced
@@ -2330,6 +2360,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
     # halt would be a second path into the market, which is the reason the
     # dashboard is read-only in the first place.
     dashboard.drawdown_halt = drawdown
+    dashboard.consecutive_loss_halt = streak_halt
     ckpt = Checkpoint(Path(config["sqlite_path"]).with_name("checkpoint.json"))
     learning = LearningLoop(
         path=Path(config["sqlite_path"]).with_name("lessons.json"))
@@ -2391,11 +2422,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--uninstall-service", action="store_true")
     parser.add_argument("--service-status", action="store_true")
     parser.add_argument("--clear-halt", action="store_true",
-                        help="lift a cumulative drawdown halt so the bot may "
-                             "open positions again. The same act as "
-                             f"`{CLEAR_COMMAND}`, which is the command the "
-                             "halt message itself names; both run one "
-                             "implementation so they cannot diverge")
+                        help="lift every standing approval halt so the bot may "
+                             "open positions again: the cumulative drawdown "
+                             f"halt (`{CLEAR_COMMAND}`) and the "
+                             "consecutive-losing-days halt "
+                             f"(`{STREAK_CLEAR_COMMAND}`). Each halt's full "
+                             "reason is printed before it is lifted, and each "
+                             "runs the same one implementation its own command "
+                             "does, so they cannot diverge")
     args = parser.parse_args(argv)
     if args.dry_run and args.live:
         parser.error("--dry-run and --live contradict each other; pick one")
@@ -2406,9 +2440,47 @@ def main(argv: list[str] | None = None) -> int:
         # settings table is refusing rows -- none of which has anything to do
         # with the operator's decision, and every one of which `build` does work
         # that can fail on.
-        from tbot.risk import drawdown
+        #
+        # **Both halts, and neither silently.** There are two conditions that
+        # wait for a person and they are not the same condition, so each has its
+        # own latch and its own command. This is the operator's single "start
+        # again", and the requirement it has to meet is that it never lifts
+        # something they have not seen -- so each module's `main` prints that
+        # halt's whole reason, its numbers and its own clear command *before* it
+        # writes, and the summary below names exactly which ones were standing.
+        # A caller who wants to lift precisely one runs that one's command.
+        from tbot.risk import drawdown, losing_streak
 
-        return drawdown.main(["--clear"])
+        # Said up front, because each module's clear cross-checks the other and
+        # will report it as still standing -- true at the moment it is printed
+        # and about to stop being true one section later. Without this line an
+        # operator reads "THE DESK IS STILL SHUT" halfway down a command that
+        # is in the middle of opening it.
+        print("Lifting every approval halt that is standing, in turn. Each is "
+              "printed in full before it is written, and the last line says "
+              "whether anything is still shut.")
+        for name, module in (("cumulative drawdown", drawdown),
+                             ("consecutive losing days", losing_streak)):
+            print(f"\n=== {name} halt ===")
+            module.main(["--clear"])
+        # The exit code comes from re-reading both latches afterwards, never
+        # from summing what the two commands returned. Each of those
+        # cross-checks the *other* halt and reports non-zero while it stands --
+        # right when one is run alone, and wrong here, because the drawdown
+        # clear runs first and would report the streak halt this very loop is
+        # about to lift one line later. The files are the authority on whether
+        # the desk is shut, so they are what is asked.
+        data_dir = Path(load_config()["data_dir"])
+        shut = [r for r in (DrawdownHalt(data_dir / DRAWDOWN_FILE).record(),
+                            ConsecutiveLossHalt(data_dir / STREAK_FILE).record())
+                if r.halted]
+        if shut:
+            print(f"\nTHE DESK IS STILL SHUT: {len(shut)} halt(s) could not be "
+                  f"lifted. No position will be opened until they are.")
+            return 1
+        print("\nEvery approval halt is lifted. The bot may open positions "
+              "again on its next cycle; exits were never stopped.")
+        return 0
 
     if args.install_service or args.uninstall_service or args.service_status:
         from tbot.ops import service
@@ -2662,6 +2734,30 @@ def _print_status(app: Application) -> None:
                   f"({split.halt_fraction:.0%} of the float)")
     except Exception as exc:                          # pragma: no cover - guard
         print(f"  drawdown halt     could not be read: {type(exc).__name__}")
+    # The second approval halt, on the same panel as the first. An operator who
+    # can see one and not the other cannot tell why the desk is shut, and these
+    # two have different remedies.
+    try:
+        streak = losing_streak(app.engine.portfolio, cfg)
+        srec = (app.engine.consecutive_loss_halt.record()
+                if app.engine.consecutive_loss_halt is not None else None)
+        if srec is not None and srec.halted:
+            print(f"  STREAK HALT       armed {srec.armed_at}. No position "
+                  f"will be opened. Exits still run.")
+            print(f"                    clear it with: {STREAK_CLEAR_COMMAND}")
+        else:
+            print(f"  losing streak     not armed: {len(streak.days)} of "
+                  f"{streak.required} consecutive traded day(s) at or past "
+                  f"{streak.fraction:.0%} of the float "
+                  f"(${streak.float_amount * streak.fraction:,.2f} a day)")
+        if streak.days:
+            # The days themselves, whether or not it is armed. "one day is not
+            # two" is the live answer today and it is only readable if the one
+            # day is on the page.
+            for day in streak.days:
+                print(f"                    {day.describe()}")
+    except Exception as exc:                          # pragma: no cover - guard
+        print(f"  losing streak     could not be read: {type(exc).__name__}")
     print(f"  max position      {cfg['max_position_fraction']:.0%}")
     print(f"  liquidity gate    premium >= ${cfg['min_premium']:.2f}, "
           f"spread <= {cfg['max_spread_fraction']:.0%}, OI >= {cfg['min_open_interest']}")

@@ -408,6 +408,32 @@ DEFAULTS: dict[str, Any] = {
     # `config_table.BOUNDS` caps this key at 0.50, so it cannot be raised above
     # the halt from a settings row either.
     "kill_switch_daily_loss_fraction": 0.50,
+    # --- the consecutive-losing-days halt ---
+    #
+    # The operator's ask was "if you lose $250 two consecutive days, wait for my
+    # approval to start again". Taken literally it is unreachable: the float is
+    # $500 and `drawdown_halt_fraction` above already halts at $250 of float
+    # equity, so the *first* $250 day arms that halt and a second can never
+    # happen. Put to them, and they chose the pattern instead of the amount.
+    #
+    # A ratio, never the example's dollars. At the $500 float below this is $50
+    # a day; at any other float it is still a tenth of it, which is the property
+    # a hard-coded $50 would lose silently and in the loosening direction.
+    #
+    # 0.10 sits between the two halts it has to fit between. It is well above
+    # ordinary friction -- a full day of round trips runs $15-46, under 10% of
+    # $500 -- so it cannot be tripped by cost alone; and two such days is 20% of
+    # the float, well inside the 50% the cumulative halt waits for, which is the
+    # gap this control exists to cover. Read by
+    # `tbot.risk.losing_streak.losing_streak`; zero disables it, and
+    # `config_table.BOUNDS` puts zero outside the range a settings row may set.
+    "consecutive_loss_day_fraction": 0.10,
+    # Two, because two is a pattern and one is a bad day. One would make this a
+    # permanent version of the daily kill switch, which is a different control
+    # with a different remedy; `BOUNDS` floors it at 2 so a row cannot do that.
+    # It fires at n=2 by design -- see the module docstring on why the sample
+    # floor does not apply to a risk control.
+    "consecutive_loss_days": 2,
     # --- the opening drive (F23), a lab strategy ---
     # Every number here is a policy, not a measurement, and the module docstring
     # in compute/opening_drive.py says what the measurements actually were: an

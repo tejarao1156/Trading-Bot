@@ -49,6 +49,12 @@ from tbot.ops import instance_lock
 from tbot.ops.health import SourceRegistry
 from tbot.risk.drawdown import CLEAR_COMMAND, float_state
 from tbot.risk.exits import ExitRules, trading_hours_between
+from tbot.risk.losing_streak import (
+    CLEAR_COMMAND as STREAK_CLEAR_COMMAND,
+)
+from tbot.risk.losing_streak import (
+    losing_streak,
+)
 from tbot.risk.portfolio import Portfolio, affordable_cap
 from tbot.risk.rules import passes_liquidity
 from tbot.storage.roundtrips import load_round_trips, order_details, pnl_summary
@@ -671,6 +677,16 @@ class DashboardState:
     ``None`` means the page has no latch to read, which is the honest state for
     an engine built without one and is rendered as "not wired", never as "not
     halted".
+    """
+
+    consecutive_loss_halt: object | None = None
+    """The consecutive-losing-days latch, **read only**. Same rules as above.
+
+    Served inside ``/api/drawdown`` under ``consecutive_losses`` rather than on
+    a route of its own, because the operator's question is one question -- "may
+    the bot open a position, and if not, what do I run" -- and two panels that
+    each answer half of it is how someone runs the drawdown clear against a
+    streak halt and lifts nothing.
     """
 
     venue_status: VenueStatus | None = None
@@ -1568,6 +1584,53 @@ def _webull_trades(state: DashboardState, limit: int) -> dict[str, Any]:
     }
 
 
+def _streak_payload(state: DashboardState, pf) -> dict[str, Any]:
+    """The consecutive-losing-days halt, for the drawdown panel. Read only.
+
+    Served even when no streak is running, and that is the point: the live
+    answer today is "one losing day, and one is not two", which is information
+    an operator needs *before* the second day rather than after it. A panel
+    that appeared only once the halt had armed would give them no warning at
+    all.
+
+    ``latched`` is ``None`` when no latch is wired, never ``False`` -- an
+    engine with the numbers and no latch cannot halt, and rendering that as
+    "not halted" would be the dashboard asserting a safety property nobody had
+    built. Same rule as the drawdown block above.
+    """
+    streak = losing_streak(pf, state.config)
+    halt = state.consecutive_loss_halt
+    out: dict[str, Any] = {
+        "clear_command": STREAK_CLEAR_COMMAND,
+        # The threshold in dollars *as well as* the ratio, because the operator
+        # asked in dollars. It is derived from the float every time it is
+        # rendered rather than stored, so it cannot go stale when the float
+        # moves -- which is the whole reason the config key is a ratio.
+        "day_threshold_dollars": round(streak.float_amount * streak.fraction, 2),
+        **streak.as_json(),
+    }
+    if halt is None:
+        out.update({"latched": None, "armed": False,
+                    "why": "no losing-streak latch is wired to this page"})
+        return out
+    record = halt.record()
+    out.update({
+        "latched": record.halted,
+        "armed": record.halted,
+        "armed_at": record.armed_at,
+        "reason": record.reason,
+        "cleared_at": record.cleared_at,
+        "cleared_by": record.cleared_by,
+        # What a past clear signed off. The halt arms again on the next losing
+        # day after these, so a page showing "not halted" without them would be
+        # describing a desk as free when it is one bad session from stopping.
+        "acknowledged_days": list(record.acknowledged_days),
+        "armed_state": record.state,
+        "path": str(getattr(halt, "path", "")),
+    })
+    return out
+
+
 def create_app(state: DashboardState) -> FastAPI:
     app = FastAPI(title="Trading-Bot command centre", docs_url="/api/docs")
 
@@ -1626,6 +1689,7 @@ def create_app(state: DashboardState) -> FastAPI:
             "available": True,
             "clear_command": CLEAR_COMMAND,
             **fs.as_json(),
+            "consecutive_losses": _streak_payload(state, pf),
         }
         if halt is None:
             # Not wired, and said so. An engine with the numbers and no latch
