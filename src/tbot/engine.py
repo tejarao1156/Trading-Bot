@@ -12,7 +12,8 @@ The order matters:
 2. Ingest, recording health per source. Failures are recorded, never raised.
 3. Recompute the capability level from that health.
 4. Reconcile with the venue **before** any new decision, so a crash cannot
-   produce a duplicate order.
+   produce a duplicate order -- and book whatever the venue reports that this
+   ledger does not already hold. Every cycle, not once per process.
 5. Only then consider trading, and only if the level permits it.
 
 A cycle also has a deadline. Work that overruns is abandoned and recorded as
@@ -27,7 +28,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
-from tbot.broker.base import VENUE_UNKNOWN, Broker, PlacedOrder
+from tbot.broker.base import VENUE_UNKNOWN, Broker, Fill, PlacedOrder
 from tbot.compute.timeto import market_date
 from tbot.data.chain import ChainSnapshot
 from tbot.data.news import NewsCluster, NewsItem, cluster_items, score_cluster
@@ -59,7 +60,24 @@ from tbot.risk.rules import RiskDecision, RuleContext, Verdict, evaluate
 
 log = logging.getLogger(__name__)
 
-__all__ = ["CycleResult", "Engine"]
+__all__ = ["VENUE_FILL_KEY_PREFIX", "CycleResult", "Engine"]
+
+VENUE_FILL_KEY_PREFIX = "venue-fill"
+"""Namespace for the book key of a fill nobody here submitted.
+
+A submitted fill is keyed on the *decision* --
+``entry|2026-09-14|TSLA260916C00385000:buy:1|1|1.22#0:0`` -- and a
+discovered fill has no decision to name: the venue knows a client order
+id, which is a one-way digest of that key, and nothing can invert it.
+
+So a fill that the ledger cannot resolve back to one of our own keys
+(:func:`tbot.storage.trades.order_key_for`) is booked under
+``"venue-fill|{venue}|{order id}|{leg}"`` instead. That string can never
+collide with an engine key, which always begins ``entry|`` or ``exit|``
+followed by a market date, and it is deterministic in the venue's own
+identifier -- so the same fill discovered on ten consecutive cycles, and
+again after a restart, is one fill.
+"""
 
 
 @dataclass(slots=True)
@@ -77,6 +95,18 @@ class CycleResult:
     decisions: list[RiskDecision] = field(default_factory=list)
     orders: list[PlacedOrder] = field(default_factory=list)
     exits: list[str] = field(default_factory=list)
+    discovered: list[str] = field(default_factory=list)
+    """What the venue reported that this process had not booked, one line each.
+
+    Both outcomes: a fill taken into the book, and a fill the book refused. They
+    share a list because they are one question -- "what does the venue know that
+    we did not?" -- and separating them would let the refusals be rendered as a
+    count while the interesting half is the sentence.
+
+    Every line is also appended to :attr:`errors`, which is what
+    ``app._record_refusals`` writes to the rejection table, so a discovery is
+    durable rather than living in a list that dies with the process.
+    """
     errors: list[str] = field(default_factory=list)
     truncated: bool = False
     elapsed_s: float = 0.0
@@ -150,6 +180,12 @@ class CycleResult:
         ]
         if self.exits:
             bits.append(f"EXITS {len(self.exits)}")
+        if self.discovered:
+            # In capitals, like the halts. A fill arriving from the venue that
+            # this process did not place is either a restart recovering itself
+            # or something nobody here decided, and both are worth a glance at
+            # the line rather than a number in a panel.
+            bits.append(f"VENUE FILLS {len(self.discovered)}")
         if self.orders:
             # `ORDERS 2` was the entire record a trade left in the log: no
             # symbol, no price, and nothing saying which venue took it. The
@@ -220,6 +256,16 @@ class Engine:
     """
     dry_run: bool = True
     cycles: int = 0
+    discovery_floor_s: float = 5.0
+    """Cycle time that must remain before a *non-gating* reconcile is attempted.
+
+    ``reconcile`` runs every cycle now rather than once per process, and against
+    a remote venue that is two HTTP calls. The first cycle's reconcile is the
+    gate and is never skipped -- without it the desk does not open at all -- but
+    a later one is discovery, and discovery must never be the reason the exit
+    stage does not run. Five seconds against a 30-second deadline, measured
+    against calls whose slowest live response was 0.26s.
+    """
     reconciled: bool = False
     last_snapshot: ChainSnapshot | None = None
     last_clusters: list[NewsCluster] = field(default_factory=list)
@@ -246,6 +292,31 @@ class Engine:
     ``python -m tbot.risk.losing_streak --clear`` is the only thing that lifts
     it. Nothing else constructs one, and a component that is built, tested and
     never called is not a feature.
+    """
+    known_order_key: Callable[[str], str | None] | None = None
+    """Ask the ledger which idempotency key a venue order was filed under.
+
+    The join that stops venue fill discovery double-counting across a restart,
+    and the one collaborator this feature needed that the engine did not have.
+
+    A fill this engine submitted is booked under ``"{engine key}:{leg}"``. The
+    same fill discovered at the venue a cycle later carries only the venue's own
+    client order id, and that is a one-way SHA-256 digest of the engine key --
+    so a discovered fill cannot reconstruct the key the book already holds it
+    under, and a fresh key would book the position a second time. What does
+    survive is the ledger: ``record_order`` writes the venue's identifier into
+    ``order_events.order_id`` beside the key, and this callable reads it back.
+    ``tbot.storage.trades.order_key_for`` is the implementation; ``app.build``
+    wires it.
+
+    ``None`` on an engine with no ledger -- the lab, a replay, every test that
+    does not ask for one -- where there is no previous process to have recorded
+    anything and a venue-anchored key is correct by default.
+
+    It must **raise** rather than answer ``None`` when the ledger cannot be
+    read. A clean miss and an unreadable ledger are opposite facts, and
+    answering "not known" to both is exactly how the same fill gets booked
+    twice; the engine refuses to book at all on a raise.
     """
     on_order: Callable[[PlacedOrder], None] | None = None
     """Called after every successful submit, entry and exit alike.
@@ -419,15 +490,61 @@ class Engine:
             return result
 
         # 4. Reconcile before deciding anything. A crash must never produce a
-        #    duplicate order (EC-71).
-        if not self.reconciled:
+        #    duplicate order (EC-71) -- and what the venue reports is **read**.
+        #
+        #    This was `self.broker.reconcile()`: a bare expression statement,
+        #    the list thrown away, run once per process behind `if not
+        #    self.reconciled`. Two consequences, and both were silent.
+        #
+        #    A fill the bot did not itself submit could never enter the book. An
+        #    order whose outcome `submit` failed to establish, an order left
+        #    working by a process that has since died, an execution a human
+        #    caused at the venue: the adapter could see every one of them and
+        #    had nowhere to put them. "Reconcile with the venue before any new
+        #    decision" was unenforceable from the day it was written.
+        #
+        #    And once per process is the wrong cadence for the question. The
+        #    venue fills between our cycles, not between our restarts.
+        #
+        #    So: every cycle, before exits and before entries, and the result is
+        #    booked. The *first* reconcile keeps its old meaning exactly -- it is
+        #    the gate, and a failure returns the cycle without trading. A later
+        #    one is discovery, and a failure there leaves the book as it was and
+        #    records why, because a venue hiccup on cycle 200 must not be able
+        #    to stop the exit stage from closing a position.
+        first_reconcile = not self.reconciled
+        found: list[PlacedOrder] = []
+        left = self.deadline_s - (time.monotonic() - started)
+        if first_reconcile or left >= self.discovery_floor_s:
             try:
-                self.broker.reconcile()
+                # Before the call, like every submit. The adapter drops the
+                # order-history read when there is not enough left to pay for
+                # it, which is the difference between discovery seeing less on
+                # one cycle and the cycle overrunning.
+                self._offer_budget(started)
+                found = list(self.broker.reconcile() or [])
                 self.reconciled = True
             except Exception as exc:
                 result.errors.append(f"reconcile: {type(exc).__name__}: {exc}")
-                result.elapsed_s = time.monotonic() - started
-                return result
+                if first_reconcile:
+                    result.elapsed_s = time.monotonic() - started
+                    return result
+                found = []
+        else:
+            result.errors.append(
+                f"discovery skipped: {left:.1f}s left of the "
+                f"{self.deadline_s:.0f}s deadline, under the "
+                f"{self.discovery_floor_s:.0f}s floor; the venue was not asked "
+                f"what executed and the book is unchanged")
+
+        # Never raises. A cycle never raises, and the stage whose job is to
+        # discover a position we did not know about is the last one that may
+        # take the cycle down with it.
+        try:
+            self._book_discovered(found, result, now, snapshot)
+        except Exception as exc:
+            log.exception("venue fill discovery failed; the book is unchanged")
+            result.errors.append(f"discovery: {type(exc).__name__}: {exc}")
 
         # 5. Exits, before anything else and before the may_open gate.
         #
@@ -560,6 +677,273 @@ class Engine:
 
         result.elapsed_s = time.monotonic() - started
         return result
+
+    # ------------------------------------------------------ venue discovery
+    def _book_discovered(self, orders: list[PlacedOrder], result: CycleResult,
+                         now: dt.datetime, snapshot: ChainSnapshot | None) -> None:
+        """Book what the venue says executed and this ledger does not hold.
+
+        The stage that gives ``reconcile`` a consequence. It reads the list the
+        cycle just asked for and writes the fills on it through **the same two
+        paths a submitted fill takes** -- ``Portfolio.apply_fill`` and, by way
+        of :meth:`_record`, ``storage.trades.record_order`` -- so the book, the
+        ledger, ``realised_by_day``, ``friction_by_day`` and the venue label all
+        move together, and a restart replays the result identically.
+
+        **Idempotency is the whole game**, and it is a property of the key
+        rather than of a check. See :meth:`_fill_key_base`.
+
+        Three refusals, and each one says so out loud rather than dropping a
+        row:
+
+        * A sell of a contract this book does not hold. ``apply_fill`` refuses
+          it anyway -- the opening branch would credit the proceeds and record
+          an uncovered short, which R12 forbids and which has unbounded loss --
+          but a refusal buried in an ERROR log is not a report. It is a finding:
+          the venue executed something nobody here decided, or the book has
+          drifted, and either needs a person.
+        * A sell larger than the position, for the same reason. Booking it would
+          close the position and open a short with the remainder.
+        * A fill whose timestamp has no zone, which belongs to no session and
+          therefore to no day's budget.
+
+        **All of an order's new fills are booked, or none are.** A partially
+        booked order would leave the ledger and the book disagreeing about an
+        order that is one row in ``order_events``, and this venue places
+        single-leg orders only (``WebullBroker._order_payload``), so in practice
+        this is one fill.
+        """
+        if not orders:
+            return
+        # Lazy, and for the whole batch at once. Lazy because the ordinary cycle
+        # discovers nothing and must not pay the held-quote fallback for it; for
+        # the whole batch because a book built from one order's contracts and
+        # then reused would have priced the second order's contract off a dict
+        # that had never been asked about it, and reported its spread as
+        # unavailable while the snapshot was carrying it.
+        quotes: dict | None = None
+        for order in orders:
+            if not order.fills:
+                continue
+            base, unresolved = self._fill_key_base(order)
+            if base is None:
+                self._finding(result, unresolved)
+                continue
+            pending = [(i, f) for i, f in enumerate(order.fills)
+                       if not self.portfolio.has_fill(f"{base}:{i}")]
+            if not pending:
+                # The ordinary case, and the one that must stay silent: the
+                # venue is reporting an order this process placed and already
+                # booked. The key collided, which is the whole design working.
+                continue
+            refusals = [why for _i, f in pending
+                        if (why := self._unbookable(order, f)) is not None]
+            if refusals:
+                for why in refusals:
+                    self._finding(result, why)
+                continue
+            if quotes is None:
+                quotes = self._discovery_quotes(
+                    snapshot,
+                    [f.occ_symbol for o in orders for f in o.fills])
+            fills = list(order.fills)
+            for i, f in pending:
+                fills[i] = self._with_a_spread(order, f, quotes, result)
+            booked = replace(order, idempotency_key=base, fills=fills)
+            # Before the book is touched, exactly as the submit path does it, so
+            # `_observe_day` still sees what an earlier process left rather than
+            # what this fill is about to add. The day comes from the *fill* and
+            # not from the clock: `list_order_history` can report an order from
+            # a previous session, and charging that against today's budget would
+            # spend a day that is already over.
+            self._charge_discovered_entry(pending, now)
+            booked_any = 0
+            for i, _f in pending:
+                if self.portfolio.apply_fill(fills[i], fill_key=f"{base}:{i}"):
+                    booked_any += 1
+                    self._note_discovery(result, order, fills[i], base, i)
+            if booked_any:
+                # The whole order, including any leg already in the book: the
+                # ledger writes are `ON CONFLICT DO NOTHING` on "{key}:{leg}",
+                # so a leg already present is a no-op and the leg indices stay
+                # aligned with what was applied.
+                self._record(booked)
+
+    def _fill_key_base(self, order: PlacedOrder) -> tuple[str | None, str]:
+        """The key an order's fills are booked under, or why it cannot be had.
+
+        Three cases, and the middle one is the one that matters.
+
+        **An order this process placed** comes back from ``reconcile`` carrying
+        the engine's own idempotency key, because the adapter looked it up in
+        the map it has held since it placed it. ``"{that key}:{leg}"`` is
+        character-for-character the key the submit path used, so the same fill
+        submitted and then discovered collides by construction.
+
+        **An order a previous process placed** comes back ``discovered``, with a
+        synthetic key, because that map died with the process. The ledger is
+        what survived: ``order_events.order_id`` holds the venue's own client
+        order id and the row beside it holds the key the fills were filed under.
+        Resolving through it is what makes a restart's rediscovery a no-op
+        rather than a second position.
+
+        **An order nobody here has a record of** -- a fill this process lost
+        track of and never recorded, or something a human did at the venue --
+        gets a venue-anchored key of its own. See
+        :data:`VENUE_FILL_KEY_PREFIX`.
+
+        Returns ``(None, why)`` when the ledger could not be *read*, which is
+        not the same as a miss: minting a fresh key against an unreadable ledger
+        is precisely how a fill already in the book gets booked a second time.
+        Nothing is booked from that order on that cycle and the reason is
+        reported.
+        """
+        if not order.discovered:
+            return order.idempotency_key, ""
+        venue = order.venue or VENUE_UNKNOWN
+        if self.known_order_key is not None:
+            try:
+                known = self.known_order_key(order.order_id)
+            except Exception as exc:
+                return None, (
+                    f"the venue reports order {order.order_id} at {venue} and "
+                    f"the ledger could not be asked what key it was filed "
+                    f"under ({type(exc).__name__}: {exc}); nothing is booked "
+                    f"from it this cycle, because a fresh key against an "
+                    f"unreadable ledger would double-count a position")
+            if known:
+                return known, ""
+        return f"{VENUE_FILL_KEY_PREFIX}|{venue}|{order.order_id}", ""
+
+    def _unbookable(self, order: PlacedOrder, fill: Fill) -> str | None:
+        """Why this book will not take this fill, or ``None``.
+
+        Checked *before* ``apply_fill`` rather than inferred from its return
+        value, because that method answers "already applied" and "refused" with
+        the same ``False`` and the two could not be more different.
+        """
+        where = f"{order.venue or VENUE_UNKNOWN} order {order.order_id}"
+        if fill.filled_at.tzinfo is None:
+            return (f"{where} reports a fill of {fill.occ_symbol} with a naive "
+                    f"timestamp ({fill.filled_at.isoformat()}); it belongs to "
+                    f"no session, so it is not booked")
+        if fill.quantity == 0 or not (fill.price > 0):
+            return (f"{where} reports a fill of {fill.occ_symbol} with quantity "
+                    f"{fill.quantity} at {fill.price!r}; it is not booked")
+        if fill.quantity > 0:
+            return None
+        pos = self.portfolio.positions.get(fill.occ_symbol)
+        held = pos.quantity if pos is not None else 0
+        if held <= 0:
+            return (f"{where} reports a SELL of {abs(fill.quantity)} "
+                    f"{fill.occ_symbol} at ${fill.price:.2f} and this book "
+                    f"holds {held}. It is NOT booked and it is NOT dropped: "
+                    f"applying it would invent an uncovered short, and "
+                    f"discarding it would hide a real execution. Reconcile the "
+                    f"position by hand.")
+        if abs(fill.quantity) > held:
+            return (f"{where} reports a SELL of {abs(fill.quantity)} "
+                    f"{fill.occ_symbol} at ${fill.price:.2f} against a position "
+                    f"of {held}. It is NOT booked: the excess would close the "
+                    f"position and open a short with the remainder. Reconcile "
+                    f"by hand.")
+        return None
+
+    def _discovery_quotes(self, snapshot: ChainSnapshot | None,
+                          symbols: list[str]) -> dict:
+        """The current book for contracts a discovered fill names.
+
+        The cycle's own snapshot first, then the held-quote fallback for
+        anything it does not carry -- the same two sources, in the same order,
+        that the exit stage prices against. Not a blend: the chosen source wins
+        wherever it has a quote and the fallback only fills a gap.
+        """
+        by_symbol: dict = {}
+        if snapshot is not None:
+            by_symbol = {q.occ_symbol: q for q in snapshot.quotes}
+        missing = [s for s in dict.fromkeys(symbols) if s not in by_symbol]
+        if missing:
+            for occ, quote in self._safe_held_quotes(missing).items():
+                by_symbol.setdefault(occ, quote)
+        return by_symbol
+
+    def _with_a_spread(self, order: PlacedOrder, fill: Fill, quotes: dict,
+                       result: CycleResult) -> Fill:
+        """Give a discovered fill a friction figure, labelled as an estimate.
+
+        ``Portfolio.apply_fill`` accumulates the day's friction only ``if
+        fill.spread_at_fill``. A fill this process did not submit has none --
+        the quote it was priced against belonged to a decision made somewhere
+        else -- and leaving it unset silently zeroes R7's daily friction budget
+        and the kill switch's friction term for that trade.
+
+        Zero is forbidden and unknown is not zero, so the live chain's current
+        quote for the same contract is used and ``Fill.spread_estimated`` is set
+        on it. That flag is the whole licence for doing this: it travels into
+        the ledger, survives a replay, and stops the number ever being read back
+        as the spread that was actually crossed. It is **not** that spread. It
+        is today's spread on the same contract, which is the nearest honest
+        thing available and is stated as such.
+
+        When no quote can be found the figure stays unset and the shortfall is
+        reported, because a friction budget quietly missing a trade is the
+        failure this is all about.
+        """
+        if fill.spread_at_fill is not None:
+            return fill
+        quote = quotes.get(fill.occ_symbol)
+        spread = getattr(quote, "spread", None) if quote is not None else None
+        if spread is None or spread < 0:
+            self._finding(result, (
+                f"{fill.occ_symbol} was discovered at "
+                f"{order.venue or VENUE_UNKNOWN} and no current quote could be "
+                f"found for it, so the spread it crossed is unknown and is left "
+                f"unset rather than zeroed. The day's friction is understated "
+                f"by this trade."))
+            return fill
+        log.warning("%s was discovered at %s with no spread of its own; the "
+                    "current book's $%.2f is used as an ESTIMATE and is "
+                    "labelled as one",
+                    fill.occ_symbol, order.venue or VENUE_UNKNOWN, spread)
+        return replace(fill, spread_at_fill=float(spread), spread_estimated=True)
+
+    def _charge_discovered_entry(self, pending: list[tuple[int, Fill]],
+                                 now: dt.datetime) -> None:
+        """Charge a discovered *entry* against the day it was actually spent.
+
+        R16's daily budget and the trade count restrain new risk, and a position
+        opened by a process that is gone is new risk this one has inherited. The
+        day is the fill's own Eastern date rather than ``now``: the venue's
+        history can report an order from a previous session, and charging that
+        against today's budget would spend a day that is already over.
+        """
+        debit = sum(f.price * 100.0 * f.quantity for _i, f in pending
+                    if f.quantity > 0)
+        if debit <= 0:
+            return
+        day = next((market_date(f.filled_at) for _i, f in pending
+                    if f.quantity > 0), market_date(now))
+        self._charge_entry(debit, day)
+
+    def _note_discovery(self, result: CycleResult, order: PlacedOrder,
+                        fill: Fill, base: str, leg: int) -> None:
+        side = "BOUGHT" if fill.quantity > 0 else "SOLD"
+        estimated = " with an ESTIMATED spread" if fill.spread_estimated else ""
+        line = (f"VENUE FILL: {order.venue or VENUE_UNKNOWN} {side} "
+                f"{abs(fill.quantity)} {fill.occ_symbol} at ${fill.price:.2f} "
+                f"on {fill.filled_at.isoformat()} under order "
+                f"{order.order_id}; booked as {base}:{leg}{estimated}")
+        result.discovered.append(line)
+        result.errors.append(line)
+        log.warning("%s", line)
+
+    @staticmethod
+    def _finding(result: CycleResult, why: str) -> None:
+        """A discovery this book would not take. Reported, never dropped."""
+        line = f"VENUE FILL: {why}"
+        result.discovered.append(line)
+        result.errors.append(line)
+        log.error("%s", line)
 
     # ---------------------------------------------------------------- venue
     def _venue_halt(self, now: dt.datetime) -> str | None:
@@ -1244,9 +1628,19 @@ class Engine:
         """
         debit = sum(f.price * 100.0 * f.quantity for f in order.fills
                     if f.quantity > 0)
+        self._charge_entry(debit, market_date(now))
+
+    def _charge_entry(self, debit: float, day: dt.date) -> None:
+        """Put one entry's premium on one Eastern day's ledger.
+
+        Split out of :meth:`_record_entry` so venue fill discovery can charge a
+        fill against the day it was actually filled rather than against the
+        clock -- the venue's order history can report an order from a previous
+        session, and spending today's budget on it would be an error in the
+        loosening direction on whichever day it *did* belong to.
+        """
         if debit <= 0:
             return
-        day = market_date(now)
         self._observe_day(day)
         self._entries_by_day[day] = self._entries_by_day.get(day, 0) + 1
         if day not in self._unmeasured_days:

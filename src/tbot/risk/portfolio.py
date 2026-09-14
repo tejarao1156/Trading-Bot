@@ -141,6 +141,19 @@ class Portfolio:
         self._sweep()
 
     # ------------------------------------------------------------- ingestion
+    def has_fill(self, fill_key: str) -> bool:
+        """Has this exact fill already been applied?
+
+        Public because :meth:`apply_fill` answers "already applied" and
+        "refused" with the same ``False``, and the venue-discovery stage has to
+        tell them apart. The first is the idempotency this whole book is built
+        on and is silence; the second is a fill the venue reports and this book
+        will not accept, which is a finding that has to reach an operator.
+
+        A read, never a write: asking does not mark the fill as seen.
+        """
+        return fill_key in self._seen_fills
+
     def apply_fill(self, fill: Fill, *, fill_key: str | None = None) -> bool:
         """Apply one fill. Returns ``False`` if it was already applied.
 
@@ -279,6 +292,14 @@ class Portfolio:
             _move_cash()
 
         if fill.spread_at_fill:
+            # An estimated spread counts, and it is stated rather than hidden.
+            # `Fill.spread_estimated` marks a figure taken from a later quote
+            # because the fill was discovered at the venue rather than
+            # submitted, and the alternative to counting it is counting zero --
+            # which understates the day's friction in the direction that
+            # loosens R7's budget and the kill switch. The provenance travels
+            # on the fill and into the ledger; what must never happen is the
+            # estimate being read back as a measurement.
             day = market_date(fill.filled_at)
             self.friction_by_day[day] = (
                 self.friction_by_day.get(day, 0.0)

@@ -232,6 +232,12 @@ CREATE TABLE IF NOT EXISTS fill (
     -- claim about where money moved, made on no evidence. Provenance travels
     -- with every result (PRD rule 5) and the venue is the provenance of a fill.
     venue           TEXT,
+    -- Was `spread_at_fill` measured against the book the decision was priced
+    -- from, or estimated from a later quote? 1 only on a fill this process did
+    -- not submit and found at the venue, where the quote that was crossed is
+    -- unrecoverable. NULL on rows written before v5, which reads as 0 -- not a
+    -- default but a proof: no producer of an estimated spread existed then.
+    spread_estimated INTEGER,
     FOREIGN KEY (contract_id) REFERENCES option_contract(contract_id)
 );
 

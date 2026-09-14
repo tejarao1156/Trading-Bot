@@ -787,12 +787,21 @@ def test_reconcile_describes_a_venue_order_without_inventing_a_book():
     assert order.venue == "webull" and order.venue_order_id == "WB-9"
     assert not order.is_terminal, "an order the venue is still working"
     q = order.intent.legs[0].quote
-    assert q.occ_symbol == "TSLA  260918C00380000", "root padded to six, OCC-style"
+    assert q.occ_symbol == "TSLA260918C00380000", (
+        "the chain's spelling, not the clearing record's. This assertion read "
+        "`TSLA  260918C00380000` and called it 'root padded to six, OCC-style', "
+        "which is true of the OCC and false of this system: `Portfolio.positions` "
+        "and `option_contract.occ_symbol` are both keyed on the unpadded form "
+        "every chain source emits, so the padded one names a different contract "
+        "everywhere above this adapter"
+    )
     assert q.mid is None and q.spread is None, \
         "a reconstructed quote must not read as a book"
     assert q.sizes_known is False
     assert order.idempotency_key.startswith("webull-reconciled:"), \
         "a venue order must never collide with an engine idempotency key"
+    assert order.discovered is True, \
+        "the engine derives a discovered fill's book key differently"
 
 
 def test_reconcile_reports_our_own_orders_against_the_intents_we_hold():

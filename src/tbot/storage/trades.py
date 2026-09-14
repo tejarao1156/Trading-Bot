@@ -53,6 +53,7 @@ log = logging.getLogger(__name__)
 
 __all__ = [
     "load_fills",
+    "order_key_for",
     "rebuild_portfolio",
     "record_account_snapshot",
     "record_decision",
@@ -147,18 +148,63 @@ def record_order(conn: sqlite3.Connection, order: PlacedOrder, *,
                 conn.execute(
                     """INSERT INTO fill
                          (order_id, contract_id, qty, price, fees, spread_at_fill,
-                          repriced_estimate, filled_at, idempotency_key, venue)
-                       VALUES (?,?,?,?,?,?,?,?,?,?)
+                          repriced_estimate, filled_at, idempotency_key, venue,
+                          spread_estimated)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?)
                        ON CONFLICT(idempotency_key) DO NOTHING""",
                     (order.order_id, cid, fill.quantity, fill.price, fill.fees,
                      fill.spread_at_fill, fill.repriced_estimate,
                      fill.filled_at.isoformat(),
-                     f"{order.idempotency_key}:{i}", fill.venue),
+                     f"{order.idempotency_key}:{i}", fill.venue,
+                     # Stored so a replay cannot launder an estimate into a
+                     # measurement. The column may not exist on an archived
+                     # ledger opened by a script that never migrated, which is
+                     # why the read side asks for it rather than assuming it.
+                     int(bool(fill.spread_estimated))),
                 )
         return True
     except sqlite3.Error as exc:
         log.warning("order not recorded: %s", exc)
         return False
+
+
+def order_key_for(conn: sqlite3.Connection, order_id: str) -> str | None:
+    """The idempotency key this ledger already filed a venue order under.
+
+    **The join that stops a discovered fill double-counting across a restart.**
+
+    A fill the engine submits is booked under ``"{engine key}:{leg}"`` -- the
+    key that names the *decision*, ``entry|2026-09-14|TSLA…|1|1.22#0``. The same
+    fill discovered at the venue on a later cycle cannot reconstruct that: the
+    venue knows only its client order id, which is a one-way SHA-256 digest of
+    the engine key (``webull.client_order_id``), and after a restart the
+    adapter's in-memory map is gone.
+
+    What survives the restart is this ledger. ``record_order`` writes the
+    venue's client order id into ``order_events.order_id`` -- that is what
+    ``PlacedOrder.order_id`` is for a Webull order -- alongside the key the
+    fills were filed under. So the venue's own identifier resolves back to our
+    key here, the discovered fill lands on ``"{that key}:{leg}"``, and
+    ``Portfolio.apply_fill`` and the ``ON CONFLICT DO NOTHING`` on
+    ``fill.idempotency_key`` both refuse it as already present.
+
+    ``None`` means this ledger has never heard of the order, which is a real
+    answer: the fill is genuinely new and gets a venue-anchored key of its own.
+
+    **Raises on a failed read**, and that asymmetry is the whole point. A clean
+    miss and an unreadable ledger are opposite facts, and answering "not known"
+    to both would mint a fresh key for a fill the book already holds and book
+    the position twice. The caller refuses to book rather than guess.
+    """
+    row = conn.execute(
+        "SELECT idempotency_key FROM order_events WHERE order_id = ? "
+        "ORDER BY seq LIMIT 1",
+        (order_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    key = row["idempotency_key"] if not isinstance(row, tuple) else row[0]
+    return str(key) if key else None
 
 
 def _event_type(order: PlacedOrder) -> str:
@@ -317,11 +363,13 @@ def load_fills(conn: sqlite3.Connection) -> list[tuple[str, str, Fill]]:
     in silence, because a bookkeeping failure is logged and the cycle continues.
     """
     venue_col = "f.venue" if has_column(conn, "fill", "venue") else "NULL AS venue"
+    est_col = ("f.spread_estimated" if has_column(conn, "fill", "spread_estimated")
+               else "NULL AS spread_estimated")
     try:
         rows = conn.execute(
             f"""SELECT f.order_id, f.qty, f.price, f.fees, f.spread_at_fill,
                       f.repriced_estimate, f.filled_at, f.idempotency_key,
-                      {venue_col}, c.occ_symbol
+                      {venue_col}, {est_col}, c.occ_symbol
                  FROM fill f
                  JOIN option_contract c ON c.contract_id = f.contract_id
              ORDER BY f.filled_at, f.fill_id"""
@@ -342,6 +390,10 @@ def load_fills(conn: sqlite3.Connection) -> list[tuple[str, str, Fill]]:
                 spread_at_fill=r["spread_at_fill"],
                 repriced_estimate=r["repriced_estimate"],
                 venue=r["venue"] or VENUE_UNKNOWN,
+                # NULL reads as False, and that is a proof rather than a
+                # default: nothing could write an estimated spread before the
+                # column existed. See `db._migrate_v5`.
+                spread_estimated=bool(r["spread_estimated"]),
             ),
         ))
     return out

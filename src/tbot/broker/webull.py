@@ -127,13 +127,16 @@ Three gaps, stated rather than papered over:
   spread below the $2,000 Reg T floor and the account is $1,000, so the engine
   builds single legs anyway -- but the day that changes, this is the refusal to
   come back to, with a live multi-leg fill in hand.
-* **An order this process sent and then lost track of is not in the book.** If
-  the place, the poll and the cancel all fail, :meth:`submit` raises, logs at
-  ERROR with the client order id, and refuses to place that decision again this
-  session. If such an order later fills, nothing books it: the `Broker`
-  interface has no way to hand a fill back on a later cycle, and
-  :meth:`Engine.tick` discards what ``reconcile`` returns. The adapter reports
-  it on every subsequent reconcile; a human still has to look.
+* **An order this process sent and then lost track of is now booked, on the
+  cycle after the venue admits it filled.** If the place, the poll and the
+  cancel all fail, :meth:`submit` raises, logs at ERROR with the client order
+  id, and refuses to place that decision again this session. It used to end
+  there: the `Broker` interface had no way to hand a fill back on a later cycle
+  and :meth:`Engine.tick` discarded what ``reconcile`` returned, so such a fill
+  could never enter the book at all. ``Engine._book_discovered`` now takes it,
+  through the same ``Portfolio.apply_fill`` and ``record_order`` a submitted
+  fill goes through. What is still *not* recovered is the spread that order
+  crossed -- see :meth:`_describe_foreign`.
 * **No order has ever been placed through this adapter.** Every fill-shaped path
   below is exercised only against mocks. The field names the venue uses for a
   working order's status and its fills are read through alias lists rather than
@@ -158,6 +161,7 @@ import logging
 import math
 import time
 from collections.abc import Callable, Iterable, Mapping
+from dataclasses import replace
 from typing import Any
 
 from tbot.broker.base import (
@@ -171,7 +175,7 @@ from tbot.broker.base import (
 from tbot.broker.fees import schedule_for
 from tbot.compute.repricer import round_to_tick
 from tbot.compute.timeto import market_date
-from tbot.data.chain import OptionQuote, parse_occ_symbol
+from tbot.data.chain import OptionQuote, occ_symbol, parse_occ_symbol
 from tbot.risk.order import Leg, OrderIntent, OrderType, Side
 
 __all__ = [
@@ -237,6 +241,24 @@ slow submit is refused before it is placed rather than run, and the engine's own
 deadline stops the candidate loop. Worst case on a 30-second engine deadline is
 two overrunning submits and about 41 seconds, inside a 60-second cadence and
 well inside the watchdog's 300.
+"""
+
+RECONCILE_HISTORY_BUDGET_S = 3.0
+"""Time that must be left before ``reconcile`` also asks for order history.
+
+``reconcile`` now runs on **every** cycle rather than once per process, because
+that is what makes a fill the bot did not submit findable at all. Two calls a
+cycle against a venue whose slowest measured response on 2026-09-14 was 0.26s is
+cheap -- but the *ceiling* is connect 2 + read 4 per call, and one Friday of
+live running produced 157 budget breaches, the worst 73.4 seconds against 15.
+
+So the two calls are ranked rather than both made unconditionally.
+``list_order_open`` is the gate and the health probe and is always sent.
+``list_order_history`` is where a *filled* order shows up -- a terminal order is
+not an open one -- so it is where discovery actually looks, and it is skipped
+when there is not enough of the cycle left to pay for it. A cycle that skips it
+sees less and says so; a cycle that spends its whole budget here sees nothing at
+all, because the exits never run.
 """
 
 _HEALTH_DETAIL_CHARS = 180
@@ -678,8 +700,17 @@ class WebullBroker(Broker):
         except ValueError as exc:
             raise BrokerError(f"webull: cannot read OCC symbol {occ!r}") from exc
 
-        rebuilt = f"{root:<6}{expiry:%y%m%d}{right}{round(strike * 1000):08d}"
-        if rebuilt.replace(" ", "") != occ.replace(" ", ""):
+        try:
+            rebuilt = occ_symbol(root, expiry, right, strike)
+        except ValueError as exc:
+            raise BrokerError(
+                f"webull: {occ!r} decomposes into fields that cannot be built "
+                f"back into an OCC symbol ({exc})") from exc
+        # The comparison stays space-insensitive even though both sides are now
+        # canonical. Padding is layout rather than part of a root, and a symbol
+        # arriving from an older ledger row may still carry it; what matters is
+        # that nothing in this system *produces* two spellings any more.
+        if rebuilt != occ.replace(" ", ""):
             raise BrokerError(
                 f"webull: {occ!r} does not survive a round trip through the OCC "
                 f"decomposition ({rebuilt!r}); refusing to name a contract this "
@@ -1254,14 +1285,23 @@ class WebullBroker(Broker):
                 f"webull: the venue's open orders could not be read: "
                 f"{type(exc).__name__}: {exc}") from exc
         self._note_health(True, "reconcile read the venue's open orders")
-        try:
-            rows.extend(self._order_rows(
-                self._body(api.list_order_history(self._account_id))))
-        except Exception as exc:
-            # History is context, not the gate. Open orders are what decide
-            # whether something is working right now, and those were read.
-            log.warning("webull order history unreadable during reconcile: "
-                        "%s: %s", type(exc).__name__, exc)
+        if self._cycle_budget_s >= RECONCILE_HISTORY_BUDGET_S:
+            try:
+                rows.extend(self._order_rows(
+                    self._body(api.list_order_history(self._account_id))))
+            except Exception as exc:
+                # History is context, not the gate. Open orders are what decide
+                # whether something is working right now, and those were read.
+                log.warning("webull order history unreadable during reconcile: "
+                            "%s: %s", type(exc).__name__, exc)
+        else:
+            # Said out loud. This is the call a *filled* order appears in, so a
+            # cycle that skips it is a cycle in which discovery cannot find one
+            # -- which is a gap worth a log line rather than a silent shortcut.
+            log.warning("webull reconcile skipped order history: %.1fs of cycle "
+                        "budget left against %.1fs needed; a fill this process "
+                        "did not submit will not be found on this cycle",
+                        self._cycle_budget_s, RECONCILE_HISTORY_BUDGET_S)
 
         out: list[PlacedOrder] = []
         seen: set[str] = set()
@@ -1310,9 +1350,24 @@ class WebullBroker(Broker):
         off it by accident, and nothing had to be made up to say what exists.
 
         The idempotency key is prefixed so it can never collide with an engine
-        key -- those look like ``entry|2026-09-14|...#0``. Such an order must
-        never be handed to ``Portfolio.apply_order``, which is why ``reconcile``
-        is a report and the engine discards its result.
+        key -- those look like ``entry|2026-09-14|...#0``.
+
+        **The order must never be handed to ``Portfolio.apply_order``. Its
+        fills may be, and are.** The distinction is the whole of venue fill
+        discovery. What is invented on this path is the *intent*: the limit
+        price falls back to a cent and the quantity to one, purely so the
+        dataclass can be built. What comes off the venue's own row is the
+        contract, the filled quantity, the average price and the fill time, and
+        those are measurements. ``PlacedOrder.discovered`` says which kind of
+        order this is, so ``Engine._book_discovered`` books the fills through
+        the ordinary ``apply_fill`` path while nothing ever prices off the
+        placeholder around them.
+
+        One number is genuinely missing and is not invented here:
+        ``spread_at_fill`` is ``None``, because ``leg.quote.spread`` is ``None``
+        on a NaN quote. The engine estimates it from the live chain and labels
+        it ``Fill.spread_estimated``; it is never stamped in this file, where
+        there is nothing to stamp it from.
         """
         legs = self._legs_from_row(row)
         if not legs:
@@ -1328,8 +1383,13 @@ class WebullBroker(Broker):
             submitted_at=self.now(),
             meta={"reconciled": True, "client_order_id": coid},
         )
-        return self._placed_from_row(
+        described = self._placed_from_row(
             row, intent, f"webull-reconciled:{coid}", coid, self.now())
+        # Marked structurally rather than sniffed out of the key's prefix by a
+        # caller. The engine derives a discovered fill's book key differently
+        # from a submitted one, and a mistake in that derivation is a
+        # double-counted position.
+        return replace(described, discovered=True)
 
     def _legs_from_row(self, row: Mapping[str, Any]) -> list[Leg]:
         raw = row.get("legs")
@@ -1351,7 +1411,15 @@ class WebullBroker(Broker):
             except ValueError:
                 return []
             right = "C" if option_type == "CALL" else "P"
-            occ = f"{symbol:<6}{expiry:%y%m%d}{right}{round(strike * 1000):08d}"
+            try:
+                # The canonical spelling, which is the chain's. It was the
+                # padded one here, so a discovered fill named a contract that
+                # was a different string from the one `Portfolio.positions` is
+                # keyed on -- and a discovered sell of a position the book holds
+                # would have been refused as "a sell with no position open".
+                occ = occ_symbol(symbol, expiry, right, float(strike))
+            except ValueError:
+                return []
             legs.append(Leg(
                 quote=OptionQuote(
                     occ_symbol=occ, root=symbol, expiry=expiry, right=right,

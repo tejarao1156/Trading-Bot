@@ -25,7 +25,8 @@ from tbot.market_calendar import ET
 
 log = logging.getLogger(__name__)
 
-__all__ = ["ChainSnapshot", "OptionQuote", "parse_cboe", "parse_occ_symbol"]
+__all__ = ["ChainSnapshot", "OptionQuote", "occ_symbol", "parse_cboe",
+           "parse_occ_symbol"]
 
 # OCC 21-character symbol: root(6, space-padded) + YYMMDD + C/P + strike(8, x1000)
 #
@@ -64,6 +65,65 @@ def parse_occ_symbol(symbol: str) -> tuple[str, dt.date, str, float]:
     g = m.groupdict()
     expiry = dt.date(2000 + int(g["yy"]), int(g["mm"]), int(g["dd"]))
     return g["root"], expiry, g["right"], int(g["strike"]) / 1000.0
+
+
+def occ_symbol(root: str, expiry: dt.date, right: str, strike: float) -> str:
+    """Build an OCC symbol in this system's **one canonical spelling**.
+
+    Unpadded -- ``"TSLA260918C00370000"``, nineteen characters for a four-letter
+    root -- and never the twenty-one character, space-padded
+    ``"TSLA  260918C00370000"`` the OCC itself writes on a clearing record.
+
+    **There were two spellings and they had never met.** Every producer above
+    the broker layer emits the unpadded form: ``parse_cboe`` passes the vendor's
+    own ``option`` field straight through, ``nasdaq_chain._occ`` builds one, and
+    ``yahoo_chain`` passes ``contractSymbol`` through. The padded form existed in
+    exactly two places, both inside ``broker/webull.py``, and neither was ever
+    compared against a chain symbol except through ``.replace(" ", "")`` -- which
+    is why nothing had failed yet.
+
+    It would have failed the moment ``reconcile`` started booking fills.
+    ``Portfolio.positions`` is keyed on the raw ``Fill.occ_symbol`` and
+    ``option_contract.occ_symbol`` is the ledger's key for a contract, so the two
+    spellings are two different contracts everywhere above the adapter: a
+    discovered sell of a position the book holds would have been refused as "a
+    sell with no position open" (``portfolio.py:169``), and the ledger would have
+    grown a second contract row whose root parsed as ``"TSLA  "`` --
+    ``storage/trades._parse_occ`` takes the root as everything left of the last
+    fifteen characters, spaces included.
+
+    Unpadded wins because it is what is already on disk. The live ledger on
+    2026-09-14 holds one contract, ``TSLA260916C00385000``, written by the two
+    fills of that session's single round trip.
+
+    **Proved, not asserted.** The symbol is parsed back with
+    :func:`parse_occ_symbol` before it is returned, and anything that does not
+    survive the round trip raises rather than being handed to a venue. A symbol
+    that cannot be reproduced is not one to name a contract with.
+    """
+    r = (root or "").strip().upper()
+    if not (1 <= len(r) <= 6) or not r.isalnum():
+        raise ValueError(f"not an OCC root: {root!r}")
+    w = (right or "").strip().upper()
+    if w not in ("C", "P"):
+        raise ValueError(f"not an option right: {right!r}")
+    if not 2000 <= expiry.year <= 2099:
+        # ``%y`` keeps two digits, so 1999 and 2099 write the same six
+        # characters. Outside this window the format is lossy and the symbol
+        # would name a contract a century away from the one meant.
+        raise ValueError(f"an OCC symbol cannot express the year {expiry.year}")
+    if not math.isfinite(strike) or strike <= 0:
+        raise ValueError(f"not a strike: {strike!r}")
+    thousandths = round(float(strike) * 1000)
+    if not 0 < thousandths <= 99_999_999:
+        raise ValueError(f"strike {strike!r} does not fit the OCC strike field")
+    built = f"{r}{expiry:%y%m%d}{w}{thousandths:08d}"
+    back = parse_occ_symbol(built)
+    if back[:3] != (r, expiry, w) or abs(back[3] - float(strike)) > 5e-4:
+        raise ValueError(
+            f"{r} {expiry} {w} {strike} builds {built!r}, which reads back as "
+            f"{back}; refusing to name a contract this code cannot reproduce")
+    return built
 
 
 @dataclass(frozen=True, slots=True)

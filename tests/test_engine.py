@@ -171,7 +171,19 @@ def test_reconcile_happens_before_the_first_decision(ladder, snapshot):
     assert calls[0] == "reconcile"
 
 
-def test_reconcile_runs_once_not_every_tick(ladder, snapshot):
+def test_reconcile_ran_once_per_process_so_a_venue_fill_was_never_found(
+        ladder, snapshot):
+    """EC: once per process is the wrong cadence for "what does the venue hold".
+
+    ``Engine.tick`` asked the venue exactly once, behind ``if not
+    self.reconciled``, and the flag was cleared only by a restart. A venue does
+    not fill between our restarts -- it fills between our cycles -- so an
+    execution this process did not submit could not be found until somebody
+    bounced the service, and "reconcile with the venue before any new decision"
+    was a rule with no cadence attached to it.
+
+    Every cycle now, before the exits and before the entries.
+    """
     calls = []
 
     class Watching(SimulatedBroker):
@@ -182,7 +194,34 @@ def test_reconcile_runs_once_not_every_tick(ladder, snapshot):
     eng = make_engine(ladder, snapshot, broker=Watching(clock=OPEN))
     eng.tick(OPEN)
     eng.tick(OPEN)
-    assert len(calls) == 1
+    assert len(calls) == 2
+
+
+def test_a_cycle_with_no_time_left_skips_discovery_rather_than_overrunning(
+        ladder, snapshot):
+    """Discovery is two HTTP calls and must never be what costs the exits.
+
+    The first reconcile is the gate and is never skipped -- without it the desk
+    does not open at all. A later one is discovery, and a cycle that has already
+    spent its deadline says so and leaves the book as it was.
+    """
+    calls = []
+
+    class Watching(SimulatedBroker):
+        def reconcile(self):
+            calls.append(1)
+            return super().reconcile()
+
+    eng = make_engine(ladder, snapshot, broker=Watching(clock=OPEN))
+    eng.tick(OPEN)
+    assert len(calls) == 1, "the gating reconcile always runs"
+
+    eng.discovery_floor_s = eng.deadline_s + 1.0     # no cycle can ever afford it
+    second = eng.tick(OPEN)
+
+    assert len(calls) == 1, "discovery ran with no budget for it"
+    assert any(e.startswith("discovery skipped") for e in second.errors), \
+        "a skipped stage that says nothing is indistinguishable from a quiet one"
 
 
 # ------------------------------------------------------------------ dry run
@@ -515,10 +554,21 @@ def test_a_retry_after_an_unknown_outcome_does_not_become_a_second_order(ladder,
         "the first submission's outcome must be unknown to the bot"
 
     eng.tick(OPEN + dt.timedelta(minutes=1))
-    assert len(broker.reconcile()) == 1, (
-        "the venue holds one order; a second would be a duplicate position "
+    entries = [o for o in broker.reconcile()
+               if o.idempotency_key.startswith("entry|")]
+    assert len(entries) == 1, (
+        "the venue holds one entry; a second would be a duplicate position "
         "bought on a decision that was only ever made once"
     )
+    # And the position that decision bought is now in the book, which it was
+    # not before venue fill discovery existed: the submit raised, so nothing
+    # applied the fill, and the contract sat at the venue owned by a book that
+    # had never heard of it. The next cycle's reconcile finds it and books it
+    # under the very key the lost submit would have used -- which is why the
+    # entry above is still one order and not two.
+    assert eng.portfolio.has_fill(
+        "entry|2026-09-03|TSLA260918C00380000:buy:1|1|1.42#0:0"), \
+        "the lost fill was never booked"
 
 
 def test_the_idempotency_key_is_the_market_date_not_the_utc_one(ladder, snapshot):
