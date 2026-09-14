@@ -274,28 +274,44 @@ survive any pressure to make the live desk trade more.
 
 **Robinhood · $500 · 3-4 trades a week · must make money**
 
-Three things to settle BEFORE that date, not on it:
+Researched 2026-09-14 rather than recalled, after two claims written here from
+memory turned out to be wrong.
 
-1. **Robinhood has no official public trading API.** Everything usable is
-   unofficial and reverse-engineered, which means it can break without notice and
-   may breach their terms. This has to be established as fact before any work is
-   planned against it — if it cannot be automated within the rules, the plan needs
-   a different broker, and that is much cheaper to learn now.
-2. **PDT applies under $25,000.** At $500, a margin account is limited to three
-   day trades per five rolling business days. "3-4 trades a week" fits only if
-   some are held overnight — and this book's own `ExitReason.SESSION_END` forbids
-   holding this universe overnight, so the two rules collide head-on. A cash
-   account avoids PDT but settles T+1, which halves the effective turns.
-3. **$500 with a $217 ticket buys ~0.25 delta.** That is the same regime the
-   paper desk is in, and its first live trade lost 45% in five minutes.
+1. **Robinhood has an OFFICIAL MCP server.** `https://agent.robinhood.com/mcp/trading`,
+   OAuth, launched May 2026 -- one of the first agentic endpoints from a major US
+   retail broker. It places trades in a dedicated **Agentic account**, separate
+   from the primary one and funded only with what is meant to be automated. That
+   separation is the same principle the Webull arming switch enforces, and it is
+   the right shape.
+2. **It does not trade options.** Robinhood's own support page documents equities
+   and crypto; options are not listed. **This bot trades options exclusively**, so
+   the MCP server cannot run this strategy as it stands. Either Robinhood adds
+   options to the agentic endpoint -- it is four months old and being built out --
+   or the $500 Robinhood leg becomes an *equities* strategy, which is a different
+   bot from this one.
+3. **There is no unofficial-API problem to solve.** The earlier note here said
+   Robinhood had no supported programmatic access at all. That was true of the
+   REST API and is now beside the point: the supported path exists, it simply does
+   not cover this asset class.
 
 **IBKR · day trading · no stated limit · maximise**
 
-IBKR has a genuine, supported, documented API (TWS / Client Portal), which makes
-it the better first real venue on engineering grounds alone. PDT still applies
-below $25,000 unless it is a cash account.
+A documented, supported API (TWS / Client Portal) that covers options. On both
+asset class and support, **this is the real first venue for this bot**, not the
+second.
 
-The `Broker` ABC already makes a second venue mostly an adapter exercise — the
+**The Pattern Day Trader rule no longer exists.** The SEC approved FINRA's
+amendment to Rule 4210 on 2026-04-14, effective 2026-06-04, eliminating the
+$25,000 minimum equity requirement and the PDT designation itself, replaced by an
+intraday margin standard computed on real-time margin excess. An earlier version
+of this section claimed PDT limited a $500 account to three day trades per five
+business days and collided with `SESSION_END`. **That was wrong** -- the rule had
+been gone for three months when it was written, recalled from memory instead of
+checked. The one live caveat: brokers have until 2027-10-20 to implement, so
+whether a given broker has rolled it out is a per-broker question to confirm at
+account opening.
+
+The `Broker` ABC already makes a second venue mostly an adapter exercise -- the
 Webull one is the template, and its five hard-won lessons carry over: synchronous
 submit, cancel in a `finally`, `spread_at_fill` from the quote the intent was
 priced against, a deterministic client order id, and explicit timeouts bounded by
