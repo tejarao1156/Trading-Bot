@@ -534,6 +534,23 @@ def test_the_switch_is_spelled_the_same_way_as_every_other_source():
         assert webull_armed({"TBOT_ALLOW_WEBULL": yes}) is True
 
 
+def test_a_host_without_the_sdk_cannot_reach_a_venue_and_says_so(monkeypatch):
+    """The optional extra is the second lock, and it is a real one.
+
+    `tbot.app` must still import on a host that never ran
+    `pip install '.[webull]'` -- the SDK import is inside the method that needs
+    it, not at module scope -- and the adapter must fail by name rather than
+    with an ImportError from four frames down.
+    """
+    monkeypatch.setitem(sys.modules, "webull", None)
+    monkeypatch.setitem(sys.modules, "webull.core", None)
+    monkeypatch.setitem(sys.modules, "webull.core.client", None)
+
+    b = WebullBroker(**CREDS)
+    with pytest.raises(BrokerError, match=r"\[webull\]"):
+        b.reconcile()
+
+
 def test_the_application_still_builds_on_the_simulator(tmp_path):
     """The default is unchanged, and the default is what ships tonight."""
     from tbot.app import build
