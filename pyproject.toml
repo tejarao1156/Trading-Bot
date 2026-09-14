@@ -30,6 +30,25 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# The Webull venue adapter, and deliberately not a core dependency.
+#
+# Three ways to get the SDK in were possible and this is the one that was
+# chosen. *Vendoring* it into the tree would be ~300KB of Apache-2.0 code that
+# still would not remove the need for `requests`, `jmespath`, `grpcio` and
+# `protobuf` -- the vendored copy would drift from the venue's own client while
+# buying nothing. *Adding a sys.path entry* to the unpacked copy would point the
+# bot at a directory under /tmp that does not survive the machine, never mind a
+# deployment. So: the published package, pinned exactly, because the v3 paths,
+# the request shapes and the HMAC signing scheme in `broker/webull.py` were read
+# out of 3.0.0 and a minor bump can move all three.
+#
+# Optional rather than core because it is a heavy tail -- grpcio, protobuf,
+# cryptography, paho-mqtt, none of which this bot uses -- and, more to the
+# point, because it is a second physical lock on the venue. A host that has not
+# run `pip install '.[webull]'` cannot construct the adapter at all: the import
+# fails and the adapter says so by name. The Docker image and CI install the
+# core set and therefore ship with no way to reach a market.
+webull = ["webull-openapi-python-sdk==3.0.0"]
 dev = [
     "pytest>=8.2",
     "pytest-asyncio>=0.23",

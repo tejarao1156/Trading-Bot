@@ -6,8 +6,23 @@
 # The Webull SDK writes a live bearer token to ./conf/token.txt, relative to the
 # working directory -- which the launchd plist sets to this repository. Nothing
 # in the SDK asks before doing it, so the only defence is that the path is never
-# committable. Its own logs land in the repo root the same way; they carry no
-# credential today, but they are the SDK's output and not ours to track.
+# committable. Its own logs land in the repo root the same way.
+#
+# CORRECTION, 2026-09-14: the line above used to say those logs "carry no
+# credential today". They do. `TradeClient.__init__` installs a DEBUG stream
+# handler on stdout and a rotating file handler at ./webull_trade_sdk.log, and
+# `client.py` logs `json.dumps(vars(request))` on every HTTP error -- which
+# contains `x-app-key` and `x-signature` in clear text. Read out of the 30,982-byte
+# log an earlier probe left behind: the operator's App Key is in it, together
+# with 18 request signatures. The App Secret is not -- it is the HMAC key and
+# never becomes a header -- which narrows the leak without excusing it.
+# `broker.webull.WebullBroker._silence_sdk_logging` stops both handlers ever
+# being installed, so the file is not written at all; these two lines remain as
+# the second line of defence rather than the first.
+#
+# Verified against the sandbox on 2026-09-14: with the adapter's suppression in
+# place, neither `conf/` nor `webull_trade_sdk.log` appeared in the working
+# directory after a full round of signed calls.
 conf/
 webull_*.log
 
