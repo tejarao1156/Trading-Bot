@@ -199,6 +199,11 @@ definition of "this has stopped being refreshed", visible in all three places.
 A reading older than this is **not** read as "still connected". That is the
 whole shape of the failure this repository keeps paying for -- a dashboard that
 looks fine while the feed is dead -- applied to the venue instead of to a feed.
+
+It is a **floor**, not the whole rule. ``Engine._venue_reading_max_age`` raises
+it to five of this bot's own cycles where the cadence is slower than a minute,
+because a fixed limit below the cadence would expire every reading on arrival
+and halt the desk for ever on a venue that was answering.
 """
 
 

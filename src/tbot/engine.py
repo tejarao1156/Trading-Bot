@@ -32,7 +32,12 @@ from tbot.compute.timeto import market_date
 from tbot.data.chain import ChainSnapshot
 from tbot.data.news import NewsCluster, NewsItem, cluster_items, score_cluster
 from tbot.market_calendar import ET, session_for
-from tbot.ops.health import CapabilityLadder, Level, venue_halt_reason
+from tbot.ops.health import (
+    VENUE_READING_MAX_AGE_S,
+    CapabilityLadder,
+    Level,
+    venue_halt_reason,
+)
 from tbot.risk.exits import (
     ExitRules,
     exit_limit,
@@ -471,12 +476,34 @@ class Engine:
         safe to trade -- is the worst-shaped one in this file.
         """
         try:
-            return venue_halt_reason(getattr(self.broker, "last_health", None), now)
+            return venue_halt_reason(
+                getattr(self.broker, "last_health", None), now,
+                max_age_s=self._venue_reading_max_age())
         except Exception:
             log.exception("the venue halt check failed; the desk is shut for "
                           "this cycle, because an unreadable answer about "
                           "whether the venue is there is not a yes")
             return "the venue halt check itself failed; treating that as unreachable"
+
+    def _venue_reading_max_age(self) -> float:
+        """How stale a reading may be here, against *this* bot's cadence.
+
+        A constant alone was a trap. The reading is refreshed once per cycle, so
+        an operator who raised ``cycle_seconds`` past the constant would have
+        had every reading arrive already expired and the desk halted for ever --
+        with the panel reporting a venue that was answering perfectly well. A
+        control that a configuration change can silently weld shut is not a
+        control.
+
+        Five cycles, floored at the shared constant. Five because the ladder
+        already tolerates a missed observation or two and the alternative -- one
+        or two cycles -- would halt on a single slow poll.
+        """
+        try:
+            cadence = float(self.config.get("cycle_seconds", 60.0))
+        except (TypeError, ValueError):
+            cadence = 60.0
+        return max(VENUE_READING_MAX_AGE_S, 5.0 * max(cadence, 0.0))
 
     def _halt_notice(self, halt: str, marks: dict[str, float]) -> str:
         """One sentence an operator can act on, with the exposure in it.

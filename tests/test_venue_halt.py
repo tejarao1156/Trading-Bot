@@ -820,3 +820,31 @@ def test_a_closed_market_was_blamed_on_the_venue():
         "a closed market is being recorded as a venue outage"
     assert not any(e.startswith("VENUE HALTED") for e in result.errors)
     assert dead.submits == [] and dead.reconciles == 0
+
+
+def test_a_slower_cadence_welded_the_desk_shut_for_ever():
+    """A control a configuration change can silently weld shut is not a control.
+
+    The reading is refreshed once per cycle. With a fixed five-minute staleness
+    limit, an operator who raised ``cycle_seconds`` to 600 would have had every
+    reading arrive already expired -- a desk halted permanently, with the panel
+    reporting a venue that was answering perfectly well and nothing raising.
+    """
+    venue = FakeRemoteVenue()
+    venue.up(OPEN - dt.timedelta(seconds=400))     # last cycle, on a slow cadence
+
+    fast = engine_for(venue, propose=lambda *_: [entry_intent()])
+    fast.config = {**fast.config, "cycle_seconds": 60}
+    assert fast.tick(OPEN).venue_halt, \
+        "a reading 400s old on a 60s cadence is six missed publishes"
+
+    slow = engine_for(venue, propose=lambda *_: [entry_intent()])
+    slow.config = {**slow.config, "cycle_seconds": 600}
+    assert slow.tick(OPEN).venue_halt is None, \
+        "the desk is halted by its own cadence rather than by the venue"
+
+    # And a nonsense cadence falls back to the constant rather than raising or
+    # to an unbounded age.
+    broken = engine_for(venue, propose=lambda *_: [entry_intent()])
+    broken.config = {**broken.config, "cycle_seconds": "not a number"}
+    assert broken.tick(OPEN).venue_halt, VENUE_READING_MAX_AGE_S
