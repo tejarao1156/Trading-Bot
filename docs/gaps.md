@@ -323,6 +323,55 @@ over 15+ trading days, net positive after costs and a 10% slippage haircut, with
 a Wilson lower bound above breakeven.** Today: 0 of 24 books qualify, and the
 live desk has 1 trade on the current ledger.
 
+### 8.1 Three venues as adaptors — planned 2026-09-14, NOT BUILT
+
+Full PRD: https://claude.ai/code/artifact/549cea34-b62b-4382-8cae-d99b2e55d1ce
+
+Webull, Robinhood and IBKR as interchangeable adaptors, each declared in `.env`,
+each pinged every cycle, each showing its true state on its own dashboard panel.
+
+**Researched, not recalled** (three claims in one conversation were wrong on
+facts that had sources, so each of these was checked):
+
+* **IBKR is viable, via exactly one of its two APIs.** IBKR states that a
+  headless session of TWS or IB Gateway without a GUI is *not supported* --
+  someone must type a password into a window, which is fatal under launchd. The
+  **Web API with OAuth 1.0a is fully headless**: consumer key plus uploaded
+  public keys, no gateway, no browser, no daily login, and it registers live
+  *and* paper credentials against one login.
+* **Robinhood's MCP server is real and official** --
+  `agent.robinhood.com/mcp/trading`, OAuth, May 2026, trading into a dedicated
+  **Agentic account** held apart from the primary one. That separation is a good
+  pattern and worth copying.
+* **Robinhood does not trade options.** Its own support page documents equities
+  and crypto. This bot trades options exclusively, so Robinhood **cannot run
+  this strategy at any funding level**.
+
+**The health model needs five states, not four.** Enabled+reachable is green and
+active; enabled+unreachable is RED and an issue; disabled+reachable is green and
+"not active"; disabled+unreachable is grey and ignored. The fifth is forced by
+Robinhood: **connected, authenticated, and unable to trade the instrument**.
+Green would be a lie there and red would be a false alarm.
+
+**The largest unanswered question is not an adaptor: one book or three?** Each
+venue has its own capital, positions and P&L, and `Portfolio` is a single object
+rebuilt from one ledger. Either every venue shares one book -- and the float
+model spans them -- or each gets its own, and the kill switch, the drawdown halt
+and the losing-streak halt all need a scope. It changes the ledger, so it must be
+answered **before** a second venue exists.
+
+**What already exists** (this is mostly generalisation, not invention): the
+`Broker` ABC, `VenueHealth` and the duck-typed `health()`, the per-cycle health
+publish, venue identity on every fill, the venue halt, fill discovery, and
+arming from the host environment. **What is missing**: a venue registry, health
+for a venue *not* in use, per-venue risk limits, a capability declaration, and
+the two adaptors.
+
+**Ordering.** Funding any real venue waits on the readiness gate -- two
+strategies, 30+ trades over 15+ trading days, net positive after costs, Wilson
+lower bound above breakeven. Today 0 of 24 books qualify. Three venues on an
+unvalidated strategy is three ways to lose money instead of one.
+
 ---
 
 ## Credentials
