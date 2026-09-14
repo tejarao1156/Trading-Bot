@@ -112,6 +112,7 @@ from tbot.storage.history import record_snapshot
 from tbot.storage.postgres import PostgresMirror, load_dotenv, to_postgres_schema
 from tbot.storage.trades import (
     load_fills,
+    order_key_for,
     rebuild_portfolio,
     record_decision,
     record_order,
@@ -1278,8 +1279,18 @@ def _refusal_code(err: str) -> str:
         return "LEVEL_SHUT"
     if err.startswith("ingest over budget"):
         return "INGEST_SLOW"
+    if err.startswith("VENUE FILL"):
+        # Its own code. A fill the venue reports and this process did not place
+        # is not a refusal to trade at all -- it is either a restart recovering
+        # a position or an execution nobody here decided, and filing it beside
+        # "the universe held nothing worth buying" would bury the one line in
+        # this table that means the book and the venue disagree.
+        return "VENUE_FILL"
+    if err.startswith("discovery skipped"):
+        return "DISCOVERY_SKIPPED"
     if ": " in err and err.split(":", 1)[0].strip() in (
-            "news", "chain", "exits", "propose", "marks", "reconcile"):
+            "news", "chain", "exits", "propose", "marks", "reconcile",
+            "discovery"):
         return "STAGE_ERROR"
     return "NO_CANDIDATE"
 
@@ -2298,6 +2309,23 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
         _note_opening_drive(drive_log, order)
         record_order(conn, order, underlying=config["symbol"])
 
+    def _known_order_key(order_id: str) -> str | None:
+        """What key this ledger already filed a venue order under, if any.
+
+        The other half of ``_on_order``, and the join that makes venue fill
+        discovery survive a restart. ``record_order`` writes the venue's own
+        client order id into ``order_events.order_id``; this reads it back, so
+        a fill rediscovered by a later process lands on the key the book already
+        holds it under instead of a fresh one.
+
+        Deliberately **not** guarded. ``Engine._fill_key_base`` refuses to book
+        anything from an order whose key could not be looked up, because a fresh
+        key minted against an unreadable ledger is exactly how one fill becomes
+        two positions -- so a swallowed failure here would be worse than a
+        raised one.
+        """
+        return order_key_for(conn, order_id)
+
     # The cumulative drawdown latch, on disk beside `lessons.json` and
     # `checkpoint.json`. Constructed here and read by `Engine.tick`; the only
     # thing that lifts it is an operator running the command it names, which
@@ -2348,6 +2376,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
         fetch_chain=get_chain,
         propose=_make_proposer(config, dashboard, drive_log),
         on_order=_on_order,
+        known_order_key=_known_order_key,
         marks=get_marks,
         held_quotes=get_held_quotes,
         dry_run=bool(config["dry_run"]),

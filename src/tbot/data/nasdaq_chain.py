@@ -60,7 +60,7 @@ import httpx
 from tbot.compute.greeks import bs_delta, bs_gamma, bs_price, implied_vol
 from tbot.compute.parity import implied_spot
 from tbot.compute.timeto import years_to_expiry
-from tbot.data.chain import ChainSnapshot, OptionQuote
+from tbot.data.chain import ChainSnapshot, OptionQuote, occ_symbol
 from tbot.data.rates import merge_source, rate_basis
 from tbot.market_calendar import ET
 
@@ -166,7 +166,15 @@ def _as_of(last_trade: str | None, fallback: dt.datetime) -> tuple[dt.datetime, 
 
 
 def _occ(root: str, expiry: dt.date, right: str, strike: float) -> str:
-    return f"{root}{expiry:%y%m%d}{right}{round(strike * 1000):08d}"
+    """The canonical builder, never a second copy of the format string.
+
+    This function *was* the second copy: it wrote the unpadded form while
+    ``broker/webull.py`` wrote the space-padded one, and nothing compared the
+    two until ``reconcile`` began booking fills. Both now go through
+    :func:`tbot.data.chain.occ_symbol`, and ``tests/test_venue_discovery`` fails
+    if they ever disagree again.
+    """
+    return occ_symbol(root, expiry, right, strike)
 
 
 # The tail of `drillDownURL`: the OCC contract with the root padded to six
@@ -214,8 +222,16 @@ def _build(root: str, expiry: dt.date, right: str, strike: float, bid: float | N
             spot, strike, t, iv, right, r)
     else:
         delta = gamma = theta = 0.0
+    try:
+        occ = _occ(root, expiry, right, strike)
+    except ValueError as exc:
+        # A contract this code cannot name is a contract it cannot trade, and a
+        # row that would raise here used to take the whole chain parse with it.
+        # Dropped and counted rather than guessed at.
+        log.warning("nasdaq row dropped: %s", exc)
+        return None
     return OptionQuote(
-        occ_symbol=_occ(root, expiry, right, strike), root=root, expiry=expiry,
+        occ_symbol=occ, root=root, expiry=expiry,
         right=right, strike=strike, bid=bid, ask=ask,
         # Nasdaq publishes no sizes at all. Unknown is not zero: reading it as
         # zero once made every order look unfillable.

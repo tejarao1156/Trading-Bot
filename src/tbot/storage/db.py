@@ -32,7 +32,7 @@ __all__ = [
     "write_lock",
 ]
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 _SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
 
@@ -654,6 +654,31 @@ def _migrate_v4(conn: sqlite3.Connection) -> None:
     _add_column(conn, "fill", "venue", "TEXT")
 
 
+def _migrate_v5(conn: sqlite3.Connection) -> None:
+    """Whether a fill's spread was measured or estimated.
+
+    Venue fill discovery books executions this process did not submit -- the
+    restart window, and an order whose outcome `submit` never established. Such
+    a fill has a real price and a real quantity and **no recoverable quote**:
+    the book it crossed belonged to a process that is gone.
+
+    `Portfolio.apply_fill` accumulates the day's friction only `if
+    fill.spread_at_fill`, so `None` there silently zeroes R7's daily budget and
+    the kill switch's friction term for that trade. The live chain's current
+    quote for the same contract is used instead, which is defensible only while
+    it is labelled: provenance travels with every result, and a modelled number
+    may never be quoted as a recorded one.
+
+    Additive and defaultless, like `_migrate_v4` before it -- but unlike the
+    venue column, a NULL here is not unknown provenance. It is a **proof**: the
+    only two producers of a `Fill` before this column existed, the simulator and
+    `WebullBroker._fills_from_row`, both take the spread from the quote the
+    decision was priced against. No estimated spread could have been written, so
+    `load_fills` reads NULL as False and states no more than the code did.
+    """
+    _add_column(conn, "fill", "spread_estimated", "INTEGER")
+
+
 def migrate(conn: sqlite3.Connection) -> int:
     """Apply the schema. Idempotent: safe to call on every start.
 
@@ -663,6 +688,7 @@ def migrate(conn: sqlite3.Connection) -> int:
     _migrate_v2(conn)
     _migrate_v3(conn)
     _migrate_v4(conn)
+    _migrate_v5(conn)
     # Every version that has been applied is recorded, not just the first. The
     # previous form only ever inserted into an empty table, so a store carrying
     # version 1 would have gone on reporting 1 after this migration ran.

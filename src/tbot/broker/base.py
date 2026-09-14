@@ -84,6 +84,30 @@ class Fill:
     explicitly, and `VENUE_UNKNOWN` is what an unrecorded provenance reads as.
     """
 
+    spread_estimated: bool = False
+    """Was ``spread_at_fill`` measured, or estimated after the fact?
+
+    ``False`` on every fill this bot submitted, and that is the truth rather
+    than a default: ``SimulatedBroker`` and ``WebullBroker._fills_from_row``
+    both stamp the spread of the quote the decision was **priced against**,
+    which is the book the order actually crossed.
+
+    ``True`` only on a fill this process did not place and found at the venue.
+    There is no way to recover the quote such a fill was priced against -- the
+    order may have been worked by a process that is gone -- and
+    ``Portfolio.apply_fill`` accumulates the day's friction only ``if
+    fill.spread_at_fill``, so leaving it ``None`` silently zeroes R7's daily
+    friction budget and the kill switch's friction term for that trade. Zero is
+    the one answer that is certainly wrong and "unknown is not zero" forbids
+    writing it, so the live chain's current quote for the same contract is used
+    instead -- and this flag is what stops it ever being read back as the spread
+    that was crossed. A modelled number must never be quoted as a recorded one.
+
+    ``load_fills`` reads a NULL column as ``False``, and that is a proof rather
+    than a default: no producer of an estimated spread existed before the column
+    did, so every row written without it carries a measured spread.
+    """
+
     @property
     def divergence(self) -> float | None:
         """Fill against what the repricer expected.
@@ -119,6 +143,27 @@ class PlacedOrder:
     `None` while the venue has not issued one (a rejection before submission,
     the simulator, a replayed historical order). `None` means not known, never
     "there isn't one".
+    """
+
+    discovered: bool = False
+    """Reconstructed from the venue's own record, not placed by this process.
+
+    ``reconcile`` returns two kinds of order and the difference decides how a
+    fill may be booked. An order this process placed comes back with the
+    ``OrderIntent`` it was placed from and the engine's own idempotency key, so
+    a fill off it collides with the submitted one by construction. An order the
+    venue reports that this process has no record of -- everything, after a
+    restart -- comes back with a **placeholder** intent: the contract and the
+    filled quantity and the average price are the venue's and are real, and the
+    limit price and the quantity on the intent were filled in so the dataclass
+    could be built at all. Nothing may price off the intent of a discovered
+    order.
+
+    Its ``idempotency_key`` is synthetic too -- derived from the venue's client
+    order id, not from the decision the order was made under -- so a discovered
+    fill's book key has to be resolved through the ledger before it can be
+    trusted to collide with the submitted one. See
+    ``Engine._fill_key_base``.
     """
 
     @property
@@ -237,7 +282,24 @@ class Broker(ABC):
     def reconcile(self) -> list[PlacedOrder]:
         """Every order the venue believes exists.
 
-        Called before the trading path is enabled after any restart. The bot
-        trusts this over its own record, because the venue is authoritative
-        about what was actually placed.
+        Called **before any decision, on every cycle** -- not once per process.
+        The bot trusts this over its own record, because the venue is
+        authoritative about what was actually placed.
+
+        The return value is read. It used to be a bare expression statement in
+        ``Engine.tick``, run once and thrown away, which made the rule this
+        interface is built on -- "reconcile with the venue before any new
+        decision" -- unenforceable from the day it was written: a fill the bot
+        did not itself submit could never enter the book, and the one window
+        where that matters is exactly the restart this method exists for.
+        ``Engine._book_discovered`` now books what comes back, through the same
+        ``Portfolio.apply_fill`` and ``record_order`` the submit path uses.
+
+        An implementation must mark an order it reconstructed from the venue's
+        own record with ``PlacedOrder.discovered``, because the key a fill is
+        booked under is derived differently for the two cases.
+
+        A failure **raises**. Returning an empty list on a network error would
+        declare the venue empty, and on the first cycle of a process that opens
+        the desk on no evidence.
         """
