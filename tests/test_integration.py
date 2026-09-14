@@ -169,9 +169,15 @@ def test_market_structure_reproduces_end_to_end(snapshot):
     f = compute_flow(snapshot, SNAP_ASOF, max_dte=7)
     flip = zero_gamma_level(gamma_profile(snapshot, SNAP_ASOF))
 
-    assert g.total / 1e6 == pytest.approx(724.4, abs=0.1)
+    # $734.6M and $343.30, not Appendix F's $724.4M and $343.54: gamma is now
+    # recomputed at the spot it is given rather than read off the vendor's
+    # column, and every row carrying open interest is priced rather than only
+    # the rows the vendor published a gamma for. Both recorded figures stay
+    # reachable and asserted in `test_gex_flow.py` under
+    # `basis=GammaBasis.VENDOR`, which is what they measured.
+    assert g.total / 1e6 == pytest.approx(734.6, abs=0.1)
     assert g.call_wall == 400.0 and g.put_wall == 350.0
-    assert flip == pytest.approx(343.54, abs=0.01)
+    assert flip == pytest.approx(343.30, abs=0.01)
     assert snapshot.spot > flip, "positive-gamma regime"
     assert f.total_premium / 1e6 == pytest.approx(59.6, abs=0.1)
     assert f.call_premium_share == pytest.approx(0.91, abs=0.005)
