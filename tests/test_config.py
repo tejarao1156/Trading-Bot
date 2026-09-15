@@ -15,8 +15,8 @@ from tbot.config import DEFAULTS, ConfigError, load_config
 
 def test_defaults_load_without_env():
     cfg = load_config(env={})
-    assert cfg["capital"] == 500.0
-    assert cfg["max_position_fraction"] == 0.50
+    assert cfg["capital"] == 1000.0
+    assert cfg["max_position_fraction"] == 0.25
     assert cfg["symbol"] == "TSLA"
 
 
@@ -151,14 +151,15 @@ def test_the_defaults_describe_the_account_that_actually_exists():
     these limits keep meaning the same thing however well the book does.
     """
     cfg = load_config(env={})
-    assert cfg["capital"] == 500.0
-    assert cfg["drawdown_halt_fraction"] == 0.50
+    assert cfg["capital"] == 1000.0
+    assert cfg["drawdown_halt_fraction"] == 0.80
     assert cfg["max_concurrent_positions"] == 1
     assert cfg["max_cost_per_contract"] == 250.0
-    assert cfg["daily_trading_budget"] == 450.0
+    assert cfg["daily_trading_budget"] == 900.0
     assert cfg["kill_switch_daily_loss_fraction"] == 0.50
-    # One position at the cap, inside the 60% portfolio ceiling. A second would
-    # ask for $500 against $300 and R15 would refuse it.
+    # One position at the cap, well inside the 60% portfolio ceiling of $600.
+    # Concurrency is held at one deliberately: the ceiling would admit a second
+    # $250 position, and `max_concurrent_positions` is the control that says no.
     committed = cfg["max_concurrent_positions"] * cfg["max_cost_per_contract"]
     assert committed <= cfg["capital"] * cfg["max_total_exposure_fraction"]
     # The per-contract cap is the per-position limit exactly, so neither makes
@@ -178,11 +179,11 @@ def test_operator_limits_are_present():
     daily budget the friction guard leaves available: the most a compliant day
     can cost is ``daily_trading_budget * max_spread_fraction``, and that has to
     stay strictly under R7's ``capital * daily_friction_budget_fraction`` of
-    $25.00, which puts the budget under $500. The count is parked at the top of
+    $50.00 at the $1,000 float, which puts the budget under $1,000. The count is parked at the top of
     its bound because what bounds the day is money.
     """
     cfg = load_config(env={})
-    assert cfg["daily_trading_budget"] == 450.0
+    assert cfg["daily_trading_budget"] == 900.0
     assert cfg["max_trades_per_day"] == 500
     assert cfg["max_cost_per_contract"] == 250.0
 
@@ -432,7 +433,7 @@ def test_a_changed_default_is_not_silently_overridden_by_a_stale_settings_row():
     assert set(drifted) == set(stale), "every disagreement must be reported"
 
     reported = " ".join(config_sync.describe(drifted))
-    assert "5000.0" in reported and "500.0" in reported
+    assert "5000.0" in reported and "1000.0" in reported
     assert config_sync.REMEDY in reported, "a warning must name its remedy"
 
     # And the merge that app.py performs still lets the row win, loudly.
@@ -493,3 +494,76 @@ def test_the_server_binds_what_the_config_says():
     src = inspect.getsource(app_mod._serve)
     assert 'host="127.0.0.1"' not in src, "the bind address is hardcoded again"
     assert 'bind_host' in src
+
+
+PROD_LOSS_PROFILE = {
+    "drawdown_halt_fraction": 0.30,
+    "kill_switch_daily_loss_fraction": 0.30,
+}
+"""What the loss controls must read before any real venue is funded.
+
+The operator, 2026-09-15: *"in prod we can't afford to lose money, but in paper
+we can afford to lose as much as we want -- in that we have to learn to make
+money, that's our main purpose."* Two objective functions, two configurations,
+and the cutover between them is one commit that is easy to forget.
+"""
+
+
+def test_the_paper_desk_is_configured_to_learn_rather_than_to_preserve():
+    """The halts must not truncate a learning run on money that is not at risk.
+
+    A paper desk exists to collect the thirty observations the readiness gate
+    needs. Halting it at a $300 loss -- the number that is right for a funded
+    account -- would stop that run a third of the way into the float, on a desk
+    where the loss costs nothing and the evidence is the whole point.
+
+    The pattern control is deliberately NOT relaxed. `consecutive_loss_day_*`
+    reports that something is wrong rather than that enough has been lost, and
+    it is the one brake that still speaks on a paper desk.
+    """
+    cfg = load_config(env={})
+    cap = cfg["capital"]
+
+    assert cfg["drawdown_halt_fraction"] == 0.80
+    # 0.50, not 0.80: BOUNDS caps the DAILY switch at half the float on purpose,
+    # so it can never be raised above the cumulative halt from a settings row.
+    assert cfg["kill_switch_daily_loss_fraction"] == 0.50
+    assert cap * cfg["drawdown_halt_fraction"] == 800.0, (
+        "the learning run must reach the sample floor before the halt does")
+
+    # Still on, and still meaning what it means.
+    assert cfg["consecutive_loss_day_fraction"] == 0.10
+    assert cfg["consecutive_loss_days"] == 2
+
+    # And nothing that MODELS EXECUTION was relaxed to buy it. Loosening an
+    # entry gate on paper buys evidence; loosening the execution model would
+    # corrupt the evidence, which is the one thing this desk is for.
+    assert cfg["max_cost_per_contract"] == 250.0
+    assert cfg["max_spread_fraction"] == 0.05
+    assert cfg["single_leg_delta_min"] == 0.08
+    assert cfg["single_leg_delta_max"] == 0.65
+
+
+def test_the_live_desk_never_trades_real_money_on_the_paper_loss_profile():
+    """The cutover is one commit, and this is what will not let it be skipped.
+
+    Webull's sandbox is paper by hostname alone, so "am I live" is not a thing
+    the loss profile can read off the configuration. What this asserts instead
+    is the contract: the moment a real venue is funded, these two keys read
+    0.30, and the test that guards the paper profile above will fail -- which is
+    the point. Failing both ways is what makes this a switch rather than a
+    default nobody revisits.
+    """
+    cfg = load_config(env={})
+    paper = {k: cfg[k] for k in PROD_LOSS_PROFILE}
+
+    assert paper != PROD_LOSS_PROFILE, (
+        "the loss profile already reads its production values -- if a real "
+        "venue has been funded, update the paper-profile test above; if not, "
+        "the learning run is being halted at a third of the float for no "
+        "reason")
+
+    # The production numbers are the operator's, stated and unambiguous.
+    assert PROD_LOSS_PROFILE["drawdown_halt_fraction"] * cfg["capital"] == 300.0
+    assert (PROD_LOSS_PROFILE["kill_switch_daily_loss_fraction"]
+            * cfg["capital"]) == 300.0

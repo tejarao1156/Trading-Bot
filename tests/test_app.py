@@ -1429,7 +1429,7 @@ def test_a_venues_own_balance_never_becomes_the_mandate(app):
     status = app._venue_status(dt.datetime(2026, 9, 14, 14, 0, tzinfo=dt.UTC))
 
     assert status.balance == 1_000_000.0
-    assert app.config["capital"] == 500.0, "the mandate is untouched by it"
+    assert app.config["capital"] == 1000.0, "the mandate is untouched by it"
 
 
 # ------------------------------------------------- the loop must be visible

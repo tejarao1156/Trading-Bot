@@ -1626,7 +1626,7 @@ def test_the_live_desk_thresholds_are_untouched_by_the_lab(lab):
     # And the shipped defaults themselves are where the operator left them.
     assert DEFAULTS["learning_act_threshold"] == 0.44
     assert DEFAULTS["chart_cap"] == 0.35
-    assert DEFAULTS["capital"] == 500.0
+    assert DEFAULTS["capital"] == 1000.0
 
 
 def test_a_looser_bar_is_carried_into_the_verdict(lab):
@@ -2219,9 +2219,9 @@ def test_the_live_desk_settings_are_untouched_by_the_scheduled_books():
 
     assert DEFAULTS["learning_act_threshold"] == 0.44
     assert DEFAULTS["chart_cap"] == 0.35
-    assert DEFAULTS["capital"] == 500.0
-    assert DEFAULTS["drawdown_halt_fraction"] == 0.5
-    assert DEFAULTS["kill_switch_daily_loss_fraction"] == 0.5
+    assert DEFAULTS["capital"] == 1000.0
+    assert DEFAULTS["drawdown_halt_fraction"] == 0.80
+    assert DEFAULTS["kill_switch_daily_loss_fraction"] == 0.50
     assert DEFAULTS["consecutive_loss_days"] == 2
     assert LIVE.act_threshold == 0.44
     assert LIVE.max_concurrent_positions == 1

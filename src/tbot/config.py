@@ -71,7 +71,7 @@ DEFAULTS: dict[str, Any] = {
     # float equity rather than the whole book, which is stricter and is meant to
     # be: a reserve is money the operator has taken off the table, and a spread
     # funded from it would be the float growing by another name.
-    "capital": 500.0,
+    "capital": 1000.0,   # operator, 2026-09-15: the float is $1,000
     # Half the float, and the halt is cumulative rather than daily: it measures
     # `float_equity` against the float itself, persists across days and across
     # restarts, and is lifted only by an operator running
@@ -88,7 +88,7 @@ DEFAULTS: dict[str, Any] = {
     # Read by `tbot.risk.drawdown.float_state`. Zero disables it, which is the
     # one reading of "no limit" that cannot be confused with "halt immediately";
     # a guard test fails if the default ever becomes zero.
-    "drawdown_halt_fraction": 0.50,
+    "drawdown_halt_fraction": 0.80,
     "account_type": "margin",           # "margin" | "cash"
     "day_trade_policy": "intraday_margin",  # intraday_margin | legacy_pdt | cash_account
     # --- position sizing ---
@@ -167,7 +167,7 @@ DEFAULTS: dict[str, Any] = {
     # $450 x 5% = $22.50 against a $25.00 friction budget: 11% of headroom,
     # which is the same ratio the $1,000 book had ($45 against $50). $500 would
     # make the two exactly equal, which is the contradiction itself.
-    "daily_trading_budget": 450.0,
+    "daily_trading_budget": 900.0,
     "max_trades_per_day": 500,
     # $250: the per-position limit exactly, so the cap and the fraction agree
     # rather than one quietly making the other unreachable.
@@ -181,7 +181,7 @@ DEFAULTS: dict[str, Any] = {
     # contracts through the liquidity gate and 47 in the delta band on the live
     # chain 2026-09-14, with the highest reachable |delta| 0.356.
     "max_cost_per_contract": 250.0,
-    "max_position_fraction": 0.50,
+    "max_position_fraction": 0.25,
     # One, and at a $500 float it is the only count the other limits permit. A
     # position is capped at $250 and total exposure at 60% of the float, which
     # is $300, so a second position at the cap would ask for $500 against that

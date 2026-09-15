@@ -36,6 +36,21 @@ FLOAT = 500.0
 HALT_FRACTION = 0.50
 CFG = {"drawdown_halt_fraction": HALT_FRACTION}
 
+LIVE = {**load_config(env={}),
+        "drawdown_halt_fraction": HALT_FRACTION,
+        "kill_switch_daily_loss_fraction": HALT_FRACTION}
+"""The live configuration, at the halt this module was measured against.
+
+Every figure here -- a $250 halt level on a $500 float, $130 of float equity,
+the distance to the halt -- was computed by hand against a 50% halt. On
+2026-09-15 the operator split the configuration in two: the paper desk halts at
+80% so a learning run is not truncated on money that is not at risk, and the
+production profile halts at 30%. Neither is this module's subject.
+
+So the halt is stated and everything else is read. A change to the delta band
+or the exit ladder still reaches these tests, which is where it should.
+"""
+
 
 def _fill(symbol: str, qty: int, price: float, minute: int,
           fees: float = 0.0) -> Fill:
@@ -197,7 +212,7 @@ def _engine(portfolio: Portfolio, *, config: dict | None = None,
         ladder=ladder,
         portfolio=portfolio,
         broker=SimulatedBroker(clock=OPEN),
-        config=config or load_config(env={}),
+        config=config or dict(LIVE),
         fetch_news=lambda now: [],
         fetch_chain=lambda now: snapshot,
         propose=propose or (lambda snap, clusters, result: []),
@@ -292,7 +307,7 @@ def test_the_daily_kill_switch_is_measured_against_the_float_not_the_book():
     assert pf.day_loss_fraction(day, equity=pf.equity({})) == pytest.approx(1 / 3)
     assert pf.day_loss_fraction(day, equity=pf.float_equity({})) == pytest.approx(1.0)
 
-    eng = _engine(pf, config={**load_config(env={}),
+    eng = _engine(pf, config={**dict(LIVE),
                               "kill_switch_daily_loss_fraction": 0.50})
     killed, why = eng._kill_switch(day, {})
     assert killed, why
@@ -312,10 +327,10 @@ def test_the_float_is_what_the_book_is_seeded_with():
     ``tests/test_config.py::test_the_defaults_describe_the_account_that_actually_exists``;
     this is the one relationship that belongs with the float model itself.
     """
-    cfg = load_config(env={})
+    cfg = dict(LIVE)
     pf = Portfolio(starting_cash=float(cfg["capital"]))
-    assert pf.float_amount == cfg["capital"] == 500.0
-    assert pf.float_equity() == pytest.approx(500.0)
+    assert pf.float_amount == cfg["capital"] == 1000.0
+    assert pf.float_equity() == pytest.approx(1000.0)
     assert pf.reserve == pytest.approx(0.0)
 
 
@@ -334,7 +349,7 @@ def test_the_daily_brake_cannot_stop_a_bleed_short_of_the_cumulative_halt():
     an unrealised gain, so it lands at or below the halt level on the same
     cycle.
     """
-    cfg = load_config(env={})
+    cfg = dict(LIVE)
     assert cfg["kill_switch_daily_loss_fraction"] >= cfg["drawdown_halt_fraction"], (
         "a daily brake below the cumulative halt stops the bleed short of it "
         "and then lets it resume in the morning")
@@ -601,7 +616,7 @@ def _dashboard(portfolio: Portfolio, halt: DrawdownHalt | None = None):
     """A dashboard state over one book. Read-only, like the real one."""
     from tbot.web.api import DashboardState
 
-    state = DashboardState(config=load_config(env={}), portfolio=portfolio,
+    state = DashboardState(config=dict(LIVE), portfolio=portfolio,
                            registry=SourceRegistry(), snapshot=None)
     state.drawdown_halt = halt
     return state
@@ -795,9 +810,9 @@ def test_the_dashboard_shows_the_numbers_and_the_remedy(tmp_path, snapshot):
     pf = Portfolio(starting_cash=FLOAT)
     _round_trip(pf, "C", paid=2.50, sold=0.00, minute=0)
     halt = DrawdownHalt(tmp_path / "drawdown_halt.json")
-    halt.arm(float_state(pf, {**load_config(env={})}, {}), UTC_NOON)
+    halt.arm(float_state(pf, {**dict(LIVE)}, {}), UTC_NOON)
 
-    state = DashboardState(config=load_config(env={}), portfolio=pf,
+    state = DashboardState(config=dict(LIVE), portfolio=pf,
                            registry=SourceRegistry(), snapshot=None)
     state.drawdown_halt = halt
     client = TestClient(create_app(state))
@@ -806,9 +821,12 @@ def test_the_dashboard_shows_the_numbers_and_the_remedy(tmp_path, snapshot):
     assert body["available"] is True
     assert body["float"] == 500.0
     assert body["reserve"] == 0.0
+    # The module states its own halt (see LIVE), so these are its figures and
+    # not the live desk's: a $500 float halting at 50% is a $250 level, which
+    # a book sitting at exactly $250 has just reached.
     assert body["realised_float_equity"] == 250.0
-    assert body["halt_level"] == 250.0
-    assert body["distance_to_halt"] == 0.0
+    assert body["halt_level"] == pytest.approx(FLOAT * (1.0 - HALT_FRACTION))
+    assert body["distance_to_halt"] == pytest.approx(0.0)
     assert body["armed"] is True
     assert body["clear_command"] == CLEAR_COMMAND
     assert CLEAR_COMMAND in body["reason"]
@@ -835,7 +853,7 @@ def test_a_page_with_no_latch_says_so_rather_than_saying_not_halted(tmp_path):
 
     from tbot.web.api import DashboardState, create_app
 
-    state = DashboardState(config=load_config(env={}),
+    state = DashboardState(config=dict(LIVE),
                            portfolio=Portfolio(starting_cash=FLOAT),
                            registry=SourceRegistry(), snapshot=None)
     client = TestClient(create_app(state))
@@ -852,7 +870,7 @@ def test_the_dashboard_still_has_no_route_that_writes():
     from tbot.web.api import DashboardState, create_app
 
     app = create_app(DashboardState(
-        config=load_config(env={}), portfolio=Portfolio(starting_cash=FLOAT),
+        config=dict(LIVE), portfolio=Portfolio(starting_cash=FLOAT),
         registry=SourceRegistry(), snapshot=None))
     for route in app.routes:
         methods = getattr(route, "methods", set()) or set()
@@ -966,9 +984,8 @@ def test_the_proposer_ranked_contracts_r2_would_then_reject():
     allowed $217.46, and the gap widens with every loss.
     """
     from tbot.app import affordable_cap
-    from tbot.config import load_config
 
-    cfg = load_config(env={})
+    cfg = dict(LIVE)
     cfg["capital"] = 500.0
     cfg["max_position_fraction"] = 0.50
     cfg["max_cost_per_contract"] = 250.0
@@ -988,9 +1005,8 @@ def test_the_proposer_ranked_contracts_r2_would_then_reject():
 def test_a_swept_profit_does_not_raise_the_proposers_cap():
     """The reserve must not buy anything, including a bigger candidate."""
     from tbot.app import affordable_cap
-    from tbot.config import load_config
 
-    cfg = load_config(env={})
+    cfg = dict(LIVE)
     cfg.update(capital=500.0, max_position_fraction=0.50,
                max_cost_per_contract=250.0)
 
@@ -1006,9 +1022,8 @@ def test_a_swept_profit_does_not_raise_the_proposers_cap():
 def test_no_book_yet_falls_back_to_the_declared_float():
     """The first cycle of a fresh process has no portfolio to ask."""
     from tbot.app import affordable_cap
-    from tbot.config import load_config
 
-    cfg = load_config(env={})
+    cfg = dict(LIVE)
     cfg.update(capital=500.0, max_position_fraction=0.50,
                max_cost_per_contract=250.0)
     assert affordable_cap(cfg, None) == 250.0

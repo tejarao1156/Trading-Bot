@@ -27,7 +27,22 @@ from tbot.risk.portfolio import Portfolio, affordable_cap
 from tests.test_risk_rules import quote
 
 OPEN = dt.datetime(2026, 9, 3, 11, 0, tzinfo=ET)
-CFG = load_config(env={})
+CFG = {**load_config(env={}), "capital": 500.0, "max_position_fraction": 0.50,
+       "drawdown_halt_fraction": 0.50,
+       "kill_switch_daily_loss_fraction": 0.50}
+"""The live configuration, at the account this module was measured against.
+
+Every figure below -- $130 of float equity, a $250 position ceiling, $366 of
+reserve -- was computed by hand against a $500 book whose position limit is
+half of it. The operator moved the live float to $1,000 on 2026-09-15 and
+`max_position_fraction` to 0.25 with it, which leaves the *ceiling* at $250 but
+would have rebased every one of those figures.
+
+So the account is stated here rather than inherited. The module keeps testing
+the mechanism at the size it documents, and everything else -- the halt
+fractions, the delta band, the exit ladder -- still comes from the live config,
+where a change SHOULD reach these tests.
+"""
 
 
 # --------------------------------------------------------------- scaffolding

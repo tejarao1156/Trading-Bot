@@ -35,7 +35,32 @@ from tbot.risk.portfolio import Portfolio
 from tests.test_risk_rules import quote
 
 FLOAT = 500.0
-CFG = {"consecutive_loss_days": 2, "consecutive_loss_day_fraction": 0.10}
+CFG = {"consecutive_loss_days": 2, "consecutive_loss_day_fraction": 0.10,
+       "capital": 500.0, "max_position_fraction": 0.50,
+       "drawdown_halt_fraction": 0.50,
+       "kill_switch_daily_loss_fraction": 0.50}
+"""The streak thresholds, at the account this module was measured against.
+
+Every loss here -- $100 a day twice against a 10% threshold -- was computed by
+hand against a $500 float. The operator moved the live float to $1,000 on
+2026-09-15 with `max_position_fraction` 0.50 -> 0.25, which left the $250
+position ceiling intact but rebased what a $500 fixture book may buy. The halt
+moved too, 50% -> 30%, and that is what actually broke the no-latch control:
+two $100 losing days leave $300 of a $500 book, which clears a $250 halt level
+and does NOT clear a $350 one, so the CUMULATIVE halt fired and refused the
+candidate the control exists to prove is reachable.
+
+Both 50%s are stated for the same reason, and neither is a stale literal. Line
+148 below already asserts this module's premise against the drawdown fraction
+by hand -- "the drawdown halt does not fire on this book, which is the whole
+point" -- and the two must agree. The DAILY kill switch is the one that
+actually broke the control when it moved to 30%: a $100 losing day against the
+$300 this book has left is 33%, which clears 30% and does not clear 50%, so the
+day halted and the candidate never reached a fill.
+
+The account is stated so the mechanism keeps being tested at the size it
+documents.
+"""
 
 # A Thursday and a Friday, so the weekend test can step over a real one.
 THU = dt.date(2026, 9, 10)

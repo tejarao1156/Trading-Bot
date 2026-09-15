@@ -392,6 +392,67 @@ What it settles, concretely:
   * **It does not mean trade less on paper.** Paper explores; that is where the
     evidence comes from. The two desks have different objectives on purpose.
 
+### Two profiles: the paper desk learns, the live desk does not lose
+
+Stated by the operator on 2026-09-15, and it resolves a tension recorded above:
+
+> *"You can use all $1,000 in a day but max loss can be $300 ... once we go prod
+> we can fix max loss to $300. To learn you can ignore max loss and max money.
+> In prod we can't afford to lose money, but in paper we can afford to lose as
+> much as we want -- in that we have to learn to make money, that's our main
+> purpose."*
+
+These are **two different objective functions** and they need two different
+configurations. Conflating them truncates the learning run with a halt that
+exists for money that is not at risk.
+
+| key | PAPER (now) | PROD (at funding) | why they differ |
+|---|---|---|---|
+| `capital` | 1000.0 | 1000.0 | same float |
+| `daily_trading_budget` | 900.0 | 900.0 | **not 1000** -- see below |
+| `daily_friction_budget_fraction` | 0.05 | 0.05 | the churn ceiling, unchanged |
+
+**Why the deployable day is $900 and not the whole $1,000.** The operator asked
+for the full float to be usable in a day. It cannot be, and the reason is
+arithmetic rather than caution. Two guards meet here: R7's budget must strictly
+cover what a fully compliant day can cost in spread (`daily_trading_budget` x
+`max_spread_fraction` = $50 at a $1,000 day), and the friction budget itself is
+capped at **5% of capital** because, in `config.py`'s own words, *"above 5% of
+capital a day the budget stops capping churn and starts funding it."* $50 cannot
+strictly exceed $50. Raising the friction ceiling funds churn; raising
+`max_spread_fraction` loosens the execution model, which is the one direction
+CLAUDE.md forbids outright. So the day is $900 -- and at a $250 cap with one
+position at a time, reaching even that needs four sequential full-size trades,
+which no session has ever come close to.
+| `drawdown_halt_fraction` | **0.80** | **0.30** | paper: do not stop the run at $300; prod: $300 and wait for approval |
+| `kill_switch_daily_loss_fraction` | **0.50** | **0.30** | 0.50 is the ceiling `BOUNDS` allows -- the daily switch may never sit above the cumulative halt |
+| `max_cost_per_contract` | 250.0 | 250.0 | **unchanged deliberately** -- measured: the loss rate is the same *percentage* at every cap, so raising it only raises the dollars |
+| `max_position_fraction` | 0.25 | 0.25 | keeps the position limit equal to the cap at a $1,000 float |
+| `consecutive_loss_day_fraction` | 0.10 x 2 | 0.10 x 2 | the *pattern* control stays on in both -- it is the one that says "something is wrong", not "you have lost enough" |
+
+**What the paper numbers cost, stated plainly.** At 0.80 a losing run can take
+the float from $1,000 to $200 before the cumulative halt fires, and any single
+day may lose $500 before the daily switch does. That is the operator's
+explicit choice and it is the right one for a learning desk -- but it means the
+halts will almost certainly never fire on paper, so **their machinery is
+exercised by tests and by nothing else** until prod. The consecutive-losing-days
+control is deliberately left at 10% x 2 for exactly this reason: it is the one
+brake that still speaks on a paper desk, and it reports a pattern rather than a
+threshold.
+
+**The cutover is one commit**, and it is listed here so it cannot be forgotten:
+set `drawdown_halt_fraction` and `kill_switch_daily_loss_fraction` to 0.30 on
+the day a real venue is funded. Guarded by
+`test_the_live_desk_never_trades_real_money_on_the_paper_loss_profile`.
+
+**This does not relax anything that models execution.** The cost gate, the
+liquidity gate, the delta band, the decay ceiling, R10, R18 and the spread caps
+are untouched in both profiles. Loosening what *gates entry* on a paper desk
+buys evidence; loosening what *models execution* would corrupt the evidence,
+and that is the line CLAUDE.md draws.
+
+---
+
 ### What must be true before any real money
 The readiness gate's own bar, unchanged: **two strategies, each with 30+ trades
 over 15+ trading days, net positive after costs and a 10% slippage haircut, with

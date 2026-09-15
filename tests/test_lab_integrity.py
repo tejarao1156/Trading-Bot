@@ -30,11 +30,30 @@ SNAP_INGEST = dt.datetime(2026, 9, 3, 13, 50, 0, tzinfo=dt.UTC)
 
 
 def _live() -> dict:
-    """The config the live engine is actually deciding with: a $500 float."""
+    """The config the live engine is actually deciding with.
+
+    The guard here used to pin the float itself at $500, and it fired the day
+    the operator moved it to $1,000 -- correctly, because every number in this
+    module is measured against the desk's buying power. But the float is the
+    wrong thing to pin: it is the operator's to change, and a test that breaks
+    on a legitimate decision teaches people to edit tests.
+
+    What the module actually depends on is the **desk ceiling** -- the most this
+    account can pay for one contract, `min(max_cost_per_contract, capital *
+    max_position_fraction)`. That survived the move to $1,000 unchanged at $250,
+    because `max_position_fraction` went 0.50 -> 0.25 with it precisely so the
+    cap and the position limit stay equal. So the ceiling is what is pinned,
+    and the float is read.
+    """
     cfg = load_config()
-    assert cfg["capital"] == 500.0, (
-        f"the live float is ${cfg['capital']:,.0f}, not $500; every number in "
-        f"this module is measured against the float and has gone stale")
+    ceiling = min(cfg["max_cost_per_contract"],
+                  cfg["capital"] * cfg["max_position_fraction"])
+    assert ceiling == 250.0, (
+        f"the desk ceiling is ${ceiling:,.0f}, not $250; every number in this "
+        f"module is measured against what one position may cost and has gone "
+        f"stale (float ${cfg['capital']:,.0f} x "
+        f"{cfg['max_position_fraction']:.0%}, cap "
+        f"${cfg['max_cost_per_contract']:,.0f})")
     return cfg
 
 
