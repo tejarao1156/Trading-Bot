@@ -199,3 +199,75 @@ def test_an_unmeasured_spread_is_flagged_on_a_wrong_call_too():
     a = _t(spot_out=344.0, net=-210.0, friction=None)
     assert a.primary_cause == "direction"
     assert "not measured" in a.lesson, a.lesson
+
+
+def test_a_term_larger_than_the_position_blames_the_wrong_thing():
+    """First order is unbounded; the contract is not.
+
+    ``theta_pnl`` is ``-|theta| * days * 100 * qty``, a first-order expansion
+    with nothing in it that knows what the position cost. A $100 long call held
+    two days against a $1.00/day theta computes **-$200 of decay** -- more than
+    the contract can lose, since a long option's floor is zero.
+
+    The wrong figure is not the damage. Reproduced on this module before the
+    fix:
+
+        theta_pnl     -$200.00      (the stake is $100.00)
+        unexplained   +$102.00      a phantom gain, to balance the impossible
+        primary_cause  direction
+        lesson        "wrong on direction: $0 lost on the move itself"
+
+    The underlying did not move at all -- ``spot_out == spot_in`` -- and the
+    verdict blames direction, because the unexplained residual the bound would
+    have caught is instead absorbed as evidence. **The learning loop eats
+    these.** A lesson that mis-attributes its cause is worse than no lesson:
+    the calibrator moves the wrong weight, and the module's own rule is that a
+    confident explanation of a trade nobody measured "is worse than admitting
+    the trade is unexplained".
+
+    So every term is clipped at what the position can actually lose, and the
+    clipping is REPORTED rather than silent -- a term that had to be overruled
+    is a term the model got wrong, and the reader has to be told which.
+    """
+    a = attribute(net=-100.0, entry_price=1.00, exit_price=0.00, quantity=1,
+                  holding_days=2.0, spot_in=360.0, spot_out=360.0,
+                  delta_at_entry=0.40, theta_at_entry=-1.00,
+                  vega_at_entry=None, iv_in=None, iv_out=None, friction=2.0)
+
+    stake = 1.00 * 100.0
+    assert a.theta_pnl is not None and a.theta_pnl >= -stake, (
+        f"decay of ${a.theta_pnl:,.2f} on a ${stake:,.2f} position is more "
+        f"than the contract can lose")
+    assert a.primary_cause != "direction", (
+        "the underlying did not move and the verdict blamed direction")
+    assert "$200" not in a.lesson and "$202" not in a.lesson
+
+
+def test_a_bound_that_had_to_fire_is_stated_rather_than_hidden():
+    """A clipped term is the model being overruled, and it has to say so.
+
+    Silently clipping would swap one confident wrong number for another. The
+    lesson names the figure the bound refused, so a reader can tell a term the
+    market produced from one the arithmetic did.
+    """
+    a = attribute(net=-100.0, entry_price=1.00, exit_price=0.00, quantity=1,
+                  holding_days=2.0, spot_in=360.0, spot_out=360.0,
+                  delta_at_entry=0.40, theta_at_entry=-1.00,
+                  vega_at_entry=None, iv_in=None, iv_out=None, friction=2.0)
+    assert "bound" in a.lesson.lower() or "overrul" in a.lesson.lower(), (
+        f"the bound fired and the lesson does not say so: {a.lesson}")
+
+
+def test_an_ordinary_trade_is_untouched_by_the_bound():
+    """The control. A term inside the stake must pass through unchanged.
+
+    A guard that fires on ordinary trades is a guard nobody keeps, and this one
+    would quietly rewrite every attribution if its floor were wrong.
+    """
+    a = attribute(net=-30.0, entry_price=2.00, exit_price=1.70, quantity=1,
+                  holding_days=0.3, spot_in=360.0, spot_out=359.0,
+                  delta_at_entry=0.40, theta_at_entry=-0.20,
+                  vega_at_entry=None, iv_in=None, iv_out=None, friction=2.0)
+    assert a.delta_pnl == pytest.approx(0.40 * -1.0 * 100.0)
+    assert a.theta_pnl == pytest.approx(-0.20 * 0.3 * 100.0)
+    assert "bound" not in a.lesson.lower()

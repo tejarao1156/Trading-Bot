@@ -42,6 +42,7 @@ which is worse than admitting the trade is unexplained.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 __all__ = ["Attribution", "attribute"]
@@ -105,12 +106,46 @@ def attribute(
     """
     mult = 100.0 * max(1, abs(quantity))
 
-    d_pnl = (None if delta_at_entry is None or spot_out is None
-             else delta_at_entry * (spot_out - spot_in) * mult)
-    t_pnl = (None if theta_at_entry is None
-             else -abs(theta_at_entry) * holding_days * mult)
-    v_pnl = (None if (vega_at_entry is None or iv_in is None or iv_out is None)
-             else vega_at_entry * (iv_out - iv_in) * 100.0 * mult)
+    # EVERY TERM IS BOUNDED BY WHAT THE POSITION CAN ACTUALLY LOSE.
+    #
+    # These are first-order expansions and nothing in them knows what the
+    # contract cost. A $100 long call held two days against a $1.00/day theta
+    # computes -$200 of decay, which a long option cannot lose -- its floor is
+    # zero. Reproduced on this module before the bound existed:
+    #
+    #     theta_pnl     -$200.00      (the stake is $100.00)
+    #     unexplained   +$102.00      a phantom gain, balancing the impossible
+    #     primary_cause  direction
+    #     lesson        "wrong on direction: $0 lost on the move itself"
+    #
+    # The wrong figure is not the damage. The underlying had not moved at all,
+    # and the verdict blamed direction -- because the residual that should have
+    # exposed the bad term was absorbed as evidence instead. The learning loop
+    # eats these, so a mis-attributed lesson moves the wrong weight in the
+    # calibrator. This module's own rule already says a confident explanation
+    # of a trade nobody measured is worse than admitting it is unexplained.
+    #
+    # Clipping is REPORTED, never silent: a term that had to be overruled is a
+    # term the model got wrong, and the reader is told which and by how much.
+    # Silently clipping would only swap one confident wrong number for another.
+    floor = (None if entry_price is None or not math.isfinite(entry_price)
+             else -abs(entry_price) * mult)
+    clipped: list[tuple[str, float]] = []
+
+    def bounded(name: str, x: float | None) -> float | None:
+        if x is None or floor is None or x >= floor:
+            return x
+        clipped.append((name, x))
+        return floor
+
+    d_pnl = bounded("move", None if delta_at_entry is None or spot_out is None
+                    else delta_at_entry * (spot_out - spot_in) * mult)
+    t_pnl = bounded("decay", None if theta_at_entry is None
+                    else -abs(theta_at_entry) * holding_days * mult)
+    v_pnl = bounded("volatility",
+                    None if (vega_at_entry is None or iv_in is None
+                             or iv_out is None)
+                    else vega_at_entry * (iv_out - iv_in) * 100.0 * mult)
 
     known = [x for x in (d_pnl, t_pnl, v_pnl) if x is not None]
     fric = friction
@@ -126,6 +161,16 @@ def attribute(
                           holding_days=holding_days, entry_price=entry_price,
                           quantity=quantity, unexplained=unexplained,
                           missing=missing)
+    if clipped:
+        # Named, with the figure the bound refused, so a reader can tell a term
+        # the market produced from one the arithmetic did. `cause` is left
+        # alone deliberately: the bound corrects the magnitude, and which term
+        # dominates is still the model's answer to give.
+        overruled = ", ".join(
+            f"the {name} term at ${raw:,.0f}" for name, raw in clipped)
+        lesson = (f"{lesson} First order put {overruled} on a "
+                  f"${abs(entry_price) * mult:,.0f} position -- more than the "
+                  f"contract can lose -- so it is reported at that bound.")
     return Attribution(net=net, delta_pnl=d_pnl, theta_pnl=t_pnl, vega_pnl=v_pnl,
                        friction=fric, unexplained=unexplained,
                        primary_cause=cause, lesson=lesson)
@@ -201,6 +246,25 @@ def _read(*, net, d, t, v, f, holding_days, entry_price, quantity,
             f"volatility collapsed: ${abs(v):,.0f} lost to falling implied "
             f"volatility against ${abs(d):,.0f} on direction. Being right after "
             f"an event is not enough when the premium deflates with it."
+        )
+    if abs(d) < abs(t or 0.0):
+        # Decay, not direction. This branch existed only as a fall-through to
+        # "direction", so a position the underlying never moved against -- the
+        # clock simply ate it -- was filed as a directional error and taught
+        # the calibrator to distrust a view that was never tested.
+        #
+        # Reproduced: spot unchanged, delta term $0, decay the whole position.
+        # The old verdict read "wrong on direction: $0 lost on the move
+        # itself", which is a sentence about a move that did not happen. Those
+        # two mistakes want opposite repairs -- a wrong view means change the
+        # setup, and a right view eaten by the clock means shorten the hold or
+        # buy more time -- so conflating them is the most expensive thing this
+        # module can do.
+        return "decay", (
+            f"the clock, not the view: ${abs(t or 0.0):,.0f} of decay against "
+            f"${abs(d):,.0f} on the move, over {holding_days:.2f} days on a "
+            f"${stake:,.0f} position. Shorten the hold or buy more time; the "
+            f"direction was never the thing that lost.{unpriced}"
         )
     return "direction", (
         f"wrong on direction: ${abs(d):,.0f} lost on the move itself, on a "
