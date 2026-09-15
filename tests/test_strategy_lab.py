@@ -255,7 +255,17 @@ def test_the_trial_count_reaches_the_readiness_gate(lab):
     assert any("configurations" in note for note in widened.notes)
 
 
-def _trade(book_id, *, net, opened, occ="TSLA260911C00360000"):
+def _trade(book_id, *, net, opened, occ="TSLA260911C00360000",
+           capability_level="L4"):
+    """One closed round trip, taken while the system was healthy.
+
+    ``capability_level`` is stated rather than left to the default, and the
+    default here is not the dataclass's. A `LabTrade` that says nothing about
+    the ladder is read as "not known to have been healthy" and counts toward no
+    verdict -- see `LabBook.taken_while_healthy` -- so a fixture that omitted it
+    would grade zero trades and every assertion about a win rate below would be
+    an assertion about an empty sample.
+    """
     entry = 3.00
     return LabTrade(
         book_id=book_id, occ_symbol=occ, opened=opened,
@@ -264,7 +274,7 @@ def _trade(book_id, *, net, opened, occ="TSLA260911C00360000"):
         entry_price=entry, exit_price=entry + net / 100.0, quantity=1,
         fees=0.0, friction=10.0, held_hours=1.0, exit_reason="target", dte=3,
         delta=0.45, carried_by="chart", confidence=0.6, unusual=True,
-        repriced_theo=None)
+        repriced_theo=None, capability_level=capability_level)
 
 
 # ------------------------------------------------------- the shared exit
@@ -1538,6 +1548,15 @@ def test_the_lab_never_loosens_execution():
     The dividing line is the simulator's: entry gates are the lab's to set, and
     anything that models a fill or charges for one is not. Read off the profile
     rather than trusted.
+
+    This reads the **profile** in isolation, which is half the door.
+    `BookSpec.config` writes capital, the per-contract cap and the daily budget
+    into the base dict *before* the profile is overlaid, so a key set there is
+    invisible here however carefully this set is maintained. The other half is
+    `test_lab_integrity.test_the_lab_never_loosens_execution_through_the_book_either`,
+    which reads what the risk engine is actually handed. Both, because they fail
+    for different reasons: a profile that grew a fee key, and a book that grew
+    an economics field.
     """
     from tbot.research.lab_gates import EXPLORE, LIVE, NEVER_LOOSENED, PROFILES
 
@@ -1627,7 +1646,8 @@ def test_a_looser_bar_is_carried_into_the_verdict(lab):
                  closed_at=NOW, entry_price=6.0, exit_price=9.0, quantity=1,
                  fees=0.1, friction=5.0, held_hours=1.0, exit_reason="target",
                  dte=10, delta=0.45, carried_by="news", confidence=0.6,
-                 unusual=False, act_threshold=0.30, gates="explore")
+                 unusual=False, act_threshold=0.30, gates="explore",
+                 capability_level="L4")
         for i in range(60)
     ]
     r = book.readiness(n_trials=12)
@@ -2652,17 +2672,28 @@ def test_a_book_the_desk_could_not_fund_cannot_be_ready():
     contracts that R2 and `max_cost_per_contract` both refuse on the desk. The
     leaderboard gave no sign: the per-contract cap is in the book's spec, not
     in its verdict.
+
+    The gradeable book states its capital as well as its cap, and that is the
+    correction this test gained. The per-contract ceiling is one of four figures
+    a book hands the risk engine, and `_live_spec` leaves the other three at
+    `BOOK_CAPITAL`'s $5,000 -- which is ten times the float, scales the drawdown
+    limit with it, and is now named in the verdict rather than assumed harmless.
+    A book that is the desk's own in every one of the four is the only kind that
+    can reach READY, which is the point.
     """
     from tbot.research.lab import LabBook
 
-    fundable = LabBook.build(_live_spec(max_cost_per_contract=250.0))
+    live = load_config()
+    fundable = LabBook.build(_live_spec(max_cost_per_contract=250.0,
+                                        capital=live["capital"]))
     fundable.trades = _winning_trades("X_test")
-    assert fundable.readiness(n_trials=1, desk_ceiling=250.0).ready, \
-        "a book inside the desk's own ceiling must still be gradeable"
+    assert fundable.readiness(n_trials=1, live_config=live).ready, \
+        "a book on the desk's own economics must still be gradeable"
 
-    too_rich = LabBook.build(_live_spec(max_cost_per_contract=700.0))
+    too_rich = LabBook.build(_live_spec(max_cost_per_contract=700.0,
+                                        capital=live["capital"]))
     too_rich.trades = _winning_trades("X_test")
-    r = too_rich.readiness(n_trials=1, desk_ceiling=250.0)
+    r = too_rich.readiness(n_trials=1, live_config=live)
     assert not r.ready, "a $700-a-contract book reached READY on a $250 desk"
     assert any("$250" in f and "fund" in f for f in r.failures), r.failures
 

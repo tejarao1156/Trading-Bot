@@ -28,7 +28,19 @@ number of books. Worse, books reading separately-computed views are not running
 the same experiment. `MarketView` is built once and shared frozen.
 
 *One exit engine.* `should_exit` is shared and each book supplies its own
-`ExitRules`. A book with its own exit code would be testing its exit code.
+`ExitRules`. A book with its own exit code would be testing its exit code. It is
+shared down to its arguments: the lab passes `sellable_mark` exactly as
+`engine.py` does, because for a while it did not, and `should_exit` then took
+its documented fallback and stopped every lab book on the **mid** while the desk
+stopped on the bid -- half a spread later, on the one comparison the funding
+decision rests on. `test_the_lab_and_the_desk_close_on_the_same_predicate` reads
+both call sites rather than trusting this paragraph.
+
+*One ladder.* `run_cycle` takes the capability level and refuses **entries**
+below L3, exactly as the desk does, while exits run at every level for the
+reason exits always do. The level is written on each entry and carried on
+`LabTrade`, so a fortnight collected while a critical feed was dead can be
+subtracted from a verdict instead of being read as a market.
 
 *Append-only rows.* See `lab_journal`; rewriting a whole JSON file each cycle is
 quadratic in a run measured in thousands of rows.
@@ -113,6 +125,7 @@ from tbot.compute.gex import GammaRegime
 from tbot.compute.marketview import MarketView
 from tbot.compute.repricer import reprice
 from tbot.market_calendar import ET
+from tbot.ops.health import Level
 from tbot.research.lab_gates import EXPLORE, LIVE, SCHEDULED, LabGates, gates_for
 from tbot.research.lab_heartbeat import (
     BUCKET_SECONDS,
@@ -142,6 +155,7 @@ from tbot.research.trials import TrialRegistry
 from tbot.risk.exits import (
     ExitRules,
     exit_limit,
+    sellable_mark,
     should_exit,
     too_late_to_open,
     trading_hours_between,
@@ -215,6 +229,16 @@ clean record passes that condition at 28% while describing a path that would
 have wiped the real account out nearly three times. `executable_by_the_desk`
 refuses that book for its contract size; nothing here claims its drawdown path
 was survivable on $500.
+
+**And the verdict now says all of that out loud.** Keeping the books funded was
+the right call and leaving the consequence in this docstring was not: the figure
+that matters is handed to the risk engine by `BookSpec.config`, and
+`lab_gates.NEVER_LOOSENED` names ``capital`` untouchable while watching only the
+gate profile, which never touches it. `LabBook.readiness` reads
+``spec.config(live_config)`` -- the dict `evaluate` is actually given -- and
+names every figure of the four that is above the desk's own, with the ratio and
+with the $1,500 drawdown limit spelled out. A book may be richer than the desk.
+It may not be richer than the desk *silently*.
 """
 
 
@@ -272,17 +296,64 @@ def desk_ceiling(config: dict) -> float:
                float(config["capital"]) * float(config["max_position_fraction"]))
 
 
-def _budget_for(cap: float) -> float:
+def _capability(level: object) -> str:
+    """The ladder level as this module records it: ``"L4"``..``"L0"``, or ``""``.
+
+    The enum, its value and its name are all accepted, because which of the
+    three the application has in hand at the call site is not this module's
+    business and a lab that only understood one of them would silently record
+    ``""`` for the other two -- an unknown level, which is excluded from every
+    verdict. Anything unrecognised is ``""`` on purpose: unknown is not the
+    favourable value, and the *shape* of a caller's argument must never be able
+    to turn a degraded session into a healthy record.
+    """
+    raw = getattr(level, "value", level)
+    text = str(raw or "").strip().upper()
+    for name in ("L4", "L3", "L2", "L1", "L0"):
+        if text == name or text.startswith(f"{name}_"):
+            return name
+    return ""
+
+
+def _may_open(level: str) -> bool:
+    """Whether a book may take a NEW position at this level.
+
+    Read off `health.Level` rather than restated, so the lab cannot drift from
+    the ladder the desk obeys -- the two disagreeing about what L2 permits is
+    exactly the parallel predicate this repository has paid for elsewhere.
+
+    An unrecognised or absent level returns ``True``, which is the behaviour
+    that stood before this gate existed: refusing every entry because the caller
+    said nothing would replace a silent wrong answer with a silent stoppage, and
+    the trade is stamped ``""`` and excluded from the verdict either way.
+    """
+    try:
+        return Level(level).may_open
+    except ValueError:
+        return True
+
+
+def _budget_for(cap: float, concurrent: int = 3) -> float:
     """The daily deployment budget R16 reads, derived rather than typed.
 
     R16 rejects an order that would take the deployed total past this, so a
     budget below the per-contract cap means no trade at the cap can ever be
     placed — the inconsistency `config.py` already carries a warning about,
-    where the bot looks disciplined and is actually blocked. Three contracts at
-    the cap matches `max_concurrent_positions`, and stays inside R15's 60% of
-    $5,000 for every book here.
+    where the bot looks disciplined and is actually blocked. One contract at the
+    cap per concurrent slot, which is the arithmetic the sentence "three
+    contracts at the cap matches `max_concurrent_positions`" always intended and
+    did not implement: it was a literal 3.0, so a book on the LIVE profile --
+    whose concurrency is the desk's **1** -- was handed three times the budget
+    its own slots could ever deploy.
+
+    That mattered in exactly one place and it is the place that decides money. A
+    book whose economics are the desk's own is the only kind that can reach
+    READY, and until this it could not: its budget was $750 against the live
+    $450 and the verdict refused it for an over-funding that was an artefact of
+    this function rather than a property of the book. At three slots the value
+    is unchanged, which is every book on today's roster.
     """
-    return 3.0 * cap
+    return float(max(1, concurrent)) * cap
 
 
 @dataclass(frozen=True, slots=True)
@@ -528,7 +599,9 @@ class BookSpec:
                 **base,
                 "capital": self.capital,
                 "max_cost_per_contract": self.max_cost_per_contract,
-                "daily_trading_budget": _budget_for(self.max_cost_per_contract),
+                "daily_trading_budget": _budget_for(
+                    self.max_cost_per_contract,
+                    self.gate_profile.max_concurrent_positions),
             },
             target_fraction=self.target_fraction,
         )
@@ -1431,6 +1504,29 @@ class LabTrade:
     write one.
     """
 
+    capability_level: str = ""
+    """The ladder level the system was at when this entry was taken.
+
+    ``"L4"``, ``"L3"``, ``"L2"``, ``"L1"``, ``"L0"``, or ``""`` for a row
+    written before the field existed or by a caller that did not state one.
+
+    "Periods when the system was degraded are excluded. An outage is not a
+    market condition." The live loop has honoured that since `Reflection` gained
+    ``impaired = capability_level not in ("L4", "L3")``; the side desk that
+    produces 100% of the go-live evidence had no equivalent, and a grep for
+    ladder|Level|capability|degrad over the whole of lab.py returned zero hits.
+    So at L2_DEFENSIVE -- the kill switch engaged, or a critical source dead --
+    the desk refused every entry and recorded the refusal as an outage while the
+    24 books kept opening against whatever marks were left, and each round trip
+    landed in `book.trades` indistinguishable from a healthy one. Once it is in
+    the journal, `replay()` restores it forever, and without this field there is
+    nothing to exclude it by.
+
+    ``""`` is read as "not known to be healthy" and excluded from the graded
+    sample, never as L4: unknown is not the favourable value, which is the same
+    reading `act_threshold`'s 0.0 gets two fields above.
+    """
+
     scheduled_at: str = ""
     """The clock time this book was declared to fire at, ``""`` for a rule book.
 
@@ -1488,7 +1584,21 @@ class LabTrade:
             "theo": self.repriced_theo,
             "act_threshold": self.act_threshold, "gates": self.gates,
             "trigger": self.trigger, "scheduled_at": self.scheduled_at,
+            "capability_level": self.capability_level,
         }
+
+    @property
+    def usable_for_learning(self) -> bool:
+        """Whether this round trip may enter a readiness verdict.
+
+        The same predicate the live loop applies to a `Reflection`, written out
+        here rather than imported so the lab does not take a dependency on the
+        learning package for one comparison -- and named identically so a reader
+        who knows one knows the other. L4 and L3 are the levels at which the
+        desk itself may open a position; everything below is an outage, and an
+        outage is not a market condition.
+        """
+        return self.capability_level in ("L4", "L3")
 
 
 @dataclass
@@ -1551,18 +1661,61 @@ class LabBook:
         return [t for t in self.trades
                 if t.act_threshold >= LIVE.act_threshold > 0.0]
 
-    def readiness(self, *, n_trials: int,
-                  desk_ceiling: float | None = None) -> Readiness:
-        """The same gate every book is graded by, plus the bar it ran on.
+    def taken_while_healthy(self) -> list[LabTrade]:
+        """The trades a readiness verdict may be computed from.
 
-        ``desk_ceiling`` is the most the live desk could pay for one contract
-        -- see :func:`desk_ceiling`, which derives it from the config the
-        engine is deciding with. A book whose own per-contract cap is above it
-        **cannot be READY**, for the same reason an exploring book cannot: the
-        gate's question is "has this earned real money", and a record collected
-        on contracts the float cannot buy is not an answer to it. `None` means
-        the question was not asked, which is only ever the case in a test that
-        is measuring something else; `leaderboard` always asks it.
+        "Periods when the system was degraded are excluded. An outage is not a
+        market condition." A round trip opened at L2 or L1 measures a broken
+        feed, and one whose level was never recorded cannot be shown to measure
+        anything else -- unknown is not the favourable value, which is the same
+        reading :meth:`cleared_live_bar` gives an unrecorded bar.
+
+        Excluded from the sample rather than failing the book, which is how the
+        live loop treats an impaired `Reflection`: an outage removes
+        observations, it does not condemn a strategy. The count is reported in
+        the verdict's notes, because a book showing "0 trades against a floor of
+        30" beside a leaderboard row of 40 is exactly the mysterious number this
+        project keeps paying for.
+        """
+        return [t for t in self.trades if t.usable_for_learning]
+
+    def readiness(self, *, n_trials: int,
+                  live_config: dict | None = None) -> Readiness:
+        """The same gate every book is graded by, plus everything about the book
+        that the trades alone cannot show.
+
+        ``live_config`` is the config the live engine is actually deciding with.
+        Everything below is measured against it, because the gate's question is
+        not "did this book make money" but "has this earned **real** money", and
+        real money here is a $500 float. It replaced a bare ``desk_ceiling``
+        float, which asked one of the four questions and defaulted to asking
+        none: ``None`` used to mean "not asked" and passed, so a book cloned
+        onto the live profile with forty winning trades on its own $700
+        contracts returned ``ready=True, failures=[]`` and a summary line
+        reading "READY on 40 trades across 40 days: 80.0% against a 30.0%
+        breakeven". ``None`` is now a failure of its own. An account size is a
+        number that goes stale silently, and not being told one is not a licence
+        to assume it is fine.
+
+        Four things are compared, and they are read off ``spec.config(live)`` --
+        the dict the risk engine is actually handed -- rather than off the spec,
+        because that is the door the guard was not watching.
+        `lab_gates.NEVER_LOOSENED` names ``capital`` untouchable and a test reads
+        the set, but `BookSpec.config` writes capital, the per-contract cap and
+        the daily budget into the **base** dict before the profile is overlaid,
+        so the profile moves none of them and the guard saw nothing. Executed
+        against the live config: every one of the 24 books hands the engine
+        capital $5,000 against $500, a cap of $400-$1,000 against $250, three
+        concurrent positions against one, and a budget of $1,200-$3,000 against
+        $450.
+
+        Funding a book above the float is deliberate -- see `BOOK_CAPITAL`,
+        where R2 binding on the expensive books would turn the tenor axis into a
+        measurement of R2 -- and it is still disqualifying. A book may be richer
+        than the desk; it may not be richer than the desk *silently*, and the
+        same figures decide the drawdown limit: 30% of a book's own $5,000 is
+        $1,500, three times the entire live float, so a path that would have
+        wiped the account out nearly three times passes that condition at 28%.
 
         A book on an explore profile **cannot be READY**, and that is the point.
         The gate's question is "has this earned real money", and a record
@@ -1576,7 +1729,34 @@ class LabBook:
         see how far the strict sub-sample is from the thirty-trade floor rather
         than having to take the refusal as a dead end.
         """
+        graded = self.taken_while_healthy()
+        excluded = len(self.trades) - len(graded)
+        notes: list[str] = []
+        if excluded:
+            notes.append(
+                f"{excluded} of this book's {len(self.trades)} round trips are "
+                f"excluded from the verdict: they were opened while the system "
+                f"was degraded -- the capability ladder below L3 -- or at a "
+                f"level that was never recorded. An outage is not a market "
+                f"condition, and a level that cannot be shown to have been "
+                f"healthy is not assumed to have been")
+
         extra: list[str] = []
+        # The trades' own trigger, not only today's roster. `LabTrade.trigger`
+        # exists because "reading today's spec would relabel yesterday's record
+        # the moment a book gained or lost a schedule", and this gate was the
+        # last reader still doing exactly that: a book whose schedule is removed
+        # in a roster edit keeps every clock-triggered round trip it ever took
+        # and was graded as though a rule had chosen each one. The same hole
+        # admits a *mixed* record, which is what the live gate has today -- four
+        # resolved rows, all of them carried by the opening drive, pooled with
+        # anything a rule selects and reported as one win rate.
+        #
+        # Counted over the whole record rather than over the graded subset: a
+        # clock chose those entries whether or not the cycle that took them was
+        # healthy, and a book whose clock trades were all excluded for an outage
+        # would otherwise lose the larger caveat along with them.
+        clock = [t for t in self.trades if t.trigger == "clock"]
         if self.spec.schedule is not None:
             # First, because `summary()` quotes `failures[0]` and this is the
             # one qualification that changes what the whole record means. A
@@ -1590,6 +1770,14 @@ class LabBook:
                 f"record measures the time of day and the exit rules, never a "
                 f"rule that predicted a direction, and it can never be a reason "
                 f"to let the live desk act")
+        elif clock:
+            extra.append(
+                f"{len(clock)} of this book's {len(self.trades)} round trips "
+                f"are CLOCK-TRIGGERED -- entered at a fixed minute, on a side "
+                f"declared before the session, with no market state selecting "
+                f"any of them -- and this book's spec no longer says so. A "
+                f"clock and a rule are never pooled: a schedule read as a "
+                f"prediction is a win rate about the time of day")
         if self.spec.is_exploring:
             strict = len(self.cleared_live_bar())
             extra.append(
@@ -1598,24 +1786,79 @@ class LabBook:
                 f"'{self.spec.gates}' gate profile, so its record is not a "
                 f"record of what the desk would have done. {strict} of "
                 f"{len(self.trades)} of its trades also cleared the live bar")
-        if (desk_ceiling is not None
-                and self.spec.max_cost_per_contract > desk_ceiling):
-            # Last in the list on purpose. `summary()` quotes ``failures[0]``,
-            # and the two qualifications above change what the record *means*
-            # -- a clock chose the entries, or a looser bar admitted them.
-            # This one does not: the record means what it says, and the desk
-            # simply cannot execute it. Putting it first would displace the
-            # larger caveat from the only line most people read.
+        # Last in the list on purpose. `summary()` quotes ``failures[0]``, and
+        # the qualifications above change what the record *means* -- a clock
+        # chose the entries, or a looser bar admitted them. These do not: the
+        # record means what it says, and the desk simply cannot execute it.
+        # Putting them first would displace the larger caveat from the only line
+        # most people read.
+        if live_config is None:
             extra.append(
+                "the desk this book is graded for was not supplied, so it is "
+                "not known whether the float could fund a single one of these "
+                "trades. A verdict that does not say which account it is about "
+                "is not a verdict about an account")
+        else:
+            extra.extend(self._economics_failures(live_config))
+        return assess_readiness(graded, n_trials=n_trials,
+                                starting_capital=self.spec.capital,
+                                extra_failures=extra, extra_notes=notes)
+
+    def _economics_failures(self, live_config: dict) -> list[str]:
+        """Every figure this book hands the risk engine that the desk's is under.
+
+        Read off ``spec.config(live_config)`` rather than off the spec, because
+        that dict is what `evaluate` actually reads and it is the door the guard
+        was not watching -- `BookSpec.config` writes three of these four keys
+        into the base dict *before* the gate profile is overlaid, so
+        `lab_gates.NEVER_LOOSENED` and the test that reads it never saw them.
+
+        The ratio travels with each one. "capital $5,000 against $500" is a
+        fact; "10.0x" is the size of the thing the reader is being asked to
+        discount, and a book at 1.1x and a book at 10x should not read the same.
+        """
+        try:
+            cfg = self.spec.config(live_config)
+        except Exception:                   # a verdict never raises
+            log.exception("could not build %s's config to compare against the "
+                          "desk's", self.spec.book_id)
+            return ["this book's own economics could not be compared against "
+                    "the desk's, so they are treated as unfundable"]
+        ceiling = desk_ceiling(live_config)
+        out: list[str] = []
+        if self.spec.max_cost_per_contract > ceiling:
+            out.append(
                 f"the desk could not fund this book: it trades up to "
                 f"${self.spec.max_cost_per_contract:,.0f} a contract against a "
-                f"live ceiling of ${desk_ceiling:,.0f}, which is the lower of "
+                f"live ceiling of ${ceiling:,.0f}, which is the lower of "
                 f"`max_cost_per_contract` and R2's share of the float. A "
                 f"validated strategy the account cannot execute is not a "
                 f"validated strategy")
-        return assess_readiness(self.trades, n_trials=n_trials,
-                                starting_capital=self.spec.capital,
-                                extra_failures=extra)
+        # `capital` first in this list, because it is the one the file declares
+        # untouchable and the one whose ratio also silently scales the drawdown
+        # limit the verdict is measured against.
+        over = []
+        for key in ("capital", "max_cost_per_contract",
+                    "max_concurrent_positions", "daily_trading_budget"):
+            try:
+                mine, desk = float(cfg[key]), float(live_config[key])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if mine > desk:
+                ratio = f"{mine / desk:.1f}x" if desk else "against nothing"
+                over.append(f"{key} {mine:,.0f} against the desk's "
+                            f"{desk:,.0f} ({ratio})")
+        if over:
+            out.append(
+                "this book hands the risk engine economics the live desk does "
+                "not have: " + "; ".join(over) + ". The drawdown limit moves "
+                "with the first of those -- 30% of this book's own "
+                f"${float(cfg.get('capital', self.spec.capital)):,.0f} is "
+                f"${0.30 * float(cfg.get('capital', self.spec.capital)):,.0f}, "
+                f"against a ${float(live_config['capital']):,.0f} float -- so "
+                f"nothing here claims this path was survivable on the real "
+                f"account")
+        return out
 
 
 @dataclass(frozen=True, slots=True)
@@ -1855,7 +2098,8 @@ class StrategyLab:
         return applied
 
     # ------------------------------------------------------------------ cycle
-    def run_cycle(self, view: MarketView, *, now: dt.datetime | None = None) -> dict:
+    def run_cycle(self, view: MarketView, *, now: dt.datetime | None = None,
+                  capability_level: str | None = None) -> dict:
         """One tick of every book against one view.
 
         Exits run before entries in every book, and they run whatever the
@@ -1864,6 +2108,23 @@ class StrategyLab:
         position because the day's limit was reached is how a small loss becomes
         the whole position.
 
+        ``capability_level`` is the ladder's declared level for this cycle --
+        ``"L4"`` through ``"L0"``. Below L3 no book may **open**; every book
+        still closes, which is the same asymmetry the paragraph above describes
+        and the same one `health.may_close` encodes. It is written onto every
+        entry taken, so a round trip carries the state of the system that took
+        it into the readiness gate, and a degraded fortnight can be subtracted
+        from a verdict instead of being read as a market.
+
+        ``None`` means the caller did not state a level, and that is **not**
+        read as healthy: entries proceed exactly as they did before this
+        argument existed -- there was no gate at all until now, so refusing here
+        would be a new refusal on a fact nobody supplied -- but the trade is
+        stamped ``""`` and the readiness gate then declines to count it. The
+        cost of an unwired caller is therefore a lab that collects no gradeable
+        evidence, which is loud, rather than a lab that grades an outage, which
+        is silent.
+
         Never raises. A failing book is recorded and the others continue, for
         the same reason a failing stage never stops the trading cycle.
         """
@@ -1871,6 +2132,7 @@ class StrategyLab:
         self.cycles += 1
         marks = {sym: q.mid for sym, q in view.quotes.items() if q.mid is not None}
         report: dict = {"at": at, "books": {}}
+        level = _capability(capability_level)
         for book in self.books:
             # Made before the try, so a book that raises still has a beat to
             # record. A failing book that vanished from the heartbeat would be
@@ -1878,7 +2140,8 @@ class StrategyLab:
             beat = BookBeat(book_id=book.spec.book_id, bar=book.spec.bar)
             try:
                 closed = self._run_exits(book, view, marks, at)
-                opened = self._run_entries(book, view, marks, at, beat=beat)
+                opened = self._run_entries(book, view, marks, at, beat=beat,
+                                           capability_level=level)
                 beat.opened, beat.closed = len(opened), len(closed)
                 if opened:
                     beat.record("traded", f"opened {len(opened)}")
@@ -1940,8 +2203,27 @@ class StrategyLab:
             quote = view.quote(pos.occ_symbol)
             meta = book.open_meta.get(pos.occ_symbol, {})
             expiry = _expiry_of(quote, pos.occ_symbol)
+            mark = marks.get(pos.occ_symbol)
             decision = should_exit(
-                now=at, entry_price=pos.avg_cost, mark=marks.get(pos.occ_symbol),
+                now=at, entry_price=pos.avg_cost, mark=mark,
+                # The same predicate the desk closes on, identically to
+                # `engine.py`. The lab passed `exit_limit`'s half of
+                # `sellable_mark` and dropped the trigger half, so `should_exit`
+                # took its documented fallback and measured every lab stop on
+                # the **mid** while the live desk measures it on the bid -- a
+                # stop that fires later by exactly half a spread, a median 0.88%
+                # of entry and p90 1.39%. The dollar effect is tiny (231 of
+                # 139,000 replayed decisions moved, $0.02 a position), which is
+                # precisely why nobody would ever have found it as a
+                # discrepancy: what it cost is that a lab book's win rate and
+                # the desk's were not measured under the same stop rule, on the
+                # one comparison the funding decision rests on.
+                #
+                # `sellable_mark`'s own docstring names this file as the reason
+                # it lives beside `should_exit` rather than inside the engine,
+                # and `test_the_lab_and_the_desk_close_on_the_same_predicate`
+                # now reads both call sites rather than trusting that sentence.
+                sellable=sellable_mark(mark, quote),
                 opened_at=pos.opened_at or at, expiry=expiry,
                 theta=quote.theta if quote else None, rules=rules)
             if not decision.should_close:
@@ -1995,6 +2277,14 @@ class StrategyLab:
                 # book gained or lost a schedule.
                 trigger=str(meta.get("trigger", "signal")),
                 scheduled_at=str(meta.get("scheduled_at", "")),
+                # From the open row, like the bar and the trigger: the level
+                # that matters is the one the *belief* was formed at, not the
+                # one the exit happened to run under. A position opened at L4
+                # and closed at L1 is a healthy observation whose exit was
+                # awkward; reading the closing cycle's level would throw it away
+                # and, worse, would keep an entry taken during an outage that
+                # happened to close after the recovery.
+                capability_level=_capability(meta.get("capability_level", "")),
             )
             book.trades.append(trade)
             book.open_meta.pop(pos.occ_symbol, None)
@@ -2004,7 +2294,8 @@ class StrategyLab:
 
     def _run_entries(self, book: LabBook, view: MarketView,
                      marks: dict[str, float], at: dt.datetime,
-                     *, beat: BookBeat | None = None) -> list[str]:
+                     *, beat: BookBeat | None = None,
+                     capability_level: str = "") -> list[str]:
         """Score, gate and fill this book's candidates.
 
         The hard constraints run first, in `MarketView.affordable`, and the
@@ -2022,6 +2313,30 @@ class StrategyLab:
         """
         beat = beat if beat is not None else BookBeat(book_id=book.spec.book_id,
                                                       bar=book.spec.bar)
+        if not _may_open(capability_level):
+            # The ladder, before anything else, because at L2 and L1 the
+            # question is not which contract but whether this system is in a
+            # state to form a belief at all.
+            #
+            # `_run_lab` is gated on `may_close`, which health.py grants to L4,
+            # L3, L2_DEFENSIVE and L1_FROZEN. That is right for exits -- closing
+            # is how risk is reduced -- but `run_cycle` runs entries too, and
+            # they had no ladder gate of any kind. So on the cycle the kill
+            # switch fires, and on the cycle an open position cannot be priced,
+            # the desk refused every entry and recorded the refusal as an outage
+            # while all 24 books opened against whatever marks were left. On
+            # 2026-09-09 `yahoo_chain` read dead on 21 consecutive cycles; one
+            # step worse is L2, and thirty round trips taken in one degraded
+            # fortnight is a readiness verdict about a broken feed.
+            #
+            # Recorded as `refused` because that is the outcome taxonomy
+            # `lab_heartbeat` publishes and a book that simply went quiet here
+            # would be indistinguishable from one with no candidates. Exits have
+            # already run this cycle and are untouched.
+            beat.record("refused",
+                        f"the capability ladder is at {capability_level}: the "
+                        f"desk may manage and exit only, so no book may open")
+            return []
         if not view.rows:
             beat.record("no_chain", "the view carried no contract rows at all")
             return []
@@ -2374,6 +2689,14 @@ class StrategyLab:
                 "trigger": book.spec.trigger,
                 "scheduled_at": (book.spec.schedule.clock()
                                  if book.spec.schedule else ""),
+                # The state of the system that took this entry, written on the
+                # entry. An outage is not a market condition, and the only place
+                # that fact can be recovered from afterwards is the row: the
+                # ladder's level is a property of the cycle, and by the time the
+                # trade is graded the cycle is long gone. `""` when the caller
+                # did not state one, which the gate reads as "not known to be
+                # healthy" rather than as L4.
+                "capability_level": capability_level,
             }
             book.open_meta[sig.row.occ_symbol] = row
             self.journal.append(row)
@@ -2489,7 +2812,10 @@ class StrategyLab:
         # The desk's own per-contract ceiling, read from the config this lab is
         # running against. Asked here because this is the only place that holds
         # the live config: a book knows its own economics and cannot know
-        # whether the float could fund them.
+        # whether the float could fund them. `readiness` is handed the whole
+        # config rather than this one number, because the cap is one of four
+        # figures a book can exceed and passing only the cap is what let the
+        # other three through unnamed.
         ceiling = desk_ceiling(self.config)
         evaluations: list[Evaluation] = []
         standings: dict[str, BookStanding] = {}
@@ -2501,7 +2827,7 @@ class StrategyLab:
                                           verdict=verdict, reasons=reasons))
             standings[book.spec.book_id] = BookStanding(
                 spec=book.spec, metrics=metrics,
-                readiness=book.readiness(n_trials=n, desk_ceiling=ceiling),
+                readiness=book.readiness(n_trials=n, live_config=self.config),
                 verdict=verdict,
                 verdict_reasons=reasons, equity=book.equity(marks),
                 open_positions=len(book.portfolio.open_positions),
@@ -2746,4 +3072,12 @@ def _trade_from_row(row: dict) -> LabTrade:
         # directly above.
         trigger=str(row.get("trigger", "signal")),
         scheduled_at=str(row.get("scheduled_at", "")),
+        # Absent means the row predates the field, and every such row was
+        # written with no ladder gate in front of it -- so silence here is
+        # "not known to be healthy" and the trade counts toward nothing. That
+        # is the same reading `act_threshold` gets and the opposite of
+        # `trigger`, and the difference is which way the unknown is safe: an
+        # unrecorded bar and an unrecorded level are both refusals, while an
+        # unrecorded trigger could only have come from a rule.
+        capability_level=_capability(row.get("capability_level", "")),
     )
