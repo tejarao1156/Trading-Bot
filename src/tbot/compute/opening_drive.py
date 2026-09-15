@@ -118,6 +118,7 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from tbot.compute.volatility import Richness, VolReading
 from tbot.data.bars import BarSeries
 from tbot.data.chain import ChainSnapshot, OptionQuote
 from tbot.market_calendar import ET, Session, session_for
@@ -534,8 +535,26 @@ def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
     )
 
 
+def _is_rich(vols: dict[dt.date, VolReading] | None, expiry: dt.date) -> bool:
+    """Does the surface say this expiry is priced above how the stock moves?
+
+    ``False`` for an expiry with no reading, and that is the same answer
+    :attr:`VolReading.buyer_factor` gives: ``UNKNOWN`` returns the neutral 1.0
+    "because an absent reading is not evidence against the trade". Refusing on
+    an absent reading would stop this strategy on every session the surface is
+    thin -- which is a property of the book, not a measurement of the option --
+    and the whole point of a clock-fired path is that it fires on a clock.
+    """
+    reading = vols.get(expiry) if vols else None
+    if reading is None:
+        return False
+    return getattr(reading, "richness", None) is Richness.RICH
+
+
 def select_contract(snapshot: ChainSnapshot, reading: DriveReading, *,
-                    asof: dt.date, config: dict) -> OptionQuote | None:
+                    asof: dt.date, config: dict,
+                    vols: dict[dt.date, VolReading] | None = None,
+                    ) -> OptionQuote | None:
     """The one contract the lab may buy on this drive, or ``None``.
 
     Every hard constraint is applied **before** anything is compared: expiry
@@ -557,6 +576,35 @@ def select_contract(snapshot: ChainSnapshot, reading: DriveReading, *,
     the thinnest, and "propose nothing" is how a subsystem ends up built, tested
     and never called.
 
+    ``vols`` is the term structure the view has already computed, and it is a
+    hard constraint here like every other one: an expiry the surface calls RICH
+    is skipped and the walk falls through to the next. Nothing between this
+    function and the venue read implied volatility before it -- the desk path
+    re-weights every scored candidate through :func:`apply_volatility` and this
+    path never called it, R10 is inert because ``RuleContext`` is built without
+    ``front_iv`` or ``baseline_iv``, and "TSLA lists an expiry every session",
+    so a nearest-first walk bought the front of the curve every morning with no
+    check on what it was paying.
+
+    Re-measured here rather than argued, by replaying this repository's own
+    2026-09-03 capture through this function with the shipped configuration
+    (lab budget $125, delta band 0.08-0.65, ``MIN_DTE`` 1): it selects
+    ``TSLA260904C00395000`` at an ask of **$1.19** -- one day to expiry, delta
+    0.128, implied **82.8%**, which is **9.9 points above even its own expiry's
+    72.9% at-the-money median** (strikes within 5% of the $372.81 spot), with
+    theta at **95.8% of its $1.165 mid per day**. The exit ladder closes this
+    position after about two trading hours, so nearly all of that premium is
+    bought and never used. :mod:`tbot.compute.volatility`'s own measured table,
+    taken one session later against 21-day realised of 43.1%, is the same shape:
+    the zero-day expiry at **+19.4** points while every expiry from five days
+    out was priced **3.4 to 8.8 points below** realised.
+
+    A skip rather than a penalty, because there is no score here to penalise:
+    this path's confidence is a policy constant, and multiplying a constant by a
+    relative-value factor would dress it as a measurement. Falling through
+    rather than refusing outright, because that same table says the front was
+    rich while the rest of the curve was cheap -- on that surface there was a
+    fairly-priced contract to buy, one expiry further along.
     """
     if not reading.fires or reading.direction not in ("up", "down"):
         return None
@@ -571,6 +619,8 @@ def select_contract(snapshot: ChainSnapshot, reading: DriveReading, *,
     for q in snapshot.quotes:
         dte = (q.expiry - asof).days
         if not (MIN_DTE <= dte <= max_dte):
+            continue
+        if _is_rich(vols, q.expiry):
             continue
         if q.right != right or not q.is_standard:
             continue

@@ -832,6 +832,58 @@ def test_the_lab_still_runs_against_a_venue_that_is_this_process(config, log):
     assert reading.fires
 
 
+# -------------------------------------------------- volatility, finally read
+#
+# Nothing between `select_contract` and the venue read implied volatility: the
+# desk path re-weights every candidate through `apply_volatility` and the drive
+# path did not, so the one strategy that has ever traded bought the front
+# expiry every session with no check on what it was paying for it.
+
+def _vol(expiry: dt.date, *, implied: float, realised: float | None = 0.40):
+    from tbot.compute.volatility import VolReading
+
+    return VolReading(expiry=expiry, dte=(expiry - DAY).days, implied=implied,
+                      realised=realised, contracts=40)
+
+
+def test_the_drive_never_buys_the_expiry_the_surface_calls_rich(config):
+    """Measured 2026-09-04: the front contract carried a volatility premium over
+    realised while every expiry from five days out was priced below it. Walking
+    nearest-first with no volatility check buys that premium every session."""
+    near = DAY + dt.timedelta(days=2)
+    far = DAY + dt.timedelta(days=9)
+    quotes = [_quote(402.0, "C", near, delta=0.45, **_at(0.6, config)),
+              _quote(402.0, "C", far, delta=0.45, **_at(0.8, config))]
+    vols = {near: _vol(near, implied=0.83), far: _vol(far, implied=0.42)}
+    chosen = select_contract(_snapshot(quotes), _reading(), asof=DAY,
+                             config=config, vols=vols)
+    assert chosen is not None and chosen.expiry == far
+
+
+def test_the_drive_proposes_nothing_when_every_expiry_is_rich(config):
+    near = DAY + dt.timedelta(days=2)
+    far = DAY + dt.timedelta(days=9)
+    quotes = [_quote(402.0, "C", near, delta=0.45, **_at(0.6, config)),
+              _quote(402.0, "C", far, delta=0.45, **_at(0.8, config))]
+    vols = {near: _vol(near, implied=0.83), far: _vol(far, implied=0.70)}
+    assert select_contract(_snapshot(quotes), _reading(), asof=DAY,
+                           config=config, vols=vols) is None
+
+
+def test_an_expiry_with_no_volatility_reading_is_not_treated_as_rich(config):
+    """Unknown is not rich, and `VolReading.buyer_factor` already says so: it
+    returns the neutral 1.0 for UNKNOWN because an absent reading is not
+    evidence against the trade. Refusing here instead would stop the strategy on
+    every session the surface is thin, which is not a measurement."""
+    near = DAY + dt.timedelta(days=2)
+    quote = _quote(402.0, "C", near, delta=0.45, **_at(0.6, config))
+    assert select_contract(_snapshot([quote]), _reading(), asof=DAY,
+                           config=config, vols={}) is not None
+    unknown = {near: _vol(near, implied=0.83, realised=None)}
+    assert select_contract(_snapshot([quote]), _reading(), asof=DAY,
+                           config=config, vols=unknown) is not None
+
+
 # --------------------------------------------- the threshold that was claimed
 #
 # `OPENING_DRIVE_CONFIDENCE` said of itself that it "sits below the 0.75 live
@@ -894,3 +946,40 @@ def test_the_drive_does_not_propose_when_the_data_cannot_price_a_trade(
         surface=None, asof=DAY, view=_View(0.40))
     assert not intents
     assert any("data accuracy" in e for e in result.errors), result.errors
+
+
+def test_the_drive_path_hands_the_surface_to_the_selector(tmp_path, drive_chain):
+    """The skip is only a feature if something calls it with a real reading.
+
+    `select_contract` learned to skip a rich expiry and `_opening_drive_intents`
+    is the only caller in the system, so a test of the skip alone would prove a
+    filter that nothing ever passes a term structure to. This one starts at the
+    proposer's own function, hands it the view's `vols`, and requires the refusal
+    to name the reason.
+    """
+    from tbot.app import _opening_drive_intents
+    from tbot.compute.confidence import DataAccuracy
+    from tbot.engine import CycleResult
+    from tbot.ops.health import Level
+    from tbot.web.api import DashboardState
+
+    state = DashboardState()
+    state.intraday = _series(DAY, open_px=400.0, last_px=402.40)
+
+    class _View:
+        def __init__(self):
+            self.accuracy = DataAccuracy(score=0.90, staleness_s=60.0,
+                                         greek_coverage=0.9, quotable_share=0.9)
+            self.vols = {EXPIRY: _vol(EXPIRY, implied=0.85, realised=0.40)}
+
+        def mark(self, occ):
+            return None
+
+    result = CycleResult(at=_et(DAY, 9, 46), level=Level.L4_FULL,
+                         market_open=True)
+    intents = _opening_drive_intents(
+        drive_chain, result, config=load_config({}), state=state,
+        drive_log=OpeningDriveLog(path=tmp_path / "drive.json"),
+        surface=None, asof=DAY, view=_View())
+    assert not intents
+    assert any("rich" in e for e in result.errors), result.errors

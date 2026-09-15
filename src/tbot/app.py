@@ -1270,11 +1270,20 @@ def _opening_drive_intents(
             f"below the {act_threshold:.2f} threshold this desk is acting at")
         return []
 
-    quote = select_contract(snapshot, reading, asof=asof, config=config)
+    # The volatility the view already computed, which nothing on this path had
+    # ever read. `select_contract` skips an expiry the surface calls RICH and
+    # falls through to the next -- the same direction `apply_volatility` moves a
+    # scored candidate, and the only volatility check anywhere between this
+    # strategy and the venue, since R10 is inert while `RuleContext` is built
+    # without `front_iv` or `baseline_iv`.
+    vols = view.vols if view is not None else None
+    quote = select_contract(snapshot, reading, asof=asof, config=config,
+                            vols=vols)
     if quote is None:
         result.errors.append(
             f"{reading.describe()}, and no contract in the nearest expiries is "
-            f"inside the lab budget, the delta band and the liquidity gate")
+            f"inside the lab budget, the delta band, the liquidity gate and a "
+            f"tenor the surface does not call rich")
         return []
 
     now = snapshot.ingest_ts
@@ -1302,6 +1311,17 @@ def _opening_drive_intents(
     qty = _sized_for_level(1, result.level)
     if qty <= 0:
         return []
+    # What the surface said about the expiry actually bought, recorded rather
+    # than only acted on. The gate above answers "may this be bought"; the
+    # operator's question afterwards is "what was it priced at when it was", and
+    # a pass/fail hides that completely -- the same reason `DriveReading` carries
+    # `bar_age_s` instead of only enforcing it. `None` where the surface had
+    # nothing to say, because an absent reading is recorded as absent and never
+    # as "fair".
+    vr = vols.get(quote.expiry) if vols else None
+    vol_meta = None if vr is None else {
+        "richness": str(vr.richness), "implied": vr.implied,
+        "realised": vr.realised, "premium": vr.premium}
     return [OrderIntent(
         legs=[Leg(quote=quote, side=Side.BUY)],
         quantity=qty,
@@ -1327,6 +1347,10 @@ def _opening_drive_intents(
               # ledger that records the constant cannot later tell a trade taken
               # at the ceiling from one taken under it.
               "confidence": confidence,
+              # Carried because provenance travels with every result: a drive
+              # observation that cannot say what it paid for volatility cannot
+              # be graded on it afterwards.
+              "volatility": vol_meta,
               "event_class": OPENING_DRIVE,
               "agreement": "single",
               "headline": reading.describe(),
