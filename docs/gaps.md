@@ -360,6 +360,38 @@ What that requires, and none of it exists yet:
 
 ---
 
+### On real money, not losing outranks making -- operator, 2026-09-15
+
+*"But with real money you have to be careful. Making money is most important
+part, not losing."*
+
+Read literally those two clauses pull apart, and the operator's meaning is the
+second one: **on a real account, the cost of a wrong trade outranks the cost of
+a missed one.** That is a different objective function from the paper desk, and
+it has to be written into the code rather than into anyone's intentions.
+
+What it settles, concretely:
+
+  * **Every ambiguous call on a live venue resolves toward not trading.** A
+    missing per-venue limit means zero, never the global. An unmeasured cost
+    excludes the trade rather than counting as free. An unknown venue mode
+    refuses to start. These are already the rules written into the three-venue
+    PRD; this is why.
+  * **A change that loosens entry is a change that needs a reason and a
+    measurement**, not merely a green suite. Of the five repair branches built
+    on 2026-09-15, the reviewers found and removed **17 separate loosenings** --
+    changes that would have widened what the bot buys as a side effect of
+    fixing something else. One branch took actionable buys from 2 to 32 of 74
+    candidates. None of them was intended; all were caught by asking the
+    question explicitly.
+  * **The asymmetry is not symmetric.** Loosening what *models execution* --
+    the repricer, the marks, the friction estimate -- is dangerous because it
+    flatters the record. Loosening what *gates entry* is dangerous because it
+    spends money. Tightening either costs only opportunity, and at this stage
+    opportunity is cheap: there is no validated edge to miss.
+  * **It does not mean trade less on paper.** Paper explores; that is where the
+    evidence comes from. The two desks have different objectives on purpose.
+
 ### What must be true before any real money
 The readiness gate's own bar, unchanged: **two strategies, each with 30+ trades
 over 15+ trading days, net positive after costs and a 10% slippage haircut, with
