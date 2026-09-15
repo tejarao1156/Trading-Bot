@@ -317,6 +317,49 @@ submit, cancel in a `finally`, `spread_at_fill` from the quote the intent was
 priced against, a deterministic client order id, and explicit timeouts bounded by
 the cycle budget.
 
+### The learning loop never stops -- operator requirement, 2026-09-15
+
+Stated in the operator's own words: *"Mine is keep on learning. Learning loop
+shouldn't stop at any case. If I add real one you have parallelly trade."*
+
+Two requirements, and the second is the one with teeth.
+
+**1. Learning is unconditional.** It may not be switched off, throttled, or
+skipped -- not on a degraded cycle, not while a halt stands, not when a venue is
+unreachable, not on a restart, and not when real money arrives. It already runs
+after the cycle and cannot affect it (`app.py:_learn`, guarded so a failure to
+learn never stops the bot trading and a failure to trade never stops it
+learning). What is NOT yet guaranteed is that it keeps running in the states
+above; each needs checking and a test named after it.
+
+Specifically to verify, none of which is currently pinned by a test:
+  * a standing drawdown or losing-streak halt stops *entries*; it must not stop
+    grading, reflection, calibration or the lab
+  * `L0_HALTED` and `L1_FROZEN` stop opening; they must not stop learning
+  * a venue halt stops orders at that venue; it must not stop learning
+  * a restart must not lose the spot trail or the pending decisions the loop
+    needs to grade what is already open
+
+**2. Real money and learning run in parallel, not in sequence.** When a live
+venue is funded, the paper desk and the lab keep trading and keep learning
+alongside it. This is *not* "stop exploring once real money starts" -- it is two
+desks running at once, and it is the resolution of the tension recorded above
+between "more trades for maximum learning" and "3-4 trades a week on real
+money": **paper explores, real money does not, and both run every session.**
+
+What that requires, and none of it exists yet:
+  * `learning_mode`, the act threshold and the confidence ceiling are
+    process-wide today. One process cannot run exploratory settings for the
+    paper venue and conservative ones for a live venue. Either those become
+    per-venue, or the live venue runs in a second process with its own config.
+    **This is a design decision, not a detail, and it blocks Phase 2.**
+  * a trade taken to learn and a trade taken to earn must be distinguishable in
+    the ledger, or the record blends two different intents into one win rate
+  * the lab must keep running at full rate while a live venue trades, and its
+    invented money must never touch the live book
+
+---
+
 ### What must be true before any real money
 The readiness gate's own bar, unchanged: **two strategies, each with 30+ trades
 over 15+ trading days, net positive after costs and a 10% slippage haircut, with
