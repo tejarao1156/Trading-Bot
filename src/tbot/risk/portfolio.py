@@ -85,6 +85,23 @@ class Portfolio:
     realised_pnl: float = 0.0
     fees_paid: float = 0.0
     friction_by_day: dict[dt.date, float] = field(default_factory=dict)
+    fees_by_day: dict[dt.date, float] = field(default_factory=dict)
+    """Commission paid, per trading day.
+
+    Separate from ``friction_by_day`` because the two are not interchangeable
+    and one long-standing bug came from treating them as if they were. The
+    **spread is already inside the fill price** -- the simulator buys at
+    ``mid + half`` and sells at ``mid - half``, and a venue fill is whatever
+    executed -- so subtracting ``friction_by_day`` from ``realised_by_day``
+    charged the same dollars twice and made every daily-loss figure roughly
+    double the real one. A **commission** is not in the price at all, so it
+    must be subtracted or a desk paying $0.65 a contract reports a flat day on
+    money it has spent.
+
+    ``friction_by_day`` keeps its job unchanged: it is R7's churn budget, an
+    answer to "how much bid-ask did the day burn", which is a different
+    question from "how much did the account lose".
+    """
     realised_by_day: dict[dt.date, float] = field(default_factory=dict)
     """Realised profit and loss, per trading day.
 
@@ -276,6 +293,10 @@ class Portfolio:
             self.cash -= price * 100.0 * qty
             self.cash -= fill.fees
             self.fees_paid += fill.fees
+            if fill.fees:
+                fee_day = market_date(fill.filled_at)
+                self.fees_by_day[fee_day] = (
+                    self.fees_by_day.get(fee_day, 0.0) + fill.fees)
 
         def _move_position() -> None:
             pos.quantity += qty
@@ -400,19 +421,42 @@ class Portfolio:
         return self.friction_by_day.get(day, 0.0)
 
     def realised_on(self, day: dt.date) -> float:
-        """Profit and loss closed out on one Eastern day. Negative is a loss."""
+        """Profit and loss closed out on one Eastern day. Negative is a loss.
+
+        Built from **fill prices**, which already crossed the spread. Anything
+        that subtracts bid-ask from this figure counts it twice.
+        """
         return self.realised_by_day.get(day, 0.0)
+
+    def fees_on(self, day: dt.date) -> float:
+        """Commission paid on one Eastern trading day."""
+        return self.fees_by_day.get(day, 0.0)
 
     def day_loss_fraction(self, day: dt.date, *, equity: float) -> float:
         """Today's realised loss as a share of equity. Zero when up.
 
-        Friction counts. A day spent entirely on bid-ask is a day the account
-        got smaller, and a kill switch that ignored it would let the book be
-        ground down by a cost it was told not to measure.
+        **Costs count, but each one only once.** This subtracted
+        ``friction_spent(day)`` -- a whole round trip of bid-ask -- from a
+        figure built out of fill prices that had already crossed that spread,
+        so the same dollars were charged twice. Measured: a $500 book that buys
+        at 1.20 and sells at 1.00 on a 0.20 spread, with the stock unmoved,
+        reported an 8.3% day against a real 4.0%.
+
+        It was not a cosmetic error. Both this and
+        ``losing_streak.LossDay.lost`` used the arithmetic, so the kill switch
+        and the losing-streak halt each fired at roughly half the loss they
+        claimed -- while the drawdown halt, which reads realised float equity
+        directly and was therefore correct, did not. The three were documented
+        as an interlock and were measuring two different things. A session
+        ending 34% down could halt for the day with ``breached`` False and no
+        operator approval asked for.
+
+        Commission is still subtracted, because a fee is real money leaving the
+        account and is nowhere in the mid.
         """
         if equity <= 0:
             return 0.0
-        lost = -(self.realised_on(day) - self.friction_spent(day))
+        lost = -(self.realised_on(day) - self.fees_on(day))
         return max(0.0, lost / equity)
 
     def equity(self, marks: dict[str, float] | None = None) -> float:

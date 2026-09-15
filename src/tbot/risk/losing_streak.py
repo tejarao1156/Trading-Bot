@@ -113,22 +113,32 @@ class LossDay:
     realised: float
     """Profit and loss closed out that day. Negative is a loss."""
     friction: float
-    """Bid-ask paid that day, from ``Portfolio.friction_by_day``."""
+    """Bid-ask paid that day, from ``Portfolio.friction_by_day``.
+
+    Reported, never subtracted. See :attr:`lost`.
+    """
     float_amount: float
     """The mandate the loss is measured against. See :func:`losing_streak`."""
+    fees: float = 0.0
+    """Commission paid that day, from ``Portfolio.fees_by_day``."""
 
     @property
     def lost(self) -> float:
         """Dollars the account got smaller by. Negative when the day was up.
 
-        **Friction counts**, exactly as ``Portfolio.day_loss_fraction`` counts
-        it, and for the reason stated there: a day spent entirely on bid-ask is
-        a day the account got smaller, and a control that ignored it would let
-        the book be ground down by a cost it was told not to measure. Measured
-        on the live book: 2026-09-14 realised -$65.00 and paid $3.00 of
-        friction, so the day cost $68.00 -- 13.6% of the float, not 13.0%.
+        **Costs count, but each one only once**, exactly as
+        ``Portfolio.day_loss_fraction`` counts them and for the reason stated
+        there. This subtracted ``friction`` -- a whole round trip of bid-ask --
+        from ``realised``, which is built out of fill prices that had already
+        crossed that spread. The same dollars were charged twice, so this halt
+        fired at roughly half the loss it claimed.
+
+        ``friction`` is still carried on the day and still rendered, because
+        "how much bid-ask did the day burn" is a real question and R7's budget
+        asks it. It is simply not the same question as "how much did the
+        account lose", and answering one with the other was the bug.
         """
-        return -(self.realised - self.friction)
+        return -(self.realised - self.fees)
 
     @property
     def fraction(self) -> float:
@@ -145,6 +155,7 @@ class LossDay:
             "day": self.day.isoformat(),
             "realised": round(self.realised, 2),
             "friction": round(self.friction, 2),
+            "fees": round(self.fees, 2),
             "lost": round(self.lost, 2),
             "fraction": round(self.fraction, 4),
         }
@@ -292,6 +303,7 @@ def losing_streak(portfolio, config: dict) -> LossStreak:
                 day=day,
                 realised=portfolio.realised_on(day),
                 friction=portfolio.friction_spent(day),
+                fees=getattr(portfolio, "fees_on", lambda _d: 0.0)(day),
                 float_amount=amount,
             )
             if candidate.fraction < fraction:

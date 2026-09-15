@@ -167,11 +167,17 @@ def test_one_losing_day_is_not_two_and_does_not_halt(tmp_path):
 def test_todays_real_sixty_five_dollar_loss_does_not_halt_on_its_own():
     """The live book, 2026-09-14: -$65.00 realised and $3.00 of friction.
 
-    Reproduced from the ledger rather than invented. That day cost $68.00 of a
-    $500 float -- **13.6%**, not the 13.0% the realised figure alone suggests,
-    because friction counts -- so it is over the 10% threshold and is a
+    Reproduced from the ledger rather than invented. That day cost **$65.00**
+    of a $500 float -- 13.0% -- which is over the 10% threshold and is a
     qualifying day. It is still only one of them, and the first thing this code
     does on the live book must be nothing.
+
+    This test read $68.00 and 13.6% until the spread was found to be counted
+    twice: the $3.00 of friction is the bid-ask paid, and the -$65.00 realised
+    is built from fill prices that had already crossed it. Adding them charged
+    the same dollars again. The day is over the threshold either way, which is
+    exactly why the error survived -- it moved the number without changing this
+    answer.
 
     If this test ever fails, the bot has been stopped by a control that was
     supposed to need two days and fired on one.
@@ -184,8 +190,8 @@ def test_todays_real_sixty_five_dollar_loss_does_not_halt_on_its_own():
 
     streak = losing_streak(pf, CFG)
     assert len(streak.days) == 1
-    assert streak.days[0].lost == pytest.approx(68.0)
-    assert streak.days[0].fraction == pytest.approx(0.136)
+    assert streak.days[0].lost == pytest.approx(65.0)
+    assert streak.days[0].fraction == pytest.approx(0.13)
     assert streak.days[0].fraction > CFG["consecutive_loss_day_fraction"], (
         "the day does qualify -- it is over the threshold")
     assert not streak.breached, "but one day is not two, so nothing halts"
@@ -289,24 +295,34 @@ def test_a_flat_day_breaks_the_streak():
     assert [d.day for d in streak.days] == [MON]
 
 
-def test_friction_alone_can_make_a_day_a_losing_day():
-    """A day spent entirely on bid-ask is a day the account got smaller.
+def test_a_day_spent_on_bid_ask_is_a_losing_day_without_charging_it_twice():
+    """Churn shows up as a loss because the fill prices already carry it.
 
-    `Portfolio.day_loss_fraction` already counts friction for the kill switch
-    and says why; this control has to count it the same way or a book could be
-    ground down by a cost it was told not to measure. Two round trips to
-    exactly flat, at $30 of spread each, is $60 a day on a $500 float.
+    This test used to build two round trips whose fill prices were **exactly
+    flat** and then assert a $60 loss out of `friction_by_day` alone. Those
+    fills cannot occur: you pay the ask and you receive the bid, so a round
+    trip that crossed $30 of spread is a round trip whose recorded prices are
+    $30 apart. The old shape modelled bid-ask as a cost on top of the prices
+    that already contained it, which is how both this halt and the kill switch
+    came to fire at roughly half the loss they claimed.
+
+    So: two real round trips a day, each buying the $5.30 ask and selling the
+    $5.00 bid on a $0.30 spread. The account is $60 a day poorer, the day is
+    12% of a $500 float, and two of them halt -- the same conclusion the old
+    test reached, now for a reason that survives contact with a venue.
     """
     pf = Portfolio(starting_cash=FLOAT)
     for day in (FRI, MON):
-        _day(pf, day, pnl=0.0, symbol=f"A{day}", spread=0.60)
-        _day(pf, day, pnl=0.0, symbol=f"B{day}", spread=0.60)
-        assert pf.realised_on(day) == pytest.approx(0.0)
-        assert pf.friction_spent(day) == pytest.approx(60.0)
+        _day(pf, day, pnl=-30.0, symbol=f"A{day}", spread=0.30)
+        _day(pf, day, pnl=-30.0, symbol=f"B{day}", spread=0.30)
+        assert pf.realised_on(day) == pytest.approx(-60.0)
+        assert pf.friction_spent(day) == pytest.approx(30.0), (
+            "the churn counter still measures bid-ask, and R7 still needs it")
 
     streak = losing_streak(pf, CFG)
-    assert streak.breached, "flat and $60 poorer is not a flat day"
-    assert streak.days[0].lost == pytest.approx(60.0)
+    assert streak.breached, "$60 a day of crossed spread is not a flat day"
+    assert streak.days[0].lost == pytest.approx(60.0), (
+        "$60 of spread paid is a $60 loss, not $90 and not $120")
 
 
 def test_the_streak_is_measured_against_the_float_not_current_equity():

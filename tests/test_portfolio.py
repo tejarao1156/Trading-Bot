@@ -5,6 +5,7 @@ import pytest
 
 from tbot.broker.base import Fill
 from tbot.broker.simulator import SimulatedBroker
+from tbot.compute.timeto import market_date
 from tbot.market_calendar import ET
 from tbot.risk.order import Leg, OrderIntent, Side
 from tbot.risk.portfolio import Portfolio
@@ -476,3 +477,52 @@ def test_a_naive_fill_timestamp_is_refused_rather_than_booked_to_a_guessed_day()
     assert pf.cash == before, "a fill with no knowable day still moved the money"
     assert pf.positions.get("X") is None or pf.positions["X"].quantity == 0
     assert pf.friction_by_day == {}
+
+
+def test_the_spread_was_counted_twice_in_every_daily_loss_figure(pf):
+    """A round trip at a flat price must not read as a loss of two spreads.
+
+    ``realised_by_day`` is built from **fill prices**, and those already
+    crossed the spread: the simulator buys at ``mid + half`` and sells at
+    ``mid - half``, and a venue fill is whatever executed. ``friction_by_day``
+    then charged one more full spread per round trip, and
+    ``day_loss_fraction`` subtracted it -- so the same dollars were counted
+    twice and both the kill switch and the losing-streak halt fired at roughly
+    half the loss they claimed.
+
+    Buy at 1.20, sell at 1.00, spread 0.20, no fees: the account is down
+    exactly $20.00, which is the spread paid once. Not $40.00.
+    """
+    day = market_date(TRADING_TS)
+    pf.apply_fill(fill(1, 1.20, fees=0.0, spread=0.20))
+    pf.apply_fill(fill(-1, 1.00, fees=0.0, spread=0.20,
+                       ts=TRADING_TS + dt.timedelta(minutes=5)))
+
+    assert pf.cash == pytest.approx(2000.0 - 20.0)
+    assert pf.realised_on(day) == pytest.approx(-20.0)
+    # The churn budget still sees a whole round trip of bid-ask. That counter
+    # is not wrong and R7 depends on it; what was wrong was subtracting it
+    # from a figure that already contained it.
+    assert pf.friction_spent(day) == pytest.approx(20.0)
+    assert pf.fees_on(day) == pytest.approx(0.0)
+
+    # The day's loss is what the account actually lost.
+    assert pf.day_loss_fraction(day, equity=2000.0) == pytest.approx(20.0 / 2000.0)
+
+
+def test_fees_are_still_subtracted_from_the_days_loss(pf):
+    """Commission is real money leaving the account and is not in the mid.
+
+    The fix removes the *spread* from the daily-loss arithmetic because the
+    fill price already carries it. A commission does not appear in the fill
+    price at all, so it must still be counted or an IBKR desk paying $0.65 a
+    contract would report a flat day on money it had spent.
+    """
+    day = market_date(TRADING_TS)
+    pf.apply_fill(fill(1, 1.00, fees=0.65, spread=0.0))
+    pf.apply_fill(fill(-1, 1.00, fees=0.65, spread=0.0,
+                       ts=TRADING_TS + dt.timedelta(minutes=5)))
+
+    assert pf.realised_on(day) == pytest.approx(0.0)
+    assert pf.fees_on(day) == pytest.approx(1.30)
+    assert pf.day_loss_fraction(day, equity=2000.0) == pytest.approx(1.30 / 2000.0)
