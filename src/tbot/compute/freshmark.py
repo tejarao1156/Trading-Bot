@@ -61,7 +61,12 @@ for the whole book.
 wings have unreliable deltas and near-zero premium, and shifting them adds noise
 to numbers already below the cost gate. This is why two independent passes
 disagreed about this method: one measured in the band and one across the book,
-and both were right about their own population.
+and both were right about their own population. **The floor of that band is now
+0.08, R4's own entry floor, and not 0.30** -- at the $250 per-contract cap the
+whole affordable book tops out at ``|delta|`` 0.2512, so a band starting at 0.30
+was a defence that could not engage on a single position this account is able to
+hold. :data:`SHIFT_DELTA_MIN` carries the re-measurement, including what in it
+is measured and what is not.
 
 *Only when the live spot is trustworthy.* The correction is only as good as
 ``live_spot``. Injected error measured: $0.50 still beats doing nothing, **$1.00
@@ -147,6 +152,7 @@ from dataclasses import dataclass
 from tbot.market_calendar import ET, session_for
 
 __all__ = [
+    "BOUND_PAST_MAX_MOVE",
     "LINEAR_MOVE_MAX",
     "MATERIAL_DOLLARS",
     "MAX_BOOK_AGE_S",
@@ -159,14 +165,69 @@ __all__ = [
     "Mark",
     "refusal_reason",
     "shift_marks",
+    "uncorrected_note",
 ]
 
-SHIFT_DELTA_MIN = 0.30
+SHIFT_DELTA_MIN = 0.08
 SHIFT_DELTA_MAX = 0.65
 """The band where the correction is measured to work.
 
-Inside: wins on 84.1% of observations. Across the whole book: 46.3%, which is a
-coin flip. Applied only where it is known to help, never everywhere.
+Inside 0.30-0.65: wins on 84.1% of observations. Across the whole book: 46.3%,
+which is a coin flip. Applied only where it is known to help, never everywhere.
+
+**The floor was 0.30 and the account it was fitted to no longer exists.** It was
+set when ``max_cost_per_contract`` was $800, where ``config.py``'s own measured
+table records the highest reachable ``|delta|`` as 0.646 -- band and buyable
+universe matched almost exactly. The cap is now **$250**, that same table says
+**0.356**, and at the $150 cap before it 0.255. Both numbers moved,
+independently, and nothing checked that they still met.
+
+Measured 2026-09-15 on this repository's own captured Cboe chain
+(``tests/fixtures/tsla_chain_20260903.json.gz``, 4,720 contracts, spot
+$372.805) through R3's own ``passes_liquidity``, R4's 0.08-0.65 entry band and
+the $250 cap: **17 tradeable contracts, highest |delta| 0.2512, median 0.1278,
+and 0 of 17 at or above 0.30**. The one live round trip on the ledger was a
+``|delta|`` 0.1482 contract. So the defence measured at a 13x reduction in
+wrong stop decisions could not engage on a single position this float is able
+to hold, and said nothing about it: ``refusal_reason`` carries no delta term, so
+``/api/freshness`` published ``correction_refused_because: null`` beside
+``shifted_count: 0``.
+
+**The floor is now the entry band's floor**, and the two reasons the old one
+gave were re-measured on the book this account actually trades rather than
+inherited:
+
+*"Deep wings have unreliable deltas."* Not at 0.08-0.30 on a liquid book.
+Against Black-Scholes at each quote's own published implied volatility, the
+vendor's delta on all 17 affordable contracts agrees to a **median 0.0026 and a
+maximum 0.0065** -- the same tolerance as the 0.30-0.65 band beside it (median
+0.0020) -- and every one publishes a gamma.
+
+*"Near-zero premium, below the cost gate."* Not at 0.08-0.30 either: those mids
+run $0.80-$2.46. That description belongs to ``|delta| < 0.08``, which is 599
+contracts on this fixture with a **median mid of $0.20** -- and which R3's $0.50
+premium floor and R4's entry band already exclude. The 46.3% whole-book win rate
+was measured on a population dominated by exactly those rows.
+
+*What the arithmetic does below 0.30.* Same fixture, error against exact
+Black-Scholes at constant volatility and time, at the measured p90
+fifteen-minute drift of $2.11, dollars per contract::
+
+                        stale mid        second-order correction
+    liquid 0.08-0.30    median 39.17     median 0.42   p90 0.99   max 1.26
+    liquid 0.30-0.65    median 96.32     median 0.44   p90 0.71   max 1.16
+
+wins 100% of contracts in both bands. The uncorrected error below 0.30 is past
+:data:`MATERIAL_DOLLARS` and past the top of the whole $15-46 round-trip
+friction budget; the corrected one is four hundredths of it.
+
+**What this is not.** It is not a re-measurement of the 84.1% out-of-sample win
+rate below 0.30. That figure was scored against the market's own later print,
+and it needs two chain captures 915 seconds apart; this repository holds one.
+What is measured here is that the *arithmetic* is as sound below 0.30 as inside
+it and that the two stated reasons for the old floor are properties of a
+population the risk engine already refuses. The out-of-sample score below 0.30
+remains unmeasured and is recorded as such rather than asserted.
 """
 
 MAX_SPOT_DISAGREEMENT = 0.75
@@ -233,13 +294,16 @@ dollars per contract of first-order-only error::
 
     $1.00 ->  $3.5     $2.00 -> $13.9     $2.50 -> $21.7     $3.00 -> $31.2
 
-$2.00 is the last whole quarter inside the floor. This is a rare path: in the
-0.30-0.65 delta band a book that publishes a delta essentially always publishes
-a gamma beside it.
+$2.00 is the last whole quarter inside the floor. This is a rare path, and
+widening :data:`SHIFT_DELTA_MIN` did not make it commoner: re-counted on this
+repository's own captured chain rather than carried over, **1,266 of 1,266**
+contracts in the 0.08-0.65 band publish a usable gamma beside their delta,
+exactly as 653 of 653 do inside 0.30-0.65. A book that publishes a delta here
+publishes a gamma with it.
 """
 
-MAX_MOVE = 5.00
-"""Dollars of move past which nothing is corrected, and the mark stays recorded.
+MAX_MOVE = 4.00
+"""Dollars of move past which nothing is **estimated**. See the bound below.
 
 The floor had no ceiling, and that is the hole tonight's $132 a contract fell
 through: a band measured on fifteen-minute drifts, applied to a weekend gap.
@@ -251,10 +315,62 @@ correction against exact Black-Scholes at constant time and volatility, worst
 case over the traded delta band (calls and puts, 1-45 DTE, 30-60% implied),
 in dollars per contract::
 
-    $2.50 ->  $1.6    $5.00 -> $13.4    $5.30 -> $16.1    $6.00 -> $23.5
+    band            $2.50    $4.00    $4.50    $5.00    $5.30    $6.00
+    0.30-0.65        $1.6     $6.7     $9.7    $13.4    $16.1    $23.5
+    0.08-0.65        $1.9     $7.8    $11.1    $15.2    $18.1    $26.0
 
-$5.00 is the last whole dollar inside :data:`MATERIAL_DOLLARS`; tonight's $5.30
-is already past it.
+This was $5.00, the last whole dollar inside :data:`MATERIAL_DOLLARS` on the
+0.30-0.65 band it was measured against. Widening :data:`SHIFT_DELTA_MIN` to the
+entry band's floor widened the population it is a worst case over, and $5.00 is
+$15.2 on the wider one -- past the floor, on a 1-DTE 30%-implied put at
+``|delta|`` 0.106, a contract this float can and does buy. **$4.00 is the last
+whole dollar inside the floor on the band actually corrected**, so the ceiling
+moved with the band rather than being left behind at a number that no longer
+described it. Re-derived rather than recalled, and
+``test_the_second_order_residual_stays_inside_the_friction_floor_at_the_ceiling``
+recomputes it from :func:`greeks.bs_price` on every run.
+
+The $4.00 and $4.50 cells of the 0.30-0.65 row were the row below them, copied
+up, until review recomputed them: printed as $7.8 and $11.1, they said the two
+bands were *identical* where the wider one is materially worse, which reads as
+evidence against the change they were quoted to justify. Both rows are now
+recomputed cell by cell by
+``test_the_ceiling_table_reports_the_band_it_was_measured_on``, on this
+repository's own :func:`greeks.bs_price`, so a copied cell fails the build.
+The grid is not what decides them: on a 200-700 strike grid every cell of both
+rows is unchanged.
+
+Tightening it is the safe direction on the side that fires a stop, and it is
+rare on both: the p90 fifteen-minute drift is $2.11, so $4 and $5 are far out
+in the same tail, and past the ceiling the adverse side is now bounded rather
+than abandoned.
+
+**What tightening costs, stated rather than implied.** Between $4.00 and $5.00
+of *favourable* move the mark now reverts to the stale recorded mid where the
+old ceiling applied the full second-order correction, and the bound
+deliberately does not cover that side -- so the recorded mid is too LOW by up
+to the first-order term. Two consequences, both real and neither hidden:
+
+* a TARGET that would have fired in that window does not, and for a long-only
+  buyer failing to take profit is a cost, not a conservatism;
+* the entry path prices a candidate at ``max(row.cost, mark.value * 100)``
+  (:meth:`marketview.ContractRow.entry_cost`), so with no correction it costs
+  the candidate off the recorded book alone -- too cheap by the first-order
+  term less the spread already inside ``row.cost``. At the affordable book's
+  own ``|delta|`` ceiling of 0.2512 that term is **$100 at a $4.00 move and
+  $126 at $5.00**. A gate reading a price that is too low is a loosening, and
+  it is accepted here for one reason: the alternative is not a tighter gate
+  but an *estimate measured to be $15.2 a contract wrong* on the band now
+  corrected, which is inventing the number rather than refusing it. Raising
+  the mark on the favourable side would tighten entry and loosen the exit at
+  the same time, on one number both paths read, and the exit is where this
+  module has an invariant it will not break: it may add an exit and never take
+  one away.
+
+The operator should know the window exists. It is a $4-$5 move against a book
+inside the hour, roughly twice the p90 drift, and
+``test_a_move_past_the_measured_band_is_refused_rather_than_extrapolated``
+pins the behaviour on both sides.
 
 *The population it was measured on.* The 84.1% win rate was measured on
 fifteen-minute drifts whose live-against-book gap runs a median $0.64 and a p90
@@ -274,6 +390,77 @@ Refusing is not free -- the recorded mid is wrong by the whole first-order term,
 $279 a contract at tonight's move -- but it is wrong *and labelled*, carrying
 the book's own age, so a caller can refuse it. A modelled mark stamped five
 seconds old cannot be refused by anyone, because nothing about it says to.
+
+**And no caller ever did refuse it, because no caller could.** That sentence was
+written as though the exit path could read the label. It cannot: ``Engine.marks``
+is a dict of bare floats, so ``basis`` and ``effective_age_s`` have no reader
+there at all, and ``exits.py`` records that refusing to act on a stale mark was
+measured and *rejected* (-$54,470). ``should_exit``'s UNPRICEABLE guard does not
+fire either, because the number is perfectly finite and perfectly wrong. So the
+one guard on a gap produced, measured on this repository's own ``should_exit``:
+a $250 position, entry $2.20, delta 0.35, TSLA down $6.00, true value about
+$0.32 -- and ``hold: +0%, held 0.3 trading hours``. The difference between a
+-50% stop and the -85% it was really at is **$87, 17% of the entire float, on
+one trade**. See :data:`BOUND_PAST_MAX_MOVE` for what happens there now.
+"""
+
+BOUND_PAST_MAX_MOVE = True
+"""Past :data:`MAX_MOVE`, the correction stops estimating and starts bounding.
+
+A flag rather than a silent behaviour because it names the distinction the rest
+of this module rests on, and because turning it off has to be one edit rather
+than a search for an arithmetic branch.
+
+**The bound.** ``mid + delta * move``, first order only, is a *lower bound* on
+the value of a long option after an adverse spot move at constant volatility and
+time -- not an estimate of it. Gamma is positive for a long option, so the
+convexity term the line omits is positive, so the true value is above the line.
+Checked rather than argued: over the traded band (1-45 DTE, 30-60% implied,
+calls and puts) at every adverse move from $3 to $12, the line is above the true
+Black-Scholes value **zero times**, and it sits up to **$191 a contract** below
+it. Loose, and loose in the one direction that is safe.
+``test_the_bound_sits_under_the_true_value_at_every_move_in_the_band`` re-runs
+it.
+
+**Three restrictions, and each one is why this is not the extrapolation
+:data:`MAX_MOVE` refuses.**
+
+*Adverse only.* The bound is applied only where ``delta * move`` is negative,
+so it can only ever **lower** a mark. It can therefore add a stop and it cannot
+invent a target -- the invariant ``exits.py`` states for a freshness defence,
+which "may add an exit and never take one away". A $6.00 move the other way is
+still refused outright, because on that side the same arithmetic would fire a
+TARGET at +68% on a number this module has never been scored against.
+
+*First order only.* The convexity term is deliberately dropped even where the
+book publishes a gamma. A second-order *estimate* past the ceiling is the thing
+that was measured wrong; omitting the term makes the result more conservative,
+never less, which is why :data:`LINEAR_MOVE_MAX` -- a ceiling on an estimate
+whose omission is unbounded in an unknown direction -- does not apply here.
+
+*The move ceiling must be the only refusal standing.* Every other guard refuses
+for a reason the first-order line cannot answer, and the weekend gap that cost
+$132 a contract was a $5.30 move **and** a 2.73-day book. Bounding on the move
+alone would have put that $132 straight back. So an uncorroborated spot, a book
+past :data:`MAX_BOOK_AGE_S`, a book captured before the bell, the opening warmup
+and the closed session all still produce a recorded mark.
+
+**What it costs where it is wrong.** The bound omits ``0.5 * gamma * move**2``,
+so it can fire a stop slightly early -- $15 to $29 a contract on the position
+above at a $5-$6 move, against a stale mark that reads ``+0%``. The alternative
+is not a better number; it is no number.
+
+**Where the bound reaches zero.** ``max(mid + delta*move, 0.0)``: an option is
+never worth less than nothing, so zero is the honest floor and not an invention.
+``should_exit`` reads a mark at or below zero as ``UNPRICEABLE`` with immediate
+urgency, which closes the position -- the right action for a contract whose
+first-order value is gone, under a label that says something else. Two things
+follow for whoever owns those files: ``exits.py`` should name that case STOP
+rather than UNPRICEABLE, and ``SimulatedBroker._corrected_mid`` requires a
+strictly positive corrected mark, so at exactly zero the fill falls back to the
+stale recorded book and flatters the paper result. Neither is fixed from here --
+this module owns the number, not the two consumers of it -- and both are written
+down so the next person reads them rather than rediscovers them.
 """
 
 MAX_BOOK_AGE_S = 3600.0
@@ -367,6 +554,43 @@ class Mark:
 
     ``0.0`` is a real measurement: gamma was published and the move was small
     enough that the term rounds away.
+    """
+
+    reason: str | None = None
+    """Why this mark is **not** the measured correction, in words, or ``None``.
+
+    ``refusal_reason`` answers for the *cycle* and has no delta term in it, so
+    on a book where no held contract can reach :data:`SHIFT_DELTA_MIN` it
+    returns ``None`` -- and the loop's "marks not corrected this cycle" line
+    never printed while ``/api/freshness`` published
+    ``correction_refused_because: null`` beside ``shifted_count: 0``. The
+    operator read "the correction is available and nothing refused it" off a
+    book where it was structurally unreachable. The per-contract half of that
+    answer has to live on the contract, which is here.
+
+    ``None`` on a corrected mark, because a mark that was corrected has nothing
+    to explain. Set on a bounded one too: a bound is not the measured
+    correction and says which guard put it there.
+
+    It costs about **1.9 ms** on the whole-book walk the entry path takes --
+    5.7-6.2 ms becoming 7.5-8.4 ms, median of 20 over the captured chain's
+    4,720 quotes, three runs -- against a ``build_view`` of 175 ms and a
+    15-second ingest budget, so roughly 1% of the step it sits in. Recorded
+    rather than waved away, because this module already rejected a repricer on
+    a timing measurement and a cost that is not written down is a cost nobody
+    re-checks.
+    """
+
+    bound: bool = False
+    """Whether :attr:`value` is a first-order **lower bound** rather than an
+    estimate -- see :data:`BOUND_PAST_MAX_MOVE`.
+
+    ``basis`` answers "recorded or modelled", which is the question the fill
+    path and the provenance rule ask. This answers the finer one a stop cares
+    about: whether the number is the correction that was measured to a win rate,
+    or the one-directional floor that replaces it past :data:`MAX_MOVE`. A
+    single "modelled" that meant both would make the two indistinguishable at
+    exactly the moment they differ most.
     """
 
     @property
@@ -476,40 +700,124 @@ def refusal_reason(*, book_spot: float | None, live_spot: float | None,
     which is the one direction of drift this pair of functions exists to
     prevent. Pass it.
     """
+    refusals = _refusals(
+        book_spot=book_spot, live_spot=live_spot,
+        spot_disagreement=spot_disagreement, live_spot_age_s=live_spot_age_s,
+        now=now, book_age_s=book_age_s)
+    return refusals[0][1] if refusals else None
+
+
+MOVE_CEILING = "move_ceiling"
+"""The one refusal :data:`BOUND_PAST_MAX_MOVE` is allowed to replace.
+
+Named rather than matched on its sentence, because a refusal identified by its
+own prose is a refusal that changes meaning the next time the prose is edited.
+"""
+
+
+def _refusals(*, book_spot: float | None, live_spot: float | None,
+              spot_disagreement: float | None, live_spot_age_s: float | None,
+              now: dt.datetime,
+              book_age_s: float | None = None) -> list[tuple[str, str]]:
+    """Every guard that refuses this cycle, as ``(name, sentence)``, in order.
+
+    :func:`refusal_reason` is the first sentence of this and nothing else, so
+    the operator still reads one reason rather than a list. The **list** exists
+    because one caller has to ask a question the first sentence cannot answer:
+    is the move ceiling the *only* thing standing? :data:`BOUND_PAST_MAX_MOVE`
+    may replace that refusal and no other, and the $132-a-contract weekend gap
+    was a move past the ceiling **and** a 2.73-day book -- so a bound taken on
+    the first sentence alone would have reinstated it.
+
+    Order is the order of the guards themselves, most fundamental first, and
+    every absent or non-finite input lands on the refusing side. The move
+    clauses are skipped rather than computed when either spot is unusable,
+    which is what the short-circuiting version did implicitly.
+    """
+    out: list[tuple[str, str]] = []
     if not _usable(book_spot):
-        return "the book publishes no usable spot to measure a move from"
+        out.append(("book_spot",
+                    "the book publishes no usable spot to measure a move from"))
     if not _usable(live_spot):
-        return "there is no live underlying price to correct towards"
+        out.append(("live_spot",
+                    "there is no live underlying price to correct towards"))
     if spot_disagreement is None or not math.isfinite(spot_disagreement):
-        return ("the live spot is uncorroborated: no second real-time source "
-                "agreed with it, and a modelled mark on an unchecked spot is "
-                "worse than a stale one")
-    if spot_disagreement > MAX_SPOT_DISAGREEMENT:
-        return (f"the two spot sources disagree by ${spot_disagreement:.2f}, "
-                f"past the ${MAX_SPOT_DISAGREEMENT:.2f} measured break-even")
+        out.append(("uncorroborated",
+                    "the live spot is uncorroborated: no second real-time "
+                    "source agreed with it, and a modelled mark on an "
+                    "unchecked spot is worse than a stale one"))
+    elif spot_disagreement > MAX_SPOT_DISAGREEMENT:
+        out.append(("spot_disagreement",
+                    f"the two spot sources disagree by ${spot_disagreement:.2f}, "
+                    f"past the ${MAX_SPOT_DISAGREEMENT:.2f} measured break-even"))
     if live_spot_age_s is None or not math.isfinite(live_spot_age_s):
-        return "the live print carries no usable clock, so its age is unknown"
+        out.append(("live_spot_clock",
+                    "the live print carries no usable clock, so its age is "
+                    "unknown"))
     if book_age_s is not None:
         if not math.isfinite(book_age_s):
-            return ("the book carries no usable clock, so its own age is "
-                    "unknown and the decay this correction omits cannot be "
-                    "bounded")
-        if book_age_s > MAX_BOOK_AGE_S:
-            return (f"the book is {book_age_s / 60.0:.0f} minutes old, past "
-                    f"the {MAX_BOOK_AGE_S / 60.0:.0f}-minute ceiling: this "
-                    f"correction slides a mark to a new spot and does not age "
-                    f"it, and past that the decay it omits passes "
-                    f"${MATERIAL_DOLLARS:.0f} a contract")
-    move = live_spot - book_spot
-    if abs(move) < MIN_MOVE:
-        return (f"the book and the underlying differ by ${move:+.2f}, under the "
-                f"${MIN_MOVE:.2f} minimum move")
-    if abs(move) > MAX_MOVE:
-        return (f"the book and the underlying differ by ${move:+.2f}, past the "
-                f"${MAX_MOVE:.2f} ceiling this correction was measured inside: "
-                f"a move that size reprices volatility, and the volatility it "
-                f"repriced to is not in this book")
-    return _window_reason(now, book_age_s)
+            out.append(("book_clock",
+                        "the book carries no usable clock, so its own age is "
+                        "unknown and the decay this correction omits cannot be "
+                        "bounded"))
+        elif book_age_s > MAX_BOOK_AGE_S:
+            out.append(("book_age",
+                        f"the book is {book_age_s / 60.0:.0f} minutes old, past "
+                        f"the {MAX_BOOK_AGE_S / 60.0:.0f}-minute ceiling: this "
+                        f"correction slides a mark to a new spot and does not "
+                        f"age it, and past that the decay it omits passes "
+                        f"${MATERIAL_DOLLARS:.0f} a contract"))
+    if _usable(book_spot) and _usable(live_spot):
+        move = live_spot - book_spot
+        if abs(move) < MIN_MOVE:
+            out.append(("min_move",
+                        f"the book and the underlying differ by ${move:+.2f}, "
+                        f"under the ${MIN_MOVE:.2f} minimum move"))
+        elif abs(move) > MAX_MOVE:
+            out.append((MOVE_CEILING,
+                        f"the book and the underlying differ by ${move:+.2f}, "
+                        f"past the ${MAX_MOVE:.2f} ceiling this correction was "
+                        f"measured inside: a move that size reprices "
+                        f"volatility, and the volatility it repriced to is not "
+                        f"in this book"))
+    window = _window_reason(now, book_age_s)
+    if window is not None:
+        out.append(("window", window))
+    return out
+
+
+_NOT_HELD = "it is not in the held book, and only the held book is corrected"
+_NO_DELTA = ("the book publishes no usable delta for it, so there is nothing "
+             "to correct with")
+
+
+def _out_of_band(delta: float) -> str:
+    """Why a contract's own delta keeps it on the recorded mid.
+
+    Built fresh each time rather than cached, and that is a measurement rather
+    than an oversight. The entry path walks the whole book, so this runs about
+    3,200 times a walk over only 89 distinct sentences -- an obvious candidate
+    for ``lru_cache`` on the rounded delta. Measured on the captured chain
+    (4,720 quotes, median of 20, three runs): 7.48/7.90/8.38 ms uncached
+    against 7.61/7.66/8.27 ms cached. The cache is inside the run-to-run noise,
+    so it buys nothing and it is not kept. What the reasons do cost is
+    elsewhere -- the branching and the two extra fields on :class:`Mark` -- and
+    that number is recorded on :attr:`Mark.reason`.
+    """
+    return (f"its delta of {delta:+.2f} is outside the "
+            f"{SHIFT_DELTA_MIN:.2f}-{SHIFT_DELTA_MAX:.2f} band this "
+            f"correction is measured inside")
+
+
+def _recorded(mid: float, book_age_s: float, why: str | None) -> Mark:
+    """The book's own mid, and the sentence that says why it stands.
+
+    A free function rather than a closure over the loop below, because a
+    closure that captures a loop variable is the shape this repository's linter
+    refuses on sight -- correct here and one edit away from not being.
+    """
+    return Mark(value=mid, basis="recorded", effective_age_s=book_age_s,
+                recorded=mid, reason=why)
 
 
 def shift_marks(
@@ -528,7 +836,14 @@ def shift_marks(
     Every contract that has a mid gets a :class:`Mark`. Contracts outside the
     delta band, and every contract when a guard refuses, come back on their
     recorded mid with ``basis="recorded"`` -- so a caller always gets a complete
-    set and never has to guess why one is missing.
+    set and never has to guess why one is missing. **Every such mark carries
+    the sentence that explains it** in :attr:`Mark.reason`, because "did not
+    fire" and "could never fire" were indistinguishable from outside for every
+    contract the cycle-level refusal had nothing to say about.
+
+    The one exception to "a guard refuses, so the mark is recorded" is the move
+    ceiling standing alone, where an adverse move produces a first-order lower
+    bound instead -- see :data:`BOUND_PAST_MAX_MOVE`.
 
     ``spot_disagreement`` is dollars between two independent real-time spot
     sources. ``None`` means uncorroborated, which is refused rather than assumed
@@ -550,11 +865,19 @@ def shift_marks(
     # which is absent, non-finite or nonsensical lands on the refusing side.
     # NaN defeats an ordinary comparison -- `nan > 0.75` is False -- so the
     # finiteness of each input is asserted rather than inferred.
-    refuse = refusal_reason(
+    refusals = _refusals(
         book_spot=book_spot, live_spot=live_spot,
         spot_disagreement=spot_disagreement,
         live_spot_age_s=live_spot_age_s, now=now,
-        book_age_s=book_age_s) is not None
+        book_age_s=book_age_s)
+    refuse = bool(refusals)
+    refused_because = refusals[0][1] if refusals else None
+    # The move ceiling standing **alone**. Every other guard refuses for a
+    # reason a first-order line cannot answer, and the weekend gap that cost
+    # $132 a contract was a $5.30 move *and* a 2.73-day book: bounding on the
+    # move alone would have reinstated it. See `BOUND_PAST_MAX_MOVE`.
+    bounding = (BOUND_PAST_MAX_MOVE and len(refusals) == 1
+                and refusals[0][0] == MOVE_CEILING)
 
     for q in quotes:
         mid = getattr(q, "mid", None)
@@ -562,6 +885,37 @@ def shift_marks(
             continue
         occ = q.occ_symbol
         delta = getattr(q, "delta", None)
+
+        # The refusals that cost nothing to take come first, because this walks
+        # the whole book on the entry path -- 4,720 quotes -- and a contract
+        # nobody holds needs neither a convexity term nor a sentence.
+        if only is not None and occ not in only:
+            out[occ] = _recorded(mid, book_age_s, _NOT_HELD)
+            continue
+        if delta is None or not math.isfinite(delta):
+            out[occ] = _recorded(mid, book_age_s, _NO_DELTA)
+            continue
+        if not SHIFT_DELTA_MIN <= abs(delta) <= SHIFT_DELTA_MAX:
+            out[occ] = _recorded(mid, book_age_s, _out_of_band(delta))
+            continue
+
+        if refuse:
+            # Past the ceiling and nothing else wrong: the mark is bounded
+            # rather than abandoned, in the adverse direction only, to first
+            # order only. `BOUND_PAST_MAX_MOVE` carries the measurement and the
+            # three restrictions; this is the arithmetic.
+            slide = delta * move
+            if not (bounding and slide < 0.0):
+                out[occ] = _recorded(mid, book_age_s, refused_because)
+                continue
+            floor = max(mid + slide, 0.0)
+            out[occ] = Mark(value=round(floor, 4), basis="shifted",
+                            effective_age_s=live_spot_age_s,
+                            shift=round(floor - mid, 4), recorded=mid,
+                            slide=round(slide, 4), convexity=None,
+                            reason=refused_because, bound=True)
+            continue
+
         # The *book's* gamma, beside the book's own delta, never one solved
         # here from the book's volatility: the two terms of one Taylor
         # expansion have to come from one snapshot, and mixing a vendor delta
@@ -575,16 +929,12 @@ def shift_marks(
             0.5 * gamma * move * move
             if gamma is not None and math.isfinite(gamma) and gamma > 0.0
             else None)
-        eligible = (
-            not refuse
-            and delta is not None
-            and SHIFT_DELTA_MIN <= abs(delta) <= SHIFT_DELTA_MAX
-            and (only is None or occ in only)
-            and (convexity is not None or abs(move) <= LINEAR_MOVE_MAX)
-        )
-        if not eligible:
-            out[occ] = Mark(value=mid, basis="recorded",
-                            effective_age_s=book_age_s, recorded=mid)
+        if convexity is None and abs(move) > LINEAR_MOVE_MAX:
+            out[occ] = _recorded(
+                mid, book_age_s,
+                f"the book publishes no usable gamma for it and the "
+                f"${move:+.2f} move is past the ${LINEAR_MOVE_MAX:.2f} ceiling "
+                f"a first-order-only correction stays inside")
             continue
 
         slide = delta * move
@@ -593,8 +943,10 @@ def shift_marks(
             # A correction that prices a contract at or below zero has left the
             # range where this expansion means anything. The recorded mid is
             # wrong but it is at least a price the market printed.
-            out[occ] = Mark(value=mid, basis="recorded",
-                            effective_age_s=book_age_s, recorded=mid)
+            out[occ] = _recorded(
+                mid, book_age_s,
+                f"the correction prices it at ${shifted:+.2f}, at or below "
+                f"zero, where this expansion stops meaning anything")
             continue
         out[occ] = Mark(value=round(shifted, 4), basis="shifted",
                         effective_age_s=live_spot_age_s,
@@ -603,3 +955,92 @@ def shift_marks(
                         convexity=(None if convexity is None
                                    else round(convexity, 4)))
     return out
+
+
+def _grouped(rows: list[tuple[str, str | None]]) -> str:
+    """``occ, occ: why`` groups, one per distinct sentence.
+
+    Grouped rather than listed per contract because on a cycle-level refusal
+    every held contract carries the *same* sentence, and a line that repeats a
+    forty-word refusal once per position is a line that gets skimmed.
+    """
+    groups: dict[str, list[str]] = {}
+    for occ, why in rows:
+        groups.setdefault(why or "no reason recorded", []).append(occ)
+    return "; ".join(f"{', '.join(sorted(occs))}: {why}"
+                     for why, occs in sorted(groups.items(),
+                                             key=lambda kv: sorted(kv[1])[0]))
+
+
+def uncorrected_note(marks: dict[str, Mark], held) -> str | None:
+    """What the held book is priced on, in words, or ``None``.
+
+    The per-contract sibling of :func:`refusal_reason`, and it exists for the
+    same measured reason. ``refusal_reason`` answers for the cycle and carries
+    no delta term, so on a book where no held contract can reach
+    :data:`SHIFT_DELTA_MIN` it returns ``None``: the loop's "marks not corrected
+    this cycle" line never printed, and ``/api/freshness`` published
+    ``correction_refused_because: null`` beside ``shifted_count: 0`` and
+    ``acting_on: "recorded"``. An operator reading that panel was told the
+    correction was available and that nothing had refused it, on a book where it
+    was structurally unreachable -- for the whole of the era when the $250 cap
+    could not buy a contract at ``|delta|`` 0.30.
+
+    **Four groups, because the first version had two and over-reported the
+    book with both of them.** Review found it counting a held contract that had
+    no mark at all as corrected -- ``occ in marks`` was a condition of being
+    *blind*, so absence fell into the corrected numerator -- and returning
+    ``None`` on a whole book of bounded marks, because a bound carries
+    ``basis="shifted"`` and the filter asked only whether a mark was modelled.
+    Both are the same error as the one this function was written to remove: a
+    report that flatters a book the exit rules are about to act on.
+
+    So a held contract is on the **measured correction**, on a one-sided
+    **bound** (:data:`BOUND_PAST_MAX_MOVE` -- modelled, but never the number
+    the 84.1% was scored on), on a **recorded** mid -- this book's or, through
+    the loop's fallback, an earlier one's -- or it has **no mark at all**. Only
+    the first is silent.
+
+    ``None`` when every held contract is on the measured correction, because a
+    note that prints on a healthy cycle is a note nobody reads on a bad one.
+
+    One computer of the answer, so the log line and anything that reports it
+    cannot drift apart -- exactly the property ``refusal_reason`` was written to
+    give the cycle-level refusal.
+    """
+    held = [occ for occ in held]
+    if not held:
+        return None
+    corrected: list[str] = []
+    bounded: list[tuple[str, str | None]] = []
+    recorded: list[tuple[str, str | None]] = []
+    unpriced: list[str] = []
+    for occ in held:
+        m = marks.get(occ)
+        if m is None:
+            unpriced.append(occ)
+        elif not m.is_modelled:
+            recorded.append((occ, m.reason))
+        elif m.bound:
+            bounded.append((occ, m.reason))
+        else:
+            corrected.append(occ)
+    if len(corrected) == len(held):
+        return None
+
+    parts = [f"{len(corrected)} of {len(held)} held contracts are priced on "
+             f"the measured correction"]
+    if bounded:
+        parts.append(f"{len(bounded)} on a one-sided lower bound rather than "
+                     f"the correction -- {_grouped(bounded)}")
+    if recorded:
+        # "a recorded mid", not "the book's own": the loop's fallback prices a
+        # held contract the chosen snapshot does not quote from an *earlier*
+        # snapshot, and that mark is recorded too. Which book it came from is
+        # in the contract's own sentence.
+        parts.append(f"{len(recorded)} on a recorded mid -- "
+                     f"{_grouped(recorded)}")
+    if unpriced:
+        parts.append(f"{len(unpriced)} with no mark at all this cycle -- "
+                     f"{', '.join(sorted(unpriced))}")
+    return "; ".join(parts)
