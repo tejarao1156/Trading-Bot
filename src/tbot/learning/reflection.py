@@ -39,7 +39,20 @@ class Outcome:
     friction: float | None
     fees: float | None
     holding_s: float
-    benchmark_move: float = 0.0     # underlying move over the same window
+    benchmark_move: float | None = None
+    """The underlying's move over the window the position was actually on.
+
+    ``None`` when that window could not be established, on the same convention
+    as ``friction`` and ``fees`` above and for the same reason: 0.0 here is the
+    claim that the stock did not move, which is a measurement, and nobody made
+    it. `LearningLoop._spot_at` used to answer an unmeasurable window with the
+    caller's *current* spot, so after a restart inside the sixty-minute horizon
+    the lesson was measured to the settle instant instead of to the exit.
+    Verified on the live ledger: TSLA260916C00385000 was held 300.9 seconds and
+    stored ``benchmark_move: -0.025940638``, which is the move to the resolve
+    time an hour later; the move over its own five minutes was -1.446%. The row
+    went into the precedent book stamped ``horizon_minutes: 5``.
+    """
 
     @property
     def costs_known(self) -> bool:

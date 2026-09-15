@@ -112,6 +112,17 @@ class Calibration:
     adjustments: list[Adjustment] = field(default_factory=list)
     updated_at: str | None = None
     observations: int = 0
+    refused_sources: dict[str, int] = field(default_factory=dict)
+    """Names that reached the source bucket but are not sources, and their counts.
+
+    Empty when the writer is behaving. Non-empty means something upstream is
+    feeding this function strings that are not news outlets, and the number
+    beside each is how many graded trades were filed under it -- which is
+    exactly how much source evidence has been lost.
+
+    It exists because the failure it records was silent and plausible. See the
+    refusal in :func:`calibrate`.
+    """
 
     @property
     def is_learning(self) -> bool:
@@ -119,12 +130,22 @@ class Calibration:
         return bool(self.adjustments)
 
     def summary(self) -> str:
+        # The refusal is said out loud, because the thing it catches is a writer
+        # defect and a writer defect that is only visible in a field nobody
+        # reads is the same as one that is invisible.
+        refused = (
+            f"; {len(self.refused_sources)} name(s) reached the source bucket "
+            f"that are not sources and were refused "
+            f"({', '.join(sorted(self.refused_sources))})"
+            if self.refused_sources else ""
+        )
         if not self.is_learning:
             return (
                 f"no adjustments yet: {self.observations} observations, "
-                f"all thresholds at their priors"
+                f"all thresholds at their priors{refused}"
             )
-        return f"{len(self.adjustments)} learned adjustments from {self.observations} observations"
+        return (f"{len(self.adjustments)} learned adjustments from "
+                f"{self.observations} observations{refused}")
 
     # ------------------------------------------------------------ persistence
     def as_dict(self) -> dict:
@@ -148,6 +169,7 @@ class Calibration:
             "adjustments": [asdict(a) for a in self.adjustments],
             "updated_at": self.updated_at,
             "observations": self.observations,
+            "refused_sources": self.refused_sources,
         }
 
     def save(self, path: str | Path) -> None:
@@ -178,6 +200,7 @@ class Calibration:
             adjustments=[Adjustment(**a) for a in raw.get("adjustments", [])],
             updated_at=raw.get("updated_at"),
             observations=int(raw.get("observations", 0)),
+            refused_sources=raw.get("refused_sources", {}),
         )
 
 
@@ -252,14 +275,41 @@ def calibrate(
         cal.path_performance[path] = entry
 
     # --- source reliability, from whether a source's news preceded a move -----
+    refused: dict[str, int] = {}
     by_source: dict[str, list[Reflection]] = {}
     for r in usable:
         for s in r.sources:
             by_source.setdefault(s, []).append(r)
     for source, rows in by_source.items():
+        if source not in prior_source_weights:
+            # A name with no prior is not a source, and a weight learned for one
+            # is not a measurement of anything.
+            #
+            # What this catches, measured against HEAD: the live writer passes
+            # the five confidence-factor NAMES as a reflection's sources --
+            # ('chart','data','flow','news','precedent') for a desk trade,
+            # ('opening_drive',) for a drive trade -- so every news-path
+            # reflection ever written carries the same constant tuple and the
+            # feed that carried the headline is nowhere in the record. This loop
+            # then read `prior_source_weights.get("flow", 0.30)`, moved a third
+            # of the way toward the measured hit rate, and wrote "source:flow:
+            # raised from 0.30 to 0.42 on 34 observations, hit rate 65%".
+            # `set_learned_reliability` installed all five, `calibration.json`
+            # recorded five learned adjustments, and the dashboard showed the
+            # bot learning about its sources. Not one of the five named a
+            # source, and reuters_business sat at its untested 0.80 throughout.
+            #
+            # The default was the whole mechanism: 0.30 made a name that had
+            # never been heard of indistinguishable from a real but poorly
+            # regarded outlet, so the defect produced a plausible number instead
+            # of an error. Refusing here makes it visible on the first cycle.
+            # It cannot suppress a real source: the live caller passes
+            # `dict(SOURCE_RELIABILITY)`, all 31 of them.
+            refused[source] = len(rows)
+            continue
         if len(rows) < MIN_SOURCE_SAMPLE:
             continue
-        prior = prior_source_weights.get(source, 0.30)
+        prior = prior_source_weights[source]
         rate = _hit_rate(rows)
         # Move a third of the way toward the evidence. A full jump would let one
         # unusual month erase a reputation built over years.
@@ -335,6 +385,7 @@ def calibrate(
             reason="75th percentile of realised fill against the repriced estimate",
         ))
 
+    cal.refused_sources = refused
     cal.adjustments = adjustments
     return cal
 

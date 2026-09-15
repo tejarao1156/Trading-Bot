@@ -77,7 +77,7 @@ def attribute(
     exit_price: float,
     quantity: int,
     spot_in: float,
-    spot_out: float,
+    spot_out: float | None,
     delta_at_entry: float | None,
     theta_at_entry: float | None,
     iv_in: float | None,
@@ -91,10 +91,21 @@ def attribute(
     First order, using the greeks recorded at entry. Those are the greeks the
     decision was actually made on, so an attribution built from them explains the
     decision rather than explaining the market after the fact.
+
+    ``spot_out`` is ``None`` when the underlying was never observed within
+    tolerance of the moment the position ended, and then the delta leg is
+    unmeasured rather than zero. The caller used to substitute the entry spot,
+    which made ``spot_out - spot_in`` exactly 0 and sent the verdict down one of
+    two false branches: "profitable while the underlying went the wrong way" on
+    a winner, and "wrong on direction: $0 lost on the move itself" on a loser.
+    Both are confident sentences about a move nobody measured, and the module
+    docstring's own rule is that guessing a term "would produce a confident
+    explanation of a trade nobody measured, which is worse than admitting the
+    trade is unexplained".
     """
     mult = 100.0 * max(1, abs(quantity))
 
-    d_pnl = (None if delta_at_entry is None
+    d_pnl = (None if delta_at_entry is None or spot_out is None
              else delta_at_entry * (spot_out - spot_in) * mult)
     t_pnl = (None if theta_at_entry is None
              else -abs(theta_at_entry) * holding_days * mult)
@@ -106,16 +117,23 @@ def attribute(
     explained = sum(known) - (fric or 0.0)
     unexplained = None if not known else net - explained
 
+    # Which half is missing, so the verdict names it. "No delta was recorded"
+    # and "the underlying was never observed at the exit" are different repairs.
+    missing = ("no delta was recorded at entry" if delta_at_entry is None
+               else "the underlying was never observed at the moment this "
+                    "position ended")
     cause, lesson = _read(net=net, d=d_pnl, t=t_pnl, v=v_pnl, f=fric,
                           holding_days=holding_days, entry_price=entry_price,
-                          quantity=quantity, unexplained=unexplained)
+                          quantity=quantity, unexplained=unexplained,
+                          missing=missing)
     return Attribution(net=net, delta_pnl=d_pnl, theta_pnl=t_pnl, vega_pnl=v_pnl,
                        friction=fric, unexplained=unexplained,
                        primary_cause=cause, lesson=lesson)
 
 
 def _read(*, net, d, t, v, f, holding_days, entry_price, quantity,
-          unexplained=None) -> tuple[str, str]:
+          unexplained=None, missing="no delta was recorded at entry"
+          ) -> tuple[str, str]:
     """Name the dominant cause and write the lesson it implies.
 
     Written by code rather than by a language model. The record itself has to be
@@ -123,8 +141,8 @@ def _read(*, net, d, t, v, f, holding_days, entry_price, quantity,
     """
     if d is None:
         return "unmeasured", (
-            "no delta was recorded at entry, so this trade cannot be explained. "
-            "It is excluded from any lesson rather than guessed at."
+            f"{missing}, so this trade cannot be explained. "
+            f"It is excluded from any lesson rather than guessed at."
         )
 
     costs = {"theta": -(t or 0.0), "friction": (f or 0.0)}
