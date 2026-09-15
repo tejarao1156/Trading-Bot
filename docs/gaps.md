@@ -372,6 +372,98 @@ strategies, 30+ trades over 15+ trading days, net positive after costs, Wilson
 lower bound above breakeven. Today 0 of 24 books qualify. Three venues on an
 unvalidated strategy is three ways to lose money instead of one.
 
+#### Corrections to the first draft of that PRD, 2026-09-14 evening
+
+A 122-agent requirements trace of the document against this repository, each
+finding attacked by two skeptics, found **eight claims that were wrong**. They
+are corrected in the artifact; recorded here because each is a fact about this
+codebase that will be wrong again if it is not written down.
+
+| Claim in the draft | What is actually true |
+|---|---|
+| "The `bot_config` overlay outranks both `DEFAULTS` and every `TBOT_*` variable" | **True this morning, false now.** `apply_overlay` (`config_sync.py:136-142`) pins every key the environment explicitly sets, drops the row and names it in the log. Precedence is **host env > .env > bot_config > DEFAULTS**, held by three tests. The draft lifted the pre-fix sentence from 4.3 above without its "FIXED" |
+| The real precedence hole | Unstated, and worse than the one described. `ENV_OVERRIDES` is `TBOT_<KEY>` generated from `DEFAULTS` (`config.py:532`), so a per-venue name outside that pattern is unreadable by `load_config`, unpinnable by `env_set_keys`, **and** refused as a settings row by `config_table.py:229`. It is silently nothing. **Every per-venue key must be declared in `DEFAULTS` under its `TBOT_*` name** |
+| "43 commits · 1 venue live", and a box drawn with a filled Webull trade | **No order has ever been submitted to Webull.** `select venue,count(*) from fill` returns `simulator｜2`. Step 1 gains a precondition: one real sandbox order, submitted, filled, reconciled and booked, before anything is generalised |
+| Mandates of $500 + $2,000 + $500 | A $3,000 desk drawn as settled fact against a **$500** float. $2,000 for IBKR was invented by the document; the operator stated no figure. Every per-venue `CAPITAL` is unset until the one-book-or-three decision, and declaring mandates that sum above the float is a startup error, not a sizing question |
+| Venue cash "turns a $217 cap into $250,000" | Wrong gate. `max_cost_per_contract` is a hard $250 and does not scale. What scales with equity is **R2 at 50%**, R15's 60% exposure ceiling, R7's friction budget and both halts -- which against $1,000,000 would never fire |
+| `ROBINHOOD_MAX_TRADES_PER_DAY=4` | The operator's ceiling was **3-4 a week**. Four a day is up to twenty a week, five times what was asked, on a real-money account. No weekly counter exists in the code, so the key as written could not express the requirement |
+| "the lab books should reach the sample floor in about three sessions" | Wrong twice. They have taken **no** trades (`/api/lab`: 0 cycles, its own diagnosis "the lab has not run"), and the floor is 30 observations **and** `MIN_TRADING_DAYS` 15, **per book**, at one entry a session. Fifteen trading days is three calendar weeks from a book's first trade, so **the readiness gate cannot return a pass inside the two-week window** |
+| Disabled venues drawn RED and AMBER in the box mock | Contradicted both the state matrix above it and the operator's own instruction. Colour is a function of (enabled, last reading) only; a disabled venue never produces a red box and never contributes an alarm |
+
+**Six things the trace found missing that are now in the PRD**: a sixth and
+seventh health state (`never checked`, `not configured`) plus a staleness axis
+that turns a stale green amber; what each state *does* to trading, which with
+three venues is a halt-scoping rule rather than a display rule; the ping's time
+budget as a number, because red is only reachable by letting a timeout elapse;
+an absent/malformed table where a missing limit means **zero, never the global**
+(the global `max_trades_per_day` is 500); per-venue commission and day-trade
+policy; and the reconcile path, which is the larger per-cycle call and whose
+failures must be scoped per venue.
+
+**And one that changes what the per-venue keys are worth**: three global caps
+dominate every per-venue ceiling and are not named in the draft --
+`max_concurrent_positions` 1, `daily_trading_budget` $450,
+`max_total_exposure_fraction` 0.60. At a $500 float the first open position
+anywhere on the desk refuses every venue's next entry, so per-venue trade
+ceilings cannot bind until those are raised deliberately.
+
+**The simulator has executed 100% of this system's fills** and appears in none
+of the venue machinery. It gets a box.
+
+---
+
+## 9. The whole-app sweep, 2026-09-14 evening
+
+Six lenses over the entire application -- unwired components, the money, thread
+safety, production readiness, data honesty, and what a second venue breaks --
+then two skeptics per finding, each told to refute and to default to refuted when
+uncertain. **39 raw, 25 survived, 21 distinct after deduplication.** Fourteen of
+the refutations were correct and those findings are not here.
+
+Every item below was verified against the running system or by executing the real
+modules, not by reading. Nothing here is fixed. Ordered by what it costs.
+
+### 9.1 Blockers
+
+| # | Gap | Where |
+|---|---|---|
+| B1 | **The bid-ask spread is subtracted twice from every daily-loss figure.** `day_loss_fraction` computes `-(realised_on(day) - friction_spent(day))`, but `realised_on` is built from recorded **fill prices**, which already crossed the spread; `friction_by_day` then charges one full spread per round trip on top. A $500 book, one contract bought at 1.20 and sold at 1.00 on a 0.20 spread with the stock unmoved, reports a 8.3% day loss against a real 4.0%. **Both the kill switch and the losing-streak halt therefore fire at roughly half the loss they claim, and the documented interlock with the drawdown halt is broken**: a session ending 34% down can halt for the day while `float_state` reports `breached: False` and no operator approval is required. | `risk/portfolio.py:415`, `risk/losing_streak.py:131` |
+| B2 | **The single-instance lock is built, tested 36 ways, and never acquired.** `acquire_for_process` spells out the call `main` should make; nothing calls it. Live proof taken while pid 6350 traded: no `~/.trading-bot/tbot.lock`, and `/api/resilience` returns `data_dir_owner: {state: "free", detail: "no process holds this data directory"}` -- the one panel built to answer "is a second bot running" asserting nobody is, unconditionally. One `tbot --serve --port 8788`, or a launchd restart overlapping a draining predecessor, gives two processes one ledger, one venue and two `submit()` paths. | `ops/instance_lock.py:654`, `app.py:2447` |
+| B3 | **A cycle that overruns its deadline refuses to send EXITS.** `_run_exits` calls `_offer_budget` before every exit; `WebullBroker.set_cycle_budget` clamps to `max(0, min(s, 8))` and `submit` raises before placing anything under `MIN_SUBMIT_BUDGET_S`. So on any cycle where 29 of the 30 seconds are gone, every exit is refused before it reaches the venue -- a stop that never gets sent. **Measured 27 times today.** Exits deliberately run unconditionally at `may_close`; the budget then overrides that. | `engine.py:1166`, `broker/webull.py:843` |
+| B4 | **`publish_view` never passes `spot_disagreement`**, so `build_view` takes the documented "caller that passes nothing" path: 0 of ~4,500 marks shifted, `entry_cost` falls back to the stale recorded cost, and the gamma regime is struck at the book's 900-second spot. The corroboration exists in the process -- `spot_rotation.gap_against` is computed at `app.py:1937` -- but inside a closure the view cannot see. Worse than the miss: the panel then publishes *"the live spot is uncorroborated"* as the reason, which is false. | `app.py:918-926` |
+| B5 | **`marketview.entry_limit` has no production caller.** Both live entry paths still price off `rp.marketable_limit("buy")` alone, so today's entry-correction commit landed only its candidate-book half. Its own measured justification: 19 of 185 candidates had a limit below the true live ask by a median of $25.29, against a $10.00 median round-trip friction. On a stale book the order rests and never fills while the strategy believes it is in the market -- the exact failure CLAUDE.md section 4 records for tick rounding, at 30x the magnitude. `OrderIntent` also carries no limit basis, so the ledger cannot tell a modelled limit from a printed one. | `compute/marketview.py:507`, `app.py:1189`, `app.py:1631` |
+| B6 | **An order that fills further after the cycle ends is never booked.** `_fills_from_row` emits one `Fill` carrying the venue's *cumulative* quantity; `_book_discovered` filters by leg index, so a later, larger cumulative on the same order is dropped -- silently, down the path documented as "the ordinary case, and the one that must stay silent". Buy 2, one fills in-cycle, the cancel times out, the remainder fills a minute later: the venue says 2 of 2 forever, the book holds 1, and one contract sits at the venue for the rest of its life against a measured 27%-a-day decay. | `engine.py:732` |
+| B7 | **Two dashboard handlers still read the loop's shared SQLite connection without the write lock**, and consume rows outside their own error guard: `order_details` (no lock, no row-shape guard, reached from `/api/webull`) and `/api/refusals` (two unlocked `fetchall()`s whose rows are consumed outside the `try`). Same class as the two live 500s fixed this morning, same shape, missed twice. | `storage/roundtrips.py:204`, `web/api.py:3071` |
+| B8 | **A full-capability cycle that proposes nothing records no reason at all.** `propose` has six bare `continue`s and none touches `result.errors`; when the scorer returns an empty list the loop does not even run. Reproduced live on HEAD: L4, a 2,297-contract chain, 80 affordable, `cands=0 errors=[] rejection rows=0`. Indistinguishable from a crashed proposer. **The regression test named after this exact mistake is red on HEAD.** Section 8 says the product of the next two weeks is the collected record of what was considered and what stopped it; on these cycles there is no record. | `app.py:1620` |
+
+### 9.2 Majors
+
+| # | Gap | Where |
+|---|---|---|
+| M1 | A **sell larger than the position** takes the reducing branch, re-bases `avg_cost` to the fill price and lets quantity go negative -- an uncovered short on the book, which `_run_exits` then sells again every cycle. `Engine._unbookable` already refuses exactly this on the discovery path, with the reasoning written out; the submit path has no equivalent. Two paths into one book with opposite policies. | `risk/portfolio.py:238` |
+| M2 | **Fills are stored with the venue's own UTC offset** and both readers `ORDER BY` that TEXT column, i.e. lexicographically. `'...T09:40:00-04:00'` sorts before `'...T13:35:00+00:00'` though it is five minutes later. `rebuild_portfolio` is the authoritative boot read, so a second venue in another zone can replay a sell before its buy -- which `apply_fill` refuses and discards. | `storage/trades.py:157`, `:375`, `roundtrips.py:316` |
+| M3 | The **robots.txt gate for `api.nasdaq.com` is never consulted.** `nasdaq_allowed` defaults to False, is exported, has nine test references and zero callers, while the Nasdaq chain client is registered unconditionally in the router. The host publishes a blanket `Disallow: /`. Setting `TBOT_ALLOW_NASDAQ=0` changes nothing today. | `data/spot.py:222`, `app.py:2111` |
+| M4 | **`record_account_snapshot` has no caller** -- `account_snapshot` is still 0 rows on the live ledger, which is the condition its own docstring describes in the past tense. No equity path, no reserve split and no `friction_spent_today` survives a restart, and the bot has restarted six times in four days. | `storage/trades.py:303` |
+| M5 | **`commission_per_contract` is read from the un-overlaid config.** `fees.commission_per_contract()` calls a bare `load_config()` -- DEFAULTS plus environment, no `bot_config` overlay -- so the settings row IBKR will need is inert while `/api/status` shows it applied. | `broker/fees.py:124` |
+| M6 | **SIGTERM under `--serve` never stops the trading loop.** Handlers install only on the main thread, uvicorn owns the signals, and `create_app` registers no shutdown hook. `app.close()` then tears down the fetcher, five httpx clients, the venue adapter and the mirror while a cycle is in flight, and the daemon thread dies before its `finally`. | `app.py:2695-2719` |
+| M7 | **Everything `run_once` does before `Engine.tick` is outside every budget and every measurement** -- the chart read (25s + 20s fallback), the quote (10s), the spot poll (5s) and the venue health round trip. `tick` then starts a fresh 30-second deadline, so a 100-second cycle reports `elapsed_s` of 30 with no `INGEST_SLOW` row and nothing saying why. | `app.py:304` |
+| M8 | **The Postgres mirror copies one table of twenty-five** -- `chain_summary` and `bot_config` -- and blanks `atm_iv` and `put_call_oi_ratio` on the rows it does send. "Local disk is the primary store, Postgres is a mirror" is the stated recovery position; the mirror holds no fill, no order, no decision, no refusal. Its `status()` is on no panel. | `app.py:672`, `:676` |
+| M9 | **No build identity and no rollback.** The service runs an editable install of the working tree: whatever is in `src/` at the next restart is what trades. `version` has read `0.1.0` across every commit, no `__version__` or SHA exists anywhere, and `/api/status` carries none. No result -- fill, decision or cycle -- can be attributed to the code that produced it. | `pyproject.toml:3`, `ops/service.py:89` |
+| M10 | **`/api/freshness` computes the spot-disagreement veto from one hand-picked source** (`view.quote.last`) instead of the rotation's widest gap, which is what the loop vetoes on and what `spot.py` argues for: "a corroboration check that quotes its friendliest source is not a check." The panel can show "correction: available" on a cycle the loop refused, and the inverse. | `web/api.py:2025-2026` |
+| M11 | **The cross-snapshot fallback `Mark` is built without `recorded=`**, which defaults to 0.0 while `value` holds the real mid. `/api/freshness` then publishes `recorded: 0.0` with a fabricated divergence and the held-positions table renders a $792 position's recorded price as **$0.00** -- most likely exactly when the router switches source mid-session. | `app.py:1973-1975` |
+| M12 | **The Nasdaq chain is seeded from the bar cache with no age bound.** Nasdaq publishes no underlying, so this seed sets every IV and every greek in the book. `get_regime` already declares a series older than 900s too stale to read -- but it only nulls `dashboard.intraday`, it never clears `bar_cache["series"]`, so the chart gives the series up and the chain keeps pricing from it. | `app.py:2145-2147` |
+| M13 | **The whole trading panel is Webull-by-name.** `WEBULL = "webull"` gates positions, trades, the mandate and the stranded list; a second venue's position becomes a bare `committed_elsewhere` number with no symbol, and when that venue is halted the panel serves `stranded: []` with `stranded_cost_basis: 0` -- alarming and simultaneously reporting nothing at risk. | `web/api.py:1293`, `:1486`, `:2229` |
+
+### 9.3 What the skeptics killed
+
+Recorded so they are not re-found. R7's friction counter lagging by half a round
+trip (no execution path -- R3 caps the spread first); the idempotency key having
+no venue component (true, but `Engine` holds exactly one broker, so it is a
+phase-2 item already in 8.1); the lab reading lessons without a point-in-time
+gate (the lab is not a backtest and never simulates a past date); the venue panel
+folding other venues into `committed` (the docstring was misread; the code
+handles it).
+
 ---
 
 ## Credentials
