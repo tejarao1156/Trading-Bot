@@ -12,6 +12,7 @@ Every test below fails when the list rots, which is the only thing that can
 stand in for the exchange calendar this event has never had.
 """
 import datetime as dt
+import re
 
 import pytest
 
@@ -212,3 +213,176 @@ def test_earnings_coverage_steps_over_an_announcement_that_has_been_confirmed():
                                  schedule=schedule)
     assert coverage.event is not None
     assert coverage.event.name == "Q4 2026 earnings"
+
+
+# ------------------------------------- provenance that describes its own date
+# A source string is only worth reading if it is about the date it is attached
+# to. `_CITED_DATE` pulls the example dates out of one, skipping the "as of
+# <date>" that stamps when the entry was last checked -- that one is about the
+# *entry*, not about the announcement.
+_CITED_DATE = re.compile(r"(?<![-\d])(?:\d{4}-)?(\d{2})-(\d{2})(?![-\d])")
+_SAME_PART_OF_MONTH_DAYS = 10
+
+
+def _cited_days(source: str) -> list[int]:
+    return [int(m.group(2)) for m in _CITED_DATE.finditer(source)
+            if source[max(0, m.start() - 6):m.start()] != "as of "]
+
+
+def test_no_scheduled_events_source_cites_another_events_dates():
+    """Both deliveries entries were stamped with the *earnings* cadence.
+
+    ``source`` was added so a reader could tell a date read off Tesla from a
+    date somebody extrapolated, and then two of the four entries cited a list of
+    dates that had nothing to do with them: Q3 2024 10-23, Q3 2025 10-22,
+    Q1 2026 04-22 and Q2 2026 07-22 are every one of them an *earnings*
+    Wednesday in the third or fourth week of the month, attached to delivery
+    releases dated 2026-10-02 and 2027-01-02. A provenance field that
+    misdescribes its own date is worse than no provenance at all, because it
+    reads as checked.
+
+    The first guard could not catch it: it asserted ``source.strip()`` and
+    nothing else, so any non-empty sentence passed. Two things are checked here
+    instead.
+
+    * Every example date a source cites must sit in the same part of the month
+      as the event it claims to explain. A cadence example three weeks away from
+      the date it supposedly produced is not explaining that date.
+    * No two events of *different kinds* may share a provenance string. Tesla
+      publishes deliveries in the first days of a quarter and earnings three
+      weeks later; one sentence cannot honestly be the source of both.
+    """
+    for event in TSLA_SCHEDULE:
+        own_day = event.when.astimezone(ET).day
+        for day in _cited_days(event.source):
+            assert abs(day - own_day) <= _SAME_PART_OF_MONTH_DAYS, (
+                f"{event.name} falls on day {own_day} of the month but its source "
+                f"cites an example on day {day}, which is a different part of the "
+                f"month and so a different kind of release: {event.source!r}")
+
+    for a in TSLA_SCHEDULE:
+        for b in TSLA_SCHEDULE:
+            if a.kind == b.kind:
+                continue
+            assert not a.source.startswith(b.source), (
+                f"{a.name} ({a.kind}) and {b.name} ({b.kind}) are sourced to the "
+                f"same sentence; deliveries and earnings do not share a cadence")
+
+
+# --------------------------------------- the halt has a date, so say it early
+# How much warning the suite gives before R17 stops accepting anything. The
+# alarm is a wall-clock assertion on purpose: CLAUDE.md's model is
+# `test_every_endpoint_the_api_serves_has_a_reader_in_the_page`, which "fails
+# the build rather than asking anyone to remember".
+_LEAD_DAYS = 14
+
+
+def _calendar_runs_out_at() -> dt.datetime:
+    """The moment ``TSLA_SCHEDULE`` stops being able to answer.
+
+    Either the first unconfirmed earnings date -- coverage goes blind the
+    instant a guess is behind us -- or the last entry if every one is confirmed.
+    """
+    earnings = sorted((e for e in TSLA_SCHEDULE if e.kind == "earnings"),
+                      key=lambda e: e.when)
+    assert earnings, "the calendar holds no earnings announcement at all"
+    for event in earnings:
+        if not event.confirmed:
+            return event.when
+    return earnings[-1].when
+
+
+def test_the_earnings_calendar_goes_red_before_r17_starts_refusing_everything():
+    """The halt had a date and nothing named it.
+
+    R17 refuses every entry intent from the moment ``earnings_coverage`` goes
+    blind -- including contracts that could not plausibly span an announcement.
+    That is the right direction, but the way the operator would have found out
+    is a refusal log, on the day, with the events panel beside it still
+    cheerfully counting down to an event the gate no longer trusts.
+
+    So the suite carries the date instead. This goes red ``_LEAD_DAYS - 1`` days
+    before the calendar stops covering the present, and the message names the
+    moment and what to do about it.
+    """
+    now = dt.datetime.now(ET)
+    runs_out = _calendar_runs_out_at()
+    assert earnings_coverage(now).covered, (
+        f"the earnings calendar stopped covering the present at "
+        f"{runs_out:%Y-%m-%d %H:%M %Z}, so R17 is refusing every entry intent "
+        f"right now: {earnings_coverage(now).gap}")
+    horizon = now + dt.timedelta(days=_LEAD_DAYS)
+    assert earnings_coverage(horizon).covered, (
+        f"the earnings calendar runs out at {runs_out:%Y-%m-%d %H:%M %Z}, "
+        f"{(runs_out - now).days} days from now. From that moment R17 refuses "
+        f"every entry intent until TSLA_SCHEDULE is refreshed against Tesla's "
+        f"own announcement. Replace the entry in place -- appending a later date "
+        f"beside the stale one does not clear it")
+
+
+def test_the_calendar_alarm_is_not_vacuous():
+    """The alarm above reads the wall clock, so today it is green by
+    construction and proves nothing on its own. This pins the boundary it
+    asserts: blind one second after the calendar runs out, and therefore red
+    ``_LEAD_DAYS - 1`` days before the halt begins.
+    """
+    runs_out = _calendar_runs_out_at()
+    assert not earnings_coverage(runs_out + dt.timedelta(seconds=1)).covered, (
+        "the calendar must go blind the instant its last trusted date passes")
+    fires_at = runs_out - dt.timedelta(days=_LEAD_DAYS - 1)
+    assert not earnings_coverage(fires_at + dt.timedelta(days=_LEAD_DAYS)).covered, (
+        f"the alarm must be red by {fires_at:%Y-%m-%d}, which is "
+        f"{_LEAD_DAYS - 1} days before the halt")
+
+
+# ----------------------------------------- how an operator actually refreshes
+def test_appending_a_confirmed_date_beside_a_stale_guess_does_not_clear_the_halt():
+    """Under time pressure an operator adds a line; they do not edit one.
+
+    ``earnings_coverage`` returns blind on the first past-unconfirmed earnings
+    entry even when a later *confirmed* entry exists, and that is deliberate: a
+    guess behind us cannot be stepped over merely because some later date is
+    confirmed, since the real announcement may sit between the two. But it means
+    appending Tesla's announced date while leaving the stale guess in place
+    leaves the bot halted, pointed at the stale guess.
+
+    The behaviour stays -- stepping over a guess is how a November contract gets
+    held through an announcement -- so the message carries the instruction
+    instead, and carries the stale entry's provenance so the operator knows
+    which line to replace.
+    """
+    schedule = [
+        ScheduledEvent("Q3 2026 earnings", dt.datetime(2026, 10, 21, 16, 5, tzinfo=ET),
+                       "earnings", source="extrapolated from the quarterly cadence",
+                       confirmed=False),
+        ScheduledEvent("Q3 2026 earnings (announced)",
+                       dt.datetime(2026, 10, 28, 16, 5, tzinfo=ET), "earnings",
+                       source="Tesla IR press release 2026-09-30", confirmed=True),
+    ]
+    when = dt.datetime(2026, 10, 26, 11, 0, tzinfo=ET)
+    coverage = earnings_coverage(when, schedule=schedule)
+    assert not coverage.covered, (
+        "a guess that has passed cannot be stepped over because a later date is "
+        "confirmed -- the real announcement may sit between them")
+    assert "2026-10-21" in coverage.gap
+    assert "extrapolated from the quarterly cadence" in coverage.gap, (
+        "the gap sentence must carry the stale entry's provenance; it is the only "
+        "place the operator ever sees `source`")
+    assert "in place" in coverage.gap, (
+        "the message must say that appending a line does not clear the halt")
+
+
+def test_r17_hands_the_operator_the_whole_reason_it_has_stopped():
+    """``EarningsCoverage.gap`` and ``ScheduledEvent.source`` have exactly one
+    runtime reader between them, and it is this refusal. If the detail stops
+    carrying them they are fields nobody reads, which is the defect CLAUDE.md
+    names: built, tested and never called.
+    """
+    after = dt.datetime(2027, 4, 21, 11, 0, tzinfo=ET)
+    v = r17_no_premium_across_earnings(
+        single_leg(quote=quote(expiry=dt.date(2027, 5, 21))),
+        ctx(now=after, asof=after.date()))
+    assert not v.passed
+    assert earnings_coverage(after).gap in v.detail
+    assert "extrapolated" in v.detail, (
+        "the refusal must say the date it ran out on was a guess, not a reading")

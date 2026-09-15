@@ -132,6 +132,17 @@ class EarningsCoverage:
         return self.event is not None
 
 
+# What actually clears a blind calendar, spelled out inside the gap sentence
+# because the shape an operator reaches for under time pressure is to *append*
+# Tesla's announced date and leave the stale guess where it is -- and that
+# leaves the bot halted. `earnings_coverage` stops at the first
+# past-unconfirmed entry and will not step over it however many confirmed dates
+# follow, because the real announcement may sit between the guess and them.
+_REFRESH_IN_PLACE = (
+    "Replace that entry in place with Tesla's announced date and mark it "
+    "confirmed; adding a later line beside it does not clear this")
+
+
 # Classes whose timing is knowable in advance. A delivery release is scheduled
 # even though its *content* is not.
 SCHEDULED_CLASSES = frozenset({
@@ -209,11 +220,23 @@ _FORWARD_LOOKING = re.compile(
 #     calendar the moment that date passes unconfirmed, instead of skipping
 #     ahead to January and waving a November contract through an announcement
 #     two days later.
+#   * Tesla's production-and-deliveries releases, each verified against the
+#     8-K filed the same day: Q3 2025 2025-10-02 (`tsla-20251002`), Q4 2025
+#     2026-01-02 (`tsla-20260102`), Q1 2026 2026-04-02 (`tsla-20260402`),
+#     Q2 2026 2026-07-02 (`tsla-20260702`). Every one the **second day of the
+#     quarter**, pre-open -- the two 2026 wires carry a 13:04-13:05 UTC
+#     timestamp, which is 09:04-09:05 ET.
 #   * `Q4 2026 deliveries` is stamped 2027-01-02, which is a **Saturday**, with
-#     2027-01-01 a market holiday. A release cannot land there. It is left
-#     alone and flagged rather than moved to the Monday, because that would be
-#     inventing a second date to cover the first; it is recorded so the operator
-#     fixes it against Tesla's announcement rather than against a pattern.
+#     2027-01-01 a market holiday. A release cannot land there, and the four
+#     verified releases above all fell on a weekday, so the real date is almost
+#     certainly Monday 2027-01-04. The entry is left alone and flagged rather
+#     than moved, for two reasons: moving it would be inventing a second date to
+#     cover the first, and it would *loosen* as much as it tightens -- the
+#     current window blacks out the 2026-12-31 session, and a window around
+#     2027-01-04 would not. What is recorded instead is the consequence, so the
+#     operator fixes it against Tesla's announcement: as it stands this entry
+#     blacks out no session at all near the release it names, because
+#     2027-01-01 is a holiday and 2027-01-02 and -03 are the weekend.
 #
 # Times are Eastern wall time, which is the clock the market keeps. They were
 # `dt.UTC` until 2026-09-15 and that was wrong twice a year by construction:
@@ -222,20 +245,41 @@ _FORWARD_LOOKING = re.compile(
 # January entry described itself as after the close and sat inside the session.
 # The deliveries time of day is nominal: the release is pre-open, and the
 # blackout window is measured in days, so the minute changes nothing.
-_CADENCE = ("extrapolated from Tesla's published cadence (Q3 2024 10-23, "
-            "Q3 2025 10-22, Q1 2026 04-22, Q2 2026 07-22); unconfirmed by Tesla "
-            "as of 2026-09-15")
+#
+# The two cadences are kept apart because they are two different observations.
+# One string covered all four entries until 2026-09-15, and it described the
+# earnings Wednesdays -- so both delivery entries, on the second of the month,
+# cited four dates in the third and fourth weeks of a month as their evidence.
+# A provenance field that misdescribes its own date is worse than none, because
+# it reads as checked, and the guard that was supposed to catch it asserted only
+# that the string was non-empty. What guards it now is
+# `test_no_scheduled_events_source_cites_another_events_dates`, which fails the
+# build rather than asking anyone to remember.
+_EARNINGS_CADENCE = (
+    "extrapolated from Tesla's published earnings cadence (Q3 2024 10-23, "
+    "Q3 2025 10-22, Q4 2025 01-28, Q1 2026 04-22, Q2 2026 07-22), every one a "
+    "Wednesday with results posted after the close; unconfirmed by Tesla "
+    "as of 2026-09-15")
+_DELIVERIES_CADENCE = (
+    "extrapolated from Tesla's production-and-deliveries cadence, which lands "
+    "on the second day of the new quarter, pre-open (Q3 2025 10-02, Q4 2025 "
+    "01-02, Q1 2026 04-02, Q2 2026 07-02, each read off the 8-K Tesla filed "
+    "that day); unconfirmed by Tesla as of 2026-09-15")
 
 TSLA_SCHEDULE: list[ScheduledEvent] = [
     ScheduledEvent("Q3 2026 deliveries", dt.datetime(2026, 10, 2, 9, 1, tzinfo=ET),
-                   "deliveries", source=_CADENCE, note="pre-open release"),
+                   "deliveries", source=_DELIVERIES_CADENCE,
+                   note="pre-open release"),
     ScheduledEvent("Q3 2026 earnings", dt.datetime(2026, 10, 21, 16, 5, tzinfo=ET),
-                   "earnings", source=_CADENCE + "; aggregators say 2026-10-28",
+                   "earnings",
+                   source=_EARNINGS_CADENCE + "; the aggregators say 2026-10-28",
                    blackout_days_before=3, note="after the close"),
     ScheduledEvent("Q4 2026 deliveries", dt.datetime(2027, 1, 2, 9, 1, tzinfo=ET),
-                   "deliveries", source=_CADENCE + "; 2027-01-02 is a Saturday"),
+                   "deliveries",
+                   source=_DELIVERIES_CADENCE + "; 2027-01-02 is a Saturday, so "
+                                                "this one cannot be right"),
     ScheduledEvent("Q4 2026 earnings", dt.datetime(2027, 1, 27, 16, 5, tzinfo=ET),
-                   "earnings", source=_CADENCE, blackout_days_before=3,
+                   "earnings", source=_EARNINGS_CADENCE, blackout_days_before=3,
                    note="after the close"),
 ]
 
@@ -320,19 +364,23 @@ def earnings_coverage(now: dt.datetime,
         if event.when > now:
             return EarningsCoverage(event)
         if not event.confirmed:
-            # The full provenance stays on the event rather than in this
-            # sentence: the sentence ends up in a rejection the operator reads
-            # in a panel, and a paragraph there is not read at all.
+            # The provenance goes in the sentence rather than staying on the
+            # event. This sentence is the only place `source` is ever read at
+            # runtime -- R17 puts it straight into the refusal the operator sees
+            # -- and without it the operator is told the calendar has stopped
+            # working but not which of four look-alike lines to replace.
             return EarningsCoverage(None, (
                 f"{event.name} was pencilled in for "
-                f"{event.when.astimezone(ET):%Y-%m-%d} and never confirmed; that "
-                f"date has passed, so whether the announcement is still ahead is "
-                f"unknown"))
+                f"{event.when.astimezone(ET):%Y-%m-%d} and never confirmed, and "
+                f"that date has passed, so whether the announcement is still ahead "
+                f"is unknown. Where that date came from: {event.source}. "
+                f"{_REFRESH_IN_PLACE}"))
 
     last = earnings[-1]
     return EarningsCoverage(None, (
         f"the calendar ends at {last.name} on "
-        f"{last.when.astimezone(ET):%Y-%m-%d} and has not been refreshed since"))
+        f"{last.when.astimezone(ET):%Y-%m-%d} and has not been refreshed since. "
+        f"Where that date came from: {last.source}. {_REFRESH_IN_PLACE}"))
 
 
 def is_in_event_window(now: dt.datetime,

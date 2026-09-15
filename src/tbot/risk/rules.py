@@ -588,9 +588,20 @@ def r17_no_premium_across_earnings(intent: OrderIntent, ctx: RuleContext) -> Ver
 
     So when the calendar cannot answer, this rule refuses. Refusing is the
     conservative direction and it is the one that gets noticed: the rejection
-    carries the reason, the operator sees it in the refusal log, and refreshing
-    one datetime clears it. The alternative is a gate that has quietly turned
-    itself off.
+    carries the reason and the failing entry's provenance, the operator sees it
+    in the refusal log, and replacing that one entry *in place* clears it --
+    appending Tesla's announced date beside the stale guess does not, because a
+    guess that is behind us cannot be stepped over. The alternative is a gate
+    that has quietly turned itself off.
+
+    **The halt has a date, and the suite carries it.** As this is written the
+    calendar runs out at 2026-10-21 16:05 ET -- the unconfirmed Q3 2026 entry --
+    so the first session R17 refuses outright is Friday 2026-10-23, the Thursday
+    before it already being inside the blackout.
+    ``test_the_earnings_calendar_goes_red_before_r17_starts_refusing_everything``
+    fails the build a fortnight before that rather than asking anyone to
+    remember, because the events panel beside the refusal log will still be
+    counting down cheerfully to a date this gate no longer trusts.
     """
     # Two strengths of evidence, so two strengths of rule.
     #
@@ -607,13 +618,20 @@ def r17_no_premium_across_earnings(intent: OrderIntent, ctx: RuleContext) -> Ver
     # Asked of `tbot.data.events` every time rather than bound at import, so a
     # refreshed calendar reaches the gate that reads it.
     coverage = earnings_coverage(ctx.now)
-    if coverage.event is None:
+    if not coverage.covered:
         # The calendar cannot say where the next announcement is, so this rule
         # cannot say that a contract does not span one. There is no safe
         # default: a silent pass here is the -11% trade, and it is invisible.
+        #
+        # `coverage.gap` carries the failing entry's own `source` with it, and
+        # this refusal is the one place either is read: `record_rejection`
+        # writes the detail to the ledger and `/api/refusals` serves it back, so
+        # the operator is told which of four look-alike lines has rotted and
+        # what to replace it with, not merely that something has.
         return Verdict.fail(
-            "R17", f"the earnings calendar cannot answer -- {coverage.gap}. No new "
-                   f"premium until it is refreshed against Tesla's announcement"
+            "R17", f"no new premium: the earnings calendar cannot answer, so "
+                   f"nothing can be shown not to span an announcement. "
+                   f"{coverage.gap}"
         )
 
     # Refusing every contract whose *life* spans the event is a much larger
