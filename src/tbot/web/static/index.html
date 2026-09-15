@@ -157,6 +157,14 @@
   tr.bs-HELD>td{background:var(--bh)}
   tr.bs-HELD>td:first-child{box-shadow:inset 3px 0 0 var(--bhe)}
   tr.bs-HELD>td:last-child{box-shadow:inset -3px 0 0 var(--bhe)}
+  /* The standing-sell rows. Same paint-on-td rule as the scale above, and the
+     same reason colour is never the only channel: every alarming row also
+     carries the word NOT CONFIRMED or a sentence naming what has no exit, so
+     the panel survives greyscale and a printout. */
+  tr.bad>td{background:var(--b1)}
+  tr.bad>td:first-child{box-shadow:inset 3px 0 0 var(--b1e)}
+  tr.warn>td{background:var(--b2)}
+  tr.warn>td:first-child{box-shadow:inset 3px 0 0 var(--b2e)}
   td.bstate{font-size:9.5px;letter-spacing:.12em;text-transform:uppercase;
     white-space:nowrap;font-variant-numeric:tabular-nums}
   .bs-UNSCORED td.bstate{color:var(--dim)}
@@ -431,6 +439,27 @@
       <th>Target</th><th>Stop</th><th>To go</th><th>Held</th><th>P&amp;L</th></tr></thead>
     <tbody id="positions"></tbody></table>
     <div id="targetwhy" class="muted" style="font-size:10px;margin-top:5px"></div>
+  </section>
+
+  <!-- The standing sell. A WINDOW, NOT A CONSOLE: there is no control in this
+       section and there must never be one. CLAUDE.md section 7 -- "an interface
+       that can act on the bot is a second path to trading that bypasses the
+       risk engine" -- and here the act would be a SELL, which is exactly why a
+       button looks harmless. Two sells against one long contract is a naked
+       short the moment the first fills.
+       tests/test_protection_panel.py::test_the_dashboard_cannot_touch_a_protective_order
+       parses this markup for <button>, <form>, <input>, <select> and onclick. -->
+  <section class="s6">
+    <h2>Standing sell <span class="tag" id="t-protection">what closes a position if this machine does not</span></h2>
+    <div style="margin:0 0 8px;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+      <span class="chip" id="c-protection">—</span>
+      <span class="muted" id="protectionhead" style="font-size:10px"></span>
+    </div>
+    <div class="halt" id="protectionbanner"></div>
+    <table><thead><tr><th>Contract</th><th>Held</th><th>Protection</th>
+      <th>Stop</th><th>Limit</th><th>Covers</th><th>Read</th><th>What that means</th></tr></thead>
+    <tbody id="protection"></tbody></table>
+    <div id="protectionnote" class="muted" style="font-size:10px;margin-top:6px"></div>
   </section>
 
   <section class="s6">
@@ -953,6 +982,161 @@ function renderTrades(d){
     const caret=row.querySelector(".caret");
     if(caret) caret.textContent=panel.hidden?"+":"−";
   };
+}
+
+// ---- The standing sell.
+//
+// One question, asked per open position: IF THIS MACHINE STOPPED RIGHT NOW,
+// WOULD ANYTHING CLOSE THIS? Every exit in risk/exits.py is a rule the bot
+// evaluates in memory once a cycle, so today the answer is no -- and the
+// venue-resident order that changes it ships switched off. The panel's job is
+// to say which of those two worlds this is, never to offer to change it.
+//
+// NOTHING IS DECIDED HERE. The endpoint computes `state`, `confirmed`, `stale`,
+// `alarm` and `alarm_level`; these two helpers look up a class and a label. A
+// second implementation of a decision is a second decision, and this dashboard
+// has already shipped one of those.
+
+function protectionRowClass(r){
+  if(!r||!r.alarm) return "";
+  // Two levels, and the distinction is the whole reason the colour still
+  // means something. Armed and unprotected is a fault. Switched off and
+  // unprotected is the shipped configuration -- true, worth seeing, and not
+  // red, because red that fires on every row of every refresh is red the
+  // operator stops reading. Same lesson as NORMAL_CYCLE_NOTES.
+  return r.alarm_level==="bad" ? "bad" : "warn";
+}
+
+function protectionState(r){
+  if(!r) return "no reading";
+  if(r.applicable===false) return "n/a";
+  const w=String(r.state||"unknown").toUpperCase();
+  // A reading is what the venue said AT read_at and nothing about now. Past
+  // the age the server calls current it keeps the venue's last word and stops
+  // being served as a fact: "WORKING" printed flat over a twenty-minute-old
+  // read asserts this position has an exit, which is the dashboard that looks
+  // fine while the feed is dead.
+  if(r.stale) return w+" — NOT CONFIRMED, that read is older than this page will call current";
+  if(r.confirmed===false) return w+" — NOT CONFIRMED";
+  return w;
+}
+
+function renderProtection(p){
+  const tb=$("protection"); if(!tb) return;
+  const chipEl=$("c-protection"), head=$("protectionhead"),
+        ban=$("protectionbanner"), note=$("protectionnote");
+  if(!p){
+    // The endpoint did not answer. That is not "nothing is protected" and it
+    // is not "everything is": it is this panel knowing nothing, and it has to
+    // read that way.
+    chip(chipEl,"no answer","dead");
+    head.textContent="/api/protection did not answer. Nothing below is current.";
+    if(ban){ban.className="halt"; ban.innerHTML="";}
+    note.textContent="";
+    tb.innerHTML='<tr><td colspan="8" class="empty">no reading</td></tr>';
+    return;
+  }
+  const rows=p.rows||[], unheld=p.unheld||[];
+  const exposed=rows.filter(r=>r.alarm&&r.applicable!==false);
+  // Three states, never two. "switched off" is not "protected" and it is not a
+  // measured failure either, so it gets its own word and its own colour.
+  if(!p.armed) chip(chipEl,"standing sell OFF","warn");
+  else if(p.alarms) chip(chipEl,`${p.alarms} unprotected or unconfirmed`,"dead");
+  else if(!rows.length) chip(chipEl,"nothing open","");
+  else chip(chipEl,"every position protected","live");
+  head.textContent=p.headline||"";
+
+  if(ban){
+    if(exposed.length||unheld.length){
+      const bad=exposed.some(r=>r.alarm_level==="bad")||unheld.length>0;
+      ban.className="halt on";
+      ban.innerHTML=(bad
+          ? `<b>⚠ ${exposed.length} OPEN POSITION`
+            +`${exposed.length===1?" IS":"S ARE"} NOT CONFIRMED PROTECTED</b><br>`
+          : `<b>⚠ NO STANDING SELL IS RESTING AT THE VENUE</b><br>`)
+        +`If this process stops, nothing closes `
+        +`${exposed.length===1?"it":"them"}: every exit this bot has is a rule `
+        +`it evaluates in memory once a cycle.`
+        +(exposed.length
+          ? `<span class="held">`
+            // The WHOLE OCC symbol. This is a row someone may have to act on by
+            // hand at the venue's own screen, and the expiry is half of what
+            // they would have to type.
+            +exposed.map(r=>`${esc(String(r.symbol||"unknown contract"))} `
+                +`×${r.quantity_held}`).join(" · ")
+            +`</span>`
+          : "")
+        +(unheld.length
+          ? `<span class="held">⚠ ${unheld.length} sell(s) resting against a `
+            +`contract the book no longer holds: `
+            +unheld.map(r=>esc(String(r.symbol||"unknown"))).join(" · ")
+            +` — if one fills, the account is short an option it does not own.`
+            +`</span>`
+          : "")
+        +`<span class="why">${esc(p.headline||"")}</span>`;
+    }else{
+      ban.className="halt"; ban.innerHTML="";
+    }
+  }
+
+  tb.innerHTML=protectionRows(p);
+  note.textContent=(p.published===false
+      ? "Nothing has published a protection reading to this dashboard, so every "
+        +"row above is unknown rather than 'no'. "
+      : "")
+    +`A reading older than ${Math.round((p.max_age_s||0)/60)} minutes is shown as `
+    +`not confirmed rather than as fact. `
+    +(p.note||"");
+}
+
+// The eight cells of one row, lifted out of renderProtection so a test can run
+// it over a real payload rather than grep the template it lives in.
+function protectionCells(r){
+  return `<td>${esc(String(r.symbol||"").slice(-9))}</td>`
+    +`<td>${r.quantity_held==null?"—":r.quantity_held}</td>`
+    // WHICH BOOK. The protective id digests the venue name, so a reading taken
+    // somewhere else says nothing about this position however good its state
+    // word looks. Named on the row rather than resolved, the way Position.venue
+    // records "<first>+<other>" when two fills disagree instead of picking one.
+    +`<td>${esc(protectionState(r))}${r.venue_disagrees?" \u26a0 read at "+esc(String(r.reading_venue||"?"))+", held at "+esc(String(r.venue||"?")):""}</td>`
+    // Unread is "not read", never $0.00. A stop rendered as zero says this
+    // position is to be sold at nothing, which is the "unknown is not zero"
+    // rule aimed at the one number where it would cost the most.
+    //
+    // Two decimals, always, and NOT the shared `money()`: it trims trailing
+    // zeros, so a $1.00 stop printed as "$1" on the first run of this panel.
+    // Every one of these is a tick-rounded option price and the cent is the
+    // whole point -- rounding a limit to the nearest tick once left orders
+    // resting for ever while the strategy believed it was in the market.
+    +`<td>${r.stop==null?'<span class="muted">not read</span>':"$"+Number(r.stop).toFixed(2)}</td>`
+    +`<td>${r.limit==null?'<span class="muted">not read</span>':"$"+Number(r.limit).toFixed(2)}</td>`
+    // "size not published" is a statement about a reading that came back. With
+    // no reading at all there is nothing to say about the size, and saying it
+    // anyway would claim the venue was asked.
+    +`<td>${r.quantity==null
+        ? (r.client_order_id==null
+            ? '<span class="muted">—</span>'
+            : '<span class="muted">size not published</span>')
+        : (r.quantity_held==null
+            ? `${r.quantity}`
+            : `${r.quantity} of ${r.quantity_held}`)}</td>`
+    // How long ago the venue answered, which is the only thing that makes the
+    // word in the state column mean anything.
+    +`<td class="muted">${r.read_age_s==null?"never":ago(r.read_age_s)+" ago"}</td>`
+    +`<td class="muted" style="font-size:10px">${esc(r.why||"")}</td>`;
+}
+
+// Every row of the table: the open book first, then any sell resting against a
+// contract the book no longer holds. The second group goes through the SAME
+// cell template rather than a copy of it -- a second template is a second set
+// of rules about when a price is a dash, and the endpoint already ships these
+// rows with `confirmed` and `stale` decided so it can.
+function protectionRows(p){
+  const rows=p.rows||[], unheld=p.unheld||[];
+  if(!rows.length && !unheld.length)
+    return '<tr><td colspan="8" class="empty">nothing is open, so there is nothing to protect</td></tr>';
+  return rows.map(r=>`<tr class="${protectionRowClass(r)}">${protectionCells(r)}</tr>`).join("")
+    + unheld.map(r=>`<tr class="bad">${protectionCells(r)}</tr>`).join("");
 }
 
 // How old a venue check may be before the panel calls it stale. The loop
@@ -1585,10 +1769,12 @@ async function refresh(){
   // /api/signals, /api/precedent and /api/refusals were served on every request
   // and read by nothing; tests/test_dashboard_render.py now enumerates the
   // routes so a new one cannot quietly join them.
-  const [sg,pr,rf,rt,od,fr,dd]=await Promise.all([get("/api/signals"),
+  const [sg,pr,rf,rt,od,fr,dd,pv]=await Promise.all([get("/api/signals"),
     get("/api/precedent"),get("/api/refusals"),get("/api/router"),
-    get("/api/opening_drive"),get("/api/freshness"),get("/api/drawdown")]);
+    get("/api/opening_drive"),get("/api/freshness"),get("/api/drawdown"),
+    get("/api/protection")]);
 
+  renderProtection(pv);
   renderDrawdown(dd);
   renderBlockers(bl); renderResilience(rs); renderWatchlist(wl); renderFeatures(ft);
   renderLab(lb); renderPnl(pl); renderTrades(tr); renderPotential(pt);

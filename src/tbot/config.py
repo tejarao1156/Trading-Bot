@@ -306,6 +306,32 @@ DEFAULTS: dict[str, Any] = {
     "spot_poll_min_interval_s": 120.0,
     # --- safety ---
     "dry_run": True,                    # never places an order until explicitly disabled
+    # The standing sell: one venue-resident protective STOP_LOSS_LIMIT per open
+    # position, so a position still closes when this machine does not.
+    #
+    # Off, and it ships off. Today **nothing** closes a position if the bot
+    # stops: every exit in `risk/exits.py` is a rule this process evaluates in
+    # memory once a cycle, so a crash, a deploy or a sleeping laptop leaves the
+    # contract open against a universe that decays 9% to 94% a day -- half the
+    # premium to time alone in 0.5 to 5.3 days -- towards an expiry that is
+    # worthless, because every contract under the $150 cap is out of the money.
+    #
+    # It is off anyway, because the thing it would place has never been placed.
+    # **No order of any type has ever gone through the Webull adapter.** That
+    # options accept LIMIT / STOP_LOSS / STOP_LOSS_LIMIT, that MARKET and
+    # TRAILING_STOP_LOSS are not supported on options, and that a sell on an
+    # option can only be DAY, are all *documented and not measured*; whether
+    # this account accepts any of it is unverified, and the installed SDK is no
+    # oracle -- its typed order-type enum sits on the deprecated v1 path while
+    # the v3 path this repo uses is a dict passthrough that validates nothing.
+    # The switch is what lets the first live protective order be a decision
+    # somebody makes, watched, rather than something that happens at the next
+    # restart.
+    #
+    # Read by `broker.webull.protective_orders_armed`, which `app.build` hands
+    # to the adapter. Every protective method is a no-op while it is off: no
+    # request of any kind, not a cheaper one.
+    "protective_orders_enabled": False,
     # Learning mode risks no money and exists to find out which evidence paths
     # work. The chart path has no measured standalone edge -- 1 of 42 indicator
     # rules survived over 4,626 five-minute bars, which is chance -- so outside

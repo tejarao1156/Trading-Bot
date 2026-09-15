@@ -25,6 +25,8 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from tbot.agents.panel import DIRECTIONAL_PRIOR  # noqa: F401  (re-exported for tests)
+from tbot.broker.base import VENUE_UNKNOWN, Protection, ProtectionState
+from tbot.broker.webull import PROTECTIVE_ORDERS_KEY, protective_orders_armed
 from tbot.compute.confidence import BANDS, assess_data, explain
 from tbot.compute.contracts import forward_table, week_table
 from tbot.compute.decision import ACT_THRESHOLD, _flow_factor, rank_contracts
@@ -73,6 +75,29 @@ __all__ = ["FEATURES", "CycleView", "DashboardState", "VenueStatus", "create_app
 
 _STATIC = Path(__file__).parent / "static"
 _STALE_AFTER_S = 180.0
+
+PROTECTION_READING_MAX_AGE_S = 300.0
+"""How old a standing-sell reading may be before this page stops calling it one.
+
+A :class:`~tbot.broker.base.Protection` is "a reading, not a record": it says
+what the venue reported at ``read_at`` and nothing about now. The loop takes one
+per cycle and a cycle is budgeted at 60 seconds, so five minutes is several
+missed publishes rather than a slow afternoon -- the same reasoning, and the
+same number, as the venue check the page already ages at
+``WEBULL_CHECK_STALE_S``.
+
+Past it a row keeps the venue's last word and loses ``confirmed``, and the page
+prints it as *not confirmed* rather than as fact. That direction matters: a
+WORKING reading twenty minutes old rendered as "protected" asserts that this
+position has an exit, which is precisely the dashboard that "looks fine while
+the feed is dead" -- and in this one case what it would be hiding is that
+nothing at the venue will close the position if this process stops.
+
+Served in the payload as ``max_age_s`` so the page does not hold a second copy
+of the number. The staleness itself is decided here, once, and the page renders
+the answer: a second implementation of a decision is a second decision, and this
+dashboard has already shipped one of those.
+"""
 
 NORMAL_CYCLE_NOTES = (
     "inside the session-end flatten window",
@@ -734,6 +759,41 @@ class DashboardState:
     ``connected`` must come from something the adapter actually asked the venue
     -- a 200 is not health, here as everywhere -- and ``balance`` must be the
     venue's figure and never the mandate.
+    """
+
+    protection: Mapping[str, Protection] | None = None
+    """The last standing-sell reading per OCC symbol, cached by the loop.
+
+    **The shape is the contract, and it is declared here rather than left to be
+    invented later** -- the same reason ``venue_status`` is declared with no
+    writer. ``/api/protection`` reads this and never calls the venue, because
+    the page polls every five seconds and one live call per refresh would put a
+    network round trip on the critical path of a 60-second cycle budget. The
+    loop has already read these rows: ``protection_state`` takes the cycle's
+    own ``list_order_open`` list precisely so one round trip serves every
+    position.
+
+    ``None`` is **not** an empty book. It means nothing has published a
+    protection reading to this dashboard, which is exactly the state the loop is
+    in before its first cycle and the state it is in for ever if the stage is
+    never wired. A position with no entry here is served as ``UNKNOWN`` and
+    never as ``NONE``: ``reconcile`` had to be made to raise rather than return
+    an empty list because "returning an empty list on a network error would
+    declare the venue empty", and the protective version of that mistake reads
+    *this position is naked*, whose cure is to place a sell on top of the one
+    that is very possibly already resting.
+
+    Nothing in the API writes it. The edit that fills it belongs beside the
+    other per-cycle publishes in ``app.TradingLoop.run_once`` -- step 4 owns
+    ``app.py`` and ``engine.py`` -- and is one statement::
+
+        self.dashboard.protection = self.engine.protection_readings()
+
+    keyed by ``Position.occ_symbol``, holding the :class:`Protection` the
+    adapter returned on *this* cycle. A carried-forward reading from an earlier
+    cycle is not a lie only because every row here is aged against
+    :data:`PROTECTION_READING_MAX_AGE_S` on the way out and stops being served
+    as a fact once it is older than that.
     """
 
     exit_rules: ExitRules | None = None
@@ -1654,6 +1714,291 @@ def _webull_positions(state: DashboardState) -> list[dict[str, Any]]:
     return out
 
 
+def _protection_row(pos, reading: Protection | None, *,
+                    armed: bool) -> dict[str, Any]:
+    """One open position, and whether a sell is standing at the venue for it.
+
+    Every branch below answers one question -- *if this process stopped right
+    now, would anything close this position?* -- and the four ways of getting
+    that wrong all have the same shape: an absence rendered as a reassurance.
+
+    * no reading at all is ``UNKNOWN``, never ``NONE``;
+    * a reading older than :data:`PROTECTION_READING_MAX_AGE_S` keeps the
+      venue's last word and loses ``confirmed``;
+    * a ``WORKING`` order whose size is unknown does not become a ``WORKING``
+      order that covers everything;
+    * an unread price is ``None`` and is never a number.
+    """
+    occ = pos.occ_symbol
+    held = int(pos.quantity)
+    applicable = _is_webull(pos.venue)
+
+    if not applicable:
+        # No venue, nothing to rest an order at, and no alarm. None of the four
+        # protective methods is on the `Broker` ABC, on the precedent `health()`
+        # sets: a broker with one is on the far side of a socket, a broker
+        # without one IS this process. A protective order inside the simulator
+        # would not survive this process dying and must not pretend to.
+        return {
+            "symbol": occ, "quantity_held": held, "venue": pos.venue,
+            "applicable": False, "state": "n/a", "confirmed": True,
+            "stop": None, "limit": None, "quantity": None, "covers_all": None,
+            "read_at": None, "read_age_s": None, "stale": False,
+            "client_order_id": None, "alarm": False, "alarm_level": None,
+            "why": (
+                f"held at {pos.venue or 'a venue nothing recorded'}, which is "
+                f"this process and not a venue on the far side of a socket. A "
+                f"simulated order dies with the bot, so there is nothing here "
+                f"that could close this position if the bot stopped -- and "
+                f"nothing that could pretend to."),
+        }
+
+    age = _age(reading.read_at) if reading is not None else None
+    stale = reading is not None and (
+        age is None or age > PROTECTION_READING_MAX_AGE_S)
+
+    if reading is None:
+        state_word, confirmed = ProtectionState.UNKNOWN.value, False
+        stop = limit = qty = None
+        coid = None
+        why = ("nothing has published a standing-sell reading for this "
+               "position, so whether a sell is resting at the venue is "
+               "unknown -- not 'no'. The cure for 'no' is to place one, and "
+               "placing a second sell against one long contract is a naked "
+               "short the moment the first fills.")
+    else:
+        state_word = reading.state.value
+        confirmed = reading.state is not ProtectionState.UNKNOWN and not stale
+        stop, limit, qty = (reading.stop_price, reading.limit_price,
+                            reading.quantity)
+        coid = reading.client_order_id
+        why = ""
+
+    # WHICH VENUE IS ASKING. The protective id digests the venue name, so a
+    # reading keyed by OCC symbol alone can in principle describe a different
+    # book from the one holding the position -- and the page would then say
+    # "protected" about an order resting somewhere this contract is not. The
+    # readings are keyed by symbol because that is what the loop has; the venue
+    # is carried on the reading itself, so the two are compared rather than
+    # assumed equal. `VENUE_UNKNOWN` is not a disagreement: it is a reading that
+    # never recorded where it came from, which the state already handles.
+    reading_venue = reading.venue if reading is not None else None
+    venue_disagrees = bool(
+        reading_venue and reading_venue != VENUE_UNKNOWN
+        and reading_venue.lower() not in _venue_parts(pos.venue))
+
+    covers_all = None if qty is None or held <= 0 else qty >= held
+
+    alarm, level = False, None
+    if reading is None:
+        # Found on the first run of this panel against a realistic state, and
+        # it is the shipped configuration: with the switch off nothing publishes
+        # a reading at all, so EVERY row came back "bad" and the whole table
+        # rendered red on a bot behaving exactly as designed. That is the
+        # NORMAL_CYCLE_NOTES mistake -- "red that fires on purpose is red the
+        # operator stops reading" -- arriving on the one panel whose red has to
+        # mean something.
+        #
+        # The state is still UNKNOWN and is still an alarm, because the position
+        # still has no exit at the venue. What changes is only the level: with
+        # the feature off the reason nothing was read is known and stated in the
+        # headline, and with it on an unread position is a genuine fault.
+        alarm, level = True, ("bad" if armed else "warn")
+    elif venue_disagrees:
+        # Named, never resolved. `Position.venue` records "<first>+<other>"
+        # rather than choosing when two fills disagree, for the same reason.
+        alarm, level = True, "bad"
+        confirmed = False
+        why = (f"this reading came from {reading_venue} and the position is "
+               f"held at {pos.venue or 'a venue nothing recorded'}. Those are "
+               f"two books, and nothing here can say which of them a sell is "
+               f"resting in -- so this position is not confirmed protected.")
+    elif reading.state is ProtectionState.UNKNOWN:
+        alarm, level = True, "bad"
+        why = ("the venue could not be read for this position on the last "
+               "cycle that tried. Unknown is not 'nothing is there': nothing "
+               "may be placed, amended or cancelled on this, only asked again.")
+    elif stale:
+        alarm, level = True, "bad"
+        why = (f"the venue last answered "
+               f"{'at an unrecorded moment' if age is None else f'{age:.0f}s ago'}"
+               f", past the {PROTECTION_READING_MAX_AGE_S:.0f}s this page will "
+               f"call a reading current. It said {state_word.upper()} then; "
+               f"whether that is still true has not been established.")
+    elif reading.state is ProtectionState.FILLED:
+        alarm, level = True, "bad"
+        why = ("the venue says this standing sell FILLED while the book still "
+               "shows the position open. Those two disagree, and the ledger is "
+               "the one that is behind: a filled order leaves the open book, "
+               "and reconcile's history read is skipped when the cycle budget "
+               "is short.")
+    elif reading.state in (ProtectionState.NONE, ProtectionState.TERMINAL):
+        alarm = True
+        # Armed and naked is a fault: the loop should have placed one and
+        # something refused. Disarmed and naked is the shipped configuration,
+        # and painting every row red for a feature that is off is how an
+        # operator learns to ignore the colour -- the same lesson
+        # NORMAL_CYCLE_NOTES was written for. Both are alarms, because the
+        # position is genuinely unprotected either way.
+        level = "bad" if armed else "warn"
+        gone = reading.state is ProtectionState.TERMINAL
+        why = (("a standing sell was there and is gone -- cancelled, rejected "
+                "or expired -- without selling anything. "
+                if gone else
+                "the venue is holding no standing sell for this position. ")
+               + ("Nothing at the venue will close it if this process stops."
+                  if armed else
+                  f"That is expected: {PROTECTIVE_ORDERS_KEY} is off, so this "
+                  f"bot has placed none. Nothing at the venue will close this "
+                  f"position if this process stops."))
+    elif covers_all is None:
+        alarm, level = True, "warn"
+        why = ("a sell is resting, and the venue publishes no size for it, so "
+               "how much of this position it covers is unknown. WORKING covers "
+               "a partial fill too: an order that partially filled rests for "
+               "less, and a status word cannot tell the two apart.")
+    elif not covers_all:
+        alarm, level = True, "bad"
+        why = (f"the resting sell covers {qty} of {held} contracts. The rest "
+               f"of the position has no exit at the venue.")
+    else:
+        why = (f"a sell for {qty} contract{'' if qty == 1 else 's'} is resting "
+               f"at the venue. It is a DAY order, so it expires at the close "
+               f"and must be replaced each morning: it protects this session "
+               f"and the hours after it, not an overnight gap.")
+
+    return {
+        "symbol": occ, "quantity_held": held, "venue": pos.venue,
+        "reading_venue": reading_venue, "venue_disagrees": venue_disagrees,
+        "applicable": True, "state": state_word, "confirmed": confirmed,
+        # Unread is None throughout and never 0.0. A stop rendered as $0.00
+        # would say this position is to be sold at nothing.
+        "stop": stop, "limit": limit, "quantity": qty,
+        "covers_all": covers_all,
+        "read_at": (reading.read_at.isoformat()
+                    if reading is not None and reading.read_at else None),
+        "read_age_s": age, "stale": stale,
+        "client_order_id": coid,
+        "alarm": alarm, "alarm_level": level, "why": why,
+    }
+
+
+def _protection_payload(state: DashboardState) -> dict[str, Any]:
+    """Every open position beside its standing sell, and nothing actionable.
+
+    The whole point of this endpoint is the question it answers: **if this
+    machine stopped right now, what would close these positions?** Today the
+    answer is nothing -- every exit in ``tbot.risk.exits`` is a rule this
+    process evaluates in memory once a cycle -- and the feature that changes
+    that ships off. So the panel's first job is to say which of those two
+    worlds it is in, out loud, rather than to render a table of dashes that
+    could be read either way.
+
+    Read entirely off ``state``. **This handler never calls the venue**, for
+    the reason ``/api/webull`` spells out: the page polls every five seconds
+    and a live call per refresh would put a network round trip on the critical
+    path of a cycle budget that has already been breached 157 times in one
+    session, the worst by 73.4 seconds.
+    """
+    armed = protective_orders_armed(state.config or {})
+    published = state.protection is not None
+    readings: Mapping[str, Protection] = state.protection or {}
+
+    pf = state.portfolio
+    positions = list(pf.open_positions) if pf is not None else []
+    rows = [_protection_row(pos, readings.get(pos.occ_symbol), armed=armed)
+            for pos in sorted(positions, key=lambda p: p.occ_symbol)]
+
+    # A reading for a contract the book no longer holds. Not a hypothetical:
+    # the protective id is a function of the position, so a position closed by
+    # the in-process exit rules while its standing sell is still resting leaves
+    # exactly this -- and if it fills, the account is short an option it does
+    # not own. A panel that only iterated open positions would never show it.
+    held = {pos.occ_symbol for pos in positions}
+    unheld = []
+    for occ, reading in sorted(readings.items()):
+        if occ in held or reading.state not in (ProtectionState.WORKING,
+                                                ProtectionState.UNKNOWN):
+            continue
+        working = reading.state is ProtectionState.WORKING
+        age = _age(reading.read_at)
+        stale = age is None or age > PROTECTION_READING_MAX_AGE_S
+        unheld.append({
+            "symbol": occ,
+            # No position behind it, so there is no held quantity -- `None`,
+            # which the row prints as a dash. Zero would read as a position
+            # that exists and is empty.
+            "quantity_held": None,
+            "applicable": True,
+            "state": reading.state.value,
+            "confirmed": working and not stale,
+            "stale": stale,
+            "stop": reading.stop_price,
+            "limit": reading.limit_price,
+            "quantity": reading.quantity,
+            "covers_all": None,
+            "venue": reading.venue,
+            "read_at": (reading.read_at.isoformat()
+                        if reading.read_at else None),
+            "read_age_s": age,
+            "client_order_id": reading.client_order_id,
+            "alarm": True, "alarm_level": "bad",
+            "why": (("a sell is resting at the venue against a contract this "
+                     "book no longer shows as held. If it fills the account is "
+                     "short an option it does not own.")
+                    if working else
+                    ("the venue could not be read for a contract this book no "
+                     "longer shows as held, so whether a sell is still resting "
+                     "against it is unknown.")),
+        })
+
+    alarms = sum(1 for r in rows if r["alarm"]) + len(unheld)
+    exposed = [r["symbol"] for r in rows if r["alarm"] and r["applicable"]]
+
+    if not armed:
+        headline = (
+            f"The standing sell is SWITCHED OFF ({PROTECTIVE_ORDERS_KEY} is "
+            f"false). No protective order has been placed at any venue, so if "
+            f"this process stops, nothing closes a position: every exit is a "
+            f"rule this bot evaluates in memory once a cycle.")
+    elif not published:
+        headline = (
+            "The standing sell is switched on and nothing has published a "
+            "reading to this dashboard, so this page cannot say whether any "
+            "position is protected. That is unknown, not 'no'.")
+    elif exposed:
+        headline = (
+            f"{len(exposed)} open position{'' if len(exposed) == 1 else 's'} "
+            f"{'is' if len(exposed) == 1 else 'are'} not confirmed protected: "
+            f"{', '.join(exposed)}.")
+    elif rows:
+        headline = ("A standing sell is confirmed resting at the venue for "
+                    "every open position.")
+    else:
+        headline = "Nothing is open, so there is nothing to protect."
+
+    return {
+        "armed": armed,
+        "armed_key": PROTECTIVE_ORDERS_KEY,
+        "published": published,
+        "max_age_s": PROTECTION_READING_MAX_AGE_S,
+        "headline": headline,
+        "alarms": alarms,
+        "rows": rows,
+        "unheld": unheld,
+        "note": (
+            "Read-only, and read off state the trading loop published. This "
+            "page never calls the venue and has no route that can place, "
+            "reprice or cancel a protective order: an interface that can act "
+            "on the bot is a second path into the market that bypasses the "
+            "risk engine, and here it would be a second sell against one long "
+            "contract. Every protective order is STOP_LOSS_LIMIT / "
+            "SELL_TO_CLOSE / DAY. That options accept it, and that a sell on "
+            "an option can only be DAY, are DOCUMENTED AND NOT MEASURED: no "
+            "order of any type has ever been placed through this adapter."),
+    }
+
+
 def _webull_trades(state: DashboardState, limit: int) -> dict[str, Any]:
     """Round trips with a Webull half, newest first, with the order behind each.
 
@@ -2433,6 +2778,25 @@ def create_app(state: DashboardState) -> FastAPI:
                 "the operator's $1,000. These are different money and are "
                 "never added, compared or used as a risk cap together."),
         }
+
+    @app.get("/api/protection")
+    def protection() -> dict[str, Any]:
+        """The standing sell, per open position. **A window, not a console.**
+
+        There is no companion route that places, reprices or cancels one, and
+        there will not be. The temptation is specific and worth naming: a
+        protective order is a SELL_TO_CLOSE, the one thing every halt, budget
+        and kill switch exists to permit, so a "place it now" button beside a
+        red row looks like pure risk reduction. It is not. ``protect`` is
+        idempotent on its client order id but its *effect* is not serialised
+        against the loop: a release fired from a browser while the loop is
+        mid-cycle leaves the position naked with nobody watching, and a place
+        fired against a position whose stop has just filled is short an option
+        the account does not own. The engine does all of this in one thread. A
+        tab does not. ``test_the_dashboard_cannot_touch_a_protective_order``
+        fails the build rather than asking anyone to remember.
+        """
+        return _protection_payload(state)
 
     @app.get("/api/health")
     def health() -> list[dict[str, Any]]:
