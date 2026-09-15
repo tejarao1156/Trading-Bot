@@ -25,6 +25,47 @@ This matters especially here because the $150 per-contract cap pushes the
 affordable set toward short-dated contracts, which is exactly where the premium
 is richest.
 
+**Where the reading is taken, and why it moved.** The implied figure used to be
+drawn from contracts within 2.0% of spot alone, "because that is where the
+surface is best behaved and where the number a buyer actually pays lives". The
+second half of that sentence was false for this account, and measurably so.
+Executed on the 2026-09-03 Cboe capture (4,720 contracts, spot $372.805)
+against the live $500 float, whose per-contract ceiling is
+``min(max_cost_per_contract, capital x max_position_fraction)`` = $250: the
+funnel leaves **17** buyable contracts, the nearest **2.76%** out of the money,
+the median 5.45% and the furthest 12.66%. **None of the 17 is inside the 2.0%
+window.** The set the penalty was computed on and the set the desk can trade
+did not intersect at all.
+
+Skew makes that one-directional. Each of those 17 contracts is priced above its
+own expiry's at-the-money median by a median of **5.45 volatility points** and
+by as much as **13.98** -- TSLA260904C00400000 at 86.55% against an ATM median
+of 72.58%. So the penalty ``buyer_factor`` charged was always *smaller* than the
+premium actually being paid, and 5.45 points is exactly the width of
+:data:`FAIR_BAND`: the whole difference between "fair, charge nothing" and
+"rich, charge for it".
+
+So two readings are taken per expiry. :attr:`VolReading.implied` is still the
+at-the-money median -- it is the right summary for the term-structure panel and
+it is what R10's kink is measured on, and neither of those changed.
+:attr:`VolReading.buyer_implied` is the median over the wider band the account
+can actually reach, and :attr:`VolReading.paid` -- **the richer of the two,
+never the cheaper** -- is what the premium, the richness verdict and the buyer's
+multiplier are drawn from. Taking the maximum rather than the wing outright is
+what makes the correction incapable of becoming a discount on any chain: it can
+only ever charge more than the old reading did, never less.
+
+It is a partial correction and says so. The honest form prices richness at the
+*contract in hand* rather than at a band -- ``score_contract`` and
+``_opening_drive_intents`` both hold the ``OptionQuote`` with its own ``iv`` --
+and that is a change to ``decision.apply_volatility``'s call site rather than to
+this module, which is handed one dictionary keyed by expiry and has no contract
+to read. Measured on the same capture, the band moves the reading by **+8.25,
++3.52 and +2.23 points** on the three expiries the desk can actually buy in, and
+by +0.41 to +1.57 on the seven it cannot -- against a 5.45-point median
+per-contract understatement. It is a correction in the right direction, of about
+the right size, and it is not the whole of it.
+
 **What this is not.** Trailing realised volatility does not predict future
 realised volatility. Volatility clusters and mean-reverts, so this is a relative
 value reading, not a forecast, and it is treated as a size-and-selection input
@@ -42,6 +83,8 @@ from enum import StrEnum
 from tbot.data.chain import ChainSnapshot
 
 __all__ = [
+    "BUYER_NEAR_SPOT",
+    "NEAR_SPOT",
     "Richness",
     "VolReading",
     "assess_volatility",
@@ -54,6 +97,33 @@ TRADING_DAYS = 252
 # it, the difference is large enough to act on. Deliberately wide: the estimate
 # on both sides is noisy, and a tight band would manufacture signals.
 FAIR_BAND = 0.05
+
+NEAR_SPOT = 0.02
+"""The at-the-money window, for the term-structure reading.
+
+Narrow on purpose: this is where the surface is best behaved, and it is the
+number R10's kink and the dashboard's term-structure panel are measured on. It
+is **not** the number the buyer's penalty is drawn from -- see
+:data:`BUYER_NEAR_SPOT` and the module docstring for what that cost.
+"""
+
+BUYER_NEAR_SPOT = 0.15
+"""The window a buyer at this account's per-contract ceiling actually reaches.
+
+Measured on the 2026-09-03 capture at the live $250 ceiling: the 17 buyable
+contracts run from 2.76% to **12.66%** out of the money, so 0.15 contains every
+one of them with about a fifth again in headroom, and 0.02 contained none. The
+headroom is the point -- a band set exactly at the measured furthest contract
+would go red on the first session spot or volatility moved -- and it costs
+nothing on the reading, because the median over the band is what is taken and a
+median does not chase its own tail.
+
+A moneyness fraction rather than a dollar figure, so it scales with spot instead
+of going stale the way a strike distance would -- and
+`test_the_volatility_reading_and_the_buyable_set_are_never_disjoint` fails the
+build if a future chain puts the buyable set outside it, rather than asking
+anyone to remember.
+"""
 
 
 class Richness(StrEnum):
@@ -72,15 +142,55 @@ class VolReading:
     expiry: dt.date
     dte: int
     implied: float | None
+    """The at-the-money median, within :data:`NEAR_SPOT` of spot.
+
+    The term-structure number. R10's kink is measured on it and the dashboard
+    prints it, and neither changed when the buyer's reading was added beside
+    it."""
+
     realised: float | None
     contracts: int
 
+    buyer_implied: float | None = None
+    """The median over :data:`BUYER_NEAR_SPOT`, the band this account can reach.
+
+    ``None`` on a reading built before this field existed, or where the wider
+    band found nothing -- and ``None`` means the at-the-money figure stands
+    alone, which is exactly the behaviour that preceded it. Unknown is never
+    read as a discount."""
+
+    buyer_contracts: int = 0
+
+    @property
+    def paid(self) -> float | None:
+        """The implied volatility a buyer at this account's cap actually pays.
+
+        **The richer of the two readings, never the cheaper.** The at-the-money
+        median is what the surface is best behaved at; the buyer's band is where
+        the $250 ceiling puts the account, and on the 2026-09-03 capture those
+        two sets did not intersect at all. Taking the maximum rather than
+        replacing one with the other is what makes this incapable of loosening
+        anything: on a chain with no skew the two agree and nothing moves, and
+        on a chain with skew the penalty can only grow.
+        """
+        if self.buyer_implied is None:
+            return self.implied
+        if self.implied is None:
+            return self.buyer_implied
+        return max(self.implied, self.buyer_implied)
+
     @property
     def premium(self) -> float | None:
-        """Volatility points the buyer pays over recent realised movement."""
-        if self.implied is None or self.realised is None:
+        """Volatility points the buyer pays over recent realised movement.
+
+        Measured against :attr:`paid`, not :attr:`implied`: the question this
+        answers is what the contract being bought costs, and the contract being
+        bought is not at the money on a $500 float.
+        """
+        paid = self.paid
+        if paid is None or self.realised is None:
             return None
-        return self.implied - self.realised
+        return paid - self.realised
 
     @property
     def richness(self) -> Richness:
@@ -112,12 +222,21 @@ class VolReading:
         return max(0.70, 1.0 - (self.premium or 0.0))
 
     def describe(self) -> str:
-        if self.implied is None:
+        if self.implied is None and self.buyer_implied is None:
             return f"{self.expiry} ({self.dte}d): no implied volatility"
+        # Both numbers when they differ, because the verdict is drawn from the
+        # second and a line quoting only the first would have the reader doing
+        # arithmetic that does not come out. A sentence whose numbers argue with
+        # each other is the defect, not the silence around it.
+        head = f"{self.expiry} ({self.dte}d): implied {self.implied:.1%}" \
+            if self.implied is not None else f"{self.expiry} ({self.dte}d)"
+        if self.paid is not None and self.paid != self.implied:
+            head += (f" at the money, {self.paid:.1%} over the band this "
+                     f"account can buy in")
         if self.realised is None:
-            return f"{self.expiry} ({self.dte}d): implied {self.implied:.1%}, no realised baseline"
-        return (f"{self.expiry} ({self.dte}d): implied {self.implied:.1%} vs realised "
-                f"{self.realised:.1%}, {self.premium:+.1%} — {self.richness}")
+            return f"{head}, no realised baseline"
+        return (f"{head} vs realised {self.realised:.1%}, "
+                f"{self.premium:+.1%} — {self.richness}")
 
 
 def realised_vol(closes: list[float], window: int = 21) -> float | None:
@@ -146,30 +265,65 @@ def assess_volatility(
     *,
     daily_closes: list[float] | None = None,
     window: int = 21,
-    near_spot: float = 0.02,
+    near_spot: float = NEAR_SPOT,
+    buyer_near_spot: float = BUYER_NEAR_SPOT,
     max_dte: int = 45,
 ) -> dict[dt.date, VolReading]:
-    """Implied against realised, per expiry.
+    """Implied against realised, per expiry, on two bands rather than one.
 
-    Implied volatility is taken from contracts within ``near_spot`` of the money,
-    because that is where the surface is best behaved and where the number a
-    buyer actually pays lives. The median is used rather than the mean so one
-    stale wing quote cannot move the reading.
+    ``near_spot`` is the at-the-money window and produces
+    :attr:`VolReading.implied` -- the term-structure number, unchanged, because
+    that is where the surface is best behaved. ``buyer_near_spot`` is the wider
+    window this account's per-contract ceiling actually reaches and produces
+    :attr:`VolReading.buyer_implied`; :attr:`VolReading.paid`, the richer of the
+    two, is what the premium and the buyer's multiplier are drawn from.
+
+    The median rather than the mean on both, so one stale wing quote cannot move
+    a reading -- which matters more on the wider band, where there are more
+    wings to be stale.
+
+    One pass over the book for both. ``quotable()`` walks ~4,500 quotes and the
+    surface fit already dominates ``build_view`` at 175 ms end to end; a second
+    walk would be a second reason for the two readings to disagree about which
+    contracts exist, which is the cost that would actually matter.
     """
     rv = realised_vol(daily_closes or [], window)
-    buckets: dict[dt.date, list[float]] = {}
+    atm: dict[dt.date, list[float]] = {}
+    buyer: dict[dt.date, list[float]] = {}
+    wide = max(near_spot, buyer_near_spot)
     for q in snap.quotable():
         if not q.is_standard or q.iv is None or q.iv <= 0:
             continue
-        if not snap.spot or abs(q.strike - snap.spot) / snap.spot > near_spot:
+        if not snap.spot:
+            continue
+        away = abs(q.strike - snap.spot) / snap.spot
+        if away > wide:
             continue
         dte = (q.expiry - asof).days
         if dte < 0 or dte > max_dte:
             continue
-        buckets.setdefault(q.expiry, []).append(q.iv)
+        if away <= near_spot:
+            atm.setdefault(q.expiry, []).append(q.iv)
+        if away <= buyer_near_spot:
+            buyer.setdefault(q.expiry, []).append(q.iv)
 
+    # Keyed on the at-the-money buckets alone, exactly as before. An expiry with
+    # a buyable wing and no at-the-money quote produces no reading, and that is
+    # deliberate: every consumer treats a missing expiry as "no opinion", while
+    # a newly-present one would reach `apply_volatility`, `structural_reading`'s
+    # "front expiry" and `_cheap_survives_trimming` as a reading that did not
+    # exist before -- and a *new* CHEAP verdict is the one path in this module
+    # that lifts a score rather than cutting it. This correction may only ever
+    # charge more.
     return {
-        e: VolReading(expiry=e, dte=(e - asof).days,
-                      implied=st.median(ivs), realised=rv, contracts=len(ivs))
-        for e, ivs in sorted(buckets.items())
+        e: VolReading(
+            expiry=e, dte=(e - asof).days,
+            implied=st.median(ivs), realised=rv, contracts=len(ivs),
+            # `None` where the wider band found nothing, never a copy of the
+            # at-the-money figure: a reading that quietly repeats its neighbour
+            # cannot be told from one that was measured, and `paid` already
+            # falls back to `implied` when it has nothing else.
+            buyer_implied=st.median(buyer[e]) if buyer.get(e) else None,
+            buyer_contracts=len(buyer.get(e, ())))
+        for e, ivs in sorted(atm.items())
     }

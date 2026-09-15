@@ -236,6 +236,7 @@ def assess_readiness(
     max_dd: float = MAX_DRAWDOWN,
     starting_capital: float,
     extra_failures: list[str] | None = None,
+    extra_notes: list[str] | None = None,
 ) -> Readiness:
     """Judge whether a strategy has earned real money.
 
@@ -268,10 +269,20 @@ def assess_readiness(
     that only looked good because its bar was lower must say so in the line
     anyone actually reads, not in a field nobody opens. They are otherwise
     ordinary failures: any one of them makes the verdict NOT READY.
+
+    ``extra_notes`` are the other half of that: facts about the sample that
+    change what the numbers below *mean* without themselves being a reason to
+    refuse. The one that exists is the lab's, and it is the count of round trips
+    removed from the sample because the system was degraded when they were
+    taken. Removing them is right -- an outage is not a market condition -- and
+    failing the book for having lived through one would be wrong, but a book
+    reporting "0 trades against a floor of 30" while its leaderboard row shows
+    40 is exactly the mysterious number this project keeps paying for. The note
+    is what makes the subtraction readable.
     """
     n = len(trades)
     failures: list[str] = list(extra_failures or [])
-    notes: list[str] = []
+    notes: list[str] = list(extra_notes or [])
 
     if n < min_trades:
         failures.append(
