@@ -168,3 +168,54 @@ def test_impaired_trades_do_not_inflate_the_sample(log):
         log.store(decision(f"d{i}", level="L1"))
         log.resolve(f"d{i}", outcome(), T0 + dt.timedelta(hours=5))
     assert log.hit_rate()[1] == 0
+
+
+def test_the_gross_move_does_not_add_back_a_fee_the_fill_never_paid():
+    """`gross_pnl` claimed an identity it did not hold, by exactly the fees.
+
+    Its docstring reads "the move before costs", and `cost_share` and
+    `was_right_directionally` both rest on it. It returned
+    ``realised_pnl + friction + fees`` -- but `Portfolio` books
+    ``gain = (price - avg_cost) * 100 * closing * direction`` and sends fees to
+    a *separate* ``fees_paid`` counter, so ``realised_pnl`` never had fees
+    deducted and adding them back charges the account for money it did not lose
+    on that line.
+
+    Measured on the live ledger, where the giveaway is that the corrected
+    figures are round and the old ones are not -- because the underlying
+    arithmetic is whole cents times a hundred:
+
+        realised -143.00  friction 11.00  fees 0.0812
+            old  -131.9188        corrected  -132.00
+        realised  133.00  friction  7.00  fees 0.1739
+            old   140.1739        corrected   140.00
+
+    The direction of the error is not neutral. Gross is overstated on a loss
+    and understated on a win, so `was_right_directionally` credited a losing
+    trade to friction slightly too often -- and a hit rate that is too high
+    LOWERS band floors and RAISES source weights in the calibrator. The fix
+    tightens both.
+    """
+    from tbot.learning.reflection import Outcome
+
+    o = Outcome(realised_pnl=-143.0, holding_s=300.0, friction=11.0, fees=0.0812)
+
+    assert o.gross_pnl == pytest.approx(-132.0), (
+        "the gross move must be the fill prices plus the crossing inside them, "
+        "and nothing else")
+    # The defect stated as an equation: the old answer and the new one differ
+    # by exactly the fees, and by nothing else.
+    assert o.realised_pnl + o.total_cost - o.gross_pnl == pytest.approx(o.fees)
+
+
+def test_an_unmeasured_cost_still_refuses_to_state_a_gross_move():
+    """Unknown is not zero, and this half was already right.
+
+    A reflection whose friction or fees were never measured has no knowable
+    gross move, and saying so is what stops `cost_share` inventing a ratio out
+    of a cost nobody recorded.
+    """
+    from tbot.learning.reflection import Outcome
+
+    assert Outcome(realised_pnl=-143.0, holding_s=300.0, friction=None, fees=0.08).gross_pnl is None
+    assert Outcome(realised_pnl=-143.0, holding_s=300.0, friction=11.0, fees=None).gross_pnl is None

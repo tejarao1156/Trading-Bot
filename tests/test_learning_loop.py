@@ -265,8 +265,14 @@ def test_a_lesson_records_what_the_trade_actually_cost():
     assert o.fees == pytest.approx(1.30), "both legs, taken from the ledger"
     assert o.friction == pytest.approx(20.0), "a closed round trip crossed twice"
     assert o.realised_pnl == pytest.approx(100.0)
-    assert o.gross_pnl == pytest.approx(121.30)
-    assert o.cost_share == pytest.approx(21.30 / 121.30)
+    # 120.00, not 121.30. `realised_pnl` is booked from fill prices and fees go
+    # to a separate counter that never touches it, so the spread is already
+    # inside the 100.00 and the fees are not. Adding the fees back charged the
+    # account for money it did not lose on this line; the round figure is the
+    # giveaway, because the arithmetic underneath is whole cents times a
+    # hundred.
+    assert o.gross_pnl == pytest.approx(120.00)
+    assert o.cost_share == pytest.approx(21.30 / 120.00)
     assert "0% of the gross move" not in out[0].lesson
 
 

@@ -66,9 +66,38 @@ class Outcome:
 
     @property
     def gross_pnl(self) -> float | None:
-        """The move before costs, or ``None`` when a cost was not measured."""
-        cost = self.total_cost
-        return None if cost is None else self.realised_pnl + cost
+        """The move before costs, or ``None`` when a cost was not measured.
+
+        **The crossing, and not the fees.** ``realised_pnl`` is booked by
+        ``Portfolio.apply_fill`` as ``(price - avg_cost) * 100 * closing *
+        direction`` -- fill prices only -- and fees go to a separate
+        ``fees_paid`` counter that never touches it. So the spread IS already
+        inside ``realised_pnl`` and adding it back recovers the gross move,
+        while adding the fees back charges the account for money it did not
+        lose on this line.
+
+        This returned ``realised_pnl + friction + fees`` and was wrong by
+        exactly the fees. The giveaway on the live ledger is that the corrected
+        figures are round and the old ones are not, because the underlying
+        arithmetic is whole cents times a hundred:
+
+            realised -143.00  friction 11.00  fees 0.0812
+                was -131.9188                 is  -132.00
+            realised  133.00  friction  7.00  fees 0.1739
+                was  140.1739                 is   140.00
+
+        The direction is not neutral. Gross was overstated on a loss and
+        understated on a win, so :attr:`was_right_directionally` credited a
+        losing trade to friction slightly too often -- and a hit rate that is
+        too high LOWERS the calibrator's band floors and RAISES its source
+        weights. Correcting it tightens both.
+
+        ``None`` still requires BOTH costs, because :attr:`cost_share` divides
+        by this and a ratio built on a cost nobody recorded is an invention.
+        """
+        if self.friction is None or self.fees is None:
+            return None
+        return self.realised_pnl + self.friction
 
     @property
     def was_right_directionally(self) -> bool:
