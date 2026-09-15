@@ -343,6 +343,16 @@ def test_a_closed_trade_is_graded_over_the_time_it_was_actually_held():
                    "iv": 0.45, "iv_now": 0.45})
     pf.apply_fill(fill(-1, 1.10, ts=NOW + dt.timedelta(minutes=20)))
 
+    # The cycle that sees the exit. `settle` runs once a cycle on a 60-second
+    # budget, so the loop is always here within a minute of a close; this test
+    # used to jump straight to the five-hour settle, which no live loop does.
+    # Without it the underlying at the exit was never observed, and a lesson
+    # whose window cannot be established is now graded as unmeasured rather than
+    # measured against wherever the stock had got to by the time the loop
+    # returned.
+    lp.settle(NOW + dt.timedelta(minutes=20), marks={}, spot=357.0,
+              portfolio=pf)
+
     out = lp.settle(NOW + dt.timedelta(hours=5), marks={}, spot=358.0,
                     portfolio=pf)
     o = out[0].outcome
@@ -909,10 +919,14 @@ def test_an_open_position_is_graded_again_once_it_actually_closes(tmp_path):
     assert first[0].provisional, "a mark is not an outcome"
     assert first[0].outcome.realised_pnl < 0
 
-    # It then closes for a real gain.
+    # It then closes for a real gain, and the loop comes round a minute later,
+    # which is what a 60-second cycle does. The settle used to be seven minutes
+    # after the close, which is outside the 300-second tolerance on the spot
+    # trail, so the exit-time underlying was never observed and the lesson is
+    # now graded as unmeasured rather than against the wrong moment.
     pf.apply_fill(Fill(occ_symbol=occ, quantity=-1, price=9.30, fees=0.06,
                        filled_at=t0 + dt.timedelta(minutes=73)), fill_key="sell")
-    final = loop.settle(t0 + dt.timedelta(minutes=80), marks={occ: 9.30},
+    final = loop.settle(t0 + dt.timedelta(minutes=74), marks={occ: 9.30},
                         spot=362.0, portfolio=pf)
 
     assert len(final) == 1 and not final[0].provisional

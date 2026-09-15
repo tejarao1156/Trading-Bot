@@ -132,8 +132,15 @@ class LearningLoop:
     # cycle, so within a session this is a minute-by-minute trail of the
     # underlying -- enough to grade a trade against where the stock was when the
     # trade ended rather than where it has got to by the time the loop came
-    # round. In memory only: after a restart it is empty and the fallback below
-    # is the old behaviour, which is a worse answer but never a fabricated one.
+    # round.
+    #
+    # In memory only, and deliberately so. It is not what survives a restart:
+    # `_freeze_exit_spots` copies the one value that matters -- the spot at the
+    # moment a position closed -- into that decision's entry conditions the
+    # first cycle the closure is visible, and those are persisted. Persisting
+    # 1,440 (timestamp, price) pairs instead would put roughly 100KB of trail
+    # into lessons.json on every save and still not cover the case that matters,
+    # because `save` runs on a fill or a resolved lesson and an exit is neither.
     _spots: list[tuple[dt.datetime, float]] = field(default_factory=list)
 
     # ---------------------------------------------------------------- record
@@ -219,6 +226,7 @@ class LearningLoop:
         worse than one that says the cost was not measured.
         """
         self._remember_spot(now, spot)
+        self._freeze_exit_spots(portfolio)
         out: list[Reflection] = []
         for pending in self.reflections.resolvable(now):
             entry = self._entry.get(pending.decision_id)
@@ -278,16 +286,35 @@ class LearningLoop:
             # is judged against. A move the position was not on for is not
             # evidence about this class of news; it is evidence about a later
             # afternoon.
-            spot_out = self._spot_at(ended_at, spot)
+            # Frozen at the cycle the exit was first seen, when it was seen, and
+            # persisted with the entry conditions. A restart inside the horizon
+            # empties the trail, and the old fallback then measured the lesson
+            # to the settle instant instead. This service restarts often enough
+            # for that to be the normal case rather than the rare one: twenty-two
+            # restarts in a fortnight are recorded elsewhere in this file, and
+            # the audit that found this counted seven "restored N prior lessons"
+            # lines inside a single err log -- a figure taken from that log,
+            # which is not in the tree, rather than measured here. On an open
+            # position there is nothing frozen and nothing
+            # to freeze: `ended_at` is `now`, and `_remember_spot` has just put
+            # `now` in the trail, so the trail answers exactly.
+            spot_out = entry.get("spot_out") if closed else None
+            if spot_out is None:
+                spot_out = self._spot_at(ended_at)
             move = ((spot_out - entry["spot"]) / entry["spot"]
-                    if spot_out and entry["spot"] else 0.0)
+                    if spot_out is not None and entry["spot"] else None)
             g = entry.get("greeks") or {}
             split = attribute(
                 net=realised - (friction or 0.0) - (fees or 0.0),
                 entry_price=entry["price"],
                 exit_price=exit_price if exit_price is not None else entry["price"],
                 quantity=entry.get("quantity", 1),
-                spot_in=entry["spot"], spot_out=spot_out or entry["spot"],
+                # Not `spot_out or entry["spot"]`. Substituting the entry spot
+                # made the delta leg exactly zero and sent the verdict down a
+                # false branch -- "wrong on direction: $0 lost on the move
+                # itself" about a move nobody measured. `attribute` reports an
+                # unmeasured delta as unmeasured.
+                spot_in=entry["spot"], spot_out=spot_out,
                 delta_at_entry=g.get("delta"), theta_at_entry=g.get("theta"),
                 iv_in=g.get("iv"), iv_out=g.get("iv_now"),
                 vega_at_entry=g.get("vega"),
@@ -339,19 +366,39 @@ class LearningLoop:
             if reflection.provisional:
                 log.info("provisional: %s", reflection.lesson)
                 continue
-            # Remember the move itself, so the next trade of this class is
-            # judged against a slightly larger history than this one was.
-            self.precedent.record(MoveObservation(
-                at=ended_at, event_class=pending.event_class, move=move,
-                # The window this move was actually measured over, not the
-                # nominal horizon. Every row used to be stamped 60 whatever it
-                # measured, so a trade closed in twenty minutes and a decision
-                # settled five hours late after a restart were filed as the same
-                # kind of evidence. An observation has to say what it observed.
-                horizon_minutes=max(1, round(holding_s / 60.0)),
-                observed=True,
-                note=f"live {pending.direction} at {pending.confidence:.0%}",
-            ))
+            if move is None:
+                # An observation whose window cannot be established is not
+                # evidence about this event class, and the book has no field in
+                # which to say so: `move` and `horizon_minutes` sit side by side
+                # with nothing recording that they were measured over different
+                # windows. The live row proves the cost of filing it anyway --
+                # {opening_drive, move -2.594%, horizon_minutes 5}, a move taken
+                # over an hour and stamped five minutes -- and that row is what
+                # the next trade of the class would be judged against.
+                log.warning(
+                    "no precedent row for %s: the underlying was not observed "
+                    "within %.0fs of the exit, so the window this lesson covers "
+                    "cannot be established", pending.decision_id,
+                    _SPOT_TRAIL_TOLERANCE_S)
+            else:
+                # Remember the move itself, so the next trade of this class is
+                # judged against a slightly larger history than this one was.
+                self.precedent.record(MoveObservation(
+                    at=ended_at, event_class=pending.event_class, move=move,
+                    # The window this move was actually measured over, not the
+                    # nominal horizon. Every row used to be stamped 60 whatever
+                    # it measured, so a trade closed in twenty minutes and a
+                    # decision settled five hours late after a restart were
+                    # filed as the same kind of evidence. An observation has to
+                    # say what it observed.
+                    horizon_minutes=max(1, round(holding_s / 60.0)),
+                    observed=True,
+                    # This instance was selected by the score it will go on to
+                    # adjust: `record` has one caller and it is here, after a
+                    # fill. See `MoveObservation.traded`.
+                    traded=True,
+                    note=f"live {pending.direction} at {pending.confidence:.0%}",
+                ))
             log.info("lesson: %s", reflection.lesson)
         return out
 
@@ -368,14 +415,78 @@ class LearningLoop:
         self._spots.append((now, float(spot)))
         del self._spots[:-_SPOT_TRAIL_MAX]
 
-    def _spot_at(self, when: dt.datetime, fallback: float | None) -> float | None:
-        """The remembered spot nearest ``when``, or ``fallback`` if none is near.
+    def _freeze_exit_spots(self, portfolio) -> None:
+        """Copy the spot at each newly closed position's exit into its entry row.
 
-        Never interpolated and never extended past the tolerance. Outside it the
-        trail has nothing to say, and the caller's current spot is a worse answer
-        than the right one but an honest one -- it is a real observed price, just
-        of the wrong moment, where an interpolated number would be a price that
-        never traded.
+        The guard that makes the exit-time measurement survive a restart, and it
+        is here rather than in a persisted trail because of when `save` runs.
+        `save` is called from `record`, on a fill, and from `_learn`, when a
+        lesson resolves. An exit is neither: exits leave the engine as strings
+        in ``CycleResult.exits``, never as orders, so nothing writes to disk
+        between a position closing and the next entry or the next resolution.
+        Persisting the whole trail would therefore have missed the live case
+        exactly as the memory-only trail did.
+
+        What this does instead is notice the closure on the first cycle it is
+        visible -- the cycle budget is 60 seconds and the tolerance is 300, so
+        the trail still holds the exit moment -- write the one float that
+        matters into ``_entry[decision_id]["spot_out"]``, which `save` already
+        persists verbatim, and save once. `pos.closed_at` is replayed from the
+        fill ledger and survives the restart on its own, so the spot is the only
+        piece that needed rescuing.
+
+        Every *pending* decision, not only the matured ones: a position that
+        closes ten minutes into a sixty-minute horizon is exactly the case that
+        broke, and the resolvable loop does not look at it for another fifty.
+        """
+        if portfolio is None:
+            return
+        frozen = 0
+        for pending in list(self.reflections.pending.values()):
+            entry = self._entry.get(pending.decision_id)
+            if entry is None or entry.get("spot_out") is not None:
+                continue
+            pos = portfolio.positions.get(pending.occ_symbol)
+            closed_at = getattr(pos, "closed_at", None) if pos is not None else None
+            if closed_at is None:
+                continue
+            px = self._spot_at(closed_at)
+            if px is None:
+                # The trail only ever gets further from a past instant, so this
+                # will not improve. It is left unset rather than filled with
+                # something else, and the lesson is graded as unmeasured.
+                continue
+            entry["spot_out"] = px
+            frozen += 1
+        if frozen:
+            self.save()
+
+    def _spot_at(self, when: dt.datetime) -> float | None:
+        """The remembered spot nearest ``when``, or ``None`` if none is near.
+
+        Never interpolated and never extended past the tolerance.
+
+        It used to take a ``fallback`` and return the caller's *current* spot
+        when the trail had nothing to say, which quietly turned this guard into
+        the behaviour it was written to replace.
+
+        From the live ledger of 2026-09-14: TSLA260916C00385000 entered
+        13:47:29Z at a spot of 367.46760321511033 and stopped out at 13:52:30Z,
+        300.9 seconds later. The service restarted at 10:42 ET, emptying the
+        trail; the reflection resolved at 14:47:47Z; nothing was within 300s of
+        the exit, so the fallback returned the 14:47:47Z chain snapshot's spot,
+        357.935259141364. (367.467603 -> 357.935259) / 367.467603 =
+        -0.0259406380, which is the ``benchmark_move`` stored in lessons.json.
+        The move over the five minutes the position was actually on was -1.446%,
+        and the precedent book took the hour-long number stamped
+        ``horizon_minutes: 5``.
+        `test_a_restart_inside_the_horizon_does_not_measure_a_lesson_to_the_wrong_hour`
+        replays exactly that sequence and reproduced the stored figure against
+        HEAD before this changed.
+
+        A real price of the wrong moment is still a fabricated answer to the
+        question asked, and the caller cannot tell the two apart. ``None`` can
+        be told apart, so ``None`` it is.
         """
         best: float | None = None
         best_gap: float | None = None
@@ -384,7 +495,7 @@ class LearningLoop:
             if best_gap is None or gap < best_gap:
                 best, best_gap = px, gap
         if best is None or best_gap > _SPOT_TRAIL_TOLERANCE_S:
-            return fallback
+            return None
         return best
 
     # ------------------------------------------------------------- calibrate
@@ -460,7 +571,7 @@ class LearningLoop:
                 "observations": [
                     {"at": o.at.isoformat(), "event_class": o.event_class,
                      "move": o.move, "horizon_minutes": o.horizon_minutes,
-                     "observed": o.observed, "note": o.note}
+                     "observed": o.observed, "traded": o.traded, "note": o.note}
                     for o in self.precedent.observations
                 ],
                 "pending": [
@@ -581,7 +692,13 @@ class LearningLoop:
                 at=dt.datetime.fromisoformat(row["at"]),
                 event_class=row["event_class"], move=row["move"],
                 horizon_minutes=row["horizon_minutes"],
-                observed=row.get("observed", True), note=row.get("note", ""),
+                observed=row.get("observed", True),
+                # Older rows predate the field, and every one of them came from
+                # `settle`, after a fill. Reading them as untraded would let the
+                # self-selected history the defect produced be the very evidence
+                # that unlocks the confidence boost the defect made unsafe.
+                traded=row.get("traded", True),
+                note=row.get("note", ""),
             )
             for row in payload.get("observations", [])
         ])
