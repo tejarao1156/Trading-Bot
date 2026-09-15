@@ -100,7 +100,6 @@ from tbot.compute.regime import Regime
 from tbot.compute.repricer import RepricedQuote, VolSurface, build_surface, round_to_tick
 from tbot.compute.timeto import market_date
 from tbot.compute.volatility import (
-    FAIR_BAND,
     TRADING_DAYS,
     Richness,
     VolReading,
@@ -166,12 +165,27 @@ def trimmed_realised_vol(closes: list[float], window: int = 21) -> float | None:
     that a source which contradicts itself has the contradiction recorded
     rather than resolved by preference.
 
-    Guards mirror :func:`~tbot.compute.volatility.realised_vol` exactly, one
-    observation wider, because a window that has only just enough returns has
-    none to spare. ``None`` rather than a number: an estimate that cannot be
-    checked is not a checked estimate.
+    **The history guard is the same one** ``realised_vol`` uses -- ``window +
+    1`` closes -- and it has to be. It was written one observation wider, on
+    the reasoning that "a window that has only just enough returns has none to
+    spare", and that reasoning does not hold: at ``window + 1`` closes there
+    are ``window`` returns, dropping one leaves ``window - 1``, and the return
+    floor below accepts anything above ``window // 2``. What the extra
+    observation actually bought was a silent hole: at exactly the minimum
+    history ``realised_vol`` produced a CHEAP verdict and the check on it
+    returned ``None``, so the guard did not run and nothing said so. It also
+    made the control test vacuous --
+    ``test_the_trimming_guard_runs_wherever_the_estimate_it_checks_does``
+    fails the build if the two guards drift apart again.
+
+    The return floor is one higher than ``realised_vol``'s, and that one *is*
+    the trimming: after a day is dropped the estimate must still rest on as
+    many returns as the untrimmed one needs.
+
+    ``None`` rather than a number: an estimate that cannot be checked is not a
+    checked estimate.
     """
-    if len(closes) < window + 2:
+    if len(closes) < window + 1:
         return None
     rets = [
         math.log(closes[i] / closes[i - 1])
@@ -245,13 +259,23 @@ def _cheap_survives_trimming(vols: dict[dt.date, VolReading],
     if not refused:
         return out, None
     raw = refused[0].realised or 0.0
+    # What the guard measured and nothing more. This sentence used to end "a
+    # +X% gap wider than the 5% fair band the verdict is drawn against", which
+    # the code does not guarantee: the branch above fires whenever raw clears
+    # the band and trimmed does not, so `raw - trimmed` is positive and can be
+    # arbitrarily small. Reproduced at implied 40.0%, raw 45.01%, trimmed
+    # 45.00% -- the note read "a +0.0% gap wider than the 5% fair band" and
+    # that string reached the cycle result. Requiring the gap to exceed the
+    # band instead would be the other repair and it is the wrong one: it lets
+    # through every CHEAP verdict a *small* contamination owns, which is a
+    # loosening of the only volatility gate this system has.
     note = (
         f"{len(refused)} of {len(vols)} expiries read cheap only because of "
         f"one day in the 21-session window: realised {raw:.1%} raw against "
-        f"{trimmed:.1%} with that day removed, a {raw - trimmed:+.1%} gap "
-        f"wider than the {FAIR_BAND:.0%} fair band the verdict is drawn "
-        f"against. Their realised baseline is reported as unknown, so the "
-        f"structural thesis refuses rather than treating it as favourable")
+        f"{trimmed:.1%} with that day removed, a {raw - trimmed:+.1%} "
+        f"difference that is enough to move the verdict off cheap. Their "
+        f"realised baseline is reported as unknown, so the structural thesis "
+        f"refuses rather than treating it as favourable")
     return out, note
 
 

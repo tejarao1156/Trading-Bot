@@ -339,10 +339,28 @@ def held_under_chart_cap(paths, cap: float) -> list[EvidencePath]:
     the repository measured at 1 of 42 indicator rules surviving over 4,626
     bars -- which is what chance predicts.
 
-    The cap holds the score and never the view: a path capped to zero stops
-    being directional, which is the refusing side, and a capped path that still
-    has a direction still counts as a chart read so ``Regime.factor`` is not
-    charged on top of it.
+    The cap holds the score and never the view: a capped path that still has a
+    direction still counts as a chart read, so ``Regime.factor`` is not charged
+    on top of it.
+
+    **A cap of exactly zero is not handled here, and must not be.** It was, and
+    the claim written down for it -- "a path capped to zero stops being
+    directional, which is the refusing side" -- is the opposite of what happens
+    when the chart is the *disagreeing* witness.
+    ``EvidencePath.is_directional`` requires ``score > 0.0``, so a zeroed chart
+    drops out of ``live`` altogether and :data:`CONFLICT_PENALTY` is never
+    applied: the witness is not discounted, it is deleted. Measured with news
+    0.60 up against a chart-instrument path at 0.80 down:
+
+        cap 1.00   conviction 0.5600 down, conflicted
+        cap 0.35   conviction 0.4200 up,   conflicted
+        cap 0.00   conviction 0.6000 up,   single
+
+    Capping harder raised the conviction above its uncapped value and flipped
+    its direction, in the one branch :func:`effective_chart_cap` reaches only
+    when the acting threshold is non-finite or non-positive under live money --
+    the fail-safe written to "land on the refusing side".
+    :func:`combine_paths` refuses outright in that case instead; see there.
     """
     if cap >= 1.0:
         return list(paths)
@@ -400,7 +418,23 @@ def combine_paths(paths: list[EvidencePath], *,
     :func:`held_under_chart_cap` for what the other arrangement cost. 1.0 is a
     no-op, which is what :func:`effective_chart_cap` returns whenever no money
     can move.
+
+    **A cap of zero refuses rather than deleting the witness.** Holding a path
+    at 0.0 makes it non-directional, so it leaves ``live`` and its
+    disagreement stops being priced -- capping the chart *harder* then raised
+    the conviction and flipped its direction (0.6000 up at cap 0.00 against
+    0.4200 up at 0.35 and 0.5600 down uncapped). A zero cap is not "the chart
+    contributes a little less"; it is :func:`effective_chart_cap`'s fail-safe
+    for an acting threshold it could not compute, and on a cycle where the bar
+    itself is unusable a chart that holds a direction is a reason to stand
+    still rather than a term to drop. Nothing is carried.
     """
+    if chart_cap <= 0.0 and any(p.reads == "chart" and p.is_directional
+                                for p in paths):
+        why = ("; ".join(p.why for p in paths)
+               + "; the chart may contribute nothing on this cycle and it "
+                 "holds a direction, so nothing is carried")
+        return Conviction(0.0, "unclear", "none", "single", list(paths), why)
     paths = held_under_chart_cap(paths, chart_cap)
     live = _one_per_instrument(p for p in paths if p.is_directional)
     if not live:

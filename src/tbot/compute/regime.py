@@ -113,6 +113,16 @@ class Regime:
         fails the build if either half stops being true. A down leg arrives
         when a measurement supports one and not before.
 
+        **Where that line can be read, precisely.** It goes into
+        `ContractSignal.reasons`, which `/api/signals` serves whole
+        (web/api.py:2620) and which nothing else consumes: `renderSignals` in
+        web/static/index.html does not touch `reasons` -- the word does not
+        appear in that file -- and no writer under learning/ or risk/ persists
+        it. So the conditioning is inspectable over the API and invisible on
+        the page, and an operator reading the dashboard alone will not see it.
+        That is a gap in the dashboard, recorded here as one; it is not a claim
+        that the page shows it.
+
         So this is deliberately weak evidence, and the honest statement is that
         **the chart has no measured standalone edge here**. It supplies a
         direction only where momentum and extension agree on the one measured
