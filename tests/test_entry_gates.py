@@ -1,9 +1,11 @@
-"""The chart cap, which is a statement about an instrument.
+"""Two gates that stand between an evidence path and a $250 position.
 
-Named after the mistake: the ceiling was applied to the function called
-``chart_path`` rather than to the *instrument* the direction came from, so the
-identical chart read cleared the bar by being relabelled ``structure``.
+Each test is named after a mistake that reached working code: the chart cap,
+applied to a function name rather than to the instrument the direction came
+from; and the realised-volatility baseline, which one large day owns for 21
+sessions, so the whole book read CHEAP for a month after every move.
 """
+import dataclasses
 import datetime as dt
 
 import pytest
@@ -12,9 +14,9 @@ from tbot.compute.confidence import Action, ConfidenceReading
 from tbot.compute.contracts import ContractRow
 from tbot.compute.conviction import chart_path, combine_paths, reading_path
 from tbot.compute.decision import score_contract
-from tbot.compute.marketview import structural_reading
+from tbot.compute.marketview import build_view, structural_reading
 from tbot.compute.regime import Extension, Momentum, Regime
-from tbot.compute.volatility import VolReading
+from tbot.compute.volatility import Richness, VolReading
 
 
 def _row(**over) -> ContractRow:
@@ -138,3 +140,92 @@ def test_the_capped_chart_still_loses_to_a_stronger_independent_witness():
     assert capped.agreement == "agreed"
     assert capped.score > 0.60, "corroboration still adds something"
     assert capped.score < 1.0
+
+# ------------------------------------------ one day must not own the whole book
+def _without_the_front_expiry(snapshot):
+    """The capture minus its 1-day expiry.
+
+    Dropped deliberately and with the repository's own measurement as the
+    reason: on 2026-09-04 the zero-day contract carried a **19.4-point**
+    volatility premium over realised while every expiry from five days out was
+    priced *below* it, and this capture's 1-day expiry is the same animal at a
+    72.6% implied. The ordinary case -- and the one the structural thesis is
+    built on -- is the 6-day expiry at 44.6%.
+    """
+    front = min(q.expiry for q in snapshot.quotes)
+    return dataclasses.replace(
+        snapshot, quotes=[q for q in snapshot.quotes if q.expiry != front])
+
+
+def _closes(daily: float, shock: float | None = None) -> list[float]:
+    """21 alternating daily moves, optionally with one event day on the end."""
+    out = [300.0]
+    for i in range(21):
+        out.append(out[-1] * (1 + (daily if i % 2 else -daily)))
+    if shock is not None:
+        out.append(out[-1] * (1 + shock))
+    return out
+
+
+def test_one_event_day_does_not_make_the_whole_book_read_cheap(snapshot):
+    """`realised_vol` is a 21-observation close-to-close standard deviation with
+    no outlier handling, and it is the denominator of the only volatility
+    judgement this system makes.
+
+    One large day enters the window and stays for 21 sessions. It is a single
+    scalar shared by every expiry, so the entire term structure flips at once,
+    and CHEAP is the sole volatility precondition of ``structural_reading`` and
+    the only multiplier above 1.0 anywhere in the pipeline.
+
+    Computed with the repository's own ``realised_vol`` on this capture's 6-day
+    expiry, implied 44.57%:
+
+        21 ordinary 2.0% days            realised 31.7%  premium +12.8  RICH
+        the same window, one -12% day    realised 53.1%  premium  -8.6  CHEAP
+
+    So the thesis that was refused as overpriced fires at 0.80 the day after a
+    move, which is exactly when implied is falling because the event has passed.
+    Remove that one day and the window says 31.8% -- the verdict rests entirely
+    on the outlier, and a verdict that does not survive its own trimming is not
+    a verdict.
+    """
+    from tbot.compute.volatility import realised_vol
+
+    snap = _without_the_front_expiry(snapshot)
+    at = dt.datetime(2026, 9, 3, 13, 50, tzinfo=dt.UTC)
+
+    quiet, shocked = _closes(0.020), _closes(0.020, shock=-0.12)
+    assert realised_vol(quiet, 21) == pytest.approx(0.317, abs=0.005)
+    assert realised_vol(shocked, 21) == pytest.approx(0.531, abs=0.005)
+
+    calm = build_view(snap, [], now=at, chart=_hot_chart(), sources_agreeing=2,
+                      daily_closes=quiet)
+    assert calm.carried_by != "structure", (
+        "the fixture is wrong: an ordinary window must not already be cheap")
+
+    after = build_view(snap, [], now=at, chart=_hot_chart(), sources_agreeing=2,
+                       daily_closes=shocked)
+    front = next(iter(after.vols.values()))
+    assert front.richness is not Richness.CHEAP, (
+        f"one -12% day made the {front.dte}d expiry read {front.richness}")
+    assert after.carried_by != "structure", (
+        "the structural thesis fired on a baseline one day owns")
+    assert any("one day" in n for n in after.notes), (
+        "and nothing recorded why the baseline was refused")
+
+
+def test_a_cheap_reading_that_survives_its_own_trimming_is_still_cheap(snapshot):
+    """The guard must refuse a verdict that rests on one day and nothing else.
+
+    A genuinely cheap front -- implied far under a realised built from many
+    ordinary days rather than from one -- is the case the structural thesis
+    exists for, and it must still fire. Measured on this capture's 6-day
+    expiry at 44.57% implied against a 6.0%-a-day window: realised 92.5% raw
+    and 92.5% trimmed, so there is no contradiction to settle.
+    """
+    snap = _without_the_front_expiry(snapshot)
+    at = dt.datetime(2026, 9, 3, 13, 50, tzinfo=dt.UTC)
+    view = build_view(snap, [], now=at, chart=_hot_chart(), sources_agreeing=2,
+                      daily_closes=_closes(0.060))
+    assert view.carried_by == "structure"
+    assert next(iter(view.vols.values())).richness is Richness.CHEAP
