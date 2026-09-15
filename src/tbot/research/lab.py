@@ -185,10 +185,36 @@ $400 contract is refused before it is ever scored — the book would look
 disciplined and would in fact be prevented.
 
 $5,000 puts the ceiling at $1,250, which clears the most expensive book's
-$1,000 per-contract cap with room, so R2 binds on none of them. It is also the
-live account's own figure, which is what makes the control a control: the books
-differ in their tenor and holding rules or in their direction rule, and in
-nothing else that could explain a difference in outcome.
+$1,000 per-contract cap with room, so R2 binds on none of them, and that is
+what makes the control a control: the books differ in their tenor and holding
+rules or in their direction rule, and in nothing else that could explain a
+difference in outcome.
+
+**It is NOT the live account's figure, and this docstring used to say it was.**
+The float is $500 (`config.py:74`, and the live `config_cache.json` confirms
+it in force), so the desk's own per-contract ceiling is
+`min(max_cost_per_contract, capital x max_position_fraction)` =
+min($250, $250) = **$250**. The lab's own table above gives median candidate
+costs of $166 for A_short, $310 for C_middle and $418 for B_long: two of the
+three economics trade contracts the desk cannot buy at all, and all twelve
+scheduled books run a $1,000 cap.
+
+Setting this figure from the float instead would be the wrong correction --
+every book's ceiling would collapse to the same $250 and the tenor axis would
+be measuring R2 rather than tenor, which is exactly the contamination the
+paragraph above exists to prevent. The honest fix is to keep the books funded
+and to say on the row when a book's economics are outside what the desk could
+execute: see `BookStanding.executable_by_the_desk`, which makes a book the
+float could not fund NOT READY and names the ceiling in the failure. A
+validated strategy the account cannot execute is not a validated strategy.
+
+The same gap reaches the drawdown limit, and it is stated rather than fixed
+here: a book is judged against 30% of its own $5,000, which is $1,500 -- three
+times the entire live float. A book that draws down $1,400 on the way to a
+clean record passes that condition at 28% while describing a path that would
+have wiped the real account out nearly three times. `executable_by_the_desk`
+refuses that book for its contract size; nothing here claims its drawdown path
+was survivable on $500.
 """
 
 
@@ -226,6 +252,24 @@ result is read against, and `SIGNALS` holds the code the result came from. Both
 are keyed by the same name, and `test_every_book_names_a_signal_that_exists`
 already refuses a book naming one that is absent.
 """
+
+
+def desk_ceiling(config: dict) -> float:
+    """The most the live desk could ever pay for one contract, in dollars.
+
+    Two caps, and the binding one is whichever is lower: `max_cost_per_contract`
+    outright, and R2's `equity x max_position_fraction`. On the live float that
+    is min($250, $500 x 0.50) = $250.
+
+    Read from the config the engine is actually deciding with rather than from
+    a literal, because that is the number that moved: the account was $5,000
+    when the books were sized and has been $500 since 2026-09-14. A book whose
+    per-contract cap is above this can post a clean record on contracts the
+    desk cannot buy, and the leaderboard gave no sign -- the cap is in the
+    book's spec, not in its verdict.
+    """
+    return min(float(config["max_cost_per_contract"]),
+               float(config["capital"]) * float(config["max_position_fraction"]))
 
 
 def _budget_for(cap: float) -> float:
@@ -1507,8 +1551,18 @@ class LabBook:
         return [t for t in self.trades
                 if t.act_threshold >= LIVE.act_threshold > 0.0]
 
-    def readiness(self, *, n_trials: int) -> Readiness:
+    def readiness(self, *, n_trials: int,
+                  desk_ceiling: float | None = None) -> Readiness:
         """The same gate every book is graded by, plus the bar it ran on.
+
+        ``desk_ceiling`` is the most the live desk could pay for one contract
+        -- see :func:`desk_ceiling`, which derives it from the config the
+        engine is deciding with. A book whose own per-contract cap is above it
+        **cannot be READY**, for the same reason an exploring book cannot: the
+        gate's question is "has this earned real money", and a record collected
+        on contracts the float cannot buy is not an answer to it. `None` means
+        the question was not asked, which is only ever the case in a test that
+        is measuring something else; `leaderboard` always asks it.
 
         A book on an explore profile **cannot be READY**, and that is the point.
         The gate's question is "has this earned real money", and a record
@@ -1544,6 +1598,21 @@ class LabBook:
                 f"'{self.spec.gates}' gate profile, so its record is not a "
                 f"record of what the desk would have done. {strict} of "
                 f"{len(self.trades)} of its trades also cleared the live bar")
+        if (desk_ceiling is not None
+                and self.spec.max_cost_per_contract > desk_ceiling):
+            # Last in the list on purpose. `summary()` quotes ``failures[0]``,
+            # and the two qualifications above change what the record *means*
+            # -- a clock chose the entries, or a looser bar admitted them.
+            # This one does not: the record means what it says, and the desk
+            # simply cannot execute it. Putting it first would displace the
+            # larger caveat from the only line most people read.
+            extra.append(
+                f"the desk could not fund this book: it trades up to "
+                f"${self.spec.max_cost_per_contract:,.0f} a contract against a "
+                f"live ceiling of ${desk_ceiling:,.0f}, which is the lower of "
+                f"`max_cost_per_contract` and R2's share of the float. A "
+                f"validated strategy the account cannot execute is not a "
+                f"validated strategy")
         return assess_readiness(self.trades, n_trials=n_trials,
                                 starting_capital=self.spec.capital,
                                 extra_failures=extra)
@@ -1560,6 +1629,23 @@ class BookStanding:
     verdict_reasons: list[str]
     equity: float
     open_positions: int
+    executable_by_the_desk: bool
+    """Whether the live float could buy the contracts this book trades.
+
+    ``spec.max_cost_per_contract <= desk_ceiling(config)`` -- see
+    :func:`desk_ceiling`. No default, deliberately: a row that could silently
+    inherit "yes" is a row that would go on saying yes after the float moved,
+    which is the whole failure. The books were sized when the account was
+    $5,000; it has been $500 since 2026-09-14, and at that size the desk's
+    ceiling is $250 against median candidate costs of $310 for C_middle and
+    $418 for B_long.
+
+    A ``False`` here is also a readiness failure -- see
+    :meth:`LabBook.readiness` -- so it reaches the verdict and not only the
+    row. Both, because the two are read by different people: the failure line
+    is what the dashboard shows, and the row is what the leaderboard prints.
+    """
+
     score: float | None = None
     """The Arena's weighted score, or ``None`` below the sample floor.
 
@@ -1598,6 +1684,12 @@ class BookStanding:
             # not.
             head += (f"  [{self.spec.gates} bar {self.spec.bar:.2f}, "
                      f"{self.cleared_live_bar} at the live bar]")
+        if not self.executable_by_the_desk:
+            # On the row rather than only in the verdict. A leaderboard line
+            # that does not say the desk could not buy these contracts is a
+            # line that will be read as if it could.
+            head += (f"  [${self.spec.max_cost_per_contract:,.0f} a contract, "
+                     f"above what the float can fund]")
         if self.score is not None:
             head += f"  score {self.score:.3f}"
         return f"{head}\n{'':11}{self.readiness.summary()}"
@@ -2103,6 +2195,30 @@ class StrategyLab:
                 f"{len(signals)} contracts scored and none reached "
                 f"the {bar:.2f} bar")
 
+        # The LIVE underlying, read once for the cycle, and never the book's
+        # own spot.
+        #
+        # `reprice` is "stale surface, LIVE spot" -- its own docstring says so
+        # -- and this call site passed `view.snapshot.spot`, which
+        # `data/chain.py` documents as "derived from the option book by
+        # put-call parity and therefore **exactly as old as the book -- 900
+        # seconds**". Nasdaq's implied volatilities are solved from its own
+        # mids at its own spot, so repricing that book at that same spot is an
+        # identity: `theo` came back equal to the mid. Measured over every
+        # entry this bot has ever made, the median |theo - book mid| was
+        # **$0.031 a contract**, max $0.98 -- against the ~$103 of error the
+        # module says a 15-minute-stale quote carries. With the band centred on
+        # the stale mid, `marketable_limit`'s "the market is asking more than
+        # this is worth" refusal was arithmetically unreachable.
+        #
+        # `correction_spot`, not `underlying_last`: a source that has measured
+        # its own underlying as delayed as its book cannot contribute a live
+        # spot whatever the two numbers happen to be. When it is None the
+        # candidate is refused rather than falling back to `snapshot.spot` --
+        # an unpriceable contract is refused, which is what the rest of this
+        # system already does with one, and the alternative is the silent
+        # fallback that produced the defect.
+        live_spot = view.snapshot.correction_spot
         opened: list[str] = []
         held = {p.occ_symbol for p in book.portfolio.open_positions}
         for sig in signals:
@@ -2131,6 +2247,20 @@ class StrategyLab:
             friction = quote.round_trip_friction()
             if friction is None:
                 continue
+            if live_spot is None:
+                # One exemplar and then stop: this refusal is a property of the
+                # snapshot, not of the contract, so every remaining candidate
+                # would write the same row. A book that goes quiet for this
+                # reason has to be readable as that rather than as a book with
+                # no candidates -- Cboe won 146 of 852 snapshots on one measured
+                # day and declares its underlying as delayed as its own book.
+                why = (view.snapshot.correction_unavailable_reason
+                       or f"{view.snapshot.source} offers no live underlying")
+                self._record_skip(book, sig, "no_live_spot", at, detail=why)
+                beat.record("refused",
+                            f"no live underlying to price against, so fair "
+                            f"value cannot be computed: {why}")
+                break
             # Priced exactly the way the live proposer prices: repriced against
             # the volatility surface, then the limit that actually reaches the
             # market. Taking the ask instead would have been more pessimistic on
@@ -2140,7 +2270,7 @@ class StrategyLab:
             # bot never gets and would never record a resting order. The
             # difference between a book and the bot has to be the strategy, not
             # the plumbing.
-            repriced = reprice(quote, surface=view.surface, live_spot=view.snapshot.spot,
+            repriced = reprice(quote, surface=view.surface, live_spot=live_spot,
                                asof=view.asof, staleness_s=view.snapshot.data_age_s,
                                now=view.now)
             limit = repriced.marketable_limit("buy") if repriced else None
@@ -2227,6 +2357,12 @@ class StrategyLab:
                 "unusual": sig.row.occ_symbol in view.unusual,
                 "theo": repriced.theo, "limit": limit,
                 "spot": view.snapshot.spot,
+                # Both spots, because `theo` means nothing without the price it
+                # was struck at. The book's parity spot and the live print are
+                # different numbers -- on 2026-09-14 they were 367.47 and
+                # 360.83, $6.64 apart inside one intent -- and a row carrying
+                # only one of them cannot be read back to say which.
+                "live_spot": live_spot,
                 # The bar this entry cleared, written on the entry. Provenance
                 # travels with the result, and a threshold is provenance: the
                 # same confidence is different evidence at 0.30 and at 0.44.
@@ -2350,6 +2486,11 @@ class StrategyLab:
         """
         marks = marks or {}
         n = self.n_trials
+        # The desk's own per-contract ceiling, read from the config this lab is
+        # running against. Asked here because this is the only place that holds
+        # the live config: a book knows its own economics and cannot know
+        # whether the float could fund them.
+        ceiling = desk_ceiling(self.config)
         evaluations: list[Evaluation] = []
         standings: dict[str, BookStanding] = {}
         for book in self.books:
@@ -2360,9 +2501,12 @@ class StrategyLab:
                                           verdict=verdict, reasons=reasons))
             standings[book.spec.book_id] = BookStanding(
                 spec=book.spec, metrics=metrics,
-                readiness=book.readiness(n_trials=n), verdict=verdict,
+                readiness=book.readiness(n_trials=n, desk_ceiling=ceiling),
+                verdict=verdict,
                 verdict_reasons=reasons, equity=book.equity(marks),
                 open_positions=len(book.portfolio.open_positions),
+                executable_by_the_desk=(
+                    book.spec.max_cost_per_contract <= ceiling),
                 cleared_live_bar=len(book.cleared_live_bar()))
 
         ranked = rank_survivors(evaluations, min_sample=MIN_SAMPLE)
