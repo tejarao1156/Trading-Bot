@@ -12,7 +12,6 @@ does not own. So every ambiguity here resolves towards doing nothing, and these
 tests are mostly proofs that nothing happened.
 """
 import datetime as dt
-from dataclasses import replace
 
 import pytest
 
@@ -20,7 +19,10 @@ from tbot.broker.base import (
     Fill,
     Protection,
     ProtectionState,
+    protection_from_rows,
+    protection_state_for_word,
     protective_client_order_id,
+    resting_sell_on,
 )
 from tbot.broker.simulator import SimulatedBroker
 from tbot.data.chain import ChainSnapshot
@@ -81,8 +83,81 @@ class PlainVenue(SimulatedBroker):
         return [row[0] for row in self.log]
 
 
+_UNSUPPLIED: object = object()
+
+_STATUS_WORD = {
+    ProtectionState.WORKING: "SUBMITTED",
+    ProtectionState.FILLED: "FILLED",
+    ProtectionState.TERMINAL: "CANCELLED",
+    ProtectionState.UNKNOWN: "A WORD THIS CODE HAS NEVER SEEN",
+}
+
+
+def venue_row(occ_symbol: str, p: Protection, *,
+              contract_field: str = "occ_symbol") -> dict:
+    """One open-order row, in the venue's spellings rather than ours.
+
+    The fake stores *rows*, because that is what ``list_order_open`` returns and
+    what both ``protection_from_rows`` and ``resting_sell_on`` are written
+    against. Storing :class:`Protection` objects keyed by contract is how the
+    first version of this file ended up kinder than the venue.
+
+    ``contract_field`` is which field names the option. It is a parameter and
+    not a constant because **no order of any type has ever been placed through
+    this repository's venue adapter**, so the row a resting STOP_LOSS_LIMIT
+    produces has never been seen -- and ``resting_sell_on`` says out loud that a
+    row carrying the contract under a field name it does not read is its one
+    false negative. ``_contract`` is the fake's own bookkeeping, read by nothing
+    in ``src``.
+
+    An absent price or quantity is an absent **field**, never a zero: unknown is
+    not zero, and a row that spells "no value" as 0 must not be able to hand a
+    ratchet a number to compare against.
+    """
+    row = {"client_order_id": p.client_order_id,
+           "order_status": _STATUS_WORD[p.state],
+           "_contract": occ_symbol,
+           contract_field: occ_symbol,
+           "side": "SELL"}
+    if p.stop_price is not None:
+        row["stop_price"] = p.stop_price
+    if p.limit_price is not None:
+        row["limit_price"] = p.limit_price
+    if p.quantity is not None:
+        row["quantity"] = p.quantity
+    return row
+
+
 class StandingSellVenue(SimulatedBroker):
-    """A venue that can hold one standing sell per position, and records asks.
+    """A venue that keys its resting orders **the way the real one keys them**.
+
+    The first version of this fake stored resting orders in a dict keyed by OCC
+    symbol, so a second placement against one contract was refused by the
+    dictionary itself. The real adapter keys by **client order id**, and only
+    then asks :func:`tbot.broker.base.resting_sell_on` the cruder question. So
+    every engine test here passed while the live path would have placed two
+    sells on one lot the first time one position produced two ids -- and two
+    sells on a one-lot is a naked short ``Portfolio.apply_fill`` refuses to
+    book, so the venue and this book diverge permanently and in silence. A fake
+    kinder than the venue turns a green suite into evidence of nothing, which
+    is CLAUDE.md section 4 -- "the simulator is pessimistic by construction" --
+    pointed the wrong way.
+
+    So this holds venue **rows**, in one flat list, exactly as
+    ``list_order_open`` returns them, and answers out of that list through the
+    same pure readers the adapter uses:
+
+    * :meth:`protection_state` is ``protection_from_rows``: it matches on the
+      client order id and on nothing else, so a sell resting under a second id
+      reads ``NONE`` here exactly as it does at the venue;
+    * :meth:`protect` reproduces the adapter's order of checks -- the id check
+      first, then ``resting_sell_on`` across the whole book, refusing on
+      ``True`` and on ``None`` alike;
+    * :meth:`release_protection` cancels **by client order id**, so a sell
+      resting under a different id survives the cancel, as it would at a venue;
+    * :meth:`reprice_protection` amends only the row that id addresses, and
+      refuses to walk a stop down or to replace an order whose resting size the
+      venue does not publish.
 
     It is a ``SimulatedBroker`` so that ``submit``, ``cancel`` and ``reconcile``
     behave exactly as the rest of the suite expects, plus the four protective
@@ -99,72 +174,141 @@ class StandingSellVenue(SimulatedBroker):
 
     venue = "fake-venue"
 
+    contract_field = "occ_symbol"
+    """Which field of an open-order row names the option. See :func:`venue_row`
+    and :class:`OpaqueRowVenue`."""
+
+    def _row(self, occ_symbol: str, p: Protection) -> dict:
+        return venue_row(occ_symbol, p, contract_field=self.contract_field)
+
     def __init__(self, *, resting: dict | None = None,
                  release_confirms: bool = True,
                  place_gives: ProtectionState = ProtectionState.WORKING,
                  read_raises: bool = False, **kw):
         super().__init__(**kw)
         self.log: list[tuple] = []
-        self.resting: dict[str, Protection] = dict(resting or {})
+        self.rows: list[dict] = [self._row(occ, p)
+                                 for occ, p in (resting or {}).items()]
         self.release_confirms = release_confirms
         self.place_gives = place_gives
         self.read_raises = read_raises
+        self._filled: set[str] = set()
+
+    # -- what the venue is actually holding, for the assertions -----------
+    def sells_on(self, occ_symbol: str) -> list[dict]:
+        """Every row that could still sell this contract, whatever its id.
+
+        The **count** is the assertion that matters, and it is the one a dict
+        keyed by contract could never fail: two rows is a naked short the
+        moment the first of them fills.
+        """
+        live = (ProtectionState.WORKING, ProtectionState.UNKNOWN)
+        return [row for row in self.rows
+                if row.get("_contract") == occ_symbol
+                and (protection_state_for_word(row.get("order_status"))
+                     or ProtectionState.UNKNOWN) in live]
+
+    @property
+    def resting(self) -> dict[str, Protection]:
+        """A read-only view of the working rows, by contract.
+
+        A *view*, rebuilt on every read and never the storage: keying the
+        storage by contract is the mistake this class is named after. When the
+        question is how many sells are on a lot, ask :meth:`sells_on`.
+        """
+        out: dict[str, Protection] = {}
+        for row in self.rows:
+            reading = protection_from_rows(
+                row["client_order_id"], [row], self.now(), True,
+                venue=self.venue)
+            if reading.is_protected:
+                out[row["_contract"]] = reading
+        return out
 
     # -- the four methods that are not on the Broker ABC ------------------
     def _coid(self, occ: str, opened_at: dt.datetime) -> str:
         return protective_client_order_id(self.venue, occ, opened_at)
 
-    def protection_state(self, occ_symbol, opened_at, open_rows=None):
+    def _reading(self, coid: str, state: ProtectionState) -> Protection:
+        return Protection(client_order_id=coid, state=state, venue=self.venue,
+                          read_at=self.now())
+
+    def protection_state(self, occ_symbol, opened_at, open_rows=_UNSUPPLIED):
         self.log.append(("read", occ_symbol))
         if self.read_raises:
             raise RuntimeError("the venue's open orders could not be read")
         coid = self._coid(occ_symbol, opened_at)
-        held = self.resting.get(occ_symbol)
-        if held is None:
-            return Protection(client_order_id=coid, state=ProtectionState.NONE,
-                              venue=self.venue, read_at=self.now())
-        return replace(held, client_order_id=coid)
+        if open_rows is _UNSUPPLIED:
+            rows, ok = list(self.rows), True
+        else:
+            rows, ok = open_rows, open_rows is not None
+        reading = protection_from_rows(coid, rows, self.now(), ok,
+                                       venue=self.venue)
+        if reading.state is ProtectionState.FILLED:
+            self._filled.add(coid)      # the adapter's latch, same one way
+        return reading
 
     def protect(self, occ_symbol, quantity, opened_at, stop_price, limit_price):
         self.log.append(("protect", occ_symbol, quantity, stop_price, limit_price))
         coid = self._coid(occ_symbol, opened_at)
-        if occ_symbol in self.resting:
-            # The adapter refuses this on its own. The fake refuses it too, so
-            # a test that trips the engine into asking twice fails on the count
-            # rather than quietly leaving one order.
-            return replace(self.resting[occ_symbol], client_order_id=coid)
+        if int(quantity) <= 0:
+            return self._reading(coid, ProtectionState.UNKNOWN)
+        if not stop_price or not limit_price or limit_price > stop_price:
+            return self._reading(coid, ProtectionState.UNKNOWN)
+        if coid in self._filled:
+            return self._reading(coid, ProtectionState.FILLED)
+
+        standing = self.protection_state(occ_symbol, opened_at)
+        if not standing.may_place:
+            return standing
+        # THE BACKSTOP, in the adapter's own order: the id check above is a
+        # check on a *spelling*, and this is the cruder question no spelling
+        # can dodge. Refused on ``None`` as well as on ``True`` -- an unread
+        # book is not an empty one.
+        resting = resting_sell_on(occ_symbol, list(self.rows), ok=True)
+        if resting is None or resting:
+            return self._reading(coid, ProtectionState.UNKNOWN)
+
         placed = Protection(client_order_id=coid, state=self.place_gives,
                             stop_price=stop_price, limit_price=limit_price,
                             quantity=int(quantity), venue=self.venue,
                             read_at=self.now())
-        if self.place_gives is ProtectionState.WORKING:
-            self.resting[occ_symbol] = placed
+        if self.place_gives is not ProtectionState.NONE:
+            # UNKNOWN included, and that is the pessimistic reading: "the venue
+            # did not answer" is not "nothing was sent". An order that may be
+            # resting is resting, here.
+            self.rows.append(self._row(occ_symbol, placed))
+        if self.place_gives is ProtectionState.UNKNOWN:
+            return self._reading(coid, ProtectionState.UNKNOWN)
         return placed
 
     def reprice_protection(self, occ_symbol, opened_at, stop_price, limit_price):
         self.log.append(("reprice", occ_symbol, stop_price, limit_price))
         coid = self._coid(occ_symbol, opened_at)
-        held = self.resting.get(occ_symbol)
-        if held is None or held.state is not ProtectionState.WORKING:
-            return Protection(client_order_id=coid, state=ProtectionState.NONE,
-                              venue=self.venue, read_at=self.now())
-        amended = replace(held, client_order_id=coid, stop_price=stop_price,
-                          limit_price=limit_price)
-        self.resting[occ_symbol] = amended
-        return amended
+        standing = self.protection_state(occ_symbol, opened_at)
+        if not standing.is_protected or standing.quantity is None:
+            return standing
+        if standing.stop_price is not None and stop_price < standing.stop_price:
+            return standing
+        for row in self.rows:
+            if row["client_order_id"] == coid:
+                row["stop_price"] = stop_price
+                row["limit_price"] = limit_price
+        return self.protection_state(occ_symbol, opened_at)
 
     def release_protection(self, occ_symbol, opened_at):
         self.log.append(("release", occ_symbol))
         coid = self._coid(occ_symbol, opened_at)
-        held = self.resting.get(occ_symbol)
-        if held is None:
-            return Protection(client_order_id=coid, state=ProtectionState.NONE,
-                              venue=self.venue, read_at=self.now())
-        if held.state is not ProtectionState.WORKING or not self.release_confirms:
-            return replace(held, client_order_id=coid)
-        self.resting.pop(occ_symbol, None)
-        return Protection(client_order_id=coid, state=ProtectionState.TERMINAL,
-                          venue=self.venue, read_at=self.now())
+        standing = self.protection_state(occ_symbol, opened_at)
+        if not standing.is_protected:
+            return standing
+        if self.release_confirms:
+            # By client order id, exactly as ``cancel_order`` cancels. A sell
+            # resting on this contract under a *different* id is untouched --
+            # which is the whole reason a second id is a naked short.
+            self.rows = [row for row in self.rows
+                         if row["client_order_id"] != coid]
+        return self.protection_state(occ_symbol, opened_at)
 
     # -- everything the engine already used, with the order recorded ------
     def submit(self, intent, idempotency_key):
@@ -174,6 +318,32 @@ class StandingSellVenue(SimulatedBroker):
 
     def kinds(self) -> list[str]:
         return [row[0] for row in self.log]
+
+
+class OpaqueRowVenue(StandingSellVenue):
+    """The same venue, spelling the contract where nothing downstream reads it.
+
+    ``resting_sell_on`` is the backstop under the client-order-id check, and its
+    own docstring admits the one thing that defeats it: "a venue row carrying
+    our own id under a field name outside ``_PROTECTION_ID_FIELDS`` reads as no
+    match at all", and the same is true of the contract. It is deliberately
+    asymmetric -- "a false positive costs one skipped protective order and is
+    reported; a false negative is a naked short" -- so this venue is the false
+    negative, made concrete.
+
+    It is not a contrived shape. **No order of any type has ever been placed
+    through this repository's venue adapter**, so the row a resting
+    STOP_LOSS_LIMIT produces has never been seen; ``_PROTECTION_QTY_FIELDS``
+    says so in as many words, and the installed SDK validates nothing on the v3
+    path this repo uses. The field name is a guess that has never been checked
+    against a live order.
+
+    The engine is not allowed to depend on that guess being right. Everything it
+    can know for itself -- which contract *it* has a sell resting on, and under
+    which identity -- it must check before it asks for another one.
+    """
+
+    contract_field = "option_symbol"
 
 
 def armed(**kw) -> dict:
@@ -280,9 +450,10 @@ def test_an_exit_never_rests_beside_a_protective_order(ladder):
     unsure = engine_with(ladder, blind, q, book(q), marks={q.occ_symbol: 0.61})
     unsure.reconciled = True
     unsure.tick(NOW)
-    assert "read" not in blind.kinds(), (
-        "the failed reconcile should have left the map UNKNOWN without asking: "
-        f"{blind.log}")
+    assert blind.kinds()[:1] == ["release"], (
+        "the failed reconcile should have left the map UNKNOWN without asking "
+        "the venue anything; the first protective call on this cycle must be "
+        f"the interlock's own release: {blind.log}")
     assert "release" in blind.kinds(), (
         "the exit went ahead on a cycle that never established whether a "
         f"standing sell was resting: {blind.log}")
@@ -401,8 +572,9 @@ def test_a_ratchet_never_walks_a_resting_stop_down(ladder):
 
     # And the unreadable resting stop, which no gate below the engine catches.
     blind = StandingSellVenue(clock=NOW, resting=resting_at(q, 0.80))
-    blind.resting[q.occ_symbol] = replace(
-        blind.resting[q.occ_symbol], stop_price=None, limit_price=None)
+    for row in blind.rows:             # a venue that publishes no resting stop
+        row.pop("stop_price", None)
+        row.pop("limit_price", None)
     up = engine_with(ladder, blind, q, book(q), marks={q.occ_symbol: 1.60})
     result = up.tick(NOW)
     assert "reprice" not in blind.kinds(), (
@@ -745,6 +917,235 @@ def test_a_closed_position_does_not_leave_a_sell_resting_at_the_venue(ladder):
     stubborn.log.clear()
     eng2.tick(NOW + dt.timedelta(minutes=2))
     assert "release" in stubborn.kinds(), stubborn.log
+
+
+def test_an_exit_releases_every_identity_this_process_has_a_sell_under(ladder):
+    """The interlock asked about one id, and a stamp was enough to walk past it.
+
+    ``_release_before_exit`` read the protection map, which is keyed by the id
+    computed from the position's *current* ``opened_at`` -- and
+    ``Portfolio.apply_fill`` resets that stamp when a flat contract is bought
+    again. So a contract that was closed, left with a standing sell the venue
+    would not cancel, and then bought back reads NONE under its new id, which is
+    the answer that lets the exit straight through. The exit is submitted, the
+    old order is still resting, and there are two sells on one long contract --
+    the exact case this interlock exists for, defeated by a timestamp rather
+    than by anything going wrong at the venue.
+
+    So the interlock withdraws every identity ``_protected_since`` records for
+    the contract, under the stamp each was placed with, before its own sell goes
+    on. Both halves are asserted: a venue that confirms lets the exit through
+    with one sell on the lot at every instant, and a venue that will not confirm
+    stops the exit entirely.
+    """
+    q = quote(bid=0.59, ask=0.63, last=0.61)      # -51% on the bid: STOP fires
+    reopened = NOW + dt.timedelta(minutes=2)
+
+    def staged(*, release_confirms: bool):
+        """A contract re-bought while the sell from the position before it rests.
+
+        Reached in three cycles live -- place, close out of band, fail to
+        cancel -- and set up here directly so the assertion is about the exit
+        and not about the three cycles.
+        """
+        venue = OpaqueRowVenue(clock=NOW, resting=resting_at(q, 0.60),
+                               release_confirms=release_confirms)
+        pf = Portfolio(starting_cash=5000.0)
+        pf.apply_fill(
+            Fill(occ_symbol=q.occ_symbol, quantity=1, price=1.20, fees=0.04,
+                 filled_at=reopened, spread_at_fill=0.04, venue="fake-venue"),
+            fill_key="bought-back-after-the-first-round-trip")
+        eng = engine_with(ladder, venue, q, pf, marks={q.occ_symbol: 0.61})
+        eng._protected_since[q.occ_symbol] = OPENED
+        return venue, eng
+
+    letting_go, eng = staged(release_confirms=True)
+    eng.tick(reopened)
+    kinds = letting_go.kinds()
+    assert "submit" in kinds, (
+        f"the exit never reached the venue: {letting_go.log}")
+    assert kinds.index("release") < kinds.index("submit"), (
+        f"the exit was submitted before anything was withdrawn: "
+        f"{letting_go.log}")
+    assert len(letting_go.sells_on(q.occ_symbol)) <= 1, (
+        f"two sells on one long contract: {letting_go.rows}")
+    assert not eng.portfolio.open_positions, "the exit should have closed it"
+
+    holding_on, waited = staged(release_confirms=False)
+    result = waited.tick(reopened)
+    assert "release" in holding_on.kinds(), holding_on.log
+    assert "submit" not in holding_on.kinds(), (
+        "an exit was submitted while a sell placed under this contract's "
+        f"previous identity was still resting at the venue: {holding_on.log}")
+    assert len(holding_on.sells_on(q.occ_symbol)) == 1, holding_on.rows
+    assert waited.portfolio.open_positions, "the position must still be held"
+    assert any("still resting" in line for line in result.exits), result.exits
+
+
+def test_a_cancel_the_venue_did_not_answer_is_never_recorded_as_done(ladder):
+    """UNKNOWN is not "gone", and ``is_protected`` is not ``may_place``'s negation.
+
+    The release-on-close pass retired its record on anything that was not
+    ``WORKING``. ``Protection.is_protected`` is True for ``WORKING`` alone, so a
+    cancel the venue never answered -- a timeout, a body that named no order --
+    came back ``UNKNOWN``, read as "not protected", and the contract was struck
+    off ``_protected_since``. The position is already gone from the book, so no
+    later cycle would rediscover it: the sell rests at the venue until the close
+    with nothing in this process ever asking about it again, and if it fills the
+    account is short an option it does not own.
+
+    The two properties are deliberately not each other's negation, and this is
+    one of the places that matters. Only ``may_place`` -- the venue positively
+    saying it holds nothing -- retires the record.
+    """
+    q = quote(bid=1.18, ask=1.22, last=1.20)
+
+    class SilentCancel(StandingSellVenue):
+        """The cancel is sent and the venue says nothing readable about it."""
+
+        def release_protection(self, occ_symbol, opened_at):
+            self.log.append(("release", occ_symbol))
+            return self._reading(self._coid(occ_symbol, opened_at),
+                                 ProtectionState.UNKNOWN)
+
+    broker = SilentCancel(clock=NOW, resting=resting_at(q, 0.60))
+    pf = book(q)
+    eng = engine_with(ladder, broker, q, pf, marks={q.occ_symbol: 1.20})
+    eng.tick(NOW)
+    assert eng._protected_since.get(q.occ_symbol) == OPENED, eng._protected_since
+
+    pf.apply_fill(Fill(occ_symbol=q.occ_symbol, quantity=-1, price=1.18,
+                       fees=0.04, filled_at=NOW, spread_at_fill=0.04,
+                       venue="fake-venue"), fill_key="closed-somewhere-else")
+    result = eng.tick(NOW + dt.timedelta(minutes=1))
+
+    assert any("NOBODY HOLDS" in e for e in result.errors), result.errors
+    assert eng._protected_since.get(q.occ_symbol) == OPENED, (
+        "an unanswered cancel was recorded as done; the position is gone from "
+        "the book so nothing will ever rediscover this order, and it is still "
+        f"at the venue: {eng._protected_since}")
+    assert eng.protection[q.occ_symbol].state is ProtectionState.UNKNOWN, (
+        "the panel is shown nothing about a sell that may be resting on a lot "
+        f"nobody holds: {eng.protection}")
+    broker.log.clear()
+    eng.tick(NOW + dt.timedelta(minutes=2))
+    assert "release" in broker.kinds(), broker.log
+
+
+def test_the_engine_never_asks_for_a_second_sell_under_a_second_id(ladder):
+    """One contract, one identity -- checked here, not only at the venue.
+
+    This is the mistake the engine branch was sent back for. Neither
+    ``_arm_protection`` nor ``_place_protection`` consulted anything before
+    placing; both relied on the adapter, and the adapter matched the venue's
+    open orders on the client order id alone -- which is a *spelling*.
+    ``resting_sell_on`` now asks the cruder question underneath it, and that is
+    the right place for the last line of defence. It is not the right place for
+    the only one.
+
+    ``protective_client_order_id`` digests ``opened_at``, and
+    ``Portfolio.apply_fill`` **resets** ``opened_at`` when a flat contract is
+    bought again: "a contract closed at one venue and bought again at another is
+    a new position". So one contract produces a second identity by the ordinary
+    route, and the engine's read under the new id answers NONE -- the state that
+    licenses placing -- while the old order is still resting at the venue.
+
+    The venue here is :class:`OpaqueRowVenue`, which spells the contract in a
+    field ``resting_sell_on`` does not read. That is its one admitted false
+    negative and it is not hypothetical: no order of any type has ever been
+    placed through this adapter, so the row a resting STOP_LOSS_LIMIT produces
+    has never been seen. With the backstop blind, what is left is what the
+    engine knows for itself -- ``_protected_since`` names the contract *and* the
+    identity it has a sell resting under -- and it must use it, twice over: it
+    must not ask for a second sell under a second id, and it must release the
+    old identity first so the position can be protected again at all.
+
+    Two sells on one long contract is the single worst outcome this feature can
+    produce. ``Portfolio.apply_fill`` refuses the second sale outright, so the
+    venue and this book diverge permanently and in silence.
+    """
+    from tbot.engine import CycleResult
+    from tbot.risk.order import Leg, OrderIntent, Side
+
+    q = quote(bid=1.18, ask=1.22, last=1.20)
+    marks = {q.occ_symbol: 1.20}
+    broker = OpaqueRowVenue(clock=NOW, release_confirms=False)
+    pf = book(q)
+    eng = engine_with(ladder, broker, q, pf, marks=marks)
+
+    eng.tick(NOW)
+    assert len(broker.sells_on(q.occ_symbol)) == 1, broker.rows
+    assert eng._protected_since[q.occ_symbol] == OPENED, eng._protected_since
+
+    # The position leaves the book by a route this process never saw, and the
+    # venue will not confirm the cancel -- so the sell stays exactly where it is
+    # and the engine goes on saying so.
+    pf.apply_fill(Fill(occ_symbol=q.occ_symbol, quantity=-1, price=1.80,
+                       fees=0.04, filled_at=NOW, spread_at_fill=0.04,
+                       venue="fake-venue"), fill_key="closed-somewhere-else")
+    second = eng.tick(NOW + dt.timedelta(minutes=1))
+    assert any("RESTING ON A LOT NOBODY HOLDS" in e for e in second.errors), (
+        second.errors)
+    assert len(broker.sells_on(q.occ_symbol)) == 1, broker.rows
+
+    # The contract is bought again, so `opened_at` is a different stamp and the
+    # id is a different 32 characters. The maintain stage reads NONE under it.
+    reopened = NOW + dt.timedelta(minutes=2)
+    pf.apply_fill(Fill(occ_symbol=q.occ_symbol, quantity=1, price=1.20,
+                       fees=0.04, filled_at=reopened, spread_at_fill=0.04,
+                       venue="fake-venue"), fill_key="bought-again")
+    third = eng.tick(reopened)
+
+    assert len(broker.sells_on(q.occ_symbol)) == 1, (
+        "two sells are resting on one long contract: the maintain stage placed "
+        "a second one under the position's new identity while the first was "
+        f"still at the venue. After either fills the account is short an "
+        f"option it does not own: {broker.rows}")
+    assert broker.sells_on(q.occ_symbol)[0]["client_order_id"] == (
+        protective_client_order_id("fake-venue", q.occ_symbol, OPENED)), (
+        "the order resting is not the one that was already there")
+    assert any("identity" in e for e in third.errors), (
+        "the engine placed nothing and said nothing; an unprotected position "
+        f"nothing can explain is the shape this repository keeps paying for: "
+        f"{third.errors}")
+    assert "release" in broker.kinds(), (
+        "the old identity was never asked to cancel, so nothing will ever "
+        f"clear it and this contract can never be protected again: {broker.log}")
+
+    # And the arming path, which is the engine's other caller into `protect`
+    # and was equally unguarded. Driven exactly as the entry loop drives it --
+    # a real order from the venue, the book updated, then `_arm_protection` --
+    # because what is under test is the consultation, not the risk gates above
+    # it.
+    intent = OrderIntent(legs=[Leg(quote=q, side=Side.BUY)], quantity=1,
+                         limit_price=1.22, submitted_at=reopened,
+                         profit_target=q.round_trip_friction() * 10,
+                         quote_age_s=60.0, underlying_age_s=5.0)
+    order = broker.submit(intent, "a-key-for-the-arming-half")
+    pf.apply_order(order)
+    eng._arm_protection(
+        order, reopened,
+        CycleResult(at=reopened, level=ladder.level, market_open=True))
+    assert len(broker.sells_on(q.occ_symbol)) == 1, (
+        "the cycle that bought armed a second standing sell on a contract this "
+        f"process already has one resting against: {broker.rows}")
+
+    # And the refusal must not be a life sentence. Refusing for ever would
+    # leave a re-bought contract permanently unprotectable -- trading the
+    # failure this feature exists to remove for a quieter one -- so the old
+    # identity is released under the stamp it was placed with, and the contract
+    # is armed again on the first cycle the venue lets go of it.
+    broker.release_confirms = True
+    healed = eng.tick(NOW + dt.timedelta(minutes=3))
+    live = broker.sells_on(q.occ_symbol)
+    assert len(live) == 1, (
+        f"one sell on the lot, at every instant and through the repair: "
+        f"{broker.rows}")
+    assert live[0]["client_order_id"] == protective_client_order_id(
+        "fake-venue", q.occ_symbol, pf.positions[q.occ_symbol].opened_at), (
+        "the position is still covered by the identity of the position before "
+        f"it, which is the one nothing can address: {broker.rows}")
+    assert not any("identity" in e for e in healed.errors), healed.errors
 
 
 def test_an_exit_the_interlock_keeps_holding_back_becomes_a_finding(ladder):
