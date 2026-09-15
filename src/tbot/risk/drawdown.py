@@ -537,8 +537,24 @@ class DrawdownHalt:
             # this is the one place left that can land a halt still held in
             # memory. Without it a write failure could leave the desk shut with
             # no file for the operator to clear.
-            self._persist_pending()
+            # `record()` FIRST, then persist.
+            #
+            # This ran the other way round, and the order is the whole
+            # difference. `record()` is the only thing that drops an in-memory
+            # latch an operator has already cleared from a *second* process --
+            # `tbot --clear-halt` writes the file, and this process learns that
+            # by re-reading it. Persisting first wrote the stale latch back to
+            # disk before this process had any chance to notice the clear, so
+            # an operator's clear could be silently undone by the very next
+            # cycle and the desk would stay shut with no way out short of a
+            # restart.
+            #
+            # Persisting a genuinely pending latch is still necessary -- a halt
+            # held only in memory because a write failed must reach disk or the
+            # operator has no file to clear -- so it still happens, just after
+            # this process has re-read what the file actually says.
             current = self.record()
+            self._persist_pending()
             if current.halted or current.resume_below is None:
                 return False
             if state.halt_fraction <= 0:

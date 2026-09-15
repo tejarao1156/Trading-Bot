@@ -346,3 +346,62 @@ def test_the_friction_budget_tightens_with_the_book_and_never_loosens():
     assert drawn < whole, "a drawn-down book gets a smaller churn cap"
     assert grown == pytest.approx(whole, abs=0.01), (
         "and a book above its float gets no larger one")
+
+
+def test_a_clear_from_another_process_is_not_undone_by_persisting_a_stale_latch(tmp_path):
+    """`record()` must run before `_persist_pending()`, not after.
+
+    The order is the whole difference, and getting it wrong reintroduces the
+    failure the memory latch exists to prevent.
+
+    The sequence is ordinary: a halt arms while the disk is unavailable, so it
+    stands only in this process's memory. The disk comes back and the latch is
+    written -- but `_armed` is still set, because persisting does not clear it.
+    The operator then clears the halt from a second process, which is how the
+    one documented remedy works: the bot runs under launchd, `tbot --clear-halt`
+    writes the file, and the running cycle learns about it only by re-reading.
+
+    `expire_acknowledgement` persisted first and re-read second, so on the
+    not-breached branch it wrote the stale payload back over the operator's
+    clear *before* this process had any chance to notice it. Measured on this
+    exact sequence: the file read ``halted: true`` again one cycle after the
+    clear, and the desk stayed shut with no way out short of a restart.
+
+    `record()` first drops the latch -- it is the only thing that can, via
+    `_cleared_after` -- and `_persist_pending` then finds nothing pending.
+    """
+    data = tmp_path / "trading-bot"
+    data.mkdir()
+    path = data / "drawdown_halt.json"
+    pf = Portfolio(starting_cash=FLOAT)
+    _round_trip(pf, "C", paid=2.50, sold=0.00, minute=0)
+    halt = DrawdownHalt(path)
+
+    # 1. The write fails, so the halt stands only in memory.
+    shutil.rmtree(data)
+    halt.arm(float_state(pf, DD_CFG, {}), UTC_NOON)
+    assert halt.is_halted() and not path.exists()
+
+    # 2. The disk comes back and the latch reaches the file. `_armed` stays
+    #    set: persisting does not clear it, which is what makes it stale.
+    data.mkdir()
+    assert halt._persist_pending()
+    assert halt._armed is not None, "the latch is still held, and now it is stale"
+
+    # 3. The operator clears, from the second process they actually use.
+    DrawdownHalt(path).clear(by="operator")
+    assert not DrawdownHalt(path).record().halted, "the file says cleared"
+
+    # 4. The next cycle finds the book recovered, so the gate calls
+    #    expire_acknowledgement rather than arm.
+    recovered = FloatState(
+        float_amount=FLOAT, reserve=0.0, equity=300.0, float_equity=300.0,
+        realised_float_equity=300.0, halt_fraction=0.50, halt_level=250.0)
+    assert not recovered.breached
+    halt.expire_acknowledgement(recovered)
+
+    assert not DrawdownHalt(path).record().halted, (
+        "the operator's clear was written back over by a latch this process "
+        "had not yet noticed was stale -- the desk stays shut until a restart")
+    assert not halt.record().halted
+    assert halt._armed is None, "and the stale latch is dropped, not carried"
