@@ -80,6 +80,7 @@ from tbot.llm.quota import QuotaLedger
 from tbot.llm.router import DEFAULT_MODELS, DEFAULT_QUOTAS, FreeFirstRouter
 from tbot.market_calendar import ET, session_for
 from tbot.ops.health import CapabilityLadder, SourceRegistry
+from tbot.ops.instance_lock import LOCK_WAIT_S, acquire_for_process
 from tbot.ops.supervisor import Checkpoint, Restart, Supervisor, Watchdog
 from tbot.research.lab import StrategyLab
 from tbot.research.trials import TrialRegistry
@@ -2666,6 +2667,41 @@ def main(argv: list[str] | None = None) -> int:
         print("  starts at login, restarts after any crash, throttled to 30s")
         return 0
 
+    # One bot per data directory, taken before `build()` opens the ledger.
+    #
+    # `ops/instance_lock.py` is 696 lines with 36 tests, including
+    # `test_two_bots_on_one_data_dir_both_replayed_the_ledger_and_both_traded`,
+    # and `acquire_for_process` spells out the exact call this line should be.
+    # Nothing called it. Proved live on 2026-09-14 while the launchd job traded
+    # with `dry_run` false: no `tbot.lock` existed, and `/api/resilience`
+    # reported the directory as `"free" -- no process holds this data
+    # directory`. The one panel built to answer "is a second bot about to
+    # start" was asserting that nobody was running, unconditionally, with zero
+    # preconditions.
+    #
+    # Three ways to a second process and all three exist here: launchd's
+    # `KeepAlive` restarting over a predecessor still draining, an operator's
+    # `tbot --serve --port 8788`, and a hand-run `--once --live`. Two processes
+    # share one ledger, both `rebuild_portfolio`, both reconcile, and both
+    # submit -- and the maps that refuse a duplicate order, `_by_key` and
+    # `_unsettled`, are per-process memory.
+    #
+    # **Reporting paths do not take it.** `--status` and `--lab` read and print;
+    # refusing them while the service runs would take away the operator's only
+    # way to look at a live bot, which is a worse failure than the one this
+    # guards. The waits differ for the same reason: a looping path is
+    # launchd-restartable and waits out its predecessor's shutdown, a one-shot
+    # is a person at a terminal who wants an answer now.
+    trading_path = args.serve or args.once or not (args.status or args.lab)
+    lock = None
+    if trading_path:
+        outcome = acquire_for_process(
+            load_config()["data_dir"],
+            wait_s=LOCK_WAIT_S if (args.serve or not args.once) else 0.0)
+        if outcome.lock is None:
+            return outcome.exit_code
+        lock = outcome.lock
+
     app = build()
     try:
         # `--once` is dry unless the operator says otherwise.
@@ -2710,6 +2746,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     finally:
         app.close()
+        if lock is not None:
+            lock.release()
 
 
 WATCHDOG_CHECK_S = 30.0

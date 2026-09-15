@@ -897,3 +897,63 @@ def test_the_owner_reached_the_api_and_stopped_there(tmp_path):
     # "nobody is running", and neither must look like "a bot owns this".
     assert 'o.state==="held"' in page and 'o.state==="free"' in page
     assert "unowned" in page and "unknown" in page
+
+
+def test_main_never_acquired_the_lock_so_two_bots_could_trade_one_account():
+    """696 lines, 36 tests, and no caller.
+
+    `acquire_for_process` spells out the exact call `main` should make and
+    nothing made it. Proved on the live system on 2026-09-14, while the launchd
+    job traded with ``dry_run`` false: ``~/.trading-bot/tbot.lock`` did not
+    exist, and ``/api/resilience`` reported the directory as *"free -- no
+    process holds this data directory"*. The one panel built to answer "is a
+    second bot about to start" was asserting nobody was running, with zero
+    preconditions, while a live-armed bot traded that directory.
+
+    Two processes share one ledger, both call ``rebuild_portfolio``, both
+    ``reconcile()`` against the venue, and both ``submit()``. The maps that
+    refuse a duplicate -- ``_by_key`` and ``_unsettled`` -- are per-process
+    memory, so neither can see the other's working orders.
+    """
+    import tempfile
+
+    from tbot.app import main
+
+    data_dir = tempfile.mkdtemp()
+    os.environ["TBOT_DATA_DIR"] = data_dir
+
+    first = InstanceLock(data_dir)
+    assert first.acquire(wait_s=0.0) is not None
+    try:
+        # A second bot on the same directory, through the real entry point.
+        # wait_s is 0.0 on the one-shot path, so this returns rather than
+        # blocking for the launchd window.
+        code = main(["--once"])
+        assert code == LOSER_EXIT_CODE, (
+            "a second process was allowed to start on a data directory another "
+            "bot already holds")
+    finally:
+        first.release()
+
+
+def test_the_reporting_paths_can_still_look_at_a_running_bot():
+    """`--status` and `--lab` must not be refused while the service runs.
+
+    The lock exists to stop a second *trader*, not to stop the operator
+    looking. Refusing these would take away the only way to inspect a live bot,
+    which is a worse failure than the one being guarded -- so they are
+    deliberately outside it, and this pins that choice so a later tidy-up
+    cannot quietly fold them in.
+    """
+    import tempfile
+
+    from tbot.app import main
+
+    data_dir = tempfile.mkdtemp()
+    os.environ["TBOT_DATA_DIR"] = data_dir
+    held = InstanceLock(data_dir)
+    assert held.acquire(wait_s=0.0) is not None
+    try:
+        assert main(["--status"]) == 0
+    finally:
+        held.release()
