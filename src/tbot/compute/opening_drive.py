@@ -130,6 +130,7 @@ from tbot.compute.volatility import Richness, VolReading
 from tbot.data.bars import BarSeries
 from tbot.data.chain import ChainSnapshot, OptionQuote
 from tbot.market_calendar import ET, Session, session_for
+from tbot.risk.exits import SESSION_HOURS, ExitRules
 from tbot.risk.rules import passes_liquidity
 
 log = logging.getLogger(__name__)
@@ -652,12 +653,55 @@ def select_contract(snapshot: ChainSnapshot, reading: DriveReading, *,
     delta_hi = float(config["single_leg_delta_max"])
     max_dte = int(config.get("max_dte", 45))
 
+    # The decay ceiling the desk path already enforces, derived from the exit
+    # ladder rather than chosen: a position held the full `max_hold_hours`
+    # spends at most `max_hold_hours / SESSION_HOURS` of one day's theta, so a
+    # contract decaying faster than `theta_budget * SESSION_HOURS /
+    # max_hold_hours` has spent its whole budget before the clock runs out.
+    #
+    # **This path had no theta test at all, and it is the path that has placed
+    # every real order this bot has ever sent.** `app.py` computes exactly this
+    # ceiling and drops candidates above it before ranking, but `drive_intents`
+    # is built and returned before that loop, and this function ended on
+    # `min(affordable)` -- it takes the nearest expiry on purpose.
+    #
+    # Measured on the live ledger, where all nine entry decisions carry
+    # `"strategy": "opening_drive"`: seven were struck at 95-97% of premium a
+    # day against a 65% ceiling twenty lines away in another file. The
+    # 2026-09-15 fill that lost $39 carried theta -0.938 on a $0.97 premium --
+    # 96.7% a day. Replayed over this repository's own five-session tape,
+    # 1-DTE expectancy is -$7.75 a trade against -$0.56 at 6-8 DTE.
+    #
+    # It is not an edge and must not be described as one. It stops the account
+    # bleeding out before it reaches the thirty observations that would show
+    # whether an edge exists.
+    rules = ExitRules()
+    decay_ceiling = (float(config.get("theta_budget", rules.theta_budget))
+                     * SESSION_HOURS
+                     / max(float(config.get("max_hold_hours",
+                                            rules.max_hold_hours)), 1e-9))
+
+    def _too_fast(q: OptionQuote) -> bool:
+        """Is this contract's decay over the ceiling? Unknown counts as yes.
+
+        Unknown is not zero, and zero is the permissive answer here: a missing
+        or non-negative theta is charged at the rate the exit ladder will
+        manage the position under, which is over the ceiling and therefore
+        refused. The desk path reasons identically.
+        """
+        mid = q.mid
+        if q.theta is None or q.theta >= 0.0 or mid is None or mid <= 0:
+            return rules.assumed_daily_decay > decay_ceiling
+        return abs(q.theta) / mid > decay_ceiling
+
     affordable: dict[dt.date, list[OptionQuote]] = {}
     for q in snapshot.quotes:
         dte = (q.expiry - asof).days
         if not (MIN_DTE <= dte <= max_dte):
             continue
         if _is_rich(vols, q.expiry):
+            continue
+        if _too_fast(q):
             continue
         if q.right != right or not q.is_standard:
             continue

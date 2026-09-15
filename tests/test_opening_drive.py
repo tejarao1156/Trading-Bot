@@ -388,13 +388,13 @@ def test_the_lab_budget_cannot_reach_full_size(config):
 
 # -------------------------------------------------------- contract selection
 def _quote(strike: float, right: str, expiry: dt.date, *, bid: float, ask: float,
-           delta: float, oi: float = 5000.0) -> OptionQuote:
+           delta: float, oi: float = 5000.0, theta: float = -0.20) -> OptionQuote:
     return OptionQuote(
         occ_symbol=f"TSLA{expiry:%y%m%d}{right}{int(strike * 1000):08d}",
         root="TSLA", expiry=expiry, right=right, strike=strike,
         bid=bid, ask=ask, bid_size=50, ask_size=50, last=(bid + ask) / 2,
         volume=8000.0, open_interest=oi, iv=0.45, delta=delta,
-        gamma=0.01, theta=-0.20, vega=0.20,
+        gamma=0.01, theta=theta, vega=0.20,
     )
 
 
@@ -1125,3 +1125,78 @@ def test_the_drive_path_hands_the_surface_to_the_selector(tmp_path, drive_chain)
         drive_log=OpeningDriveLog(path=tmp_path / "drive-ok.json"),
         surface=_drive_surface(drive_chain), asof=DAY,
         view=_DriveView(vols={})), f"the control proposed nothing; {ok.errors}"
+
+
+def test_the_drive_bought_the_fastest_decaying_contract_on_the_board(config):
+    """The one strategy that has ever placed a real order routed around the
+    decay ceiling built to stop exactly this.
+
+    ``app.py`` computes ``decay_ceiling = theta_budget * SESSION_HOURS /
+    max_hold_hours`` -- 0.20 * 6.5 / 2.0 = **65% of premium a day** -- and drops
+    every candidate above it before ranking. It is derived from the exit ladder
+    rather than chosen: a position held the full two hours can spend at most
+    2.0/6.5 of one day's decay, so a contract decaying faster than 65% a day
+    has spent its whole theta budget before the clock runs out.
+
+    ``drive_intents`` never passed through that loop. It is built at app.py:1723
+    and returned at :1753, :1819 and :1959, every one of them before it, and
+    ``select_contract`` ended on ``min(affordable)`` -- it takes the nearest
+    expiry *on purpose* and tested no theta at all.
+
+    Measured on the live ledger, where all nine entry decisions carry
+    ``"strategy": "opening_drive"``: seven were struck at 95-97% of premium a
+    day, half again over a ceiling twenty lines away. The 2026-09-15 fill that
+    lost $39 carried theta -0.938 against a $0.97 premium -- **96.7% a day**.
+
+    Replayed over this repository's own five-session tape the difference is not
+    marginal: -$7.75 a trade at 1 DTE against -$0.56 at 6-8 DTE. The ceiling
+    creates no edge. It stops the account bleeding out before it has collected
+    the thirty observations that would show whether one exists.
+    """
+    # Both inside the budget, the delta band and the liquidity gate. The nearer
+    # one decays at the exact rate of the losing live fill and carries the
+    # higher delta, so every rule the drive had before this one prefers it.
+    fast = _quote(402.0, "C", DAY + dt.timedelta(days=1), delta=0.45,
+                  theta=-0.938, **_at(0.6, config))
+    slow = _quote(402.0, "C", DAY + dt.timedelta(days=8), delta=0.38,
+                  theta=-0.293, **_at(0.6, config))
+
+    chosen = select_contract(_snapshot([fast, slow]), _reading(),
+                             asof=DAY, config=config)
+
+    assert chosen is not None, "the drive must still find something to buy"
+    mid = (chosen.bid + chosen.ask) / 2.0
+    assert chosen.expiry == slow.expiry, (
+        f"the drive took {chosen.occ_symbol}, decaying at "
+        f"{abs(chosen.theta) / mid:.0%} of premium a day against a 65% ceiling "
+        f"the desk path already enforces")
+
+
+def test_the_drive_refuses_rather_than_buying_past_the_decay_ceiling(config):
+    """Nothing inside the ceiling means no trade, not the least-bad trade.
+
+    The complement of the test above, and the one that matters on a day when
+    the whole affordable board is short-dated. `select_contract` returning
+    `None` is a supported answer -- the drive fires on a clock and some
+    mornings there is nothing it may buy. Quietly taking the slowest of a bad
+    set would be the same defect wearing a different number.
+    """
+    only_fast = _quote(402.0, "C", DAY + dt.timedelta(days=1), delta=0.45,
+                       theta=-0.938, **_at(0.6, config))
+    assert select_contract(_snapshot([only_fast]), _reading(),
+                           asof=DAY, config=config) is None
+
+
+def test_an_unreadable_theta_is_refused_rather_than_read_as_free(config):
+    """Unknown is not zero, and zero is the permissive answer here.
+
+    A contract publishing no theta, or a non-negative one, is charged at the
+    rate the exit ladder will manage it under -- `assumed_daily_decay`, 118.8%
+    a day -- which is over the ceiling, so it is refused. The desk path already
+    reasons this way at app.py:1861-1864; this is the same rule on the path
+    that actually places the orders.
+    """
+    blank = _quote(402.0, "C", DAY + dt.timedelta(days=1), delta=0.45,
+                   theta=0.0, **_at(0.6, config))
+    assert select_contract(_snapshot([blank]), _reading(),
+                           asof=DAY, config=config) is None
