@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as dt
+import statistics as st
 from dataclasses import dataclass, field
 
 from tbot.compute.confidence import Action, ConfidenceReading, DataAccuracy
@@ -57,9 +58,10 @@ from tbot.compute.gex import GammaRegime, RegimeRead
 from tbot.compute.regime import Regime
 from tbot.learning.precedent import Precedent
 
-__all__ = ["ACT_THRESHOLD", "GAMMA_DAMPED_FACTOR", "TYPICAL_VOL_OI_BY_DTE",
-           "ContractSignal", "apply_volatility", "rank_contracts",
-           "score_contract", "typical_vol_oi"]
+__all__ = ["ACT_THRESHOLD", "GAMMA_DAMPED_FACTOR", "MIN_FLOW_PEERS",
+           "TYPICAL_VOL_OI_BY_DTE", "ContractSignal", "apply_volatility",
+           "flow_baselines", "rank_contracts", "score_contract",
+           "tenor_bucket", "typical_vol_oi"]
 
 # The operator's number: at 75% the bot trades one contract.
 ACT_THRESHOLD = 0.75
@@ -95,6 +97,13 @@ contracts, whose whole appeal is a third of the decay rate.
 So the comparison is against a contract's own tenor. The question worth asking
 is whether this contract is unusually active for its expiry, and a raw ratio
 cannot answer it.
+
+**This table is now the fallback, not the baseline.** Every figure in it is a
+whole prior session's volume, and it is divided into a numerator that is
+cumulative-to-now, so before mid-afternoon it reads the clock rather than the
+contract -- see :func:`flow_baselines`, which measures the same quantity
+across the contracts being ranked in the snapshot at hand. The table stands in
+only where a tenor bucket is too thin to take a median from.
 """
 
 
@@ -106,7 +115,91 @@ def typical_vol_oi(dte: int) -> float:
     return TYPICAL_VOL_OI_BY_DTE[-1][1]
 
 
-def _flow_factor(row: ContractRow, direction: str) -> tuple[float, str]:
+def tenor_bucket(dte: int) -> int:
+    """Which row of :data:`TYPICAL_VOL_OI_BY_DTE` this tenor belongs to.
+
+    The same boundaries as :func:`typical_vol_oi`, read off the same tuple, so
+    the same-day baseline and the fallback it replaces cannot come to disagree
+    about which contracts are comparable.
+    """
+    for ceiling, _value in TYPICAL_VOL_OI_BY_DTE:
+        if dte <= ceiling:
+            return ceiling
+    return TYPICAL_VOL_OI_BY_DTE[-1][0]
+
+
+MIN_FLOW_PEERS = 8
+"""Contracts a tenor bucket needs before its own median may be the baseline.
+
+A floor rather than a preference. With two contracts in a bucket the median is
+half the contract being scored, so it reads 1.0x "ordinary" by construction and
+measures nothing; the comparison only means something against a population the
+scored contract is a small part of. Measured on the 2026-09-03 capture under an
+$800 cap, the four buckets held 25, 5, 28 and 16 affordable candidates, so
+three of four take their own median and the 2-7 day bucket falls back.
+
+Below the floor the measured table is used and the reason line says so. That is
+the conservative direction -- the table reads quiet for most of the session, so
+falling back withholds confidence rather than granting it.
+"""
+
+
+def flow_baselines(rows) -> dict[int, tuple[float, int]]:
+    """Median volume-to-open-interest per tenor bucket, in **this** snapshot.
+
+    The baseline `_flow_factor` divides by used to be
+    :data:`TYPICAL_VOL_OI_BY_DTE`, a constant measured on one live chain in one
+    commit authored at 04:30 ET -- before the bell, so every figure in it is a
+    whole prior session's volume. Two things follow, and both were live.
+
+    **It measured the clock.** ``ContractRow.volume`` is cumulative-to-now, so
+    dividing a same-day numerator by a full-day denominator makes the ratio
+    scale with the fraction of the session that has printed. Measured on the
+    2026-09-03 capture, stamped **09:48:11 ET** -- the time of day this desk's
+    only working strategy fires -- over the affordable, R3-liquid candidates
+    under an $800 cap: **67 of 74 scored the 0.55 floor and read "quiet"**, 6
+    read 0.70 and 1 read 0.85, on a book where the same contracts will read
+    1.0x their baseline by the close. The 0.95 rung was unreachable before
+    mid-afternoon. Flow is a multiplier on a product that must clear 0.44, so
+    pinning it at 0.55 instead of 0.85 cut every score by 35% and pushed the
+    desk toward the last hour of the session -- where a 2.0-hour maximum hold
+    cannot complete and the modal exit becomes the bell rather than the thesis.
+
+    **It was pro-cyclical.** The numerator is today's volume; the denominator,
+    open interest, is T-1 and unfixable, because OCC publishes once daily
+    before the open (docs/gaps.md 2.3). So on a session when market-wide option
+    volume trebles, every ``vol_oi`` in the book rises together against a
+    denominator that cannot move until tomorrow, and a constant baseline cannot
+    absorb it. Measured on the real scorer: the same contract, the same story,
+    the same chart, every volume multiplied by three -- flow 0.70 "ordinary
+    activity" and hold became flow 0.95 "heavy fresh positioning" and buy. The
+    one factor whose job is to discriminate *between* contracts stopped
+    discriminating on the day the tape was most chaotic, and simultaneously
+    raised the whole book.
+
+    A same-day cross-section answers the question the docstring always claimed
+    to be asking -- "is this contract unusually active *today*, for its tenor"
+    -- and answers it identically at 09:50 and 15:30, because a market-wide
+    factor divides out of a ratio whose denominator moved with it. On the same
+    capture the rungs become 23 / 21 / 11 / 19 across 0.55 / 0.70 / 0.85 /
+    0.95, which is a factor that separates contracts rather than one that
+    reports the hour.
+
+    The population is whatever :func:`rank_contracts` was given -- the
+    affordable, liquid, in-band candidates, which is the set being ranked and
+    therefore the set the comparison is about. Contracts with no open interest
+    to divide by contribute nothing to the median rather than a zero.
+    """
+    by_bucket: dict[int, list[float]] = {}
+    for r in rows:
+        if r.vol_oi is None or r.open_interest <= 0:
+            continue
+        by_bucket.setdefault(tenor_bucket(r.dte), []).append(r.vol_oi)
+    return {b: (st.median(v), len(v)) for b, v in by_bucket.items()}
+
+
+def _flow_factor(row: ContractRow, direction: str, *,
+                 peers: tuple[float, int] | None = None) -> tuple[float, str]:
     """What this contract's own activity says, between 0 and 1.
 
     Volume above open interest means fresh positioning rather than existing
@@ -117,7 +210,11 @@ def _flow_factor(row: ContractRow, direction: str) -> tuple[float, str]:
 
     Measured **relative to the contract's own tenor** -- see
     `TYPICAL_VOL_OI_BY_DTE` for why a raw ratio scores expiry rather than
-    activity.
+    activity -- and, where there are enough of them, relative to that tenor's
+    contracts **in this snapshot**: ``peers`` is ``(median vol/OI, how many)``
+    from :func:`flow_baselines`. Without it the measured table stands in, which
+    is the answer a caller holding one contract can honestly give, and the
+    reason line names which of the two was used.
     """
     if row.vol_oi is None or row.open_interest <= 0:
         return 0.5, "no open interest to compare volume against"
@@ -126,9 +223,14 @@ def _flow_factor(row: ContractRow, direction: str) -> tuple[float, str]:
     if not agrees:
         return 0.35, f"a {row.right} does not express a {direction} view"
 
-    baseline = typical_vol_oi(row.dte)
+    if peers is not None and peers[1] >= MIN_FLOW_PEERS and peers[0] > 0:
+        baseline, n = peers
+        against = (f"the {baseline:.2f} median of {n} comparable contracts in "
+                   f"this snapshot")
+    else:
+        baseline, against = typical_vol_oi(row.dte), f"the usual at {row.dte}d"
     relative = row.vol_oi / baseline if baseline > 0 else 0.0
-    how = f"{row.vol_oi:.1f}x open interest, {relative:.1f}x the usual at {row.dte}d"
+    how = f"{row.vol_oi:.1f}x open interest, {relative:.1f}x {against}"
     if relative >= 2.0:
         return 0.95, f"volume is {how} -- heavy fresh positioning"
     if relative >= 1.2:
@@ -338,6 +440,7 @@ def score_contract(
     act_threshold: float = ACT_THRESHOLD,
     chart_cap: float = 1.0,
     mark: Mark | None = None,
+    flow_peers: tuple[float, int] | None = None,
 ) -> ContractSignal:
     """Score one contract against every evidence path that has a view.
 
@@ -353,6 +456,13 @@ def score_contract(
     the trade -- whether buying premium makes sense in this book -- and never a
     view on direction; see :func:`_gamma_factor`. Omitting it scores 1.0 and
     says so in the reasons.
+
+    ``flow_peers`` is this contract's tenor bucket as it stands in the snapshot
+    being ranked -- ``(median vol/OI, how many contracts)`` from
+    :func:`flow_baselines`, which :func:`rank_contracts` computes once per
+    cycle. Omitting it falls back to the measured table, which is the honest
+    answer for a caller holding one contract and no population: a baseline
+    cannot be derived from a sample of one.
 
     ``mark`` is this contract's freshness-corrected mark, and it is **recorded,
     never scored**. It enters no factor and no product; it sets ``mark_basis``
@@ -392,7 +502,7 @@ def score_contract(
     direction = conviction.direction
     reasons.append(conviction.why)
 
-    flow, flow_why = _flow_factor(row, direction)
+    flow, flow_why = _flow_factor(row, direction, peers=flow_peers)
     reasons.append(flow_why)
 
     prec, prec_why = _precedent_factor(precedent, direction)
@@ -515,10 +625,18 @@ def rank_contracts(
     live chain over 185 candidates, the largest change in confidence from
     supplying it was 0.000000, and a regression test holds that at zero.
     """
+    # One pass over the rows that are about to be ranked, before any of them is
+    # scored. This is the same-day answer to "what is usual for this tenor",
+    # and it has to be computed from the population rather than looked up: the
+    # table it replaces was measured over whole prior sessions, so at 09:48 ET
+    # it put 67 of 74 affordable candidates on the "quiet" floor and the one
+    # per-contract term in the product stopped separating contracts at all.
+    baselines = flow_baselines(rows)
     signals = [
         score_contract(r, reading, precedent=precedent, regime=regime, data=data,
                        gamma=gamma, act_threshold=act_threshold,
                        chart_cap=chart_cap,
+                       flow_peers=baselines.get(tenor_bucket(r.dte)),
                        mark=marks.get(r.occ_symbol) if marks else None)
         for r in rows
     ]

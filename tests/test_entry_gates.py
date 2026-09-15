@@ -1,19 +1,25 @@
-"""Two gates that stand between an evidence path and a $250 position.
+"""The three gates that stand between an evidence path and a $250 position.
 
-Each test is named after a mistake that reached working code: the chart cap,
-applied to a function name rather than to the instrument the direction came
-from; and the realised-volatility baseline, which one large day owns for 21
-sessions, so the whole book read CHEAP for a month after every move.
+Every test here is named after a mistake that reached working code:
+
+* the chart cap, which was applied to the function called ``chart_path`` rather
+  than to the *instrument* the direction came from, so the identical chart read
+  cleared the bar by being relabelled ``structure``;
+* the realised-volatility baseline, which one large day owns for 21 sessions,
+  so the whole book read CHEAP for a month after every move;
+* the flow factor, whose baseline was a constant measured over whole prior
+  sessions, so it scored the time of day rather than the contract.
 """
 import dataclasses
 import datetime as dt
+import statistics as st
 
 import pytest
 
 from tbot.compute.confidence import Action, ConfidenceReading
 from tbot.compute.contracts import ContractRow
 from tbot.compute.conviction import chart_path, combine_paths, reading_path
-from tbot.compute.decision import score_contract
+from tbot.compute.decision import rank_contracts, score_contract
 from tbot.compute.marketview import build_view, structural_reading
 from tbot.compute.regime import Extension, Momentum, Regime
 from tbot.compute.volatility import Richness, VolReading
@@ -229,3 +235,128 @@ def test_a_cheap_reading_that_survives_its_own_trimming_is_still_cheap(snapshot)
                       daily_closes=_closes(0.060))
     assert view.carried_by == "structure"
     assert next(iter(view.vols.values())).richness is Richness.CHEAP
+
+# --------------------------------------------- flow must measure the contract
+def _busy_book(scale: float = 1.0) -> list[ContractRow]:
+    """Twelve 10-day calls whose volumes span the range a real chain spans."""
+    out = []
+    for i, vol_oi in enumerate((0.02, 0.05, 0.08, 0.12, 0.20, 0.30,
+                                0.45, 0.60, 0.90, 1.40, 2.20, 3.50)):
+        oi = 2000.0
+        out.append(_row(
+            occ_symbol=f"TSLA26091{i % 10}C0037{i:04d}", strike=370.0 + i,
+            volume=vol_oi * scale * oi, open_interest=oi,
+            vol_oi=vol_oi * scale))
+    return out
+
+
+def _strong_news() -> ConfidenceReading:
+    return ConfidenceReading(
+        confidence=0.62, band="act", action=Action.NORMAL, direction="up",
+        timing="unscheduled", size_multiplier=1.0, meaning="", reasons=[],
+        blockers=[], data=None, suggestion=None)
+
+
+def test_a_market_wide_volume_surge_does_not_move_the_flow_factor():
+    """The one factor whose job is to discriminate *between* contracts stopped
+    discriminating exactly when the tape was most chaotic.
+
+    ``relative = row.vol_oi / typical_vol_oi(row.dte)`` divides today's volume
+    by a T-1 open interest -- OCC publishes once daily, before the open -- and
+    then by a constant measured on one chain on one day. So on a session when
+    market-wide option volume trebles, every ``vol_oi`` in the book rises
+    together against a denominator that cannot move until tomorrow, and the
+    whole book's confidence rises with it.
+
+    Measured on the real scorer: the same contract, the same story, the same
+    chart, with every contract's volume multiplied by three, moved from
+    flow 0.70 "ordinary activity" to flow 0.95 "heavy fresh positioning" and
+    from hold to buy. Nothing about the contract changed; the market simply
+    traded three times as many options.
+    """
+    ordinary = rank_contracts(_busy_book(1.0), _strong_news(), data=_Data(),
+                              show_threshold=0.0, act_threshold=0.44)
+    panic = rank_contracts(_busy_book(3.0), _strong_news(), data=_Data(),
+                           show_threshold=0.0, act_threshold=0.44)
+
+    by_sym = {s.row.occ_symbol: s for s in ordinary}
+    assert len(by_sym) == 12
+    for s in panic:
+        was = by_sym[s.row.occ_symbol]
+        assert s.flow_factor == was.flow_factor, (
+            f"{s.row.occ_symbol}: flow moved {was.flow_factor} -> "
+            f"{s.flow_factor} on a market-wide surge")
+        assert s.confidence == was.confidence
+        assert s.action == was.action
+
+
+def test_the_flow_factor_is_not_a_clock(snapshot):
+    """``volume`` is cumulative-to-now; the baseline table is a whole session.
+
+    ``TYPICAL_VOL_OI_BY_DTE`` -- 3.00 at 1 DTE, 2.10 at 7, 0.59 at 21, 0.34 at
+    45 -- was measured before the bell, so those medians are whole prior
+    sessions. Dividing a same-day numerator by a full-day denominator makes
+    ``relative`` scale with the fraction of the day's volume that has printed.
+
+    Measured on this capture, stamped 2026-09-03 **09:48:11 ET** -- the time of
+    day this desk's only working strategy fires -- over the affordable,
+    R3-liquid candidates under an $800 cap: 67 of 74 scored the 0.55 floor and
+    read "quiet", on a book where the same contracts will read 1.0x their
+    baseline by the close. The 0.85 and 0.95 rungs were unreachable before
+    mid-afternoon, and ``/api/blockers`` named flow as the binding factor every
+    morning because of it.
+    """
+    from tbot.config import load_config
+
+    at = dt.datetime(2026, 9, 3, 13, 50, tzinfo=dt.UTC)
+    view = build_view(snapshot, [], now=at)
+    rows = view.affordable(config=load_config(env={}), max_cost=800.0,
+                           dte_max=45, limit=400)
+    calls = [r for r in rows if r.right == "C" and r.vol_oi is not None]
+    assert len(calls) >= 20, "the fixture must have a book to rank"
+
+    signals = rank_contracts(calls, _strong_news(), data=_Data(),
+                             show_threshold=0.0, act_threshold=0.44)
+    rungs = {s.flow_factor for s in signals}
+    floored = sum(1 for s in signals if s.flow_factor == 0.55)
+    assert len(rungs) >= 3, (
+        f"at 09:48 ET the whole book scored {rungs}: the factor is reading the "
+        f"clock, not the contract")
+    assert floored < len(signals) / 2, (
+        f"{floored} of {len(signals)} candidates read 'quiet' before 10am")
+
+    # And the same book with a tenth of the day's volume printed must rank
+    # identically: 09:50 and 15:30 are the same contracts, not different ones.
+    early = [dataclasses.replace(r, volume=r.volume * 0.1,
+                                 vol_oi=r.vol_oi * 0.1) for r in calls]
+    then = rank_contracts(early, _strong_news(), data=_Data(),
+                          show_threshold=0.0, act_threshold=0.44)
+    was = {s.row.occ_symbol: s.flow_factor for s in signals}
+    for s in then:
+        assert s.flow_factor == was[s.row.occ_symbol], (
+            f"{s.row.occ_symbol} changed rung between 09:50 and 15:30")
+
+
+def test_a_bucket_too_thin_to_take_a_median_from_falls_back_and_says_so():
+    """Unknown is not zero, and a median of two contracts is not a median.
+
+    The same-day comparison needs peers. Below the floor the measured table is
+    used instead -- the conservative answer, since it reads quiet early in the
+    session -- and the reason line says which basis was used, so a decision can
+    be read back to the population it was ranked against.
+    """
+    from tbot.compute.decision import MIN_FLOW_PEERS
+
+    thin = _busy_book()[:2]
+    assert len(thin) < MIN_FLOW_PEERS
+    signals = rank_contracts(thin, _strong_news(), data=_Data(),
+                             show_threshold=0.0, act_threshold=0.44)
+    assert all(any("the usual at" in r for r in s.reasons) for s in signals)
+
+    thick = rank_contracts(_busy_book(), _strong_news(), data=_Data(),
+                           show_threshold=0.0, act_threshold=0.44)
+    assert all(any("comparable contracts" in r for r in s.reasons)
+               for s in thick)
+    median = st.median(r.vol_oi for r in _busy_book())
+    assert any(f"{median:.2f}" in r for s in thick for r in s.reasons), (
+        "the baseline a contract was judged against must be readable")
