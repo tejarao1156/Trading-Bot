@@ -147,6 +147,7 @@ def test_the_capped_chart_still_loses_to_a_stronger_independent_witness():
     assert capped.score > 0.60, "corroboration still adds something"
     assert capped.score < 1.0
 
+
 # ------------------------------------------ one day must not own the whole book
 def _without_the_front_expiry(snapshot):
     """The capture minus its 1-day expiry.
@@ -235,6 +236,7 @@ def test_a_cheap_reading_that_survives_its_own_trimming_is_still_cheap(snapshot)
                       daily_closes=_closes(0.060))
     assert view.carried_by == "structure"
     assert next(iter(view.vols.values())).richness is Richness.CHEAP
+
 
 # --------------------------------------------- flow must measure the contract
 def _busy_book(scale: float = 1.0) -> list[ContractRow]:
@@ -360,3 +362,47 @@ def test_a_bucket_too_thin_to_take_a_median_from_falls_back_and_says_so():
     median = st.median(r.vol_oi for r in _busy_book())
     assert any(f"{median:.2f}" in r for s in thick for r in s.reasons), (
         "the baseline a contract was judged against must be readable")
+
+
+# ------------------------------------------- the chart has only one direction
+def test_the_chart_can_only_ever_originate_an_up_view_and_the_record_must_say_so():
+    """`Regime.direction` returns "up" or "unclear" and nothing else.
+
+    That is deliberate and it is measured: the "down" leg rested on the
+    ``RSI < 25, 5m, overlapping`` row, which is exactly the sample the bar study
+    discards, while the independent sample says oversold goes *up* 56.0% of the
+    time over 50 observations against a 48.7% base. Adding a down leg back would
+    be trading a number its own measurement contradicts, so this test asserts
+    the absence rather than asking for it to be filled.
+
+    What was never recorded is the consequence. Two of the three evidence paths
+    -- structure and chart -- take their direction from here, so both are
+    structurally long-only: an up view has three routes to the threshold and a
+    down view has exactly one, a clustered headline above the 0.40 news floor.
+    docs/gaps.md 6 records "every one a call, no put has ever been bought" and
+    concludes it "cannot be bought or coded -- only traded". It is coded, and
+    the readiness gate will otherwise promote a book that has never been tested
+    against a falling tape and call it validated.
+    """
+    for momentum in Momentum:
+        for extension in Extension:
+            for rsi in (5.0, 18.0, 29.0, 50.0, 71.0, 95.0):
+                r = Regime(momentum=momentum, extension=extension, rsi=rsi,
+                           macd_line=0.0, macd_signal=0.0, macd_histogram=-0.9,
+                           bars_used=300)
+                assert r.direction in ("up", "unclear"), (
+                    f"{momentum}/{extension} at RSI {rsi} originated "
+                    f"{r.direction}")
+
+    chart = _hot_chart(88.0)
+    s = score_contract(_row(), _quiet_news(), regime=chart, data=_Data(),
+                       chart_cap=1.0)
+    assert s.carried_by == "chart"
+    assert any("only ever" in r or "up-chart" in r for r in s.reasons), (
+        "a chart-carried trade was recorded without the one-sidedness that "
+        "conditions it")
+
+    # A news-carried trade is not conditioned this way and must not say so.
+    n = score_contract(_row(), _strong_news(), data=_Data())
+    assert n.carried_by == "news"
+    assert not any("up-chart" in r for r in n.reasons)

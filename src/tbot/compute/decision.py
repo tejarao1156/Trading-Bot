@@ -48,6 +48,7 @@ from dataclasses import dataclass, field
 from tbot.compute.confidence import Action, ConfidenceReading, DataAccuracy
 from tbot.compute.contracts import ContractRow
 from tbot.compute.conviction import (
+    INSTRUMENT_READ_BY,
     Conviction,
     chart_path,
     combine_paths,
@@ -501,6 +502,31 @@ def score_contract(
                          getattr(reading, "ceiling", 1.0))
     direction = conviction.direction
     reasons.append(conviction.why)
+
+    # What a chart-carried direction is conditioned on, recorded on the signal
+    # because nothing else records it. `Regime.direction` returns "up" or
+    # "unclear" and has no "down" leg -- correctly, since the leg it used to
+    # have rested on the overlapping-window sample the bar study discards,
+    # while the independent sample says oversold goes *up* 56.0% of 50
+    # observations against a 48.7% base. The consequence was never written
+    # down: both non-news paths take their direction from here, so an up view
+    # has three routes to the threshold and a down view has exactly one, a
+    # clustered headline above the 0.40 news floor with bearish polarity.
+    # docs/gaps.md 6 records "every one a call, no put has ever been bought"
+    # and concludes it "cannot be bought or coded -- only traded". Two thirds
+    # of it is coded, and without this line the readiness gate would promote a
+    # book that has never been tested against a falling tape on a sample that
+    # could not contain one.
+    #
+    # `carried_by` is a single path name for "single" and "conflicted" and a
+    # join for "agreed", so a lookup that misses is exactly the case where an
+    # independent witness also held the direction and the conditioning does not
+    # apply.
+    if (direction in ("up", "down")
+            and INSTRUMENT_READ_BY.get(conviction.carried_by) == "chart"):
+        reasons.append(
+            "the chart can only ever originate an up view, so this is an "
+            "up-chart observation and not a two-sided one")
 
     flow, flow_why = _flow_factor(row, direction, peers=flow_peers)
     reasons.append(flow_why)
