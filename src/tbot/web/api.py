@@ -2898,6 +2898,20 @@ def create_app(state: DashboardState) -> FastAPI:
             # the lock it is reporting on. That last property is specific to
             # `flock` and is pinned by test.
             "data_dir_owner": _data_dir_owner(state),
+            # The off-machine copy of the trade record, and whether it is
+            # actually being made. `PostgresMirror.status()` had no reader
+            # anywhere in `src`: Supabase could have gone unreachable at 09:35
+            # of a live session and no panel and no line would have said so,
+            # while the connect breaker backed off to its 900-second cap.
+            #
+            # Read from what the loop published rather than asked here. The
+            # reading opens the local queue database, and this page polls every
+            # five seconds -- the same rule that keeps the venue check off the
+            # request path, for the same reason.
+            #
+            # `None` means the loop has not published one, which is "nobody has
+            # checked" and is rendered as that, never as healthy.
+            "mirror": getattr(state, "mirror_status", None),
             "last_heartbeat": (state.last_heartbeat.isoformat()
                                if state.last_heartbeat else None),
             "idle_s": round(wd.idle_s, 1) if wd else None,
