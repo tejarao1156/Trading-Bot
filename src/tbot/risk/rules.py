@@ -277,9 +277,45 @@ def r7_friction_budget(intent: OrderIntent, ctx: RuleContext) -> Verdict:
     precisely the day the
     other rules allow, and fires silently. ``config.py`` carries the
     measurements; a guard test fails if the pair ever contradicts itself again.
+
+    **The basis is the lesser of the mandate and what the book has left**, and
+    each half is there for its own reason.
+
+    *Lesser.* ``AccountState.equity`` is ``Portfolio.float_equity(marks)`` --
+    marked, not realised -- and the reserve only ratchets on a realised sweep,
+    so an open winner marked up carries float equity above the float itself. A
+    $250 position marked +40% took the day's churn cap from $25.00 to $30.00 on
+    an unrealised number that can be gone by the close. This repository has
+    already paid twice for money above the float loosening a gate -- a swept
+    profit reaching ``AccountState.equity``, and a swept profit raising the
+    proposer's cap -- and the answer both times was that it does not.
+
+    *What is left.* On a drawn-down book the equity-scaled figure is the
+    tighter of the two and it stays. It also means the structural inequality in
+    ``config.py`` -- budget above ``daily_trading_budget * max_spread_fraction``
+    = $22.50 -- holds only on a whole float: at $434.92, where the live book
+    stood after the 2026-09-14 stop, the budget is $21.75, already $0.75 under
+    that ceiling, and at $250.00 (the halt level) it is $12.50. So on a
+    drawn-down book R7 can bind before R16 does. That is a refusal and not a
+    loosening, and the deliberate choice is to leave it: a churn cap is not
+    something to widen after a loss. What the rejection now says is *which*
+    number it used, because an operator reading "over the $19 budget" against a
+    config file that says $25.00 has no way to find the difference.
+
+    The recorded consequence, stated rather than fixed here: whether a second
+    trade is collected on a day is conditioned on how the first one went, which
+    is a selection effect in the sample the next fortnight produces. Sizing
+    ``daily_trading_budget`` so a drawn-down book can actually spend it is a
+    ``config.py`` decision and belongs with the measurements there.
     """
     frac = ctx.config["daily_friction_budget_fraction"]
-    budget = ctx.account.equity * frac
+    # `capital` is the float, which never grows; `equity` is what is left of
+    # it, marked. Whichever is smaller is the honest basis for a day's churn.
+    mandate = ctx.config.get("capital")
+    basis = ctx.account.equity
+    if mandate:
+        basis = min(basis, float(mandate))
+    budget = basis * frac
     friction = intent.round_trip_friction()
     if friction is None:
         # `or 0.0` here charged a one-sided quote nothing at all. Unknown is not
@@ -296,7 +332,8 @@ def r7_friction_budget(intent: OrderIntent, ctx: RuleContext) -> Verdict:
         return Verdict.fail(
             "R7",
             f"friction ${friction:.0f} would take today's spend to "
-            f"${spent + friction:.0f}, over the ${budget:.0f} budget{note}",
+            f"${spent + friction:.0f}, over the ${budget:.2f} budget "
+            f"({frac:.1%} of ${basis:,.2f}){note}",
         )
     return Verdict.ok("R7")
 
