@@ -1189,9 +1189,34 @@ def _opening_drive_intents(
     news path, on purpose. Two paths that price differently drift apart, and
     this repository has already paid for a proposer whose liquidity test
     disagreed with R3's.
+
+    **Independent of the other paths is not the same as exempt from their
+    gates, and this function was written as though it were.** It builds an
+    ``OrderIntent`` directly, so three things that stop every other candidate
+    never reached it: the data-quality reading, which both ``structural_reading``
+    and ``chart_only_reading`` refuse on in their first line and which
+    ``score_contract`` records as a blocker; the capability ladder's confidence
+    ceiling, which ``_capped`` applies to the combined score of every scored
+    path; and the acting threshold itself, which nothing here compared anything
+    to. ``OPENING_DRIVE_CONFIDENCE`` was written into ``meta`` and read by
+    nobody, while its own docstring claimed it was the thing that stopped this
+    path surviving a switch to live mode. All three are applied below, on the
+    same numbers and in the same order the desk uses them, because the
+    alternative is a clock-fired candidate that is alive on exactly the cycles
+    where every scored candidate is blocked.
     """
+    # The venue reading the mode gate needs, read off the dashboard state rather
+    # than off `dry_run` alone. `Service.run_once` writes `venue_status` every
+    # cycle *before* the tick, from whether the broker has a `health()` at all --
+    # so this answers "would an order from this desk leave the process", which is
+    # the question, rather than "is this the Webull adapter", which rots the
+    # moment a second adaptor lands. `None` is the unknown case and `read_drive`
+    # refuses on it while orders are being submitted: unknown is not zero.
+    venue = state.venue_status
     reading = read_drive(now=result.at, series=state.intraday,
-                         config=config, drive_log=drive_log)
+                         config=config, drive_log=drive_log,
+                         venue_is_remote=(None if venue is None
+                                          else bool(venue.remote)))
     state.opening_drive = reading
     if not reading.fires:
         # Recorded only inside the window. Outside it the answer is "not yet"
@@ -1201,11 +1226,85 @@ def _opening_drive_intents(
             result.errors.append(reading.describe())
         return []
 
-    quote = select_contract(snapshot, reading, asof=asof, config=config)
+    # Data quality, exactly as every other path reads it. `structural_reading`
+    # and `chart_only_reading` both return None on their first line when the
+    # accuracy reading is not tradeable, and `score_contract` records the same
+    # condition as a blocker -- so on a cycle with a book too poor to price, this
+    # path was the single surviving candidate in the whole system, which is the
+    # opposite of what a lab strategy should be.
+    #
+    # An absent reading refuses too, and the precedent for *that* is
+    # `structural_reading` and `chart_only_reading`, whose first line is
+    # `if accuracy is None or not accuracy.is_tradeable: return None`. It is
+    # deliberately **not** `score_contract`, which is the weaker of the two
+    # behaviours: `score_contract` only penalises an absent assessment, with a
+    # 0.5 data factor and the note "no data-quality assessment; assumed poor",
+    # and lets the candidate through. A clock-fired path with no measured edge
+    # takes the stricter of the two precedents, not the one that still trades.
+    #
+    # What this costs, measured rather than assumed, because the first silent
+    # session should not be read as a bug. On this repository's own captured
+    # Cboe book -- greek coverage 0.697, quotable share 0.954, one source so
+    # agreement 0.85 -- `assess_data` is 0.35*(1 - age/1200) + 0.53505, so the
+    # 0.60 floor is cleared only while `snapshot.data_age_s` is at most about
+    # **977 seconds (16.3 minutes)**. The same capture scores 0.591 ingested at
+    # 09:50 (age 1,009s) and 0.643 at 09:47 (age 829s). The Cboe feed's own lag
+    # sits inside a couple of minutes of that bar, so on some sessions whether
+    # this path fires at all will turn on vendor latency rather than on
+    # anything about the market. That is the correct direction -- a book too
+    # stale to price is a book too stale to price -- but it is a real
+    # operational consequence and it is written down here rather than
+    # discovered live.
+    accuracy = view.accuracy if view is not None else None
+    if accuracy is None:
+        result.errors.append(f"{reading.describe()}, and this cycle has no "
+                             f"data-quality assessment to price against")
+        return []
+    if not accuracy.is_tradeable:
+        result.errors.append(
+            f"{reading.describe()}, and data accuracy {accuracy.score:.0%} is "
+            f"too low to price a trade")
+        return []
+
+    # The belief this path is allowed to act on, and the first time anything has
+    # compared it to anything at all.
+    #
+    # Held under the capability ladder's ceiling first, the way `_capped` holds
+    # every scored path. It does not bind today -- L3_REDUCED's ceiling is 0.75
+    # and the levels below it may not open at all -- and it is written here
+    # because a ceiling that applies to every path except one is not a ceiling.
+    #
+    # Then compared to the threshold the desk is acting at, which is what
+    # `OPENING_DRIVE_CONFIDENCE`'s own docstring always claimed protected this
+    # path: "it sits below the 0.75 live threshold so this path cannot survive a
+    # switch to live mode by accident". Nothing read it. `learning_act_threshold`
+    # is an operator setting bounded (0.30, 0.99), so a bar above this constant
+    # is one configuration row away, and until now the desk would have stopped
+    # acting below 0.60 while the clock-fired path with no measured edge carried
+    # on at 0.55.
+    _, act_threshold = decision_levels(config)
+    confidence = min(OPENING_DRIVE_CONFIDENCE,
+                     float(result.level.confidence_ceiling))
+    if confidence < act_threshold:
+        result.errors.append(
+            f"{reading.describe()}, and the opening drive's {confidence:.2f} is "
+            f"below the {act_threshold:.2f} threshold this desk is acting at")
+        return []
+
+    # The volatility the view already computed, which nothing on this path had
+    # ever read. `select_contract` skips an expiry the surface calls RICH and
+    # falls through to the next -- the same direction `apply_volatility` moves a
+    # scored candidate, and the only volatility check anywhere between this
+    # strategy and the venue, since R10 is inert while `RuleContext` is built
+    # without `front_iv` or `baseline_iv`.
+    vols = view.vols if view is not None else None
+    quote = select_contract(snapshot, reading, asof=asof, config=config,
+                            vols=vols)
     if quote is None:
         result.errors.append(
             f"{reading.describe()}, and no contract in the nearest expiries is "
-            f"inside the lab budget, the delta band and the liquidity gate")
+            f"inside the lab budget, the delta band, the liquidity gate and a "
+            f"tenor the surface does not call rich")
         return []
 
     now = snapshot.ingest_ts
@@ -1233,6 +1332,17 @@ def _opening_drive_intents(
     qty = _sized_for_level(1, result.level)
     if qty <= 0:
         return []
+    # What the surface said about the expiry actually bought, recorded rather
+    # than only acted on. The gate above answers "may this be bought"; the
+    # operator's question afterwards is "what was it priced at when it was", and
+    # a pass/fail hides that completely -- the same reason `DriveReading` carries
+    # `bar_age_s` instead of only enforcing it. `None` where the surface had
+    # nothing to say, because an absent reading is recorded as absent and never
+    # as "fair".
+    vr = vols.get(quote.expiry) if vols else None
+    vol_meta = None if vr is None else {
+        "richness": str(vr.richness), "implied": vr.implied,
+        "realised": vr.realised, "premium": vr.premium}
     return [OrderIntent(
         legs=[Leg(quote=quote, side=Side.BUY)],
         quantity=qty,
@@ -1253,7 +1363,15 @@ def _opening_drive_intents(
               # trade with no measured edge would be indistinguishable from a
               # corroborated story, which defeats the point of running it.
               "carried_by": OPENING_DRIVE,
-              "confidence": OPENING_DRIVE_CONFIDENCE,
+              # The confidence acted on, not the constant. They are the same
+              # number on an L4 cycle and they are not the same thing, and a
+              # ledger that records the constant cannot later tell a trade taken
+              # at the ceiling from one taken under it.
+              "confidence": confidence,
+              # Carried because provenance travels with every result: a drive
+              # observation that cannot say what it paid for volatility cannot
+              # be graded on it afterwards.
+              "volatility": vol_meta,
               "event_class": OPENING_DRIVE,
               "agreement": "single",
               "headline": reading.describe(),
@@ -1263,7 +1381,7 @@ def _opening_drive_intents(
               "drive": {"direction": reading.direction, "move": reading.move,
                         "session_open": reading.session_open,
                         "last": reading.last},
-              "factors": {"opening_drive": OPENING_DRIVE_CONFIDENCE}},
+              "factors": {"opening_drive": confidence}},
     )]
 
 

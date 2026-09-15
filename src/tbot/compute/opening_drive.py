@@ -43,12 +43,37 @@ the -2% to -6% above.
 
 **Therefore: the lab, not the main desk.** Enforced rather than described.
 
-1. It runs only while ``learning_mode`` is on. Outside it the bot's action
-   threshold is 0.75 and this strategy has no measured edge to put against it,
-   so it does not run at all rather than running with a number attached.
+1. It runs only while ``learning_mode`` is on, only while its own
+   confidence clears the threshold the desk is acting at, and never once an
+   order from this desk would leave the process for a market. Three gates,
+   because there was one and it was not a gate. ``learning_mode``
+   is on **permanently** at the operator's request -- config.py says so beside
+   ``chart_cap``, where this exact conflation was already paid for once: "the
+   cap was lifted whenever learning_mode was on, learning stays on permanently
+   at the operator's request, so the ceiling that exists for real money was off
+   at exactly the moment real money could move". A flag that is never false
+   refuses nothing, and this path had no other refusal: ``_opening_drive_intents``
+   built an ``OrderIntent`` directly and compared its confidence to nothing at
+   all, in any mode. The venue gate reads whether the desk's broker is on the
+   far side of a network rather than any venue's *name*, the same way the halt
+   alarm does, so a rename, a paper endpoint or a second adaptor cannot quietly
+   switch it off -- and it deliberately does **not** read ``dry_run`` alone,
+   because with ``dry_run`` off and the in-process simulator holding the desk
+   nothing can reach a market, and a gate that stopped the drive there would
+   make ``OpeningDriveLog.record`` unreachable in every configuration the bot
+   has: nothing fills in dry run, so the once-a-day record would never be
+   written by anything.
 2. Its per-contract budget is ``opening_drive_max_cost_fraction`` of the desk's,
    so it **cannot reach full size** by construction, not by convention.
 3. It buys one contract, once a day, and the day is written to disk.
+4. It will not buy an expiry the volatility surface calls RICH, and it refuses
+   the session rather than dropping to a cheaper tenor that does not exist. On
+   this repository's own 2026-09-03 capture that makes the strategy **one-sided
+   on a rich front**: with the front expiry skipped an up move still finds a
+   call six days out, and a down move finds nothing at all, because every put
+   the $125 lab budget can reach on that book is in the front expiry.
+   :func:`select_contract` carries the full measurement. Silence on a session
+   like that is the gate working, not the strategy breaking.
 
 **Why the state is on disk.** An in-memory flag re-fires after a restart, and
 this bot restarted six times in four days -- inside a twelve-minute window, a
@@ -101,6 +126,7 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from tbot.compute.volatility import Richness, VolReading
 from tbot.data.bars import BarSeries
 from tbot.data.chain import ChainSnapshot, OptionQuote
 from tbot.market_calendar import ET, Session, session_for
@@ -152,9 +178,20 @@ OPENING_DRIVE_CONFIDENCE = 0.55
 
 Not a forecast, and deliberately not the 56.1% hit rate the review measured:
 that figure carries t=1.58 and quoting it as a confidence would dress a
-non-result as a measurement. It is the learning-mode action threshold, which is
-the lowest confidence at which this bot acts at all, and it sits below the 0.75
-live threshold so this path cannot survive a switch to live mode by accident.
+non-result as a measurement. It is the lowest confidence at which this bot acts
+at all, and it sits below the operator's 0.75 live threshold so this path
+cannot survive a switch to live mode by accident.
+
+**That last sentence was false in both halves until it was enforced.** It was
+written when the learning threshold was also 0.55; the threshold has since been
+lowered to 0.44 on a measured inconsistency, so this number stopped being "the
+threshold" and became a constant beside it. And nothing anywhere compared it to
+any threshold in any mode: ``_opening_drive_intents`` wrote it into ``meta``
+and returned the intent. A number that is recorded and never read is not a
+gate, however carefully its docstring describes one.
+:func:`tbot.app._opening_drive_intents` now holds it under the capability
+ladder's ceiling and refuses the cycle when the result is under the threshold
+the desk is acting at, which is what this paragraph always claimed.
 """
 
 
@@ -386,13 +423,39 @@ def latest_print(series: BarSeries | None, session: Session, now: dt.datetime, *
 
 
 def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
-               drive_log: OpeningDriveLog | None = None) -> DriveReading:
+               drive_log: OpeningDriveLog | None = None,
+               venue_is_remote: bool | None = None) -> DriveReading:
     """Whether the opening drive fires this cycle, and why not when it does not.
 
     A ladder of gates rather than a blended score, checked cheapest and most
     often decisive first, so the reason returned is always the binding one. The
     caller logs that reason while the window is open, which is how a strategy
     that silently stops firing becomes visible.
+
+    ``venue_is_remote`` is the money half of the mode gate: ``True`` when the
+    desk's broker is on the far side of a network, ``False`` when the venue is
+    this process, and ``None`` when this cycle has no reading of it at all.
+    It is ``DashboardState.venue_status.remote``, which
+    :func:`tbot.app.Service._venue_status` writes every cycle before the tick
+    from whether the adapter has a ``health()`` -- not from the venue's name,
+    "so a rename, a second venue or a paper endpoint must not be able to switch
+    the alarm off by accident". The default is the refusing one: a caller that
+    submits orders and says nothing about where they go has not shown that they
+    stay inside this process, and unknown is not zero.
+
+    Why this rather than ``dry_run`` alone, which is the flag ``chart_cap`` was
+    moved onto. ``dry_run`` answers "does the engine submit at all", and the
+    desk runs with it **off** against the in-process simulator today -- that is
+    the configuration the whole two-week learning record is being collected in,
+    and the drive is the only strategy that has produced a fill in it. Refusing
+    there would not make the bot safer by a cent, because the simulator is this
+    process and its money is invented (the same sentence app.py already uses to
+    justify the Strategy Lab's own uncapped chart), and it would retire
+    ``OpeningDriveLog`` entirely: the day is recorded on a fill, nothing fills
+    in dry run, so with the drive refused whenever anything *can* fill, nothing
+    would ever write the file that exists to stop a restart re-firing the day.
+    The pair -- orders are being submitted **and** they leave this process --
+    is the condition that actually means money, and it is the one asked here.
     """
     if now.tzinfo is None:
         raise ValueError("timestamp must be timezone-aware")
@@ -409,10 +472,24 @@ def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
     if not bool(config.get("opening_drive_enabled", True)):
         return no("switched off in configuration")
     if not bool(config.get("learning_mode", True)):
-        # The cap that matters most, and it is structural. This strategy has no
-        # measured edge to put against a 0.75 live threshold.
+        # Kept, and no longer alone. This strategy has no measured edge to put
+        # against a 0.75 live threshold -- but this flag has been true on every
+        # cycle this bot has ever run, so on its own it refused nothing.
         return no("live mode: the opening drive is a lab strategy and does not "
                   "run on the main desk")
+    if not bool(config.get("dry_run", True)):
+        # Orders are being submitted. The only question left is whether they
+        # leave the process, and the answer has to be evidence rather than an
+        # assumption in either direction.
+        if venue_is_remote is None:
+            return no("dry run is off and this cycle has no reading of where "
+                      "the desk's orders go, so it cannot be shown that they "
+                      "stay inside this process")
+        if venue_is_remote:
+            return no("dry run is off and the desk's venue is on the far side "
+                      "of a network, so an order from this path would reach a "
+                      "market: the opening drive is a lab strategy with a "
+                      "measured premium expectancy of -2% to -6%")
 
     session = session_for(local.date())
     if session is None:
@@ -466,8 +543,26 @@ def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
     )
 
 
+def _is_rich(vols: dict[dt.date, VolReading] | None, expiry: dt.date) -> bool:
+    """Does the surface say this expiry is priced above how the stock moves?
+
+    ``False`` for an expiry with no reading, and that is the same answer
+    :attr:`VolReading.buyer_factor` gives: ``UNKNOWN`` returns the neutral 1.0
+    "because an absent reading is not evidence against the trade". Refusing on
+    an absent reading would stop this strategy on every session the surface is
+    thin -- which is a property of the book, not a measurement of the option --
+    and the whole point of a clock-fired path is that it fires on a clock.
+    """
+    reading = vols.get(expiry) if vols else None
+    if reading is None:
+        return False
+    return getattr(reading, "richness", None) is Richness.RICH
+
+
 def select_contract(snapshot: ChainSnapshot, reading: DriveReading, *,
-                    asof: dt.date, config: dict) -> OptionQuote | None:
+                    asof: dt.date, config: dict,
+                    vols: dict[dt.date, VolReading] | None = None,
+                    ) -> OptionQuote | None:
     """The one contract the lab may buy on this drive, or ``None``.
 
     Every hard constraint is applied **before** anything is compared: expiry
@@ -488,6 +583,65 @@ def select_contract(snapshot: ChainSnapshot, reading: DriveReading, *,
     refusing when it happens to be illiquid. The nearest expiry is frequently
     the thinnest, and "propose nothing" is how a subsystem ends up built, tested
     and never called.
+
+    ``vols`` is the term structure the view has already computed, and it is a
+    hard constraint here like every other one: an expiry the surface calls RICH
+    is skipped and the walk falls through to the next. Nothing between this
+    function and the venue read implied volatility before it -- the desk path
+    re-weights every scored candidate through :func:`apply_volatility` and this
+    path never called it, R10 is inert because ``RuleContext`` is built without
+    ``front_iv`` or ``baseline_iv``, and "TSLA lists an expiry every session",
+    so a nearest-first walk bought the front of the curve every morning with no
+    check on what it was paying.
+
+    Re-measured here rather than argued, by replaying this repository's own
+    2026-09-03 capture through this function with the shipped configuration
+    (lab budget $125, delta band 0.08-0.65, ``MIN_DTE`` 1): it selects
+    ``TSLA260904C00395000`` at an ask of **$1.19** -- one day to expiry, delta
+    0.128, implied **82.8%**, which is **9.9 points above even its own expiry's
+    72.9% at-the-money median** (strikes within 5% of the $372.81 spot), with
+    theta at **95.8% of its $1.165 mid per day**. The exit ladder closes this
+    position after about two trading hours, so nearly all of that premium is
+    bought and never used. :mod:`tbot.compute.volatility`'s own measured table,
+    taken one session later against 21-day realised of 43.1%, is the same shape:
+    the zero-day expiry at **+19.4** points while every expiry from five days
+    out was priced **3.4 to 8.8 points below** realised.
+
+    A skip rather than a penalty, because there is no score here to penalise:
+    this path's confidence is a policy constant, and multiplying a constant by a
+    relative-value factor would dress it as a measurement. Falling through
+    rather than refusing outright, because that same table says the front was
+    rich while the rest of the curve was cheap.
+
+    **What the skip costs, measured on that same capture, in both directions.**
+    Re-run with the front expiry marked RICH, an ``up`` drive moves from
+    ``TSLA260904C00395000`` (1 DTE, delta 0.1278, implied 82.8%, ask $1.19) to
+    ``TSLA260909C00410000`` (6 DTE, delta 0.0914, implied 52.5%, ask $1.09),
+    which is the intended effect. A ``down`` drive moves from
+    ``TSLA260904P00355000`` to **nothing at all**. The entire affordable set on
+    that book is seven contracts: five at 1 DTE -- and the only two puts among
+    the seven are both in that five -- while the only two contracts further out,
+    at 6 and 8 DTE, are both calls. So once the front is skipped there is no put
+    left to express the direction, and on a book shaped like that one this
+    strategy can take an up move and cannot take a down move. Refusing is the
+    safe direction and nothing here is loosened to avoid it, but "the drive can
+    no longer take a down move on a rich front" is a real cost of this change
+    and is written down rather than left to be discovered live.
+
+    **It also buys volatility cheapness with delta, and both sides move.** The
+    highest-delta rule above is argued from the hold, and that argument does not
+    stop applying here. On R4's own arithmetic -- a $50 gain needs roughly
+    ``50 / (100 * delta)`` of underlying move at first order, which reproduces
+    R4's quoted $4.61 at delta 0.1085 -- the contract given up needs **$3.91**
+    and the one selected in its place needs **$5.47**, against a one-sigma
+    hourly move of $3.49, so about $4.94 over the roughly two trading hours the
+    exit ladder holds for. The replacement therefore needs *more* than a
+    one-sigma two-hour move where the contract it replaces needed less, and its
+    delta 0.0914 is below the 0.11 that same paragraph already calls marginal.
+    Against that, the volatility saving is large and measured: 52.5% implied
+    against 82.8%, on a contract whose theta was 95.8% of its mid per day. Both
+    numbers are stated because only one of them was, and an argument that moves
+    one side of a trade and reports one side of it is not a measurement.
     """
     if not reading.fires or reading.direction not in ("up", "down"):
         return None
@@ -502,6 +656,8 @@ def select_contract(snapshot: ChainSnapshot, reading: DriveReading, *,
     for q in snapshot.quotes:
         dte = (q.expiry - asof).days
         if not (MIN_DTE <= dte <= max_dte):
+            continue
+        if _is_rich(vols, q.expiry):
             continue
         if q.right != right or not q.is_standard:
             continue

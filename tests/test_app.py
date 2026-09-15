@@ -1179,6 +1179,8 @@ def test_the_opening_drive_can_reach_an_order_the_risk_engine_allows(app, snapsh
     liquidity gate, the lab budget (half the desk's per-contract cap) and the
     marketable limit from the repriced surface.
     """
+    import dataclasses
+
     from tbot.compute.opening_drive import STRATEGY as OPENING_DRIVE
     from tbot.data.bars import Bar, BarSeries
     from tbot.market_calendar import session_for
@@ -1199,10 +1201,21 @@ def test_the_opening_drive_can_reach_an_order_the_risk_engine_allows(app, snapsh
     app.dashboard.intraday = BarSeries("TSLA", "5m", bars)
     app.dashboard.regime = None
 
+    # The book this cycle could actually be holding. The shared fixture is
+    # ingested at 09:50 -- three minutes *after* this decision -- and at that
+    # ingest the assumed fifteen-minute delay puts `data_age_s` at 1,009
+    # seconds, which `assess_data` scores 0.591: under the 0.60 the whole system
+    # treats as priceable. On that book `structural_reading`,
+    # `chart_only_reading` and `score_contract` all refuse, and the drive now
+    # refuses with them rather than being the one candidate alive on a cycle
+    # where every other one is blocked. Ingested at the decision time the same
+    # captured chain is 829 seconds old and scores 0.643, which is what an
+    # ordinary live cycle against this feed looks like.
+    book = dataclasses.replace(snapshot, ingest_ts=at.astimezone(dt.UTC))
     propose = _make_proposer(app.config, app.dashboard,
                              app.dashboard.opening_drive_log)
     result = CycleResult(at=at, level=Level.L4_FULL, market_open=True)
-    intents = propose(snapshot, [], result)
+    intents = propose(book, [], result)
 
     drive = [i for i in intents
              if (i.meta or {}).get("strategy") == OPENING_DRIVE]
