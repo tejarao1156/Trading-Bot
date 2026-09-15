@@ -119,6 +119,35 @@ Against ``api.sandbox.webull.com`` with the operator's credentials on
   variable exported, the same call chose this adapter and reconciled against the
   venue. Both directions are wired, and the default is the simulator.
 
+--------------------------------------------------------------------------
+The standing sell
+--------------------------------------------------------------------------
+
+:meth:`WebullBroker.protect`, :meth:`~WebullBroker.reprice_protection`,
+:meth:`~WebullBroker.release_protection` and
+:meth:`~WebullBroker.protection_state` place and maintain **one venue-resident
+protective sell per open position**, so a position still closes when this
+machine does not. Every exit in ``tbot.risk.exits`` is a rule this process
+evaluates in memory once a cycle; today nothing at all closes a position if the
+process stops.
+
+They are the one part of this file that is *not* shaped like :meth:`submit`, and
+the header above that section says which four of its properties are deliberately
+inverted. The short version: ``submit`` exists to leave nothing working at the
+venue, and this exists to leave exactly one thing working.
+
+**None of them is on the** :class:`~tbot.broker.base.Broker` **ABC**, on the
+precedent :class:`~tbot.broker.base.VenueHealth` sets: a broker with them is on
+the far side of a socket, and a broker without them *is this process*. A
+protective order inside ``SimulatedBroker`` would not survive this process dying
+and must not pretend to, so the simulator, the Strategy Lab and every backtest
+are untouched and the engine duck-types ``hasattr(broker, "protect")``.
+
+Everything ships behind ``config.DEFAULTS["protective_orders_enabled"]``, which
+is ``False``, and every method is a no-op returning
+:attr:`~tbot.broker.base.ProtectionState.NONE` while it is off -- no request of
+any kind, not a cheaper one.
+
 Three gaps, stated rather than papered over:
 
 * **Single-leg orders only.** The venue reports one average price per order, and
@@ -143,6 +172,13 @@ Three gaps, stated rather than papered over:
   from an observed response, and anything unrecognised is treated as
   non-terminal and unfilled -- never as a fill. The first live order is the
   measurement that closes this, and it should be watched by a human.
+* **Nothing calls the standing sell yet.** The four methods and the config key
+  are here; the engine does not ask for them. That is the staging and not an
+  oversight, and it is written down because "a component that is built, tested
+  and never called is not a feature" has caught five instances of the same
+  defect in this repository in one day. Until a caller lands, the only thing
+  this section changes about a running bot is that a discovered stop order is
+  labelled in the ledger instead of looking like a stranger's.
 
 One residual leak, stated rather than fixed. ``urllib3.connectionpool`` logs the
 request URL at DEBUG, and the account id is a query parameter, so an operator who
@@ -170,7 +206,11 @@ from tbot.broker.base import (
     Fill,
     OrderStatus,
     PlacedOrder,
+    Protection,
+    ProtectionState,
     VenueHealth,
+    protection_from_rows,
+    protective_client_order_id,
 )
 from tbot.broker.fees import schedule_for
 from tbot.compute.repricer import round_to_tick
@@ -179,9 +219,13 @@ from tbot.data.chain import OptionQuote, occ_symbol, parse_occ_symbol
 from tbot.risk.order import Leg, OrderIntent, OrderType, Side
 
 __all__ = [
+    "PROTECTIVE_ORDERS_KEY",
+    "PROTECTIVE_ORDER_TYPE",
+    "PROTECTIVE_TIME_IN_FORCE",
     "VENUE",
     "WebullBroker",
     "client_order_id",
+    "protective_orders_armed",
     "webull_armed",
     "webull_credentials",
 ]
@@ -321,6 +365,85 @@ _WORKING_STATUS = {
     "PARTIALLY_FILLED": OrderStatus.PARTIALLY_FILLED,
 }
 
+PROTECTIVE_ORDER_TYPE = "STOP_LOSS_LIMIT"
+"""The order type the standing sell is placed as, and why it is this one.
+
+**Documented, never measured.** Webull's option order types are LIMIT,
+STOP_LOSS and STOP_LOSS_LIMIT, with MARKET and TRAILING_STOP_LOSS unsupported on
+options; whether *this* account accepts any of them is unverified, because no
+order of any type has ever been placed through this adapter.
+
+Not a STOP_LOSS, because this venue accepts no market order on an option at all,
+and because an unbounded exit on a book whose options under $0.25 have a median
+spread of 100% of mid is not a protective order, it is a donation.
+
+The spelling is the enum's **name** rather than its description. The installed
+SDK's ``trade/common/order_type.py`` declares ``STOP_LOSS_LIMIT = (4, "STOP LOSS
+LIMIT")`` on an ``EasyEnum`` whose ``__str__`` returns ``self.name`` and whose
+``from_string`` matches on ``item.name`` -- so the wire word is the underscored
+one, and the spaced string is a human description, the way ``OrderTIF.DAY`` is
+``(1, "order day")``. That enum is on the deprecated v1 path in any case; the v3
+path this module uses is a dict passthrough that validates nothing, which is why
+this is stated as evidence read out of the SDK rather than as a fact about the
+endpoint.
+"""
+
+PROTECTIVE_TIME_IN_FORCE = "DAY"
+"""A sell on an option can only be DAY here; GTC is buy-side only.
+
+Documented, not measured, and it is also what this module would choose anyway:
+``_order_payload`` already refuses GTC on every order, because a limit that
+outlives the session is a position acted on by a decision nobody made today.
+
+The consequence is stated rather than hidden: **the standing sell expires at the
+close and has to be replaced the next morning.** It protects the session and the
+hours after it that this process may not be running for; it does not protect an
+overnight gap after the venue has cancelled it. Nothing in this repository can
+fix that, and pretending otherwise would be the worse failure.
+"""
+
+PROTECTIVE_ORDERS_KEY = "protective_orders_enabled"
+"""The one config key that arms any of this. Off in ``DEFAULTS``.
+
+Spelled here as well as there because ``config.ENV_OVERRIDES`` auto-generates
+``TBOT_PROTECTIVE_ORDERS_ENABLED`` from the ``DEFAULTS`` key, and a name outside
+that pattern is silently nothing: the operator sets it, the value is coerced,
+stored and handed to the system, and no part of the system ever looks at it.
+"""
+
+_STOP_ORDER_TYPES = frozenset({
+    "STOP_LOSS", "STOP_LOSS_LIMIT", "TRAILING_STOP_LOSS",
+})
+"""Venue order types that make a row a resting protective sell rather than a bid.
+
+Read back so a standing sell discovered in the open book is *recognisable*. After
+a restart the protective order is at the venue and not in ``self._orders``, so
+``reconcile`` describes it through ``_describe_foreign`` -- the path built for an
+order somebody else placed. Described without its order type and its stop it is
+indistinguishable from a stranger's sell against our own position, which is the
+one thing a reader has to be able to tell apart.
+
+``TRAILING_STOP_LOSS`` is in the list although this adapter never sends one: the
+question the list answers is "is this row a stop", and a trailing stop somebody
+else placed is still a stop.
+"""
+
+_ORDER_TYPE_FIELDS = ("order_type", "orderType")
+_STOP_PRICE_FIELDS = ("stop_price", "stopPrice", "aux_price", "auxPrice")
+"""Where a resting stop's trigger might be, in the venue's spelling.
+
+Candidates, because the row a resting STOP_LOSS_LIMIT produces has never been
+seen. ``stop_price`` leads because it is the SDK's own spelling on the one path
+that builds the field explicitly rather than passing a dict through
+(``trade/request/palce_order_request.py:62-63``, the typo is the SDK's), and it
+is the name both v1 ``place_order`` and v1 ``replace_order`` document it under.
+Deliberately the same list ``base._PROTECTION_STOP_FIELDS`` reads, and that
+duplication is the one this file's own ``_TERMINAL_STATUS`` already carries --
+``base`` may not import an adapter.
+"""
+
+_CLIENT_ID_FIELDS = ("client_order_id", "clientOrderId")
+
 _STATUS_FIELDS = ("order_status", "status", "orderStatus")
 _ORDER_ID_FIELDS = ("order_id", "orderId", "id")
 _FILLED_QTY_FIELDS = ("filled_quantity", "filledQuantity", "filled_qty",
@@ -382,6 +505,25 @@ def webull_credentials(env: Mapping[str, str]) -> dict[str, str] | None:
     }
 
 
+def protective_orders_armed(config: Mapping[str, Any]) -> bool:
+    """Is the standing sell switched on in this configuration?
+
+    Read off the config dict rather than the environment, unlike
+    :func:`webull_armed`, and the difference is deliberate. ``webull_armed``
+    guards the *venue*: it must not be possible to point this system at a real
+    market from a file, so it reads the process environment as it was before
+    ``load_dotenv``. This guards a behaviour of a venue that has already been
+    armed by that switch, so it is an ordinary setting and belongs with the
+    others, where the settings table can show it and the operator can see what
+    it is set to.
+
+    Absent means off. A config that has never heard of the key is a config from
+    before this feature existed, and the answer for one of those is not "place
+    standing sells at the venue".
+    """
+    return bool(config.get(PROTECTIVE_ORDERS_KEY, False))
+
+
 def client_order_id(idempotency_key: str) -> str:
     """The venue's id for a decision: deterministic, and stable across restarts.
 
@@ -435,6 +577,57 @@ def _number(row: Mapping[str, Any], fields: Iterable[str]) -> float | None:
     return None
 
 
+def _order_shape(row: Mapping[str, Any]) -> dict[str, Any]:
+    """The venue's own order type and stop price, read back off one row.
+
+    Three keys, and every one of them can be ``None`` or ``False`` on no
+    evidence rather than on a guess:
+
+    ``venue_order_type`` -- the word as the venue spelled it, normalised the way
+    the status words are (upper case, hyphens and spaces to underscores), or
+    ``None`` when the row does not say. ``None`` is not "LIMIT".
+
+    ``venue_stop_price`` -- a positive finite trigger, or ``None``. A literal
+    ``"0"`` reads as absent rather than as a price: no option stop is $0, and a
+    venue that spells "no value" as zero must not be able to hand a ratchet a
+    number to compare against.
+
+    ``protective`` -- is this row a resting stop at all. ``False`` for a row
+    whose type could not be read, because "we could not tell" must not be able
+    to label a stranger's order as our protection.
+
+    This exists because a discovered order that is really a standing sell used
+    to be indistinguishable from a foreign one: ``_describe_foreign`` recorded
+    the contract and the filled quantity and nothing about *what kind of order*
+    it was, so the one order in this system that is supposed to be resting at
+    the venue looked exactly like the one kind of order that should never be.
+    """
+    word = (_text(row, _ORDER_TYPE_FIELDS) or "").upper()
+    word = word.replace("-", "_").replace(" ", "_")
+    stop = _number(row, _STOP_PRICE_FIELDS)
+    if stop is not None and (not math.isfinite(stop) or stop <= 0):
+        stop = None
+    return {
+        "venue_order_type": word or None,
+        "venue_stop_price": stop,
+        "protective": word in _STOP_ORDER_TYPES,
+    }
+
+
+_UNSUPPLIED: Any = object()
+""""The caller did not hand over a book" -- which is not "the book was empty".
+
+:meth:`WebullBroker.protection_state` takes the open-order rows the cycle has
+already read, so one ``list_order_open`` serves every open position instead of
+one round trip each. That makes three answers possible and they must stay three:
+rows supplied, no rows supplied (go and ask), and a read that was attempted and
+did not answer (``None``, which is UNKNOWN). A default of ``None`` would have
+collapsed the last two into one, and the collapse points the wrong way -- a
+skipped read reported as an empty venue is a position declared naked, and the
+cure for naked is to place a sell on top of the one already resting.
+"""
+
+
 class WebullBroker(Broker):
     """Webull, behind the same interface the simulator implements.
 
@@ -461,6 +654,7 @@ class WebullBroker(Broker):
         cancel_reserve_s: float = CANCEL_RESERVE_S,
         poll_interval_s: float = POLL_INTERVAL_S,
         commission_per_contract: float | None = None,
+        protective_orders_enabled: bool = False,
         orders: Any = None,
         clock: Callable[[], dt.datetime] | None = None,
         monotonic: Callable[[], float] = time.monotonic,
@@ -481,6 +675,33 @@ class WebullBroker(Broker):
         self._cancel_reserve_s = float(cancel_reserve_s)
         self._poll_interval_s = float(poll_interval_s)
         self.commission_per_contract = commission_per_contract
+        self._protective_enabled = bool(protective_orders_enabled)
+        """Is the standing sell armed on this adapter? Defaulted **off**.
+
+        Defaulted rather than required, so every construction that predates the
+        feature -- and every test that builds an adapter to exercise something
+        else -- keeps the behaviour it had. ``app.build`` passes
+        :func:`protective_orders_armed` of the loaded config, which is the only
+        place the operator's switch is read.
+        """
+
+        self._protective_filled: set[str] = set()
+        """Protective ids this process has seen the venue report FILLED.
+
+        A one-way latch, in memory, and a belt rather than braces. A filled
+        standing sell means the position is closed or closing, so a second order
+        under the same id would be a naked short -- and the book cannot be relied
+        on to notice in time: that fill reaches it through ``reconcile``'s
+        history read, which is skipped whenever the cycle budget is under
+        ``RECONCILE_HISTORY_BUDGET_S``, and a filled order is not an open one, so
+        the open-order read this feature uses stops mentioning it at all.
+
+        It is a belt because a FILLED row may never be seen -- the order can
+        leave the open book between two cycles -- and it dies with the process.
+        What it costs is nothing, and what it buys is that the one window this
+        design has, between the stop filling and the book learning of it, is
+        closed for every position this process protected itself.
+        """
         self._orders_api = orders
         self._clock = clock
         self._monotonic = monotonic
@@ -1029,6 +1250,20 @@ class WebullBroker(Broker):
             log.warning("webull order %s reports FILLED but publishes no "
                         "readable quantity or price; it is not booked", coid)
             status = OrderStatus.SUBMISSION_UNKNOWN
+        # The venue's own order type and stop, carried onto a **placeholder**
+        # intent only. A reconciled intent is the one this adapter invented so
+        # the dataclass could be built -- its limit price is a cent and its
+        # quantity is one -- and until now it recorded nothing at all about what
+        # kind of order the venue was actually holding. A standing sell read
+        # back off the open book was therefore indistinguishable from a
+        # stranger's sell against our own position.
+        #
+        # Never merged onto a real engine intent. That intent is the record of a
+        # decision the risk engine made, and the venue's description of the order
+        # is not part of it; writing the venue's words into it would let a later
+        # reader take them for something a rule had approved.
+        if intent.meta.get("reconciled"):
+            intent = replace(intent, meta={**intent.meta, **_order_shape(row)})
         return PlacedOrder(
             order_id=coid,
             idempotency_key=key,
@@ -1173,6 +1408,559 @@ class WebullBroker(Broker):
             return order
         self._record(fresh)
         return fresh
+
+    # -------------------------------------------------------- the standing sell
+    #
+    # One venue-resident protective sell per open position, so a position still
+    # closes when this machine does not.
+    #
+    # **Why any of this exists.** Every exit in `tbot.risk.exits` is a rule this
+    # process evaluates in memory, once a cycle. Nothing closes a position if
+    # the process is not running: not a crash, not a deploy, not a laptop that
+    # sleeps. The position stays open against a universe that decays 9% to 94% a
+    # day -- half the premium to time alone in 0.5 to 5.3 days, before any
+    # adverse move -- towards an expiry that is worthless, because every
+    # contract under the $150 cap is out of the money.
+    #
+    # **Four deliberate differences from `submit`, and each is the opposite of
+    # something `submit` does on purpose.**
+    #
+    # 1. `submit` polls to terminal and cancels in a `finally`, so that nothing
+    #    is left working. These leave an order working: that is the feature.
+    #    There is no poll loop and no cancel anywhere in `protect` or
+    #    `reprice_protection`, and a cancel in a `finally` here would undo the
+    #    whole thing on the cycle it was built.
+    # 2. `submit` is identified by the engine's idempotency key, which embeds the
+    #    limit price. The standing sell is identified by the *position*, so a
+    #    ratchet amends one order rather than adding a second.
+    # 3. `submit` refuses a second placement of a decision it lost track of.
+    #    These refuse a second placement of a protection whose state is anything
+    #    other than positively "nothing is resting under this id".
+    # 4. `submit` raises when the outcome cannot be established. These return
+    #    `ProtectionState.UNKNOWN`, which forbids placing, amending and
+    #    cancelling alike, and leaves the next cycle to ask again.
+    #
+    # **None of these is on the `Broker` ABC**, on the precedent `health` sets.
+    # A broker that has them is on the far side of a socket; a broker that has
+    # none *is this process*, and a protective order inside the simulator would
+    # not survive this process dying and must not pretend to. The engine
+    # duck-types `hasattr(broker, "protect")`.
+    #
+    # **Nothing here is gated by a halt, a budget or a kill switch, and that is
+    # not an oversight.** Every one of those gates OPENING. A SELL_TO_CLOSE at
+    # the venue is the risk reduction they exist to permit, and a halt that
+    # cancelled the standing sells would take the desk's protection off at
+    # exactly the moment it decided things were going badly.
+    def protect(self, occ_symbol: str, quantity: int, opened_at: dt.datetime,
+                stop_price: float | None,
+                limit_price: float | None) -> Protection:
+        """Place the standing sell and **leave it working at the venue**.
+
+        The opposite of :meth:`submit`, in its own words: ``submit`` "places,
+        polls until the venue says terminal or the budget runs out, cancels at
+        the budget, and **never returns a non-terminal order**". This places one
+        order and deliberately returns it **working** -- unpolled, uncancelled,
+        and meant to still be there when this process is not. An order returned
+        from here must never reach ``Engine._cancel_remainder``; it is a
+        :class:`Protection` and not a :class:`PlacedOrder` precisely so that it
+        cannot, because that method reads ``order_id``, ``is_terminal`` and
+        ``intent`` and a ``Protection`` has none of them.
+
+        **The stop rests, not the target.** A late take-profit is
+        self-correcting -- the position is still worth something and the next
+        cycle sells it. A late stop is not.
+
+        Refuses, before anything is sent, when:
+
+        * the feature is switched off -- then this is a no-op returning ``NONE``;
+        * the quantity is not positive;
+        * either price is missing, not finite, or not above zero;
+        * the limit is above the stop, which is an order that can never fill and
+          would report itself WORKING while the position was naked;
+        * the OCC symbol cannot be reproduced, or names a non-standard root;
+        * or the venue is not positively holding nothing under this id --
+          including when it could not be asked, because the cure for "naked" is
+          to place a sell, and doing that on top of one already resting leaves
+          the account short an option it does not own after the first fills.
+
+        Never raises for a venue failure. A place that timed out is not evidence
+        that nothing reached the venue, so the answer is ``UNKNOWN``: it forbids
+        placing a second one, and the next cycle's read of the open book settles
+        it. Raising instead would take down the in-process exits that are the
+        only protection there is while this one is being established.
+        """
+        coid = protective_client_order_id(self.venue, occ_symbol, opened_at)
+        # Computed before the switch is consulted, so a naive `opened_at` raises
+        # whether the feature is armed or not. The id digests the *spelling* of
+        # that stamp; an unzoned one read back as Eastern gives one position two
+        # identities and two standing sells, and the day the switch is turned on
+        # is not the day to discover it.
+        if not self._protective_enabled:
+            return self._disarmed(coid)
+
+        if int(quantity) <= 0:
+            return self._protective_refusal(
+                coid, f"a quantity of {quantity!r} protects nothing")
+        prices = self._protective_prices(coid, stop_price, limit_price)
+        if prices is None:
+            return self._reading(coid, ProtectionState.UNKNOWN)
+        stop, limit = prices
+        try:
+            contract = self._protective_contract(occ_symbol)
+        except BrokerError as exc:
+            return self._protective_refusal(coid, str(exc))
+
+        if coid in self._protective_filled:
+            return self._protective_refusal(
+                coid, "this protection has already filled; a second sell under "
+                      "the same id would be short an option the account no "
+                      "longer owns",
+                state=ProtectionState.FILLED)
+
+        standing = self.protection_state(occ_symbol, opened_at)
+        if not standing.may_place:
+            log.info("webull: no standing sell placed for %s; the venue says "
+                     "%s", coid, standing.state)
+            return standing
+
+        payload = self._protective_payload(contract, coid, quantity, stop, limit)
+        try:
+            resp = self._api().place_order(self._account_id, [payload])
+        except Exception as exc:
+            # It may exist. `_unsettled` is deliberately not touched: that set
+            # drives `submit`'s refusal to re-place a decision, and a protective
+            # order needs no such register because its identity is a function of
+            # the position. The next cycle computes the same 32 characters and
+            # reads the open book under them.
+            log.error("webull: the standing sell %s was sent and the venue did "
+                      "not answer (%s: %s); it may be resting. Nothing further "
+                      "will be placed for this position until a read succeeds.",
+                      coid, type(exc).__name__, exc)
+            return self._reading(coid, ProtectionState.UNKNOWN)
+        reading = self._protection_from_answer(resp, coid, "place")
+        # The payload's own numbers, not the arguments: both prices are rounded
+        # on the way out, and a log line that reported the request rather than
+        # what was sent is how a rounding bug stays invisible.
+        log.warning("webull: a standing sell was sent for %s -- %s contracts, "
+                    "stop %s, limit %s, DAY so it dies at the close. The venue "
+                    "reports it %s.",
+                    coid, payload["quantity"], payload["stop_price"],
+                    payload["limit_price"], reading.state)
+        return reading
+
+    def reprice_protection(self, occ_symbol: str, opened_at: dt.datetime,
+                           stop_price: float | None,
+                           limit_price: float | None) -> Protection:
+        """Ratchet the resting stop, **and leave the order working**.
+
+        Like :meth:`protect` and unlike :meth:`submit`, this returns a WORKING
+        order on purpose and neither polls nor cancels.
+
+        **One id, one atomic operation.** The venue's REPLACE endpoint, never
+        cancel-then-place. Between a cancel and a place the position is naked,
+        and if the place then fails it stays naked with nobody watching -- which
+        is the failure this whole feature exists to remove, reintroduced by the
+        act of tightening a stop. The client order id carries no price for
+        exactly this reason: the same 32 characters address the order before and
+        after the ratchet.
+
+        Amends only an order the venue is positively holding. ``NONE`` and
+        ``TERMINAL`` mean there is nothing to replace and are the caller's cue to
+        call :meth:`protect`; ``UNKNOWN`` is nobody's cue to do anything.
+
+        Two refusals beyond the obvious, both of which stop the ratchet and
+        leave the stop where it is -- which is the right thing to lose:
+
+        * **A stop is never walked down.** Raising a stop locks in more of a
+          move; lowering one widens the loss the position may take. A transport
+          that quietly does that on request is a gate that can be loosened from
+          upstream without anyone deciding to, and on a live account the cost of
+          a wrong trade outranks the cost of a missed one.
+        * **An unpublished resting quantity refuses.** A replace carries the
+          whole order, size included, and the size it must carry is what is
+          *resting*, not what was sent. A protective order that has partially
+          filled rests for less than it was placed for, and a replace that
+          restored the original size would be selling contracts the account no
+          longer owns. ``ProtectionState.WORKING`` covers a partial fill, so
+          there is no way to tell the two apart from a status word alone.
+        """
+        coid = protective_client_order_id(self.venue, occ_symbol, opened_at)
+        if not self._protective_enabled:
+            return self._disarmed(coid)
+
+        prices = self._protective_prices(coid, stop_price, limit_price)
+        if prices is None:
+            return self._reading(coid, ProtectionState.UNKNOWN)
+        stop, limit = prices
+        try:
+            contract = self._protective_contract(occ_symbol)
+        except BrokerError as exc:
+            return self._protective_refusal(coid, str(exc))
+
+        standing = self.protection_state(occ_symbol, opened_at)
+        if not standing.is_protected:
+            log.info("webull: nothing to reprice under %s; the venue says %s",
+                     coid, standing.state)
+            return standing
+        if standing.quantity is None:
+            log.warning(
+                "webull: the venue publishes no resting quantity for the "
+                "standing sell %s, so it cannot be repriced without inventing "
+                "the size of the account's protection. The stop stays where it "
+                "is.", coid)
+            return standing
+        if standing.stop_price is not None and stop < standing.stop_price:
+            log.error(
+                "webull: refusing to move the standing sell %s from a stop of "
+                "%.2f down to %.2f. A protective stop ratchets one way; "
+                "widening one is a decision to risk more, and it is not a "
+                "decision a transport makes. Release and place a new one if it "
+                "is really meant.", coid, standing.stop_price, stop)
+            return standing
+        if (standing.stop_price is not None and standing.limit_price is not None
+                and abs(standing.stop_price - stop) < 5e-4
+                and abs(standing.limit_price - limit) < 5e-4):
+            # A reprice that changes nothing is not sent. It is one round trip
+            # per position per cycle against a venue that has already produced
+            # 157 budget breaches in a session, and every replace is a chance
+            # for the order to come back rejected instead of amended.
+            return standing
+
+        payload = self._protective_payload(
+            contract, coid, standing.quantity, stop, limit)
+        try:
+            resp = self._api().replace_order(self._account_id, [payload])
+        except Exception as exc:
+            log.error("webull: the ratchet of %s was sent and the venue did not "
+                      "answer (%s: %s); the order that was resting may be "
+                      "amended, unchanged, or gone.",
+                      coid, type(exc).__name__, exc)
+            return self._reading(coid, ProtectionState.UNKNOWN)
+        return self._protection_from_answer(resp, coid, "replace")
+
+    def release_protection(self, occ_symbol: str,
+                           opened_at: dt.datetime) -> Protection:
+        """Withdraw the standing sell, and say so only once the venue agrees.
+
+        Called when this process means to close the position itself. The order
+        of operations is what matters: an unconfirmed cancel leaves a sell that
+        can still fill beside our own, and two sells against one long contract
+        is a naked short after the first fills. So the answer is what the open
+        book says **after** the cancel -- a venue still reporting the order comes
+        back WORKING, and the caller waits a cycle rather than selling into it.
+
+        One read, not a poll loop. A ``PENDING_CANCEL`` is still ``WORKING``,
+        which is the answer that makes the caller wait.
+
+        Never cancels on ``UNKNOWN``. A cancel sent on no evidence is bad
+        enough; the caller reading the answer as "unprotected, free to sell" is
+        worse.
+        """
+        coid = protective_client_order_id(self.venue, occ_symbol, opened_at)
+        if not self._protective_enabled:
+            return self._disarmed(coid)
+
+        standing = self.protection_state(occ_symbol, opened_at)
+        if not standing.is_protected:
+            return standing
+        try:
+            self._api().cancel_order(self._account_id, coid)
+        except Exception as exc:
+            log.error("webull: the standing sell %s could not be cancelled "
+                      "(%s: %s); it may still be resting, so the position must "
+                      "not be sold on this cycle",
+                      coid, type(exc).__name__, exc)
+            return self._reading(coid, ProtectionState.UNKNOWN)
+        confirmed = self.protection_state(occ_symbol, opened_at)
+        if confirmed.is_protected:
+            log.warning("webull: the standing sell %s was asked to cancel and "
+                        "the venue still reports it %s; the position is not "
+                        "free to sell yet", coid, confirmed.state)
+        return confirmed
+
+    def protection_state(self, occ_symbol: str, opened_at: dt.datetime,
+                         open_rows: Any = _UNSUPPLIED) -> Protection:
+        """What the venue says about this position's standing sell, right now.
+
+        ``open_rows`` is the cycle's already-read ``list_order_open`` rows, so
+        one round trip serves every open position rather than one each. Omit it
+        and this reads the venue itself. Pass ``None`` to say a read was
+        attempted or skipped and did not answer -- which is ``UNKNOWN``, and is
+        emphatically not the empty list.
+
+        This reads the **open** book, which has one consequence that has to be
+        said rather than discovered: a protection that has filled leaves the
+        open book, so the next reading of it is ``NONE``. ``NONE`` licenses
+        placing, and placing against a position whose stop has just filled is a
+        naked short. Two things stand in the way, and both are deliberate: this
+        process latches every FILLED it does see, in ``_protective_filled``, and
+        refuses that id for the life of the process; and the caller may only ask
+        about a position the venue itself still reports as held, established by
+        ``reconcile`` on the same cycle. The window between the stop filling and
+        ``reconcile``'s history read finding it is the one this design does not
+        close on its own, and ``reconcile`` skips that read when the cycle budget
+        is short.
+        """
+        coid = protective_client_order_id(self.venue, occ_symbol, opened_at)
+        if not self._protective_enabled:
+            return self._disarmed(coid)
+
+        read_at = self.now()
+        if open_rows is _UNSUPPLIED:
+            rows, ok = self._read_open_rows()
+        else:
+            rows, ok = open_rows, open_rows is not None
+        return self._latch(protection_from_rows(
+            coid, rows, read_at, ok, venue=self.venue))
+
+    # --------------------------------------------------- the protective plumbing
+    def _protective_payload(self, contract: Mapping[str, str], coid: str,
+                            quantity: int, stop: float,
+                            limit: float) -> dict[str, Any]:
+        """The standing sell, built and validated before anything is sent.
+
+        Every field is the same shape ``_order_payload`` sends -- same combo
+        type, same entrust type, same single-leg strategy, same DAY -- with four
+        differences and no fifth:
+
+        * ``order_type`` is ``STOP_LOSS_LIMIT`` rather than ``LIMIT``;
+        * ``stop_price`` is carried as well as ``limit_price``;
+        * the side is ``SELL`` and the intent is ``SELL_TO_CLOSE``, always,
+          because this order has no other purpose;
+        * the order-level quantity is the **whole held position**, and the leg
+          ratio is 1, exactly as a single-leg entry sends it.
+
+        Both prices are rounded, and in opposite directions. The limit rounds
+        *down*, the direction that fills for a sell -- rounding a limit to the
+        nearest tick once left orders resting for ever while the strategy
+        believed it was in the market. The stop rounds *up*, which is the
+        direction that fires sooner, because the tick this lands on decides how
+        much of a move is given back before the exit is live and the answer that
+        costs least is the tighter one. Rounding away from each other cannot
+        break the invariant that the limit sits at or below the stop.
+        """
+        return {
+            "client_order_id": coid,
+            "combo_type": "NORMAL",
+            "order_type": PROTECTIVE_ORDER_TYPE,
+            "quantity": str(int(quantity)),
+            "limit_price": f"{round_to_tick(limit, 'down'):.2f}",
+            "stop_price": f"{round_to_tick(stop, 'up'):.2f}",
+            "option_strategy": "SINGLE",
+            "side": "SELL",
+            "time_in_force": PROTECTIVE_TIME_IN_FORCE,
+            "entrust_type": "QTY",
+            "position_intent": "SELL_TO_CLOSE",
+            "legs": [{**contract, "side": "SELL", "quantity": "1"}],
+        }
+
+    def _protective_contract(self, occ: str) -> dict[str, str]:
+        """The four fields that name the contract, from an OCC symbol alone.
+
+        ``_leg_payload`` gets two independent readings of a contract -- the OCC
+        symbol and the ``OptionQuote`` the chain parsed at ingest -- and refuses
+        to trade unless they agree. Here there is only a symbol, because the
+        position this protects may have been opened by a process that is gone,
+        and refusing to protect a restored position would disarm the feature at
+        exactly the moment it is the only exit there is.
+
+        So the round-trip guard is kept and the second reading is used when it
+        happens to be available:
+
+        1. The symbol is decomposed with ``chain.parse_occ_symbol`` -- the same
+           function the chain used to build it, never a second parser -- and the
+           four fields are re-encoded into an OCC symbol that must equal the
+           input exactly.
+        2. A non-standard root is refused. ``TSLA1`` after a corporate action
+           does not deliver 100 shares, so every number that sized this position
+           describes a different instrument.
+        3. If this session already resolved the same symbol for an entry, the
+           cached contract must match field for field.
+
+        A mis-decomposition matters more here than on the entry path. There, it
+        buys something no rule approved; here, it **sells** something -- and a
+        SELL_TO_CLOSE of a contract the account does not hold is a naked short.
+        """
+        symbol = "".join(occ.split()).upper()
+        try:
+            root, expiry, right, strike = parse_occ_symbol(symbol)
+        except ValueError as exc:
+            raise BrokerError(
+                f"webull: cannot read OCC symbol {occ!r}; refusing to place a "
+                f"standing sell against a contract this code cannot name") from exc
+        try:
+            rebuilt = occ_symbol(root, expiry, right, strike)
+        except ValueError as exc:
+            raise BrokerError(
+                f"webull: {occ!r} decomposes into fields that cannot be built "
+                f"back into an OCC symbol ({exc})") from exc
+        if rebuilt != symbol:
+            raise BrokerError(
+                f"webull: {occ!r} does not survive a round trip through the OCC "
+                f"decomposition ({rebuilt!r}); refusing to sell a contract this "
+                f"code cannot reproduce")
+        if not root.isalpha():
+            raise BrokerError(
+                f"webull: {occ!r} has a non-standard root {root!r}; its "
+                f"deliverable is not 100 shares")
+        contract = {
+            "symbol": root,
+            "strike_price": f"{strike:g}",
+            "option_expire_date": expiry.isoformat(),
+            "instrument_type": "OPTION",
+            "option_type": "CALL" if right == "C" else "PUT",
+            "market": self._market,
+        }
+        cached = self._contracts.get(rebuilt)
+        if cached is not None and cached != contract:
+            raise BrokerError(
+                f"webull: {occ!r} resolves to {contract} now and resolved to "
+                f"{cached} when the position was opened; refusing to sell a "
+                f"contract two readings disagree about")
+        return contract
+
+    def _protective_prices(self, coid: str, stop: float | None,
+                           limit: float | None) -> tuple[float, float] | None:
+        """The two prices, or ``None`` and a reason in the log.
+
+        Unknown is not zero, and a $0 stop is not a stop: it is an instruction
+        to sell the position for nothing. An absent bid size read as zero once
+        made every order in this system unfillable, and the same error against a
+        stop price gives the contract away.
+
+        The limit must sit at or below the stop. A sell stop-limit whose limit
+        is above its trigger can never fill -- the stop fires because the price
+        fell *to* it, and the limit then asks for more than that -- and the
+        venue would report it WORKING, so the panel and
+        :meth:`protection_state` would both read "protected" over a naked
+        position. That is strictly worse than having no protective order at all,
+        because nothing goes looking for one.
+        """
+        checked: list[float] = []
+        for name, value in (("stop", stop), ("limit", limit)):
+            if value is None or not math.isfinite(value) or value <= 0:
+                log.error("webull: no standing sell for %s -- the %s price is "
+                          "%r, which is not a price. Unknown is not zero.",
+                          coid, name, value)
+                return None
+            checked.append(float(value))
+        stop_px, limit_px = checked
+        if limit_px > stop_px:
+            log.error("webull: no standing sell for %s -- a limit of %.2f above "
+                      "a stop of %.2f is an order that can never fill, and it "
+                      "would report itself working over a naked position",
+                      coid, limit_px, stop_px)
+            return None
+        return stop_px, limit_px
+
+    def _read_open_rows(self) -> tuple[list[Mapping[str, Any]] | None, bool]:
+        """The venue's open orders, or ``(None, False)``. Never an empty list.
+
+        The same asymmetry ``reconcile`` is built on -- "returning an empty list
+        on a network error would declare the venue empty" -- pointed at the
+        thing that is worse here: an unreadable venue read as an unprotected
+        position produces a second standing sell against a position that already
+        has one.
+        """
+        try:
+            return self._order_rows(self._body(
+                self._api().list_order_open(self._account_id))), True
+        except Exception as exc:
+            log.error("webull: the venue's open orders could not be read while "
+                      "checking a standing sell (%s: %s); the answer is UNKNOWN, "
+                      "which places, amends and cancels nothing",
+                      type(exc).__name__, exc)
+            return None, False
+
+    def _protection_from_answer(self, resp: Any, coid: str,
+                                what: str) -> Protection:
+        """What the venue's answer to a place or a replace says is resting now.
+
+        Deliberately **not** ``WORKING`` on the strength of an HTTP 200. A body
+        that says nothing readable about this order is not evidence that a sell
+        is standing at the venue; it is an unanswered question, and ``UNKNOWN``
+        forbids the same follow-on actions while telling the panel the truth.
+        The next cycle reads the open book under the same id and settles it.
+
+        The parsing is ``base.protection_from_rows`` rather than a second
+        reader, with this order's id written onto the row first. That injection
+        is safe only because the row is checked to be about *this* order, or to
+        name no order at all -- an answer that names a different client order id
+        is a venue answering about something else, and there is no reading of
+        that which is worth guessing at.
+        """
+        unknown = self._reading(coid, ProtectionState.UNKNOWN)
+        try:
+            body = self._body(resp)
+        except Exception as exc:
+            log.error("webull: the %s of %s was not readable (%s: %s)",
+                      what, coid, type(exc).__name__, exc)
+            return unknown
+        rows = self._order_rows(body)
+        if len(rows) != 1:
+            log.warning("webull: the %s of %s answered with %d order rows; the "
+                        "state of the standing sell is unknown until the open "
+                        "book is read", what, coid, len(rows))
+            return unknown
+        row = rows[0]
+        named = _text(row, _CLIENT_ID_FIELDS)
+        if named is not None and named.strip().lower() != coid.lower():
+            log.error("webull: the %s of %s answered about order %s instead; "
+                      "nothing is claimed about ours", what, coid, named)
+            return unknown
+        return self._latch(protection_from_rows(
+            coid, [{**row, "client_order_id": coid}], self.now(), True,
+            venue=self.venue))
+
+    def _reading(self, coid: str, state: ProtectionState) -> Protection:
+        """One protective reading with no numbers on it.
+
+        Prices and quantity stay ``None``: a number published beside a state
+        that was not read off a row is a number something downstream would
+        ratchet against, on no evidence that the order it describes exists.
+        """
+        return Protection(client_order_id=coid, state=state, venue=self.venue,
+                          read_at=self.now())
+
+    def _disarmed(self, coid: str) -> Protection:
+        """The answer every protective method gives while the switch is off.
+
+        ``NONE`` rather than ``UNKNOWN``, and the choice is not the obvious one.
+        ``NONE`` is the state that licenses placing an order, so handing it out
+        without asking the venue looks exactly like the mistake this whole
+        module is written against.
+
+        It is safe here for one reason and only one: the single action ``NONE``
+        licenses is :meth:`protect`, and :meth:`protect` refuses while the
+        switch is off. The loop is therefore read ``NONE``, try to place, be
+        refused, nothing sent -- and it is locked down by
+        ``test_a_none_while_the_switch_is_off_cannot_become_a_placement`` rather
+        than by this paragraph. ``UNKNOWN`` would be the honest answer the day
+        anything else can act on it, and the test is what will notice.
+
+        What it buys is that a disarmed bot says "this system is holding no
+        standing sell for you", which is true, instead of "I could not find
+        out", which is not.
+        """
+        return self._reading(coid, ProtectionState.NONE)
+
+    def _protective_refusal(self, coid: str, why: str, *,
+                            state: ProtectionState = ProtectionState.UNKNOWN
+                            ) -> Protection:
+        """Refuse before anything is sent, and say why out loud.
+
+        ``UNKNOWN`` by default, because a refusal on bad input means the venue
+        was never asked, and a caller must not read "I would not send that" as
+        "the venue is holding nothing".
+        """
+        log.error("webull: no standing sell placed under %s -- %s", coid, why)
+        return self._reading(coid, state)
+
+    def _latch(self, reading: Protection) -> Protection:
+        """Remember a protection this process has seen fill. One way only."""
+        if reading.state is ProtectionState.FILLED:
+            self._protective_filled.add(reading.client_order_id)
+        return reading
 
     # ---------------------------------------------------------------- health
     @property
@@ -1376,12 +2164,26 @@ class WebullBroker(Broker):
             return None
         limit = _number(row, ("limit_price", "limitPrice", "price")) or 0.01
         quantity = _number(row, ("quantity", "total_quantity", "qty")) or 1
+        shape = _order_shape(row)
+        if shape["protective"]:
+            # Said out loud, at INFO, because after a restart this is the line
+            # that tells an operator the position was not naked overnight.
+            log.info("webull reports a resting %s under %s with a stop of %s; "
+                     "it is a standing sell, not a foreign order",
+                     shape["venue_order_type"], coid,
+                     "unreadable" if shape["venue_stop_price"] is None
+                     else f"{shape['venue_stop_price']:.2f}")
+        # The stop is **not** substituted for the missing limit. A stop price in
+        # a limit field is a wrong label, and this repository's rule is that a
+        # modelled or re-purposed number is never quoted as a recorded one; the
+        # placeholder stays a visible placeholder and the real number travels
+        # under its own name in the meta.
         intent = OrderIntent(
             legs=legs,
             quantity=max(1, int(quantity)),
             limit_price=float(limit),
             submitted_at=self.now(),
-            meta={"reconciled": True, "client_order_id": coid},
+            meta={"reconciled": True, "client_order_id": coid, **shape},
         )
         described = self._placed_from_row(
             row, intent, f"webull-reconciled:{coid}", coid, self.now())
