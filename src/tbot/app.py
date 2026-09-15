@@ -33,7 +33,12 @@ from tbot.compute.conviction import (
     effective_chart_cap,
 )
 from tbot.compute.decision import ACT_THRESHOLD, apply_volatility, rank_contracts
-from tbot.compute.freshmark import Mark, refusal_reason, shift_marks
+from tbot.compute.freshmark import (
+    Mark,
+    refusal_reason,
+    shift_marks,
+    uncorrected_note,
+)
 from tbot.compute.marketview import (
     build_view,
     chart_only_reading,
@@ -2062,14 +2067,48 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
                 book_spot=snap.spot, live_spot=live,
                 spot_disagreement=disagreement, live_spot_age_s=age, now=now_,
                 book_age_s=snap.data_age_s)
-            if why is not None and held:
-                log.info("marks not corrected this cycle: %s", why)
 
             detail = shift_marks(
                 snap.quotes, book_spot=snap.spot, live_spot=live,
                 book_age_s=snap.data_age_s, now=now_,
                 spot_disagreement=disagreement, only=set(held),
                 live_spot_age_s=age)
+
+            # Both halves of "what happened to the marks this cycle", logged
+            # after the marks exist rather than before, and never both at once.
+            #
+            # `why` answers for the CYCLE and carries no delta term, which is
+            # how the defect below stayed silent. Measured on this repository's
+            # own captured chain: at the $250 per-contract cap the affordable
+            # book is 17 contracts with a highest |delta| of 0.2512, and the
+            # correction started at 0.30 -- so `why` was None, the line here
+            # never printed, and `/api/freshness` published
+            # `correction_refused_because: null` beside `shifted_count: 0`. The
+            # operator read "the correction is available and nothing refused
+            # it" off a book where it was structurally unreachable. The band
+            # now starts at R4's own entry floor, which closes that case;
+            # `uncorrected_note` is what makes the next one audible -- a
+            # contract whose delta has decayed out of the band, a book that
+            # published no gamma for it, a mark the correction prices at zero.
+            #
+            # And "marks not corrected this cycle" is only said when none were.
+            # Past `MAX_MOVE` an adverse mark is now bounded rather than
+            # abandoned, so a cycle can refuse at the cycle level and still
+            # correct most of the held book; claiming otherwise would be the
+            # same false statement moved from the panel into the log.
+            #
+            # `uncorrected_note` is the single computer of its sentence, like
+            # `refusal_reason` is of its own, so the log and anything that
+            # reports either cannot drift apart. It returns None when the whole
+            # held book was corrected, because a line that prints on a healthy
+            # cycle is a line nobody reads on a bad one.
+            corrected = sum(1 for occ in held
+                            if occ in detail and detail[occ].is_modelled)
+            note = uncorrected_note(detail, held)
+            if why is not None and held and not corrected:
+                log.info("marks not corrected this cycle: %s", why)
+            elif note is not None:
+                log.info("%s", note)
 
         missing = [occ for occ in held if occ not in detail]
         if missing:

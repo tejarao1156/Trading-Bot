@@ -85,16 +85,24 @@ def test_a_shifted_mark_says_it_is_modelled_and_how_old_it_really_is():
 
 
 # ------------------------------------------------------------- the guards
-@pytest.mark.parametrize("delta", [0.05, 0.20, 0.29, 0.66, 0.85, 0.99])
+@pytest.mark.parametrize("delta", [0.01, 0.05, 0.07, 0.66, 0.85, 0.99])
 def test_outside_the_delta_band_nothing_is_shifted(delta):
     """Across the whole book the correction wins on 46.3% -- a coin flip.
 
     Inside 0.30-0.65 it wins on 84.1%. This is why two independent passes
     disagreed about the method: one measured in the band, one across the book,
     and each was right about its own population.
+
+    The floor is 0.08 rather than 0.30 since 2026-09-15, and it is R4's entry
+    floor: a contract the risk engine may buy and this module refuses to price
+    is a position held blind for its whole life. What stays outside is the deep
+    wing -- 599 contracts on the captured chain below |delta| 0.08, median mid
+    **$0.20** -- which is the population the 46.3% was measured on and which R3
+    and R4 already refuse. See `SHIFT_DELTA_MIN`.
     """
     m = _shift([_q(delta=delta)])["TSLA260918C00380000"]
     assert m.basis == "recorded", f"delta {delta} was shifted and must not be"
+    assert m.reason is not None and "band" in m.reason
 
 
 @pytest.mark.parametrize("delta", [SHIFT_DELTA_MIN, 0.45, SHIFT_DELTA_MAX])
@@ -163,11 +171,17 @@ def test_a_missing_spot_leaves_every_mark_recorded():
 def test_a_shift_through_zero_falls_back_to_the_recorded_mid():
     """Below zero the first-order shift has left the range where it means
     anything. The recorded mid is wrong, but it is a price the market printed.
+
+    The move here is inside `MAX_MOVE` deliberately. It used to be $30, which
+    meant this test passed on the move ceiling and never reached the branch it
+    is named after -- and past the ceiling the answer is now a bound rather
+    than the recorded mid, which is what noticed.
     """
     m = _shift([_q(delta=0.45, bid=0.30, ask=0.34)],
-               book_spot=380.0, live_spot=350.0)["TSLA260918C00380000"]
+               book_spot=370.0, live_spot=369.0)["TSLA260918C00380000"]
     assert m.basis == "recorded"
     assert m.value == pytest.approx(0.32)
+    assert m.reason is not None and "at or below" in m.reason
 
 
 def test_only_restricts_the_shift_to_the_named_contracts():
@@ -230,13 +244,18 @@ def test_the_correction_changes_a_stop_decision_the_stale_mark_gets_wrong():
     assert stale_mid == pytest.approx(1.41)
     assert (stale_mid - entry) / entry < -0.50, "the stale mark fires the stop"
 
-    # delta 0.17 sits outside the band, so this contract is deliberately NOT
-    # shifted -- the guard is doing its job, and the honest answer for a wing
-    # is the recorded price plus a stale-book warning, not a modelled one.
-    m = _shift([held])["TSLA260911C00382500"]
-    assert m.basis == "recorded"
+    # The contract the incident happened on, at its own $1.54 move. Its delta
+    # is 0.17, so until 2026-09-15 this line asserted `basis == "recorded"` and
+    # the test had to fabricate a second, in-band contract with the same bid
+    # and ask to show the 13x -- the worked example of the correction changing
+    # a wrong stop decision was outside the band the correction ran in. See
+    # `test_the_correction_reaches_the_contract_its_own_worked_example_used`.
+    m = _shift([held], book_spot=368.26, live_spot=369.80)["TSLA260911C00382500"]
+    assert m.basis == "shifted"
+    assert (m.value - entry) / entry > -0.50, (
+        "the corrected mark must not fire a -50% stop")
 
-    # In band, the same $1.54 move rescues the decision.
+    # And the same move on a contract in the upper half of the band.
     in_band = _shift([_q(delta=0.45, bid=1.40, ask=1.42)],
                      book_spot=368.26, live_spot=369.80)
     v = in_band["TSLA260918C00380000"]
@@ -984,17 +1003,28 @@ def test_a_move_past_the_measured_band_is_refused_rather_than_extrapolated():
     -book gap runs a median $0.64 and a p90 $2.11. Nothing stopped the same
     arithmetic being applied to a $5.30 weekend gap, 2.5 times that p90, that
     it had never been scored against.
+
+    Past the ceiling nothing is **estimated** still. What changed on 2026-09-15
+    is that the adverse direction is *bounded* rather than abandoned: an
+    estimate claims to know the value and a bound only claims to sit under it.
+    The favourable direction -- the one that could invent a TARGET -- is refused
+    exactly as before, and so is a second-order term on either side.
     """
     from tbot.compute.freshmark import MAX_MOVE
 
     at = _shift([_q()], book_spot=370.00,
                 live_spot=370.00 + MAX_MOVE)["TSLA260918C00380000"]
-    assert at.basis == "shifted", "the ceiling itself is inside the band"
+    assert at.basis == "shifted" and not at.bound, (
+        "the ceiling itself is inside the band")
     for move in (MAX_MOVE + 0.01, 5.30, 10.00):
-        for signed in (move, -move):
-            m = _shift([_q()], book_spot=370.00,
-                       live_spot=370.00 + signed)["TSLA260918C00380000"]
-            assert m.basis == "recorded", f"a ${signed:+.2f} move was slid"
+        up = _shift([_q()], book_spot=370.00,
+                    live_spot=370.00 + move)["TSLA260918C00380000"]
+        assert up.basis == "recorded", f"a ${move:+.2f} move was slid"
+        down = _shift([_q()], book_spot=370.00,
+                      live_spot=370.00 - move)["TSLA260918C00380000"]
+        assert down.bound and down.convexity is None, (
+            f"a ${-move:.2f} adverse move left the stop reading the book")
+        assert down.value == pytest.approx(max(3.45 - 0.45 * move, 0.0))
 
 
 def test_the_second_order_residual_stays_inside_the_friction_floor_at_the_ceiling():
@@ -1176,6 +1206,369 @@ def test_every_new_refusal_says_something_an_operator_can_act_on():
         assert reason is not None, label
         reasons[label] = reason
     assert len(set(reasons.values())) == len(reasons)
-    assert "$5.00 ceiling" in reasons["move past the ceiling"]
+    # Read from the constant rather than spelled out: the ceiling moved from
+    # $5.00 to $4.00 when the delta band widened, and a sentence hard-coded in
+    # a test is how an assertion quietly stops describing the code.
+    from tbot.compute.freshmark import MAX_MOVE
+    assert f"${MAX_MOVE:.2f} ceiling" in reasons["move past the ceiling"]
     assert "60-minute ceiling" in reasons["book too old"]
     assert "before this session opened" in reasons["captured before the bell"]
+
+
+# ============================================================================
+# The band against the book this float can actually buy
+#
+# Every number below was measured 2026-09-15 on this repository's own captured
+# Cboe chain, `tests/fixtures/tsla_chain_20260903.json.gz` -- 4,720 contracts,
+# spot $372.805 -- through R3's own `passes_liquidity` predicate, R4's
+# 0.08-0.65 entry band and the operator's $250 per-contract cap.
+# ============================================================================
+
+def _affordable_universe():
+    """Every contract this $500 float could actually hold, from the fixture.
+
+    Built from the risk engine's own predicates rather than a copy of them:
+    `passes_liquidity` is R3, the delta band and the cap come from the loaded
+    configuration. A test that reimplemented either would stop measuring the
+    real universe the first time one of them moved.
+    """
+    import gzip
+    from pathlib import Path
+
+    from tbot.config import load_config
+    from tbot.data.chain import parse_cboe
+    from tbot.risk.rules import passes_liquidity
+
+    fixture = Path(__file__).parent / "fixtures" / "tsla_chain_20260903.json.gz"
+    with gzip.open(fixture, "rb") as fh:
+        payload = fh.read()
+    asof = dt.date(2026, 9, 3)
+    snap = parse_cboe(payload, ingest_ts=dt.datetime(2026, 9, 3, 13, 50,
+                                                     tzinfo=dt.UTC), asof=asof)
+    cfg = load_config()
+    out = []
+    for q in snap.quotes:
+        if q.mid is None or not passes_liquidity(q, cfg):
+            continue
+        dte = (q.expiry - asof).days
+        if dte < 0 or dte > cfg["max_dte"]:
+            continue
+        if not (cfg["single_leg_delta_min"] <= abs(q.delta)
+                <= cfg["single_leg_delta_max"]):
+            continue
+        if q.mid * 100.0 > cfg["max_cost_per_contract"]:
+            continue
+        out.append(q)
+    return snap, out
+
+
+def test_the_shift_band_reaches_a_contract_this_float_can_buy():
+    """The correction was fitted to a universe this account no longer has.
+
+    `SHIFT_DELTA_MIN` was 0.30 and the per-contract cap was $800, where
+    `config.py`'s own table records the highest reachable |delta| as 0.646 --
+    band and universe matched almost exactly. The cap is now $250 and that same
+    table says 0.356. Both numbers moved, independently, and nothing checked
+    that they still met.
+
+    Measured on the captured chain: **17 tradeable contracts, highest |delta|
+    0.2512, median 0.1278, and 0 of 17 at or above 0.30**. Every exit on this
+    book was therefore taken on an uncorrected 900-second mark, and no panel,
+    log or field said so -- `refusal_reason` carries no delta term, so
+    `/api/freshness` published `correction_refused_because: null` beside
+    `shifted_count: 0`, which is the panel stating the opposite of the truth.
+
+    This fails the build rather than asking anyone to remember.
+    """
+    _, universe = _affordable_universe()
+    assert len(universe) >= 15, "the fixture universe changed; re-measure"
+    reachable = max(abs(q.delta) for q in universe)
+    assert reachable >= SHIFT_DELTA_MIN, (
+        f"the whole affordable book tops out at |delta| {reachable:.4f} and "
+        f"the correction starts at {SHIFT_DELTA_MIN:.2f}: every exit this "
+        f"account takes reads a 900-second mark")
+
+
+def test_the_correction_band_covers_the_deltas_this_cap_can_buy():
+    """The entry band and the correction band are one decision, not two.
+
+    A contract the risk engine is allowed to buy and the mark corrector refuses
+    to price is a position held blind for its whole life, and the two constants
+    that produce it live in different files. Held here so that moving either
+    one without the other fails the build.
+    """
+    from tbot.config import DEFAULTS
+
+    assert DEFAULTS["single_leg_delta_min"] >= SHIFT_DELTA_MIN, (
+        f"R4 buys from |delta| {DEFAULTS['single_leg_delta_min']} and the "
+        f"correction starts at {SHIFT_DELTA_MIN}: the gap between them is a "
+        f"band of contracts that can be bought and cannot be marked")
+    assert DEFAULTS["single_leg_delta_max"] <= SHIFT_DELTA_MAX
+
+
+def test_the_vendors_delta_is_trustworthy_below_the_old_floor():
+    """The reason given for the 0.30 floor, checked against this book.
+
+    The floor's stated justification was that "deep wings have unreliable
+    deltas and near-zero premium". Measured on the affordable universe of the
+    captured chain, against Black-Scholes at each quote's own published implied
+    volatility: the vendor's delta agrees to a **median 0.0026 and a maximum
+    0.0065**, and every one of the 17 contracts publishes a gamma beside it.
+    Their mids run $0.80-$2.46, all above R3's $0.50 premium floor.
+
+    Both properties belong to the book below |delta| 0.08 -- 599 contracts on
+    this fixture with a median mid of **$0.20** -- which R4 and R3 already
+    exclude, and not to the 0.08-0.30 band this float actually trades.
+    """
+    from tbot.compute.greeks import bs_delta
+    from tbot.compute.timeto import years_to_expiry
+
+    snap, universe = _affordable_universe()
+    now = dt.datetime(2026, 9, 3, 13, 50, tzinfo=dt.UTC)
+    gaps = [abs(abs(q.delta) - abs(bs_delta(snap.spot, q.strike,
+                                            years_to_expiry(now, q.expiry),
+                                            q.iv, q.right)))
+            for q in universe]
+    assert max(gaps) < 0.01, f"worst vendor-vs-Black-Scholes delta {max(gaps):.4f}"
+    assert all(q.gamma > 0 for q in universe), "a quote in band with no gamma"
+    assert min(q.mid for q in universe) >= 0.50
+
+
+def test_the_correction_reaches_the_contract_its_own_worked_example_used():
+    """The 13x, on the contract it was actually measured on.
+
+    Reconstructed from 2026-09-09's own recorded prices: the book quoted the
+    held contract at a $1.41 mid while pricing TSLA at $368.26, and the stock
+    was really at $369.80. The stale mark reads -50.2% against a -50% stop and
+    fires; corrected it reads -40.9% and holds.
+
+    That contract's delta is **0.17**. Under the 0.30 floor this very example
+    came back `basis="recorded"`, and the test that demonstrated the 13x had to
+    fabricate a second, in-band contract with the same bid and ask to show it.
+    The worked example of the correction changing a wrong stop decision sat
+    outside the band the correction ran in.
+    """
+    entry = 2.83
+    held = OptionQuote(
+        occ_symbol="TSLA260911C00382500", root="TSLA",
+        expiry=dt.date(2026, 9, 11), right="C", strike=382.5, bid=1.40,
+        ask=1.42, bid_size=20, ask_size=20, last=1.40, volume=5000,
+        open_interest=3000, iv=0.52, delta=0.17, gamma=0.02, theta=-0.9,
+        vega=0.05)
+    assert held.mid == pytest.approx(1.41)
+    assert (held.mid - entry) / entry < -0.50, "the stale mark fires the stop"
+
+    m = _shift([held], book_spot=368.26, live_spot=369.80)["TSLA260911C00382500"]
+    assert m.basis == "shifted", "the measured example must be inside the band"
+    assert (m.value - entry) / entry > -0.50, (
+        "the corrected mark must not fire a -50% stop")
+
+
+# ============================================================================
+# Saying why a mark was not corrected
+# ============================================================================
+
+def test_a_mark_says_why_it_was_not_corrected_rather_than_going_quiet():
+    """"Not corrected" and "could never be corrected" looked identical.
+
+    `refusal_reason` answers for the cycle and carries no delta term, so on a
+    book where no held contract can reach the band it returns `None` -- and the
+    log line in `app.py` never prints while `/api/freshness` publishes
+    `correction_refused_because: null` beside `shifted_count: 0`. The
+    per-contract half of the answer has to live on the contract.
+    """
+    wing = _shift([_q(delta=0.04)])["TSLA260918C00380000"]
+    assert wing.basis == "recorded"
+    assert wing.reason is not None and "0.04" in wing.reason
+    assert "band" in wing.reason
+
+    shifted = _shift([_q(delta=0.45)])["TSLA260918C00380000"]
+    assert shifted.reason is None, "a corrected mark has nothing to explain"
+
+    refused = _shift([_q(delta=0.45)], spot_disagreement=None)
+    assert "uncorroborated" in refused["TSLA260918C00380000"].reason
+
+    unheld = _shift([_q("TSLA260918C00380000"), _q("TSLA260918C00390000")],
+                    only={"TSLA260918C00380000"})["TSLA260918C00390000"]
+    assert unheld.reason is not None and "held" in unheld.reason
+
+
+def test_the_note_names_how_much_of_the_held_book_the_correction_reached():
+    """The sentence the loop logs and the panel can publish.
+
+    One computer of the answer, like `refusal_reason`, so the log line and
+    anything that reports it cannot drift apart.
+    """
+    from tbot.compute.freshmark import uncorrected_note
+
+    held = ["TSLA260918C00380000", "TSLA260918C00390000"]
+    marks = _shift([_q("TSLA260918C00380000", delta=0.45),
+                    _q("TSLA260918C00390000", delta=0.04)], only=set(held))
+    note = uncorrected_note(marks, held)
+    assert note is not None
+    assert "1 of 2" in note
+    assert "TSLA260918C00390000" in note
+    assert uncorrected_note(
+        _shift([_q(delta=0.45)]), ["TSLA260918C00380000"]) is None
+
+
+def test_the_loop_reads_the_note_rather_than_computing_its_own():
+    """A component that is built, tested and never called is not a feature."""
+    import inspect
+
+    from tbot.app import build
+
+    src = inspect.getsource(build)
+    assert "uncorrected_note(" in src, (
+        "the per-contract refusal has no reader in the trading loop")
+
+
+# ============================================================================
+# The gap: a move past the ceiling bounds the mark instead of abandoning it
+# ============================================================================
+
+def test_a_six_dollar_gap_does_not_leave_the_stop_reading_plus_zero_percent():
+    """MAX_MOVE turned the only defence off in the one regime it is needed.
+
+    Reproduced with this repository's own `shift_marks` and `should_exit`.
+    Position: TSLA260925C00365000, entry $2.20 ($220 of a $500 float), delta
+    0.35, gamma 0.012, book 900s old at spot $356.00, opened twenty minutes
+    ago, 11:00 ET. TSLA falls to $350.00, a $6.00 move -- 1.7%, past the
+    ceiling.
+
+    Before: `basis="recorded"`, mark $2.20, and `should_exit` returned
+    "hold: +0%, held 0.3 trading hours" while first-order-plus-convexity value
+    was about $0.32 -- **-85%, thirty-five points past a -50% stop**. On a $250
+    position the difference between a -50% stop and a -85% one is $87, 17% of
+    the entire float, on one trade.
+
+    The producer refused and labelled; no consumer could read the label.
+    `Engine.marks` is a dict of bare floats, so `Mark.basis` and
+    `Mark.effective_age_s` have no reader on the exit path at all, and
+    `should_exit`'s UNPRICEABLE guard does not fire either, because the mark is
+    a perfectly finite, perfectly wrong number.
+
+    Past the ceiling the correction stops *estimating* and starts *bounding*:
+    `mid + delta * move`, first order only, is a lower bound on the value of a
+    long option under an adverse move, because the convexity term it omits is
+    positive. It can add an exit and it cannot take one away.
+    """
+    from tbot.risk.exits import ExitReason, should_exit
+
+    q = OptionQuote(
+        occ_symbol="TSLA260925C00365000", root="TSLA",
+        expiry=dt.date(2026, 9, 25), right="C", strike=365.0, bid=2.15,
+        ask=2.25, bid_size=10, ask_size=10, last=2.20, volume=3000,
+        open_interest=1200, iv=0.45, delta=0.35, gamma=0.012, theta=-0.5,
+        vega=0.2)
+    now = dt.datetime(2026, 9, 9, 11, 0, tzinfo=ET)
+    m = _shift([q], book_spot=356.00, live_spot=350.00, book_age_s=900.0,
+               now=now)["TSLA260925C00365000"]
+
+    assert m.basis == "shifted", "a $6.00 adverse gap left the mark recorded"
+    assert m.bound, "past the ceiling the mark is a bound, not an estimate"
+    assert m.value == pytest.approx(2.20 + 0.35 * -6.00), "first order only"
+    assert m.convexity is None, "a bound omits the term that would lift it"
+    assert m.value < m.recorded
+
+    # And the exit path, reading the same bare float it has always read.
+    decision = should_exit(
+        now=now, entry_price=2.20, mark=m.value,
+        opened_at=now - dt.timedelta(minutes=20), expiry=dt.date(2026, 9, 25))
+    assert decision.reason is ExitReason.STOP, decision.detail
+
+    blind = should_exit(
+        now=now, entry_price=2.20, mark=m.recorded,
+        opened_at=now - dt.timedelta(minutes=20), expiry=dt.date(2026, 9, 25))
+    assert blind.reason is ExitReason.HOLD, (
+        "the fixture must reproduce the defect or this test proves nothing")
+
+
+def test_the_bound_never_lifts_a_mark_so_it_cannot_invent_a_target():
+    """A freshness defence may add an exit and never take one away.
+
+    The favourable direction past the ceiling is still refused outright. The
+    same move that bounds a call on the way down would, on the way up, fire a
+    TARGET on an extrapolation this module has never been scored against -- at
+    a move several times the p90 fifteen-minute drift, in the regime where
+    static volatility is what breaks rather than the order of the expansion.
+    """
+    from tbot.compute.freshmark import MAX_MOVE
+
+    up = _shift([_q(delta=0.45)], book_spot=370.00,
+                live_spot=370.00 + MAX_MOVE + 1.00)["TSLA260918C00380000"]
+    assert up.basis == "recorded"
+    assert up.value == pytest.approx(3.45)
+    assert up.reason is not None and "ceiling" in up.reason
+
+    down = _shift([_q(delta=0.45)], book_spot=370.00,
+                  live_spot=370.00 - MAX_MOVE - 1.00)["TSLA260918C00380000"]
+    assert down.bound and down.value < down.recorded
+
+
+def test_the_bound_sits_under_the_true_value_at_every_move_in_the_band():
+    """A bound is only a bound if it is one, so it is checked rather than argued.
+
+    Exact Black-Scholes at constant volatility and time, over the traded delta
+    band (1-45 DTE, 30-60% implied, calls and puts), at every adverse move from
+    $3 to $12: the first-order line is **never** above the true value, because
+    gamma is positive for a long option and the term the bound omits is
+    therefore positive. It is a loose bound -- up to $191 a contract below the
+    truth at a $12 move -- and loose in the safe direction.
+    """
+    from tbot.compute.greeks import bs_price
+
+    violations, slack = 0, 0.0
+    for k, right, t, iv, d in _band_contracts():
+        mid = bs_price(365.0, k, t, iv, right)
+        for mv in (-3.0, -6.0, -8.0, -12.0, 3.0, 6.0, 8.0, 12.0):
+            if d * mv >= 0.0:
+                continue                 # only the adverse direction is bounded
+            exact = bs_price(365.0 + mv, k, t, iv, right)
+            bound = max(mid + d * mv, 0.0)
+            violations += bound > exact + 1e-9
+            slack = max(slack, (exact - bound) * 100.0)
+    assert violations == 0, f"{violations} bounds sat above the true value"
+    assert slack > 0.0, "a bound that is never loose is not a bound"
+
+
+def test_the_bound_waits_for_every_other_guard_to_be_green():
+    """It is the move ceiling alone that the bound replaces, and nothing else.
+
+    A book from before the bell, a book past the decay ceiling, an
+    uncorroborated spot, the opening warmup and the closed session each refuse
+    for a reason the first-order line cannot answer -- the weekend gap that
+    cost $132 a contract was a move past the ceiling **and** a 2.73-day book,
+    and bounding it would have put the $132 straight back.
+    """
+    q = _q(delta=0.45)
+    far = dict(book_spot=370.00, live_spot=362.00, book_age_s=900.0)
+    assert _shift([q], **far)["TSLA260918C00380000"].bound
+
+    for label, kw in (
+            ("uncorroborated spot", {"spot_disagreement": None}),
+            ("disagreeing spots", {"spot_disagreement": 1.00}),
+            ("book past the hour", {"book_age_s": 7200.0}),
+            ("opening warmup", {"now": OPENING}),
+            ("after the close",
+             {"now": dt.datetime(2026, 9, 9, 17, 0, tzinfo=ET)}),
+            ("no live spot age", {"live_spot_age_s": float("nan")}),
+    ):
+        m = _shift([q], **{**far, **kw})["TSLA260918C00380000"]
+        assert m.basis == "recorded" and not m.bound, label
+
+
+def test_a_weekend_gap_is_still_refused_rather_than_bounded():
+    """The $132 regression, re-asserted now that the ceiling has a second path.
+
+    Friday's book against Monday's opening spot is a $5.30 move **and** a
+    2.73-day book. Two guards refuse it, and the bound requires that the move
+    ceiling be the only one.
+    """
+    q = _weekend_quote()
+    m = _shift([q], book_spot=WEEKEND_SPOT,
+               live_spot=WEEKEND_SPOT + WEEKEND_MOVE,
+               book_age_s=WEEKEND_BOOK_AGE_S, now=WEEKEND_NOW,
+               live_spot_age_s=5.0)["TSLA260918C00365000"]
+    assert m.basis == "recorded" and not m.bound
+    assert m.effective_age_s == pytest.approx(WEEKEND_BOOK_AGE_S)
