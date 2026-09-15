@@ -266,11 +266,27 @@ def test_the_prices_the_probe_sends_are_not_on_a_tick():
     stop, offer = probe.protective_prices(1.42, None, None)
     assert stop == round_to_tick(stop, "down")
     assert offer == round_to_tick(offer, "down")
-    # Both round *down*: a protective sell that rounds up is a stop that
-    # triggers later and an offer that rests unfilled.
     assert offer <= stop < 1.42
-    assert stop == round_to_tick(1.42 * 0.5, "down")
-    assert offer == round_to_tick(stop - tick_size(stop), "down")
+
+    # AND THE DIRECTION, on a price that is OFF the grid.
+    #
+    # The assertions above were written against an entry of 1.42, whose half is
+    # 0.71 -- already on the $0.01 grid, where rounding up and rounding down are
+    # the same number. Flipping BOTH round_to_tick calls in protective_prices to
+    # "up" left every test in this module green, which means the docstring's
+    # central claim ("both round down, which is the direction that fills") was
+    # unguarded.
+    #
+    # 1.43 halves to 0.715, which is not on the grid: down gives 0.71 and up
+    # gives 0.72. A protective sell that rounds UP is a stop that triggers later
+    # than the rule says and an offer that rests above the bid unfilled -- the
+    # same tick-rounding failure CLAUDE.md section 4 already records for buy
+    # limits, on the side where it costs a position rather than a fill.
+    off_grid, off_offer = probe.protective_prices(1.43, None, None)
+    assert off_grid == 0.71, (
+        f"a 1.43 entry gives a 0.715 stop; rounding down is 0.71 and this "
+        f"returned {off_grid} -- the stop rounds toward the trigger, not away")
+    assert off_offer == round_to_tick(0.71 - tick_size(0.71), "down")
 
 
 def test_the_protective_limit_was_offered_above_its_own_stop():

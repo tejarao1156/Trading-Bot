@@ -312,7 +312,14 @@ def run_probe(api: Any, account_id: str, body: Mapping[str, Any],
     except Exception as exc:
         return ProbeResult(probe, sent, REFUSED, None, f"{type(exc).__name__}: {exc}")
     raw = getattr(resp, "status_code", None)
-    status = int(raw) if raw is not None else None
+    try:
+        # int() OUTSIDE a try was a live trigger for the escape this function
+        # exists to prevent: a venue that answers "200 OK" rather than 200
+        # raises ValueError here, AFTER the preview has already been sent, and
+        # the whole experiment unwinds without ever reading the book again.
+        status = int(raw) if raw is not None else None
+    except (TypeError, ValueError):
+        status = None
     try:
         parsed = resp.json()
     except Exception as exc:
@@ -395,19 +402,31 @@ def run_experiment(broker: WebullBroker, account_id: str,
     print(f"  {len(before)} open order(s)")
 
     api = broker._api()
-    results = []
-    for probe in probes:
-        body = probe_body(bases, probe)
-        print(f"\n{probe.name}: {probe.question}")
-        print(json.dumps(body, indent=2))
-        result = run_probe(api, account_id, body, probe)
-        print(f"  -> {result.outcome} "
-              f"{'HTTP ' + str(result.status_code) if result.status_code else ''} "
-              f"{result.detail}")
-        results.append(result)
-
-    print("\nreading the venue's open orders again ...")
-    after = open_order_fingerprint(broker, account_id)
+    results: list[ProbeResult] = []
+    try:
+        for probe in probes:
+            body = probe_body(bases, probe)
+            print(f"\n{probe.name}: {probe.question}")
+            print(json.dumps(body, indent=2))
+            result = run_probe(api, account_id, body, probe)
+            print(f"  -> {result.outcome} "
+                  f"{'HTTP ' + str(result.status_code) if result.status_code else ''} "
+                  f"{result.detail}")
+            results.append(result)
+    finally:
+        # ALWAYS, and this is the whole point of the block.
+        #
+        # Previews have already been sent by the time anything in that loop can
+        # raise. Without the finally the second book read never happens,
+        # compare_book never runs, and the operator gets a bare traceback
+        # instead of this script's own verdict -- on the one question that
+        # outranks every other here, which is whether the account changed.
+        #
+        # "Unknown" is never "unchanged": a run that cannot read the book at
+        # one end says so and exits non-zero, rather than reporting a clean
+        # comparison it did not make.
+        print("\nreading the venue's open orders again ...")
+        after = open_order_fingerprint(broker, account_id)
     return Experiment(tuple(results), before, after, compare_book(before, after))
 
 
