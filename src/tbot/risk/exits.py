@@ -292,6 +292,31 @@ class ExitRules:
     carries into the bell is different in kind, not just in degree.
     """
 
+    cycle_seconds: float = field(
+        default_factory=lambda: float(load_config()["cycle_seconds"])
+    )
+    """How long one decision cycle is, for the entry side of the flatten window.
+
+    Read from configuration for the same reason ``expiry_close_before_end_min``
+    is: the cadence is the operator's and a second copy of it here would drift
+    away from the loop's own.
+
+    It exists because ``too_late_to_open`` measures its window in **minutes**
+    while the loop advances in **cycles**, and nothing subtracted one. At
+    15:39:30 ET there are 20.5 minutes to the bell, which is outside a 20.0
+    minute window, so the entry was allowed -- and the very next tick sixty
+    seconds later is inside it and returns SESSION_END. Verified by execution
+    against the real functions: the position lives 60 seconds and pays a full
+    round trip, measured at $10.00 on the one real fill this bot has inside the
+    $250 cap -- 8.2% of a $122 position and 2% of the float, spent on a hold
+    whose outcome was decided by the clock.
+
+    It widens **only** the entry gate. ``close_before_end_min`` still says when
+    a position is flattened, so the exit side is untouched: this loosens
+    nothing and refuses a little more, which is the direction a churn guard is
+    allowed to move in.
+    """
+
     min_dte_to_hold: int = 1
     """Days to expiry a contract must still have to be carried past the cutoff.
 
@@ -639,6 +664,29 @@ def too_late_to_open(now: dt.datetime, rules: ExitRules | None = None) -> bool:
     and is arithmetic rather than judgement: inside this window the position
     cannot survive to the next cycle.
 
+    **The window is one cycle wider than the flatten itself**, and it has to
+    be. The claim above is arithmetic, and the arithmetic was right inside the
+    window and wrong immediately outside it: the flatten is measured in minutes
+    and the loop advances in cycles, so at 15:39:30 -- 20.5 minutes out,
+    outside a 20.0 minute window -- the entry was allowed and the next tick
+    sixty seconds later returned SESSION_END. Verified by execution against
+    these functions. The position lived one cycle and paid a full round trip,
+    $10.00 measured on the one real fill inside the $250 cap, 8.2% of a $122
+    position.
+
+    The record consequence is the sharper one and is worth stating here, since
+    this is the only guard against it: ``LearningLoop.settle`` stamps the
+    precedent book with ``horizon_minutes=max(1, round(holding_s / 60.0))``, so
+    such a round trip enters the book whose purpose is "counting how often a
+    class of news preceded a move" as a **1-minute** observation of its news
+    class, sitting beside genuine 60-minute ones, and counts towards the 30
+    observations ``MIN_SAMPLE`` is waiting for. The move it observed is one
+    cycle of noise.
+
+    ``cycle_seconds`` comes from configuration rather than being assumed to be
+    60: the function already knows the exit will run on the *next* tick, so the
+    cycle length is part of its arithmetic and not an outside concern.
+
     Outside a session there is nothing to be late for; R13 refuses those orders
     on its own and this returns ``False`` rather than duplicating it.
     """
@@ -646,4 +694,4 @@ def too_late_to_open(now: dt.datetime, rules: ExitRules | None = None) -> bool:
     to_close = _hours_until_close(now)
     if to_close is None:
         return False
-    return 0.0 <= to_close * 60.0 <= r.close_before_end_min
+    return 0.0 <= to_close * 60.0 <= r.close_before_end_min + r.cycle_seconds / 60.0
