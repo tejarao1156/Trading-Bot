@@ -20,6 +20,45 @@ reason it exists. Lose $100 on Monday and $100 on Tuesday and the float is down
 switch reset overnight and said nothing either. Two days is not a sample, it is
 a shape, and the shape is the evidence.
 
+What a losing day costs at this float, measured
+-----------------------------------------------
+That last sentence was written without anyone comparing the threshold to the
+loss **one trade** is sized to take, and at a $500 float the two overlap.
+``consecutive_loss_day_fraction`` was justified against friction alone --
+config.py says "it is well above ordinary friction -- a full day of round trips
+runs $15-46, under 10% of $500" and ``config_table.BOUNDS`` floors the key at
+0.02 for the same reason -- and nothing compared it to the stop. It should
+have: ``max_position_fraction`` 0.50 against a $250 ``max_cost_per_contract``
+puts $250 in one contract, ``ExitRules.stop_fraction`` is 0.50, so a stopped
+trade at the desk's cap loses $125 = **25.0%** of the float, and on the Opening
+Drive's half-size budget $62.50 = **12.5%**. Both are above the 10% that makes
+a day qualify. The live ledger agrees: the one round trip on it,
+TSLA260916C00385000 bought at 1.22 on 2026-09-14 and stopped at 0.57, realised
+-$65.00 plus $0.08 of fees -- $65.08, **13.0%** of the float.
+
+So at this size "two consecutive days each losing a tenth of the float" is, in
+practice, "two stopped trades in a row", and an operator should read it that
+way. That is recorded here rather than repaired, because **every repair is
+worse**:
+
+* Above 12.5% the Opening Drive -- the only path that has ever traded live --
+  can no longer produce a qualifying day at all, whatever it loses.
+* Above 25% two qualifying days are more than half the float, and
+  ``drawdown_halt_fraction`` has already latched at 50%. The suggested 0.30
+  makes two days 60%, which cannot be reached without the cumulative halt
+  firing first. That is exactly the "unreachable code wearing the name of a
+  safety rule" this module was built to avoid, and it would be invisible: the
+  key would still be in config, still on the dashboard, still in this
+  docstring, and it would never once fire.
+
+The threshold is therefore pinned from below rather than raised, by
+``test_the_losing_day_threshold_is_never_raised_above_one_ordinary_stop``,
+which fails the build if the stop, the sizing or the fraction moves the pair
+apart. The cost of leaving it is opportunity: a coin-flip pair of sessions
+arms an approval halt at roughly 1 in 4, and clearing it is a documented
+one-line operator act. The cost of the alternative is a control that never
+fires, and that is the one this desk cannot pay.
+
 Every figure is a **ratio in configuration**, never the example's dollars.
 ``consecutive_loss_day_fraction`` and ``consecutive_loss_days`` are the whole
 specification. Hard-coding $50 would break the moment the float moved, silently
@@ -363,6 +402,12 @@ class ConsecutiveLossHalt(DrawdownHalt):
             return False
         current = self.record()
         if current.halted:
+            # A halt standing only in this process's memory -- because the data
+            # directory was unwritable when it armed -- is retried here. Both
+            # latches write to the same directory with the same inherited
+            # `_write`, so whatever takes one takes the other, and a full
+            # volume removed both approval controls in the same instant.
+            self._persist_pending()
             return False
         latest = streak.day_keys[-1]
         if latest in current.acknowledged_days:
@@ -395,16 +440,13 @@ class ConsecutiveLossHalt(DrawdownHalt):
         # this control is *for* and false the moment both conditions held at
         # once, and a halt message that states something false about the state
         # of the desk is worse than one that says less.
-        written = self._write({
+        return self._latch({
             "halted": True,
             "armed_at": now.astimezone(dt.UTC).isoformat(),
             "reason": reason,
             "state": streak.as_json(),
             "acknowledged_days": list(current.acknowledged_days),
-        })
-        if written:
-            log.error("%s", reason)
-        return written
+        }, reason)
 
     def clear(self, *, by: str = "operator",
               now: dt.datetime | None = None) -> bool:
@@ -448,6 +490,11 @@ class ConsecutiveLossHalt(DrawdownHalt):
             "acknowledged_days": list(days),
         })
         if ok:
+            # The episode is over for this process too; see
+            # `DrawdownHalt.clear`. A memory latch left standing would survive
+            # the operator's own act and shut the desk until a restart.
+            self._armed = None
+            self._armed_payload = None
             log.warning("consecutive losing days halt cleared by %s at %s; the "
                         "desk may open positions again, and it arms again on "
                         "the next losing day after %s",
