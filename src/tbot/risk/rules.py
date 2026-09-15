@@ -16,7 +16,7 @@ import datetime as dt
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from tbot.data.events import TSLA_SCHEDULE, is_in_event_window
+from tbot.data.events import earnings_coverage, is_in_event_window
 from tbot.market_calendar import ET, can_submit_order, session_for
 from tbot.risk.order import AccountState, OrderIntent, OrderType, Side
 
@@ -574,6 +574,23 @@ def r17_no_premium_across_earnings(intent: OrderIntent, ctx: RuleContext) -> Ver
     is the direct form: it uses the published calendar, so it holds even when
     the kink has not appeared yet, and it covers any contract whose life spans
     the announcement rather than only the front expiry.
+
+    **The calendar is this rule's single point of failure, so it is checked.**
+    The evidence above is worth nothing without a date, and the date comes from
+    a hand-written list in ``tbot.data.events`` that nothing fetches and nothing
+    verifies. Until 2026-09-15 there was no guard on it at all: past the last
+    entry, ``is_in_event_window`` returned ``None`` for every date and the
+    spanning check found no event ahead of it, so R17 returned ``ok`` for every
+    intent from that moment on. Nothing raised -- a cycle never raises -- and a
+    rule that has stopped working reads exactly like a rule with nothing to
+    object to. Tesla's Q1 2027 announcement was uncovered, at -11% and t = 19.55
+    on a $250 position against a $500 float.
+
+    So when the calendar cannot answer, this rule refuses. Refusing is the
+    conservative direction and it is the one that gets noticed: the rejection
+    carries the reason, the operator sees it in the refusal log, and refreshing
+    one datetime clears it. The alternative is a gate that has quietly turned
+    itself off.
     """
     # Two strengths of evidence, so two strengths of rule.
     #
@@ -587,6 +604,18 @@ def r17_no_premium_across_earnings(intent: OrderIntent, ctx: RuleContext) -> Ver
                    f"scheduled announcement measured -11% at t=19.55"
         )
 
+    # Asked of `tbot.data.events` every time rather than bound at import, so a
+    # refreshed calendar reaches the gate that reads it.
+    coverage = earnings_coverage(ctx.now)
+    if coverage.event is None:
+        # The calendar cannot say where the next announcement is, so this rule
+        # cannot say that a contract does not span one. There is no safe
+        # default: a silent pass here is the -11% trade, and it is invisible.
+        return Verdict.fail(
+            "R17", f"the earnings calendar cannot answer -- {coverage.gap}. No new "
+                   f"premium until it is refreshed against Tesla's announcement"
+        )
+
     # Refusing every contract whose *life* spans the event is a much larger
     # restriction, and it is applied only to **earnings**, where the evidence
     # actually is. de Silva, Smith and So measured earnings announcements --
@@ -598,15 +627,22 @@ def r17_no_premium_across_earnings(intent: OrderIntent, ctx: RuleContext) -> Ver
     # expiry window from 45 days to about three weeks, and rejected 11 of 13
     # otherwise-actionable candidates in a live simulated session. That is a
     # large amount of the strategy given up for an analogy.
-    for ev in TSLA_SCHEDULE:
-        if ev.kind != "earnings" or ev.when <= ctx.now:
-            continue
-        if any(leg.quote.expiry >= ev.when.date() for leg in intent.legs):
-            return Verdict.fail(
-                "R17", f"this contract lives through {ev.name} on "
-                       f"{ev.when.date()}; premium held across an announcement"
-            )
-        break        # only the next one can be spanned by a 45-day contract
+    #
+    # Only the next announcement can be spanned by a 45-day contract, so only
+    # the next one is tested. The date is read in Eastern because the expiry it
+    # is compared against is an Eastern calendar date. Taking `.date()` off the
+    # raw stamp only worked while the stamp happened to be before 00:00 UTC: an
+    # announcement at or after 19:00 ET -- 20:00 under EDT -- carries the *next*
+    # UTC date, so `.date()` would name the day after the announcement and let a
+    # contract expiring on the announcement day itself through.
+    ev = coverage.event
+    announced_on = ev.when.astimezone(ET).date()
+    if any(leg.quote.expiry >= announced_on for leg in intent.legs):
+        unconfirmed = "" if ev.confirmed else " (that date is unconfirmed)"
+        return Verdict.fail(
+            "R17", f"this contract lives through {ev.name} on {announced_on}; "
+                   f"premium held across an announcement{unconfirmed}"
+        )
     return Verdict.ok("R17")
 
 

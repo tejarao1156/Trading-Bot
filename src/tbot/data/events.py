@@ -28,14 +28,17 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 from tbot.data.news import EventClass, NewsCluster
+from tbot.market_calendar import ET
 
 __all__ = [
     "SCHEDULED_CLASSES",
     "TSLA_SCHEDULE",
     "UNSCHEDULED_CLASSES",
+    "EarningsCoverage",
     "ScheduledEvent",
     "Timing",
     "classify_timing",
+    "earnings_coverage",
     "is_in_event_window",
     "next_scheduled",
     "upcoming_events",
@@ -50,19 +53,55 @@ class Timing(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class ScheduledEvent:
-    """A known future event, with the window around it that is dangerous."""
+    """A known future event, with the window around it that is dangerous.
+
+    ``source`` is required, and it is required because of what this list is:
+    four literal datetimes that gate money, with no feed behind them and no
+    exchange calendar to fall back on. A reader has to be able to tell a date
+    read off the company's own announcement from a date somebody extrapolated
+    from last quarter, and until ``source`` existed it could not. Provenance
+    travels with the result.
+
+    ``confirmed`` is the machine-readable half of that and defaults to
+    ``False``: an entry added without thought is a guess, because unknown is
+    not zero. It is what :func:`earnings_coverage` uses to decide whether a date
+    in the past can be believed to have happened.
+    """
 
     name: str
-    when: dt.datetime
+    when: dt.datetime              # Eastern wall time. The market's clock, never UTC
     kind: str                      # earnings | deliveries | product | macro
+    source: str                    # where this datetime was read from, in words
+    confirmed: bool = False        # True only when the company has announced it
     blackout_days_before: int = 2
     note: str = ""
+
+    def __post_init__(self) -> None:
+        # A naive datetime is an error, not a default-to-UTC. Guessing a zone is
+        # how an announcement ends up an hour from where it really is: the
+        # January entry below was stamped `20:05 UTC` to mean "after the close"
+        # and sat at 15:05 EST, 55 minutes before it.
+        if self.when.tzinfo is None:
+            raise ValueError(
+                f"{self.name}: a scheduled event needs a timezone-aware datetime; "
+                f"got a naive {self.when.isoformat()}")
 
     def window(self) -> tuple[dt.datetime, dt.datetime]:
         """The period in which new positions are blocked.
 
         Opens before the event because the volatility premium builds in advance,
         and closes after it because the collapse happens at the next open.
+
+        It closes one day after and no later, deliberately. de Silva, Smith and
+        So's third component -- a further -9% at t = 8.26 over the following
+        fortnight -- is measured on retail *closing sluggishly*, that is, on
+        holding a position bought before the announcement for a fortnight after
+        it. It is not a result about opening fresh premium into a chain whose
+        event premium has already collapsed, and extending the blackout by two
+        weeks on the strength of it would give up roughly a fifth of the trading
+        year for an analogy. The repository has already paid for exactly that
+        mistake once, in R17's spanning half against deliveries: 11 of 13
+        otherwise-actionable candidates rejected in a live simulated session.
         """
         return (
             self.when - dt.timedelta(days=self.blackout_days_before),
@@ -72,6 +111,25 @@ class ScheduledEvent:
     def contains(self, ts: dt.datetime) -> bool:
         start, end = self.window()
         return start <= ts <= end
+
+
+@dataclass(frozen=True, slots=True)
+class EarningsCoverage:
+    """What the calendar can still say about the next earnings announcement.
+
+    Either an event, or ``None`` plus a sentence saying why there is none. The
+    sentence is the point: the alternative -- returning ``None`` alone -- is
+    what the old code effectively did, and a rule that cannot tell "no
+    announcement is near" from "I have no idea" will always choose the answer
+    that lets the trade through.
+    """
+
+    event: ScheduledEvent | None
+    gap: str = ""                  # why there is no event, when ``event`` is None
+
+    @property
+    def covered(self) -> bool:
+        return self.event is not None
 
 
 # Classes whose timing is knowable in advance. A delivery release is scheduled
@@ -124,15 +182,61 @@ _FORWARD_LOOKING = re.compile(
 
 # Tesla's recurring calendar. Deliveries land in the first days of a quarter and
 # earnings a few weeks later, historically after the close.
+#
+# **Not one of these dates has ever been read off a Tesla announcement**, and
+# the list has no feed behind it. That is the state of this calendar, recorded
+# here rather than implied, because it is the input to R17 -- the
+# best-evidenced rule in the codebase -- and CLAUDE.md's holiday rule applies to
+# it in spirit: a hard-coded list silently rots. There is no exchange calendar
+# for a company's announcement date, so what replaces the feed is
+# :func:`earnings_coverage`, which refuses to answer once the list stops
+# covering the present, and R17, which refuses to trade when it cannot.
+#
+# Checked 2026-09-15 against primary and near-primary sources:
+#
+#   * Tesla's own results dates, from its IR webcast pages: Q3 2024
+#     2024-10-23, Q3 2025 2025-10-22, Q4 2025 2026-01-28, Q1 2026 2026-04-22,
+#     Q2 2026 2026-07-22. Every one a Wednesday, results posted after the close
+#     with the Q&A webcast at 17:30 ET.
+#   * **Tesla had announced no Q3 2026 date.** No 8-K after 2026-09-09 in
+#     EDGAR, and no `ir.tesla.com/webcast-2026-10-*` page exists.
+#   * The aggregators (TipRanks, Investing.com, MarketBeat) carry 2026-10-28.
+#     The cadence above says 2026-10-21. **The two disagree by a week** and the
+#     contradiction is recorded rather than settled, because there is nothing to
+#     settle it with until Tesla says. The entry keeps 2026-10-21 -- changing
+#     one guess for another buys nothing -- and is marked unconfirmed, which is
+#     what makes the disagreement cost the right thing: R17 stops trusting the
+#     calendar the moment that date passes unconfirmed, instead of skipping
+#     ahead to January and waving a November contract through an announcement
+#     two days later.
+#   * `Q4 2026 deliveries` is stamped 2027-01-02, which is a **Saturday**, with
+#     2027-01-01 a market holiday. A release cannot land there. It is left
+#     alone and flagged rather than moved to the Monday, because that would be
+#     inventing a second date to cover the first; it is recorded so the operator
+#     fixes it against Tesla's announcement rather than against a pattern.
+#
+# Times are Eastern wall time, which is the clock the market keeps. They were
+# `dt.UTC` until 2026-09-15 and that was wrong twice a year by construction:
+# `20:05 UTC` is 16:05 EDT in October, which is what "after the close" means,
+# and 15:05 EST in January, which is 55 minutes *before* the close -- so the
+# January entry described itself as after the close and sat inside the session.
+# The deliveries time of day is nominal: the release is pre-open, and the
+# blackout window is measured in days, so the minute changes nothing.
+_CADENCE = ("extrapolated from Tesla's published cadence (Q3 2024 10-23, "
+            "Q3 2025 10-22, Q1 2026 04-22, Q2 2026 07-22); unconfirmed by Tesla "
+            "as of 2026-09-15")
+
 TSLA_SCHEDULE: list[ScheduledEvent] = [
-    ScheduledEvent("Q3 2026 deliveries", dt.datetime(2026, 10, 2, 9, 1, tzinfo=dt.UTC),
-                   "deliveries", note="pre-open release"),
-    ScheduledEvent("Q3 2026 earnings", dt.datetime(2026, 10, 21, 20, 5, tzinfo=dt.UTC),
-                   "earnings", blackout_days_before=3, note="after the close"),
-    ScheduledEvent("Q4 2026 deliveries", dt.datetime(2027, 1, 2, 9, 1, tzinfo=dt.UTC),
-                   "deliveries"),
-    ScheduledEvent("Q4 2026 earnings", dt.datetime(2027, 1, 27, 20, 5, tzinfo=dt.UTC),
-                   "earnings", blackout_days_before=3),
+    ScheduledEvent("Q3 2026 deliveries", dt.datetime(2026, 10, 2, 9, 1, tzinfo=ET),
+                   "deliveries", source=_CADENCE, note="pre-open release"),
+    ScheduledEvent("Q3 2026 earnings", dt.datetime(2026, 10, 21, 16, 5, tzinfo=ET),
+                   "earnings", source=_CADENCE + "; aggregators say 2026-10-28",
+                   blackout_days_before=3, note="after the close"),
+    ScheduledEvent("Q4 2026 deliveries", dt.datetime(2027, 1, 2, 9, 1, tzinfo=ET),
+                   "deliveries", source=_CADENCE + "; 2027-01-02 is a Saturday"),
+    ScheduledEvent("Q4 2026 earnings", dt.datetime(2027, 1, 27, 16, 5, tzinfo=ET),
+                   "earnings", source=_CADENCE, blackout_days_before=3,
+                   note="after the close"),
 ]
 
 
@@ -178,6 +282,57 @@ def next_scheduled(now: dt.datetime,
                    schedule: list[ScheduledEvent] | None = None) -> ScheduledEvent | None:
     upcoming = upcoming_events(now, days=365, schedule=schedule)
     return upcoming[0] if upcoming else None
+
+
+def earnings_coverage(now: dt.datetime,
+                      schedule: list[ScheduledEvent] | None = None) -> EarningsCoverage:
+    """The next earnings announcement this calendar can still be trusted about.
+
+    Three outcomes, and the two that are not an event are the whole reason this
+    function exists:
+
+    * **An event ahead of ``now``.** The calendar covers the present and R17 can
+      do its job.
+    * **The list has run out.** It ended at a date in the past and nobody
+      refreshed it. This is not "no earnings are coming" -- Tesla reports every
+      quarter, forever -- it is the calendar having stopped working.
+    * **An unconfirmed date has passed.** Worse than running out, and much
+      easier to miss. A date nobody read off an announcement is a guess; once
+      the guess is behind us we cannot tell whether the real announcement has
+      happened or is still a week ahead. Stepping over it to the *next* entry
+      would be treating a guess as an observation, which is how a November
+      contract gets held through an announcement that never moved.
+
+    A confirmed date in the past is different, and is stepped over: it was read
+    off the company's own announcement, so it can be believed to have happened.
+
+    Returns a sentinel that instructs the caller not to estimate, never a
+    cheerful ``None`` that reads the same as "nothing is near".
+    """
+    schedule = TSLA_SCHEDULE if schedule is None else schedule
+    earnings = sorted((e for e in schedule if e.kind == "earnings"),
+                      key=lambda e: e.when)
+    if not earnings:
+        return EarningsCoverage(
+            None, "the calendar holds no earnings announcement at all")
+
+    for event in earnings:
+        if event.when > now:
+            return EarningsCoverage(event)
+        if not event.confirmed:
+            # The full provenance stays on the event rather than in this
+            # sentence: the sentence ends up in a rejection the operator reads
+            # in a panel, and a paragraph there is not read at all.
+            return EarningsCoverage(None, (
+                f"{event.name} was pencilled in for "
+                f"{event.when.astimezone(ET):%Y-%m-%d} and never confirmed; that "
+                f"date has passed, so whether the announcement is still ahead is "
+                f"unknown"))
+
+    last = earnings[-1]
+    return EarningsCoverage(None, (
+        f"the calendar ends at {last.name} on "
+        f"{last.when.astimezone(ET):%Y-%m-%d} and has not been refreshed since"))
 
 
 def is_in_event_window(now: dt.datetime,
