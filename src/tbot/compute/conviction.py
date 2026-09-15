@@ -75,6 +75,7 @@ __all__ = [
     "chart_path",
     "combine_paths",
     "effective_chart_cap",
+    "held_under_chart_cap",
     "news_path",
     "reading_path",
 ]
@@ -91,6 +92,11 @@ comes from: :func:`tbot.compute.marketview.structural_reading` requires
 ``Regime.direction`` and returns ``None`` without it. Treating it as an
 independent witness let one chart read corroborate itself -- see
 :func:`combine_paths`.
+
+This table is also what the chart ceiling is applied through. It has to be:
+holding the function named :func:`chart_path` while a second reading of the
+same bars entered under the name ``structure`` capped nothing at all. See
+:func:`held_under_chart_cap`.
 """
 
 CHART_CAP_RATIO = 0.80
@@ -306,6 +312,51 @@ def chart_path(regime, *, cap: float = 1.0) -> EvidencePath:
     return EvidencePath("chart", min(strength, cap), direction, detail)
 
 
+def held_under_chart_cap(paths, cap: float) -> list[EvidencePath]:
+    """Every path that *reads the chart* held under ``cap``, whatever its name.
+
+    The cap used to be applied to the function called :func:`chart_path` and to
+    nothing else, and that is not where the risk lives. ``structural_reading``
+    takes its direction from ``Regime.direction`` -- it returns ``None`` without
+    one, and :data:`INSTRUMENT_READ_BY` says so -- but it enters
+    ``score_contract`` under its own name at up to 0.80 while ``chart_path``
+    entered beside it capped at 0.35. :func:`_one_per_instrument` then correctly
+    recognised the two as one instrument and kept the **stronger**, which was
+    the uncapped one, and :func:`combine_paths` returns a lone path's score
+    unchanged. The cap was computed, passed down, and discarded by a ``max()``.
+
+    Measured against the shipped live pairing -- act_threshold 0.44, chart_cap
+    0.35, ``dry_run`` False, data accuracy 0.841 -- on one chart at RSI 72 with
+    a front expiry priced 9 volatility points under realised:
+
+        via ``chart_only_reading``   conviction 0.35, confidence 0.2796, hold
+        via ``structural_reading``   conviction 0.80, confidence 0.6392, BUY
+
+    The identical chart read was worth 2.3x more by being relabelled, and the
+    only extra condition on the second route is a volatility comparison with no
+    directional content at all. 0.6392 is 45% above the bar and above the 0.621
+    ceiling ``/api/blockers`` reports for a *perfect* news story, on a signal
+    the repository measured at 1 of 42 indicator rules surviving over 4,626
+    bars -- which is what chance predicts.
+
+    The cap holds the score and never the view: a path capped to zero stops
+    being directional, which is the refusing side, and a capped path that still
+    has a direction still counts as a chart read so ``Regime.factor`` is not
+    charged on top of it.
+    """
+    if cap >= 1.0:
+        return list(paths)
+    out: list[EvidencePath] = []
+    for p in paths:
+        if p.reads != "chart" or p.score <= cap:
+            out.append(p)
+            continue
+        out.append(EvidencePath(
+            p.name, max(0.0, cap), p.direction,
+            f"{p.why}; held at the {cap:.0%} chart cap"))
+    return out
+
+
 def _one_per_instrument(paths) -> list[EvidencePath]:
     """The strongest path per instrument, in the order the instruments arrived.
 
@@ -325,7 +376,8 @@ def _one_per_instrument(paths) -> list[EvidencePath]:
     return list(best.values())
 
 
-def combine_paths(paths: list[EvidencePath]) -> Conviction:
+def combine_paths(paths: list[EvidencePath], *,
+                  chart_cap: float = 1.0) -> Conviction:
     """The strongest directional evidence, with disagreement priced in.
 
     Agreement between paths is treated as genuine corroboration -- news and price
@@ -341,7 +393,15 @@ def combine_paths(paths: list[EvidencePath]) -> Conviction:
     means independent observations, and paths that share an instrument are not
     independent however differently they are named -- so only the strongest of
     each instrument scores, while every path stays in the audit trail.
+
+    ``chart_cap`` is applied here rather than inside :func:`chart_path`, and
+    for the same reason: the ceiling belongs to the *instrument*, so a path
+    that reads the chart under another name is held by it too. See
+    :func:`held_under_chart_cap` for what the other arrangement cost. 1.0 is a
+    no-op, which is what :func:`effective_chart_cap` returns whenever no money
+    can move.
     """
+    paths = held_under_chart_cap(paths, chart_cap)
     live = _one_per_instrument(p for p in paths if p.is_directional)
     if not live:
         why = "; ".join(p.why for p in paths) or "no evidence"

@@ -341,10 +341,13 @@ def score_contract(
 ) -> ContractSignal:
     """Score one contract against every evidence path that has a view.
 
-    ``chart_cap`` bounds what the chart path may contribute. It is 1.0 in
-    learning mode, where the point is to find out whether the chart works, and
-    ``CHART_CAP_WHEN_LIVE`` once money is real, where the measured evidence says
-    it may act as a tiebreaker and must not open a position alone.
+    ``chart_cap`` bounds what **any chart read** may contribute, whatever the
+    path carrying it is called -- see
+    :func:`~tbot.compute.conviction.held_under_chart_cap`. It is 1.0 with no
+    money at risk, where the point is to find out whether the chart works, and
+    :func:`~tbot.compute.conviction.effective_chart_cap` of the acting
+    threshold once money is real, where the measured evidence says the chart
+    may act as a tiebreaker and must not open a position alone.
 
     ``gamma`` is the book's dealer-positioning read. It is a *quality* term on
     the trade -- whether buying premium makes sense in this book -- and never a
@@ -375,7 +378,16 @@ def score_contract(
                           name=getattr(reading, "carried_by", "news") or "news")]
     if regime is not None:
         paths.append(chart_path(regime, cap=chart_cap))
-    conviction = _capped(combine_paths(paths),
+    # `chart_cap` goes to `combine_paths` as well as to `chart_path`, and the
+    # second one is the one that binds. Capping the function called
+    # `chart_path` capped nothing: `structural_reading` reads the same bars,
+    # enters here under the name "structure" at up to 0.80, and
+    # `_one_per_instrument` keeps the STRONGER of the two readings of one
+    # instrument -- so the capped path was discarded and the uncapped one
+    # survived. Measured at the shipped live pairing (0.44 bar, 0.35 cap, data
+    # 0.841, RSI 72, cheap front): 0.2796 and a hold through the chart path,
+    # 0.6392 and a BUY through the structural one, from the same chart.
+    conviction = _capped(combine_paths(paths, chart_cap=chart_cap),
                          getattr(reading, "ceiling", 1.0))
     direction = conviction.direction
     reasons.append(conviction.why)
