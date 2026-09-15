@@ -24,6 +24,8 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import math
+import statistics
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -46,6 +48,7 @@ from tbot.risk.exits import (
     sellable_mark,
     should_exit,
     too_late_to_open,
+    trading_hours_between,
 )
 from tbot.risk.losing_streak import (
     CLEAR_COMMAND as STREAK_CLEAR_COMMAND,
@@ -61,6 +64,25 @@ from tbot.risk.rules import RiskDecision, RuleContext, Verdict, evaluate
 log = logging.getLogger(__name__)
 
 __all__ = ["EXIT_BUDGET_FLOOR_S", "VENUE_FILL_KEY_PREFIX", "CycleResult", "Engine"]
+
+STRANDED_AFTER_CYCLES = 5
+"""Consecutive open-session cycles of a bid-less quote before a position is
+declared stranded rather than unpriceable.
+
+The two are different facts with opposite remedies, and the ladder was told
+only the first. "The feed did not price something" is a transient that should
+freeze the desk. "Nobody is bidding for this contract" is a property of the
+contract, it is permanent, and freezing on it shut the whole desk for the life
+of the process -- no mark can ever be restored to a contract nobody bids on.
+
+Five cycles rather than one because lifting the freeze is the loosening
+direction. On the 60-second cadence that is five minutes, and the chain
+refreshes every 120s, so the condition has to survive at least two independent
+fetches of the book before it is believed. Counted only while the market is
+open: after the bell a far out-of-the-money book routinely shows no bids at
+all, and an overnight count would declare every held contract stranded by
+morning.
+"""
 
 EXIT_BUDGET_FLOOR_S = 4.0
 """The least time a closing order is ever given, whatever the cycle has left.
@@ -369,6 +391,15 @@ class Engine:
     """Entries this process filled, per market date. See :meth:`trades_today`."""
     _unmeasured_days: set[dt.date] = field(default_factory=set)
     """Days whose spend belongs to a process that is gone. See :meth:`_observe_day`."""
+    _no_bid_cycles: dict[str, int] = field(default_factory=dict)
+    """Consecutive open-session cycles a held contract has had no bid.
+
+    The counter behind :meth:`_mark_the_unsellable`, and it is a counter rather
+    than a flag because lifting the freeze is the loosening direction: one
+    cycle of a one-sided print must not be enough to decide a contract is
+    unsellable. Reset the moment the contract is priced again, or the quote
+    stops being a clean no-bid.
+    """
 
     # ------------------------------------------------------------------ tick
     def tick(self, now: dt.datetime) -> CycleResult:
@@ -433,6 +464,13 @@ class Engine:
 
         # 2. Capability level, from live health plus what we can price.
         marks = self._safe_marks(result)
+        # A held contract nobody bids on is priced at nothing before anything
+        # else reads the book. See `_mark_the_unsellable`: carrying it at what
+        # was paid for it is the optimistic reading of absent data, and it is
+        # what let a desk that had lost 24% of its float report 0.0%.
+        marks, stranded = self._mark_the_unsellable(
+            marks, snapshot, market_open=market_open)
+        result.errors.extend(stranded)
         unpriceable = self.portfolio.unpriceable(marks)
         # The kill switch. `kill_switch_daily_loss_fraction` had been declared
         # since the first version and passed to the ladder by nobody, so the
@@ -446,7 +484,7 @@ class Engine:
         # the answer is the same either way -- but recording it on every cycle
         # means the dashboard carries the numbers overnight and through a
         # weekend, which is exactly when an operator has time to act on them.
-        result.drawdown_halt = self._drawdown_gate(marks)
+        result.drawdown_halt = self._drawdown_gate(marks, result)
         if result.drawdown_halt:
             result.errors.append(result.drawdown_halt)
         # The consecutive-losing-days halt, read and armed on the same cycle and
@@ -603,7 +641,62 @@ class Engine:
         # each has its own command, so `result` carries them as two fields and
         # the refusal log files them under two codes -- an operator who cannot
         # tell which halt they have cannot tell which command lifts it.
+        #
+        # **Recomputed here, not read from step 2.** All three loss brakes were
+        # struck from the book as it stood *before* the exit stage, and the
+        # exit stage is the only thing in a cycle that can realise a loss:
+        # `_run_exits` calls `portfolio.apply_order` synchronously. So on the
+        # one cycle where a stop takes the desk across a line, every brake
+        # still read "clear" and the entry loop below ran. Executed against the
+        # real Portfolio, float_state and losing_streak: a $500 float with $134
+        # of older realised loss and one position opened today at $2.28 read
+        # `breached` False and a 0.0% day at step 2; the -69% stop then
+        # realised -$158, which is realised float equity $208.00 against a
+        # $250.00 halt level and a 76.0% day against a 50% kill switch -- and
+        # the gate, reading the two strings computed 140 lines earlier, let a
+        # fresh $104 contract through, 50% of everything left, sixty seconds
+        # before the latch armed.
+        #
+        # CLAUDE.md's "account state is recomputed for every candidate, never
+        # once per tick" was being honoured for cash and friction and violated
+        # for the three controls whose job is to stop trading altogether. The
+        # step-2 reading is kept: it is what the dashboard carries overnight
+        # and through a weekend, and it is the only one a closed market or a
+        # halted ladder ever reaches, because both return before the exits.
+        pre_exit_drawdown = result.drawdown_halt
+        pre_exit_streak = result.consecutive_loss_halt
+        result.drawdown_halt = self._drawdown_gate(marks, result)
+        # Appended only where the halt is *new* on this reading. A halt that
+        # was already standing at step 2 has already been recorded, and the
+        # same refusal twice in one cycle's errors is two rows in the rejection
+        # table for one fact.
+        if result.drawdown_halt and pre_exit_drawdown is None:
+            result.errors.append(result.drawdown_halt)
+        result.consecutive_loss_halt = self._consecutive_loss_gate()
+        if result.consecutive_loss_halt and pre_exit_streak is None:
+            result.errors.append(result.consecutive_loss_halt)
         if result.drawdown_halt or result.consecutive_loss_halt:
+            result.elapsed_s = time.monotonic() - started
+            return result
+
+        # The kill switch, on the same footing and for the same reason. It is
+        # not re-fed to the ladder: `CapabilityLadder.evaluate` counts
+        # consecutive confirmations on the way *up*, so a second call inside
+        # one cycle would advance that counter on evidence from one moment.
+        # The level published for this cycle stays the one struck at step 2 --
+        # and is labelled by this refusal, which names the switch outright.
+        killed_now, kill_now_why = self._kill_switch(local.date(), marks)
+        if killed_now:
+            if not killed:
+                # New on this reading, so say both the measurement and what it
+                # was that moved. A switch that was already engaged at step 2
+                # has already put the ladder at L2_DEFENSIVE and is reported by
+                # the refusal below; repeating it here would file one fact
+                # twice and claim the exits caused it.
+                result.errors.append(kill_now_why)
+                result.errors.append(
+                    "the kill switch engaged on this cycle's own exits; no new "
+                    "position is opened today")
             result.elapsed_s = time.monotonic() - started
             return result
 
@@ -640,6 +733,13 @@ class Engine:
             intents = []
         result.candidates = len(intents)
 
+        # The volatility term structure R10 evaluates on, read once per cycle
+        # off the same snapshot every candidate is priced from, and only where
+        # there is something to judge -- it is a pass over the whole book, and
+        # a cycle with no candidate has no rule to feed. See
+        # :meth:`_term_structure`.
+        term = self._term_structure(snapshot, local.date()) if intents else None
+
         for n, intent in enumerate(intents):
             if time.monotonic() - started > self.deadline_s:
                 # Every intent the deadline stopped us reaching leaves a
@@ -652,19 +752,32 @@ class Engine:
                 # to raise the deadline.
                 self._record_truncation(result, intents[n:], started)
                 break
+            # Nothing the market has just falsified is bought straight back.
+            # Recomputed per candidate like the account state beside it, and
+            # for the same reason: an entry that fills changes the answer.
+            cooling = self._cooling_off(now)
+            held_back = [leg.quote.occ_symbol for leg in intent.legs
+                         if leg.quote.occ_symbol in cooling]
+            if held_back:
+                occ = held_back[0]
+                result.errors.append(
+                    f"no entry in {occ}: its last round trip closed down "
+                    f"${abs(cooling[occ][1]):,.2f} and it was stopped out "
+                    f"{cooling[occ][0]:.2f} trading hours ago, inside the "
+                    f"{self._cooldown_hours():.1f}-hour cooling-off window")
+                continue
             # Recomputed for every candidate, not once per tick. Cash, buying
             # power and the day's friction all move as orders fill, so a single
             # snapshot of account state would let a whole tick's worth of trades
             # through on a budget that only had room for one.
-            account = self._account_state(now, marks)
+            #
             # The engine's clock is authoritative, and it is stamped *before*
             # evaluation. A proposer's own timestamp comes from whenever its
             # data was fetched, which would make the session gate judge the
             # wrong moment and would book the fill on the wrong day near
             # midnight, detaching it from the budget it should count against.
             intent = replace(intent, submitted_at=now)
-            ctx = RuleContext(account=account, config=self.config,
-                              now=now, asof=local.date())
+            ctx = self._rule_context(now, marks, snapshot, term=term)
             decision = evaluate(intent, ctx)
             result.decisions.append(decision)
             if not decision.allowed:
@@ -1179,8 +1292,6 @@ class Engine:
         if self.exit_rules is None:
             return []
         closed: list[str] = []
-        by_symbol = ({q.occ_symbol: q for q in snapshot.quotes}
-                     if snapshot is not None else {})
         # A held contract this cycle's source does not quote is still a held
         # contract, and it is the one most in need of an exit.
         #
@@ -1194,11 +1305,7 @@ class Engine:
         #
         # This is not a blend. The chosen source wins wherever it has a quote;
         # the fallback only fills a gap, and only for contracts the book holds.
-        missing = [p.occ_symbol for p in self.portfolio.open_positions
-                   if p.occ_symbol not in by_symbol]
-        if missing:
-            for occ, quote in self._safe_held_quotes(missing).items():
-                by_symbol.setdefault(occ, quote)
+        by_symbol = self._held_quote_map(snapshot)
         for pos in list(self.portfolio.open_positions):
             # Per position, not per stage.
             #
@@ -1266,7 +1373,7 @@ class Engine:
                     self.portfolio.apply_order(order)
                     self._record(order)
                     self._log_exit(closed, pos, decision,
-                                   "closed" if order.fills else "did not fill; cancelled",
+                                   self._exit_outcome(order),
                                    venue=order.venue)
                 except Exception as exc:
                     # The venue the submission was *attempted* at, which is the
@@ -1282,6 +1389,27 @@ class Engine:
                 self._log_exit(closed, pos, None,
                                f"exit check raised: {type(exc).__name__}: {exc}")
         return closed
+
+    @staticmethod
+    def _exit_outcome(order: PlacedOrder) -> str:
+        """What became of one exit, in the venue's own words where it has any.
+
+        This was ``"closed" if order.fills else "did not fill; cancelled"``,
+        and the second half was a false description of the case that matters
+        most. A sell of a contract with no bid comes back REJECTED with
+        ``reject_reason`` "... has no two-sided quote" -- the venue refusing an
+        order it cannot price -- and it was recorded with a phrase that reads
+        like an ordinary resting limit, on a position that can never be sold,
+        every cycle, while the reject reason was never surfaced anywhere.
+
+        A rejection and a cancelled remainder are different facts with
+        different remedies, so they are different sentences.
+        """
+        if order.fills:
+            return "closed"
+        if order.reject_reason:
+            return f"REFUSED by the venue: {order.reject_reason}"
+        return "did not fill; cancelled"
 
     def _cancel_remainder(self, order: PlacedOrder,
                           result: CycleResult | None = None) -> PlacedOrder:
@@ -1401,7 +1529,7 @@ class Engine:
             return False, ""
         return False, ""
 
-    def _drawdown_gate(self, marks) -> str | None:
+    def _drawdown_gate(self, marks, result: CycleResult | None = None) -> str | None:
         """Latch the cumulative halt if the float is breached, and report it.
 
         Returns why no position may be opened, or ``None``. It is a string on
@@ -1437,6 +1565,12 @@ class Engine:
             # disk, so every later run started halted.
             if state.breached:
                 self.drawdown_halt.arm(state, dt.datetime.now(dt.UTC))
+            else:
+                # The other end of the same episode. An acknowledgement that
+                # never expires turns one operator clear into a permanently
+                # lower halt level, so the moment the book is back above the
+                # halt level the clear has done its job and stops applying.
+                self.drawdown_halt.expire_acknowledgement(state)
             record = self.drawdown_halt.record()
         except Exception as exc:
             log.exception("the drawdown halt could not be read")
@@ -1444,6 +1578,24 @@ class Engine:
                     f"not be read ({type(exc).__name__}: {exc}); no position "
                     f"is opened until it can be. {CLEAR_COMMAND}")
         if not record.halted:
+            if state.breached and result is not None:
+                # **Said out loud on every cycle it stands.** While an
+                # acknowledgement holds, this gate returns None -- correctly,
+                # or the clear would be a no-op -- and the consequence was that
+                # `result.drawdown_halt` was empty, nothing reached the
+                # rejection table and the dashboard's halt field stayed blank,
+                # while `/api/drawdown` served the same cycle's `float_state`
+                # with `breached: true`. Two panels contradicting each other,
+                # permanently, with no explanation. The desk trading a breached
+                # book on a person's say-so is a fact the record has to carry.
+                arms = ("the ordinary halt level"
+                        if record.resume_below is None
+                        else f"${record.resume_below:,.2f}")
+                result.errors.append(
+                    f"DRAWDOWN ACKNOWLEDGED: the book is still breached "
+                    f"({state.describe()}) and trading continues because "
+                    f"{record.cleared_by or 'an operator'} cleared the halt at "
+                    f"{record.cleared_at}. It arms again below {arms}.")
             return None
         return (f"DRAWDOWN HALT: {record.reason or state.describe()} "
                 f"(now: {state.describe()})")
@@ -1495,6 +1647,320 @@ class Engine:
         return (f"LOSING STREAK HALT: {record.reason or streak.describe()} "
                 f"(now: {len(streak.days)} day(s), "
                 f"${streak.total_lost:,.2f} lost)")
+
+    def _held_quote_map(self, snapshot: ChainSnapshot | None) -> dict:
+        """This cycle's quote for every contract the book holds, if there is one.
+
+        One implementation, two call sites: the classification at step 2 and
+        the exit stage at step 5. They ask at different moments -- venue fill
+        discovery runs between them and can add a position -- so each asks for
+        itself rather than sharing one map, but the *rule* for finding a quote
+        lives here. Two copies of that rule is exactly the parallel predicate
+        this repository has paid for before.
+
+        The chosen source wins wherever it has a quote; the fallback only fills
+        a gap, and only for contracts the book holds. Never a blend.
+        """
+        by_symbol = ({q.occ_symbol: q for q in snapshot.quotes}
+                     if snapshot is not None else {})
+        held = [p.occ_symbol for p in self.portfolio.open_positions]
+        missing = [occ for occ in held if occ not in by_symbol]
+        out = {occ: by_symbol[occ] for occ in held if occ in by_symbol}
+        if missing:
+            for occ, quote in self._safe_held_quotes(missing).items():
+                out.setdefault(occ, quote)
+        return out
+
+    def _mark_the_unsellable(self, marks: dict[str, float],
+                             snapshot: ChainSnapshot | None, *,
+                             market_open: bool) -> tuple[dict[str, float], list[str]]:
+        """Price a held contract nobody bids on at nothing, and say so.
+
+        Returns the marks to use for this cycle and a line per stranded
+        position. Never raises.
+
+        **The trap this exists to open.** A zero or crossed bid makes
+        ``OptionQuote.mid`` None, so ``get_marks`` produces no mark and its
+        four-snapshot fallback finds the same zero bid; ``Portfolio.unpriceable``
+        then names the position, the ladder returns ``L1_FROZEN`` and
+        ``may_open`` is False -- for the rest of the process's life, because
+        nothing can restore a mark to a contract nobody bids on. Meanwhile
+        ``Portfolio.equity`` priced it at ``avg_cost``, so a $500 float holding
+        a worthless $122 contract reported $500.00 of equity, $250 above its
+        own halt level, and the drawdown halt never fired. Executed end to end:
+        six cycles of `level=L1 ... errors=['unpriceable: ...', 'L1 forbids
+        opening: an open position cannot be priced']`, position still held,
+        `may_open` False, and it never changes. The desk had lost 24% of the
+        float, reported 0%, and had stopped trading.
+
+        This is not exotic on this universe. The affordable book is entirely
+        far out of the money -- measured max |delta| 0.2512 at the $250 cap --
+        and a bid collapsing to 0.00 after an adverse move is ordinary.
+
+        **Two facts, told apart by the quote itself.** A finite bid at or below
+        zero *with a finite positive ask* is a live, one-sided market: the feed
+        is answering about this contract and nobody is bidding. Anything else
+        -- no quote at all, a non-finite field, a crossed book, an ask that is
+        itself missing -- is a data failure, stays unpriceable, and freezes the
+        desk exactly as before. Loosening the freeze for the second case would
+        be trading blind.
+
+        **Zero is not invention.** A long option is sold at the bid, so what a
+        bid-less contract can be sold for is nothing; ``exit_limit`` already
+        offers one tick for the same reason. Carrying it at the ask it was
+        bought at is the optimistic reading of absent data that "unknown is not
+        zero" forbids, and the conservative assumption is stated here and in
+        the cycle record rather than left silent. Only the *marked* reading
+        moves: ``Portfolio.equity()`` with no marks at all is the realised,
+        at-cost reading the cumulative halt and the sweep trip on, and writing
+        a position down there would let one bad print latch the desk shut until
+        a human noticed.
+        """
+        out = dict(marks)
+        lines: list[str] = []
+        new: list[bool] = []
+        try:
+            unpriced = {p.occ_symbol: p for p in self.portfolio.open_positions
+                        if out.get(p.occ_symbol) is None}
+            # A contract that has a mark again, or is no longer held, starts
+            # from zero the next time it loses one.
+            for occ in [o for o in self._no_bid_cycles if o not in unpriced]:
+                self._no_bid_cycles.pop(occ, None)
+            if not market_open:
+                # Outside the session the count is not kept at all: a far
+                # out-of-the-money book routinely shows no bids after the bell,
+                # and counting those would declare every held contract
+                # stranded by morning.
+                self._no_bid_cycles.clear()
+                return out, lines
+            if not unpriced:
+                # The ordinary cycle, and it costs nothing -- no quote is
+                # fetched and no counter moves.
+                return out, lines
+            quotes = self._held_quote_map(snapshot)
+            for occ, pos in unpriced.items():
+                if not self._is_bidless(quotes.get(occ)):
+                    # No quote, a non-finite field, a crossed book or a missing
+                    # ask: a data failure rather than an absent bid, so the
+                    # count is dropped and the position stays unpriceable,
+                    # which is what freezes the desk.
+                    self._no_bid_cycles.pop(occ, None)
+                    continue
+                n = self._no_bid_cycles.get(occ, 0) + 1
+                self._no_bid_cycles[occ] = n
+                if n < STRANDED_AFTER_CYCLES:
+                    continue
+                out[occ] = 0.0
+                # Loud once, on the cycle it becomes true, and then recorded
+                # rather than shouted. The line still goes into `result.errors`
+                # every cycle -- that is what puts it in the rejection table
+                # and on the dashboard for as long as the position is held --
+                # but an ERROR repeated every sixty seconds for a session is
+                # how a log stops being read, which this repository has paid
+                # for once already with a settings row.
+                first = n == STRANDED_AFTER_CYCLES
+                quote = quotes.get(occ)
+                ask = getattr(quote, "ask", None)
+                new.append(first)
+                lines.append(
+                    f"STRANDED: {occ} has had no bid for {n} consecutive "
+                    f"cycles (offered at ${ask:.2f}), so it cannot be sold and "
+                    f"the venue rejects every exit -- 'has no two-sided "
+                    f"quote'. It is carried at $0.00 rather than at the "
+                    f"${pos.avg_cost:.2f} it was bought at, and it holds one "
+                    f"of the {self.config.get('max_concurrent_positions', 1)} "
+                    f"position slot(s) until somebody bids.")
+        except Exception as exc:
+            # A classification that could fail the cycle would be a new way to
+            # stop trading rather than a control on it.
+            log.exception("the stranded-position check failed; marks are "
+                          "unchanged")
+            lines.append(f"stranded check: {type(exc).__name__}: {exc}")
+            return dict(marks), lines
+        for line, first in zip(lines, new, strict=False):
+            if first:
+                log.error("%s", line)
+            else:
+                log.warning("%s", line)
+        return out, lines
+
+    @staticmethod
+    def _is_bidless(quote) -> bool:
+        """A live one-sided market: somebody is offering, nobody is bidding.
+
+        Deliberately narrow. A crossed or non-finite quote is a broken feed and
+        an absent ask means the book is not being quoted at all; neither is
+        evidence about what this contract is worth, and both keep the desk
+        frozen. A bid at exactly zero against a real ask is evidence.
+        """
+        if quote is None:
+            return False
+        bid, ask = getattr(quote, "bid", None), getattr(quote, "ask", None)
+        if bid is None or ask is None:
+            return False
+        try:
+            if not (math.isfinite(bid) and math.isfinite(ask)):
+                return False
+        except TypeError:
+            return False
+        return bid <= 0.0 < ask
+
+    def _cooldown_hours(self) -> float:
+        """How long a contract that closed down is left alone, in trading hours.
+
+        ``max_hold_hours`` by default, because that is the horizon the thesis
+        was sized for: a position is bought expecting to know inside two
+        trading hours whether it was right, so re-buying the same contract
+        before that window has elapsed is re-running a question the market has
+        already answered.
+
+        Read through ``config.get`` so an operator override has somewhere to
+        land, but ``reentry_cooldown_hours`` is **not** in ``config.DEFAULTS``
+        -- adding it there is the operator's decision and not this module's,
+        and until it is there is no ``TBOT_`` override for it. Recorded in
+        docs/gaps.md rather than silently defaulted.
+        """
+        fallback = self.exit_rules.max_hold_hours if self.exit_rules else 2.0
+        try:
+            return float(self.config.get("reentry_cooldown_hours", fallback))
+        except (TypeError, ValueError):
+            return float(fallback)
+
+    def _cooling_off(self, now: dt.datetime) -> dict[str, tuple[float, float]]:
+        """Contracts closed at a loss inside the window: occ -> (hours, loss).
+
+        The withdrawal a stop did not make. ``_run_exits`` returns sentences
+        into ``CycleResult.exits`` and the only consumer of that list is the
+        summary line, so nothing in the entry path ever read what had just been
+        closed: no rule takes a recently closed position, a stop reason or a
+        realised loss, and ``max_concurrent_positions`` is 1 so the slot is
+        free the moment the exit fills. Sixty seconds later the proposer ranks
+        an unchanged chart against an unchanged news cluster on a chain that
+        refreshes every 120s, produces the same ranking, and the desk re-buys
+        the thesis the market has just falsified. Measured here, sharper than
+        the report that found it: exits run before entries **inside one tick**,
+        so the re-buy does not even wait for the next cycle.
+
+        The window is trading hours, from the exchange calendar, so an
+        overnight or a weekend does not age a cooldown that no session has
+        passed through. The wall-clock prefilter is four days, which covers a
+        long weekend and keeps this from walking the whole book.
+
+        **Within one session only**, and that bound is deliberate rather than
+        incidental. Nothing here is carried overnight, so every position is
+        flattened at the bell for SESSION_END -- at a small loss more often
+        than not, since the exit is decided by the clock. Measured against the
+        calendar, a contract closed at 15:45 is only 0.25 trading hours old at
+        the next open, so an unbounded window would refuse it for the first
+        1.75 hours of the following session for a loss no thesis was falsified
+        by. The failure this exists to stop is intraday re-entry into a move
+        that has just gone against the position, and a night of repricing ends
+        that.
+
+        Never raises: a cooling-off period that could fail the cycle would be a
+        new way to stop trading.
+        """
+        try:
+            window = self._cooldown_hours()
+            if window <= 0:
+                return {}
+            recent = self.portfolio.closed_at_a_loss_since(
+                now - dt.timedelta(days=4))
+            today = market_date(now)
+            out: dict[str, tuple[float, float]] = {}
+            for occ in recent:
+                pos = self.portfolio.positions.get(occ)
+                closed = getattr(pos, "closed_at", None)
+                if pos is None or closed is None:
+                    continue
+                if closed.tzinfo is None:
+                    # A naive close stamp belongs to no session; treated as
+                    # this one, which refuses an entry rather than allowing it.
+                    out[occ] = (0.0, float(pos.last_round_trip or 0.0))
+                    continue
+                if market_date(closed) != today:
+                    continue
+                held = trading_hours_between(closed, now)
+                if held < window:
+                    out[occ] = (held, float(pos.last_round_trip or 0.0))
+            return out
+        except Exception:
+            log.exception("the re-entry cooling-off check failed; no contract "
+                          "is held back this cycle")
+            return {}
+
+    def _term_structure(self, snapshot: ChainSnapshot | None,
+                        asof: dt.date) -> tuple[float | None, float | None]:
+        """Front and baseline at-the-money implied volatility, or two Nones.
+
+        R10 is the general, data-driven backstop for an event the calendar does
+        not know about -- a product event, an unscheduled catalyst, a macro
+        print that has already repriced the front expiry -- and it had never
+        evaluated anything. ``RuleContext.front_iv`` and ``baseline_iv``
+        default to None, ``r10_event_guard`` short-circuits to PASS on the
+        first line when either is missing, and neither of the two production
+        producers supplied them. The rule therefore returned PASS for every
+        order this system has ever evaluated, live and in all 24 lab books,
+        with passing tests the whole time -- the exact shape CLAUDE.md names:
+        a component that is built, tested and never called is not a feature.
+
+        ``assess_volatility`` is the one implementation of "what is this
+        expiry's at-the-money implied volatility", already used by the market
+        view, and it is called here on the same snapshot every candidate is
+        priced from rather than reimplemented. One call per cycle, over a book
+        of about 4,800 quotes.
+
+        The front is the nearest expiry; the baseline is the **median** of the
+        next three, so one stale expiry cannot make a kink appear. Fewer than
+        two expiries with a reading is not a term structure, and it returns
+        ``None`` rather than a baseline drawn from the front itself -- unknown
+        is not zero, and R10 then says out loud that it had nothing to judge.
+
+        Measured on the captured 2026-09-03 Cboe book, which is the case R10's
+        own docstring cites: front 72.6% against 44.6%, 45.5% and 43.3% behind
+        it, a 28.0-point kink.
+
+        Never raises. A rule that cannot be evaluated is bad; a cycle that dies
+        computing an input for one is worse.
+        """
+        if snapshot is None:
+            return None, None
+        try:
+            from tbot.compute.volatility import assess_volatility
+
+            readings = assess_volatility(snapshot, asof)
+            usable = [r.implied for _e, r in sorted(readings.items())
+                      if r.implied is not None and math.isfinite(r.implied)
+                      and r.implied > 0]
+            if len(usable) < 2:
+                return None, None
+            return usable[0], statistics.median(usable[1:4])
+        except Exception as exc:
+            log.warning("no volatility term structure this cycle (%s); R10 "
+                        "will say it had none", type(exc).__name__)
+            return None, None
+
+    def _rule_context(self, now: dt.datetime, marks: dict[str, float],
+                      snapshot: ChainSnapshot | None,
+                      term: tuple[float | None, float | None] | None = None,
+                      ) -> RuleContext:
+        """Everything the rules may consult, built in one place.
+
+        One producer, so a field added to :class:`RuleContext` has exactly one
+        place to be filled in and
+        ``test_no_rule_context_producer_leaves_a_rule_unable_to_evaluate``
+        fails the build when it is not.
+        """
+        front, baseline = (term if term is not None
+                           else self._term_structure(snapshot, market_date(now)))
+        return RuleContext(
+            account=self._account_state(now, marks),
+            config=self.config,
+            now=now,
+            asof=market_date(now),
+            front_iv=front,
+            baseline_iv=baseline,
+        )
 
     def _safe_marks(self, result: CycleResult) -> dict[str, float]:
         try:
@@ -1721,9 +2187,27 @@ class Engine:
         that never reached the market is re-proposed next cycle through every
         gate, and counting it would spend a budget on an order that does not
         exist.
+
+        **Idempotent on the fill key, exactly as the book is.**
+        ``_idempotency_key`` is deterministic in the market date, the legs, the
+        size and the limit to two decimals, and ``_attempt_settled`` only
+        advances the attempt counter when an order was terminal *without*
+        fills. So a re-proposal that lands on an identical limit gets the
+        already-filled order handed straight back by ``submit``;
+        ``Portfolio.apply_order`` dedupes it away on the same keys, and this
+        charged the day's spend and the trade count a second time for a
+        position the book never opened. Two counters disagreeing with the book
+        they are meant to describe, in the direction that shuts R16 and the
+        trade limit early.
+
+        This runs *before* ``apply_order``, so a fill the book already holds is
+        by construction one that has been charged before.
         """
-        debit = sum(f.price * 100.0 * f.quantity for f in order.fills
-                    if f.quantity > 0)
+        debit = sum(f.price * 100.0 * f.quantity
+                    for i, f in enumerate(order.fills)
+                    if f.quantity > 0
+                    and not self.portfolio.has_fill(
+                        f"{order.idempotency_key}:{i}"))
         self._charge_entry(debit, market_date(now))
 
     def _charge_entry(self, debit: float, day: dt.date) -> None:

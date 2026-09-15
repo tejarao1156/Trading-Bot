@@ -479,7 +479,12 @@ def test_nothing_opens_inside_the_session_end_flatten_window():
 
     assert too_late_to_open(dt.datetime(2026, 9, 8, 15, 45, tzinfo=ET))
     assert too_late_to_open(dt.datetime(2026, 9, 8, 15, 40, tzinfo=ET))
-    assert not too_late_to_open(dt.datetime(2026, 9, 8, 15, 39, tzinfo=ET))
+    # 15:39 used to be outside the window and is now inside it, because the
+    # gate is one cycle wider than the flatten: a position opened with 21
+    # minutes to the bell is closed by the next tick with 20. See
+    # `test_a_position_cannot_be_opened_one_cycle_before_the_flatten`.
+    assert too_late_to_open(dt.datetime(2026, 9, 8, 15, 39, tzinfo=ET))
+    assert not too_late_to_open(dt.datetime(2026, 9, 8, 15, 38, tzinfo=ET))
     assert not too_late_to_open(dt.datetime(2026, 9, 8, 10, 0, tzinfo=ET))
 
 

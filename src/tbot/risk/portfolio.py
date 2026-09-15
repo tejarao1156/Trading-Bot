@@ -54,6 +54,30 @@ class Position:
     again is a new position, and its venue is that of its own opening fill.
     """
 
+    last_round_trip: float | None = None
+    """Realised profit and loss of the most recent **completed** round trip.
+
+    ``None`` until this contract has been opened and closed once. Not the same
+    number as :attr:`realised`, which accumulates over every round trip this
+    contract has ever had: on one underlying with a handful of affordable
+    in-band contracts, buying the same one twice in a session is ordinary, and
+    a contract that won $100 in the morning and lost $50 in the afternoon has
+    ``realised`` +$50 while the last thing it did was lose money.
+
+    It exists so the entry path can ask "what did this contract just do to
+    us?" across a restart. The engine's own memory of an exit reason dies with
+    the process and this bot has restarted twenty-two times in a fortnight,
+    nine of them forced inside one session. This is a projection of the fill
+    log like everything else here, so a replay reproduces it exactly.
+    """
+    _realised_at_open: float = 0.0
+    """``realised`` as it stood when the current position was opened.
+
+    Bookkeeping for the field above and nothing else: the round trip's result
+    is the realised total minus whatever had already been booked under this
+    contract before it was opened.
+    """
+
     @property
     def is_open(self) -> bool:
         return self.quantity != 0
@@ -235,6 +259,11 @@ class Portfolio:
             pos.opened_at = fill.filled_at
             pos.closed_at = None
             pos.venue = fill.venue
+            # Where this round trip starts counting from. See
+            # `Position.last_round_trip`: `realised` is cumulative over every
+            # round trip this contract has had, and the question the entry path
+            # asks is about the last one.
+            pos._realised_at_open = pos.realised
         elif (pos.quantity > 0) == (qty > 0):
             # Adding to the same side: weighted-average the cost.
             pos.avg_cost = (
@@ -277,6 +306,7 @@ class Portfolio:
                 # described a position no longer held.
                 pos.avg_cost = price
                 pos.opened_at = fill.filled_at
+                pos._realised_at_open = pos.realised
 
         # Whichever leg *reduces* equity goes first. The dashboard reads this
         # book from another thread while the trading loop writes it, and the
@@ -318,6 +348,11 @@ class Portfolio:
             if pos.quantity == 0:
                 pos.closed_at = fill.filled_at
                 pos.avg_cost = 0.0
+                # The round trip that has just finished, as its own number. A
+                # partial close followed by a final one is one round trip, so
+                # this is the difference against where it started rather than
+                # the gain on the last fill.
+                pos.last_round_trip = pos.realised - pos._realised_at_open
             pos.fees_paid += fill.fees
 
         if qty > 0:
@@ -431,6 +466,53 @@ class Portfolio:
         # lock the writer would have to wait on.
         return [p for p in list(self.positions.values()) if p.is_open]
 
+    def closed_at_a_loss_since(self, since: dt.datetime) -> list[str]:
+        """Contracts whose last round trip closed at a loss at or after ``since``.
+
+        The memory the entry path did not have. A stop closed a position and
+        withdrew nothing: no rule and no proposer input read what had just been
+        closed, ``max_concurrent_positions`` is 1 so the slot was free the
+        moment the exit filled, and the chain refreshes every 120s -- so sixty
+        seconds later ``rank_contracts`` ran on an unchanged chart, an
+        unchanged news cluster and an unchanged chain, produced the same
+        ranking, and the desk re-bought the same thesis slightly cheaper into
+        the move that had just stopped it out. Measured sequence on a $500
+        float: 10:05 buy $150, 10:40 stop -$75, 10:41 re-buy, 11:20 stop -$75,
+        11:21 re-buy, 12:05 stop -- -$225, 45% of the float, from one thesis
+        the market falsified three times in two hours, with the kill switch
+        engaging only on the cycle *after* the third loss.
+
+        **A loss rather than a reason.** The reason a position was closed lives
+        in the exit decision, which dies with the process; what the book keeps
+        is what the round trip did. A stop is the case that matters and a stop
+        always realises a loss, so "closed down" is the durable half of the
+        same question -- and it is durable precisely because the book is
+        replayed from the ledger, so it survives the restart that forgets the
+        reason. A profitable close is deliberately not counted: a target that
+        paid out is not a falsified thesis.
+
+        ``since`` must be timezone-aware; a naive one is an error here for the
+        same reason it is on a fill.
+        """
+        if since.tzinfo is None:
+            raise ValueError("timestamps must be timezone-aware")
+        out = []
+        for pos in list(self.positions.values()):
+            if pos.is_open or pos.closed_at is None:
+                continue
+            if pos.closed_at.tzinfo is None:
+                # A naive close stamp belongs to no session. Counted as recent
+                # rather than dropped, which refuses an entry rather than
+                # allowing one, and logged because the stamp upstream is the
+                # thing to repair.
+                log.error("position %s has a naive closed_at (%s); counted as "
+                          "recent", pos.occ_symbol, pos.closed_at)
+            elif pos.closed_at < since:
+                continue
+            if (pos.last_round_trip or 0.0) < 0.0:
+                out.append(pos.occ_symbol)
+        return sorted(out)
+
     def friction_spent(self, day: dt.date) -> float:
         """Friction paid on one Eastern trading day."""
         return self.friction_by_day.get(day, 0.0)
@@ -522,8 +604,10 @@ def affordable_cap(config: dict, portfolio: object | None = None,
     loss, which is precisely when proposing things that cannot be bought is
     least affordable.
 
-    Falls back to the declared capital when there is no book yet -- the first
-    cycle of a fresh process, and every test that builds a proposer without one.
+    Falls back to the declared capital when there is no **book** yet -- the
+    first cycle of a fresh process, and every test that builds a proposer
+    without one. That is different from a book with nothing left in it, which
+    is the case immediately below.
     """
     frac = float(config["max_position_fraction"])
     hard = float(config.get("max_cost_per_contract", 1e9))
@@ -536,6 +620,19 @@ def affordable_cap(config: dict, portfolio: object | None = None,
         else:
             # A book that has grown past its float is already swept, so this is
             # the float. A book below it is what we actually have.
-            if live > 0:
-                base = live
+            #
+            # **And a book at or below zero ranks nothing.** This fell back to
+            # the declared capital, which inverts the rule the whole function
+            # exists to enforce: an account with no float equity left was
+            # offered contracts at the full $250 cap that R2 would then reject
+            # at $0. It is not hypothetical. Lowering `TBOT_CAPITAL` after a
+            # drawdown replays the same ledger onto a smaller opening balance
+            # and recharges every historical loss -- measured, a $500 float
+            # that had lost $250 reopened at TBOT_CAPITAL=250 with cash
+            # **-$130.40** -- and this branch then ranked at a $125 cap while
+            # R2 sized off a negative equity. Zero is the honest answer: a book
+            # that can buy nothing must propose nothing, and the refusal is
+            # then visible as "no candidates" rather than as a rule rejection
+            # of something that should never have been offered.
+            base = live if live > 0 else 0.0
     return min(base * frac, hard)
