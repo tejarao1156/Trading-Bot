@@ -321,6 +321,20 @@ class DrawdownHalt:
             # again on the next cycle, having moved no money, and the one
             # documented remedy in the system would do nothing. See
             # :meth:`clear` for what the acknowledgement actually means.
+            #
+            # It is an acknowledgement of **an episode**, and
+            # :meth:`expire_acknowledgement` is what ends the episode. Without that this refusal was
+            # permanent: `resume_below` is always strictly below the halt
+            # level -- the halt arms *past* its level, because it is evaluated
+            # after the loss is realised and the overshoot is the size of the
+            # position that crossed it -- and nothing ever refreshed it. A
+            # clear at $130 on a $250 level therefore turned a 50% halt into a
+            # 74% one for the life of the account: executed against this
+            # module, a book recovered to a whole $500 float and then drawn
+            # down again read breached at $250.00, at $200.00 and at $150.00
+            # with `halted` False the whole way, and first armed again at
+            # $129.99. $120 of the float -- 24% -- unprotected on every future
+            # episode, with the desk opening positions all the way down.
             log.info("drawdown halt not re-armed: %s was cleared at "
                      "$%.2f and the book has not fallen below it",
                      current.cleared_at, current.resume_below)
@@ -339,6 +353,69 @@ class DrawdownHalt:
         if written:
             log.error("%s", reason)
         return written
+
+    def expire_acknowledgement(self, state: FloatState) -> bool:
+        """Drop a standing ``resume_below`` once the drawdown it named is over.
+
+        ``True`` when one was dropped, which is at most once per episode.
+
+        **An acknowledgement has to expire when the condition that produced it
+        does.** ``clear`` records the float equity the halt armed at, and
+        because the halt always arms *past* its level -- it is evaluated after
+        the loss is realised, so the overshoot is the size of the position that
+        crossed it, up to the whole per-position cap -- ``resume_below`` is
+        always strictly below ``halt_level``. Nothing refreshed it, so one
+        clear permanently lowered the halt to wherever the book happened to be
+        standing. Measured against this module: a clear at $130 on a $250 level
+        left the desk trading down to $129.99 on **every future episode**,
+        including one starting from a fully recovered $500 float, so the 50%
+        rule the operator configured had silently become a 74% one and $120 of
+        the float was unprotected for the life of the account.
+
+        The condition for expiry is the plain one: the book has climbed back
+        above the halt level, so the drawdown that was acknowledged is over and
+        the next one is a new fact the operator has not seen. Deliberately
+        ``>`` and not ``>=`` -- ``breached`` is ``<=``, so at exactly the level
+        the desk is halted rather than recovered, and the two must agree.
+
+        One write, on the transition, and none at all on an ordinary cycle: the
+        record is read every cycle anyway by the gate that calls this.
+
+        Never raises, like everything else on this latch, and a write that
+        fails leaves the acknowledgement standing -- which is the conservative
+        direction here, since the alternative is a halt arming off a file that
+        could not be updated.
+        """
+        try:
+            current = self.record()
+            if current.halted or current.resume_below is None:
+                return False
+            if state.halt_fraction <= 0:
+                return False
+            if state.realised_float_equity <= state.halt_level:
+                return False
+            ok = self._write({
+                "halted": False,
+                "armed_at": current.armed_at,
+                "reason": current.reason,
+                "state": current.state,
+                "cleared_at": current.cleared_at,
+                "cleared_by": current.cleared_by,
+                "resume_below": None,
+                "acknowledged_days": list(current.acknowledged_days),
+            })
+            if ok:
+                log.warning(
+                    "the %s acknowledgement at $%.2f has expired: float equity "
+                    "is back to $%.2f, above the $%.2f halt level, so the next "
+                    "drawdown is a new one and the ordinary level applies again",
+                    self.what, current.resume_below,
+                    state.realised_float_equity, state.halt_level)
+            return ok
+        except Exception:
+            log.exception("the %s acknowledgement could not be expired; it "
+                          "still stands", self.what)
+            return False
 
     def clear(self, *, by: str = "operator",
               now: dt.datetime | None = None) -> bool:
@@ -362,6 +439,15 @@ class DrawdownHalt:
         and the halt arms again the moment the book falls under that. The desk
         gets to trade from where it stands; it does not get a second free half
         of the float.
+
+        "**This** drawdown" is an episode and not a level, and the difference
+        is what :meth:`expire_acknowledgement` exists for. Left as a level the
+        acknowledgement never ended: ``resume_below`` is always below the halt
+        level, so one clear at $130 on a $250 level permanently turned a 50%
+        halt into a 74% one, applied to every future episode including one
+        beginning from a fully recovered float. The acknowledgement is dropped
+        the moment realised float equity climbs back above ``halt_level``,
+        because at that point the drawdown it acknowledged is over.
 
         The figure comes from the state the halt was armed with, because that
         is the number the operator was shown. Between arming and clearing only
@@ -510,11 +596,41 @@ def main(argv: list[str] | None = None, *, halt: DrawdownHalt | None = None) -> 
             state = after.state or {}
             fl = state.get("float")
             if fl:
-                print(f"The float is still ${float(fl):,.2f}. If you mean to go "
-                      f"on trading at the size that is actually left, lower it "
-                      f"-- TBOT_CAPITAL, or the capital row in the settings "
-                      f"table -- rather than leaving a float the book can no "
-                      f"longer fill.")
+                # **Both halves of the act, or neither.** This used to print
+                # "lower TBOT_CAPITAL" on its own, and that instruction on its
+                # own double-charges every loss the ledger holds.
+                # `storage.trades.rebuild_portfolio` replays every fill ever
+                # recorded onto the new `starting_cash`, so the historical
+                # losses are taken a second time out of a smaller opening
+                # balance. Executed: a $500 float that has lost $250 over five
+                # round trips replays to cash $119.60; restarted with
+                # TBOT_CAPITAL=250 against the same ledger it replays to cash
+                # **-$130.40** on an account that really holds $119.60, with
+                # buying power $0.00, `/api/drawdown` reporting a 152%
+                # drawdown, and every equity-sized gate reading a negative
+                # number while `affordable_cap` falls back to the declared cap
+                # and ranks contracts R2 will reject.
+                #
+                # gaps.md 7.4 records the same mechanism in the raising
+                # direction -- $667 of profit would have opened the book at
+                # $1,666 -- and the remedy applied there was to archive the
+                # ledger by hand. Nothing on this path archives anything, and
+                # this is the one moment in the system's life when an operator
+                # is most likely to follow the instruction: at maximum
+                # drawdown, under a standing halt.
+                print(f"\nThe float is still ${float(fl):,.2f}. If you mean to "
+                      f"go on trading at the size that is actually left, that "
+                      f"is TWO acts and not one:")
+                print(f"  1. archive or roll the trade ledger in "
+                      f"{Path(halt.path).parent}, because the book is rebuilt "
+                      f"by replaying every fill in it onto the new capital -- "
+                      f"so lowering capital alone charges this drawdown a "
+                      f"second time and can open the book with negative cash;")
+                print("  2. then lower TBOT_CAPITAL, or the capital row in the "
+                      "settings table.")
+                print("Doing (2) without (1) is not a smaller version of the "
+                      "same change. Check the rebuilt cash before the first "
+                      "session after it.")
         if cross_check:
             other = _streak_halt_standing()
             if other:
