@@ -700,6 +700,51 @@ Worth a boot-time check that logs at WARNING when the cache disagrees with
 
 ---
 
+## 11. Nine stale branches, triaged 2026-09-15
+
+They predate today's 60 commits and nobody knew whether they were superseded or
+still wanted. Each was read against `base_tsla` with file:line evidence both
+ways. **Eight are superseded. One is wanted for a single four-line edit, which
+has been taken, and not for the branch.**
+
+They are left in place rather than deleted -- they are checked out in old agent
+worktrees, and the verdict below is the part worth keeping. **Do not merge any
+of them.** Every one is built on a `base_tsla` that has since moved, and the
+evidence for that is the point of this section: merging would *revert* newer
+work in five of the nine.
+
+| branch | verdict | if merged it would |
+|---|---|---|
+| `feat/intraday-bars` | superseded | **revert** `gap_adjusted()`, `closed_only()` and `missed_bars()` -- its `bars.py` is a strict subset |
+| `feat/opening-drive` | superseded | **drop the `_is_rich` richness gate** at `opening_drive.py:547` -- i.e. loosen entry |
+| `fix/config-and-parser-dispatch` | superseded | nothing; all three fixes and their guard tests are on base |
+| `fix/dashboard-renders` | superseded | nothing; its 84-line test file is a subset of base's 738-line one |
+| `fix/exits-reachable` | superseded | **reopen the `UNPRICEABLE` xfail** that base has since closed |
+| `fix/learning-durability` | superseded | **loosen the friction charge on open positions back to one leg**, flipping the sign on every lesson near breakeven |
+| `fix/simulator-honest-fills` | superseded | **revert `exits.py`'s `sellable` argument** and reintroduce the stop-cannot-fill defect found downstream of it |
+| `fix/watchlist-honest-odds` | superseded | nothing; but its `watchlist.py` predates the affordability-before-ranking rework |
+| `fix/consistency-and-durability` | **partly wanted** | four of its six fixes are already in; see below |
+
+**The one that was wanted.** `fix/consistency-and-durability` carried six
+correctness fixes. Four are on base already (the stop race, the orphaned
+`gex_levels` write, the working remainder, the per-minute idempotency key). The
+other two:
+
+* **`publish_cycle` had no caller** -- taken today, as a four-line-to-one-call
+  edit rather than a merge. Measured at a **35.17% torn-read rate** against the
+  four-rebind writer; 0.01% after. See the commit and its call-path test.
+* **The copy-on-write `Book`** (torn equity between a position and the cash that
+  paid for it) is **still open and deliberately deferred**. `portfolio.py`
+  already names it and says why: base has a partial mitigation that orders the
+  two legs so the error always understates, and the full fix "is a large
+  refactor of the most safety-critical file in the system -- not something to
+  land while the bot is holding live positions mid-session." The branch's
+  version is built on the 226-line `portfolio.py` of 2026-09-08; base's is 638
+  lines and has six correctness fixes the branch does not. **Treat it as a
+  planned refactor against today's file, never as a merge.**
+
+---
+
 ## Credentials
 
 `.env` is mode 600 and gitignored. `SUPABASE_DB_URL`, `OPENROUTER_API_KEY` and a
