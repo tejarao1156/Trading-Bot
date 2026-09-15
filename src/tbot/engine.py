@@ -31,7 +31,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
 from tbot.broker.base import VENUE_UNKNOWN, Broker, Fill, PlacedOrder
-from tbot.compute.timeto import market_date
+from tbot.compute.timeto import expiry_moment, market_date
 from tbot.data.chain import ChainSnapshot
 from tbot.data.news import NewsCluster, NewsItem, cluster_items, score_cluster
 from tbot.market_calendar import ET, session_for
@@ -82,6 +82,55 @@ fetches of the book before it is believed. Counted only while the market is
 open: after the bell a far out-of-the-money book routinely shows no bids at
 all, and an overnight count would declare every held contract stranded by
 morning.
+"""
+
+REMEMBERED_QUOTE_MAX_AGE_S = 900.0
+"""How old the engine's own last-seen quote may be before it stops being used.
+
+The exit path's quote fallback is ``app._publish``'s four-snapshot history, and
+four is not enough. Counted over every ``chain_summary`` row in both live
+ledgers, runs of consecutive *winning* snapshots carrying fewer than 500 usable
+contracts against Cboe's 4,510-4,680: **13 cycles** from 2026-09-08T13:30:00Z
+(the opening bell, on the one session in this record that held three positions
+at once), 7 from 12:24:51Z, 7 from 12:03:47Z, and runs of exactly 4 on 09-09,
+09-11 and 09-14 -- each of those three beginning five minutes before the
+Opening Drive fires. Six runs of >= 4 in seven sessions, 104 narrow cycles in
+total. From the fourth cycle of such a run every entry in the fallback is a
+narrow book, and a held contract none of them carries has no quote anywhere in
+the process: ``_run_exits`` logged "no quote to sell against" and closed
+nothing, on every cycle, including a triggered stop and including the
+session-end flatten.
+
+So the engine keeps the last quote the chosen source printed for each contract
+the **book holds** -- O(open positions), not O(chain) -- which survives the
+snapshot history being flushed.
+
+900 seconds because that is the delay the book already carries, measured four
+ways: past it the exit would be priced off a book more than twice as stale as
+the freshest one anybody has. It also covers the longest measured narrow run
+(13 cycles at 60s) with room, and freshmark's own decay table puts the omitted
+theta at $2.40 a contract at 915s against a $15-46 round trip. It is used for a
+*spread* and a bid ceiling, never for a theta and never to decide whether a
+position is priceable: a remembered quote can make a position sellable, and it
+can neither relax a guard nor lift a freeze.
+"""
+
+UNFILLED_EXIT_CYCLES = 3
+"""Consecutive cycles an exit may be cancelled unfilled before it is a finding.
+
+The non-fill was silent. ``_log_exit`` appends its line to ``closed`` whether
+or not the order filled, ``CycleResult.summary`` prints ``EXITS n`` off
+``len(self.exits)``, and ``result.exits`` has no other reader in the codebase
+-- so a position whose stop fired, whose order came back ACCEPTED with zero
+fills, and which was cancelled and re-placed identically on the next cycle,
+reported one exit a cycle for ever and looked exactly like a position that was
+being closed.
+
+"A clean exit is a failure": the loop has to supervise for silence. Three
+cycles rather than one because a single non-fill is ordinary -- the book moves
+between the snapshot and the submit -- and three minutes at the 60-second
+cadence is still well inside the 20-minute flatten window, so the finding
+arrives while an operator can still act on it.
 """
 
 EXIT_BUDGET_FLOOR_S = 4.0
@@ -391,6 +440,39 @@ class Engine:
     """Entries this process filled, per market date. See :meth:`trades_today`."""
     _unmeasured_days: set[dt.date] = field(default_factory=set)
     """Days whose spend belongs to a process that is gone. See :meth:`_observe_day`."""
+    _last_held_quote: dict[str, tuple[dt.datetime, object]] = field(default_factory=dict)
+    """The last quote the chosen source printed for each contract the book holds.
+
+    Keyed by OCC, valued by the snapshot's own timestamp and the quote. Bounded
+    by the open book rather than by the chain -- it holds at most
+    ``max_concurrent_positions`` entries -- and by
+    :data:`REMEMBERED_QUOTE_MAX_AGE_S`. Empty after a restart, which is exactly
+    the behaviour that stood before it existed.
+    """
+    _unpriceable_cycles: dict[str, int] = field(default_factory=dict)
+    """Consecutive cycles a held contract has had no mark from anywhere.
+
+    The ladder is told one thing -- "an open position cannot be priced" -- and
+    it served that same generic sentence on the first cycle and on the
+    thirteenth alike. One cycle is a source switch. Thirteen is the run
+    measured from the opening bell on 2026-09-08, during which the desk
+    proposed nothing, the position could not be sold and ``equity()`` carried
+    it at cost. An operator cannot tell those apart from a level.
+    """
+    _expired_said: set[str] = field(default_factory=set)
+    """Contracts whose expiry has already been shouted once.
+
+    The line still reaches ``result.errors`` every cycle -- that is what keeps
+    it in the rejection table and on the dashboard for as long as the husk is
+    held -- but an ERROR repeated every sixty seconds for a session is how a
+    log stops being read, which this repository has paid for once already.
+    """
+    _unfilled_exit_cycles: dict[str, int] = field(default_factory=dict)
+    """Consecutive cycles a position's exit came back with no fill.
+
+    See :data:`UNFILLED_EXIT_CYCLES`. Reset the moment an exit fills, and
+    dropped when the position leaves the book.
+    """
     _no_bid_cycles: dict[str, int] = field(default_factory=dict)
     """Consecutive open-session cycles a held contract has had no bid.
 
@@ -471,6 +553,14 @@ class Engine:
         marks, stranded = self._mark_the_unsellable(
             marks, snapshot, market_open=market_open)
         result.errors.extend(stranded)
+        # And a contract that is past its expiry, for the same reason reached
+        # by a different route: no book will ever quote it again, so freezing
+        # on it freezes for ever while equity carries it at what was paid.
+        # Run whatever the session, because the dashboard has to carry an
+        # honest equity overnight and through a weekend, which is exactly when
+        # an operator has time to act on it.
+        marks, expired = self._mark_the_expired(marks, now)
+        result.errors.extend(expired)
         unpriceable = self.portfolio.unpriceable(marks)
         # The kill switch. `kill_switch_daily_loss_fraction` had been declared
         # since the first version and passed to the ladder by nobody, so the
@@ -518,7 +608,9 @@ class Engine:
         )
         result.level = level
         if unpriceable:
-            result.errors.append(f"unpriceable: {', '.join(unpriceable)}")
+            result.errors.append(self._unpriceable_notice(unpriceable))
+        else:
+            self._unpriceable_cycles.clear()
 
         # 3. Score the news regardless of level, so a halted bot still learns.
         clusters = cluster_items(news)
@@ -620,6 +712,15 @@ class Engine:
                 result.exits = self._run_exits(now, marks, snapshot, started)
             except Exception as exc:
                 result.errors.append(f"exits: {type(exc).__name__}: {exc}")
+            # An exit that is placed and cancelled unfilled every cycle looked
+            # identical to one that closed the position: `_log_exit` writes its
+            # line either way and `summary()` counts the lines. Supervise for
+            # silence, not only for exceptions.
+            try:
+                result.errors.extend(self.exit_findings())
+            except Exception:
+                log.exception("the unfilled-exit count could not be read; "
+                              "trading is unaffected")
 
         # 5a. The approval gate. **After the exits, deliberately.**
         #
@@ -1305,7 +1406,12 @@ class Engine:
         #
         # This is not a blend. The chosen source wins wherever it has a quote;
         # the fallback only fills a gap, and only for contracts the book holds.
-        by_symbol = self._held_quote_map(snapshot)
+        from_memory: set[str] = set()
+        by_symbol = self._held_quote_map(snapshot, now, remembered=from_memory)
+        # A position that has left the book stops being counted for non-fills.
+        for occ in [o for o in self._unfilled_exit_cycles
+                    if o not in {p.occ_symbol for p in self.portfolio.open_positions}]:
+            self._unfilled_exit_cycles.pop(occ, None)
         for pos in list(self.portfolio.open_positions):
             # Per position, not per stage.
             #
@@ -1322,6 +1428,18 @@ class Engine:
             try:
                 quote = by_symbol.get(pos.occ_symbol)
                 mark = marks.get(pos.occ_symbol)
+                # Computed once and used twice, which is the whole point.
+                #
+                # This was built for the trigger and thrown away, and
+                # `exit_limit` was handed the raw quote -- so the decision moved
+                # to the corrected mark while the order rested at the 900s bid.
+                # With `crossing=1.0` the simulator's recorded sell price is
+                # exactly that bid, so the exit filled only when the underlying
+                # had *not* fallen since the book was captured, which is the
+                # exact complement of when a stop fires. Measured on
+                # TSLA260914C00370000: STOP at -56%, limit $2.15, fill priced
+                # at $1.009, ACCEPTED with zero fills, re-placed every cycle.
+                sellable = sellable_mark(mark, quote)
                 decision = should_exit(
                     now=now,
                     entry_price=pos.avg_cost,
@@ -1337,13 +1455,33 @@ class Engine:
                     # rules then fall back to the mark. A contract that has
                     # dropped out of the snapshot is the one most in need of an
                     # exit, so an absent spread must never be what stops one.
-                    sellable=sellable_mark(mark, quote),
+                    sellable=sellable,
                     opened_at=pos.opened_at or now,
                     expiry=quote.expiry if quote else _expiry_from_occ(pos.occ_symbol),
-                    theta=quote.theta if quote else None,
+                    # A remembered quote supplies a spread and a bid ceiling
+                    # and deliberately **not** a theta, so the decay guard is
+                    # left exactly as tight as it was before the memory
+                    # existed. ``assumed_daily_decay`` is the measured worst
+                    # case at 118.8% a day and reaches the 20% budget after
+                    # 1.09 trading hours against a 2.0h clock, and its own
+                    # reasoning names this case: "every position whose contract
+                    # has dropped out of the cycle's snapshot arrives here with
+                    # no theta, and a contract that has dropped out of the
+                    # chain is the one most in need of managing". The memory
+                    # was added so such a position can be *sold*; charging it a
+                    # gentler decay because a quarter-hour-old book once
+                    # published a theta would be weakening a refusal as a side
+                    # effect of restoring an execution.
+                    theta=(None if pos.occ_symbol in from_memory
+                           else (quote.theta if quote else None)),
                     rules=self.exit_rules,
                 )
                 if not decision.should_close:
+                    # The rules no longer want out of this one, so any run of
+                    # unfilled exits behind it is over. Without this the
+                    # finding would go on being served after the condition
+                    # cleared, which is how an alarm stops being read.
+                    self._unfilled_exit_cycles.pop(pos.occ_symbol, None)
                     continue
                 if quote is None:
                     # Nothing to price the exit against. Recorded rather than
@@ -1353,7 +1491,8 @@ class Engine:
                 intent = OrderIntent(
                     legs=[Leg(quote=quote, side=Side.SELL)],
                     quantity=abs(pos.quantity),
-                    limit_price=exit_limit(quote, decision.urgency),
+                    limit_price=exit_limit(quote, decision.urgency,
+                                           sellable=sellable),
                     submitted_at=now,
                     meta={"exit": True, "reason": str(decision.reason),
                           "detail": decision.detail},
@@ -1372,6 +1511,7 @@ class Engine:
                     self._attempt_settled(key, order)
                     self.portfolio.apply_order(order)
                     self._record(order)
+                    self._count_the_non_fill(pos.occ_symbol, order)
                     self._log_exit(closed, pos, decision,
                                    self._exit_outcome(order),
                                    venue=order.venue)
@@ -1389,6 +1529,69 @@ class Engine:
                 self._log_exit(closed, pos, None,
                                f"exit check raised: {type(exc).__name__}: {exc}")
         return closed
+
+    def _unpriceable_notice(self, unpriceable: list[str]) -> str:
+        """Which contracts have no mark, and for how many cycles.
+
+        The line was ``unpriceable: TSLA...`` and it said the same thing on the
+        first cycle and on the thirteenth. What an operator needs is the run
+        length, because that is what separates a source switch from the state
+        measured at the 2026-09-08 opening bell -- 13 consecutive winning
+        snapshots carrying 96 usable contracts against Cboe's 4,510, during
+        which no entry was proposed, a triggered stop could not be sent and
+        ``equity()`` carried the position at what was paid for it.
+
+        Never raises: a sentence that could fail the cycle would be a new way
+        to stop trading rather than a record of one.
+        """
+        try:
+            named = set(unpriceable)
+            for occ in [o for o in self._unpriceable_cycles if o not in named]:
+                self._unpriceable_cycles.pop(occ, None)
+            parts = []
+            for occ in sorted(named):
+                n = self._unpriceable_cycles.get(occ, 0) + 1
+                self._unpriceable_cycles[occ] = n
+                parts.append(f"{occ} ({n} consecutive cycle(s))")
+            return ("unpriceable: no book in this process quotes " +
+                    ", ".join(parts) +
+                    ". It cannot be sold and no entry is proposed while it is "
+                    "held.")
+        except Exception as exc:
+            return f"unpriceable: {', '.join(unpriceable)} ({type(exc).__name__})"
+
+    def _count_the_non_fill(self, occ: str, order: PlacedOrder) -> None:
+        """Keep score of exits that were placed and came back with nothing.
+
+        One non-fill is ordinary: the book moves between the snapshot and the
+        submit, the remainder is cancelled, and the exit is re-proposed next
+        cycle from the position that is still open. A *run* of them is a
+        position that cannot be closed, and nothing counted them -- see
+        :data:`UNFILLED_EXIT_CYCLES`.
+        """
+        if order.fills:
+            self._unfilled_exit_cycles.pop(occ, None)
+            return
+        self._unfilled_exit_cycles[occ] = self._unfilled_exit_cycles.get(occ, 0) + 1
+
+    def exit_findings(self) -> list[str]:
+        """Positions whose exit has been placed and unfilled for too long.
+
+        Read once a cycle by :meth:`tick` into ``result.errors``, which is what
+        puts a sentence in the rejection table and on the dashboard. A count
+        that nothing reads would be the defect this repository keeps paying for
+        -- ``result.exits`` already had no reader beyond a length.
+        """
+        out: list[str] = []
+        for occ, n in sorted(self._unfilled_exit_cycles.items()):
+            if n < UNFILLED_EXIT_CYCLES:
+                continue
+            out.append(
+                f"EXIT NOT FILLING: {occ} has had an exit order placed and "
+                f"cancelled unfilled on {n} consecutive cycles. The rules have "
+                f"decided to be out of this position and the venue is not "
+                f"taking the offer; it is still open and still at risk.")
+        return out
 
     @staticmethod
     def _exit_outcome(order: PlacedOrder) -> str:
@@ -1648,7 +1851,10 @@ class Engine:
                 f"(now: {len(streak.days)} day(s), "
                 f"${streak.total_lost:,.2f} lost)")
 
-    def _held_quote_map(self, snapshot: ChainSnapshot | None) -> dict:
+    def _held_quote_map(self, snapshot: ChainSnapshot | None,
+                        now: dt.datetime | None = None, *,
+                        allow_remembered: bool = True,
+                        remembered: set[str] | None = None) -> dict:
         """This cycle's quote for every contract the book holds, if there is one.
 
         One implementation, two call sites: the classification at step 2 and
@@ -1658,8 +1864,32 @@ class Engine:
         lives here. Two copies of that rule is exactly the parallel predicate
         this repository has paid for before.
 
-        The chosen source wins wherever it has a quote; the fallback only fills
-        a gap, and only for contracts the book holds. Never a blend.
+        The chosen source wins wherever it has a quote; the app's snapshot
+        history fills a gap; and only then this engine's own memory of the last
+        quote the chosen source printed for the contract. Never a blend: a
+        price is taken from exactly one book, and each layer is consulted only
+        where the one above it is silent.
+
+        **Why a third layer.** The history is bounded at four snapshots and the
+        live ledgers hold runs of 7 and 13 consecutive narrow winners, so from
+        the fourth cycle of such a run every entry in it is a book that does
+        not carry the held contract. The exit stage then had nothing to build a
+        sell order from and closed nothing -- through a stop, and through the
+        session-end flatten, after which the position is carried overnight. See
+        :data:`REMEMBERED_QUOTE_MAX_AGE_S`.
+
+        ``allow_remembered=False`` is for the one caller that must not have it.
+        Writing a position down to $0.00 in ``_mark_the_unsellable`` lifts the
+        L1 freeze, which is the loosening direction, and it is reached by
+        counting five consecutive cycles of a bid-less quote. A remembered
+        quote would let one reading be counted five times -- "a rule that asks
+        the same frozen book the same question four times learns nothing from
+        the repetition" -- so that caller sees only books fetched this cycle.
+
+        ``remembered`` is filled with the symbols answered from memory, because
+        a caller has to be able to charge them differently. See ``_run_exits``:
+        a remembered quote supplies a *spread* and a bid, and deliberately not
+        a theta.
         """
         by_symbol = ({q.occ_symbol: q for q in snapshot.quotes}
                      if snapshot is not None else {})
@@ -1669,7 +1899,75 @@ class Engine:
         if missing:
             for occ, quote in self._safe_held_quotes(missing).items():
                 out.setdefault(occ, quote)
+        # Two different instants, and conflating them is how a memory stops
+        # expiring. `stamp` is how old the *quote* is -- the snapshot's own
+        # timestamp, never "now" -- and `clock` is the moment the age is
+        # measured from.
+        stamp = getattr(snapshot, "snapshot_ts", None)
+        clock = now or stamp
+        self._remember_held_quotes(by_symbol, held, stamp)
+        if allow_remembered:
+            for occ in held:
+                if occ in out:
+                    continue
+                quote = self._remembered_quote(occ, clock)
+                if quote is not None:
+                    out[occ] = quote
+                    if remembered is not None:
+                        remembered.add(occ)
         return out
+
+    def _remember_held_quotes(self, by_symbol: dict, held: list[str],
+                              stamp: dt.datetime | None) -> None:
+        """Keep the chosen source's last print for each held contract.
+
+        Only the winning snapshot is remembered, and stamped with that
+        snapshot's own timestamp rather than with the wall clock. A quote
+        handed back by ``held_quotes`` came from a book whose age this engine
+        cannot see, and stamping either one "now" would be the optimistic
+        reading of an unknown age that "unknown is not zero" forbids -- the
+        memory would then be a quarter of an hour younger than the paper it is
+        printed on, and on a stalled feed it would never expire at all.
+        """
+        # Bounded by the open book: a contract that is no longer held is
+        # forgotten, so this can never grow past the position cap. Done first
+        # and unconditionally, so a cycle with no snapshot still prunes.
+        still_held = set(held)
+        for occ in [o for o in self._last_held_quote if o not in still_held]:
+            self._last_held_quote.pop(occ, None)
+        if stamp is None:
+            return
+        for occ in held:
+            quote = by_symbol.get(occ)
+            if quote is not None:
+                self._last_held_quote[occ] = (stamp, quote)
+
+    def _remembered_quote(self, occ: str, clock: dt.datetime | None):
+        """The last print for ``occ``, or ``None`` once it is too old.
+
+        Never raises. A timestamp that cannot be subtracted is an unknown age,
+        and an unknown age is too old -- this sits inside the exit stage, and
+        an exception here would cost every position its exit for the cycle.
+        """
+        entry = self._last_held_quote.get(occ)
+        if entry is None or clock is None:
+            return None
+        seen, quote = entry
+        try:
+            age = (clock - seen).total_seconds()
+        except TypeError:
+            self._last_held_quote.pop(occ, None)
+            return None
+        if age < 0.0 or age > REMEMBERED_QUOTE_MAX_AGE_S:
+            # Dropped rather than kept and ignored, so the memory cannot hold a
+            # price nobody will ever use again. A negative age is a clock that
+            # went backwards, which is not evidence about a quote either.
+            self._last_held_quote.pop(occ, None)
+            return None
+        log.warning("%s is quoted by no book this cycle; the exit is priced "
+                    "off this engine's own last print for it, %.0fs old",
+                    occ, age)
+        return quote
 
     def _mark_the_unsellable(self, marks: dict[str, float],
                              snapshot: ChainSnapshot | None, *,
@@ -1737,7 +2035,10 @@ class Engine:
                 # The ordinary cycle, and it costs nothing -- no quote is
                 # fetched and no counter moves.
                 return out, lines
-            quotes = self._held_quote_map(snapshot)
+            # No remembered quote here, deliberately: see `_held_quote_map`.
+            # Stranding writes the position down and lifts the freeze, and that
+            # has to be decided on a book fetched this cycle.
+            quotes = self._held_quote_map(snapshot, allow_remembered=False)
             for occ, pos in unpriced.items():
                 if not self._is_bidless(quotes.get(occ)):
                     # No quote, a non-finite field, a crossed book or a missing
@@ -1779,6 +2080,105 @@ class Engine:
             return dict(marks), lines
         for line, first in zip(lines, new, strict=False):
             if first:
+                log.error("%s", line)
+            else:
+                log.warning("%s", line)
+        return out, lines
+
+    def _mark_the_expired(self, marks: dict[str, float],
+                          now: dt.datetime) -> tuple[dict[str, float], list[str]]:
+        """Price a held contract that is past its expiry at nothing, and say so.
+
+        Returns the marks to use for this cycle and a line per expired
+        position. Never raises.
+
+        **The sibling of ``_mark_the_unsellable``, and the trigger is a date
+        rather than a print.** A contract past its expiry has dropped out of
+        the chain for good: both mark producers skip a quote with no mid, and
+        no snapshot on any later cycle will ever carry it again. So
+        ``Portfolio.unpriceable`` named it every cycle, the ladder returned
+        L1_FROZEN, ``may_open`` was False, and nothing this process could do
+        would ever clear it -- the desk stopped proposing entries for the life
+        of the process on a condition no feed could fix. ``ExitReason.EXPIRY``
+        "already expired" could not be reached either, because the unpriceable
+        guard in ``should_exit`` ran first and an expired contract is
+        unmarkable by construction.
+
+        The half that costs money is the other one. ``Portfolio.equity`` prices
+        a position with no mark at ``avg_cost``, so a $500 float holding a $228
+        husk reported **$499.96** of equity against $271.96 of real cash, and
+        the kill switch, the drawdown halt and ``affordable_cap`` all kept
+        sizing off money that was gone. That is the same measured failure
+        ``_mark_the_unsellable`` was written for -- a desk that had lost 24% of
+        its float reporting 0% -- reached by a second route.
+
+        **Zero is not invention.** A long option that reached its expiry
+        unexercised is worth nothing, and this universe is entirely far out of
+        the money by construction: measured max |delta| 0.2512 at the $250 cap.
+        If one ever did expire in the money the account holds shares and the
+        true equity is *higher*, so the error runs the conservative way --
+        every gate sized off equity tightens, never loosens. The assumption is
+        stated in the cycle record rather than left silent.
+
+        **No cycle counter, unlike the stranding.** Five cycles are required
+        there because a one-sided print might flicker. An expiry cannot: it is
+        a comparison against the exchange calendar, it gives the same answer on
+        every cycle for ever, and waiting five minutes to agree with a calendar
+        would only extend the window in which equity is overstated.
+
+        **The moment, not the date.** ``expiry_moment`` is that session's
+        close, which is 16:00 Eastern and on a half day is not -- 2026 has
+        exactly two 13:00 closes. A date comparison would carry the husk at
+        cost from the bell until midnight on its own expiry day, which is the
+        overnight this whole module exists to avoid, and would be three hours
+        late twice a year.
+
+        **Whatever the mark says.** An expired contract can still carry one,
+        back-filled out of a snapshot taken before it expired. A price for a
+        contract that no longer exists is not evidence about it, so the
+        write-off does not defer to it -- and the direction is the conservative
+        one, since overriding a stale positive mark with zero can only lower
+        equity.
+        """
+        out = dict(marks)
+        lines: list[str] = []
+        first: list[bool] = []
+        held = {p.occ_symbol for p in self.portfolio.open_positions}
+        self._expired_said &= held
+        try:
+            for pos in list(self.portfolio.open_positions):
+                occ = pos.occ_symbol
+                try:
+                    expiry = _expiry_from_occ(occ)
+                    stopped = expiry_moment(expiry)
+                except Exception:
+                    # An OCC this parser cannot read is a data failure, and a
+                    # data failure keeps the desk frozen rather than writing a
+                    # position off on a date nobody could establish.
+                    continue
+                if now < stopped:
+                    continue
+                out[occ] = 0.0
+                first.append(occ not in self._expired_said)
+                self._expired_said.add(occ)
+                ago = (now - stopped).total_seconds() / 3600.0
+                lines.append(
+                    f"EXPIRED: {occ} stopped trading at "
+                    f"{stopped.astimezone(ET):%Y-%m-%d %H:%M} ET, {ago:.1f}h "
+                    f"ago, and no book will ever quote it again. It is carried "
+                    f"at $0.00 rather than at the ${pos.avg_cost:.2f} it was "
+                    f"bought at, so the kill switch and the drawdown halt see "
+                    f"the loss -- and it still holds one of the "
+                    f"{self.config.get('max_concurrent_positions', 1)} "
+                    f"position slot(s) until it is written off the book.")
+        except Exception as exc:
+            # A classification that could fail the cycle would be a new way to
+            # stop trading rather than a control on it.
+            log.exception("the expired-position check failed; marks are "
+                          "unchanged")
+            return dict(marks), [f"expired check: {type(exc).__name__}: {exc}"]
+        for line, loud in zip(lines, first, strict=False):
+            if loud:
                 log.error("%s", line)
             else:
                 log.warning("%s", line)

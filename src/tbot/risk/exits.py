@@ -419,7 +419,33 @@ def should_exit(
     """
     r = rules or ExitRules()
 
-    # 1. No usable mark. Exiting blind is bad; holding blind is worse, because
+    # 1. Already expired, and this is checked **before** the mark, because the
+    #    two guards raced and the pricing one always won.
+    #
+    #    An expired contract is unmarkable by construction: it has dropped out
+    #    of the chain, both mark producers skip a quote with no mid, and no
+    #    snapshot on any later cycle will ever carry it again. So the mark was
+    #    always None by the time this was reached, guard 2 below returned
+    #    UNPRICEABLE first, and ``EXPIRY`` "already expired" -- the branch
+    #    written for exactly this -- was dead code that could not be reached by
+    #    any input.
+    #
+    #    The reason recorded is not cosmetic. UNPRICEABLE says "the feed did
+    #    not price something", which is a transient whose remedy is to wait;
+    #    ``Portfolio.unpriceable`` then names the position, the ladder returns
+    #    L1_FROZEN and ``may_open`` is False for the life of the process,
+    #    because no cycle can ever clear a condition that is a permanent fact
+    #    about the contract rather than about the feed. Two facts with opposite
+    #    remedies were being reported as one, and the desk was shut on the
+    #    wrong one. See ``Engine._mark_the_expired`` for the other half.
+    #
+    #    It needs no mark, no entry price and no spread -- only a date -- so
+    #    nothing below it can be reached in a worse state by this ordering.
+    days_left = (expiry - now.astimezone(ET).date()).days
+    if days_left < 0:
+        return ExitDecision(ExitReason.EXPIRY, "already expired", urgency="immediate")
+
+    # 2. No usable mark. Exiting blind is bad; holding blind is worse, because
     #    the position cannot be risk-managed and the ladder freezes on it.
     #
     #    Non-finite is checked, not just None, and this is the harder half. A
@@ -438,17 +464,15 @@ def should_exit(
         return ExitDecision(ExitReason.UNPRICEABLE, "no mark available",
                             urgency="immediate")
 
-    # 2. Expiry and the DTE floor. A contract must never be allowed to expire in
-    #    the book, and ``min_dte_to_hold`` says how many days one must still
-    #    have to be carried past the cutoff at all. These are one guard, not
-    #    two: at the default floor of one day, "below the floor" is exactly the
-    #    set that used to be hard-coded here as ``days_left == 0``. The field
-    #    had been declared and never read, so a configuration that wanted to
-    #    refuse anything shorter-dated had no way to say so.
-    days_left = (expiry - now.astimezone(ET).date()).days
+    # 3. The DTE floor. A contract must never be allowed to expire in the book,
+    #    and ``min_dte_to_hold`` says how many days one must still have to be
+    #    carried past the cutoff at all. This is the same guard as step 1, at a
+    #    different distance: at the default floor of one day, "below the floor"
+    #    is exactly the set that used to be hard-coded there as
+    #    ``days_left == 0``. The field had been declared and never read, so a
+    #    configuration that wanted to refuse anything shorter-dated had no way
+    #    to say so.
     to_close = _hours_until_close(now)
-    if days_left < 0:
-        return ExitDecision(ExitReason.EXPIRY, "already expired", urgency="immediate")
     if (days_left < r.min_dte_to_hold and to_close is not None
             and to_close * 60 <= r.expiry_close_before_end_min):
         return ExitDecision(ExitReason.EXPIRY,
@@ -457,12 +481,12 @@ def should_exit(
                             f"{to_close * 60:.0f} min to close",
                             urgency="immediate")
 
-    # 3. Session end. Nothing in this universe is carried overnight.
+    # 4. Session end. Nothing in this universe is carried overnight.
     if to_close is not None and to_close * 60 <= r.close_before_end_min:
         return ExitDecision(ExitReason.SESSION_END,
                             f"{to_close * 60:.0f} min to close", urgency="immediate")
 
-    # 4. Price limits.
+    # 5. Price limits.
     #
     #    The target is measured on the mark and the stop on the *sellable*
     #    price, and the asymmetry is deliberate rather than an oversight.
@@ -506,7 +530,7 @@ def should_exit(
             detail += f" (the mark shows {change:+.0%})"
         return ExitDecision(ExitReason.STOP, detail)
 
-    # 5. Decay. The reason this module leads with time rather than price.
+    # 6. Decay. The reason this module leads with time rather than price.
     #
     #    ``held_h`` counts sessions, not nights: a position is only decaying
     #    while the market is open to it, and theta is quoted per day, so the
@@ -531,7 +555,7 @@ def should_exit(
             f"decay has taken {spent:.0%} of the premium in "
             f"{held_h:.1f} trading hours{provenance}")
 
-    # 6. The hard clock.
+    # 7. The hard clock.
     if held_h >= r.max_hold_hours:
         return ExitDecision(ExitReason.TIME,
                             f"held {held_h:.1f} trading hours against a "
@@ -541,8 +565,58 @@ def should_exit(
                         f"{change:+.0%}, held {held_h:.1f} trading hours")
 
 
-def exit_limit(quote, urgency: str = "normal") -> float:
+def exit_limit(quote, urgency: str = "normal", *,
+               sellable: float | None = None) -> float:
     """A sell limit that actually fills.
+
+    **Three numbers, two clocks, and the exit fell into the gap.** This
+    returned ``round_to_tick(quote.bid, "down")`` -- the bid printed in a book
+    this repository has measured at 900 seconds old, four ways. The *trigger*
+    had already moved to the freshness-corrected mark, and so had the *fill*:
+    ``SimulatedBroker._fill_price`` takes ``min(recorded, adjusted)`` on a
+    sell. With ``crossing=1.0`` the recorded sell price is exactly
+    ``mid - half`` = the bid = the old limit, and ``_limit_is_reached``
+    requires ``price >= limit``, so the exit filled only when
+    ``corrected_mid >= recorded_mid`` -- only when the underlying had **not**
+    fallen since the book was captured. A stop fires precisely when it has.
+    The two conditions are exact complements, so a stop could not fill, by
+    construction, on the cycles it exists for.
+
+    Reproduced on the contract this desk actually bought: 2026-09-11,
+    TSLA260914C00370000 entered at $2.28, book mid 2.20 / bid 2.15 / ask 2.25,
+    delta 0.30071118, TSLA $4.50 lower than the book was captured at. The
+    shifted mark is $1.059, ``should_exit`` returns STOP at -56% on the bid,
+    the limit was offered at $2.15, the fill priced at $1.009 -- ACCEPTED, zero
+    fills. Cancelled, re-placed identically next cycle, for as long as the
+    underlying kept falling. Swept over a 0.50-delta contract, every move of
+    -$0.25, -$0.50, -$1.00, -$2.00 and -$3.00 gave the same result and every
+    move >= 0 filled. **Every** exit reason hands over this limit -- STOP,
+    THETA, TIME, SESSION_END and EXPIRY alike -- so a down-corrected position
+    could not be closed by any rule, the session-end flatten included, and it
+    was then carried overnight into the zero-bid freeze.
+
+    ``sellable`` is the corrected bid -- ``Mark.value - (mid - bid)``, which is
+    what :func:`sellable_mark` already builds for the trigger -- and the limit
+    is the **worse** of it and the printed bid. Never the better of the two, in
+    either direction:
+
+    * Corrected down, the limit follows and the order is reachable at the price
+      the decision was taken on. The trigger, the limit and the fill are then
+      on one clock.
+    * Corrected up, the printed bid still wins. The simulator prices the fill
+      at the worse view, so a limit at the higher corrected bid would rest
+      above a market that can only reach the recorded one -- the same non-fill,
+      reintroduced on the other side.
+
+    **Lowering a sell limit cannot book a worse price.** A marketable sell fills
+    at the best *bid*, not at the limit: on a venue the limit only decides
+    whether the order executes, and in the simulator ``_fill_price`` is
+    ``min(recorded, corrected)`` whatever the limit says. So this changes
+    nothing about the money that comes back and everything about whether the
+    position can be closed at all.
+
+    Rounded **down** to the tick, because a sell rounded to nearest can land a
+    cent above the bid and rest there.
 
     Rounded **down** to the tick, because a sell rounded to nearest can land a
     cent above the bid and rest there. The bid is taken on every exit, urgent or
@@ -580,7 +654,14 @@ def exit_limit(quote, urgency: str = "normal") -> float:
 
     if not math.isfinite(quote.bid):
         return MIN_TICK
-    return round_to_tick(max(quote.bid, MIN_TICK), "down")
+    printed = round_to_tick(max(quote.bid, MIN_TICK), "down")
+    # Unknown is not zero, and here it is not a price either: an unreadable or
+    # non-positive corrected bid leaves the limit exactly where it has always
+    # been, on the book's own print. A correction that cannot be read must
+    # never be the reason an exit is offered at a cent.
+    if sellable is None or not math.isfinite(sellable) or sellable <= 0.0:
+        return printed
+    return min(printed, round_to_tick(max(sellable, MIN_TICK), "down"))
 
 
 def sellable_mark(mark: float | None, quote) -> float | None:
@@ -610,10 +691,17 @@ def sellable_mark(mark: float | None, quote) -> float | None:
       basis and a price on another.
 
     Provenance travels: the result is exactly as modelled as ``mark`` was and no
-    more, because the only thing added to it is a spread the book printed. It
-    is a *trigger*, never a fill -- :func:`exit_limit` still prices the order off
-    the recorded bid, and the simulator still fills at the worse of the two
-    views.
+    more, because the only thing added to it is a spread the book printed.
+
+    It is a *trigger* **and** the ceiling on the limit, and it used to be only
+    the first. :func:`exit_limit` priced the order off the recorded bid alone,
+    so a stop that fired on a corrected mark rested above a market the fill was
+    priced against on the other clock -- ACCEPTED with zero fills, cancelled,
+    re-placed identically every cycle. ``exit_limit`` now takes the worse of
+    this and the printed bid, so the trigger, the limit and the fill are on one
+    clock. It is still never a fill price: the simulator fills at the worse of
+    the two views whatever the limit says, and a marketable sell on a venue
+    fills at the best bid rather than at its own limit.
 
     **Not a blend of sources.** What is taken from the quote is a *spread*, and
     never a level. The engine's exit stage can hand this a fallback quote from
