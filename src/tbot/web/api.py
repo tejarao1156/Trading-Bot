@@ -550,6 +550,24 @@ class DashboardState:
     regime: object | None = None
     regime_reader: object | None = None
     chain_router: object | None = None
+    spot_rotation: object | None = None
+    """The rotating real-time spot, held here so the *view* can ask it.
+
+    It lived only on the Service, which meant ``publish_view`` -- the one
+    production caller of ``build_view`` -- could not pass ``spot_disagreement``
+    and so took the documented "a caller that passes nothing" path: no mark in
+    the whole book was corrected, ``entry_cost`` fell back to the stale
+    recorded cost, and the gamma regime was struck at the book's 900-second
+    spot. The corroboration was being computed in the same process, inside the
+    ``get_marks`` closure, where the view could not see it.
+
+    Worse than the miss: the view then published "the live spot is
+    uncorroborated" as the reason, which was false. One computer of the
+    decision, read by both, is the rule that applies here -- the same one that
+    made the proposer use R3's own liquidity predicate rather than a copy.
+
+    Nothing in the API writes to it.
+    """
     agents: object | None = None
     """The model layer, held here because the proposer reads its state from here
     like everything else it needs. ``None`` whenever the layer is off or has no

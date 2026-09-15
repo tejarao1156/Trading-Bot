@@ -728,3 +728,43 @@ def test_the_funnel_must_say_when_a_modelled_price_removed_a_candidate(
     _rows, none_shifted = view.affordable_funnel(config=config, max_cost=0.01,
                                                  dte_max=45)
     assert none_shifted["priced_out_by_correction"] == 0
+
+
+def test_the_view_is_told_whether_the_live_spot_was_corroborated():
+    """`build_view` takes `spot_disagreement` and the one caller never passed it.
+
+    Its own docstring says what that means: "a caller that passes nothing gets
+    recorded marks for the whole book and the behaviour that existed before
+    this argument did". So on every live cycle no mark was shifted, `entry_cost`
+    fell back to the stale recorded cost and the gamma regime was struck at the
+    book's 900-second spot -- while the corroboration was being computed in the
+    same process, inside the `get_marks` closure, where the view could not
+    reach it.
+
+    Worse than the miss: `refusal_reason` then published "the live spot is
+    uncorroborated", which is a reason the loop never had.
+
+    Wiring, not arithmetic: this asserts the production caller reads the
+    rotation and hands both arguments on.
+    """
+    import inspect
+
+    from tbot import app as app_module
+    from tbot.web.api import DashboardState
+
+    assert hasattr(DashboardState, "spot_rotation"), (
+        "the view's state cannot reach the rotation, so it cannot be asked")
+
+    src = inspect.getsource(app_module.publish_view)
+    assert "spot_disagreement=" in src, (
+        "publish_view does not pass spot_disagreement, so build_view takes the "
+        "documented do-nothing path and no mark in the book is corrected")
+    assert "gap_against" in src, (
+        "the disagreement must be the rotation's own widest gap -- a check "
+        "that quotes its friendliest source is not a check")
+    assert "correction_now=" in src
+
+    # And the writer exists: a field nothing assigns is the venue_status bug.
+    build_src = inspect.getsource(app_module.build)
+    assert "dashboard.spot_rotation = spot_rotation" in build_src, (
+        "nothing writes DashboardState.spot_rotation, so it is always None")

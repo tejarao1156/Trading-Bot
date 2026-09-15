@@ -916,6 +916,30 @@ def publish_view(state, snapshot, clusters, *, config: dict,
     """
     selection = state.chain_router.last if state.chain_router else None
     agreement = selection.agreement if selection else None
+    # The same corroboration the exit path computes, from the same rotation,
+    # by the same call -- one computer of the decision, not two. `get_marks`
+    # was asking `spot_rotation.gap_against(live, now)` and the view was
+    # getting nothing, so `build_view` took its documented "caller that passes
+    # nothing" path: 0 of ~4,500 marks shifted, `entry_cost` back on the stale
+    # recorded cost, the gamma regime struck at the book's 900-second spot --
+    # and `refused_because` reporting "the live spot is uncorroborated" on
+    # cycles where two sources agreed to a nickel.
+    #
+    # `correction_spot` rather than `underlying_last`, for the reason spelled
+    # out at the exit path: Cboe ships an underlying exactly as delayed as its
+    # own book, so correcting towards it would be correcting a number towards
+    # itself.
+    now_ = dt.datetime.now(dt.UTC)
+    disagreement = None
+    if state.spot_rotation is not None:
+        try:
+            disagreement = state.spot_rotation.gap_against(
+                snapshot.correction_spot, now_)
+        except Exception:
+            # A rotation that cannot answer must not be able to stop the cycle.
+            # None is the honest answer and it is the conservative one: the
+            # correction is refused rather than applied uncorroborated.
+            log.exception("the spot rotation could not be asked for a gap")
     view = build_view(
         snapshot, clusters,
         max_dte=config.get("max_dte", 45),
@@ -924,6 +948,8 @@ def publish_view(state, snapshot, clusters, *, config: dict,
         confidence_ceiling=confidence_ceiling,
         cross_source_error=agreement.error if agreement else None,
         sources_agreeing=selection.sources_agreeing if selection else 1,
+        spot_disagreement=disagreement,
+        correction_now=now_,
     )
     state.market_view = view
     return view
@@ -2363,6 +2389,11 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
 
     dashboard.regime_reader = get_regime
     dashboard.chain_router = chain_router
+    # The view needs the corroboration, and it lived only on the Service. See
+    # `DashboardState.spot_rotation`: without it `publish_view` could not pass
+    # `spot_disagreement` and the whole-book mark correction was off on every
+    # live cycle, while the panel printed a reason the loop never had.
+    dashboard.spot_rotation = spot_rotation
     # The agent layer. Reached from the proposer through ``state.agents``; there
     # is no dashboard route that touches it, because an interface that could act
     # on the bot is a second path into the risk engine.
