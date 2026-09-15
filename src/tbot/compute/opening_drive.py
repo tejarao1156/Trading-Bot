@@ -43,9 +43,26 @@ the -2% to -6% above.
 
 **Therefore: the lab, not the main desk.** Enforced rather than described.
 
-1. It runs only while ``learning_mode`` is on. Outside it the bot's action
-   threshold is 0.75 and this strategy has no measured edge to put against it,
-   so it does not run at all rather than running with a number attached.
+1. It runs only while ``learning_mode`` is on, only while its own
+   confidence clears the threshold the desk is acting at, and never once an
+   order from this desk would leave the process for a market. Three gates,
+   because there was one and it was not a gate. ``learning_mode``
+   is on **permanently** at the operator's request -- config.py says so beside
+   ``chart_cap``, where this exact conflation was already paid for once: "the
+   cap was lifted whenever learning_mode was on, learning stays on permanently
+   at the operator's request, so the ceiling that exists for real money was off
+   at exactly the moment real money could move". A flag that is never false
+   refuses nothing, and this path had no other refusal: ``_opening_drive_intents``
+   built an ``OrderIntent`` directly and compared its confidence to nothing at
+   all, in any mode. The venue gate reads whether the desk's broker is on the
+   far side of a network rather than any venue's *name*, the same way the halt
+   alarm does, so a rename, a paper endpoint or a second adaptor cannot quietly
+   switch it off -- and it deliberately does **not** read ``dry_run`` alone,
+   because with ``dry_run`` off and the in-process simulator holding the desk
+   nothing can reach a market, and a gate that stopped the drive there would
+   make ``OpeningDriveLog.record`` unreachable in every configuration the bot
+   has: nothing fills in dry run, so the once-a-day record would never be
+   written by anything.
 2. Its per-contract budget is ``opening_drive_max_cost_fraction`` of the desk's,
    so it **cannot reach full size** by construction, not by convention.
 3. It buys one contract, once a day, and the day is written to disk.
@@ -152,9 +169,20 @@ OPENING_DRIVE_CONFIDENCE = 0.55
 
 Not a forecast, and deliberately not the 56.1% hit rate the review measured:
 that figure carries t=1.58 and quoting it as a confidence would dress a
-non-result as a measurement. It is the learning-mode action threshold, which is
-the lowest confidence at which this bot acts at all, and it sits below the 0.75
-live threshold so this path cannot survive a switch to live mode by accident.
+non-result as a measurement. It is the lowest confidence at which this bot acts
+at all, and it sits below the operator's 0.75 live threshold so this path
+cannot survive a switch to live mode by accident.
+
+**That last sentence was false in both halves until it was enforced.** It was
+written when the learning threshold was also 0.55; the threshold has since been
+lowered to 0.44 on a measured inconsistency, so this number stopped being "the
+threshold" and became a constant beside it. And nothing anywhere compared it to
+any threshold in any mode: ``_opening_drive_intents`` wrote it into ``meta``
+and returned the intent. A number that is recorded and never read is not a
+gate, however carefully its docstring describes one.
+:func:`tbot.app._opening_drive_intents` now holds it under the capability
+ladder's ceiling and refuses the cycle when the result is under the threshold
+the desk is acting at, which is what this paragraph always claimed.
 """
 
 
@@ -386,13 +414,39 @@ def latest_print(series: BarSeries | None, session: Session, now: dt.datetime, *
 
 
 def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
-               drive_log: OpeningDriveLog | None = None) -> DriveReading:
+               drive_log: OpeningDriveLog | None = None,
+               venue_is_remote: bool | None = None) -> DriveReading:
     """Whether the opening drive fires this cycle, and why not when it does not.
 
     A ladder of gates rather than a blended score, checked cheapest and most
     often decisive first, so the reason returned is always the binding one. The
     caller logs that reason while the window is open, which is how a strategy
     that silently stops firing becomes visible.
+
+    ``venue_is_remote`` is the money half of the mode gate: ``True`` when the
+    desk's broker is on the far side of a network, ``False`` when the venue is
+    this process, and ``None`` when this cycle has no reading of it at all.
+    It is ``DashboardState.venue_status.remote``, which
+    :func:`tbot.app.Service._venue_status` writes every cycle before the tick
+    from whether the adapter has a ``health()`` -- not from the venue's name,
+    "so a rename, a second venue or a paper endpoint must not be able to switch
+    the alarm off by accident". The default is the refusing one: a caller that
+    submits orders and says nothing about where they go has not shown that they
+    stay inside this process, and unknown is not zero.
+
+    Why this rather than ``dry_run`` alone, which is the flag ``chart_cap`` was
+    moved onto. ``dry_run`` answers "does the engine submit at all", and the
+    desk runs with it **off** against the in-process simulator today -- that is
+    the configuration the whole two-week learning record is being collected in,
+    and the drive is the only strategy that has produced a fill in it. Refusing
+    there would not make the bot safer by a cent, because the simulator is this
+    process and its money is invented (the same sentence app.py already uses to
+    justify the Strategy Lab's own uncapped chart), and it would retire
+    ``OpeningDriveLog`` entirely: the day is recorded on a fill, nothing fills
+    in dry run, so with the drive refused whenever anything *can* fill, nothing
+    would ever write the file that exists to stop a restart re-firing the day.
+    The pair -- orders are being submitted **and** they leave this process --
+    is the condition that actually means money, and it is the one asked here.
     """
     if now.tzinfo is None:
         raise ValueError("timestamp must be timezone-aware")
@@ -409,10 +463,24 @@ def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
     if not bool(config.get("opening_drive_enabled", True)):
         return no("switched off in configuration")
     if not bool(config.get("learning_mode", True)):
-        # The cap that matters most, and it is structural. This strategy has no
-        # measured edge to put against a 0.75 live threshold.
+        # Kept, and no longer alone. This strategy has no measured edge to put
+        # against a 0.75 live threshold -- but this flag has been true on every
+        # cycle this bot has ever run, so on its own it refused nothing.
         return no("live mode: the opening drive is a lab strategy and does not "
                   "run on the main desk")
+    if not bool(config.get("dry_run", True)):
+        # Orders are being submitted. The only question left is whether they
+        # leave the process, and the answer has to be evidence rather than an
+        # assumption in either direction.
+        if venue_is_remote is None:
+            return no("dry run is off and this cycle has no reading of where "
+                      "the desk's orders go, so it cannot be shown that they "
+                      "stay inside this process")
+        if venue_is_remote:
+            return no("dry run is off and the desk's venue is on the far side "
+                      "of a network, so an order from this path would reach a "
+                      "market: the opening drive is a lab strategy with a "
+                      "measured premium expectancy of -2% to -6%")
 
     session = session_for(local.date())
     if session is None:
@@ -488,6 +556,7 @@ def select_contract(snapshot: ChainSnapshot, reading: DriveReading, *,
     refusing when it happens to be illiquid. The nearest expiry is frequently
     the thinnest, and "propose nothing" is how a subsystem ends up built, tested
     and never called.
+
     """
     if not reading.fires or reading.direction not in ("up", "down"):
         return None

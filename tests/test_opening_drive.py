@@ -557,17 +557,22 @@ def drive_chain():
     ])
 
 
-def _application(tmp_path, chain, series, *, ticks=(9, 43)):
+def _application(tmp_path, chain, series, *, ticks=(9, 43), env=None):
     """A whole application with the network replaced, warmed up before the window.
 
     The capability ladder starts halted and needs consecutive healthy cycles
     before `may_open` is true, so a one-tick test would pass by never trading.
     The warm-up ticks are placed *before* 09:46 so they cannot themselves fire
     the drive.
+
+    ``env`` overlays the two variables every test here shares, so a test about
+    one configuration -- a raised acting threshold, say -- can set that one
+    thing without restating the rest.
     """
     from tbot.app import build
 
-    app = build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "false"})
+    app = build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "false",
+                 **(env or {})})
     app.engine.fetch_chain = lambda now: chain
     app.engine.fetch_news = lambda now: []
     app.engine.marks = lambda: {q.occ_symbol: q.mid for q in chain.quotable()}
@@ -778,3 +783,114 @@ def test_a_resting_order_does_not_burn_the_day():
     _note_opening_drive(log, _Order(fills=[_Quote()]))   # actually filled
     assert log.path.exists()
     assert "TSLA260911C00365000" in log.path.read_text()
+
+
+# ------------------------------------------------ the gate that means money
+#
+# `learning_mode` was the drive's only mode gate, and config.py records beside
+# `chart_cap` exactly why that is not a gate at all: "learning mode is on
+# permanently at the operator's request, so the ceiling that exists for real
+# money was off at exactly the moment real money could move". A flag that is
+# never false refuses nothing. These name the pair that does say whether an
+# order from this desk can leave the process and reach a market.
+
+def test_the_opening_drive_does_not_run_when_money_can_move(config, log):
+    """The mistake, named: the lab strategy ran against whatever broker the desk
+    held, because the only thing asked was a flag the operator never turns off."""
+    config["dry_run"] = False
+    series = _series(DAY, open_px=400.0, last_px=402.40)      # +0.60%, fires
+    reading = read_drive(now=_et(DAY, 9, 46), series=series, config=config,
+                         drive_log=log, venue_is_remote=True)
+    assert not reading.fires
+    assert "far side of a network" in reading.why
+
+
+def test_an_unknown_venue_refuses_the_drive_rather_than_assuming_it_is_local(
+        config, log):
+    """Unknown is not zero. With orders being submitted and no reading of where
+    they go, it cannot be shown that they stay inside this process."""
+    config["dry_run"] = False
+    series = _series(DAY, open_px=400.0, last_px=402.40)
+    reading = read_drive(now=_et(DAY, 9, 46), series=series, config=config,
+                         drive_log=log, venue_is_remote=None)
+    assert not reading.fires
+    assert "no reading of where" in reading.why
+
+
+def test_the_lab_still_runs_against_a_venue_that_is_this_process(config, log):
+    """The other half, and it matters as much.
+
+    A gate that also stopped the drive against the in-process simulator would
+    make `OpeningDriveLog.record` unreachable in every configuration: nothing
+    fills in dry run, so the once-a-day disk record would never be written by
+    anything at all. A component that can never be called is not a feature.
+    """
+    config["dry_run"] = False
+    series = _series(DAY, open_px=400.0, last_px=402.40)
+    reading = read_drive(now=_et(DAY, 9, 46), series=series, config=config,
+                         drive_log=log, venue_is_remote=False)
+    assert reading.fires
+
+
+# --------------------------------------------- the threshold that was claimed
+#
+# `OPENING_DRIVE_CONFIDENCE` said of itself that it "sits below the 0.75 live
+# threshold so this path cannot survive a switch to live mode by accident".
+# Nothing compared it to any threshold in any mode: it was written into `meta`
+# and read by nobody. These two make the sentence true.
+
+def test_the_drive_confidence_is_compared_to_the_acting_threshold(
+        tmp_path, drive_chain):
+    """An operator who raises the bar raises it for every path.
+
+    `learning_act_threshold` is an operator setting bounded (0.30, 0.99), so a
+    threshold above the drive's own 0.55 is one row away -- and until now the
+    desk would have stopped acting below 0.60 while the clock-fired path with no
+    measured edge carried on at 0.55.
+    """
+    series = _series(DAY, open_px=400.0, last_px=402.40)
+    app = _application(tmp_path, drive_chain, series,
+                       env={"TBOT_LEARNING_ACT_THRESHOLD": "0.60"})
+    try:
+        result = app.run_once(WINDOW)
+        assert not _drive_orders(result)
+        assert any("opening drive" in e and "0.60" in e for e in result.errors), \
+            f"no reason recorded; the cycle said {result.errors}"
+    finally:
+        app.close()
+
+
+def test_the_drive_does_not_propose_when_the_data_cannot_price_a_trade(
+        tmp_path, drive_chain):
+    """Every other path returns None on an untradeable data reading -- both
+    `structural_reading` and `chart_only_reading` do it on their first line, and
+    `score_contract` records it as a blocker. The drive built its intent
+    directly, so it was the one live candidate on exactly the cycles where every
+    other candidate was blocked."""
+    from tbot.app import _opening_drive_intents
+    from tbot.compute.confidence import DataAccuracy
+    from tbot.engine import CycleResult
+    from tbot.ops.health import Level
+    from tbot.web.api import DashboardState
+
+    series = _series(DAY, open_px=400.0, last_px=402.40)
+    state = DashboardState()
+    state.intraday = series
+
+    class _View:
+        def __init__(self, score):
+            self.accuracy = DataAccuracy(score=score, staleness_s=60.0,
+                                         greek_coverage=0.9, quotable_share=0.9)
+            self.vols = {}
+
+        def mark(self, occ):
+            return None
+
+    result = CycleResult(at=_et(DAY, 9, 46), level=Level.L4_FULL,
+                         market_open=True)
+    intents = _opening_drive_intents(
+        drive_chain, result, config=load_config({}), state=state,
+        drive_log=OpeningDriveLog(path=tmp_path / "drive.json"),
+        surface=None, asof=DAY, view=_View(0.40))
+    assert not intents
+    assert any("data accuracy" in e for e in result.errors), result.errors
