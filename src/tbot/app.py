@@ -1724,13 +1724,32 @@ def _make_proposer(config: dict, state: DashboardState,
                 snapshot, result, config=config, state=state,
                 drive_log=drive_log, surface=view.surface, asof=asof,
                 view=view)
+        # Everything `build_view` could not measure, recorded on EVERY cycle.
+        #
+        # This line used to sit four lines below, inside the `best_reading is
+        # None` branch, which returns immediately -- so the view's notes were
+        # recorded on exactly the cycles that cannot trade and dropped on
+        # exactly the cycles that can. The note that matters most is the one
+        # about the realised-volatility baseline: `realised_vol` returns None
+        # whenever fewer than 22 daily closes are available, the closes come
+        # from a single vendor call at `get_regime` kept only `if closes:`, and
+        # on a fresh process after a failed or empty response the baseline is
+        # absent for the whole session. Every `VolReading` is then UNKNOWN,
+        # `buyer_factor` is a neutral 1.0 for every expiry, and the volatility
+        # re-weighting is off -- silently, on precisely the cycles that can
+        # place an order. That vendor is measured to return 400 for a single
+        # cycle and 200 again minutes later, so this is the ordinary case and
+        # not a hypothetical one.
+        #
+        # The notes cost one line each and they are the difference between "the
+        # gate was off" and "nothing was wrong".
+        result.errors.extend(view.notes)
         if best_reading is None:
             # `build_view` resolves all three paths -- a corroborated story,
             # then a structural thesis, then the chart alone -- and records
             # which one carried, so there is nothing left to fall back to here.
             # The drive is still returned: it is a separate strategy, and a
             # session with no thesis is precisely the session it exists for.
-            result.errors.extend(view.notes)
             return drive_intents
 
         # What this kind of news has done before.
@@ -1759,13 +1778,184 @@ def _make_proposer(config: dict, state: DashboardState,
         # The funnel comes back from the same loop that produced the survivors,
         # so the message below names the filter that actually bit rather than
         # guessing at affordability.
+        #
+        # The delta band and the tenor floor are passed too, and they were not.
+        # `affordable_funnel` has always accepted `delta_min`/`delta_max` -- the
+        # lab books ask for them -- and the live desk asked for neither, so
+        # out-of-band contracts were scored, published to `/api/signals` as buys
+        # and sorted into the submit loop, where R4 refused them one at a time.
+        # Measured on the 2026-09-03 capture: 8 of the 25 survivors were outside
+        # 0.08-0.65, a third of the candidate budget against
+        # `max_concurrent_positions = 1` and a 30-second deadline. The tenor
+        # floor is the same defect a day earlier in the chain: R18 refuses to
+        # buy an option expiring today -- measured -4.71% per trade against
+        # other option trades, t=-10.09 -- so a universe that reaches today
+        # spends candidate slots on certain rejections. `_MIN_DTE_FLOOR` in the
+        # Strategy Lab has carried exactly this floor, for exactly this reason,
+        # while the live desk carried none.
+        #
+        # Both bands are read from the same config keys the rules read, never
+        # copied as literals, so the two cannot drift apart.
+        delta_lo = config["single_leg_delta_min"]
+        delta_hi = config["single_leg_delta_max"]
+        tenor_floor = 1          # R18: never buy an option expiring today
         rows, funnel = view.affordable_funnel(
-            config=config, max_cost=cap,
-            dte_max=config.get("max_dte", 45), limit=400)
+            config=config, max_cost=cap, dte_min=tenor_floor,
+            dte_max=config.get("max_dte", 45),
+            delta_min=delta_lo, delta_max=delta_hi, limit=400)
         if not rows:
-            result.errors.append(describe_empty_universe(
-                near=funnel["in_tenor"], affordable=funnel["affordable"],
-                quoted=funnel["quoted"], cap=cap, config=config))
+            # `describe_empty_universe` names the three filters the funnel
+            # counts. Two more now run inside the same loop and are not counted
+            # separately, so the sentence says so rather than sending the reader
+            # to a constraint that was fine -- which is the specific, plausible
+            # and wrong answer that function exists to prevent.
+            result.errors.append(
+                describe_empty_universe(
+                    near=funnel["in_tenor"], affordable=funnel["affordable"],
+                    quoted=funnel["quoted"], cap=cap, config=config)
+                + f"; the window is {tenor_floor}-{config.get('max_dte', 45)} "
+                  f"days and the band {delta_lo:.2f}-{delta_hi:.2f} delta, "
+                  f"applied here because R18 and R4 refuse outside them")
+            return drive_intents
+
+        # 7b. The two hard constraints the funnel cannot express, applied to the
+        # same universe before anything is scored.
+        #
+        # Both are refusals the trade would meet anyway, moved in front of the
+        # ranking instead of behind it. "Apply hard constraints before scoring,
+        # never after" is this repository's own rule and it has been paid for
+        # twice: once when the proposer's liquidity test disagreed with R3's,
+        # and once when ranking preceded affordability and left 23 affordable
+        # contracts unexamined for a session.
+        #
+        # (a) DECAY THE EXIT LADDER IS CERTAIN TO CHARGE. Nothing in the
+        #     eighteen rules prices theta. R6 measures the profit target against
+        #     bid-ask alone, so the only cost the gates see is the one that is
+        #     small here. `ExitRules` charges decay as `|theta| / entry_price` a
+        #     day scaled by the share of a session held, caps the hold at
+        #     `max_hold_hours` against a 6.5-hour session, and abandons the
+        #     position at `theta_budget`. A contract decaying faster than
+        #     `theta_budget * 6.5 / max_hold_hours` -- 65% of premium a day at
+        #     today's 0.20 and 2.0 hours -- therefore reaches that budget before
+        #     the clock does, on time alone, with no adverse move at all. Buying
+        #     one is buying a THETA exit, and the desk did: TSLA260904P00352500
+        #     decayed at 97.3% a day and was closed 1.34 trading hours later
+        #     having charged $15.90 against the $1.00 of spread the cost gate
+        #     had priced -- a factor of sixteen.
+        #
+        #     Measured on the 2026-09-03 capture, over the contracts inside the
+        #     $250 cap, the liquidity gate, the delta band and a tenor of one
+        #     day or more: 17 survive, and this refuses the 12 one-day contracts
+        #     -- median 95.1% a day, and the *slowest* of them 86.5% -- and none
+        #     of the five at six and eight days, whose fastest is 29.7%. Nothing
+        #     at all sits between 29.7% and 86.5%, so the 65% ceiling falls in an
+        #     empty band rather than through a population: it is not a number
+        #     chosen to cut the distribution at a convenient place. The
+        #     eight-day contract this audit names as the better trade,
+        #     TSLA260911C00420000, is among the five kept.
+        #
+        #     A non-negative theta is unmeasured, not slow. `chain._f`
+        #     substitutes 0.0 for an absent, empty or `--` field -- 637 of the
+        #     capture's 4,720 rows carry exactly 0.0 -- and a long option does
+        #     not decay at nothing, so it is charged at the same
+        #     `assumed_daily_decay` the exit ladder will manage it under, 118.8%
+        #     a day, which is over the ceiling. Unknown is not zero, and zero is
+        #     the permissive answer here. It costs nothing measured: none of
+        #     those 17 contracts has a non-negative theta.
+        #
+        # (b) THE EVENT PREMIUM R10 ALREADY REFUSES. `Engine._term_structure`
+        #     now feeds `RuleContext.front_iv`/`baseline_iv` from the same
+        #     snapshot every candidate is priced from, so `r10_event_guard` is
+        #     live: it refuses a contract expiring within a day of the session
+        #     whenever the nearest expiry's at-the-money implied volatility
+        #     stands `event_iv_kink_threshold` or more above the median of the
+        #     next three. On the 2026-09-03 capture that kink is 28.0 points --
+        #     72.6% at one day against 44.6%, 46.2% and 43.3% behind it. The
+        #     proposer scored those contracts anyway. The front expiry is where
+        #     the premium lives and where the $250 cap pushes the affordable
+        #     set, so this is the constraint most worth applying early.
+        #
+        #     Read from `view.vols`, which is `assess_volatility` on this same
+        #     snapshot and this same `asof` -- the identical call the engine
+        #     makes, so there is no second walk of the book and no second
+        #     answer. `_cheap_survives_trimming` only ever replaces `realised`,
+        #     never `implied`, so the implieds here are the engine's exactly.
+        #     Thresholds and arithmetic are R10's, and
+        #     `test_every_intent_the_proposer_emits_would_pass_the_rules_it_will_meet`
+        #     fails the build if the two ever disagree.
+        #
+        # Neither can admit a contract. Both are filters over the set the funnel
+        # already returned, so the candidate universe after this block is a
+        # subset of the universe before it, always.
+        import math
+        from statistics import median
+
+        from tbot.risk.exits import SESSION_HOURS, ExitRules
+
+        # The rules the engine is actually exiting on when it has published
+        # them, and its own defaults otherwise -- the same fallback
+        # `/api/positions` uses, so the entry gate and the exit ladder cannot
+        # disagree about the budget. `app.build` constructs its `Engine` without
+        # an `exit_rules` argument today, so both sides read `ExitRules()` and
+        # the two answers are identical. The moment the engine is given custom
+        # rules, `dashboard.exit_rules = engine.exit_rules` in `build` -- the
+        # one-line edit `DashboardState.exit_rules` already documents for
+        # `/api/positions` -- becomes load-bearing for this gate as well, and
+        # without it the entry ceiling would be computed from a budget the exit
+        # ladder is not using.
+        exit_rules = getattr(state, "exit_rules", None) or ExitRules()
+        decay_ceiling = (exit_rules.theta_budget * SESSION_HOURS
+                         / exit_rules.max_hold_hours)
+
+        implieds = [r.implied for _e, r in sorted(vols.items())
+                    if r.implied is not None and math.isfinite(r.implied)
+                    and r.implied > 0]
+        kink = (implieds[0] - median(implieds[1:4])
+                if len(implieds) >= 2 else None)
+        kink_threshold = config.get("event_iv_kink_threshold", 0.15)
+        # R10's own expression for "the front of the curve": `ctx.asof` plus a
+        # day. `ctx.asof` is `market_date` of the engine's clock, and `result.at`
+        # is that clock -- `Engine.tick` stamps the cycle with it before any of
+        # this runs -- so the two dates are the same date. `view.asof` is
+        # deliberately not used: it is the *snapshot's* market date, which on a
+        # book carried across a session boundary is a day behind, and a cutoff a
+        # day early would quietly stop matching the rule it is standing in for.
+        kinked_through = market_date(result.at) + dt.timedelta(days=1)
+
+        def _daily_decay(row) -> float:
+            """This contract's decay as a share of its premium, per day."""
+            q = view.quote(row.occ_symbol)
+            theta = None if q is None else q.theta
+            if theta is None or theta >= 0.0 or row.premium <= 0:
+                return exit_rules.assumed_daily_decay
+            return abs(theta) / row.premium
+
+        refused = {"decay over the theta budget": 0,
+                   "front-expiry event premium": 0}
+        kept: list = []
+        for row in rows:
+            if _daily_decay(row) > decay_ceiling:
+                refused["decay over the theta budget"] += 1
+                continue
+            if (kink is not None and kink >= kink_threshold
+                    and row.expiry <= kinked_through):
+                refused["front-expiry event premium"] += 1
+                continue
+            kept.append(row)
+        universe = len(rows)
+        rows = kept
+        why_refused = ", ".join(f"{n} {why}" for why, n in refused.items() if n)
+        kink_says = (f"front-expiry kink {kink:.1%} against a "
+                     f"{kink_threshold:.0%} threshold"
+                     if kink is not None else
+                     "no term structure to read a front-expiry kink from")
+        if not rows:
+            result.errors.append(
+                f"{universe} contracts cleared the cap, the liquidity gate and "
+                f"the {delta_lo:.2f}-{delta_hi:.2f} delta band, and none "
+                f"cleared the entry constraints ({why_refused}); the decay "
+                f"ceiling is {decay_ceiling:.0%} of premium a day and "
+                f"{kink_says}")
             return drive_intents
         # `view.gamma` is the line that stops `read_gamma_regime` being computed
         # every cycle and consumed by nothing. Its own docstring says where it
@@ -1935,6 +2125,14 @@ def _make_proposer(config: dict, state: DashboardState,
             best = max((s.confidence for s in signals), default=None)
             reasons = ", ".join(f"{count} {why}"
                                 for why, count in dropped.items() if count)
+            # What the entry constraints removed before any of this ran, said
+            # here rather than nowhere. A cycle whose universe was mostly
+            # refused on decay and then scored nothing has two facts in it, and
+            # reporting only the second one sends the reader to the ranker.
+            if why_refused:
+                result.errors.append(
+                    f"{universe - len(rows)} of {universe} candidates were "
+                    f"refused before scoring ({why_refused})")
             if signals:
                 head = (f"{len(rows)} contracts scored, 0 actionable: "
                         f"best confidence {best:.2f} against a "
@@ -1951,9 +2149,54 @@ def _make_proposer(config: dict, state: DashboardState,
                     f"every one fell below both the show threshold and the "
                     f"{act_threshold:.2f} act threshold")
 
-        # Cheapest friction first: the daily cost budget is finite, so the order
-        # of consideration decides what gets it.
-        intents.sort(key=lambda i: i.round_trip_friction() or float("inf"))
+        # Cheapest ROUND TRIP first, and a round trip is spread plus decay.
+        #
+        # This was `round_trip_friction()` alone, and with
+        # `max_concurrent_positions = 1` the first intent that clears the
+        # eighteen rules is the only trade of the cycle -- so this line, not the
+        # confidence score, chooses the contract. Absolute spread in dollars
+        # falls with premium and with tenor, so ordering by it ordered by
+        # cheapness and shortness, which on this universe is ordering by decay
+        # descending: the sort minimised the one cost the gates price and
+        # maximised the one nothing prices at all.
+        #
+        # The stated rationale was that the daily cost budget is finite, and the
+        # measurement does not support it. R7's budget is $25 a day at the $500
+        # float against $1-$7 of spread a round trip on the affordable book, so
+        # it has never been the binding constraint; decay on the same contracts
+        # runs three to sixteen times the spread. Measured on the live trade
+        # this sort chose: $1.00 of spread against $15.90 of decay over a
+        # 1.34-hour hold, while the eight-day contract three places down the
+        # list cost $3.00 and $8.25 -- $11.25 against $16.90. The sort took the
+        # more expensive trade because it looked cheaper on the only axis
+        # anyone measured.
+        #
+        # Both terms are already in hand and both are the exit ladder's own
+        # arithmetic: `max_hold_hours` against a 6.5-hour session is the most
+        # decay any position can be charged before TIME closes it, so this is a
+        # bound on the round trip rather than an estimate of it. An unmeasured
+        # theta is charged at `assumed_daily_decay`, the same worst case the
+        # ladder will manage it under -- unreachable for these intents, which
+        # are refused above, and correct for anything that reaches here later.
+        #
+        # A sort adds nothing to the list. Every intent here has already cleared
+        # every gate and still faces all eighteen rules; what changes is which
+        # of them the one open slot is offered to first.
+        def _round_trip_cost(intent) -> float:
+            friction = intent.round_trip_friction()
+            if friction is None:
+                return float("inf")
+            decay = 0.0
+            for leg in intent.legs:
+                th = leg.quote.theta
+                mid = leg.quote.mid or 0.0
+                per_share = (exit_rules.assumed_daily_decay * mid
+                             if th is None or th >= 0.0 else abs(th))
+                decay += per_share * leg.ratio
+            hold = exit_rules.max_hold_hours / SESSION_HOURS
+            return friction + decay * hold * 100.0 * intent.quantity
+
+        intents.sort(key=_round_trip_cost)
         return drive_intents + intents
 
     return propose
