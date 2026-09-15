@@ -602,6 +602,104 @@ handles it).
 
 ---
 
+## 10. Measured 2026-09-15, and reported nowhere else
+
+Three results that existed only in a chat transcript. Each was measured; each
+changes a decision; none of them was written down until now.
+
+### 10.1 The opening-window hypothesis, on a year of real data
+
+The operator's hypothesis, in their words: *"Tesla has expiry of Monday,
+Wednesday and Friday right? So mostly Tesla makes money in the opening of the
+session ... in just one or two hours you make the most profit. And the premium
+for that particular day will be less."*
+
+Three claims that can fail separately, tested separately against **251 sessions
+/ 97,468 one-minute bars** fetched from a source whose robots.txt was checked
+first (`api.marketdata.app`: no blanket disallow, names `anthropic-ai` with
+`Allow: /`). Yahoo was **rejected** -- blanket `User-agent: * / Disallow: /`.
+Stooq was **rejected** -- a JavaScript proof-of-work interstitial is an explicit
+technical measure against automated access.
+
+| claim | verdict | the numbers |
+|---|---|---|
+| **C1** Mon/Wed/Fri expiries | **half true, and young** | the structure has existed only since **2026-02-02** -- 32 weeks. The 20 weeks before it were Friday-only, verified independently (Mon/Wed expiries return `no_data`). Same-day expiry exists on **46% of sessions**, essentially never Tue or Thu |
+| **C2** most of the move is in the open | **CONFIRMED as a fact** | first 2h carry **46.4% of the day's path** against 30.8% if uniform; 09:30-10:00 minute bars move **3.06x** the 14:00 bars. n=248, above the floor |
+| **C2** ...and it is therefore an edge | **NOT SUPPORTED** | the repo's own entry rule over those sessions: **t = 0.37 / 1.87 / 0.84** at 30m / 1h / 2h. None significant, against an unconditional control of -2 to +3 bp. The split-half at 2h (+4.2bp vs +14.9bp) is not stable |
+| **C3** cheaper premium pays more | **first half confirmed, second REFUTED** | premium does fall and leverage does rise toward expiry (n>=40/bucket). But at 30m, 1h **and** 2h the 1-3 DTE bucket is the **worst** of the three: its p10 is **-55.9%** at 30m against -37.2% at 8-14 DTE. **It loses faster than it wins** |
+
+**The operator was right about something this repo had wrong.** The 65%/day
+decay ceiling is *not* an independent finding about 0DTE -- it is
+`theta_budget * SESSION_HOURS / max_hold_hours`, so at a 30-minute hold it
+becomes **260%/day and admits every expiry-day contract**. It is an artifact of
+the two-hour hold. Shortening the hold still does not make the near-dated
+contract win.
+
+**THE LIMIT THAT MATTERS MORE THAN ANY RESULT ABOVE.** No intraday option prices
+exist for this account at any price. Every historical option row reachable is a
+**16:00 ET snapshot**, confirmed on two independent endpoints; an intraday
+datetime is silently rounded to the close. So the real P&L of buying a 0/1-DTE
+contract at 09:46 and selling it at 10:16 **has never been measured** -- not by
+this analysis, and not by the repo's own 270-window replay. Every option return
+above is MODELLED from published greeks, never recorded, and the model holds
+implied volatility constant, which **flatters** the near-dated contract because
+front-expiry IV typically falls through the morning.
+
+**What would settle it:** one month of intraday option quotes at 1-5 minute
+resolution for the front two expiries. The bot already writes `chain_summary`
+every cycle and stores **no per-contract quotes**; a recorder covering
+09:30-11:30 is the cheapest path and needs no vendor.
+
+### 10.2 The per-contract cap at a $1,000 float
+
+Swept **every $25 from $50 to $1,000** against the repo's captured chain.
+
+* **Intraday, the curve is flat.** Median break-even is **$1.30-$1.45 (0.35-0.42%
+  of spot) at every cap from $125 to $1,000** -- an 11% spread across a 700%
+  change in cap. Marginal value of the next $25 measured **$0.00 at 12 of 38
+  steps and negative at 8**. Break-even is friction-per-share over delta, and
+  both scale with the cap, so the ratio is invariant.
+* **The identity underneath it.** Under the contract's own implied vol, expected
+  P&L of buying at the ask and selling at the bid is **exactly -(spread + fees)**
+  -- verified by Monte Carlo, 400,000 paths per contract, drift zero to within
+  error against $4-$20 of friction. **The cap does not choose between positive
+  and negative expectancy. It chooses the size of the negative number.**
+* **Required win rate: 52.96% at $250, 53.67% at $300, 54.35% at $450.**
+  Demonstrating any of them at 80% power needs **810-1,900 graded round trips**.
+* **$250 stays**, and the $1,000 float is not a reason to raise it: the loss rate
+  is the same *percentage* at every cap, so a bigger cap only raises the dollars.
+* Caps that are simply wrong: **$50-$100** (zero tradeable contracts -- a halt
+  wearing the costume of a limit); **above $500** (R2 refuses any position over
+  half of equity and BOUNDS caps that fraction); **$1,000** (per-trade friction
+  equals the entire daily friction budget).
+* The standing **$15-46 round trip** figure describes contracts with a **median
+  ask of $1,035** -- four times any reachable cap. Inside a $250 cap the measured
+  median round trip is **$5.00**. R6, the cost gate, is consequently **inert**:
+  17 of 17 affordable contracts clear it.
+
+### 10.3 A config change can pass 2,449 tests and not take effect
+
+Measured, on this machine, today. The float was moved to $1,000 in `DEFAULTS`,
+the suite was green, the service was restarted -- and `/api/status` still read
+`capital: 500.0`.
+
+`~/.trading-bot/config_cache.json` held five stale rows, and the settings cache
+**outranks the built-in configuration** by design. `config_sync` reported the
+drift correctly and the documented remedy cleared it, but **nothing failed**:
+not a test, not a boot check, not a panel. It was caught only because the
+running value was read back rather than the commit being trusted.
+
+**The lesson is not about capital.** Any operator-facing default -- a halt
+fraction, a contract cap, a threshold -- can be changed, committed, tested,
+deployed, and silently not applied. **After changing a default, read it back off
+`/api/status` or the drift report.** A green suite says the code is right about
+the file; it says nothing about which file the running process is reading.
+
+Worth a boot-time check that logs at WARNING when the cache disagrees with
+`DEFAULTS`, which is a smaller change than the class of bug it closes.
+
+---
+
 ## Credentials
 
 `.env` is mode 600 and gitignored. `SUPABASE_DB_URL`, `OPENROUTER_API_KEY` and a
