@@ -30,7 +30,15 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
-from tbot.broker.base import VENUE_UNKNOWN, Broker, Fill, PlacedOrder
+from tbot.broker.base import (
+    VENUE_UNKNOWN,
+    Broker,
+    Fill,
+    PlacedOrder,
+    Protection,
+    ProtectionState,
+    protective_client_order_id,
+)
 from tbot.compute.timeto import expiry_moment, market_date
 from tbot.data.chain import ChainSnapshot
 from tbot.data.news import NewsCluster, NewsItem, cluster_items, score_cluster
@@ -43,6 +51,7 @@ from tbot.ops.health import (
 )
 from tbot.risk.drawdown import CLEAR_COMMAND, DrawdownHalt, float_state
 from tbot.risk.exits import (
+    MIN_TICK,
     ExitRules,
     exit_limit,
     sellable_mark,
@@ -63,7 +72,77 @@ from tbot.risk.rules import RiskDecision, RuleContext, Verdict, evaluate
 
 log = logging.getLogger(__name__)
 
-__all__ = ["EXIT_BUDGET_FLOOR_S", "VENUE_FILL_KEY_PREFIX", "CycleResult", "Engine"]
+__all__ = [
+    "EXIT_BUDGET_FLOOR_S",
+    "PROTECTIVE_LIMIT_SLIP_FRACTION",
+    "PROTECTIVE_ORDERS_KEY",
+    "VENUE_FILL_KEY_PREFIX",
+    "CycleResult",
+    "Engine",
+]
+
+PROTECTIVE_ORDERS_KEY = "protective_orders_enabled"
+"""The one config key that arms the standing sell. ``False`` in ``DEFAULTS``.
+
+**What the standing sell is for.** Every exit in :mod:`tbot.risk.exits` is a
+rule this process evaluates in memory, once a cycle. Nothing closes a position
+if the process is not running -- not a crash, not a deploy, not a laptop that
+sleeps -- and the affordable universe this bot trades decays 9% to 94% a day,
+half the premium to time alone in 0.5 to 5.3 days, towards an expiry that is
+worthless because every contract under the cap is out of the money. A
+venue-resident protective order is the one exit that does not need us alive.
+
+Spelled here rather than imported, because the engine may not import an
+adapter: ``tbot.broker.webull`` is one venue of several this ABC exists to
+allow, and an engine that imported it would make the decision path depend on
+which venue happens to be installed. The duplication is held in place by
+``test_the_protective_config_key_never_drifts_from_the_adapter`` rather than by
+memory -- the same arrangement ``base._PROTECTION_STATE_BY_WORD`` already uses
+for the venue's status words, and for the same reason.
+
+The spelling matters beyond tidiness: ``config.ENV_OVERRIDES`` auto-generates
+``TBOT_PROTECTIVE_ORDERS_ENABLED`` from the ``DEFAULTS`` key, so a name outside
+that pattern is *silently* nothing -- the operator sets it, the value is
+coerced, stored and shown in the settings table, and no part of the system ever
+looks at it.
+
+Absent means off. A config that has never heard of the key is a config from
+before this feature existed, and the answer for one of those is not "place
+standing sells at the venue".
+"""
+
+PROTECTIVE_LIMIT_SLIP_FRACTION = 0.10
+"""How far below its stop a protective limit sits when no spread can be read.
+
+A STOP_LOSS_LIMIT and not a STOP_LOSS, because this venue accepts no market
+order on an option at all -- and because an unbounded exit on a book whose
+options under $0.25 have a median spread of 100% of mid is not a protective
+order, it is a donation. So the order carries a limit, and the limit has to be
+far enough below the trigger that the order actually fills when it converts.
+
+The measured spread of the contract wins wherever there is one, and it may only
+ever *widen* this gap, never narrow it: the book widens as it moves, and the
+moment a protective stop fires is exactly the moment the quote that was
+measured at entry is least like the quote that is there now. Under-slipping
+does not lose a little money, it produces a converted limit resting above the
+market -- an order that reports itself WORKING over a position nothing is
+actually selling, which is the one failure strictly worse than having no
+protective order at all, because nothing goes looking for it.
+
+0.10 of the stop is a **bound, not an estimate**, in the same shape as
+``ExitRules.assumed_daily_decay``. R6's ``max_spread_fraction`` is 0.05 of mid,
+so the widest contract the risk engine will ever let this account own has a
+spread of 5% of mid at entry, and cheaper contracts are wider: the 2026-09-10
+live Cboe book, over the 139 contracts passing every risk filter, puts the half
+spread at a median 0.88% of entry and a p90 of 1.39% -- a full spread of 2.78%
+at the p90 -- while options under $0.25 run to 100% of mid. Two full
+worst-permitted spreads is the widest gap that is still recognisably a limit.
+
+**Widening it cannot book a worse price**, which is why the conservative
+direction is down rather than up: a marketable sell fills at the best *bid*,
+not at its own limit. ``exit_limit`` already carries the same reasoning and the
+same measurement for the in-process exit.
+"""
 
 STRANDED_AFTER_CYCLES = 5
 """Consecutive open-session cycles of a bid-less quote before a position is
@@ -473,6 +552,77 @@ class Engine:
     See :data:`UNFILLED_EXIT_CYCLES`. Reset the moment an exit fills, and
     dropped when the position leaves the book.
     """
+    protection: dict[str, Protection] = field(default_factory=dict)
+    """What the venue said about each open position's standing sell, this cycle.
+
+    Keyed by OCC symbol, **rebuilt from scratch every cycle** and cached across
+    none of them. A protective order is a fact about the venue's book at one
+    instant and nothing else; a reading kept from the last cycle would be an
+    assertion that an order is still resting, made on evidence that has since
+    expired. ``Protection.read_at`` carries when the venue answered.
+
+    Empty while the feature is off, while the bot is in dry run, and for every
+    broker that has no ``protect`` method -- which is every broker except a real
+    venue adapter. That is what makes this whole feature inert by default.
+
+    The four things this repository asks be named before a feature is called
+    finished:
+
+    * **Writer and its cadence.** :meth:`_refresh_protection`, once per cycle,
+      immediately after ``reconcile`` and before the exit stage, plus
+      :meth:`_arm_protection` and :meth:`_maintain_protection`, which overwrite
+      the entry for a position they have just acted on.
+    * **Reader, and where it is visible.** :meth:`_release_before_exit` reads it
+      to decide whether an exit may be submitted at all, and
+      :meth:`_maintain_protection` reads it to decide whether to place, amend
+      or do nothing. Everything an operator needs is pushed to
+      ``CycleResult.errors``, which ``app._record_refusals`` writes to the
+      rejection table and the dashboard renders.
+    * **Across a restart.** Gone, and that is correct: it is rebuilt from the
+      venue on the first successful reconcile of the new process, and the id it
+      is rebuilt under is a pure function of the position
+      (:func:`tbot.broker.base.protective_client_order_id`), so the new process
+      computes the same 32 characters and finds its own order waiting.
+    * **Which venue is asking.** The id digests ``broker.venue``, and
+      ``Protection.venue`` carries the answer back, so a second venue's book
+      can never be read as this one's.
+    """
+
+    _protected_since: dict[str, dt.datetime] = field(default_factory=dict)
+    """OCC -> the ``opened_at`` a standing sell was placed under, while it rests.
+
+    The address book for :meth:`_maintain_protection`'s release-on-close pass.
+    ``release_protection`` needs the position's ``opened_at`` to recompute the
+    id, and a position that has left the book has also left
+    ``portfolio.open_positions`` -- so by the time the release is needed there
+    is nowhere else to read it from.
+
+    Written when a placement comes back WORKING and when a read finds one
+    working (which is how a restarted process re-adopts the order it left
+    behind), and dropped the moment the venue confirms the order is gone.
+
+    In memory, and lost on a restart. The consequence is stated rather than
+    hidden: a position that closes while this process is *down* leaves its
+    standing sell resting until the venue expires it at the close, because the
+    order is DAY. ``reconcile`` reports it -- ``webull._describe_foreign`` logs
+    a resting stop under its own name rather than as a stranger's order -- so it
+    is visible; it is not automatically withdrawn, and nothing here pretends
+    otherwise.
+    """
+
+    _deferred_exit_cycles: dict[str, int] = field(default_factory=dict)
+    """Consecutive cycles an exit was held back by the protective interlock.
+
+    The sibling of :attr:`_unfilled_exit_cycles`, and it exists for the same
+    reason: "a clean exit is a failure -- supervise for silence, not only for
+    exceptions". An exit that is never *submitted* leaves no order, so nothing
+    in the non-fill counter can ever see it, and the sentence it writes to
+    ``CycleResult.exits`` is read for a length and by nothing else.
+
+    Reset the moment an exit is allowed through, and dropped when the position
+    leaves the book. Read by :meth:`exit_findings`.
+    """
+
     _no_bid_cycles: dict[str, int] = field(default_factory=dict)
     """Consecutive open-session cycles a held contract has had no bid.
 
@@ -661,6 +811,7 @@ class Engine:
         #    to stop the exit stage from closing a position.
         first_reconcile = not self.reconciled
         found: list[PlacedOrder] = []
+        reconciled_now = False
         left = self.deadline_s - (time.monotonic() - started)
         if first_reconcile or left >= self.discovery_floor_s:
             try:
@@ -671,6 +822,7 @@ class Engine:
                 self._offer_budget(started)
                 found = list(self.broker.reconcile() or [])
                 self.reconciled = True
+                reconciled_now = True
             except Exception as exc:
                 result.errors.append(f"reconcile: {type(exc).__name__}: {exc}")
                 if first_reconcile:
@@ -692,6 +844,42 @@ class Engine:
         except Exception as exc:
             log.exception("venue fill discovery failed; the book is unchanged")
             result.errors.append(f"discovery: {type(exc).__name__}: {exc}")
+
+        # 4a. What the venue says is standing against each open position.
+        #
+        #     Built from **this** cycle's reconcile and from nothing else, and
+        #     acted on only where that reconcile actually succeeded. A cycle
+        #     whose reconcile raised, or whose reconcile the discovery floor
+        #     skipped, reads UNKNOWN for every position and asks the venue
+        #     nothing further.
+        #
+        #     That asymmetry is the whole of it. ``reconcile`` had already to be
+        #     made to *raise* rather than return an empty list, because
+        #     "returning an empty list on a network error would declare the
+        #     venue empty". Here the empty answer does not open a position -- it
+        #     says *this position is naked*, and the only sane response to naked
+        #     is to place a protective sell, on top of the one that is very
+        #     possibly already resting. One long contract with two sells against
+        #     it is a naked short the moment the first fills, which is strictly
+        #     worse than the unprotected position it was trying to fix.
+        #
+        #     Before the exits, because the exit interlock reads it: an exit
+        #     must release the standing sell before submitting its own.
+        #
+        #     A no-op -- not one request, not a cheaper one -- while the switch
+        #     is off, while the bot is in dry run, or against any broker that is
+        #     this process rather than a socket. See :meth:`_protective_venue`.
+        try:
+            self._refresh_protection(now, result, reconciled=reconciled_now)
+        except Exception as exc:
+            # A cycle never raises, and the stage that decides whether a
+            # *second* sell may be placed is the last one allowed to take the
+            # loop down: an empty map reads UNKNOWN everywhere, which places,
+            # amends and cancels nothing.
+            log.exception("the protection map could not be built; every "
+                          "position reads UNKNOWN for this cycle")
+            self.protection = {}
+            result.errors.append(f"protection: {type(exc).__name__}: {exc}")
 
         # 5. Exits, before anything else and before the may_open gate.
         #
@@ -722,7 +910,35 @@ class Engine:
                 log.exception("the unfilled-exit count could not be read; "
                               "trading is unaffected")
 
-        # 5a. The approval gate. **After the exits, deliberately.**
+            # 5a. The standing sell, maintained. **After the exits, never
+            #     before.**
+            #
+            #     An exit that has just closed a position must not race a
+            #     reprice. Run first, this stage would ratchet -- or re-place --
+            #     a protective sell on a lot the same cycle is about to sell,
+            #     and the order it left behind would be a naked short seconds
+            #     later, resting at a venue with nothing watching it. Run last,
+            #     it reads a book the exits have already emptied and has
+            #     nothing to do.
+            #
+            #     Inside ``may_close`` with the exits, and that costs nothing:
+            #     every level except ``L0_HALTED`` answers True, and L0 returns
+            #     the cycle two hundred lines above this. What it buys is that
+            #     placing a closing order at the venue is gated exactly where
+            #     closing a position in this process is, rather than in a second
+            #     place that could drift away from it.
+            #
+            #     Not running this stage cancels nothing -- a resting order goes
+            #     on resting -- which is what keeps it consistent with the rule
+            #     that no halt, gate or budget may take a protective order off.
+            try:
+                self._maintain_protection(now, marks, snapshot, result)
+            except Exception as exc:
+                log.exception("the standing sells could not be maintained; "
+                              "in-process exits are unaffected")
+                result.errors.append(f"protection: {type(exc).__name__}: {exc}")
+
+        # 5b. The approval gate. **After the exits, deliberately.**
         #
         # A halted desk may not add risk and must still be able to shed it. The
         # exit stage above has already run on this cycle and is gated on
@@ -900,6 +1116,20 @@ class Engine:
                 self._record_entry(order, now)
                 self.portfolio.apply_order(order)
                 self._record(order)
+                # The standing sell goes on the lot on the cycle that bought
+                # it, not the next one. **After the book, deliberately**: the
+                # protective order covers the whole held quantity, and the only
+                # place the held quantity is known is the position the fill has
+                # just created -- an order's own `intent.quantity` is what was
+                # asked for, and a partial fill makes those two different
+                # numbers. Selling the size that was asked for rather than the
+                # size that arrived is a naked short of the difference.
+                #
+                # Waiting a cycle sounds harmless and is not: the gap is a
+                # whole cadence, sixty seconds live, and the cycle that opened
+                # a position is exactly the one that can end in a crash, a
+                # deploy or a laptop lid.
+                self._arm_protection(order, now, result)
             except Exception as exc:
                 # The outcome is unknown, so the key is not retired: the next
                 # cycle's identical proposal reuses it and the venue returns the
@@ -1408,10 +1638,13 @@ class Engine:
         # the fallback only fills a gap, and only for contracts the book holds.
         from_memory: set[str] = set()
         by_symbol = self._held_quote_map(snapshot, now, remembered=from_memory)
-        # A position that has left the book stops being counted for non-fills.
-        for occ in [o for o in self._unfilled_exit_cycles
-                    if o not in {p.occ_symbol for p in self.portfolio.open_positions}]:
+        # A position that has left the book stops being counted for non-fills,
+        # and for exits the protective interlock held back.
+        held_now = {p.occ_symbol for p in self.portfolio.open_positions}
+        for occ in [o for o in self._unfilled_exit_cycles if o not in held_now]:
             self._unfilled_exit_cycles.pop(occ, None)
+        for occ in [o for o in self._deferred_exit_cycles if o not in held_now]:
+            self._deferred_exit_cycles.pop(occ, None)
         for pos in list(self.portfolio.open_positions):
             # Per position, not per stage.
             #
@@ -1500,6 +1733,30 @@ class Engine:
                 if self.dry_run:
                     self._log_exit(closed, pos, decision, "dry run")
                     continue
+                # **The standing sell comes off before ours goes on.**
+                #
+                # A venue-resident STOP_LOSS_LIMIT and this exit are two sells
+                # against one long contract. Both are live; one fills; the
+                # other is now a naked short of an option the account does not
+                # own, at a venue, with nothing watching. That is strictly
+                # worse than every outcome the exit was trying to avoid, and it
+                # is the case that killed four designs of this feature.
+                #
+                # So the order of operations is release, confirm, *then*
+                # submit -- and a release the venue will not confirm stops the
+                # exit for this cycle. A position held one more cycle is
+                # recoverable and is still covered by the protective order that
+                # would not go away; a naked short is neither.
+                blocked = self._release_before_exit(pos, now)
+                if blocked is not None:
+                    # Counted, because an exit that is never submitted leaves
+                    # no order for `_count_the_non_fill` to see. See
+                    # `_deferred_exit_cycles`.
+                    self._deferred_exit_cycles[pos.occ_symbol] = (
+                        self._deferred_exit_cycles.get(pos.occ_symbol, 0) + 1)
+                    self._log_exit(closed, pos, decision, blocked)
+                    continue
+                self._deferred_exit_cycles.pop(pos.occ_symbol, None)
                 key = self._idempotency_key(intent, now, kind="exit")
                 try:
                     # A floor, not the remaining cycle. See `_offer_budget`:
@@ -1591,6 +1848,17 @@ class Engine:
                 f"cancelled unfilled on {n} consecutive cycles. The rules have "
                 f"decided to be out of this position and the venue is not "
                 f"taking the offer; it is still open and still at risk.")
+        for occ, n in sorted(self._deferred_exit_cycles.items()):
+            if n < UNFILLED_EXIT_CYCLES:
+                continue
+            # The same failure by the other route, and it is quieter: no order
+            # was ever placed, so the non-fill counter above cannot see it.
+            out.append(
+                f"EXIT NOT SENT: {occ} has had its exit held back on {n} "
+                f"consecutive cycles because the standing sell at the venue "
+                f"could not be confirmed withdrawn. The position is still "
+                f"covered by that protective order and by nothing else, and "
+                f"the rules want out of it.")
         return out
 
     @staticmethod
@@ -1701,6 +1969,519 @@ class Engine:
         line = f"{pos.occ_symbol} {what} [{outcome}] @{at}"
         sink.append(line)
         log.info("exit: %s", line)
+
+    # ------------------------------------------------------- the standing sell
+    #
+    # One venue-resident STOP_LOSS_LIMIT / SELL_TO_CLOSE / whole held quantity /
+    # DAY per open position, and it is that position's **only** sell order at
+    # the venue at any instant.
+    #
+    # Everything below is a no-op while the feature is off, while the bot is in
+    # dry run, or against a broker that has no `protect` method -- which is
+    # every broker except a real venue adapter. `SimulatedBroker`, the Strategy
+    # Lab and every backtest are untouched by design: a protective order inside
+    # the simulator would not survive this process dying, and must not pretend
+    # to.
+    #
+    # Two rules run through all of it and neither is negotiable.
+    #
+    # **Unknown is never none.** An unreadable or skipped read yields
+    # `ProtectionState.UNKNOWN`, which places, amends and cancels nothing. NONE
+    # says "this position is naked", and the cure for naked is to place a sell
+    # -- on top of the one already resting.
+    #
+    # **No halt, gate or budget may cancel a protective order.** They all gate
+    # OPENING. A SELL_TO_CLOSE at the venue is the risk reduction they exist to
+    # permit, and a halt that withdrew the standing sells would take the desk's
+    # protection off at exactly the moment it decided things were going badly.
+    # Nothing here is passed a cycle budget either, for the same reason
+    # `EXIT_BUDGET_FLOOR_S` exists: an exit is never refused for want of time,
+    # and this is the exit that outlives the process.
+    def _protective_venue(self):
+        """The broker, when it can hold a standing sell. Otherwise ``None``.
+
+        Three conditions, and every one of them is a reason to do **nothing at
+        all** rather than something cheaper.
+
+        * The switch. Off in ``DEFAULTS`` and off until an operator turns it on,
+          because no order of any type has ever been placed through this
+          repository's venue adapter: that options accept STOP_LOSS_LIMIT, that
+          a sell on an option can only be DAY, and that MARKET is unsupported
+          are *documented and not measured*. See :data:`PROTECTIVE_ORDERS_KEY`.
+        * ``dry_run``. A standing sell is an order at a venue, and dry run means
+          no order of any kind. Not reading either: the question costs a round
+          trip and its answer is known.
+        * The four methods. Duck-typed on the precedent ``health`` sets
+          (``base.py``): a broker that has them is on the far side of a socket;
+          a broker that has none **is this process**, and is reachable exactly
+          when the loop asking the question is running.
+
+        All four are asked for rather than only ``protect``, which the
+        specification names. A venue that could place a standing sell but not
+        read or release one would be worse than one that can do neither: the
+        release is what stops an exit resting beside it.
+        """
+        if self.dry_run:
+            return None
+        if not bool(self.config.get(PROTECTIVE_ORDERS_KEY, False)):
+            return None
+        broker = self.broker
+        for name in ("protect", "reprice_protection", "release_protection",
+                     "protection_state"):
+            if not callable(getattr(broker, name, None)):
+                return None
+        return broker
+
+    def _protective_id(self, broker, pos) -> str | None:
+        """The one id this position's standing sell is ever placed under.
+
+        ``None`` when it cannot be computed, which happens for exactly one
+        reason: the book has no timezone-aware ``opened_at`` for the position.
+        The id digests that stamp's *spelling*, so a naive one read back as
+        Eastern would give one position two identities and two standing sells;
+        :func:`tbot.broker.base.protective_client_order_id` raises rather than
+        guess, and a position that reaches here without a zone is one replayed
+        off a ledger written before the column existed.
+
+        Such a position is managed by this process's own exits alone. That is
+        recorded out loud rather than silently tolerated -- see
+        :meth:`_refresh_protection`.
+        """
+        opened_at = getattr(pos, "opened_at", None)
+        if opened_at is None or opened_at.tzinfo is None:
+            return None
+        if opened_at.utcoffset() is None:
+            return None
+        try:
+            return protective_client_order_id(
+                getattr(broker, "venue", None) or VENUE_UNKNOWN,
+                pos.occ_symbol, opened_at)
+        except ValueError:
+            return None
+
+    def _unread(self, coid: str | None, now: dt.datetime, broker) -> Protection:
+        """The reading for a question that was not answered on this cycle.
+
+        ``UNKNOWN`` with no numbers on it. A price published beside a state that
+        was not read off a row is a number something downstream would ratchet
+        against, on no evidence that the order it describes exists.
+        """
+        return Protection(client_order_id=coid or "",
+                          state=ProtectionState.UNKNOWN,
+                          venue=getattr(broker, "venue", None) or VENUE_UNKNOWN,
+                          read_at=now)
+
+    def _refresh_protection(self, now: dt.datetime, result: CycleResult, *,
+                            reconciled: bool) -> None:
+        """Rebuild :attr:`protection` from this cycle's reconcile. (a)
+
+        ``reconciled`` is whether *this* cycle's ``reconcile`` actually
+        returned. When it did not -- it raised, or the discovery floor skipped
+        it -- the venue is not asked anything further and every held position
+        reads UNKNOWN. A call that was not made is not an empty venue, and an
+        empty venue here would be a position declared naked.
+
+        Rebuilt rather than updated, so nothing survives a cycle in which it was
+        not re-established. A stale WORKING would say a position is protected on
+        evidence that has expired, which is the reading that lets an exit rest
+        beside an order nobody confirmed is gone.
+
+        **What it costs.** One venue read per open position per cycle, and
+        ``max_concurrent_positions`` is 1, so on the live configuration that is
+        one extra ``list_order_open`` on a cycle that already makes two. The
+        adapter's ``protection_state`` takes the cycle's already-read open rows
+        as an argument for the day the engine can supply them; ``reconcile``
+        does not hand its rows back, so it cannot yet, and one read is spent
+        rather than inventing a private path into the adapter. It is spent only
+        on cycles that reconciled, which is the same budget gate discovery
+        already runs behind.
+        """
+        broker = self._protective_venue()
+        self.protection = {}
+        if broker is None:
+            return
+        for pos in list(self.portfolio.open_positions):
+            occ = pos.occ_symbol
+            coid = self._protective_id(broker, pos)
+            if coid is None:
+                self.protection[occ] = self._unread(None, now, broker)
+                result.errors.append(
+                    f"NO STANDING SELL for {occ}: the book carries no "
+                    f"timezone-aware opening time for it, so the one id its "
+                    f"protective order would be placed under cannot be "
+                    f"computed. This position is closed by this process's own "
+                    f"exits alone, and by nothing at all if this process stops.")
+                continue
+            if not reconciled:
+                # Deliberately without asking. The venue was already found
+                # unreachable, or was never asked, on this cycle.
+                self.protection[occ] = self._unread(coid, now, broker)
+                continue
+            try:
+                reading = broker.protection_state(occ, pos.opened_at)
+            except Exception as exc:
+                self.protection[occ] = self._unread(coid, now, broker)
+                result.errors.append(
+                    f"the standing sell for {occ} could not be read "
+                    f"({type(exc).__name__}: {exc}); it reads UNKNOWN, which "
+                    f"places, amends and cancels nothing")
+                continue
+            self.protection[occ] = reading
+            if reading.is_protected:
+                # How a restarted process re-adopts the order it left behind:
+                # the id is a function of the position, so the new process
+                # computes the same 32 characters and finds its own sell.
+                self._protected_since[occ] = pos.opened_at
+
+    def _protection_of(self, broker, pos, now: dt.datetime) -> Protection:
+        """This cycle's reading for one position. Absence reads UNKNOWN.
+
+        Never NONE by default. A position missing from the map is a question
+        that was not answered -- ``_run_exits`` can be driven directly by a test
+        with no map at all -- and the answer to an unanswered question is the
+        one that forbids placing a second sell, not the one that invites it.
+        """
+        known = self.protection.get(pos.occ_symbol)
+        if known is not None:
+            return known
+        return self._unread(self._protective_id(broker, pos), now, broker)
+
+    def _protective_prices(self, pos, mark: float | None,
+                           quote) -> tuple[float, float] | None:
+        """The stop and the limit for one position's standing sell.
+
+        **The stop, not the target.** A late take-profit is self-correcting --
+        the position is still worth something and the next cycle sells it. A
+        late stop is not, which is the whole asymmetry this feature is built on.
+
+        The stop is the exit rules' own: ``-stop_fraction`` of the reference
+        price, the same 50% ``should_exit`` cuts at, so the venue-resident order
+        and the in-process rule are one policy expressed twice rather than two
+        policies.
+
+        The reference **ratchets and never falls**: ``max(entry, mark)``. A
+        position that has doubled has its stop at break-even rather than at half
+        of what was paid. Two things make that safe to compute from the current
+        mark rather than from a high-water mark this process would have to
+        remember:
+
+        * the resting stop at the venue *is* the high-water mark, and it
+          survives a restart, so a retrace produces a desired stop below what is
+          resting and :meth:`_maintain_one` simply leaves it alone;
+        * the adapter refuses a downward replace independently, so a bug here
+          costs a refusal rather than a widened loss.
+
+        It can only ever tighten. ``max(entry, mark) >= entry``, so the venue's
+        stop is never looser than the rule this process would fire on. It can be
+        *tighter*, which means the standing sell may close a position the
+        in-process rules would still have held -- stated rather than hidden,
+        and accepted, because not losing outranks making.
+
+        ``None`` when there is no honest number: a non-finite or non-positive
+        entry price, or a stop that lands below one tick. A stop of a cent is
+        not a stop, and placing one would report a position protected while
+        offering the contract away.
+
+        **Which price the venue triggers this stop on is unverified.** Nothing
+        in this repository has measured whether Webull fires an option stop on
+        the last trade, the bid or the mid, and no order of any type has ever
+        been placed through this adapter. The in-process rule measures its stop
+        on ``sellable_mark`` -- the bid -- and a venue triggering on a last
+        trade or a mid would fire slightly later than that. The difference is
+        named here rather than assumed away, and it is the reason the standing
+        sell is a floor under the in-process exits rather than a replacement for
+        them.
+        """
+        rules = self.exit_rules or ExitRules()
+        entry = pos.avg_cost
+        if entry is None or not math.isfinite(entry) or entry <= 0:
+            return None
+        reference = float(entry)
+        if mark is not None and math.isfinite(mark) and mark > reference:
+            reference = float(mark)
+        stop = reference * (1.0 - float(rules.stop_fraction))
+        if not math.isfinite(stop) or stop < MIN_TICK:
+            return None
+        # A bound when nothing was measured, and the measurement only ever
+        # widens it. See :data:`PROTECTIVE_LIMIT_SLIP_FRACTION`.
+        slip = PROTECTIVE_LIMIT_SLIP_FRACTION * stop
+        spread = getattr(quote, "spread", None) if quote is not None else None
+        if spread is not None and math.isfinite(spread) and spread > slip:
+            slip = float(spread)
+        limit = max(MIN_TICK, stop - max(slip, MIN_TICK))
+        return stop, limit
+
+    def _arm_protection(self, order: PlacedOrder, now: dt.datetime,
+                        result: CycleResult) -> None:
+        """Put a standing sell on a lot the cycle has just bought. (b)
+
+        Never raises. A protective order that could not be placed leaves the
+        position exactly as it was before this feature existed -- managed by
+        the in-process exits -- and taking the cycle down over it would turn one
+        missing order into an outage.
+        """
+        broker = self._protective_venue()
+        if broker is None or not order.fills:
+            return
+        for occ in sorted({f.occ_symbol for f in order.fills}):
+            try:
+                pos = self.portfolio.positions.get(occ)
+                if pos is None or not pos.is_open or pos.quantity <= 0:
+                    # A short leg is not protected by a SELL_TO_CLOSE, and
+                    # ``risk.order`` refuses a naked short in the first place.
+                    continue
+                quote = next((leg.quote for leg in order.intent.legs
+                              if leg.quote.occ_symbol == occ), None)
+                self._place_protection(broker, pos, now, result, quote=quote,
+                                       mark=None)
+            except Exception as exc:
+                log.exception("the standing sell for %s could not be placed; "
+                              "the position is managed by the in-process exits "
+                              "alone", occ)
+                result.errors.append(
+                    f"NO STANDING SELL for {occ}: {type(exc).__name__}: {exc}")
+
+    def _place_protection(self, broker, pos, now: dt.datetime,
+                          result: CycleResult, *, quote, mark) -> None:
+        """One placement, and a sentence when there is not one.
+
+        The quantity is the **whole held position**, read off the book rather
+        than off the intent: a partial fill makes "what was asked for" and "what
+        arrived" two different numbers, and a protective order sized on the
+        first would sell contracts the account does not own.
+        """
+        occ = pos.occ_symbol
+        coid = self._protective_id(broker, pos)
+        if coid is None:
+            return
+        prices = self._protective_prices(pos, mark, quote)
+        if prices is None:
+            result.errors.append(
+                f"NO STANDING SELL for {occ}: no honest stop can be computed "
+                f"for it (average cost {pos.avg_cost!r}); nothing is placed "
+                f"rather than a price being invented")
+            return
+        stop, limit = prices
+        reading = broker.protect(occ, abs(pos.quantity), pos.opened_at,
+                                 stop, limit)
+        self.protection[occ] = reading
+        if reading.is_protected:
+            self._protected_since[occ] = pos.opened_at
+            log.warning("a standing sell is resting at %s for %s: %d contract(s), "
+                        "stop %.2f, limit %.2f, DAY. It closes this position "
+                        "whether or not this process is running, until the "
+                        "close.", reading.venue, occ, abs(pos.quantity), stop,
+                        limit)
+            return
+        if reading.state is ProtectionState.FILLED:
+            # Not a failure and not a placement: the venue is saying this
+            # position's protection has already executed.
+            self._protected_since.pop(occ, None)
+            return
+        result.errors.append(
+            f"NO STANDING SELL for {occ}: the venue answered {reading.state} "
+            f"to a placement under {reading.client_order_id or 'no id'}. The "
+            f"position is closed by this process's own exits alone, and by "
+            f"nothing at all if this process stops.")
+
+    def _maintain_protection(self, now: dt.datetime, marks: dict[str, float],
+                             snapshot: ChainSnapshot | None,
+                             result: CycleResult) -> None:
+        """Keep exactly one standing sell on every open lot, and none on any
+        other. (c) and (e)
+
+        Runs **after** the exits, never before. See the call site in
+        :meth:`tick`.
+
+        Two passes, in this order:
+
+        1. **Release on close.** A protection whose position has left the book
+           is a sell on a lot nobody holds -- a naked short waiting to fill. The
+           position can leave by a route the exit interlock never sees: a fill
+           discovered at the venue, a close somebody made by hand, the standing
+           sell itself executing.
+        2. **Arm or ratchet.** A position the venue positively reports nothing
+           resting against gets one placed; a position with one resting has its
+           stop raised if the rules now want it higher, and is otherwise left
+           exactly alone.
+
+        Per position rather than per stage, like the exit loop above it: one
+        position whose contract cannot be read must not take the other
+        positions' protection down with it.
+        """
+        broker = self._protective_venue()
+        if broker is None:
+            return
+        open_by_occ = {p.occ_symbol: p for p in self.portfolio.open_positions}
+
+        for occ, opened_at in sorted(self._protected_since.items()):
+            if occ in open_by_occ:
+                continue
+            try:
+                reading = broker.release_protection(occ, opened_at)
+            except Exception as exc:
+                result.errors.append(
+                    f"A SELL IS RESTING ON A LOT NOBODY HOLDS: the standing "
+                    f"sell for {occ} could not be withdrawn "
+                    f"({type(exc).__name__}: {exc}); it is asked again next "
+                    f"cycle, and the venue expires it at the close either way")
+                continue
+            if reading.is_protected:
+                result.errors.append(
+                    f"A SELL IS RESTING ON A LOT NOBODY HOLDS: the venue still "
+                    f"reports the standing sell for {occ} as {reading.state} "
+                    f"after a cancel. It is asked again next cycle; if it fills "
+                    f"it is a short of an option the account no longer owns.")
+                continue
+            self._protected_since.pop(occ, None)
+
+        if not open_by_occ:
+            return
+        quotes = self._held_quote_map(snapshot, now)
+        for occ, pos in sorted(open_by_occ.items()):
+            try:
+                self._maintain_one(broker, pos, now, result,
+                                   mark=marks.get(occ), quote=quotes.get(occ))
+            except Exception as exc:
+                log.exception("the standing sell for %s could not be "
+                              "maintained; other positions continue", occ)
+                result.errors.append(
+                    f"the standing sell for {occ} could not be maintained: "
+                    f"{type(exc).__name__}: {exc}")
+
+    def _maintain_one(self, broker, pos, now: dt.datetime, result: CycleResult,
+                      *, mark: float | None, quote) -> None:
+        """Place, ratchet, or -- most of the time -- do nothing."""
+        occ = pos.occ_symbol
+        standing = self._protection_of(broker, pos, now)
+
+        if standing.state is ProtectionState.FILLED:
+            self._protected_since.pop(occ, None)
+            result.errors.append(
+                f"the standing sell for {occ} has FILLED at the venue: the "
+                f"position is closed or closing and this book does not know it "
+                f"yet. Nothing further is placed under that id, and the fill "
+                f"reaches the book through reconcile.")
+            return
+        if standing.state is ProtectionState.UNKNOWN:
+            result.errors.append(
+                f"the standing sell for {occ} reads UNKNOWN this cycle, so "
+                f"nothing is placed, amended or cancelled. Whether this "
+                f"position is protected at the venue is not known right now.")
+            return
+
+        if standing.may_place:
+            # NONE or TERMINAL: the venue has positively said nothing is
+            # resting under this id. This is also the ordinary path on the
+            # first cycle of a new session -- the order is DAY, so the venue
+            # cancelled it at yesterday's close and it has to be replaced.
+            self._place_protection(broker, pos, now, result, quote=quote,
+                                   mark=mark)
+            return
+
+        # WORKING. Includes a partial fill, which is why nothing below resizes.
+        self._protected_since.setdefault(occ, pos.opened_at)
+        held = abs(pos.quantity)
+        if standing.quantity is not None and standing.quantity != held:
+            result.errors.append(
+                f"the standing sell for {occ} covers {standing.quantity} "
+                f"contract(s) against {held} held. It is left alone: a replace "
+                f"carries the resting size and cancelling to re-place would "
+                f"leave the position naked in between, which is the failure "
+                f"this order exists to remove.")
+        prices = self._protective_prices(pos, mark, quote)
+        if prices is None:
+            return
+        stop, limit = prices
+        if standing.stop_price is None:
+            # The one downward walk no gate below this can catch: the adapter's
+            # own guard is `stop_price is not None and stop < stop_price`, which
+            # is False on an unreadable number. Widening a stop is a decision to
+            # risk more and nothing here is entitled to make it, so the order
+            # stays exactly where it is -- which is the right thing to lose.
+            result.errors.append(
+                f"the venue publishes no resting stop for the standing sell on "
+                f"{occ}, so it is not repriced: a replace computed against an "
+                f"unreadable stop could walk it down without anything noticing.")
+            return
+        if stop <= standing.stop_price + MIN_TICK / 2.0:
+            # Already at or above where the rules want it. A replace that
+            # changes nothing is a round trip and a chance for the order to come
+            # back rejected rather than amended.
+            return
+        reading = broker.reprice_protection(occ, pos.opened_at, stop, limit)
+        self.protection[occ] = reading
+        if reading.is_protected:
+            log.warning("the standing sell for %s ratcheted from a stop of "
+                        "%.2f to %.2f", occ, standing.stop_price, stop)
+            return
+        result.errors.append(
+            f"the standing sell for {occ} did not ratchet: the venue answered "
+            f"{reading.state}. The stop stays where it was.")
+
+    def _release_before_exit(self, pos, now: dt.datetime) -> str | None:
+        """Take the standing sell off the lot before this process sells it. (d)
+
+        ``None`` means the exit may go ahead. A sentence means it may not, and
+        the sentence is what ``_log_exit`` records.
+
+        The only answer that releases the exit is the venue positively saying
+        nothing is resting under this position's id. ``UNKNOWN`` does not, and
+        neither does a cancel that was sent and not confirmed: an unconfirmed
+        cancel leaves a sell that can still fill beside our own, and two sells
+        against one long contract is a naked short the moment the first fills.
+
+        Refusing to submit an exit is the dangerous direction in every other
+        part of this engine, and it is bounded here. It happens only while this
+        feature is armed, only for a position that has a protective order the
+        venue will not withdraw -- so the position is not unmanaged, it is
+        managed by the very order that is in the way -- and only for one cycle
+        at a time. A run of them is a finding: see
+        :attr:`_deferred_exit_cycles`.
+
+        **The worst case is stated rather than hidden.** ``SESSION_END`` comes
+        through this gate like every other reason, so a venue that will not
+        confirm the cancel through the flatten window carries the position
+        overnight, and the standing sell is a DAY order the venue then expires
+        at the close. That is a real cost and it is the lesser one: an option
+        held long has its premium as its worst case, while two sells against one
+        long contract is a *short* option -- unbounded, at a venue, discovered
+        the next morning. Not losing outranks making.
+        """
+        broker = self._protective_venue()
+        if broker is None:
+            return None
+        standing = self._protection_of(broker, pos, now)
+        if not standing.client_order_id:
+            # No protective identity could be computed for this position, so
+            # this process has never placed a standing sell against it and
+            # cannot address one. Blocking the exit here would strand a
+            # position that is both unprotected *and* unsellable, which is
+            # strictly worse than every case this interlock exists for.
+            # `_refresh_protection` has already said so in the cycle record.
+            return None
+        if standing.may_place:
+            # NONE or TERMINAL: the venue answered, and it is holding nothing.
+            return None
+        try:
+            released = broker.release_protection(pos.occ_symbol, pos.opened_at)
+        except Exception as exc:
+            return (f"the standing sell could not be withdrawn "
+                    f"({type(exc).__name__}: {exc}); no exit is submitted this "
+                    f"cycle, because a sell beside one that may still be "
+                    f"resting is a naked short after the first fills")
+        self.protection[pos.occ_symbol] = released
+        if released.state is ProtectionState.FILLED:
+            self._protected_since.pop(pos.occ_symbol, None)
+            return ("the standing sell has already FILLED; the position is "
+                    "closing at the venue and a second sell would be short an "
+                    "option the account no longer owns")
+        if released.may_place:
+            self._protected_since.pop(pos.occ_symbol, None)
+            return None
+        return (f"the standing sell is still resting at the venue "
+                f"({released.state}); the exit waits a cycle rather than "
+                f"joining it")
 
     # ----------------------------------------------------------------- utils
     def _kill_switch(self, day, marks) -> tuple[bool, str]:
