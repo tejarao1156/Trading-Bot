@@ -94,6 +94,35 @@ class Regime:
         an oversold, falling chart. Judging a direction and originating one are
         different jobs, and only the second was unsupported.
 
+        **What the missing leg costs, which was never written down.** Two of
+        the three evidence paths take their direction from here and from
+        nothing else -- `marketview.structural_reading` returns None without
+        one, and `marketview.chart_only_reading` does too -- so both are
+        structurally long-only. An up view has three routes to the act
+        threshold; a down view has exactly one, a clustered headline above the
+        0.40 news floor carrying bearish polarity. docs/gaps.md 6 records "six
+        trades, **every one a call**, no put has ever been bought" and concludes
+        that "cannot be bought or coded -- only traded". Two thirds of it *is*
+        coded, and a record collected this way cannot contain the falling tape
+        the readiness gate would otherwise treat it as evidence about.
+
+        That is a reason to record the conditioning, not a reason to invent the
+        leg: `decision.score_contract` writes "this is an up-chart observation
+        and not a two-sided one" onto every signal a chart read carried, and
+        `test_the_chart_can_only_ever_originate_an_up_view_and_the_record_must_say_so`
+        fails the build if either half stops being true. A down leg arrives
+        when a measurement supports one and not before.
+
+        **Where that line can be read, precisely.** It goes into
+        `ContractSignal.reasons`, which `/api/signals` serves whole
+        (web/api.py:2620) and which nothing else consumes: `renderSignals` in
+        web/static/index.html does not touch `reasons` -- the word does not
+        appear in that file -- and no writer under learning/ or risk/ persists
+        it. So the conditioning is inspectable over the API and invisible on
+        the page, and an operator reading the dashboard alone will not see it.
+        That is a gap in the dashboard, recorded here as one; it is not a claim
+        that the page shows it.
+
         So this is deliberately weak evidence, and the honest statement is that
         **the chart has no measured standalone edge here**. It supplies a
         direction only where momentum and extension agree on the one measured

@@ -42,11 +42,13 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as dt
+import statistics as st
 from dataclasses import dataclass, field
 
 from tbot.compute.confidence import Action, ConfidenceReading, DataAccuracy
 from tbot.compute.contracts import ContractRow
 from tbot.compute.conviction import (
+    INSTRUMENT_READ_BY,
     Conviction,
     chart_path,
     combine_paths,
@@ -57,9 +59,10 @@ from tbot.compute.gex import GammaRegime, RegimeRead
 from tbot.compute.regime import Regime
 from tbot.learning.precedent import Precedent
 
-__all__ = ["ACT_THRESHOLD", "GAMMA_DAMPED_FACTOR", "TYPICAL_VOL_OI_BY_DTE",
-           "ContractSignal", "apply_volatility", "rank_contracts",
-           "score_contract", "typical_vol_oi"]
+__all__ = ["ACT_THRESHOLD", "GAMMA_DAMPED_FACTOR", "MIN_FLOW_PEERS",
+           "TYPICAL_VOL_OI_BY_DTE", "ContractSignal", "apply_volatility",
+           "flow_baselines", "rank_contracts", "score_contract",
+           "tenor_bucket", "typical_vol_oi"]
 
 # The operator's number: at 75% the bot trades one contract.
 ACT_THRESHOLD = 0.75
@@ -95,6 +98,25 @@ contracts, whose whole appeal is a third of the decay rate.
 So the comparison is against a contract's own tenor. The question worth asking
 is whether this contract is unusually active for its expiry, and a raw ratio
 cannot answer it.
+
+**This table is one of two bases, and it is the absolute one.** Every figure in
+it is a whole prior session's volume measured against a whole prior session's
+open interest, so "0.6x the usual at 21d" is a claim about the contract that
+does not depend on which other contracts happen to be in today's book.
+:func:`flow_baselines` computes the second basis, the median of the snapshot
+being ranked, and :func:`_flow_factor` takes **the more refusing of the two**.
+
+**Known and unfixed: before mid-afternoon this table reads the clock.**
+``ContractRow.volume`` is cumulative-to-now while every figure here is a whole
+session, so the ratio scales with the fraction of the session that has printed.
+Measured on the 2026-09-03 capture stamped 09:48:11 ET, over the 74 affordable
+R3-liquid candidates under an $800 cap with each side scored under its own
+direction: **67 of 74 sit on the 0.55 floor and read "quiet"**, 6 read 0.70 and
+1 reads 0.85, on a book where the same contracts will read 1.0x their baseline
+by the close. Correcting it needs a within-session baseline this repository has
+not measured -- the same-day median is not one, see :func:`flow_baselines` --
+and correcting it *widens what may be bought*, which is not a change to make
+unmeasured. It is written down here so it is chosen rather than inherited.
 """
 
 
@@ -106,7 +128,124 @@ def typical_vol_oi(dte: int) -> float:
     return TYPICAL_VOL_OI_BY_DTE[-1][1]
 
 
-def _flow_factor(row: ContractRow, direction: str) -> tuple[float, str]:
+def tenor_bucket(dte: int) -> int:
+    """Which row of :data:`TYPICAL_VOL_OI_BY_DTE` this tenor belongs to.
+
+    The same boundaries as :func:`typical_vol_oi`, read off the same tuple, so
+    the two bases in :func:`_flow_factor` cannot come to disagree about which
+    contracts are comparable.
+    """
+    for ceiling, _value in TYPICAL_VOL_OI_BY_DTE:
+        if dte <= ceiling:
+            return ceiling
+    return TYPICAL_VOL_OI_BY_DTE[-1][0]
+
+
+MIN_FLOW_PEERS = 8
+"""Contracts a tenor bucket needs before its own median is a second basis.
+
+A floor rather than a preference. With two contracts in a bucket the median is
+half the contract being scored, so it reads 1.0x by construction and measures
+nothing; the comparison only means something against a population the scored
+contract is a small part of. Measured on the 2026-09-03 capture under an $800
+cap, the four buckets held 25, 5, 28 and 16 affordable candidates, so three of
+four have a second basis and the 2-7 day bucket does not.
+
+Below the floor there is simply no second reading, and the measured table --
+which is what this system used before the cross-section existed -- stands
+alone. The reason line says which bases were available, so a decision can be
+read back to the population it was ranked against. Note the direction: because
+the snapshot median can only *lower* a rung (see :func:`_flow_factor`), a thin
+bucket is the looser branch, not the tighter one. It is loose by exactly the
+amount the incumbent was and no more.
+"""
+
+
+def flow_baselines(rows) -> dict[int, tuple[float, int]]:
+    """Median volume-to-open-interest per tenor bucket, in **this** snapshot.
+
+    The second of :func:`_flow_factor`'s two bases, and a strictly *relative*
+    one. It exists for one defect in the first: :data:`TYPICAL_VOL_OI_BY_DTE`
+    is a constant, so on a session when market-wide option volume trebles every
+    ``vol_oi`` in the book rises together against a denominator that cannot
+    move until tomorrow -- OCC publishes open interest once daily before the
+    open (docs/gaps.md 2.3) -- and the whole book is lifted at once. Measured
+    on the 2026-09-03 capture with every volume multiplied by twenty, against
+    the table alone: **38 of 74 contracts on the 0.95 rung and 39 actionable**,
+    against 0 and 2 at the real volumes. A market-wide factor divides out of a
+    ratio whose denominator moved with it, so this basis does not move, and
+    :func:`_flow_factor` taking the lower of the two holds the book to 23 and
+    35 on that same 20x tape.
+
+    **What it is not.** It is not an absolute statement and it cannot anchor
+    one. Roughly a quarter of any book clears 2.0x its own median however dead
+    the book is, so used alone it rates the busiest quartile of a session where
+    nothing traded as "heavy fresh positioning": measured on the same capture,
+    TSLA261016C00420000 at 43 days and 4.0% of its open interest scored 0.95
+    and read "volume is 0.0x open interest, 2.3x the 0.02 median of 16
+    comparable contracts in this snapshot -- heavy fresh positioning", a
+    sentence that contradicts itself in its own words. Used alone across the
+    whole capture it rates 27/18/10/19 across 0.55/0.70/0.85/0.95 against the
+    table's 67/6/1/0, and takes the actionable set from 2 of 74 to 32 on a 0.80
+    news reading at a 0.44 bar -- a 16x widening of what may be bought, at the
+    open, on a strategy with no validated edge. That is why it may only lower a
+    rung; see :func:`_flow_factor`.
+
+    The population is whatever :func:`rank_contracts` was given -- the
+    affordable, liquid, in-band candidates, which is the set being ranked and
+    therefore the set the comparison is about.
+
+    **A zero is dropped, not counted.** ``ContractRow`` carries no
+    ``volume_known``, and a contract whose vendor published no volume arrives
+    here as ``vol_oi == 0.0`` rather than ``None`` -- Nasdaq writes ``--`` for
+    **36.8% of quoted rows** (measured 2026-09-09) and ``nasdaq_chain._build``
+    substitutes a conservative zero. R3 tests mid, premium, spread fraction and
+    open interest and never volume, so those rows reach the ranker. Counting
+    them made the baseline a function of how much the vendor blanked: measured
+    on the capture's 74 rows with 36.8% of volumes blanked, the 8-21 day median
+    falls 0.0459 -> 0.0077, a factor of six that divides into every surviving
+    contract in the bucket. A genuine zero is genuinely quiet and says nothing
+    about what is *usual* either, so dropping both is right for both readings
+    -- and it is the conservative direction, since removing the smallest values
+    raises the median and lowers every ratio drawn against it.
+    """
+    by_bucket: dict[int, list[float]] = {}
+    for r in rows:
+        if r.vol_oi is None or r.open_interest <= 0 or r.vol_oi <= 0:
+            continue
+        by_bucket.setdefault(tenor_bucket(r.dte), []).append(r.vol_oi)
+    return {b: (st.median(v), len(v)) for b, v in by_bucket.items()}
+
+
+FLOW_RUNGS: tuple[tuple[float, float, str], ...] = (
+    (2.0, 0.95, "heavy fresh positioning"),
+    (1.2, 0.85, "fresh positioning"),
+    (0.5, 0.70, "ordinary activity"),
+    (0.0, 0.55, "quiet"),
+)
+"""How a volume-to-baseline ratio becomes a factor, and the words for it.
+
+Written down once because :func:`_flow_factor` now reads it twice, against two
+different bases, and two copies of a ladder drift. Highest rung first; the
+lowest is the floor and its score is what the "only" phrasing keys off.
+
+The words are not decoration. "Fresh positioning" is an absolute claim -- see
+:func:`_flow_factor`'s opening line, "volume above open interest means fresh
+positioning rather than existing holders trading among themselves" -- which is
+why a purely relative basis may not reach these rungs on its own.
+"""
+
+
+def _flow_rung(relative: float) -> tuple[float, str]:
+    """The rung a ratio lands on, and the word for it."""
+    for floor, score, word in FLOW_RUNGS:
+        if relative >= floor:
+            return score, word
+    return FLOW_RUNGS[-1][1], FLOW_RUNGS[-1][2]
+
+
+def _flow_factor(row: ContractRow, direction: str, *,
+                 peers: tuple[float, int] | None = None) -> tuple[float, str]:
     """What this contract's own activity says, between 0 and 1.
 
     Volume above open interest means fresh positioning rather than existing
@@ -116,8 +255,47 @@ def _flow_factor(row: ContractRow, direction: str) -> tuple[float, str]:
     is penalised rather than merely ignored.
 
     Measured **relative to the contract's own tenor** -- see
-    `TYPICAL_VOL_OI_BY_DTE` for why a raw ratio scores expiry rather than
-    activity.
+    :data:`TYPICAL_VOL_OI_BY_DTE` for why a raw ratio scores expiry rather than
+    activity -- against two bases, and **the more refusing of the two binds**.
+
+    * the measured table, an *absolute* claim: a whole prior session's volume
+      over a whole prior session's open interest for this tenor;
+    * the median vol/OI of this tenor's contracts **in this snapshot**, a
+      *relative* claim -- ``peers`` is ``(median, how many)`` from
+      :func:`flow_baselines`, present only where the bucket holds at least
+      :data:`MIN_FLOW_PEERS`.
+
+    Two defensible readings of one question, and this repository's rule where
+    two readings disagree is that the refusing one binds. That is the same rule
+    ``marketview._cheap_survives_trimming`` applies to the two realised-vol
+    estimates, and it is what makes the arithmetic checkable on a $500 float:
+    **adding the cross-section can withdraw confidence and can never grant
+    it**, guarded by
+    ``test_a_snapshot_median_can_only_lower_a_flow_rung_never_raise_one`` and
+    end to end by ``test_the_flow_baseline_cannot_widen_what_the_book_may_buy``.
+
+    It is a ``min`` rather than a replacement because each basis fails in one
+    direction and they are not the same direction. The table alone is
+    pro-cyclical: multiply the capture's volumes by twenty and it puts 38 of 74
+    contracts on the top rung and makes 39 actionable, against 0 and 2 at the
+    real volumes. The median alone has no anchor: a quarter of any book clears
+    2.0x its own median however dead the book is, so it rated a 43-day contract
+    at 4.0% of its open interest "heavy fresh positioning" and widened the
+    actionable set from 2 of 74 to 32. Taking the lower is refused by neither
+    failure: on the 20x tape it holds the book to 23 on the top rung and 35
+    actionable, and on the real book it agrees with the table exactly.
+
+    The reason line names both ratios and says when the two disagreed, so a
+    decision can be read back to the basis that bound it.
+
+    **Still unfixed, and not fixable here.** A contract whose vendor published
+    no volume arrives with ``vol_oi == 0.0`` and is scored 0.55 and *described*
+    as "quiet". The score is the floor, so no money is at risk from it, but the
+    word is a measurement the source never made. ``ContractRow`` carries no
+    ``volume_known`` to distinguish it from a genuine zero -- ``OptionQuote``
+    does, and ``compute/contracts.py:_row`` drops it -- so the honest reason
+    line needs a field this module cannot see. :func:`flow_baselines` keeps
+    such rows out of the *baseline*, which is the half that can be done here.
     """
     if row.vol_oi is None or row.open_interest <= 0:
         return 0.5, "no open interest to compare volume against"
@@ -126,16 +304,30 @@ def _flow_factor(row: ContractRow, direction: str) -> tuple[float, str]:
     if not agrees:
         return 0.35, f"a {row.right} does not express a {direction} view"
 
-    baseline = typical_vol_oi(row.dte)
-    relative = row.vol_oi / baseline if baseline > 0 else 0.0
-    how = f"{row.vol_oi:.1f}x open interest, {relative:.1f}x the usual at {row.dte}d"
-    if relative >= 2.0:
-        return 0.95, f"volume is {how} -- heavy fresh positioning"
-    if relative >= 1.2:
-        return 0.85, f"volume is {how} -- fresh positioning"
-    if relative >= 0.5:
-        return 0.70, f"volume is {how} -- ordinary activity"
-    return 0.55, f"volume is only {how} -- quiet"
+    table = typical_vol_oi(row.dte)
+    measured = row.vol_oi / table if table > 0 else 0.0
+    score, word = _flow_rung(measured)
+    how = (f"{row.vol_oi:.1f}x open interest, {measured:.1f}x the usual at "
+           f"{row.dte}d")
+
+    if peers is not None and peers[1] >= MIN_FLOW_PEERS and peers[0] > 0:
+        median, n = peers
+        against_book = row.vol_oi / median
+        peer_score, peer_word = _flow_rung(against_book)
+        how += (f" and {against_book:.1f}x the {median:.2f} median of {n} "
+                f"comparable contracts in this snapshot")
+        # Both ways round, so the audit trail says the two bases disagreed
+        # whichever of them bound. Reading "0.1x the usual and 2.3x today's
+        # median -- quiet" and being told nothing about the disagreement is how
+        # a rung looks arbitrary to whoever reads it back six weeks later.
+        if peer_score != score:
+            how += ", the more refusing of two bases that disagree"
+        if peer_score < score:
+            score, word = peer_score, peer_word
+
+    if score <= FLOW_RUNGS[-1][1]:
+        return score, f"volume is only {how} -- {word}"
+    return score, f"volume is {how} -- {word}"
 
 
 def _precedent_factor(p: Precedent | None, direction: str) -> tuple[float, str]:
@@ -338,18 +530,31 @@ def score_contract(
     act_threshold: float = ACT_THRESHOLD,
     chart_cap: float = 1.0,
     mark: Mark | None = None,
+    flow_peers: tuple[float, int] | None = None,
 ) -> ContractSignal:
     """Score one contract against every evidence path that has a view.
 
-    ``chart_cap`` bounds what the chart path may contribute. It is 1.0 in
-    learning mode, where the point is to find out whether the chart works, and
-    ``CHART_CAP_WHEN_LIVE`` once money is real, where the measured evidence says
-    it may act as a tiebreaker and must not open a position alone.
+    ``chart_cap`` bounds what **any chart read** may contribute, whatever the
+    path carrying it is called -- see
+    :func:`~tbot.compute.conviction.held_under_chart_cap`. It is 1.0 with no
+    money at risk, where the point is to find out whether the chart works, and
+    :func:`~tbot.compute.conviction.effective_chart_cap` of the acting
+    threshold once money is real, where the measured evidence says the chart
+    may act as a tiebreaker and must not open a position alone.
 
     ``gamma`` is the book's dealer-positioning read. It is a *quality* term on
     the trade -- whether buying premium makes sense in this book -- and never a
     view on direction; see :func:`_gamma_factor`. Omitting it scores 1.0 and
     says so in the reasons.
+
+    ``flow_peers`` is this contract's tenor bucket as it stands in the snapshot
+    being ranked -- ``(median vol/OI, how many contracts)`` from
+    :func:`flow_baselines`, which :func:`rank_contracts` computes once per
+    cycle. It is a *second opinion* on the flow rung and can only lower it.
+    Omitting it leaves the measured table alone, which is the honest answer for
+    a caller holding one contract and no population: a baseline cannot be
+    derived from a sample of one, and it is also what this system did before
+    the cross-section existed, so omitting it is no looser than the incumbent.
 
     ``mark`` is this contract's freshness-corrected mark, and it is **recorded,
     never scored**. It enters no factor and no product; it sets ``mark_basis``
@@ -374,13 +579,64 @@ def score_contract(
     paths = [reading_path(news, reading.direction, reading.band,
                           name=getattr(reading, "carried_by", "news") or "news")]
     if regime is not None:
-        paths.append(chart_path(regime, cap=chart_cap))
-    conviction = _capped(combine_paths(paths),
+        # Uncapped on purpose: `combine_paths` owns the cap now and applies it
+        # to every path that reads the chart, this one included. Applying it
+        # here as well was not merely redundant -- at a cap of 0.0 it zeroed
+        # the chart path's score before `combine_paths` could see it, and a
+        # zero-scored path is not directional, so the one caller that most
+        # needs the chart's disagreement priced never learned there was one.
+        paths.append(chart_path(regime))
+    # `chart_cap` goes to `combine_paths`, and that is the only place it binds.
+    # Capping the function called `chart_path` capped nothing:
+    # `structural_reading` reads the same bars, enters here under the name
+    # "structure" at up to 0.80, and `_one_per_instrument` keeps the STRONGER
+    # of the two readings of one instrument -- so the capped path was discarded
+    # and the uncapped one survived. Measured at the shipped live pairing (0.44
+    # bar, 0.35 cap, data 0.841, RSI 72, cheap front): 0.2796 and a hold
+    # through the chart path, 0.6392 and a BUY through the structural one, from
+    # the same chart.
+    conviction = _capped(combine_paths(paths, chart_cap=chart_cap),
                          getattr(reading, "ceiling", 1.0))
     direction = conviction.direction
     reasons.append(conviction.why)
 
-    flow, flow_why = _flow_factor(row, direction)
+    # What a chart-carried direction is conditioned on, recorded on the signal
+    # because nothing else records it. `Regime.direction` returns "up" or
+    # "unclear" and has no "down" leg -- correctly, since the leg it used to
+    # have rested on the overlapping-window sample the bar study discards,
+    # while the independent sample says oversold goes *up* 56.0% of 50
+    # observations against a 48.7% base. The consequence was never written
+    # down: both non-news paths take their direction from here, so an up view
+    # has three routes to the threshold and a down view has exactly one, a
+    # clustered headline above the 0.40 news floor with bearish polarity.
+    # docs/gaps.md 6 records "every one a call, no put has ever been bought"
+    # and concludes it "cannot be bought or coded -- only traded". Two thirds
+    # of it is coded, and without this line the readiness gate would promote a
+    # book that has never been tested against a falling tape on a sample that
+    # could not contain one.
+    #
+    # `carried_by` is a single path name for "single" and "conflicted" and a
+    # join for "agreed", so a lookup that misses is exactly the case where an
+    # independent witness also held the direction and the conditioning does not
+    # apply.
+    #
+    # WHO READS THIS, exactly, because the first answer written here was wrong.
+    # `/api/signals` serves the whole `reasons` list (web/api.py:2620) and it is
+    # the only reader: `renderSignals` in web/static/index.html draws strike,
+    # right, direction, confidence, the six factors, `carried_by` and either the
+    # first blocker or the action, and the string "reasons" does not occur in
+    # that file at all. Nor is `ContractSignal.reasons` persisted -- no writer
+    # under learning/, risk/ or app.py touches it. So this line is inspectable
+    # through the API and invisible on the page, which is a gap in the dashboard
+    # and is recorded as one rather than described as a feature. The one-line
+    # render belongs in index.html, which this branch does not own.
+    if (direction in ("up", "down")
+            and INSTRUMENT_READ_BY.get(conviction.carried_by) == "chart"):
+        reasons.append(
+            "the chart can only ever originate an up view, so this is an "
+            "up-chart observation and not a two-sided one")
+
+    flow, flow_why = _flow_factor(row, direction, peers=flow_peers)
     reasons.append(flow_why)
 
     prec, prec_why = _precedent_factor(precedent, direction)
@@ -503,10 +759,21 @@ def rank_contracts(
     live chain over 185 candidates, the largest change in confidence from
     supplying it was 0.000000, and a regression test holds that at zero.
     """
+    # One pass over the rows that are about to be ranked, before any of them is
+    # scored. This is the same-day answer to "what is usual for this tenor",
+    # and it is a SECOND opinion on the flow rung rather than a replacement for
+    # the measured table: `_flow_factor` takes the lower of the two, so this
+    # pass can withdraw confidence from a contract and can never grant it. The
+    # population has to be the whole ranked set for that to mean anything --
+    # `watchlist.py` calls the ranker once per side, which gives its panel two
+    # half-populations and therefore two different medians from the engine's
+    # one.
+    baselines = flow_baselines(rows)
     signals = [
         score_contract(r, reading, precedent=precedent, regime=regime, data=data,
                        gamma=gamma, act_threshold=act_threshold,
                        chart_cap=chart_cap,
+                       flow_peers=baselines.get(tenor_bucket(r.dte)),
                        mark=marks.get(r.occ_symbol) if marks else None)
         for r in rows
     ]

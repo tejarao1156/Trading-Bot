@@ -84,8 +84,10 @@ fair value -- 1.2x to 6.8x an entire $15-46 round trip.
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import math
+import statistics as st
 from dataclasses import dataclass, field
 
 from tbot.compute.confidence import ConfidenceReading, DataAccuracy, assess_data, explain
@@ -97,7 +99,13 @@ from tbot.compute.polarity import direction_for_cluster
 from tbot.compute.regime import Regime
 from tbot.compute.repricer import RepricedQuote, VolSurface, build_surface, round_to_tick
 from tbot.compute.timeto import market_date
-from tbot.compute.volatility import Richness, VolReading, assess_volatility, realised_vol
+from tbot.compute.volatility import (
+    TRADING_DAYS,
+    Richness,
+    VolReading,
+    assess_volatility,
+    realised_vol,
+)
 from tbot.data.chain import ChainSnapshot, OptionQuote
 from tbot.data.events import classify_timing, is_in_event_window
 from tbot.data.news import NewsCluster, score_cluster
@@ -111,6 +119,7 @@ __all__ = [
     "entry_limit",
     "hourly_sigma",
     "structural_reading",
+    "trimmed_realised_vol",
 ]
 
 NEWS_FLOOR = 0.40
@@ -144,6 +153,130 @@ def hourly_sigma(spot: float, annual_vol: float | None) -> float | None:
     if annual_vol is None or annual_vol <= 0 or spot <= 0:
         return None
     return spot * annual_vol / math.sqrt(252.0 * SESSION_HOURS)
+
+
+def trimmed_realised_vol(closes: list[float], window: int = 21) -> float | None:
+    """The same 21-day estimate with its single most extreme day removed.
+
+    Not a better estimate of volatility and not offered as one. It exists to be
+    *disagreed with*: two defensible readings of the same window, and where
+    they reach different verdicts about whether an option is cheap, the verdict
+    belongs to one day rather than to the market. This repository's own rule is
+    that a source which contradicts itself has the contradiction recorded
+    rather than resolved by preference.
+
+    **The history guard is the same one** ``realised_vol`` uses -- ``window +
+    1`` closes -- and it has to be. It was written one observation wider, on
+    the reasoning that "a window that has only just enough returns has none to
+    spare", and that reasoning does not hold: at ``window + 1`` closes there
+    are ``window`` returns, dropping one leaves ``window - 1``, and the return
+    floor below accepts anything above ``window // 2``. What the extra
+    observation actually bought was a silent hole: at exactly the minimum
+    history ``realised_vol`` produced a CHEAP verdict and the check on it
+    returned ``None``, so the guard did not run and nothing said so. It also
+    made the control test vacuous --
+    ``test_the_trimming_guard_runs_wherever_the_estimate_it_checks_does``
+    fails the build if the two guards drift apart again.
+
+    The return floor is one higher than ``realised_vol``'s, and that one *is*
+    the trimming: after a day is dropped the estimate must still rest on as
+    many returns as the untrimmed one needs.
+
+    ``None`` rather than a number: an estimate that cannot be checked is not a
+    checked estimate.
+    """
+    if len(closes) < window + 1:
+        return None
+    rets = [
+        math.log(closes[i] / closes[i - 1])
+        for i in range(len(closes) - window, len(closes))
+        if closes[i - 1] > 0 and closes[i] > 0
+    ]
+    if len(rets) < window // 2 + 1:
+        return None
+    middle = st.median(rets)
+    worst = max(range(len(rets)), key=lambda i: abs(rets[i] - middle))
+    kept = [r for i, r in enumerate(rets) if i != worst]
+    return st.pstdev(kept) * math.sqrt(TRADING_DAYS)
+
+
+def _cheap_survives_trimming(vols: dict[dt.date, VolReading],
+                             closes: list[float] | None,
+                             window: int = 21,
+                             ) -> tuple[dict[dt.date, VolReading], str | None]:
+    """Refuse a CHEAP verdict that one day in the window owns.
+
+    ``realised_vol`` is a 21-observation close-to-close standard deviation with
+    no outlier handling and no exclusion of the event that caused the move. One
+    large day enters the window, stays for 21 sessions and then leaves in a
+    single day -- and it is *one scalar shared by every expiry*, so the whole
+    term structure flips at once. It gates the only volatility judgement this
+    system makes: ``Richness.CHEAP`` is the sole volatility precondition of
+    :func:`structural_reading`, and ``buyer_factor``'s 1.10 is the only
+    multiplier above 1.0 anywhere in the pipeline.
+
+    So the permissive reading is at its most permissive in the month after a
+    volatility event -- exactly when implied is falling because the event has
+    passed and forward realised is about to collapse. That is the post-event
+    long-premium trade, and it is the regime the six-trade record contains none
+    of.
+
+    Measured with the repository's own ``realised_vol`` against this capture's
+    6-day expiry at 44.6% implied:
+
+        21 ordinary 2.0% days           realised 31.7%   premium +12.8   RICH
+        the same window, one -12% day   realised 53.1%   premium  -8.6   CHEAP
+        that window, outlier removed    realised 31.8%   premium +12.8   RICH
+
+    One day flips the gate and it stays flipped for 21 sessions. Date it: Tesla
+    Q3 2026 earnings sit in this repository's own calendar at 2026-10-21 16:05
+    ET and the blackout ends the next day, so on 2026-10-23 the gap is day one
+    of the window, the front implied has crushed, and an upward gap leaves the
+    five-minute chart rising and overbought.
+
+    Only CHEAP is checked, and deliberately. RICH and FAIR discourage or do
+    nothing, and a contaminated window that reads RICH is refusing a trade for
+    a bad reason rather than taking one -- that is the safe side, and this
+    repository does not loosen a gate to make it symmetrical. Where the verdict
+    does not survive, ``realised`` is reported as **absent**: unknown is not
+    favourable, ``Richness.UNKNOWN`` is documented as "not enough data to say,
+    which is not fair", and ``buyer_factor`` already answers a neutral 1.0 to
+    it.
+    """
+    trimmed = trimmed_realised_vol(closes or [], window)
+    if trimmed is None:
+        return vols, None
+    refused: list[VolReading] = []
+    out: dict[dt.date, VolReading] = {}
+    for expiry, reading in vols.items():
+        if (reading.richness is Richness.CHEAP
+                and dataclasses.replace(
+                    reading, realised=trimmed).richness is not Richness.CHEAP):
+            refused.append(reading)
+            out[expiry] = dataclasses.replace(reading, realised=None)
+        else:
+            out[expiry] = reading
+    if not refused:
+        return out, None
+    raw = refused[0].realised or 0.0
+    # What the guard measured and nothing more. This sentence used to end "a
+    # +X% gap wider than the 5% fair band the verdict is drawn against", which
+    # the code does not guarantee: the branch above fires whenever raw clears
+    # the band and trimmed does not, so `raw - trimmed` is positive and can be
+    # arbitrarily small. Reproduced at implied 40.0%, raw 45.01%, trimmed
+    # 45.00% -- the note read "a +0.0% gap wider than the 5% fair band" and
+    # that string reached the cycle result. Requiring the gap to exceed the
+    # band instead would be the other repair and it is the wrong one: it lets
+    # through every CHEAP verdict a *small* contamination owns, which is a
+    # loosening of the only volatility gate this system has.
+    note = (
+        f"{len(refused)} of {len(vols)} expiries read cheap only because of "
+        f"one day in the 21-session window: realised {raw:.1%} raw against "
+        f"{trimmed:.1%} with that day removed, a {raw - trimmed:+.1%} "
+        f"difference that is enough to move the verdict off cheap. Their "
+        f"realised baseline is reported as unknown, so the structural thesis "
+        f"refuses rather than treating it as favourable")
+    return out, note
 
 
 def structural_reading(vols: dict[dt.date, VolReading], chart: Regime | None,
@@ -696,6 +829,15 @@ def build_view(
         gamma_spot = snapshot.spot
     gamma = read_gamma_regime(snapshot, asof, spot=gamma_spot)
     vols = assess_volatility(snapshot, asof, daily_closes=daily_closes)
+    # A CHEAP verdict that does not survive removing the single most extreme
+    # day of the window is not a CHEAP verdict. The check runs here, on the one
+    # dictionary every consumer shares, rather than inside `structural_reading`
+    # -- `apply_volatility`'s 1.10 and the model-veto fallback in `app.py` read
+    # the same readings, and a guard that only one of three callers gets is a
+    # guard that the other two will be found without.
+    vols, contaminated = _cheap_survives_trimming(vols, daily_closes)
+    if contaminated is not None:
+        notes.append(contaminated)
     rv = realised_vol(daily_closes or [], 21)
     if rv is None:
         notes.append("no realised-volatility baseline; target reachability is "
