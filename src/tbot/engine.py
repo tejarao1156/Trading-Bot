@@ -2674,9 +2674,81 @@ class Engine:
             # `_refresh_protection` has already said so in the cycle record.
             return None
         if standing.may_place:
-            # NONE or TERMINAL: the venue answered, and it is holding nothing.
+            # NONE or TERMINAL under THIS identity -- which is not the same as
+            # nothing resting on the lot, and the difference is a naked short.
+            #
+            # `protective_client_order_id` digests `opened_at`, and
+            # `Portfolio.apply_fill` RESETS `opened_at` when a flat contract is
+            # bought again, so one contract acquires a second identity by the
+            # ordinary route. A restart loses `_protected_since` altogether.
+            # Either way this reads NONE under the current id while a sell
+            # placed under the previous one is still working, and waving the
+            # exit through here puts our SELL_TO_CLOSE beside it. Both live on
+            # a one-lot: the first fills, `Portfolio.apply_fill` refuses the
+            # second, and the venue and the book diverge permanently.
+            #
+            # `protect()` already refuses on this question. The exit has to ask
+            # it too, with the same asymmetry -- a false positive delays one
+            # exit by a cycle and says why; a false negative is the short.
+            return self._nothing_else_rests(broker, occ)
+        blocked = self._withdraw(broker, occ, pos.opened_at, publish=True)
+        # And even when OUR identity is confirmed gone, ask the lot itself.
+        # Reaching here means the cancel was sent and confirmed *for this id*;
+        # a sell under any other id is untouched by it, and `_withdraw` re-reads
+        # under the same id that could not see it in the first place.
+        return blocked if blocked is not None else self._nothing_else_rests(
+            broker, occ)
+
+    def _nothing_else_rests(self, broker, occ: str) -> str | None:
+        """``None`` when the lot is clear. A sentence when it is not, or unknown.
+
+        The cruder question, asked of the contract rather than of an identity.
+        Every id-keyed reading above answers about ONE client order id -- the
+        one digested from this position's ``opened_at`` -- so a sell resting
+        under any other id reads as nothing at all, and NONE is the answer that
+        releases the exit.
+
+        Two ordinary routes produce a second identity on one contract:
+        ``Portfolio.apply_fill`` resets ``opened_at`` when a flat contract is
+        bought back, and a restart loses ``_protected_since`` entirely. After a
+        restart there is no record to withdraw, so this is the only thing
+        standing between an exit and a second live sell on a one-lot -- which
+        ``Portfolio.apply_fill`` refuses to book, leaving the venue and this
+        book permanently and silently disagreed.
+
+        ``protect()`` has always refused on this question. The exit asks it with
+        the same asymmetry: a false positive delays one exit by a cycle and says
+        why; a false negative is a naked short.
+        """
+        resting = self._resting_on_contract(broker, occ)
+        if resting is None:
+            return (f"the venue's open orders could not be read, so it is not "
+                    f"known whether a standing sell is resting on {occ}; the "
+                    f"exit waits rather than risk a second sell")
+        if resting:
+            return (f"a sell this process cannot address is resting on {occ} "
+                    f"-- most likely placed under an identity this position no "
+                    f"longer has; the exit waits rather than put a second sell "
+                    f"on the lot")
+        return None
+
+    @staticmethod
+    def _resting_on_contract(broker, occ: str) -> bool | None:
+        """Ask the venue the cruder question, or ``None`` if it cannot answer.
+
+        Duck-typed like the rest of the protective surface: a broker with no
+        such method **is this process**, and a simulated order cannot outlive
+        it, so there is nothing to collide with and the exit proceeds.
+        """
+        ask = getattr(broker, "resting_sell_on_contract", None)
+        if ask is None:
+            return False
+        try:
+            return ask(occ)
+        except Exception:
+            log.exception("the venue could not be asked what rests on %s; the "
+                          "exit waits rather than risk a second sell", occ)
             return None
-        return self._withdraw(broker, occ, pos.opened_at, publish=True)
 
     def _withdraw(self, broker, occ: str, opened_at: dt.datetime, *,
                   publish: bool) -> str | None:

@@ -195,6 +195,18 @@ class StandingSellVenue(SimulatedBroker):
         self._filled: set[str] = set()
 
     # -- what the venue is actually holding, for the assertions -----------
+    def resting_sell_on_contract(self, occ_symbol: str) -> bool | None:
+        """The adapter's contract-level backstop, answered from the same rows.
+
+        Mirrors `WebullBroker.resting_sell_on_contract`: one read of the open
+        book, through the same pure `resting_sell_on`. A fake that answered
+        this from a friendlier structure than `list_order_open` returns would
+        hide exactly the defect it exists to expose.
+        """
+        if self.read_raises:
+            return None
+        return resting_sell_on(occ_symbol, self.rows, ok=True)
+
     def sells_on(self, occ_symbol: str) -> list[dict]:
         """Every row that could still sell this contract, whatever its id.
 
@@ -1191,3 +1203,97 @@ def test_the_protective_config_key_never_drifts_from_the_adapter():
     assert DEFAULTS[PROTECTIVE_ORDERS_KEY] is False, (
         "the standing sell ships off: nothing it would place has ever been "
         "placed through this adapter")
+
+
+def test_the_interlock_never_lets_an_exit_past_a_sell_this_process_did_not_place(ladder):
+    """The identity check is not the safety check, and the exit had only that.
+
+    ``_release_before_exit`` returned ``None`` -- go ahead -- the moment the
+    standing reading said ``may_place``. That reading matches the venue's open
+    orders on the client order id digested from **this position's**
+    ``opened_at``, so a sell resting under any other id reads as nothing at all.
+
+    Two ordinary routes produce a second identity on one contract:
+    ``Portfolio.apply_fill`` resets ``opened_at`` when a flat contract is bought
+    back, and a restart loses ``_protected_since`` entirely. Then the exit is
+    waved through, our ``SELL_TO_CLOSE`` goes on beside the resting one, both
+    live on a one-lot, the first fills, ``Portfolio.apply_fill`` refuses the
+    second, and the venue and the book diverge permanently and in silence.
+
+    The sibling test above covers the identities this process REMEMBERS. This
+    one covers the sell it has no record of, which is the state after every
+    restart -- and there ``_protected_since`` is empty, so only the cruder
+    question stands: is the venue holding ANY sell against this contract?
+    ``protect()`` has always asked it. The exit asks it now, with the same
+    asymmetry -- a false positive delays one exit by a cycle and says why; a
+    false negative is a naked short.
+    """
+    q = quote(bid=0.59, ask=0.63, last=0.61)
+    stranger = {q.occ_symbol: Protection(
+        client_order_id="a" * 32, state=ProtectionState.WORKING,
+        stop_price=0.60, limit_price=0.54, quantity=1,
+        venue="fake-venue", read_at=NOW)}
+    venue = StandingSellVenue(clock=NOW, resting=stranger)
+    assert venue.resting_sell_on_contract(q.occ_symbol) is True, (
+        "the fake must see it, or this proves nothing about the engine")
+
+    pf = Portfolio(starting_cash=5000.0)
+    pf.apply_fill(
+        Fill(occ_symbol=q.occ_symbol, quantity=1, price=1.20, fees=0.04,
+             filled_at=OPENED, spread_at_fill=0.04, venue="fake-venue"),
+        fill_key="opened-before-the-restart")
+    eng = engine_with(ladder, venue, q, pf, marks={q.occ_symbol: 0.61})
+    # Nothing remembered: this is the state after a restart.
+    assert not eng._protected_since
+
+    pos = pf.positions[q.occ_symbol]
+    reason = eng._release_before_exit(pos, NOW)
+
+    assert reason is not None, (
+        "the exit was waved through while a sell it cannot address rests on "
+        "the lot; the next submit puts a second sell on a one-lot")
+    assert "second sell" in reason and q.occ_symbol in reason
+
+
+def test_an_unreadable_book_stops_the_exit_rather_than_risking_a_second_sell(ladder):
+    """Unknown is not "nothing is resting", on the path where being wrong is a
+    naked short.
+
+    The same rule ``protect``, ``reconcile`` and ``protection_from_rows``
+    already hold: answering "the venue holds nothing" on a failed read declares
+    the venue empty. Here that would put a second sell on the lot, so the exit
+    waits a cycle and says so.
+    """
+    q = quote(bid=0.59, ask=0.63, last=0.61)
+    venue = StandingSellVenue(clock=NOW, resting={}, read_raises=True)
+    assert venue.resting_sell_on_contract(q.occ_symbol) is None
+
+    pf = Portfolio(starting_cash=5000.0)
+    pf.apply_fill(
+        Fill(occ_symbol=q.occ_symbol, quantity=1, price=1.20, fees=0.04,
+             filled_at=OPENED, spread_at_fill=0.04, venue="fake-venue"),
+        fill_key="opened")
+    eng = engine_with(ladder, venue, q, pf, marks={q.occ_symbol: 0.61})
+    reason = eng._release_before_exit(pf.positions[q.occ_symbol], NOW)
+    assert reason is not None and "could not be read" in reason
+
+
+def test_a_broker_with_no_protective_methods_still_exits_freely(ladder):
+    """The control, and it matters more than it looks.
+
+    A broker without the protective surface **is this process** -- a simulated
+    order cannot outlive it, so there is nothing to collide with. Blocking
+    exits there would strand every backtest and the whole Strategy Lab behind
+    an interlock guarding an order that cannot exist.
+    """
+    q = quote(bid=0.59, ask=0.63, last=0.61)
+    plain = SimulatedBroker(clock=NOW)
+    assert not hasattr(plain, "resting_sell_on_contract")
+
+    pf = Portfolio(starting_cash=5000.0)
+    pf.apply_fill(
+        Fill(occ_symbol=q.occ_symbol, quantity=1, price=1.20, fees=0.04,
+             filled_at=OPENED, spread_at_fill=0.04, venue="simulator"),
+        fill_key="opened")
+    eng = engine_with(ladder, plain, q, pf, marks={q.occ_symbol: 0.61})
+    assert eng._release_before_exit(pf.positions[q.occ_symbol], NOW) is None

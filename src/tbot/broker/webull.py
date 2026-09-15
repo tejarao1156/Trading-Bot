@@ -1713,6 +1713,31 @@ class WebullBroker(Broker):
                         "free to sell yet", coid, confirmed.state)
         return confirmed
 
+    def resting_sell_on_contract(self, occ_symbol: str) -> bool | None:
+        """Is the venue holding **any** sell against this contract, by any id?
+
+        ``True`` yes, ``False`` read successfully and none, ``None`` not
+        readable. One ``list_order_open`` round trip.
+
+        :meth:`protection_state` answers about ONE identity -- the client order
+        id digested from this position's ``opened_at`` -- and that is the wrong
+        question for the exit interlock. ``Portfolio.apply_fill`` resets
+        ``opened_at`` when a flat contract is bought again, so one contract
+        acquires a second identity by the ordinary route; and a restart loses
+        ``_protected_since`` entirely. Either way the interlock reads ``NONE``
+        under the current id, waves the exit through, and our
+        ``SELL_TO_CLOSE`` goes on **beside** a protective sell that is still
+        resting. Two live sells on one long contract is the single failure this
+        whole feature exists to prevent, and the one ``Portfolio.apply_fill``
+        cannot book.
+
+        :meth:`protect` already refuses on this question. The exit path has to
+        ask it too, with the same asymmetry: a false positive delays one exit
+        by a cycle and says why; a false negative is a naked short.
+        """
+        rows, ok = self._read_open_rows()
+        return resting_sell_on(occ_symbol, rows, ok=ok)
+
     def protection_state(self, occ_symbol: str, opened_at: dt.datetime,
                          open_rows: Any = _UNSUPPLIED) -> Protection:
         """What the venue says about this position's standing sell, right now.
