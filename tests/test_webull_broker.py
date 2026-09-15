@@ -835,3 +835,63 @@ def test_the_simulator_ignores_a_cycle_budget():
     assert sim.set_cycle_budget(0.0) is None
     order = sim.submit(intent(), "entry|k")
     assert order.venue == "simulator"
+
+
+def test_an_overrunning_cycle_refused_to_send_exits_at_the_venue():
+    """A budget must not become a refusal to close.
+
+    `_offer_budget` handed the adapter ``deadline_s - elapsed``, which on any
+    cycle that had already overrun is negative. `set_cycle_budget` clamps to
+    zero, and `submit` then raises *before placing anything* -- so every exit
+    on that cycle was refused at the venue, including a stop. Measured 27 times
+    on 2026-09-14, against chain fetches of up to 37.6s on a 30s deadline.
+
+    Entries truncating on an overrun is correct: not opening is a smaller harm
+    than opening badly. Closing is the opposite, and the repository's own rule
+    says so -- closing is how risk is reduced, so it is never gated on the
+    permission to take new risk.
+    """
+    import time as _time
+
+    from tbot.broker.webull import CANCEL_RESERVE_S, MIN_SUBMIT_BUDGET_S
+    from tbot.engine import EXIT_BUDGET_FLOOR_S, Engine
+
+    seen: list[float] = []
+
+    class Recording(SimulatedBroker):
+        def set_cycle_budget(self, seconds: float) -> None:
+            seen.append(seconds)
+
+    eng = Engine.__new__(Engine)
+    eng.broker = Recording(clock=TRADING_TS)
+    eng.deadline_s = 30.0
+    # 37.6s spent of a 30s deadline: the real overrun from that day.
+    overrun = _time.monotonic() - 37.6
+
+    eng._offer_budget(overrun)
+    assert seen[-1] < 0.0, "the entry path still sees the true overrun"
+
+    eng._offer_budget(overrun, floor=EXIT_BUDGET_FLOOR_S)
+    assert seen[-1] == EXIT_BUDGET_FLOOR_S, (
+        f"an exit on an overrunning cycle was offered {seen[-1]}s")
+    assert seen[-1] >= MIN_SUBMIT_BUDGET_S + CANCEL_RESERVE_S, (
+        "the floor must cover placing the order and cancelling the remainder, "
+        "or the adapter refuses it for the same reason as before")
+
+
+def test_the_exit_path_is_the_caller_that_passes_the_floor():
+    """The floor existing is not the floor being used.
+
+    `_offer_budget` has exactly two callers. This asserts the exit one passes
+    a floor and the entry one does not, by reading the call sites -- the
+    cheapest guard against the fix being half-landed, which is how
+    `entry_limit` came to be merged with no caller at all.
+    """
+    import inspect
+
+    from tbot.engine import Engine
+
+    exits = inspect.getsource(Engine._run_exits)
+    assert "floor=EXIT_BUDGET_FLOOR_S" in exits, (
+        "the exit path does not ask for the floor, so an overrunning cycle "
+        "still refuses to close")

@@ -58,6 +58,7 @@ from tbot.risk.losing_streak import (
 )
 from tbot.risk.portfolio import Portfolio, affordable_cap
 from tbot.risk.rules import passes_liquidity
+from tbot.storage.db import write_lock
 from tbot.storage.roundtrips import load_round_trips, order_details, pnl_summary
 from tbot.web.buystate import (
     CONSIDERED,
@@ -3064,44 +3065,54 @@ def create_app(state: DashboardState) -> FastAPI:
         }
         if conn is None:
             return empty
+        # Both reads under the write lock, and both row sets *consumed* inside
+        # the guard. The trading loop and this request drive the same
+        # connection object (`connect()` opens `check_same_thread=False`), and
+        # the two live 500s on 2026-09-14 came from exactly this shape. The
+        # comprehensions below used to sit outside the `try`, so a torn row
+        # raised IndexError past the handler rather than being caught here.
         try:
-            # SQLite returns the row that produced ``max()`` for the bare
-            # columns beside it, so this is the newest detail per rule in one
-            # pass rather than one query per rule.
-            rules = conn.execute(
-                """SELECT rule_code, count(*) AS n, min(as_of) AS first_seen,
-                          max(as_of) AS last_seen, detail, max(rejection_id)
-                     FROM rejection
-                 GROUP BY rule_code
-                 ORDER BY n DESC, rule_code"""
-            ).fetchall()
-            recent = conn.execute(
-                """SELECT r.as_of, r.rule_code, r.detail, c.occ_symbol
-                     FROM rejection r
-                LEFT JOIN option_contract c ON c.contract_id = r.contract_id
-                 ORDER BY r.rejection_id DESC
-                    LIMIT ?""",
-                (max(1, min(int(limit), 200)),),
-            ).fetchall()
-        except sqlite3.Error as exc:
+            with write_lock():
+                # SQLite returns the row that produced ``max()`` for the bare
+                # columns beside it, so this is the newest detail per rule in
+                # one pass rather than one query per rule.
+                rules = conn.execute(
+                    """SELECT rule_code, count(*) AS n, min(as_of) AS first_seen,
+                              max(as_of) AS last_seen, detail, max(rejection_id)
+                         FROM rejection
+                     GROUP BY rule_code
+                     ORDER BY n DESC, rule_code"""
+                ).fetchall()
+                recent = conn.execute(
+                    """SELECT r.as_of, r.rule_code, r.detail, c.occ_symbol
+                         FROM rejection r
+                    LEFT JOIN option_contract c ON c.contract_id = r.contract_id
+                     ORDER BY r.rejection_id DESC
+                        LIMIT ?""",
+                    (max(1, min(int(limit), 200)),),
+                ).fetchall()
+            by_rule = [
+                {"rule_code": r["rule_code"], "count": int(r["n"]),
+                 "first_seen": r["first_seen"], "last_seen": r["last_seen"],
+                 "detail": r["detail"]}
+                for r in rules
+            ]
+            latest = [
+                {"as_of": r["as_of"], "rule_code": r["rule_code"],
+                 "detail": r["detail"], "symbol": r["occ_symbol"]}
+                for r in recent
+            ]
+            total = sum(int(r["n"]) for r in rules)
+        except (sqlite3.Error, IndexError, ValueError, TypeError, KeyError) as exc:
             log.warning("refusal log not readable: %s", exc)
             return {**empty,
                     "note": f"the refusal log could not be read: {exc}"}
 
         return {
             "available": True,
-            "total": sum(int(r["n"]) for r in rules),
-            "rules": [
-                {"rule_code": r["rule_code"], "count": int(r["n"]),
-                 "first_seen": r["first_seen"], "last_seen": r["last_seen"],
-                 "detail": r["detail"]}
-                for r in rules
-            ],
-            "recent": [
-                {"as_of": r["as_of"], "rule_code": r["rule_code"],
-                 "detail": r["detail"], "symbol": r["occ_symbol"]}
-                for r in recent
-            ],
+            "total": total,
+            "rules": by_rule,
+            "recent": latest,
             "note": ("every refusal ever recorded, from the ledger. A rule code "
                      "is a refusal to open, not a loss."),
         }

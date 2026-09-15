@@ -1616,26 +1616,49 @@ def _make_proposer(config: dict, state: DashboardState,
 
         surface = view.surface
         intents: list[OrderIntent] = []
+        # Every way a candidate can be dropped, counted.
+        #
+        # This loop had six bare `continue`s and none of them touched
+        # `result.errors`, so a cycle that scored the whole affordable universe
+        # and proposed nothing recorded no reason anywhere -- no rejection row,
+        # no cycle error, no log line. Reproduced live: L4, a 2,297-contract
+        # chain, 80 affordable, `cands 0 errors [] rejection 0`. That is
+        # indistinguishable from a proposer that crashed, a ranker that is
+        # broken, or a scorer returning an empty list because of a bug.
+        #
+        # It matters more than it looks. The stated product of these weeks is
+        # the collected record of what was considered and what stopped it, and
+        # on a quiet tape these are most of the cycles. A refusal the operator
+        # cannot see is a refusal the learning loop cannot grade either.
+        dropped = {"below threshold": 0, "no quote or over the cap": 0,
+                   "unrepriceable": 0, "asking above fair value": 0,
+                   "friction not computable": 0, "sized to zero": 0}
 
         for sig in signals:
             if not sig.is_actionable:
+                dropped["below threshold"] += 1
                 continue
             quote = next((q for q in snapshot.quotes
                           if q.occ_symbol == sig.row.occ_symbol), None)
             if quote is None or quote.ask * 100.0 > cap:
+                dropped["no quote or over the cap"] += 1
                 continue
             rp = reprice(quote, surface=surface, live_spot=snapshot.spot,
                          asof=asof, staleness_s=snapshot.data_age_s, now=now)
             if rp is None:
+                dropped["unrepriceable"] += 1
                 continue
             limit = rp.marketable_limit("buy")
             if limit is None:
+                dropped["asking above fair value"] += 1
                 continue      # the market is asking above fair value
             friction = quote.round_trip_friction()
             if friction is None:
+                dropped["friction not computable"] += 1
                 continue
             qty = _sized_for_level(sig.quantity, result.level)
             if qty <= 0:
+                dropped["sized to zero"] += 1
                 continue
             intents.append(OrderIntent(
                 legs=[Leg(quote=quote, side=Side.BUY)],
@@ -1688,6 +1711,30 @@ def _make_proposer(config: dict, state: DashboardState,
                                   "chart": sig.regime_factor,
                                   "data": sig.data_factor}},
             ))
+
+        # A cycle that proposes nothing says why, in the same style
+        # `describe_empty_universe` uses two branches above. The universe was
+        # not empty -- that case already returned -- so the answer is either
+        # "nothing scored high enough" or one of the six drops above.
+        if not intents and not drive_intents:
+            best = max((s.confidence for s in signals), default=None)
+            reasons = ", ".join(f"{count} {why}"
+                                for why, count in dropped.items() if count)
+            if signals:
+                head = (f"{len(rows)} contracts scored, 0 actionable: "
+                        f"best confidence {best:.2f} against a "
+                        f"{act_threshold:.2f} threshold")
+                result.errors.append(f"{head} ({reasons})" if reasons else head)
+            else:
+                # `rank_contracts` dropped every scored contract before this
+                # loop could see it, so `dropped` is all zeroes and the funnel
+                # counts are the only thing that can be said. Silence here was
+                # the live case: five consecutive L4 cycles, 80 affordable
+                # contracts, and not one row written anywhere.
+                result.errors.append(
+                    f"{len(rows)} contracts scored and none was published: "
+                    f"every one fell below both the show threshold and the "
+                    f"{act_threshold:.2f} act threshold")
 
         # Cheapest friction first: the daily cost budget is finite, so the order
         # of consideration decides what gets it.

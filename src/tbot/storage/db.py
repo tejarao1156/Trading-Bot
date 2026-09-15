@@ -44,11 +44,25 @@ def utcnow_iso() -> str:
 # One lock for the shared connection. sqlite3 refuses cross-thread use by
 # default, and turning that check off without serialising would trade a loud
 # failure for a silent corruption.
-_WRITE_LOCK = threading.Lock()
+_WRITE_LOCK = threading.RLock()
+"""Reentrant on purpose, so a reader can protect itself without asking.
+
+A plain ``Lock`` made the invariant non-local: `_meta_by_order` was safe only
+because its one caller happened to hold the lock already, and taking it for
+itself would have deadlocked. That is the shape that lets this class of bug
+come back -- three readers of the shared connection were found unlocked on
+2026-09-14 and each was fixed where it was found. Reentrant, every reader takes
+the lock, nobody has to know what an ancestor did, and the structural guard in
+the suite can check it lexically.
+"""
 
 
-def write_lock() -> threading.Lock:
-    """The lock every writer must hold. Exported so callers cannot invent one."""
+def write_lock() -> threading.RLock:
+    """The lock every writer **and every reader of the shared connection** holds.
+
+    Exported so callers cannot invent one. Reentrant, so nesting is safe: see
+    :data:`_WRITE_LOCK`.
+    """
     return _WRITE_LOCK
 
 

@@ -60,7 +60,24 @@ from tbot.risk.rules import RiskDecision, RuleContext, Verdict, evaluate
 
 log = logging.getLogger(__name__)
 
-__all__ = ["VENUE_FILL_KEY_PREFIX", "CycleResult", "Engine"]
+__all__ = ["EXIT_BUDGET_FLOOR_S", "VENUE_FILL_KEY_PREFIX", "CycleResult", "Engine"]
+
+EXIT_BUDGET_FLOOR_S = 4.0
+"""The least time a closing order is ever given, whatever the cycle has left.
+
+An adapter refuses to place an order it cannot also cancel, and the engine was
+handing it a budget computed as ``deadline_s - elapsed`` -- negative on any
+overrun, clamped to zero, and so an outright refusal to close. Measured 27
+times on 2026-09-14 against chain fetches of up to 37.6s on a 30s deadline:
+every exit on those cycles was rejected before it reached the venue, stops
+included.
+
+Sized from what the adapter needs rather than picked: ``MIN_SUBMIT_BUDGET_S``
+(1.0s) to place, plus ``CANCEL_RESERVE_S`` (2.5s) to cancel the remainder,
+plus half a second of slack. Deliberately small -- it is a floor for an
+overrunning cycle, not an allowance -- and an exit that runs the cycle four
+seconds long is strictly better than a stop that is never sent.
+"""
 
 VENUE_FILL_KEY_PREFIX = "venue-fill"
 """Namespace for the book key of a fill nobody here submitted.
@@ -1051,7 +1068,8 @@ class Engine:
                     elapsed, len(dropped))
 
     # ------------------------------------------------------------------ exits
-    def _offer_budget(self, started: float | None) -> None:
+    def _offer_budget(self, started: float | None, *,
+                      floor: float | None = None) -> None:
         """Tell the broker how much of this cycle is left, before it is spent.
 
         A no-op for the simulator, which does no I/O. It matters for a venue on
@@ -1062,11 +1080,29 @@ class Engine:
 
         ``started`` is ``None`` when the exit path is driven directly by a test
         rather than by :meth:`tick`; the broker then keeps its own ceiling.
+
+        ``floor`` is the least the caller will accept, and it exists because
+        **an overrun was turning a budget into a refusal to close**. On a cycle
+        where the ingest had already spent the whole deadline this returned a
+        negative number, the adapter clamped it to 0.0, and ``submit`` raised
+        before placing anything -- so every exit was refused at the venue,
+        including a stop. Measured 27 times on 2026-09-14, against chain
+        fetches of up to 37.6s on a 30s deadline.
+
+        Entries truncate when the cycle runs long, which is correct: not taking
+        a new position is a smaller harm than taking one badly. Closing is the
+        opposite, and the repository's standing rule says so -- *closing is how
+        risk is reduced, so it is never gated on the permission to take new
+        risk*. An exit that runs the cycle eight seconds long is strictly
+        better than a stop that is never sent.
         """
         if started is None:
             return
+        left = self.deadline_s - (time.monotonic() - started)
+        if floor is not None:
+            left = max(left, float(floor))
         try:
-            self.broker.set_cycle_budget(self.deadline_s - (time.monotonic() - started))
+            self.broker.set_cycle_budget(left)
         except Exception:
             log.exception("broker refused a cycle budget; the submit goes ahead "
                           "on whatever ceiling it has of its own")
@@ -1163,7 +1199,10 @@ class Engine:
                     continue
                 key = self._idempotency_key(intent, now, kind="exit")
                 try:
-                    self._offer_budget(started)
+                    # A floor, not the remaining cycle. See `_offer_budget`:
+                    # an exit is never refused for want of time, because the
+                    # alternative is a stop that does not get sent.
+                    self._offer_budget(started, floor=EXIT_BUDGET_FLOOR_S)
                     order = self.broker.submit(intent, key)
                     order = self._cancel_remainder(order)
                     self._attempt_settled(key, order)

@@ -165,14 +165,24 @@ def _meta_by_order(conn: sqlite3.Connection) -> dict[str, dict]:
     happened.
     """
     out: dict[str, dict] = {}
-    try:
-        rows = conn.execute(
-            "SELECT order_id, payload_json FROM order_events ORDER BY event_id"
-        ).fetchall()
-    except sqlite3.Error as exc:
-        log.warning("could not read order events: %s", exc)
-        return out
-    for order_id, payload in rows:
+    # Its own lock, not its caller's. `write_lock()` is reentrant, so this is
+    # safe from `load_round_trips`, which already holds it, *and* from any
+    # future caller that does not -- which is the point. A reader whose safety
+    # depends on what an ancestor did is a reader that will be called unsafely.
+    with write_lock():
+        try:
+            rows = conn.execute(
+                "SELECT order_id, payload_json FROM order_events ORDER BY event_id"
+            ).fetchall()
+        except sqlite3.Error as exc:
+            log.warning("could not read order events: %s", exc)
+            return out
+    for row in rows:
+        if len(row) != 2:
+            log.warning("order_events row has %d columns, expected 2; skipped",
+                        len(row))
+            continue
+        order_id, payload = row
         try:
             meta = (json.loads(payload) or {}).get("meta") or {}
         except (TypeError, ValueError):
@@ -201,16 +211,35 @@ def order_details(conn: sqlite3.Connection) -> dict[str, dict]:
     provenance is unknown.
     """
     out: dict[str, dict] = {}
-    venue_col = "venue" if has_column(conn, "order_events", "venue") else "NULL AS venue"
-    try:
-        rows = conn.execute(
-            f"""SELECT order_id, event_type, payload_json, occurred_at, {venue_col}
-                  FROM order_events ORDER BY event_id"""
-        ).fetchall()
-    except sqlite3.Error as exc:
-        log.warning("could not read order events: %s", exc)
-        return out
-    for order_id, event_type, payload, occurred_at, venue in rows:
+    # Under the write lock, exactly like `load_round_trips` below and for the
+    # same measured reason: the trading loop and every web request drive the
+    # *same* connection object, because `connect()` opens with
+    # `check_same_thread=False`. Two live 500s on 2026-09-14 came out of that
+    # -- an IndexError from a torn PRAGMA row, then a ValueError unpacking an
+    # empty row out of a seven-column SELECT -- and this reader has the same
+    # shape and was missed. It is reached from `/api/webull`, so the moment it
+    # tears is the moment a fill is landing.
+    with write_lock():
+        venue_col = ("venue" if has_column(conn, "order_events", "venue")
+                     else "NULL AS venue")
+        try:
+            rows = conn.execute(
+                f"""SELECT order_id, event_type, payload_json, occurred_at,
+                          {venue_col}
+                      FROM order_events ORDER BY event_id"""
+            ).fetchall()
+        except sqlite3.Error as exc:
+            log.warning("could not read order events: %s", exc)
+            return out
+    for row in rows:
+        if len(row) != 5:
+            # Reported, not unpacked. An exception here reaches the handler and
+            # 500s the venue panel, which is the failure this guard exists to
+            # stop -- the guard `load_round_trips` already carries.
+            log.warning("order_events row has %d columns, expected 5; skipped",
+                        len(row))
+            continue
+        order_id, event_type, payload, occurred_at, venue = row
         try:
             data = json.loads(payload) or {}
         except (TypeError, ValueError):

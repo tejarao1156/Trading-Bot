@@ -675,3 +675,60 @@ def test_a_delayed_underlying_is_not_rendered_as_what_TSLA_actually_is():
     assert "TSLA actually" in html, "a live print is still the live print"
     assert "$+3.00" in html
     assert "applied to 2 marks" in html
+
+
+def test_every_shared_connection_read_in_the_request_path_is_under_the_write_lock():
+    """The loop and every web request drive the *same* connection object.
+
+    `connect()` opens with ``check_same_thread=False`` and the comment says
+    where serialisation comes from: the in-process `write_lock()`. A read that
+    skips it can be torn by a write mid-statement, and that is not theoretical
+    here -- 2026-09-14 produced two live 500s from exactly this, an IndexError
+    out of a torn PRAGMA row and a ValueError unpacking an empty row from a
+    seven-column SELECT. Each was fixed where it was found, and two more
+    readers of the same shape were missed both times.
+
+    So this is structural rather than a third fix: it fails the build on any
+    ``conn.execute`` in the request path or the readers it calls that is not
+    lexically inside a ``with write_lock():`` block. A test that has to be
+    remembered is a test that was not written.
+    """
+    import ast
+    import pathlib
+
+    root = pathlib.Path(__file__).resolve().parents[1] / "src" / "tbot"
+    offenders: list[str] = []
+
+    for path in (root / "web" / "api.py", root / "storage" / "roundtrips.py"):
+        tree = ast.parse(path.read_text())
+
+        locked: list[tuple[int, int]] = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.With):
+                for item in node.items:
+                    call = item.context_expr
+                    name = getattr(getattr(call, "func", None), "id", None)
+                    if name == "write_lock":
+                        locked.append((node.lineno, node.end_lineno or node.lineno))
+
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            fn = node.func
+            if not isinstance(fn, ast.Attribute) or fn.attr != "execute":
+                continue
+            # `conn.execute(...)` on the shared connection, by whatever local
+            # name it was bound to. A cursor of its own is a different object
+            # and is not this hazard.
+            target = getattr(fn.value, "id", None)
+            if target not in {"conn", "connection"}:
+                continue
+            line = node.lineno
+            if not any(start <= line <= end for start, end in locked):
+                offenders.append(f"{path.name}:{line}")
+
+    assert not offenders, (
+        "shared-connection reads outside write_lock(): " + ", ".join(offenders)
+        + " -- each one can be torn by the trading loop mid-statement and 500 "
+          "the panel it serves"
+    )
