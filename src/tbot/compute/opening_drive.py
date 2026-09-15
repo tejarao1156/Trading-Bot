@@ -66,6 +66,14 @@ the -2% to -6% above.
 2. Its per-contract budget is ``opening_drive_max_cost_fraction`` of the desk's,
    so it **cannot reach full size** by construction, not by convention.
 3. It buys one contract, once a day, and the day is written to disk.
+4. It will not buy an expiry the volatility surface calls RICH, and it refuses
+   the session rather than dropping to a cheaper tenor that does not exist. On
+   this repository's own 2026-09-03 capture that makes the strategy **one-sided
+   on a rich front**: with the front expiry skipped an up move still finds a
+   call six days out, and a down move finds nothing at all, because every put
+   the $125 lab budget can reach on that book is in the front expiry.
+   :func:`select_contract` carries the full measurement. Silence on a session
+   like that is the gate working, not the strategy breaking.
 
 **Why the state is on disk.** An in-memory flag re-fires after a restart, and
 this bot restarted six times in four days -- inside a twelve-minute window, a
@@ -603,8 +611,37 @@ def select_contract(snapshot: ChainSnapshot, reading: DriveReading, *,
     this path's confidence is a policy constant, and multiplying a constant by a
     relative-value factor would dress it as a measurement. Falling through
     rather than refusing outright, because that same table says the front was
-    rich while the rest of the curve was cheap -- on that surface there was a
-    fairly-priced contract to buy, one expiry further along.
+    rich while the rest of the curve was cheap.
+
+    **What the skip costs, measured on that same capture, in both directions.**
+    Re-run with the front expiry marked RICH, an ``up`` drive moves from
+    ``TSLA260904C00395000`` (1 DTE, delta 0.1278, implied 82.8%, ask $1.19) to
+    ``TSLA260909C00410000`` (6 DTE, delta 0.0914, implied 52.5%, ask $1.09),
+    which is the intended effect. A ``down`` drive moves from
+    ``TSLA260904P00355000`` to **nothing at all**. The entire affordable set on
+    that book is seven contracts: five at 1 DTE -- and the only two puts among
+    the seven are both in that five -- while the only two contracts further out,
+    at 6 and 8 DTE, are both calls. So once the front is skipped there is no put
+    left to express the direction, and on a book shaped like that one this
+    strategy can take an up move and cannot take a down move. Refusing is the
+    safe direction and nothing here is loosened to avoid it, but "the drive can
+    no longer take a down move on a rich front" is a real cost of this change
+    and is written down rather than left to be discovered live.
+
+    **It also buys volatility cheapness with delta, and both sides move.** The
+    highest-delta rule above is argued from the hold, and that argument does not
+    stop applying here. On R4's own arithmetic -- a $50 gain needs roughly
+    ``50 / (100 * delta)`` of underlying move at first order, which reproduces
+    R4's quoted $4.61 at delta 0.1085 -- the contract given up needs **$3.91**
+    and the one selected in its place needs **$5.47**, against a one-sigma
+    hourly move of $3.49, so about $4.94 over the roughly two trading hours the
+    exit ladder holds for. The replacement therefore needs *more* than a
+    one-sigma two-hour move where the contract it replaces needed less, and its
+    delta 0.0914 is below the 0.11 that same paragraph already calls marginal.
+    Against that, the volatility saving is large and measured: 52.5% implied
+    against 82.8%, on a contract whose theta was 95.8% of its mid per day. Both
+    numbers are stated because only one of them was, and an argument that moves
+    one side of a trade and reports one side of it is not a measurement.
     """
     if not reading.fires or reading.direction not in ("up", "down"):
         return None

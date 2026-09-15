@@ -592,6 +592,47 @@ def _drive_orders(result):
             if (o.intent.meta or {}).get("strategy") == "opening_drive"]
 
 
+# Several tests below start at `_opening_drive_intents` rather than at the whole
+# application, because the thing under test is a gate inside that function. Two
+# of them were written passing `surface=None`, and a `None` surface kills the
+# path in `reprice` -- "'NoneType' object has no attribute 'iv_for'" -- one line
+# after the gate they are about. They still failed with the gate reverted, so
+# they were valid regressions, but they failed on a crash rather than on their
+# own assertion, which is a weaker test than it reads. These two helpers give
+# them the view and the surface `build_view` would have built from the same
+# chain, so the only thing left that can stop an intent is the gate.
+
+class _DriveView:
+    """The slice of ``MarketView`` this path reads.
+
+    The data-quality assessment, the volatility term structure and the recorded
+    mark, and nothing else: hand-built rather than taken from ``build_view`` so
+    a test can say one thing about one of them without moving the other two.
+    """
+
+    def __init__(self, score: float = 0.90, vols: dict | None = None):
+        from tbot.compute.confidence import DataAccuracy
+
+        self.accuracy = DataAccuracy(score=score, staleness_s=60.0,
+                                     greek_coverage=0.9, quotable_share=0.9)
+        self.vols = dict(vols or {})
+
+    def mark(self, occ):
+        return None
+
+
+def _drive_surface(chain):
+    """The surface the proposer is handed, built from this same chain.
+
+    `build_view` builds it with `build_surface(snapshot, asof)`; so does this,
+    from the same book, because a test that prices against a *different* surface
+    from the one the application uses is measuring its own fixture.
+    """
+    from tbot.compute.repricer import build_surface
+
+    return build_surface(chain, DAY)
+
+
 def test_the_drive_reaches_the_venue_on_a_day_with_no_news(tmp_path, drive_chain):
     """The whole reason it exists, traced from the entry point.
 
@@ -832,6 +873,62 @@ def test_the_lab_still_runs_against_a_venue_that_is_this_process(config, log):
     assert reading.fires
 
 
+def _drive_intents_against(tmp_path, chain, *, remote, tag):
+    """One call of `_opening_drive_intents` with orders live and a venue reading.
+
+    Everything except ``remote`` is held identical between the two calls below,
+    so the only thing that can change the answer is the venue.
+    """
+    from tbot.app import _opening_drive_intents
+    from tbot.engine import CycleResult
+    from tbot.ops.health import Level
+    from tbot.web.api import DashboardState, VenueStatus
+
+    state = DashboardState()
+    state.intraday = _series(DAY, open_px=400.0, last_px=402.40)   # +0.60%, fires
+    state.venue_status = VenueStatus(venue="webull", connected=True,
+                                     checked_at=_et(DAY, 9, 46), remote=remote)
+    config = load_config({})
+    config["dry_run"] = False           # orders are being submitted
+    result = CycleResult(at=_et(DAY, 9, 46), level=Level.L4_FULL,
+                         market_open=True)
+    intents = _opening_drive_intents(
+        chain, result, config=config, state=state,
+        drive_log=OpeningDriveLog(path=tmp_path / f"drive-{tag}.json"),
+        surface=_drive_surface(chain), asof=DAY, view=_DriveView())
+    return intents, state, result
+
+
+def test_the_drive_path_reads_the_venue_off_the_state_and_not_a_constant(
+        tmp_path, drive_chain):
+    """The mistake this is named after is the wiring, not the gate.
+
+    `read_drive` refuses a remote venue and the three tests above prove it -- but
+    all three call `read_drive` directly with an explicit `venue_is_remote=`.
+    Nothing asserted that `_opening_drive_intents` reads
+    `DashboardState.venue_status` at all, so replacing the argument with a
+    constant `venue_is_remote=False` left this module, `test_app.py` and
+    `test_merge_gaps.py` all green while the one gate standing between a
+    strategy with a measured -2% to -6% premium expectancy and a real venue was
+    wired to nothing. "Tests prove a component works; they do not prove anyone
+    calls it."
+
+    Both directions are asserted, because a test of the refusal alone would pass
+    just as well against a constant `True`, which retires the strategy rather
+    than gating it.
+    """
+    intents, state, _ = _drive_intents_against(
+        tmp_path, drive_chain, remote=True, tag="remote")
+    assert not intents
+    assert state.opening_drive is not None and not state.opening_drive.fires
+    assert "far side of a network" in state.opening_drive.why
+
+    control, state, result = _drive_intents_against(
+        tmp_path, drive_chain, remote=False, tag="local")
+    assert control, f"the control proposed nothing; cycle said {result.errors}"
+    assert state.opening_drive is not None and state.opening_drive.fires
+
+
 # -------------------------------------------------- volatility, finally read
 #
 # Nothing between `select_contract` and the venue read implied volatility: the
@@ -884,6 +981,42 @@ def test_an_expiry_with_no_volatility_reading_is_not_treated_as_rich(config):
                            config=config, vols=unknown) is not None
 
 
+def test_a_rich_front_makes_the_drive_one_sided_rather_than_buying_the_put(config):
+    """The cost of the skip, pinned rather than left to be discovered live.
+
+    Measured by replaying this repository's own 2026-09-03 capture: the whole
+    affordable set is seven contracts, five of them at 1 DTE, and the only two
+    puts among the seven are both in that five -- the only two contracts further
+    out, at 6 and 8 DTE, are both calls. So with the front expiry marked RICH an
+    `up` drive falls through to `TSLA260909C00410000` while a `down` drive finds
+    nothing at all and the strategy is one-sided for the session.
+
+    That is the safe direction and this test exists to keep it that way: it
+    fails the moment someone makes the skip conditional on the side, which would
+    be a loosening of what may be bought dressed as a fix for this asymmetry.
+    The book below has the capture's shape -- both rights at the near expiry,
+    calls only further out.
+    """
+    near = DAY + dt.timedelta(days=2)
+    far = DAY + dt.timedelta(days=9)
+    book = [_quote(402.0, "C", near, delta=0.45, **_at(0.6, config)),
+            _quote(398.0, "P", near, delta=-0.45, **_at(0.6, config)),
+            _quote(410.0, "C", far, delta=0.22, **_at(0.8, config))]
+    vols = {near: _vol(near, implied=0.83), far: _vol(far, implied=0.42)}
+
+    up = select_contract(_snapshot(book), _reading("up"), asof=DAY,
+                         config=config, vols=vols)
+    assert up is not None and up.expiry == far and up.right == "C"
+
+    assert select_contract(_snapshot(book), _reading("down"), asof=DAY,
+                           config=config, vols=vols) is None
+    # And it is the skip that refuses, not the book: without the surface the
+    # same down drive buys the near put.
+    fallback = select_contract(_snapshot(book), _reading("down"), asof=DAY,
+                               config=config)
+    assert fallback is not None and fallback.expiry == near
+
+
 # --------------------------------------------- the threshold that was claimed
 #
 # `OPENING_DRIVE_CONFIDENCE` said of itself that it "sits below the 0.75 live
@@ -918,9 +1051,13 @@ def test_the_drive_does_not_propose_when_the_data_cannot_price_a_trade(
     `structural_reading` and `chart_only_reading` do it on their first line, and
     `score_contract` records it as a blocker. The drive built its intent
     directly, so it was the one live candidate on exactly the cycles where every
-    other candidate was blocked."""
+    other candidate was blocked.
+
+    The surface is the real one built from this same chain, so that with the gate
+    reverted this fails on `assert not intents` rather than on a `None` surface
+    crashing `reprice` one line further down.
+    """
     from tbot.app import _opening_drive_intents
-    from tbot.compute.confidence import DataAccuracy
     from tbot.engine import CycleResult
     from tbot.ops.health import Level
     from tbot.web.api import DashboardState
@@ -929,23 +1066,23 @@ def test_the_drive_does_not_propose_when_the_data_cannot_price_a_trade(
     state = DashboardState()
     state.intraday = series
 
-    class _View:
-        def __init__(self, score):
-            self.accuracy = DataAccuracy(score=score, staleness_s=60.0,
-                                         greek_coverage=0.9, quotable_share=0.9)
-            self.vols = {}
-
-        def mark(self, occ):
-            return None
-
     result = CycleResult(at=_et(DAY, 9, 46), level=Level.L4_FULL,
                          market_open=True)
     intents = _opening_drive_intents(
         drive_chain, result, config=load_config({}), state=state,
         drive_log=OpeningDriveLog(path=tmp_path / "drive.json"),
-        surface=None, asof=DAY, view=_View(0.40))
+        surface=_drive_surface(drive_chain), asof=DAY, view=_DriveView(0.40))
     assert not intents
     assert any("data accuracy" in e for e in result.errors), result.errors
+
+    # The same cycle with a priceable book does propose, so the refusal above is
+    # the accuracy reading and not the fixture.
+    ok = CycleResult(at=_et(DAY, 9, 46), level=Level.L4_FULL, market_open=True)
+    assert _opening_drive_intents(
+        drive_chain, ok, config=load_config({}), state=state,
+        drive_log=OpeningDriveLog(path=tmp_path / "drive-ok.json"),
+        surface=_drive_surface(drive_chain), asof=DAY,
+        view=_DriveView(0.90)), f"the control proposed nothing; {ok.errors}"
 
 
 def test_the_drive_path_hands_the_surface_to_the_selector(tmp_path, drive_chain):
@@ -956,30 +1093,35 @@ def test_the_drive_path_hands_the_surface_to_the_selector(tmp_path, drive_chain)
     filter that nothing ever passes a term structure to. This one starts at the
     proposer's own function, hands it the view's `vols`, and requires the refusal
     to name the reason.
+
+    The surface is the real one built from this same chain, so that with the
+    wiring reverted this fails on `assert not intents` rather than on a `None`
+    surface crashing `reprice` one line further down.
     """
     from tbot.app import _opening_drive_intents
-    from tbot.compute.confidence import DataAccuracy
     from tbot.engine import CycleResult
     from tbot.ops.health import Level
     from tbot.web.api import DashboardState
 
     state = DashboardState()
     state.intraday = _series(DAY, open_px=400.0, last_px=402.40)
-
-    class _View:
-        def __init__(self):
-            self.accuracy = DataAccuracy(score=0.90, staleness_s=60.0,
-                                         greek_coverage=0.9, quotable_share=0.9)
-            self.vols = {EXPIRY: _vol(EXPIRY, implied=0.85, realised=0.40)}
-
-        def mark(self, occ):
-            return None
+    rich = {EXPIRY: _vol(EXPIRY, implied=0.85, realised=0.40)}
 
     result = CycleResult(at=_et(DAY, 9, 46), level=Level.L4_FULL,
                          market_open=True)
     intents = _opening_drive_intents(
         drive_chain, result, config=load_config({}), state=state,
         drive_log=OpeningDriveLog(path=tmp_path / "drive.json"),
-        surface=None, asof=DAY, view=_View())
+        surface=_drive_surface(drive_chain), asof=DAY,
+        view=_DriveView(vols=rich))
     assert not intents
     assert any("rich" in e for e in result.errors), result.errors
+
+    # The same cycle with nothing rich on the surface does propose, so the
+    # refusal above is the term structure and not the fixture.
+    ok = CycleResult(at=_et(DAY, 9, 46), level=Level.L4_FULL, market_open=True)
+    assert _opening_drive_intents(
+        drive_chain, ok, config=load_config({}), state=state,
+        drive_log=OpeningDriveLog(path=tmp_path / "drive-ok.json"),
+        surface=_drive_surface(drive_chain), asof=DAY,
+        view=_DriveView(vols={})), f"the control proposed nothing; {ok.errors}"

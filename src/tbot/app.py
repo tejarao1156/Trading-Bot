@@ -1231,9 +1231,30 @@ def _opening_drive_intents(
     # accuracy reading is not tradeable, and `score_contract` records the same
     # condition as a blocker -- so on a cycle with a book too poor to price, this
     # path was the single surviving candidate in the whole system, which is the
-    # opposite of what a lab strategy should be. An absent view is treated the
-    # way `score_contract` treats an absent assessment -- "no data-quality
-    # assessment; assumed poor" -- because unknown is not good.
+    # opposite of what a lab strategy should be.
+    #
+    # An absent reading refuses too, and the precedent for *that* is
+    # `structural_reading` and `chart_only_reading`, whose first line is
+    # `if accuracy is None or not accuracy.is_tradeable: return None`. It is
+    # deliberately **not** `score_contract`, which is the weaker of the two
+    # behaviours: `score_contract` only penalises an absent assessment, with a
+    # 0.5 data factor and the note "no data-quality assessment; assumed poor",
+    # and lets the candidate through. A clock-fired path with no measured edge
+    # takes the stricter of the two precedents, not the one that still trades.
+    #
+    # What this costs, measured rather than assumed, because the first silent
+    # session should not be read as a bug. On this repository's own captured
+    # Cboe book -- greek coverage 0.697, quotable share 0.954, one source so
+    # agreement 0.85 -- `assess_data` is 0.35*(1 - age/1200) + 0.53505, so the
+    # 0.60 floor is cleared only while `snapshot.data_age_s` is at most about
+    # **977 seconds (16.3 minutes)**. The same capture scores 0.591 ingested at
+    # 09:50 (age 1,009s) and 0.643 at 09:47 (age 829s). The Cboe feed's own lag
+    # sits inside a couple of minutes of that bar, so on some sessions whether
+    # this path fires at all will turn on vendor latency rather than on
+    # anything about the market. That is the correct direction -- a book too
+    # stale to price is a book too stale to price -- but it is a real
+    # operational consequence and it is written down here rather than
+    # discovered live.
     accuracy = view.accuracy if view is not None else None
     if accuracy is None:
         result.errors.append(f"{reading.describe()}, and this cycle has no "
