@@ -211,6 +211,7 @@ from tbot.broker.base import (
     VenueHealth,
     protection_from_rows,
     protective_client_order_id,
+    resting_sell_on,
 )
 from tbot.broker.fees import schedule_for
 from tbot.compute.repricer import round_to_tick
@@ -1522,6 +1523,40 @@ class WebullBroker(Broker):
             log.info("webull: no standing sell placed for %s; the venue says "
                      "%s", coid, standing.state)
             return standing
+
+        # THE BACKSTOP, and it is not redundant with the check above.
+        #
+        # `protection_state` matches the venue's open orders on our client order
+        # id, which is a digest of `protect|{venue}|{occ}|{opened_at}`. Matching
+        # on it is matching on a *spelling*, and two things defeat a spelling:
+        # the same instant handed in as `11:00-04:00` and `15:00+00:00` digests
+        # to two different ids, and a row carrying our own id under a field name
+        # outside `_PROTECTION_ID_FIELDS` reads as no match at all. Either one
+        # yields state NONE, may_place True, and a second full-size sell against
+        # a position that can only be sold once.
+        #
+        # Two resting sells on a one-lot is a naked short this codebase cannot
+        # close -- `Portfolio.apply_fill` refuses the second sale, so the venue
+        # and the book diverge permanently and silently. It is the failure that
+        # killed all four designs considered before this one, and it must not
+        # depend on getting a field name right.
+        #
+        # So this asks the cruder question no spelling can dodge, and it is
+        # deliberately asymmetric: a false positive costs one skipped protective
+        # order and is reported; a false negative is a naked short.
+        rows, read_ok = self._read_open_rows()
+        resting = resting_sell_on(occ_symbol, rows, ok=read_ok)
+        if resting is None:
+            return self._protective_refusal(
+                coid, "the venue's open orders could not be read, and an "
+                      "unread book is not an empty one; no standing sell was "
+                      "placed",
+                state=ProtectionState.UNKNOWN)
+        if resting:
+            return self._protective_refusal(
+                coid, f"the venue is already holding a sell against "
+                      f"{occ_symbol}; a second would be short an option the "
+                      f"account does not own")
 
         payload = self._protective_payload(contract, coid, quantity, stop, limit)
         try:

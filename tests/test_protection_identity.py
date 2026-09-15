@@ -39,6 +39,7 @@ from tbot.broker.base import (
     protection_from_rows,
     protection_state_for_word,
     protective_client_order_id,
+    resting_sell_on,
 )
 from tbot.broker.simulator import SimulatedBroker
 from tbot.market_calendar import ET
@@ -374,3 +375,79 @@ def test_protection_is_not_on_the_broker_abc():
     for name in ("protect", "protection", "cancel_protection", "protections"):
         assert not hasattr(Broker, name), name
         assert not hasattr(SimulatedBroker, name), name
+
+
+# ------------------------------------------- the backstop the docstring names
+def test_a_sell_already_resting_on_the_contract_refuses_a_second_one():
+    """`protective_client_order_id`'s own docstring promises this defence and
+    nothing implemented it.
+
+    The id is a digest of ``protect|{venue}|{occ}|{opened_at}``, and matching on
+    it alone is matching on a *spelling*. Two things defeat that, and the
+    docstring admits the first: the same instant handed in as ``11:00-04:00``
+    and ``15:00+00:00`` digests to two ids; and a venue row that carries our id
+    under a field name outside ``_PROTECTION_ID_FIELDS`` reads as no match at
+    all. Either one yields ``state=NONE``, ``may_place=True``, and a second
+    full-size sell against a position that can only be sold once.
+
+    That is the exact failure that killed all four of the designs considered
+    before this one: two resting sells on a one-lot is a naked short this
+    codebase cannot close -- `Portfolio.apply_fill` refuses the second sale, so
+    the venue and the book diverge permanently and silently.
+
+    So the id is the *identity* and this is the *safety*. It asks a cruder
+    question that no spelling can dodge: is the venue holding ANY sell against
+    this contract? A false positive costs one skipped protective order and is
+    reported; a false negative is a naked short.
+    """
+    occ = "TSLA260918C00380000"
+    rows = [{
+        # Our own order, carrying the id under a spelling the alias tuple does
+        # not know. Matching on the id reads this as absent.
+        "clientOrderID": protective_client_order_id(
+            "webull", occ, dt.datetime(2026, 9, 15, 15, 0, tzinfo=dt.UTC)),
+        "status": "WORKING",
+        "side": "SELL",
+        "legs": [{"symbol": "TSLA", "strike_price": "380.0",
+                  "option_expire_date": "2026-09-18", "option_type": "CALL",
+                  "side": "SELL"}],
+    }]
+
+    assert resting_sell_on(occ, rows, ok=True) is True, (
+        "a sell is resting against this contract and the backstop did not see "
+        "it; the id matched nothing and a second full-size sell would follow")
+
+
+def test_the_backstop_says_unknown_rather_than_clear_when_the_book_was_not_read():
+    """An unread book is not an empty one.
+
+    Same rule as `protection_from_rows` and as `WebullBroker.reconcile`:
+    returning "nothing is resting" on a failed read would declare the venue
+    empty, and the one thing a placement gate must never do is read a network
+    error as permission.
+    """
+    assert resting_sell_on("TSLA260918C00380000", None, ok=False) is None
+    assert resting_sell_on("TSLA260918C00380000", [], ok=False) is None
+    # Read successfully and genuinely empty is the only clear answer.
+    assert resting_sell_on("TSLA260918C00380000", [], ok=True) is False
+
+
+def test_the_backstop_ignores_a_buy_and_another_contracts_sell():
+    """It must refuse a second sell, not refuse to trade at all.
+
+    A resting BUY against the same contract is the entry that opened the
+    position, and a sell against a DIFFERENT contract is another position's
+    protection. Treating either as a reason to skip would make the backstop
+    fire on every ordinary cycle, and a guard that always fires is a guard
+    nobody keeps.
+    """
+    occ = "TSLA260918C00380000"
+    other = [{"status": "WORKING", "side": "BUY",
+              "legs": [{"symbol": "TSLA", "strike_price": "380.0",
+                        "option_expire_date": "2026-09-18",
+                        "option_type": "CALL", "side": "BUY"}]},
+             {"status": "WORKING", "side": "SELL",
+              "legs": [{"symbol": "TSLA", "strike_price": "385.0",
+                        "option_expire_date": "2026-09-18",
+                        "option_type": "CALL", "side": "SELL"}]}]
+    assert resting_sell_on(occ, other, ok=True) is False

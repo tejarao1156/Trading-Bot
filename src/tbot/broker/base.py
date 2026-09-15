@@ -570,6 +570,125 @@ _PROTECTION_PRECEDENCE = (
 )
 
 
+
+_PROTECTION_SIDE_FIELDS = ("side", "orderSide", "order_side", "action")
+_PROTECTION_LEG_FIELDS = ("legs", "orders", "childOrders", "child_orders")
+_PROTECTION_ROOT_FIELDS = ("symbol", "ticker", "underlying", "root")
+_PROTECTION_STRIKE_FIELDS = ("strike_price", "strikePrice", "strike")
+_PROTECTION_EXPIRY_FIELDS = ("option_expire_date", "optionExpireDate",
+                             "expiry", "expiration_date")
+_PROTECTION_RIGHT_FIELDS = ("option_type", "optionType", "right", "putCall")
+
+_OPEN_WORDS = frozenset({
+    ProtectionState.WORKING, ProtectionState.UNKNOWN})
+
+
+def resting_sell_on(occ_symbol: str, rows: Any, *, ok: bool) -> bool | None:
+    """Is the venue holding **any** sell against this contract?
+
+    ``True`` yes, ``False`` read successfully and none, ``None`` not readable.
+
+    This is the backstop :func:`protective_client_order_id` names, and it exists
+    because matching on that id is matching on a *spelling*. Two things defeat
+    a spelling, and the first is admitted in that docstring: one instant handed
+    in as ``11:00-04:00`` and as ``15:00+00:00`` digests to two different ids;
+    and a venue row carrying our own id under a field name outside
+    ``_PROTECTION_ID_FIELDS`` reads as no match at all. Either yields
+    ``state=NONE``, ``may_place=True``, and a second full-size sell against a
+    position that can only be sold once.
+
+    Two resting sells on a one-lot is a naked short this codebase cannot close:
+    ``Portfolio.apply_fill`` refuses the second sale, so the venue and the book
+    diverge permanently and silently. It is the failure that killed all four of
+    the designs considered before this one, and it must not depend on getting a
+    field name right.
+
+    So this asks the cruder question no spelling can dodge, and it is
+    deliberately **asymmetric**: a false positive costs one skipped protective
+    order and is reported; a false negative is a naked short. When a row cannot
+    be parsed at all it counts as a sell.
+
+    ``ok`` is whether the open-order list was genuinely read. An unread book is
+    not an empty one -- returning "nothing is resting" on a network error would
+    declare the venue empty, which is the same rule ``reconcile`` and
+    :func:`protection_from_rows` already hold.
+    """
+    if not ok or rows is None:
+        return None
+    want = (occ_symbol or "").replace(" ", "").strip().upper()
+    if not want:
+        raise ValueError("resting_sell_on: a blank contract would match "
+                         "whatever the venue happens to be missing")
+
+    for row in rows:
+        if not isinstance(row, Mapping):
+            return True          # unparseable is a sell, by the rule above
+        state = protection_state_for_word(
+            _protection_text(row, _PROTECTION_STATUS_FIELDS))
+        if state is not None and state not in _OPEN_WORDS:
+            continue             # filled, cancelled, rejected: not resting
+        if not _row_touches(row, want):
+            continue
+        if _row_is_sell(row):
+            return True
+    return False
+
+
+def _row_is_sell(row: Mapping[str, Any]) -> bool:
+    """Does this row sell? Anything unreadable counts as yes."""
+    word = (_protection_text(row, _PROTECTION_SIDE_FIELDS) or "").upper()
+    if "SELL" in word:
+        return True
+    if "BUY" in word:
+        # A buy on the row itself is only the answer when no leg disagrees.
+        legs = _protection_legs(row)
+        return any("SELL" in (_protection_text(leg, _PROTECTION_SIDE_FIELDS)
+                              or "").upper() for leg in legs)
+    legs = _protection_legs(row)
+    if not legs:
+        return True              # no side anywhere: cannot rule it out
+    return any("SELL" in (_protection_text(leg, _PROTECTION_SIDE_FIELDS)
+                          or "").upper() for leg in legs)
+
+
+def _protection_legs(row: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    for name in _PROTECTION_LEG_FIELDS:
+        raw = row.get(name)
+        if isinstance(raw, list):
+            return [x for x in raw if isinstance(x, Mapping)]
+    return []
+
+
+def _row_touches(row: Mapping[str, Any], want: str) -> bool:
+    """Does this row name the contract ``want``, however it spells it?"""
+    for text in (_protection_text(row, ("occ_symbol", "occSymbol", "symbol")),):
+        if text and text.replace(" ", "").strip().upper() == want:
+            return True
+    return any(_leg_occ(leg) == want
+               for leg in _protection_legs(row) or [row])
+
+
+def _leg_occ(leg: Mapping[str, Any]) -> str | None:
+    """The OCC symbol a leg describes, rebuilt from its parts."""
+    direct = _protection_text(leg, ("occ_symbol", "occSymbol"))
+    if direct:
+        return direct.replace(" ", "").strip().upper()
+    root = _protection_text(leg, _PROTECTION_ROOT_FIELDS)
+    strike = _protection_number(leg, _PROTECTION_STRIKE_FIELDS)
+    expiry = _protection_text(leg, _PROTECTION_EXPIRY_FIELDS)
+    right = (_protection_text(leg, _PROTECTION_RIGHT_FIELDS) or "").upper()
+    if not (root and strike and expiry and right):
+        return None
+    letter = "C" if right.startswith("C") else "P" if right.startswith("P") else None
+    if letter is None:
+        return None
+    try:
+        y, m, d = expiry.split("T")[0].split("-")
+    except ValueError:
+        return None
+    return (f"{root.strip().upper()}{y[2:]}{m}{d}{letter}"
+            f"{round(float(strike) * 1000):08d}")
+
 def protection_from_rows(coid: str,
                          rows: Iterable[Mapping[str, Any]] | None,
                          read_at: dt.datetime,
