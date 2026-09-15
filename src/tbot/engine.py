@@ -746,8 +746,23 @@ class Engine:
             if base is None:
                 self._finding(result, unresolved)
                 continue
-            pending = [(i, f) for i, f in enumerate(order.fills)
-                       if not self.portfolio.has_fill(f"{base}:{i}")]
+            # The venue reports a **cumulative** filled quantity per leg, so
+            # "have I seen `{base}:{i}`" is the wrong question. Buy 2, one
+            # fills inside the cycle, the cancel times out, the remainder fills
+            # a minute later: every later reconcile reports the order FILLED
+            # 2 of 2, leg 0 is already booked under `{base}:0`, and the larger
+            # cumulative was dropped down the `continue` below -- the branch
+            # documented as "the ordinary case, and the one that must stay
+            # silent". The book held 1, the venue held 2, `_run_exits` sold the
+            # book's quantity, and one contract stayed at the venue for the
+            # rest of its life against a measured 27%-a-day decay, with no log
+            # line, no finding, no rejection row and no alarm.
+            #
+            # So: book the **delta**, under a key qualified by the cumulative
+            # it brings the leg to. `{base}:{i}:{cumulative}` keeps the old
+            # key's idempotency -- the same report twice still collides -- and
+            # lets a genuinely larger execution through exactly once.
+            pending = self._unbooked_deltas(base, order)
             if not pending:
                 # The ordinary case, and the one that must stay silent: the
                 # venue is reporting an order this process placed and already
@@ -776,7 +791,10 @@ class Engine:
             self._charge_discovered_entry(pending, now)
             booked_any = 0
             for i, _f in pending:
-                if self.portfolio.apply_fill(fills[i], fill_key=f"{base}:{i}"):
+                # Qualified by the cumulative this leg reaches, so a later,
+                # larger execution on the same leg is a different key.
+                key = f"{base}:{i}:{abs(order.fills[i].quantity):g}"
+                if self.portfolio.apply_fill(fills[i], fill_key=key):
                     booked_any += 1
                     self._note_discovery(result, order, fills[i], base, i)
             if booked_any:
@@ -785,6 +803,45 @@ class Engine:
                 # so a leg already present is a no-op and the leg indices stay
                 # aligned with what was applied.
                 self._record(booked)
+
+    def _unbooked_deltas(self, base: str,
+                         order: PlacedOrder) -> list[tuple[int, Fill]]:
+        """Each leg's *new* quantity since this book last saw it, as a fill.
+
+        The venue's fill carries the cumulative filled quantity for its leg.
+        This subtracts whatever is already booked under that leg and returns a
+        fill for the difference, or nothing when there is none.
+
+        Two key shapes are read, because a book rebuilt from a ledger written
+        before this change holds the old unqualified ``{base}:{i}``. That key
+        is treated as the whole of whatever it booked, which is what it was.
+        """
+        out: list[tuple[int, Fill]] = []
+        for i, f in enumerate(order.fills):
+            cumulative = abs(f.quantity)
+            booked = 0.0
+            for key in self.portfolio.booked_under(f"{base}:{i}"):
+                tail = key[len(f"{base}:{i}"):]
+                if tail == "":
+                    # The pre-change key. It booked this leg once, for whatever
+                    # the venue was reporting at the time, and nothing recorded
+                    # how much. Treated as the full cumulative then known, which
+                    # is the conservative reading: it can only *under*-book the
+                    # delta, never double-book a quantity.
+                    booked = max(booked, cumulative)
+                elif tail.startswith(":"):
+                    try:
+                        booked = max(booked, abs(float(tail[1:])))
+                    except ValueError:
+                        # A key shape nobody wrote. Reported by being ignored
+                        # rather than parsed into a number that is not there.
+                        log.warning("unparseable discovery key %r; ignored", key)
+            delta = cumulative - booked
+            if delta <= 0:
+                continue
+            sign = 1 if f.quantity > 0 else -1
+            out.append((i, replace(f, quantity=sign * delta)))
+        return out
 
     def _fill_key_base(self, order: PlacedOrder) -> tuple[str | None, str]:
         """The key an order's fills are booked under, or why it cannot be had.

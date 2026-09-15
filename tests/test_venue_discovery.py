@@ -17,6 +17,7 @@ Nothing in this file touches a venue. Every broker is a scripted fake.
 """
 import datetime as dt
 import sqlite3
+from dataclasses import replace
 
 import pytest
 
@@ -697,3 +698,84 @@ def test_a_discovered_entry_is_charged_against_the_day_it_filled():
     assert eng._spend_by_day.get(yesterday.date()) == pytest.approx(122.0)
     assert eng._spend_by_day.get(OPEN.date(), 0.0) == 0.0, \
         "a previous session's premium was charged against today's budget"
+
+
+# ===================================== 10. the remainder that filled later
+def test_a_remainder_that_filled_after_the_cycle_was_never_booked():
+    """The venue reports a CUMULATIVE quantity and the key ignored it.
+
+    `WebullBroker._fills_from_row` emits one `Fill` per leg carrying the
+    venue's ``filled_quantity``, which is cumulative. `_book_discovered` keyed
+    on ``{base}:{leg}`` and asked "have I seen this leg", so a later, larger
+    cumulative on the same leg collided with the key the first execution was
+    booked under -- and was dropped down the branch documented as *"the
+    ordinary case, and the one that must stay silent"*.
+
+    The live path: buy 2, one fills inside the cycle, the cancel times out
+    (logged at WARNING, cycle continues), and the remainder fills a minute
+    later. Every subsequent reconcile reports the order FILLED 2 of 2. The book
+    holds 1. `_run_exits` sells ``abs(pos.quantity)`` = 1, and one contract
+    stays at the venue for the rest of its life -- measured median decay on
+    this universe is 27% a day at 1-7 DTE -- with no log line, no
+    `CycleResult.discovered` entry, no rejection row and no alarm.
+    """
+    pf = Portfolio(starting_cash=2000.0)
+
+    # Cycle 1: the venue says 1 of 2 filled.
+    partial = foreign_order(qty=1, price=1.42)
+    eng = engine_for(ScriptedVenue(extra=[partial], clock=OPEN), portfolio=pf)
+    eng.tick(OPEN)
+    assert pf.positions[OCC].quantity == 1
+
+    # Cycle 2: the same order, now 2 of 2. One contract is new.
+    whole = replace(
+        partial,
+        fills=[replace(partial.fills[0], quantity=2)],
+    )
+    eng2 = engine_for(ScriptedVenue(extra=[whole], clock=OPEN), portfolio=pf)
+    eng2.tick(OPEN + dt.timedelta(minutes=1))
+
+    assert pf.positions[OCC].quantity == 2, (
+        "the remainder was dropped: the book holds 1 while the venue holds 2, "
+        "and nothing anywhere says so")
+
+
+def test_the_same_cumulative_reported_twice_is_still_booked_once():
+    """The delta fix must not cost the idempotency the old key provided.
+
+    Every cycle re-reads the venue's order history, so the *ordinary* case is
+    the same cumulative arriving again and again. It must collide, silently,
+    exactly as before -- an idempotency that only holds for the first report is
+    not idempotency.
+    """
+    pf = Portfolio(starting_cash=2000.0)
+    order = foreign_order(qty=2, price=1.42)
+
+    for i in range(4):
+        eng = engine_for(ScriptedVenue(extra=[order], clock=OPEN), portfolio=pf)
+        eng.tick(OPEN + dt.timedelta(minutes=i))
+
+    assert pf.positions[OCC].quantity == 2, (
+        "four reports of one 2-lot order booked more than 2 contracts")
+
+
+def test_a_remainder_smaller_than_what_is_booked_is_not_booked_negative():
+    """A venue that reports *less* than the book holds is not a sell.
+
+    Guarded because the delta arithmetic is a subtraction and a negative one
+    must be dropped rather than applied. A shrinking cumulative is a venue
+    disagreeing with itself; booking it would take the position down on the
+    strength of a report that means nothing.
+    """
+    pf = Portfolio(starting_cash=2000.0)
+    two = foreign_order(qty=2, price=1.42)
+    eng = engine_for(ScriptedVenue(extra=[two], clock=OPEN), portfolio=pf)
+    eng.tick(OPEN)
+    assert pf.positions[OCC].quantity == 2
+
+    shrunk = replace(two, fills=[replace(two.fills[0], quantity=1)])
+    eng2 = engine_for(ScriptedVenue(extra=[shrunk], clock=OPEN), portfolio=pf)
+    eng2.tick(OPEN + dt.timedelta(minutes=1))
+
+    assert pf.positions[OCC].quantity == 2, (
+        "a shrinking cumulative reduced the book")

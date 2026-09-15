@@ -171,6 +171,21 @@ class Portfolio:
         """
         return fill_key in self._seen_fills
 
+    def booked_under(self, prefix: str) -> list[str]:
+        """Every fill key already applied that starts with ``prefix``.
+
+        The venue reports a **cumulative** filled quantity per leg, so "have I
+        seen this leg" is the wrong question: a later, larger cumulative on the
+        same leg is a *new* execution and collides with the key the first one
+        was booked under. The discovery path needs to know how much of that leg
+        is already in the book, which means reading the keys rather than asking
+        a yes/no about one of them.
+
+        A list rather than the set, because the caller parses a quantity out of
+        each key and the set is this book's private bookkeeping.
+        """
+        return [k for k in self._seen_fills if k.startswith(prefix)]
+
     def apply_fill(self, fill: Fill, *, fill_key: str | None = None) -> bool:
         """Apply one fill. Returns ``False`` if it was already applied.
 
