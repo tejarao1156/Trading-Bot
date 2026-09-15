@@ -50,6 +50,7 @@ count, and it counts abandoned configurations too.
 
 from __future__ import annotations
 
+import datetime as dt
 import math
 from dataclasses import dataclass, field
 
@@ -233,7 +234,7 @@ def assess_readiness(
     min_days: int = MIN_TRADING_DAYS,
     haircut: float = SLIPPAGE_HAIRCUT,
     max_dd: float = MAX_DRAWDOWN,
-    starting_capital: float = 5000.0,
+    starting_capital: float,
     extra_failures: list[str] | None = None,
 ) -> Readiness:
     """Judge whether a strategy has earned real money.
@@ -241,6 +242,24 @@ def assess_readiness(
     ``trades`` are objects exposing ``net`` (after costs), ``opened`` (a date)
     and ``won``. Every condition must hold; each failure is named, because a
     verdict a person cannot check is not much better than no verdict.
+
+    ``starting_capital`` has **no default, deliberately**. It used to be
+    5,000.0 and the live desk's caller passed nothing, so the drawdown
+    condition divided a $500 float's losses by the account as it stood two
+    weeks earlier -- a tenfold error on the one condition whose job is to
+    refuse "a path a person would have stopped". At that ratio the condition is
+    not merely wrong, it is unreachable: losing the *entire* $500 float
+    registers as a 10.0% drawdown against a 30% limit, so no path this account
+    can produce could ever fail it, and `max_drawdown` was published on the
+    panel at one tenth of its true value. An account size is a number that goes
+    stale silently, so every caller now has to say which account it means.
+
+    ``opened`` may be ``None`` on a trade whose entry time was never recorded.
+    Such a trade still counts toward the sample, because its profit and loss
+    was real, but it contributes to no trading day -- an undated trade cannot
+    show that a separate market condition was sampled, and guessing a date for
+    it is the invented data this repository refuses everywhere else. It is also
+    sorted as the oldest, so it can never occupy the recent third.
 
     ``extra_failures`` are conditions the caller knows about and this function
     cannot see from the trades alone -- the Strategy Lab passes the one that
@@ -352,7 +371,17 @@ def assess_readiness(
     #
     # A third rather than a half, so the window is long enough to mean something
     # while still being about the recent past.
-    ordered = sorted(trades, key=lambda t: getattr(t, "opened", None) or 0)
+    # `or dt.date.min` rather than `or 0`: an undated trade used to sort as the
+    # integer zero, which compares fine against other zeros and raises
+    # `TypeError: '<' not supported between 'datetime.date' and 'int'` the
+    # moment one trade carries a date and another does not -- and a cycle never
+    # raises, so the whole verdict would have been swallowed by the caller's
+    # except and the panel would have read "readiness not computable". The
+    # sentinel is a date, so a mixed sample orders, and it is the earliest one
+    # there is, so an undated trade is treated as the oldest and can never
+    # occupy the recent third it cannot be shown to belong to.
+    ordered = sorted(trades,
+                     key=lambda t: getattr(t, "opened", None) or dt.date.min)
     tail = ordered[-max(1, n // 3):]
     tail_net = sum(getattr(t, "net", 0.0) for t in tail)
     if len(tail) >= 10 and tail_net <= 0:

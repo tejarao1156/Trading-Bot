@@ -1188,33 +1188,161 @@ def _readiness_view(state: DashboardState) -> dict[str, Any]:
     Reads the resolved reflections, which are the only record of a belief and
     its outcome together. Never raises: a verdict that can break the dashboard
     would take out the panel that explains why the bot is not trading.
+
+    Three things about the sample, all of them corrections:
+
+    **Only grades that are usable.** Every other consumer of this log filters
+    on `Reflection.usable_for_learning` -- `LearningLoop.summary`, `calibrate`,
+    `ReflectionLog.hit_rate`, `lessons_asof`. The one consumer that decides
+    whether real money moves did not, so a PROVISIONAL grade -- a mark on a
+    position that is still open, which `Reflection` itself calls "learning from
+    a price nobody was paid" -- counted as a completed trade, and an IMPAIRED
+    grade taken at L2/L1/L0 counted too, against "periods when the system was
+    degraded are excluded". Measured on one live pair: `/api/learning` reported
+    ``usable: 0, hit_rate: None, net_pnl: 0`` while `/api/readiness` reported
+    ``trades: 2, win_rate: 0.5, net_after_costs: $32.90`` -- two panels on one
+    dashboard, the same trades, opposite answers, and the one that drives the
+    go-live decision was the wrong one.
+
+    **Only trades whose cost was measured.** ``(o.friction or 0.0) +
+    (o.fees or 0.0)`` turned an unmeasured cost into a free trade, which is the
+    exact failure `Outcome`'s docstring exists to stop: those fields are
+    ``None`` when the cost was not measured, never 0.0. An unpriced trade is
+    excluded and counted rather than credited with a cost nobody observed.
+
+    **The float, not an account size from a previous era.** ``starting_capital``
+    is the configured capital the engine is actually sizing against.
     """
     from tbot.research.readiness import assess_readiness
 
+    def entry_date(loop, decision_id: str) -> dt.date | None:
+        """The Eastern session a decision was TAKEN in, or ``None`` if unrecorded.
+
+        This used ``refl.resolved_at.date()``, which is the day the settle loop
+        happened to grade the trade rather than the day the trade was taken,
+        and `assess_readiness` counts distinct ``opened`` values as trading
+        days. Its docstring is explicit about what that must mean: "Thirty
+        trades in two sessions is one market condition sampled thirty times...
+        This is the condition that most often fails quietly."
+
+        The two dates come apart exactly when this bot is at its least
+        reliable. A decision made at 15:30 ET resolves after 16:30, and every
+        decision still inside its sixty-minute window when the process dies is
+        settled on whatever date the replacement process first runs --
+        `loop.save`'s own docstring records the case: "the three decisions in
+        the live lessons.json.bak were made at 14:46 with a 15:46 horizon and
+        were still pending when the process was replaced". On restart `load()`
+        restores all three and the first `settle` grades all three at one
+        `now`, so three sessions report as one trading day. This bot restarted
+        six times in four days; at the desk's ~1 trade a day, fifteen real
+        sessions could report as few as nine or ten, and the fifteen-session
+        floor recedes at the rate the supervisor restarts.
+
+        ``LearningLoop._entry`` holds the entry instant, is written at decision
+        time, is persisted with the lessons and is never discarded when a
+        decision settles, so it survives the restart that causes the defect.
+        Eastern, because the market's date is never UTC: at 21:34 Eastern the
+        UTC date is already tomorrow.
+
+        ``None`` on an entry that was never recorded, or one whose timestamp is
+        naive -- a naive datetime is an error, not a default-to-UTC, and a
+        guessed zone is how a session ends up on the wrong date. An undated
+        trade still counts toward the sample and toward no trading day, which
+        is the conservative direction: it can only make the floor harder to
+        clear.
+        """
+        entries = getattr(loop, "_entry", None) or {}
+        at = (entries.get(decision_id) or {}).get("at")
+        if not isinstance(at, dt.datetime) or at.tzinfo is None:
+            return None
+        return at.astimezone(ET).date()
+
     loop = getattr(state, "learning_loop", None)
     resolved = list(getattr(getattr(loop, "reflections", None), "resolved", []) or [])
-    if not resolved:
-        return {"ready": False, "trades": 0,
-                "summary": "NOT READY: no resolved trades yet",
-                "failures": ["nothing has been graded, so nothing can be judged"]}
+    cfg = getattr(state, "config", None) or {}
+    try:
+        capital = float(cfg.get("capital", DEFAULTS["capital"]))
+    except (TypeError, ValueError):
+        capital = float(DEFAULTS["capital"])
+    if capital <= 0:
+        capital = float(DEFAULTS["capital"])
+
+    usable = [r for r in resolved if getattr(r, "usable_for_learning", False)]
+    provisional = sum(1 for r in resolved if getattr(r, "provisional", False))
+    impaired = sum(1 for r in resolved if getattr(r, "impaired", False))
+    priced = [r for r in usable if getattr(r.outcome, "costs_known", False)]
+    unpriced = len(usable) - len(priced)
+
+    notes: list[str] = []
+    if provisional or impaired:
+        notes.append(
+            f"{len(resolved) - len(usable)} of {len(resolved)} graded rows are "
+            f"excluded from the verdict: {provisional} provisional (a mark on a "
+            f"position still open, which is a price nobody was paid) and "
+            f"{impaired} taken while the system was degraded")
+    if unpriced:
+        notes.append(
+            f"{unpriced} trade(s) excluded because their cost was never "
+            f"measured; an unmeasured cost is not a free trade, and this book "
+            f"pays $15-46 a round trip")
+
+    if not priced:
+        why = (f"{len(resolved)} graded, none of them a settled, priced trade"
+               if resolved else "nothing has been graded, so nothing can be judged")
+        return {"ready": False, "trades": 0, "trading_days": 0,
+                "win_rate": None, "wilson_low": None, "breakeven": None,
+                "margin": None, "net_after_costs": None,
+                "net_after_haircut": None, "max_drawdown": None, "n_trials": 1,
+                "graded": len(resolved), "unusable": len(resolved) - len(usable),
+                "unpriced": unpriced, "undated": 0,
+                "starting_capital": capital,
+                "summary": f"NOT READY: {why}", "failures": [why],
+                "notes": notes}
 
     class _T:
         __slots__ = ("net", "opened", "won")
 
         def __init__(self, refl):
             o = refl.outcome
-            cost = (o.friction or 0.0) + (o.fees or 0.0)
-            self.net = o.realised_pnl - cost
-            self.opened = refl.resolved_at.date()
+            self.net = o.realised_pnl - o.total_cost
+            self.opened = entry_date(loop, refl.decision_id)
             self.won = self.net > 0
 
     try:
-        trials = getattr(state, "n_trials", 1) or 1
-        v = assess_readiness([_T(r) for r in resolved], n_trials=int(trials))
+        trades = [_T(r) for r in priced]
+        undated = sum(1 for t in trades if t.opened is None)
+        if undated:
+            notes.append(
+                f"{undated} trade(s) have no recorded entry time, so they count "
+                f"toward the sample and toward no trading day; dating a trade by "
+                f"when it was graded is what let one restart report three "
+                f"sessions as one")
+        # One trial, and the reason is that this record was not SELECTED.
+        #
+        # The Sidak correction and the noise benchmark both deflate a result
+        # chosen as the best of N. The desk chose nothing: it ran one
+        # configuration continuously. `state.n_trials` is the whole
+        # `TrialRegistry` count -- on the live machine 81 keys, 24 lab books
+        # plus 57 rows left behind by earlier rosters and schema changes, which
+        # `TrialRegistry.record` deliberately never collapses -- so the desk's
+        # own record was being penalised for a search it did not run, and every
+        # book the lab gained raised the bar for the desk as well. Computed at
+        # the live count: on a symmetric 50% payoff at thirty trades the bound
+        # must clear 0.50, which needs 21 of 30 wins at one trial, 24 at
+        # twenty-four and 25 at eighty-one. There is no reset by design, which
+        # is right for the lab and a category error for the desk.
+        #
+        # The registry count still belongs to the lab, where a book genuinely
+        # is one of N, and `LabBook.readiness` still passes it.
+        v = assess_readiness(trades, n_trials=1, starting_capital=capital)
     except Exception as exc:                       # never break the panel
-        return {"ready": False, "trades": len(resolved),
+        return {"ready": False, "trades": len(priced),
                 "summary": f"readiness not computable: {type(exc).__name__}",
-                "failures": []}
+                "failures": [], "notes": notes}
+    notes = [*notes, *v.notes,
+             f"judged at one configuration and against the ${capital:,.0f} "
+             f"float: this record was not selected from a search, it is the "
+             f"only configuration the desk has run"]
     return {
         "ready": v.ready, "trades": v.trades, "trading_days": v.trading_days,
         "win_rate": v.win_rate, "wilson_low": v.wilson_low,
@@ -1222,7 +1350,10 @@ def _readiness_view(state: DashboardState) -> dict[str, Any]:
         "net_after_costs": v.net_after_costs,
         "net_after_haircut": v.net_after_haircut,
         "max_drawdown": v.max_drawdown, "n_trials": v.n_trials,
-        "summary": v.summary(), "failures": v.failures, "notes": v.notes,
+        "graded": len(resolved), "unusable": len(resolved) - len(usable),
+        "unpriced": unpriced, "undated": undated,
+        "starting_capital": capital,
+        "summary": v.summary(), "failures": v.failures, "notes": notes,
     }
 
 

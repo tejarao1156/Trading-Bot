@@ -6,6 +6,7 @@ floor while looking disciplined, a leaderboard that ranks eight trades, a
 journal that loses a restart's positions, or the lab existing and never being
 called at all.
 """
+import dataclasses
 import datetime as dt
 import json
 
@@ -70,6 +71,16 @@ def chain():
     one absolute ratio would score the short book 0.85 and the others 0.95, and
     the short book would then fail to clear its threshold for a reason that is
     the fixture rather than the strategy.
+
+    It carries an ``underlying_last``, and it has to. `_run_entries` prices
+    against `ChainSnapshot.correction_spot` -- the stock's own live print --
+    and refuses the candidate outright when there is none, because the
+    alternative is pricing the book at the 900-second-old spot the book itself
+    was struck at, which is an identity and the defect the repricer exists to
+    end. Equal to ``spot`` here, which says the stock has not moved since the
+    book was struck; that is a real state and it leaves every number in this
+    file exactly as it was. The gap between the two is measured in
+    `test_the_repricer_is_never_handed_the_books_own_spot`.
     """
     spot = 356.55
     quotes = [
@@ -81,7 +92,8 @@ def chain():
         _quote(LONG, 345.0, "P", 8.95, 9.00),
     ]
     return ChainSnapshot(source="cboe_delayed", snapshot_ts=NOW, ingest_ts=NOW,
-                         spot=spot, quotes=quotes, publisher_stamped=True)
+                         spot=spot, quotes=quotes, publisher_stamped=True,
+                         underlying_last=spot, underlying_realtime=True)
 
 
 class _Chart:
@@ -380,7 +392,8 @@ def test_a_resting_order_is_recorded_rather_than_swallowed(tmp_path, chain):
 
     wide = ChainSnapshot(
         source="cboe_delayed", snapshot_ts=NOW, ingest_ts=NOW, spot=chain.spot,
-        quotes=[_quote(SHORT, 365.0, "C", 1.97, 2.03)], publisher_stamped=True)
+        quotes=[_quote(SHORT, 365.0, "C", 1.97, 2.03)], publisher_stamped=True,
+        underlying_last=chain.spot, underlying_realtime=True)
     v = build_view(wide, [], now=NOW, chart=_Chart())
     cfg = load_config({"TBOT_DATA_DIR": str(tmp_path)})
     lab = StrategyLab.build(cfg, journal_path=tmp_path / "lab.jsonl", now=NOW)
@@ -1730,7 +1743,8 @@ def test_a_book_opens_one_position_a_cycle_not_a_whole_slate(lab, view):
         quotes=[_quote(MIDDLE, k, "C", 5.95, 6.00)
                 for k in (360.0, 362.5, 365.0, 367.5)]
         + [_quote(MIDDLE, 350.0, "P", 5.95, 6.00)],
-        publisher_stamped=True)
+        publisher_stamped=True, underlying_last=356.55,
+        underlying_realtime=True)
     v = build_view(wide, [], now=NOW, chart=_Chart())
     book = lab.book("C_middle")
     assert book.spec.config(lab.config)["max_concurrent_positions"] == 3
@@ -1890,7 +1904,8 @@ def session_chain():
         _quote(LONG, 370.0, "C", 8.00, 8.05, delta=0.35),
     ]
     return ChainSnapshot(source="cboe_delayed", snapshot_ts=NOW, ingest_ts=NOW,
-                         spot=spot, quotes=quotes, publisher_stamped=True)
+                         spot=spot, quotes=quotes, publisher_stamped=True,
+                         underlying_last=spot, underlying_realtime=True)
 
 
 def _scheduled_specs():
@@ -2601,3 +2616,200 @@ def test_a_simulated_session_produces_one_observation_from_every_scheduled_book(
         assert trade.trigger == "clock"
         assert trade.as_result().provenance == "M"
         assert trade.opened == day
+
+
+# ------------------------------------------- a book the desk could not fund
+def _live_spec(**kw):
+    """A book on the desk's own bar, so only the thing under test can refuse it."""
+    from tbot.research.lab import BookSpec
+    from tbot.research.lab_gates import LIVE
+
+    base = dict(book_id="X_test", name="under test", dte_min=8, dte_max=21,
+                max_cost_per_contract=700.0, max_hold_hours=3.5,
+                target_fraction=0.35, hypothesis="a hypothesis",
+                gates=LIVE.name, act_threshold=LIVE.act_threshold)
+    return BookSpec(**{**base, **kw})
+
+
+def _winning_trades(book_id, *, n=40):
+    day = dt.date(2026, 6, 1)
+    return [_trade(book_id, net=140.0 if i % 10 < 8 else -60.0,
+                   opened=day + dt.timedelta(days=i)) for i in range(n)]
+
+
+def test_a_book_the_desk_could_not_fund_cannot_be_ready():
+    """A validated strategy the account cannot execute is not a validated one.
+
+    Every book is given `BOOK_CAPITAL` so that R2 binds on none of them and the
+    books differ in their tenor and their direction rule alone. The live float
+    is $500, and its per-contract ceiling is `min(max_cost_per_contract,
+    capital x max_position_fraction)` = min($250, $250) = **$250**. The lab's
+    own table gives median candidate costs of $166 for A_short, $310 for
+    C_middle and $418 for B_long, so two of the three economics trade contracts
+    the desk cannot buy at all.
+
+    C_middle can therefore reach thirty trades and post a clean record on $310
+    contracts that R2 and `max_cost_per_contract` both refuse on the desk. The
+    leaderboard gave no sign: the per-contract cap is in the book's spec, not
+    in its verdict.
+    """
+    from tbot.research.lab import LabBook
+
+    fundable = LabBook.build(_live_spec(max_cost_per_contract=250.0))
+    fundable.trades = _winning_trades("X_test")
+    assert fundable.readiness(n_trials=1, desk_ceiling=250.0).ready, \
+        "a book inside the desk's own ceiling must still be gradeable"
+
+    too_rich = LabBook.build(_live_spec(max_cost_per_contract=700.0))
+    too_rich.trades = _winning_trades("X_test")
+    r = too_rich.readiness(n_trials=1, desk_ceiling=250.0)
+    assert not r.ready, "a $700-a-contract book reached READY on a $250 desk"
+    assert any("$250" in f and "fund" in f for f in r.failures), r.failures
+
+
+def test_the_leaderboard_asks_whether_the_desk_could_fund_the_book(lab):
+    """Tests prove a component works; they do not prove anyone calls it.
+
+    The funding question is answered from the *live* config, which only the lab
+    holds, so `leaderboard` is the one place that can ask it. A check with no
+    caller would leave every row exactly as it was.
+    """
+    book = lab.book("C_middle")
+    book.trades = _winning_trades("C_middle")
+    row = next(s for s in lab.leaderboard() if s.spec.book_id == "C_middle")
+
+    ceiling = min(lab.config["max_cost_per_contract"],
+                  lab.config["capital"] * lab.config["max_position_fraction"])
+    assert ceiling == 250.0, "the fixture's float is not the live one"
+    assert row.executable_by_the_desk is False, (
+        f"a ${book.spec.max_cost_per_contract:,.0f}-a-contract book read as "
+        f"executable on a ${ceiling:,.0f} ceiling")
+    assert any("fund" in f for f in row.readiness.failures), \
+        row.readiness.failures
+
+
+# ------------------------------------------------- the repricer's live spot
+_BOOK_SPOT = 356.55
+_SOLVE_RATE = 0.04
+
+
+def _solved_quote(strike, right, bid, ask):
+    """A quote whose implied volatility reproduces its own mid at the book's spot.
+
+    This is how a real Nasdaq book is built: the source ships no implied
+    volatility, so `nasdaq_chain` solves one from the quoted mid at the book's
+    own parity spot and derives the greeks from it. That is what makes
+    repricing the book at that same spot an *identity* -- `theo` comes back
+    equal to the mid -- and the identity is the whole defect, so a fixture
+    carrying a flat vendor volatility could not show it. Here theo at
+    $356.55 is $5.971 against a $5.975 mid.
+    """
+    from tbot.compute.greeks import implied_vol
+    from tbot.compute.timeto import years_to_expiry
+
+    mid = (bid + ask) / 2.0
+    struck = NOW - dt.timedelta(seconds=900)
+    iv = implied_vol(mid, _BOOK_SPOT, strike, years_to_expiry(struck, MIDDLE),
+                     right, _SOLVE_RATE)
+    return dataclasses.replace(
+        _quote(MIDDLE, strike, right, bid, ask), iv=iv)
+
+
+def _stale_book(*, live_spot):
+    """A 900-second-old book, with a genuinely live underlying beside it.
+
+    `ChainSnapshot.spot` is a put-call-parity solve of the option book and is
+    therefore exactly as old as the book. `underlying_last` is the stock's own
+    print, and on Nasdaq it arrives in the same payload and is genuinely
+    real-time -- measured 2026-09-09, its AS OF matched the capture minute on
+    11 of 11 polls and it agreed with an independent feed to a median of
+    $0.012.
+
+    One call, so the test measures the refusal rather than a substitution: with
+    a ladder of strikes the ranker simply picks whichever one the band still
+    admits, and "the book bought something" would say nothing about whether the
+    gate bit.
+    """
+    struck = NOW - dt.timedelta(seconds=900)
+    quotes = [_solved_quote(365.0, "C", 5.95, 6.00),
+              _solved_quote(350.0, "P", 5.95, 6.00)]
+    return ChainSnapshot(source="nasdaq_chain", snapshot_ts=struck,
+                         ingest_ts=NOW, spot=_BOOK_SPOT, quotes=quotes,
+                         publisher_stamped=True, underlying_last=live_spot,
+                         underlying_realtime=True,
+                         solved_rates={MIDDLE: _SOLVE_RATE},
+                         solved_rate_source="test")
+
+
+def test_the_repricer_is_never_handed_the_books_own_spot(tmp_path):
+    """`reprice` is "stale surface, LIVE spot", and the lab passed the stale one.
+
+    `ChainSnapshot.spot` is derived from the option book by put-call parity and
+    is exactly as old as the book -- 900 seconds. Nasdaq's implied volatilities
+    are solved from its own mids at its own spot, so repricing the book at that
+    same spot is an identity: `theo` comes back equal to the mid, the fair-value
+    band is centred on the stale mid, and `marketable_limit`'s "the market is
+    asking more than this is worth" refusal becomes unsayable. Measured over
+    every entry this bot has ever made, the median |theo - book mid| was $0.031
+    a contract -- against the $103 of error the module says it exists to
+    correct.
+
+    2026-09-14 is what it cost: the book's parity spot said 367.47 while TSLA
+    was at 360.83, the desk repriced at 367.47, got the book's own $1.20 back,
+    paid $1.22 and stopped out five minutes later at -$65.08 -- 13.0% of the
+    $500 float on one order, the whole move being the book catching up.
+    """
+    cfg = load_config({"TBOT_DATA_DIR": str(tmp_path)})
+
+    # The live print agrees with the book: nothing to correct, so the book
+    # trades exactly as it always did.
+    agreeing = build_view(_stale_book(live_spot=_BOOK_SPOT), [], now=NOW,
+                          chart=_Chart())
+    lab = StrategyLab.build(cfg, journal_path=tmp_path / "agree.jsonl", now=NOW)
+    lab.run_cycle(agreeing, now=NOW)
+    assert lab.book("C_middle").portfolio.open_positions, \
+        "the fixture cannot show a refusal if it never buys anything"
+
+    # The same book with the stock $3.55 lower than its parity solve. That is
+    # 1.7 of this repository's own one-sigma fifteen-minute TSLA move of
+    # $2.05 -- an ordinary drift over the life of the snapshot, not the $6.64
+    # gap measured on 2026-09-14.
+    moved = build_view(_stale_book(live_spot=_BOOK_SPOT - 3.55), [], now=NOW,
+                       chart=_Chart())
+    lab2 = StrategyLab.build(cfg, journal_path=tmp_path / "moved.jsonl", now=NOW)
+    lab2.run_cycle(moved, now=NOW)
+    assert not lab2.book("C_middle").portfolio.open_positions, (
+        "the stock was $3.55 below the book's own spot and the repricer still "
+        "valued the contract at the book's mid")
+    assert any(r.get("event") == "skip" and r.get("why") == "repricer"
+               for r in lab2.journal.rows), \
+        "the refusal has to be on the record, not merely absent from it"
+
+
+def test_a_book_with_no_live_underlying_is_not_priced_at_its_own_spot(tmp_path):
+    """Cboe declares its underlying as delayed as its own book.
+
+    `correction_spot` is `None` there, and the honest answer is that the
+    contract cannot be priced from this data at all -- not that it may be
+    priced against the 900-second-old number the book was struck at. Refusing
+    is the same answer the rest of this system already gives an unpriceable
+    contract, and the refusal is recorded so a quiet book reads as one.
+    """
+    cfg = load_config({"TBOT_DATA_DIR": str(tmp_path)})
+    struck = NOW - dt.timedelta(seconds=900)
+    blind = ChainSnapshot(
+        source="cboe_delayed", snapshot_ts=struck, ingest_ts=NOW, spot=356.55,
+        quotes=[_quote(MIDDLE, 362.5, "C", 5.95, 6.00),
+                _quote(MIDDLE, 350.0, "P", 5.95, 6.00)],
+        publisher_stamped=True, underlying_realtime=False,
+        underlying_last=356.55)
+    assert blind.correction_spot is None, "the fixture still offers a live spot"
+
+    lab = StrategyLab.build(cfg, journal_path=tmp_path / "blind.jsonl", now=NOW)
+    lab.run_cycle(build_view(blind, [], now=NOW, chart=_Chart()), now=NOW)
+
+    assert not any(b.portfolio.open_positions for b in lab.books), \
+        "a book with no live underlying was priced at its own 900-second spot"
+    assert any(r.get("event") == "skip" and r.get("why") == "no_live_spot"
+               for r in lab.journal.rows), \
+        "a book that goes quiet for this reason must be readable as that"
