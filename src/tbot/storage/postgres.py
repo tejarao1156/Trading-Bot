@@ -100,6 +100,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from tbot.storage.db import write_lock
+
 log = logging.getLogger(__name__)
 
 __all__ = ["LEDGER_TABLES", "PostgresMirror", "load_dotenv", "to_postgres_schema"]
@@ -777,11 +779,23 @@ class PostgresMirror:
         return None
 
     def _local_rows(self, conn: Any, sql: str, params: tuple) -> list[dict] | None:
+        """Read from the shared ledger connection, under the shared lock.
+
+        ``storage/db.connect`` opens with ``check_same_thread=False`` so the
+        trading loop and the web server can share one connection, and the price
+        of that relaxation is that **every** reader takes ``write_lock()`` --
+        two threads driving one ``sqlite3.Connection`` interleave inside a
+        single cursor. The whole result is materialised inside the lock and the
+        lock is released before anything is sent to Postgres: holding it across
+        a network hop to us-west-2 would put every ledger write behind Supabase,
+        which is the exact inversion this module exists to prevent.
+        """
         try:
-            cur = conn.execute(sql, params)
-            names = [d[0] for d in cur.description]
-            return [dict(zip(names, tuple(r), strict=True))
-                    for r in cur.fetchall()]
+            with write_lock():
+                cur = conn.execute(sql, params)
+                names = [d[0] for d in cur.description]
+                return [dict(zip(names, tuple(r), strict=True))
+                        for r in cur.fetchall()]
         except sqlite3.Error as exc:
             # A ledger that cannot be read is not a mirror failure, and a cycle
             # never raises. Recorded so it is not silence.

@@ -27,6 +27,7 @@ from __future__ import annotations
 import datetime as dt
 import re
 import sqlite3
+import threading
 import types
 
 import pytest
@@ -593,6 +594,77 @@ def test_the_local_store_is_read_and_never_written(ledger, tmp_path):
         assert _connected(tmp_path, pg).mirror_local(ledger) > 0
     finally:
         ledger.execute("PRAGMA query_only = OFF")
+
+
+def test_the_ledger_read_holds_the_lock_that_serialises_the_shared_connection(
+        ledger, tmp_path):
+    """One `sqlite3.Connection`, two threads: the loop and the web server.
+
+    `db.connect` opens with `check_same_thread=False` so both can share it, and
+    the price of that relaxation is that every reader takes `write_lock()` --
+    two threads driving one cursor interleave. The last time this repository
+    guessed at SQLite threading, every history write from the trading loop
+    failed silently for 44 cycles, because a failing stage is recorded rather
+    than raised.
+
+    Probed from another thread, because the lock is reentrant and asking on the
+    holding thread would always say yes.
+    """
+    from tbot.storage.db import write_lock
+
+    _a_days_trading(ledger)
+    held: list[bool] = []
+
+    class Watching:
+        def execute(self, sql, params=()):
+            free: list[bool] = []
+
+            def probe():
+                lock = write_lock()
+                got = lock.acquire(blocking=False)
+                free.append(got)
+                if got:
+                    lock.release()
+
+            thread = threading.Thread(target=probe)
+            thread.start()
+            thread.join()
+            held.append(not free[0])
+            return ledger.execute(sql, params)
+
+    m = _connected(tmp_path, FakePg(_everything()))
+    assert m.mirror_local(Watching()) > 0
+    assert held and all(held), (
+        "the shared ledger connection was read without the write lock")
+
+
+def test_the_lock_is_released_before_anything_is_sent_to_postgres(
+        ledger, tmp_path):
+    """Holding it across the network hop would put every ledger write behind
+    Supabase -- the exact inversion the mirror exists to prevent."""
+    from tbot.storage.db import write_lock
+
+    _a_days_trading(ledger)
+    free: list[bool] = []
+    pg = FakePg(_everything())
+    inner = pg.execute
+
+    def watched(sql, params=None):
+        if sql.strip().upper().startswith("INSERT"):
+            def probe():
+                lock = write_lock()
+                got = lock.acquire(blocking=False)
+                free.append(got)
+                if got:
+                    lock.release()
+            thread = threading.Thread(target=probe)
+            thread.start()
+            thread.join()
+        return inner(sql, params)
+
+    pg.execute = watched
+    _connected(tmp_path, pg).mirror_local(ledger)
+    assert free and all(free), "the ledger was locked while Postgres was written"
 
 
 def test_a_local_read_failure_is_recorded_and_never_raised(tmp_path):
