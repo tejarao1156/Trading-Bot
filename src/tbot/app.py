@@ -2196,7 +2196,38 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
                 spot_disagreement=disagreement, only=set(held),
                 live_spot_age_s=age)
 
+        # **Only a gap falls back, and a one-sided quote is not a gap.**
+        #
+        # This closure's own rule is "any contract it does not quote falls back
+        # to the most recent snapshot that did", and the code asked a different
+        # question: every held contract with no `Mark` fell back. A contract
+        # the chosen snapshot *does* carry has no `Mark` whenever its quote is
+        # one-sided or crossed -- `OptionQuote.mid` is None for a zero bid, and
+        # `shift_marks` skips a quote with no mid -- so the one state the
+        # stranding path exists for was papered over with a mid from a book
+        # minutes old. 215 of the 4,720 contracts on the captured live chain
+        # (4.6%) quote bid 0.00 against a live ask, and every contract a $500
+        # float can afford is out of the money, so this is the normal end state
+        # of this universe rather than an edge case.
+        #
+        # What it cost: `Engine._mark_the_unsellable` only ever examines
+        # positions whose mark is `None`, so a resurrected mark kept the
+        # position out of the check entirely. The $0.00 write-down never
+        # happened, `equity()` carried the husk at a price nobody was bidding,
+        # and the kill switch, the drawdown halt and `affordable_cap` all kept
+        # sizing off it. The fallback's own reason line said "the chosen
+        # snapshot does not quote it", which was false.
+        #
+        # Two facts, told apart by the chosen book itself. "It does not carry
+        # this contract" is a gap, and an earlier book is the nearest honest
+        # answer. "It carries it and nobody is bidding" *is* the answer, and
+        # overriding it with an older one reads the source we chose against the
+        # source we rejected.
+        quoted_now = ({q.occ_symbol for q in snap.quotes}
+                      if snap is not None else set())
         missing = [occ for occ in held if occ not in detail]
+        one_sided = [occ for occ in missing if occ in quoted_now]
+        missing = [occ for occ in missing if occ not in quoted_now]
         if missing:
             for older in reversed(latest.get("recent", [])):
                 for q in older.quotes:
@@ -2226,8 +2257,21 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
                 if not missing:
                     break
             if missing:
-                log.info("no mark for %s in any recent snapshot",
-                         ", ".join(missing))
+                # WARNING, not INFO. A held contract with no mark anywhere is
+                # what puts the ladder at L1_FROZEN and stops the desk opening
+                # for the rest of the process, and it was being filed at the
+                # level used for routine bookkeeping.
+                log.warning("no mark for %s in any recent snapshot: the "
+                            "position cannot be priced and the ladder freezes "
+                            "on it", ", ".join(missing))
+        if one_sided:
+            log.warning("%s: the chosen source quotes it and shows no "
+                        "two-sided market, so it has no mid and no mark. That "
+                        "is the source's answer, not a gap, and it is left "
+                        "unpriced rather than back-filled from an older book "
+                        "-- see Engine._mark_the_unsellable, which writes a "
+                        "genuinely bid-less position down to $0.00 after five "
+                        "consecutive cycles", ", ".join(sorted(one_sided)))
 
         # What the held book is priced on, said once, on the marks the engine
         # is about to be handed.
