@@ -452,6 +452,20 @@ class Application:
                 self.dashboard.marks = self.engine.marks()
                 self.dashboard.snapshot = self.engine.last_snapshot
                 self.dashboard.clusters = self.engine.last_clusters
+                # The standing sells, as this cycle found them. `/api/protection`
+                # reads this and never calls the venue: the page polls every
+                # five seconds and a live call per refresh would put a network
+                # round trip on the critical path of a cycle budget already
+                # breached 157 times in one session.
+                #
+                # Published on **every** cycle, including the ones with nothing
+                # to say. An empty map means "this cycle asked and there is
+                # nothing standing to report", which the panel renders as
+                # UNKNOWN per position; leaving the field at None would mean
+                # "nothing has ever published", and a panel that cannot tell
+                # those apart is a panel that looks fine while the stage is not
+                # running at all.
+                self.dashboard.protection = self.engine.protection_readings()
                 # `venue_status` is NOT re-taken here. It was published above,
                 # before the tick, from the one round trip this cycle makes.
             except Exception:

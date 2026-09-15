@@ -691,6 +691,46 @@ def test_a_spot_source_that_raises_does_not_stop_the_cycle(app):
     assert app.run_once(dt.datetime(2026, 9, 3, 20, 0, tzinfo=dt.UTC)) is not None
 
 
+# ------------------------------------------------------- the standing sell
+@respx.mock
+def test_the_protection_panel_reads_a_state_the_loop_writes(app):
+    """`/api/protection` served a field nothing anywhere assigned.
+
+    The endpoint was merged with its shape declared, its reasoning written out,
+    the panel rendering it and the page polling it every five seconds -- and no
+    writer. Every request took the "nothing has published" path, for ever, and
+    the panel's own docstring named the edit that was missing without anything
+    failing when it stayed missing. That is the signature defect of this
+    repository: a component that is built, tested and never called is not a
+    feature, and `venue_status` was served and rendered with nothing writing it
+    on the same day.
+
+    So this asserts the loop, not the engine: `Application.run_once` publishes
+    `engine.protection_readings()` into `DashboardState.protection` on every
+    cycle, including the ones with nothing to say. `None` and `{}` are different
+    answers -- "nothing has ever published" against "this cycle asked and there
+    is nothing standing" -- and a panel that cannot tell them apart looks
+    healthy while the stage is not running at all.
+    """
+    for spec in NEWS_SOURCES:
+        if spec.enabled:
+            respx.get(spec.url).mock(return_value=httpx.Response(200, content=RSS))
+    assert app.dashboard is not None
+    assert app.dashboard.protection is None, (
+        "the fixture has already published; the test would prove nothing")
+
+    app.run_once(dt.datetime(2026, 9, 3, 20, 0, tzinfo=dt.UTC))
+
+    assert app.dashboard.protection is not None, (
+        "the cycle ran and published no protection reading, so /api/protection "
+        "serves 'nothing has published' for ever while the panel looks fine")
+    assert app.dashboard.protection == app.engine.protection_readings()
+    assert app.dashboard.protection is not app.engine.protection, (
+        "the dashboard was handed the engine's live map; the loop rebuilds it "
+        "on the next cycle while the server thread reads it, so a request can "
+        "land mid-rebuild on a book that never existed")
+
+
 # ------------------------------------------------------ the risk-free curve
 @respx.mock
 def test_the_rate_curve_is_refreshed_once_a_cycle_not_lazily_by_a_pricing_call(
