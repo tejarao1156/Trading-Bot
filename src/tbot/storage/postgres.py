@@ -40,11 +40,54 @@ cycles, at 10 seconds apiece, which is 10-20 seconds of a 60-second budget spent
 on the one store this module's first paragraph says the bot runs indefinitely
 without. The standing rule asks for a timeout *and* a breaker; there was only a
 timeout.
+
+**What the mirror copies, and why it is read out of SQLite rather than pushed
+in by each writer.** For months there were exactly two ``write`` call sites in
+the repository -- ``app._mirror_snapshot`` for ``chain_summary`` and
+``config_table`` for ``bot_config``. Measured on the operator's live ledger
+2026-09-15: ``fill`` 3, ``order_events`` 10, ``decision`` 9, ``rejection`` 711,
+``option_contract`` 4, ``account_snapshot`` 0, against ``chain_summary`` 1,548
+and ``gex_levels`` 1,548. Postgres held the chain summaries and the settings and
+**none of the trade record**, while the tables existed there empty -- which
+reads to a human as "nothing has happened" rather than "nothing is being
+written". Lose ``~/.trading-bot`` and every fill, order, decision and refusal
+goes with it, under a stated recovery position that says otherwise.
+
+``mirror_local`` fixes that by *tailing the local store* rather than by adding a
+push beside each writer. Three reasons, in order of how much they matter:
+
+* It cannot go out of date. A new durable writer is mirrored by existing in
+  ``schema.sql``; a push beside each writer is the shape that let twenty-three
+  tables go unmirrored without anything failing.
+* It copies what SQLite committed, byte for byte, so the two stores cannot
+  disagree. The old push recomputed ``contracts_seen`` from the snapshot and
+  stamped its own ``recorded_at``, and sent ``atm_iv`` and
+  ``put_call_oi_ratio`` as ``None`` against measured values -- a measurement
+  reported as unknown, which is the "unknown is not zero" rule inverted and is
+  unrecoverable after a restore.
+* **The local store is the buffer, so an outage cannot lose the trade record.**
+  Queued rows are capped at ``MAX_QUEUE_ROWS`` and the oldest are dropped past
+  it; the ledger is not capped and is already durable. So the tail never
+  enqueues: during an outage the cursor simply stops, and it catches up from
+  disk when Supabase comes back.
+
+**The mirror asks Postgres what it has before writing to it.** ``apply_schema``
+has only ever issued ``CREATE TABLE IF NOT EXISTS``, so every column added by a
+SQLite migration -- ``chain_summary.snapshot_key`` (v3), ``order_events.venue``
+and ``fill.venue`` (v4), ``fill.spread_estimated`` (v5) -- is absent from a
+Supabase created before it, and naming one in an INSERT fails that statement for
+ever. So the live column list and the live single-column unique indexes are
+read once per connection, missing columns are dropped from the copy and *said*
+to be dropped, and a table whose natural key has no unique index in Postgres is
+refused outright rather than copied without idempotency: ``ON CONFLICT`` needs a
+unique constraint (42P10), and a mirror that duplicates the trade record on
+every replay is worse than one that says it cannot copy the table.
 """
 
 from __future__ import annotations
 
 import contextlib
+import datetime as dt
 import json
 import logging
 import os
@@ -59,7 +102,7 @@ from typing import Any
 
 log = logging.getLogger(__name__)
 
-__all__ = ["PostgresMirror", "load_dotenv", "to_postgres_schema"]
+__all__ = ["LEDGER_TABLES", "PostgresMirror", "load_dotenv", "to_postgres_schema"]
 
 MAX_QUEUE_ROWS = 50_000
 """Bounded on purpose.
@@ -69,6 +112,182 @@ several weeks of outage. Past it the oldest rows go and the loss is counted:
 an unbounded queue turns a Supabase outage into a disk-space failure on this
 machine, which is a second outage caused by handling the first.
 """
+
+
+LEDGER_BUDGET_ROWS = 500
+"""Rows copied per cycle, at most.
+
+The catch-up has to be bounded or a backlog becomes a late cycle, and the cycle
+budget is 60 seconds. Rows go up in one multi-row INSERT per table, so 500 rows
+is a handful of round trips rather than 500.
+
+Measured against the operator's real ledger on 2026-09-15, with the far side
+stubbed so only the local work is timed: the whole 3,933-row backlog cleared in
+**8 cycles**, 3 to 6 statements and 3.8-6.6 ms of local work apiece. Caught up,
+a cycle copies 5 rows in 3 statements and 0.3 ms.
+"""
+
+REFRESH_OVERLAP = 2
+"""How far back a refreshable table is re-read, in rows.
+
+``chain_summary`` and ``gex_levels`` are upserted on ``snapshot_key``, so a row
+can *change* after its rowid was copied and a strict ``rowid >`` tail would miss
+the change. Measured by ``storage/history.py`` on the live ledger 2026-09-10:
+22 of 3,979 rows were rewritten, all inside one cycle of their twin. Two rows of
+overlap covers the cycle that wrote them and the one before it, and they ride in
+the same statement, so it costs nothing.
+"""
+
+
+@dataclass(frozen=True)
+class _Mirrored:
+    """One local table, and the key the mirror inherits from it."""
+
+    table: str
+    key: str
+    """The local table's own primary key. The mirror never invents a key: the
+    local store is authoritative about a row's identity, and copying its key is
+    what makes a replay a no-op instead of a duplicate."""
+    fallback_key: str | None = None
+    """A second unique column to key on when ``key`` is missing from Postgres.
+
+    Only ``chain_summary`` has one. Its Postgres table predates the v3 migration
+    that introduced ``snapshot_key`` and is still keyed on ``snapshot_ts``, so
+    without the fallback the one table that *was* being mirrored would stop
+    being mirrored by this change. Which key was used is reported in ``status``.
+    """
+    refresh: bool = False
+    """Whether the local row can be rewritten in place (an upsert)."""
+    needs: tuple[str, ...] = ()
+    """Tables whose rows this one points at with a foreign key."""
+
+
+LEDGER_TABLES: tuple[_Mirrored, ...] = (
+    # Two constraints decide this order, and both are load-bearing.
+    #
+    # **Foreign keys.** `fill.contract_id` and `decision.contract_id` reference
+    # `option_contract`, `decision.strategy_version_id` references
+    # `strategy_version`, and `gex_levels.snapshot_key` references
+    # `chain_summary`. A child copied before its parent fails the key, and on a
+    # first backfill that is every child row.
+    #
+    # **The trade record goes first.** Measured on the live ledger 2026-09-15:
+    # 3,128 chain and gamma rows against 737 rows of trade record. Put the
+    # chain first at 500 rows a cycle and the fills -- the part that cannot be
+    # reconstructed from anywhere -- are the last thing to arrive, six cycles
+    # in. The chain summaries are a study; the fills are the money.
+    _Mirrored("option_contract", "contract_id", refresh=True),
+    # Empty today -- neither has a writer -- and mirrored anyway, because
+    # `decision.strategy_version_id` points at one of them. A dimension table
+    # that acquires a writer later would otherwise start failing the foreign key
+    # on every decision row, one batch at a time.
+    _Mirrored("strategy", "strategy_id", refresh=True),
+    _Mirrored("strategy_version", "strategy_version_id", refresh=True,
+              needs=("strategy",)),
+    _Mirrored("order_events", "idempotency_key"),
+    _Mirrored("fill", "fill_id", needs=("option_contract",)),
+    _Mirrored("decision", "decision_id",
+              needs=("option_contract", "strategy_version")),
+    _Mirrored("rejection", "rejection_id", needs=("option_contract",)),
+    _Mirrored("account_snapshot", "as_of", refresh=True),
+    _Mirrored("chain_summary", "snapshot_key", fallback_key="snapshot_ts",
+              refresh=True),
+    _Mirrored("gex_levels", "snapshot_key", refresh=True,
+              needs=("chain_summary",)),
+)
+"""Every durable table that records what the bot did, or what it saw.
+
+Deliberately not every table in the schema. ``news_item`` and ``news_cluster``
+are re-fetchable from their sources; ``flow_interval``, ``position`` and
+``reflection`` have no writer yet and an empty table copied is an empty table.
+What is here is the record that cannot be reconstructed if the disk goes: the
+fills, the orders, the decisions, the refusals, the contracts they name, the
+account through the run, and the market structure each was taken against.
+"""
+
+_STOP = -2
+"""The link is gone. Nothing further is attempted this cycle."""
+_SKIP = -1
+"""This table cannot be copied. The rest still can, and are.
+
+A table-level failure used to stop the tail, which put every table after it
+behind one broken one -- and the trade record is not worth losing to a stuck
+chain summary.
+"""
+
+_PG_COLUMNS_SQL = """SELECT table_name, column_name
+                       FROM information_schema.columns
+                      WHERE table_schema = current_schema()"""
+
+# Single-column unique indexes only, because `ON CONFLICT ("col")` can only
+# infer a single-column one. `indnatts` rather than `indnkeyatts` so an index
+# with an INCLUDE clause is not mistaken for a wider key.
+_PG_UNIQUE_SQL = """SELECT c.relname, a.attname
+                      FROM pg_index i
+                      JOIN pg_class c ON c.oid = i.indrelid
+                      JOIN pg_attribute a
+                        ON a.attrelid = c.oid AND a.attnum = i.indkey[0]
+                     WHERE i.indisunique AND i.indnatts = 1
+                       AND c.relnamespace = current_schema()::regnamespace"""
+
+
+def _statements(sql: str) -> list[str]:
+    """Split a DDL script into statements, line comments removed.
+
+    Line comments only, and the schema carries no semicolon inside a string
+    literal -- checked against ``schema.sql`` and ``ConfigTable.DDL``, the only
+    two scripts that reach here.
+    """
+    body = "\n".join(line.split("--")[0] for line in sql.splitlines())
+    return [s.strip() for s in body.split(";") if s.strip()]
+
+
+def declared_columns(pg_sql: str) -> dict[str, list[tuple[str, str]]]:
+    """Every column each ``CREATE TABLE`` in the translated DDL declares.
+
+    Used to add what a Supabase created before a migration is missing. Only the
+    name and the base type are kept: a column added to a table that already has
+    rows must be nullable and unconstrained or the ``ALTER`` fails, and the
+    local store is authoritative about validity anyway -- a mirror's job is to
+    accept what its source committed, not to re-adjudicate it.
+    """
+    out: dict[str, list[tuple[str, str]]] = {}
+    table: str | None = None
+    for raw in pg_sql.splitlines():
+        line = raw.split("--")[0].strip()
+        if not line:
+            continue
+        opened = re.match(r"CREATE TABLE(?: IF NOT EXISTS)? (\w+)\s*\(", line,
+                          re.IGNORECASE)
+        if opened:
+            table = opened.group(1)
+            out.setdefault(table, [])
+            continue
+        if table is None:
+            continue
+        if line.startswith(")"):
+            table = None
+            continue
+        line = line.rstrip(",")
+        if re.match(r"(PRIMARY KEY|FOREIGN KEY|UNIQUE|CHECK|CONSTRAINT)\b", line,
+                    re.IGNORECASE):
+            continue
+        parts = line.replace('"', "").split()
+        if len(parts) < 2:
+            continue
+        name, first = parts[0], parts[1].upper()
+        if first == "BIGSERIAL":
+            # A sequence-backed identity column. It is in the CREATE TABLE; a
+            # table missing it is too broken to patch, and ADD COLUMN would
+            # create a second sequence.
+            continue
+        kind = ("DOUBLE PRECISION"
+                if first == "DOUBLE" else first.split("(")[0])
+        if kind not in {"TEXT", "INTEGER", "BIGINT", "BOOLEAN",
+                        "DOUBLE PRECISION", "NUMERIC", "REAL"}:
+            continue
+        out[table].append((name, kind))
+    return out
 
 
 def load_dotenv(path: str | Path = ".env") -> int:
@@ -168,6 +387,40 @@ class PostgresMirror:
     failed_connects: int = 0
     _retry_at: float = 0.0
 
+    # -- what the operator is shown, and would otherwise never be told -------
+    last_write_at: str | None = None
+    """When a row last reached Postgres. ``None`` means never, which is not the
+    same fact as "no rows to send" and is rendered as its own state."""
+    last_error: str | None = None
+    last_error_at: str | None = None
+    rejected: int = 0
+    """Rows Postgres refused individually and the tail stepped over.
+
+    One bad row used to block every row behind it for ever, and nothing said so.
+    Stepping over it loses one row; stopping loses the table. Both are counted
+    rather than absorbed."""
+    copied: int = 0
+    backlog: dict = field(default_factory=dict)
+    """Local rows not yet in Postgres, per table, as of the last tail.
+
+    The honest health number for a mirror whose buffer is the local store: the
+    queue depth says nothing, because the tail never queues."""
+    dropped_columns: dict = field(default_factory=dict)
+    """Columns the local row carries and the Postgres table does not."""
+    unkeyed: dict = field(default_factory=dict)
+    """Tables refused for having no unique key in Postgres, and why."""
+    stalled: dict = field(default_factory=dict)
+    """Tables whose copy failed wholesale, and the error. Not advanced past."""
+    keys_used: dict = field(default_factory=dict)
+
+    _schema_sql: str | None = None
+    _schema_applied: bool = False
+    _pg_columns: dict | None = None
+    _pg_unique: dict | None = None
+    _cursors: dict = field(default_factory=dict)
+    _cursors_loaded: bool = False
+    _was_connected: bool = False
+
     def __post_init__(self) -> None:
         if self.dsn is None:
             self.dsn = os.environ.get("SUPABASE_DB_URL") or None
@@ -207,14 +460,34 @@ class PostgresMirror:
                 connect_timeout=self.connect_timeout_s, autocommit=True)
             self.failed_connects = 0
             self._retry_at = 0.0
+            # A new backend may be a new schema. What Postgres has is asked on
+            # every connection rather than remembered across one, because a
+            # reconnect is exactly where a migration would have landed -- and a
+            # fresh backend gets exactly one fresh schema attempt, never one per
+            # cycle, because the script is twenty-four round trips.
+            self._pg_columns = self._pg_unique = None
+            self._schema_applied = False
+            if not self._was_connected:
+                log.info("Postgres mirror connected")
+            self._was_connected = True
             return True
         except Exception as exc:
             self.failed_connects += 1
             wait = min(self.retry_base_s * (2 ** (self.failed_connects - 1)),
                        self.retry_cap_s)
             self._retry_at = self.clock() + wait
-            log.info("Postgres unreachable, queueing locally and holding off "
-                     "%.0fs: %s", wait, type(exc).__name__)
+            self._note_error(f"connect: {type(exc).__name__}")
+            if self._was_connected:
+                # Said once, loudly, on the way down. The old behaviour logged
+                # every failure at INFO, which in a 60-second loop is a line the
+                # operator scrolls past rather than a fact they act on.
+                log.warning("Postgres mirror lost; the trade record is on local "
+                            "disk only until it returns (%s)",
+                            type(exc).__name__)
+            else:
+                log.info("Postgres unreachable, queueing locally and holding "
+                         "off %.0fs: %s", wait, type(exc).__name__)
+            self._was_connected = False
             self._conn = None
             return False
 
@@ -225,19 +498,136 @@ class PostgresMirror:
                 # the state we are moving to anyway.
                 self._conn.close()
             self._conn = None
+        self._pg_columns = self._pg_unique = None
+
+    def _note_error(self, detail: str) -> None:
+        """Remember the last thing that went wrong, for the panel.
+
+        A mirror whose health nobody can see is not a mirror, it is a hope: with
+        ``status()`` unread anywhere in ``src``, a Supabase that went away at
+        09:35 produced no panel and no line the operator would have seen.
+        """
+        self.last_error = detail[:300]
+        self.last_error_at = dt.datetime.now(dt.UTC).isoformat()
 
     # ------------------------------------------------------------------ schema
     def apply_schema(self, sql: str) -> bool:
-        """Create the tables. Idempotent -- the schema is all IF NOT EXISTS."""
+        """Create the tables, and add what an older Supabase is missing.
+
+        Idempotent: the schema is all IF NOT EXISTS, and so is the column
+        reconciliation below it.
+
+        The SQL is remembered so it can be applied on the first connection after
+        an outage. It used to be applied once at boot and never again, so a
+        Supabase that was unreachable at start-up never received the schema at
+        all for the life of the process -- and every write after it failed
+        against tables that did not exist.
+
+        **One statement at a time.** The whole script used to go up in a single
+        ``execute``, which Postgres runs as one implicit transaction: one
+        ``CREATE TABLE`` that fails takes the other twenty-three with it and
+        nothing is created at all. That is not hypothetical here --
+        ``gex_levels`` carries a foreign key to ``chain_summary(snapshot_key)``,
+        and on a Supabase created before the v3 migration that column does not
+        exist, so the statement cannot run.
+        """
+        self._schema_sql = sql
         if not self.connect():
+            self._schema_applied = False
             return False
+        # Attempted at most once per connection, whatever the outcome. Retrying
+        # a script that cannot run, every cycle, spends the cycle on it.
+        self._schema_applied = True
+        failed = 0
+        for statement in _statements(sql):
+            try:
+                with self._lock, self._conn.cursor() as cur:
+                    cur.execute(statement)
+            except Exception as exc:
+                failed += 1
+                self._note_error(f"schema: {exc}")
+                log.error("mirror schema statement failed: %s", exc)
+        self._add_missing_columns(sql)
+        return failed == 0
+
+    def _add_missing_columns(self, sql: str) -> None:
+        """Add columns a Supabase created before a migration does not have.
+
+        ``CREATE TABLE IF NOT EXISTS`` is a no-op on a table that exists, so the
+        local migrations that added ``chain_summary.snapshot_key``,
+        ``order_events.venue``, ``fill.venue`` and ``fill.spread_estimated``
+        never reached Postgres. An INSERT naming a column the table does not
+        have fails that statement for ever.
+
+        **Additive only, nullable, and unconstrained.** Nothing here drops a
+        column, changes a type or adds an index: a mirror must never be able to
+        destroy the copy it exists to protect, and a NOT NULL column cannot be
+        added to a table that already has rows. Each ALTER goes on its own so
+        one refusal -- a permission, a type that cannot be parsed -- does not
+        take the rest with it.
+        """
+        have = self._columns_in_postgres()
+        if have is None:
+            return
+        added = 0
+        for table, columns in declared_columns(sql).items():
+            if table not in have:
+                continue
+            for name, kind in columns:
+                if name in have[table]:
+                    continue
+                try:
+                    with self._lock, self._conn.cursor() as cur:
+                        cur.execute(f'ALTER TABLE "{table}" ADD COLUMN IF NOT '
+                                    f'EXISTS "{name}" {kind}')
+                    have[table].add(name)
+                    added += 1
+                except Exception as exc:
+                    self._note_error(f"alter {table}.{name}: {exc}")
+                    log.warning("could not add %s.%s to the mirror: %s",
+                                table, name, type(exc).__name__)
+        if added:
+            log.info("mirror schema caught up: %d column(s) added", added)
+
+    def _ensure_schema(self) -> bool:
+        """Apply the remembered schema if a previous attempt could not."""
+        if self._schema_applied or self._schema_sql is None:
+            return self._schema_applied
+        return self.apply_schema(self._schema_sql)
+
+    # -------------------------------------------------------- what PG really has
+    def _query(self, sql: str) -> list | None:
         try:
             with self._lock, self._conn.cursor() as cur:
                 cur.execute(sql)
-            return True
+                return list(cur.fetchall())
         except Exception as exc:
-            log.error("could not apply the schema: %s", exc)
-            return False
+            self._note_error(f"probe: {type(exc).__name__}: {exc}")
+            log.info("could not read the mirror's own schema: %s",
+                     type(exc).__name__)
+            return None
+
+    def _columns_in_postgres(self) -> dict[str, set[str]] | None:
+        if self._pg_columns is None:
+            rows = self._query(_PG_COLUMNS_SQL)
+            if rows is None:
+                return None
+            found: dict[str, set[str]] = {}
+            for table, column in rows:
+                found.setdefault(table, set()).add(column)
+            self._pg_columns = found
+        return self._pg_columns
+
+    def _unique_in_postgres(self) -> dict[str, set[str]] | None:
+        if self._pg_unique is None:
+            rows = self._query(_PG_UNIQUE_SQL)
+            if rows is None:
+                return None
+            found: dict[str, set[str]] = {}
+            for table, column in rows:
+                found.setdefault(table, set()).add(column)
+            self._pg_unique = found
+        return self._pg_unique
 
     # ------------------------------------------------------------------ writes
     def write(self, table: str, row: dict, *, conflict_key: str | None = None) -> bool:
@@ -273,6 +663,275 @@ class PostgresMirror:
         with self._lock, self._conn.cursor() as cur:
             cur.execute(sql, values)
 
+    def _insert_many(self, table: str, rows: list[dict], key: str,
+                     update: bool) -> None:
+        """One statement for the whole batch. Raises, for the caller to catch.
+
+        A round trip per row would put a 3,833-row backfill -- the live ledger
+        on 2026-09-15 -- at 3,833 hops to us-west-2 inside a 60-second cycle.
+        One multi-row INSERT is one hop.
+
+        ``DO UPDATE`` for the tables SQLite upserts, so a row rewritten locally
+        is rewritten here too; ``DO NOTHING`` for the append-only ones, where
+        the local row can never change and a replay must be a no-op.
+        """
+        cols = list(rows[0])
+        collist = ", ".join(f'"{c}"' for c in cols)
+        one = "(" + ", ".join(["%s"] * len(cols)) + ")"
+        sets = ", ".join(f'"{c}" = EXCLUDED."{c}"' for c in cols if c != key)
+        tail = (f' ON CONFLICT ("{key}") DO UPDATE SET {sets}'
+                if update and sets else f' ON CONFLICT ("{key}") DO NOTHING')
+        sql = (f'INSERT INTO "{table}" ({collist}) VALUES '
+               + ", ".join([one] * len(rows)) + tail)
+        values = [json.dumps(v) if isinstance(v, (dict, list)) else v
+                  for row in rows for v in row.values()]
+        with self._lock, self._conn.cursor() as cur:
+            cur.execute(sql, values)
+
+    # ------------------------------------------------------- tailing the ledger
+    def mirror_local(self, conn: Any, *,
+                     budget: int = LEDGER_BUDGET_ROWS) -> int:
+        """Copy what the local store has committed and Postgres has not.
+
+        Returns the number of rows copied. **Never raises and never queues**:
+        the local ledger is already durable and is not capped, so an outage
+        leaves the cursor where it is rather than pushing the trade record into
+        a 50,000-row queue that drops its oldest entries.
+
+        Bounded on purpose. ``budget`` rows across all tables, in dependency
+        order, so a backlog catches up over several cycles instead of inside
+        one, and a table that is behind never starves a table behind it of the
+        *whole* budget -- it takes what it needs and the rest goes on.
+        """
+        if not self.enabled or conn is None:
+            return 0
+        if not self.connect():
+            return 0
+        self._ensure_schema()
+        copied = 0
+        done: set[str] = set()
+        for spec in LEDGER_TABLES:
+            self.backlog.pop(spec.table, None)
+            if any(need not in done for need in spec.needs):
+                # A child of a table that could not be copied. Sending it would
+                # fail the foreign key on every row, and on a first backfill
+                # that is every row it has.
+                self.stalled[spec.table] = (
+                    f"waiting on {', '.join(spec.needs)}")
+                continue
+            key = self._key_for(spec)
+            if key is None:
+                continue
+            # Cleared here rather than only on a successful send, so a table
+            # that recovers and happens to have nothing new to copy stops being
+            # reported as stuck. `_copy_table` sets it again if it is.
+            self.stalled.pop(spec.table, None)
+            if copied >= budget:
+                done.add(spec.table)
+                self._measure_backlog(conn, spec)
+                continue
+            n = self._copy_table(conn, spec, key, budget - copied)
+            if n == _STOP:
+                break
+            if n == _SKIP:
+                # One table that cannot be copied is not a reason to stop
+                # copying the others -- and this list puts the chain summaries
+                # last precisely so a stuck one cannot cost the trade record.
+                self._measure_backlog(conn, spec)
+                continue
+            copied += n
+            done.add(spec.table)
+            self._measure_backlog(conn, spec)
+        if copied:
+            self.copied += copied
+            self.last_write_at = dt.datetime.now(dt.UTC).isoformat()
+            log.info("mirrored %d local rows to Postgres", copied)
+        return copied
+
+    def _key_for(self, spec: _Mirrored) -> str | None:
+        """The column to key this table on, asked of Postgres rather than assumed.
+
+        ``ON CONFLICT ("col")`` needs a unique index on that column or Postgres
+        raises 42P10 and the statement fails for ever. A table with no usable
+        key is refused and said to be refused: without one there is no
+        idempotency at all, and a mirror that duplicates the trade record on
+        every replay is worse than one that admits it cannot copy the table.
+        """
+        columns = self._columns_in_postgres()
+        unique = self._unique_in_postgres()
+        if columns is None or unique is None:
+            return None
+        if spec.table not in columns:
+            self.unkeyed[spec.table] = "no such table in Postgres"
+            return None
+        have, keys = columns[spec.table], unique.get(spec.table, set())
+        for candidate in (spec.key, spec.fallback_key):
+            if candidate and candidate in have and candidate in keys:
+                self.unkeyed.pop(spec.table, None)
+                self.keys_used[spec.table] = candidate
+                return candidate
+        self.unkeyed[spec.table] = (
+            f"no unique index on {spec.key}"
+            + (f" or {spec.fallback_key}" if spec.fallback_key else ""))
+        self.keys_used.pop(spec.table, None)
+        return None
+
+    def _local_rows(self, conn: Any, sql: str, params: tuple) -> list[dict] | None:
+        try:
+            cur = conn.execute(sql, params)
+            names = [d[0] for d in cur.description]
+            return [dict(zip(names, tuple(r), strict=True))
+                    for r in cur.fetchall()]
+        except sqlite3.Error as exc:
+            # A ledger that cannot be read is not a mirror failure, and a cycle
+            # never raises. Recorded so it is not silence.
+            self._note_error(f"local read: {exc}")
+            log.info("could not read the local store for the mirror: %s", exc)
+            return None
+
+    def _measure_backlog(self, conn: Any, spec: _Mirrored) -> None:
+        rows = self._local_rows(
+            conn, f"SELECT count(*) AS n FROM {spec.table} WHERE rowid > ?",
+            (self._cursor_for(spec.table),))
+        if rows:
+            self.backlog[spec.table] = int(rows[0]["n"])
+
+    def _copy_table(self, conn: Any, spec: _Mirrored, key: str,
+                    budget: int) -> int:
+        """Copy one table's new rows.
+
+        Returns the number of rows sent, or ``_SKIP`` / ``_STOP``. Both leave
+        the cursor where it was, so nothing is stepped over silently.
+        """
+        at = self._cursor_for(spec.table)
+        since = max(0, at - REFRESH_OVERLAP) if spec.refresh else at
+        # The table name comes from `LEDGER_TABLES`, a frozen constant in this
+        # module; nothing a caller supplies is ever interpolated into SQL here.
+        rows = self._local_rows(
+            conn,
+            f"SELECT rowid AS _rowid, * FROM {spec.table} "
+            f"WHERE rowid > ? ORDER BY rowid LIMIT ?",
+            (since, budget))
+        if not rows:
+            return 0
+        highest = max(int(r["_rowid"]) for r in rows)
+        allowed = (self._columns_in_postgres() or {}).get(spec.table, set())
+        missing = sorted(set(rows[0]) - {"_rowid"} - allowed)
+        if missing:
+            self.dropped_columns[spec.table] = missing
+        else:
+            self.dropped_columns.pop(spec.table, None)
+        payload = [{c: v for c, v in row.items() if c in allowed}
+                   for row in rows]
+        if not payload or not payload[0]:
+            self.stalled[spec.table] = "no column in common with Postgres"
+            return _SKIP
+        sent = self._send(spec, key, payload)
+        if sent < 0:
+            return sent
+        self._set_cursor(spec.table, highest)
+        return sent
+
+    def _send(self, spec: _Mirrored, key: str, payload: list[dict]) -> int:
+        """Send the batch, falling back to one row at a time if it fails.
+
+        A single row Postgres refuses used to block every row behind it for
+        ever, silently: ``drain`` broke at the first failure and retried the
+        same row next cycle. Stepping over it costs one row; stopping costs the
+        table and everything written after it.
+
+        But only *one* row. A failure that takes half the batch is not a poison
+        row, it is the table being wrong -- a type, a constraint, a column the
+        probe did not catch -- and shredding a table one refusal at a time is a
+        worse outcome than stopping and saying so.
+        """
+        # Bounded so one statement stays inside Postgres' 65,535-parameter
+        # limit with room to spare.
+        chunk = max(1, 5000 // max(1, len(payload[0])))
+        sent = 0
+        for start in range(0, len(payload), chunk):
+            batch = payload[start:start + chunk]
+            try:
+                self._insert_many(spec.table, batch, key, spec.refresh)
+                self.stalled.pop(spec.table, None)
+                sent += len(batch)
+                continue
+            except Exception as exc:
+                self._note_error(f"{spec.table}: {type(exc).__name__}: {exc}")
+                if getattr(self._conn, "closed", False):
+                    self.close()
+                    return _STOP
+            refused = 0
+            for row in batch:
+                try:
+                    self._insert_many(spec.table, [row], key, spec.refresh)
+                    sent += 1
+                except Exception as exc:
+                    refused += 1
+                    self._note_error(
+                        f"{spec.table}: {type(exc).__name__}: {exc}")
+                    if getattr(self._conn, "closed", False):
+                        self.close()
+                        return _STOP
+            if refused * 2 >= len(batch):
+                self.stalled[spec.table] = self.last_error or "refused"
+                log.warning("mirror stopped on %s: %d of %d rows refused (%s)",
+                            spec.table, refused, len(batch), self.last_error)
+                return _SKIP
+            self.rejected += refused
+            self.stalled.pop(spec.table, None)
+            log.warning("mirror stepped over %d row(s) Postgres refused in %s: "
+                        "%s", refused, spec.table, self.last_error)
+        return sent
+
+    # ------------------------------------------------------------- the cursor
+    def _cursor_for(self, table: str) -> int:
+        self._load_cursors()
+        return int(self._cursors.get(table, 0))
+
+    def _load_cursors(self) -> None:
+        """Read the high-water marks once. They live beside the queue.
+
+        On disk rather than in memory because a restart that re-sent the whole
+        ledger every time would spend a session catching up with itself. Losing
+        the file is safe rather than merely survivable: every write is
+        idempotent on the local row's own key, so a full re-send changes
+        nothing.
+        """
+        if self._cursors_loaded:
+            return
+        self._cursors_loaded = True
+        if self.queue_path is None or not self.queue_path.exists():
+            return
+        try:
+            with sqlite3.connect(self.queue_path) as db:
+                rows = db.execute(
+                    "SELECT table_name, last_rowid FROM mirror_cursor").fetchall()
+            self._cursors = {t: int(n) for t, n in rows}
+        except sqlite3.Error as exc:
+            log.info("mirror cursors unreadable, starting from the top: %s", exc)
+
+    def _set_cursor(self, table: str, rowid: int) -> None:
+        self._load_cursors()
+        if rowid <= self._cursors.get(table, 0):
+            return
+        self._cursors[table] = rowid
+        if self.queue_path is None:
+            return
+        try:
+            with sqlite3.connect(self.queue_path) as db:
+                db.execute(
+                    "INSERT INTO mirror_cursor (table_name, last_rowid,"
+                    " updated_at) VALUES (?,?,?)"
+                    " ON CONFLICT(table_name) DO UPDATE SET"
+                    " last_rowid=excluded.last_rowid,"
+                    " updated_at=excluded.updated_at",
+                    (table, rowid, dt.datetime.now(dt.UTC).isoformat()))
+        except sqlite3.Error as exc:
+            # The rows are already in Postgres; a lost cursor re-sends them and
+            # the ON CONFLICT refuses them. Worth saying, not worth failing.
+            log.info("could not record the mirror cursor for %s: %s", table, exc)
+
     # ------------------------------------------------------------------- queue
     def _ensure_queue(self) -> None:
         if self.queue_path is None:
@@ -284,6 +943,10 @@ class PostgresMirror:
                 table_name TEXT NOT NULL,
                 row_json TEXT NOT NULL,
                 conflict_key TEXT)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS mirror_cursor (
+                table_name TEXT PRIMARY KEY,
+                last_rowid INTEGER NOT NULL,
+                updated_at TEXT)""")
 
     def _enqueue(self, table: str, row: dict, conflict_key: str | None) -> bool:
         if self.queue_path is None:
@@ -350,6 +1013,16 @@ class PostgresMirror:
         return sent
 
     def status(self) -> dict:
+        """Everything an operator needs to tell a working mirror from a hope.
+
+        This had no reader anywhere in ``src``. Supabase could have gone
+        unreachable at 09:35 of a live session and no panel and no log line
+        would have said so, while the connect breaker backed off to its 900s cap
+        and rows queued behind it.
+
+        ``behind`` is the number that matters and ``pending`` is not: the tail
+        never queues, so a mirror that is 3,000 rows behind has an empty queue.
+        """
         return {
             "enabled": self.enabled,
             "connected": self._conn is not None
@@ -359,4 +1032,18 @@ class PostgresMirror:
             # A mirror that has stopped dialling is not a mirror that is fine.
             "failed_connects": self.failed_connects,
             "retry_in_s": max(0.0, self._retry_at - self.clock()),
+            "last_write_at": self.last_write_at,
+            "last_error": self.last_error,
+            "last_error_at": self.last_error_at,
+            "copied": self.copied,
+            "rejected": self.rejected,
+            "behind": dict(self.backlog),
+            "behind_rows": sum(self.backlog.values()),
+            # Said rather than hidden: a partial copy that looks complete is the
+            # failure this whole module is being fixed for.
+            "dropped_columns": dict(self.dropped_columns),
+            "unkeyed": dict(self.unkeyed),
+            "stalled": dict(self.stalled),
+            "keys": dict(self.keys_used),
+            "tables": [spec.table for spec in LEDGER_TABLES],
         }

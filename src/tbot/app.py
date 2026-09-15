@@ -656,40 +656,70 @@ class Application:
         self.lab.run_cycle(view, now=now)
 
     def _record_history(self) -> None:
-        snap = self.engine.last_snapshot
-        if snap is None or self.conn is None:
-            return
-        record_snapshot(self.conn, snap, market_date(snap.snapshot_ts))
-        self._mirror_snapshot(snap)
+        """Write the cycle to local disk, then copy what is new to Postgres.
 
-    def _mirror_snapshot(self, snap) -> None:
-        """Copy the snapshot to Postgres, after local disk already has it.
+        The mirror runs even on a cycle that fetched no chain. It used to be
+        reached only through the snapshot write, so a session of cycles that
+        produced refusals and no chain -- which is most of a quiet morning --
+        mirrored nothing at all.
+        """
+        snap = self.engine.last_snapshot
+        if self.conn is None:
+            return
+        if snap is not None:
+            record_snapshot(self.conn, snap, market_date(snap.snapshot_ts))
+        self._mirror_ledger()
+
+    def _mirror_ledger(self) -> None:
+        """Copy the local store to Postgres, after local disk already has it.
 
         Ordering matters and is the whole design: SQLite is written first and
         synchronously, Postgres second and best-effort. Supabase is a network
         hop to us-west-2 and a cycle with a 60-second budget cannot have a
-        remote database on its critical path. A failure here is queued and
-        replayed; the loop is never told.
+        remote database on its critical path. A failure here never reaches the
+        loop.
+
+        **What changed and what it cost.** This used to push one hand-built
+        ``chain_summary`` row per cycle and nothing else. Measured on the live
+        ledger 2026-09-15: ``fill`` 3, ``order_events`` 10, ``decision`` 9,
+        ``rejection`` 711, ``option_contract`` 4 -- none of it mirrored, while
+        the tables sat in Supabase empty, which reads as "nothing has happened"
+        rather than "nothing is being written". Lose the Mac's disk and the
+        whole trade record goes with it, under a stated recovery position that
+        says local disk is the primary store and Postgres is the mirror.
+
+        The row it did push was itself degraded: ``atm_iv`` and
+        ``put_call_oi_ratio`` were sent as ``None`` while the local row for the
+        same snapshot carried measured values, and ``contracts_seen`` was
+        recomputed here rather than read back, so the two stores could disagree
+        about one snapshot. ``mirror_local`` copies the committed row instead,
+        column for column.
+
+        It does not queue. Queued rows are capped at 50,000 and the oldest are
+        dropped past it; the local ledger is uncapped and already durable, so an
+        outage leaves the mirror's cursor where it is and it catches up from
+        disk when Supabase returns.
         """
         if self.mirror is None:
             return
         try:
-            ts = snap.snapshot_ts.isoformat()
-            quotable = snap.quotable()
-            self.mirror.write("chain_summary", {
-                "snapshot_ts": ts, "source": snap.source, "spot": snap.spot,
-                "contracts_seen": len(snap.quotes),
-                "contracts_usable": len(quotable),
-                "atm_iv": None, "put_call_oi_ratio": None,
-                "data_age_s": int(snap.data_age_s),
-                "recorded_at": utcnow_iso(),
-            }, conflict_key="snapshot_ts")
-            # Opportunistic: an outage leaves rows behind, and the cheapest
-            # place to notice recovery is the next cycle that succeeds.
+            self.mirror.mirror_local(self.conn)
+            # An outage leaves rows in the queue that `config_table` wrote, and
+            # the cheapest place to notice recovery is the next cycle that
+            # succeeds.
             if self.mirror.pending():
                 self.mirror.drain(limit=200)
         except Exception as exc:                     # never reaches the loop
             log.debug("mirror skipped this cycle: %s", type(exc).__name__)
+        # Published from the loop, never taken from a request: `status()` opens
+        # the queue database, and a dashboard that polls every five seconds
+        # would put that on the request path. The same rule the venue check
+        # follows, for the same reason.
+        if self.dashboard is not None:
+            try:
+                self.dashboard.mirror_status = self.mirror.status()
+            except Exception as exc:
+                log.debug("mirror status unavailable: %s", type(exc).__name__)
 
     # --------------------------------------------------------------- learning
     def _learn(self, now: dt.datetime, result: CycleResult) -> None:
