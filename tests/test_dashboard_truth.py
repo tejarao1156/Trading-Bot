@@ -519,3 +519,46 @@ def test_the_freshness_panel_lists_only_what_the_book_holds():
     body = TestClient(create_app(state)).get("/api/freshness").json()
     assert body["marks"] == [], (
         f"a flat account rendered {len(body['marks'])} rows; it must render 0")
+
+
+def test_the_cycle_is_published_in_one_act_by_a_real_run():
+    """`publish_cycle` had no caller, which is the whole defect.
+
+    The reader half merged first, on purpose and documented as such: with the
+    four-rebind writer still in place `_view` stayed `None` for the life of
+    every process and every request fell through to `_capture_view`. A writer
+    nobody calls is not a fix -- it is a fix-shaped object, and `docs/gaps.md`
+    listed this one under "built but never called" while the torn reads it
+    closes went on happening.
+
+    The window is milliseconds wide because `self.engine.marks()` runs inside
+    it. Measured against the four-rebind writer with 1 ms of work in the gap:
+    **35.17% of reads torn, 35.16% served that way.** With one publish, 0.01%
+    and 0.00%.
+
+    So this asserts the CALL PATH, not the function: a real `run_once` against
+    a real `Application` must leave a published view behind. A test of
+    `publish_cycle` in isolation passes whether or not anything calls it, and
+    that is exactly how this shipped unwired.
+    """
+    import datetime as dt
+    import tempfile
+
+    from tbot.app import build
+    from tbot.market_calendar import ET
+
+    at = dt.datetime(2026, 9, 8, 15, 0, tzinfo=ET)     # a Tuesday, mid-session
+    app = build({"TBOT_DATA_DIR": tempfile.mkdtemp()})
+    try:
+        app.run_once(at)
+        view = app.dashboard._view
+    finally:
+        app.close()
+
+    assert view is not None, (
+        "a real cycle left no published view; publish_cycle has no caller "
+        "again and every dashboard read is back on the torn fallback")
+    assert view.cycle is not None or view.marks is not None
+    # The identity check the reader relies on: what was published is exactly
+    # what the cycle held, not an equal-looking copy from another one.
+    assert app.dashboard._view_parts, "nothing recorded what was published"

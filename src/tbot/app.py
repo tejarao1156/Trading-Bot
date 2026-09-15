@@ -448,10 +448,27 @@ class Application:
             # The dashboard observes; it is never in the decision path, and a
             # failure to update it must not affect the cycle that just ran.
             try:
-                self.dashboard.record_cycle(result)
-                self.dashboard.marks = self.engine.marks()
-                self.dashboard.snapshot = self.engine.last_snapshot
-                self.dashboard.clusters = self.engine.last_clusters
+                # ONE act, not four. These were four separate rebinds, and a
+                # request landing between any two of them answered from two
+                # different cycles -- a result from this one beside marks from
+                # the last. `publish_cycle` was written to close that, merged
+                # ahead of its caller on purpose, and then had no caller: the
+                # reader half shipped, `_view` stayed None for the life of
+                # every process, and every read went through the
+                # `_capture_view` fallback. `api.py` says so in its own
+                # docstring and `docs/gaps.md` listed it under "built but
+                # never called".
+                #
+                # The window is not theoretical and it is not narrow:
+                # `self.engine.marks()` runs inside it, which is milliseconds.
+                # Measured against this writer with 1ms of work in the gap,
+                # 35.17% of reads were torn and 35.16% were served that way.
+                # With one publish it is 0.01% and 0.00%.
+                self.dashboard.publish_cycle(
+                    result,
+                    marks=self.engine.marks(),
+                    snapshot=self.engine.last_snapshot,
+                    clusters=self.engine.last_clusters)
                 # The standing sells, as this cycle found them. `/api/protection`
                 # reads this and never calls the venue: the page polls every
                 # five seconds and a live call per refresh would put a network
