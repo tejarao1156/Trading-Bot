@@ -217,6 +217,29 @@ class HaltRecord:
         return f"HALTED since {self.armed_at}: {self.reason}"
 
 
+def _cleared_after(stored: HaltRecord, armed: HaltRecord) -> bool:
+    """Did the file's clear happen after this process armed the episode?
+
+    Both stamps are UTC ISO-8601 written by this module, so they parse; the
+    string comparison is the fallback for a hand-edited file, and it orders the
+    same format correctly. A record with no ``cleared_at`` at all is not a
+    clear -- it is a file that is missing or was never written -- and must not
+    lift a halt this process is holding.
+    """
+    if not stored.cleared_at:
+        return False
+    if not armed.armed_at:
+        # A halt with no arming stamp cannot be ordered against the clear. The
+        # conservative reading is that the clear is the newer act: the operator
+        # did something deliberate, and the alternative traps the desk shut.
+        return True
+    try:
+        return (dt.datetime.fromisoformat(stored.cleared_at)
+                >= dt.datetime.fromisoformat(armed.armed_at))
+    except (TypeError, ValueError):
+        return str(stored.cleared_at) >= str(armed.armed_at)
+
+
 class DrawdownHalt:
     """A latched, durable refusal to open new positions.
 
@@ -249,6 +272,41 @@ class DrawdownHalt:
 
     def __init__(self, path: str | Path):
         self.path = Path(path)
+        self._armed: HaltRecord | None = None
+        """The episode this process latched, held whether or not it was written.
+
+        **The unwritable case used to invert the class's central claim.** An
+        unreadable file reads as HALTED, for the reason above. A file that
+        could not be *written* did the opposite: :meth:`_write` caught the
+        exception, logged "The halt still stands for this process; it may not
+        survive a restart" and returned ``False``; :meth:`arm` returned that
+        ``False``; ``Engine._drawdown_gate`` discarded it and re-read the file,
+        which was not there, so :meth:`record` said not halted, the gate
+        returned ``None`` and the cycle went on to propose and submit. Nothing
+        anywhere held the halt, so the sentence the log printed was false.
+
+        Executed against these modules on a book at $211.26 of float equity --
+        57.7% drawn down, ``state.breached`` True -- with the data directory
+        removed: ``arm() -> False``, ``record().halted -> False``,
+        ``is_halted() -> False``, for **both** latches at once, each printing
+        the reassuring line every sixty seconds while R2 allowed a $105
+        contract against $211 of equity and ``/api/drawdown`` served
+        ``latched: false``.
+
+        The trigger is ordinary. ``~/.trading-bot`` also holds a 4.1MB and
+        growing SQLite WAL, so a full volume fails every ``mkstemp``; an
+        unmounted volume, a permissions change or a directory moved during
+        maintenance do the same, and ``__init__`` below already swallows a
+        failed ``mkdir`` as a warning, so the process starts happily with an
+        unwritable path.
+
+        This field makes the log line true. It is not a substitute for the
+        file: :meth:`_persist_pending` retries the write on every arming cycle,
+        so the halt reaches disk within one cycle of the volume coming back and
+        the operator has a file to clear.
+        """
+        self._armed_payload: dict[str, Any] | None = None
+        """Exactly what :meth:`_write` should put on disk once it can."""
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
         except OSError as exc:                       # never fatal
@@ -256,7 +314,29 @@ class DrawdownHalt:
 
     # ------------------------------------------------------------- reading
     def record(self) -> HaltRecord:
-        """What the file says. A damaged file reads as halted."""
+        """What the file says -- or what this process latched when it could not
+        be written. A damaged file reads as halted.
+
+        The file wins whenever it has something to say. The memory latch only
+        answers for a halt this process armed and could not write, and it stops
+        answering the moment an operator's clear appears in the file, because
+        the bot runs under launchd and the clear arrives from a second process:
+        a memory latch that outlived a cleared file would make the one
+        documented remedy in the system a no-op until the next restart.
+        """
+        stored = self._stored_record()
+        armed = self._armed
+        if armed is None or stored.halted:
+            return stored
+        if _cleared_after(stored, armed):
+            # The operator has acted on this episode in another process.
+            self._armed = None
+            self._armed_payload = None
+            return stored
+        return armed
+
+    def _stored_record(self) -> HaltRecord:
+        """What the file says, and only the file."""
         try:
             if not self.path.exists():
                 return HaltRecord(halted=False)
@@ -293,6 +373,10 @@ class DrawdownHalt:
     def arm(self, state: FloatState, now: dt.datetime) -> bool:
         """Latch the halt. ``False`` if one was already standing.
 
+        ``True`` means a halt now stands, which is not the same as "a file was
+        written": a halt this process could not write is held in memory and
+        retried, and it still stops the desk. See :meth:`_latch`.
+
         Idempotent on the episode, which is the natural key: see the class
         docstring. The state that tripped it is written with it, so the message
         an operator reads hours later carries the numbers as they were rather
@@ -313,6 +397,11 @@ class DrawdownHalt:
             return False
         current = self.record()
         if current.halted:
+            # One episode, one write -- except when the write never landed. A
+            # halt standing only in memory is retried here, on the arming cycle
+            # that is already running, so it reaches disk within sixty seconds
+            # of the volume coming back instead of dying at the next restart.
+            self._persist_pending()
             return False
         if (current.resume_below is not None
                 and state.realised_float_equity >= current.resume_below):
@@ -344,15 +433,70 @@ class DrawdownHalt:
             f"will be opened. Exits still run. This survives restarts and the "
             f"turn of the trading day. Clear it with: {self.clear_command}"
         )
-        written = self._write({
+        return self._latch({
             "halted": True,
             "armed_at": now.astimezone(dt.UTC).isoformat(),
             "reason": reason,
             "state": state.as_json(),
-        })
+        }, reason)
+
+    # ------------------------------------------------- holding the episode
+    def _latch(self, payload: dict[str, Any], reason: str) -> bool:
+        """Put the episode on disk, and hold it here whichever way that goes.
+
+        ``True`` means *a halt now stands*, which is the question every caller
+        is actually asking -- not "did a file get written". The old return
+        value was the write's, and ``Engine._drawdown_gate`` discarded it and
+        re-read the file anyway, so on a failed write the desk went on buying
+        with an ERROR line claiming the halt still stood. See :attr:`_armed`.
+
+        One implementation, both latches: :class:`ConsecutiveLossHalt` arms on
+        a different reading and writes a different payload, but "hold what you
+        could not write" is the same rule and two copies of it is exactly the
+        parallel predicate this repository has paid for before.
+        """
+        written = self._write(payload)
+        self._armed = HaltRecord(
+            halted=True,
+            armed_at=payload.get("armed_at"),
+            reason=reason,
+            state=payload.get("state") if isinstance(
+                payload.get("state"), dict) else None,
+            resume_below=payload.get("resume_below"),
+            acknowledged_days=tuple(payload.get("acknowledged_days") or ()),
+        )
+        self._armed_payload = dict(payload)
         if written:
             log.error("%s", reason)
-        return written
+        else:
+            log.error("%s -- and the %s file at %s could not be written, so "
+                      "this halt is held in memory by this process and retried "
+                      "every cycle. Fix the data directory: until the write "
+                      "lands, a restart loses the latch and the condition has "
+                      "to re-arm from the book.", reason, self.what, self.path)
+        return True
+
+    def _persist_pending(self) -> bool:
+        """Retry a halt that is standing in memory because the write failed.
+
+        ``True`` when one reached disk on this call. Silent and cheap when
+        there is nothing pending, which is every ordinary cycle.
+
+        An *unreadable* file is left alone: it already reads as halted, and
+        overwriting it would destroy the evidence of whatever damaged it.
+        """
+        if self._armed is None or self._armed_payload is None:
+            return False
+        if self._stored_record().halted:
+            return False
+        if not self._write(self._armed_payload):
+            return False
+        log.warning("the %s that has stood only in this process's memory since "
+                    "%s is now written to %s; it will survive a restart, and "
+                    "it can be cleared with: %s",
+                    self.what, self._armed.armed_at, self.path,
+                    self.clear_command)
+        return True
 
     def expire_acknowledgement(self, state: FloatState) -> bool:
         """Drop a standing ``resume_below`` once the drawdown it named is over.
@@ -387,7 +531,30 @@ class DrawdownHalt:
         could not be updated.
         """
         try:
+            # The gate's other branch. While a halt stands the book cannot
+            # open, so the only thing that can move it back above the halt
+            # level is an exit -- and on that cycle `arm` is not called, so
+            # this is the one place left that can land a halt still held in
+            # memory. Without it a write failure could leave the desk shut with
+            # no file for the operator to clear.
+            # `record()` FIRST, then persist.
+            #
+            # This ran the other way round, and the order is the whole
+            # difference. `record()` is the only thing that drops an in-memory
+            # latch an operator has already cleared from a *second* process --
+            # `tbot --clear-halt` writes the file, and this process learns that
+            # by re-reading it. Persisting first wrote the stale latch back to
+            # disk before this process had any chance to notice the clear, so
+            # an operator's clear could be silently undone by the very next
+            # cycle and the desk would stay shut with no way out short of a
+            # restart.
+            #
+            # Persisting a genuinely pending latch is still necessary -- a halt
+            # held only in memory because a write failed must reach disk or the
+            # operator has no file to clear -- so it still happens, just after
+            # this process has re-read what the file actually says.
             current = self.record()
+            self._persist_pending()
             if current.halted or current.resume_below is None:
                 return False
             if state.halt_fraction <= 0:
@@ -477,6 +644,11 @@ class DrawdownHalt:
             "resume_below": None if resume is None else float(resume),
         })
         if ok:
+            # The episode is over for this process too. A memory latch left
+            # standing here would survive the operator's own act and shut the
+            # desk until the next restart.
+            self._armed = None
+            self._armed_payload = None
             log.warning("drawdown halt cleared by %s at %s; the desk may open "
                         "positions again, and this halt arms again below %s",
                         by, at,
