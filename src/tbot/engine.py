@@ -469,7 +469,7 @@ class Engine:
         # was paid for it is the optimistic reading of absent data, and it is
         # what let a desk that had lost 24% of its float report 0.0%.
         marks, stranded = self._mark_the_unsellable(
-            marks, self._held_quote_map(snapshot), market_open=market_open)
+            marks, snapshot, market_open=market_open)
         result.errors.extend(stranded)
         unpriceable = self.portfolio.unpriceable(marks)
         # The kill switch. `kill_switch_daily_loss_fraction` had been declared
@@ -1671,7 +1671,8 @@ class Engine:
                 out.setdefault(occ, quote)
         return out
 
-    def _mark_the_unsellable(self, marks: dict[str, float], quotes: dict, *,
+    def _mark_the_unsellable(self, marks: dict[str, float],
+                             snapshot: ChainSnapshot | None, *,
                              market_open: bool) -> tuple[dict[str, float], list[str]]:
         """Price a held contract nobody bids on at nothing, and say so.
 
@@ -1719,15 +1720,30 @@ class Engine:
         lines: list[str] = []
         new: list[bool] = []
         try:
-            for pos in list(self.portfolio.open_positions):
-                occ = pos.occ_symbol
-                if out.get(occ) is not None:
-                    self._no_bid_cycles.pop(occ, None)
-                    continue
-                if not market_open or not self._is_bidless(quotes.get(occ)):
-                    # Outside the session a far out-of-the-money book routinely
-                    # shows no bids; counting those would declare every held
-                    # contract stranded by morning.
+            unpriced = {p.occ_symbol: p for p in self.portfolio.open_positions
+                        if out.get(p.occ_symbol) is None}
+            # A contract that has a mark again, or is no longer held, starts
+            # from zero the next time it loses one.
+            for occ in [o for o in self._no_bid_cycles if o not in unpriced]:
+                self._no_bid_cycles.pop(occ, None)
+            if not market_open:
+                # Outside the session the count is not kept at all: a far
+                # out-of-the-money book routinely shows no bids after the bell,
+                # and counting those would declare every held contract
+                # stranded by morning.
+                self._no_bid_cycles.clear()
+                return out, lines
+            if not unpriced:
+                # The ordinary cycle, and it costs nothing -- no quote is
+                # fetched and no counter moves.
+                return out, lines
+            quotes = self._held_quote_map(snapshot)
+            for occ, pos in unpriced.items():
+                if not self._is_bidless(quotes.get(occ)):
+                    # No quote, a non-finite field, a crossed book or a missing
+                    # ask: a data failure rather than an absent bid, so the
+                    # count is dropped and the position stays unpriceable,
+                    # which is what freezes the desk.
                     self._no_bid_cycles.pop(occ, None)
                     continue
                 n = self._no_bid_cycles.get(occ, 0) + 1

@@ -132,8 +132,7 @@ def test_a_bid_that_goes_to_zero_does_not_freeze_the_desk_for_ever():
     # no marks at all is the *realised* reading and is deliberately untouched;
     # what changes is the marked one, which is what the dashboard and every
     # sizing gate read.
-    marks, lines = eng._mark_the_unsellable({}, eng._held_quote_map(snap),
-                                            market_open=True)
+    marks, lines = eng._mark_the_unsellable({}, snap, market_open=True)
     assert marks[occ] == 0.0, (
         "a contract with no bid is still carried at the ask it was bought at")
     assert lines and "STRANDED" in lines[0]
