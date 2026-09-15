@@ -777,14 +777,23 @@ WEEKEND_NOW = dt.datetime(2026, 9, 14, 11, 0, tzinfo=ET)
 _BAND_DTES = (1, 3, 7, 21, 45)
 _BAND_IVS = (0.30, 0.45, 0.60)
 # A dollar grid rather than the chain's 2.50/5.00 one: at 1 DTE and 30%
-# implied the whole 0.30-0.65 delta band spans about six dollars of strike,
-# so a coarse grid samples one contract and misses the worst of it by $12 a
-# contract -- which is how a ceiling test can pass while proving nothing.
+# implied a delta band spans only a few dollars of strike -- about six for
+# 0.30-0.65, and the 0.08-0.65 band now corrected reaches about nine -- so a
+# coarse grid samples one contract and misses the worst of it by $12 a
+# contract, which is how a ceiling test can pass while proving nothing.
+# Widening the grid past this changes no measurement in this file: recomputed
+# on a 200-700 grid, every cell of the `MAX_MOVE` table is identical.
 _BAND_STRIKES = tuple(float(k) for k in range(330, 411))
 
 
-def _band_contracts(spot=365.0):
-    """Every (strike, right, t, iv, delta) this module would actually correct."""
+def _band_contracts(spot=365.0, *, lo=SHIFT_DELTA_MIN, hi=SHIFT_DELTA_MAX):
+    """Every (strike, right, t, iv, delta) this module would actually correct.
+
+    ``lo``/``hi`` default to the band the module corrects today. They are
+    arguments because one test has to measure the band it *used* to correct:
+    the `MAX_MOVE` table prints both rows, and a row nobody recomputes is a row
+    that can be copied from its neighbour.
+    """
     from tbot.compute.greeks import bs_delta
 
     for dte in _BAND_DTES:
@@ -793,7 +802,7 @@ def _band_contracts(spot=365.0):
             for k in _BAND_STRIKES:
                 for right in ("C", "P"):
                     d = bs_delta(spot, k, t, iv, right)
-                    if SHIFT_DELTA_MIN <= abs(d) <= SHIFT_DELTA_MAX:
+                    if lo <= abs(d) <= hi:
                         yield k, right, t, iv, d
 
 
@@ -1031,14 +1040,19 @@ def test_the_second_order_residual_stays_inside_the_friction_floor_at_the_ceilin
     """The measurement that puts MAX_MOVE where it is, re-run.
 
     With convexity carried, the residual of this correction against exact
-    Black-Scholes at constant time and volatility, worst case over the traded
-    band: $1.6 a contract at $2.50, $13.4 at $5.00, $16.1 at $5.30 and $23.5 at
-    $6.00. $5.00 is the last whole dollar inside the $15 friction floor.
+    Black-Scholes at constant time and volatility, worst case over the band
+    this module actually corrects -- 0.08-0.65 since the entry floor and the
+    correction floor were made to meet: $1.9 a contract at $2.50, $7.8 at
+    $4.00, $11.1 at $4.50 and $15.2 at $5.00. **$4.00 is the last whole dollar
+    inside the $15 friction floor**, where on the old 0.30-0.65 band it was
+    $5.00 ($13.4). The ceiling moved with the band.
 
     This is only half the reason for the ceiling, and deliberately not the
     binding half -- past the measured band the static volatility this module
     cannot observe is what breaks, not the order of the expansion -- but it is
-    the half that is checkable, so it is checked.
+    the half that is checkable, so it is checked. The numbers above are
+    recomputed cell by cell against the `MAX_MOVE` docstring's own table by
+    `test_the_ceiling_table_reports_the_band_it_was_measured_on`.
     """
     from tbot.compute.freshmark import MATERIAL_DOLLARS, MAX_MOVE
     from tbot.compute.greeks import bs_gamma, bs_price
@@ -1572,3 +1586,261 @@ def test_a_weekend_gap_is_still_refused_rather_than_bounded():
                live_spot_age_s=5.0)["TSLA260918C00365000"]
     assert m.basis == "recorded" and not m.bound
     assert m.effective_age_s == pytest.approx(WEEKEND_BOOK_AGE_S)
+
+
+# ============================================================================
+# What the loop SAYS about the held book
+#
+# Everything below is a reporting defect, and reporting defects are why this
+# module grew a `reason` field at all: "not corrected" and "could never be
+# corrected" were indistinguishable from outside. A report that overstates how
+# much of the book was corrected is that same false statement wearing the
+# uniform of the fix.
+# ============================================================================
+
+def test_a_held_contract_with_no_mark_at_all_is_not_counted_as_corrected():
+    """The note counted a contract it had never seen as a corrected one.
+
+    `blind` was `[occ for occ in held if occ in marks and not is_modelled]`, so
+    a held contract absent from `marks` fell out of it and was then reported
+    inside `len(held) - len(blind)` -- "priced on a corrected mark". Absent is
+    not corrected; it is the least corrected a mark can be. And it is reachable
+    on a documented path: the chosen chain source quotes a fraction of the book
+    on some cycles (Cboe 4,704 contracts against Nasdaq's 154 just after the
+    open), so a held contract missing from the chosen snapshot is ordinary
+    rather than exotic.
+    """
+    from tbot.compute.freshmark import uncorrected_note
+
+    marks = {"A": Mark(value=1.0, basis="recorded", effective_age_s=900.0,
+                       recorded=1.0, reason="its delta is outside the band")}
+    note = uncorrected_note(marks, ["A", "B"])
+    assert note is not None
+    assert "0 of 2" in note, f"nothing was corrected, and the note said: {note}"
+    assert "B" in note, "the contract with no mark at all must be named"
+
+    # The degenerate case of the same bug: no marks at all, and the note fell
+    # silent rather than saying the whole held book was unpriced.
+    empty = uncorrected_note({}, ["A", "B"])
+    assert empty is not None and "0 of 2" in empty
+
+
+def test_the_note_names_a_bounded_mark_rather_than_counting_it_corrected():
+    """A bound is not the measured correction, and the note said nothing at all.
+
+    `blind` filtered on `not is_modelled`, and a bounded mark carries
+    `basis="shifted"` -- so on the exact cycle the bound exists for, every held
+    mark looked corrected, the note returned `None`, and `Mark.bound` had no
+    reader anywhere in `src/`. The 84.1% win rate was measured on the
+    correction, never on the one-sided floor that replaces it past `MAX_MOVE`.
+    """
+    from tbot.compute.freshmark import uncorrected_note
+
+    held = ["TSLA260918C00380000"]
+    marks = _shift([_q(delta=0.45)], book_spot=370.00, live_spot=362.00,
+                   only=set(held))
+    assert marks["TSLA260918C00380000"].bound, "fixture must be a bound"
+
+    note = uncorrected_note(marks, held)
+    assert note is not None, "a bounded held book reported as fully corrected"
+    assert "0 of 1" in note
+    assert "bound" in note
+
+
+def test_the_ceiling_table_reports_the_band_it_was_measured_on():
+    """Two cells of the 0.30-0.65 row were the row below it, copied up.
+
+    The table under `MAX_MOVE` is the whole of the checkable argument for
+    moving the ceiling: the residual at $4.00 and $4.50 is what says the
+    widened band is a different population from the old one. It read $7.8 and
+    $11.1 on both rows -- identical, which reads as evidence *against* the
+    change -- where the 0.30-0.65 row is $6.7 and $9.7. Recomputed here, every
+    cell of both rows, so a copied cell fails the build instead of arguing for
+    a ceiling nobody re-derived.
+    """
+    import inspect
+
+    from tbot.compute import freshmark
+    from tbot.compute.greeks import bs_gamma, bs_price
+
+    body = inspect.getsource(freshmark).split("\nMAX_MOVE = ", 1)[1]
+    moves: list[float] = []
+    rows: dict[str, list[float]] = {}
+    for line in body.splitlines():
+        cells = line.split()
+        if cells[:1] == ["band"]:
+            moves = [float(c.lstrip("$")) for c in cells[1:]]
+        elif cells[:1] in (["0.30-0.65"], ["0.08-0.65"]):
+            rows[cells[0]] = [float(c.lstrip("$")) for c in cells[1:]]
+        elif rows and not cells:
+            break
+    assert len(moves) == 6 and len(rows) == 2, "the table did not parse"
+
+    def worst(move, lo, hi):
+        out = 0.0
+        for k, right, t, iv, d in _band_contracts(lo=lo, hi=hi):
+            mid = bs_price(365.0, k, t, iv, right)
+            g = bs_gamma(365.0, k, t, iv)
+            for mv in (move, -move):
+                exact = bs_price(365.0 + mv, k, t, iv, right)
+                out = max(out,
+                          abs(mid + d * mv + 0.5 * g * mv * mv - exact) * 100.0)
+        return out
+
+    for band, printed in rows.items():
+        lo, hi = (float(x) for x in band.split("-"))
+        assert len(printed) == len(moves), f"the {band} row is short"
+        for move, cell in zip(moves, printed, strict=True):
+            assert cell == pytest.approx(worst(move, lo, hi), abs=0.06), (
+                f"the {band} row says ${cell} at ${move:.2f}")
+
+
+class _Corroborated:
+    """A spot rotation that agrees with the book's own underlying print."""
+
+    def gap_against(self, price, now):
+        return 0.10
+
+
+def _loop_marks(tmp_path, monkeypatch, *, snap, held, recent=()):
+    """Run the trading loop's own `get_marks`, and report what it said.
+
+    The closure, not a copy of it. `get_marks` is where the halves of "what
+    happened to the marks this cycle" are chosen between, and a test that
+    reimplements that choice proves nothing about the loop -- "a component that
+    is built, tested and never called is not a feature" applies to the branch
+    as much as to the function it calls.
+
+    The session window is neutralised for the duration, because the loop reads
+    the wall clock and a suite that only passes between 10:00 and 16:00 Eastern
+    is a suite that lies at every other hour.
+    """
+    import logging
+
+    from tbot.app import build
+    from tbot.broker.base import Fill
+    from tbot.compute import freshmark
+    from tbot.risk.portfolio import Portfolio
+
+    monkeypatch.setattr(freshmark, "_window_reason",
+                        lambda now, book_age_s=None: None)
+    a = build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true"})
+    log = logging.getLogger("tbot")
+    level = log.level
+    said: list[str] = []
+    handler = logging.Handler()
+    handler.emit = lambda record: said.append(record.getMessage())
+    try:
+        cells = dict(zip(a.engine.marks.__code__.co_freevars,
+                         a.engine.marks.__closure__, strict=True))
+        latest = cells["latest"].cell_contents
+        latest["chain"] = snap
+        latest["recent"] = list(recent)
+        cells["spot_rotation"].cell_contents = _Corroborated()
+        pf = Portfolio(starting_cash=500.0)
+        for occ in held:
+            pf.apply_fill(Fill(occ_symbol=occ, quantity=1, price=2.20,
+                               fees=0.0, filled_at=dt.datetime.now(dt.UTC)))
+        a.dashboard.portfolio = pf
+        log.addHandler(handler)
+        log.setLevel(logging.INFO)
+        try:
+            marks = a.engine.marks()
+        finally:
+            log.removeHandler(handler)
+            log.setLevel(level)
+        return marks, dict(latest.get("marks_detail") or {}), said
+    finally:
+        a.close()
+
+
+def _gap_quote():
+    """The $250 position the ceiling defect was reproduced on."""
+    return OptionQuote(
+        occ_symbol="TSLA260925C00365000", root="TSLA",
+        expiry=dt.date(2026, 9, 25), right="C", strike=365.0, bid=2.15,
+        ask=2.25, bid_size=10, ask_size=10, last=2.20, volume=3000,
+        open_interest=1200, iv=0.45, delta=0.35, gamma=0.012, theta=-0.5,
+        vega=0.2)
+
+
+def _snap(quotes, *, spot=356.0, live=350.0, age_s=900.0):
+    """A chain snapshot the loop can read, duck-typed to what it touches."""
+    class Snap:
+        source = "nasdaq_chain"
+        correction_unavailable_reason = None
+
+    Snap.spot = spot
+    Snap.correction_spot = live
+    Snap.data_age_s = age_s
+    Snap.liveness_ts = dt.datetime.now(dt.UTC)
+    Snap.quotes = tuple(quotes)
+    return Snap()
+
+
+def test_a_gap_cycle_does_not_leave_the_loop_silent_about_the_bound(
+        tmp_path, monkeypatch):
+    """On the one cycle the bound exists for, the loop logged nothing at all.
+
+    Reproduced through `get_marks` itself: a $6.00 adverse gap on a held
+    delta-0.35 call. `why` is the move-ceiling refusal, so the first branch was
+    gated on `not corrected` and a bounded mark counts as modelled; the note
+    filtered bounded marks out and returned `None`. Neither branch fired --
+    where before the change the cycle at least said "marks not corrected this
+    cycle". The engine acted on a one-sided lower bound instead of the measured
+    correction and nothing anywhere said so.
+    """
+    occ = "TSLA260925C00365000"
+    marks, detail, said = _loop_marks(
+        tmp_path, monkeypatch, snap=_snap([_gap_quote()]), held=[occ])
+
+    assert detail[occ].bound, "fixture must produce a bound"
+    assert marks[occ] == pytest.approx(2.20 + 0.35 * -6.00)
+    told = " ".join(said)
+    assert occ in told and "bound" in told, (
+        f"the loop said nothing about a bounded mark: {said}")
+
+
+def test_the_note_is_taken_after_the_back_fill_that_prices_the_held_book(
+        tmp_path, monkeypatch):
+    """The note was computed before the marks it describes existed.
+
+    `uncorrected_note(detail, held)` ran immediately after `shift_marks` and
+    before the fallback that prices a held contract the chosen snapshot does
+    not quote -- so on the coverage gap this loop documents (Cboe 4,704
+    contracts against Nasdaq's 154 just after the open) it described a book
+    that was still missing.
+    """
+    occ = "TSLA260925C00365000"
+    older = _snap([_gap_quote()], age_s=1500.0)
+    marks, detail, said = _loop_marks(
+        tmp_path, monkeypatch,
+        snap=_snap([], spot=369.0, live=370.0), held=[occ], recent=[older])
+
+    assert marks[occ] == pytest.approx(2.20), "the fallback must price it"
+    assert detail[occ].basis == "recorded"
+    told = " ".join(said)
+    assert "0 of 1" in told, f"a back-filled mark is not corrected: {said}"
+    assert occ in told
+
+
+def test_a_back_filled_mark_carries_the_mid_it_was_built_from(
+        tmp_path, monkeypatch):
+    """`recorded` defaulted to 0.0 on the fallback, and the panel reads it.
+
+    `/api/freshness` publishes `recorded` and computes
+    `divergence_dollars = (value - recorded) * 100` from it, so a held contract
+    priced from an earlier snapshot rendered as a $0.00 book mid against a
+    $2.20 mark -- a $220 divergence that never happened. Unknown is not zero,
+    and here it is not even unknown: the mid is the number the Mark was built
+    from.
+    """
+    occ = "TSLA260925C00365000"
+    _, detail, _ = _loop_marks(
+        tmp_path, monkeypatch, snap=_snap([], spot=369.0, live=370.0),
+        held=[occ], recent=[_snap([_gap_quote()], age_s=1500.0)])
+
+    assert detail[occ].recorded == pytest.approx(2.20)
+    assert detail[occ].value == pytest.approx(detail[occ].recorded)
+    assert detail[occ].reason is not None, (
+        "a mark that is not the correction must say why")

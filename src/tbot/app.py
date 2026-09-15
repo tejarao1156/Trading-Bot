@@ -2020,6 +2020,10 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
             if dashboard is not None and dashboard.portfolio is not None else []
 
         detail: dict[str, Mark] = {}
+        # The cycle-level refusal, or None. Initialised out here because the
+        # line that reads it is below the back-fill, and a book with no
+        # snapshot at all still has a held book to report on.
+        why: str | None = None
         if snap is not None:
             # The book is 900 seconds old -- measured four ways, and the stamp
             # that said otherwise was the *underlying's* clock. Held contracts
@@ -2074,42 +2078,6 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
                 spot_disagreement=disagreement, only=set(held),
                 live_spot_age_s=age)
 
-            # Both halves of "what happened to the marks this cycle", logged
-            # after the marks exist rather than before, and never both at once.
-            #
-            # `why` answers for the CYCLE and carries no delta term, which is
-            # how the defect below stayed silent. Measured on this repository's
-            # own captured chain: at the $250 per-contract cap the affordable
-            # book is 17 contracts with a highest |delta| of 0.2512, and the
-            # correction started at 0.30 -- so `why` was None, the line here
-            # never printed, and `/api/freshness` published
-            # `correction_refused_because: null` beside `shifted_count: 0`. The
-            # operator read "the correction is available and nothing refused
-            # it" off a book where it was structurally unreachable. The band
-            # now starts at R4's own entry floor, which closes that case;
-            # `uncorrected_note` is what makes the next one audible -- a
-            # contract whose delta has decayed out of the band, a book that
-            # published no gamma for it, a mark the correction prices at zero.
-            #
-            # And "marks not corrected this cycle" is only said when none were.
-            # Past `MAX_MOVE` an adverse mark is now bounded rather than
-            # abandoned, so a cycle can refuse at the cycle level and still
-            # correct most of the held book; claiming otherwise would be the
-            # same false statement moved from the panel into the log.
-            #
-            # `uncorrected_note` is the single computer of its sentence, like
-            # `refusal_reason` is of its own, so the log and anything that
-            # reports either cannot drift apart. It returns None when the whole
-            # held book was corrected, because a line that prints on a healthy
-            # cycle is a line nobody reads on a bad one.
-            corrected = sum(1 for occ in held
-                            if occ in detail and detail[occ].is_modelled)
-            note = uncorrected_note(detail, held)
-            if why is not None and held and not corrected:
-                log.info("marks not corrected this cycle: %s", why)
-            elif note is not None:
-                log.info("%s", note)
-
         missing = [occ for occ in held if occ not in detail]
         if missing:
             for older in reversed(latest.get("recent", [])):
@@ -2118,15 +2086,72 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
                         # A fallback mark is never shifted: it came from a
                         # different snapshot, so the move that would correct it
                         # is not the one measured here.
+                        #
+                        # `recorded=q.mid` rather than the field's 0.0 default.
+                        # `/api/freshness` publishes `recorded` and prices the
+                        # decision off `(value - recorded) * 100`, so a
+                        # back-filled held contract rendered as a $0.00 book
+                        # mid against a $2.20 mark -- a $220 divergence that
+                        # never happened. The mid IS the recorded price here;
+                        # defaulting it was "unknown is not zero" on a number
+                        # that was neither unknown nor zero.
                         detail[q.occ_symbol] = Mark(
                             value=q.mid, basis="recorded",
-                            effective_age_s=older.data_age_s)
+                            effective_age_s=older.data_age_s, recorded=q.mid,
+                            reason=(
+                                f"the chosen snapshot does not quote it, so "
+                                f"this is an earlier book's own mid, "
+                                f"{older.data_age_s:.0f}s old, and the move "
+                                f"measured this cycle is not the one that "
+                                f"would correct it"))
                 missing = [occ for occ in missing if occ not in detail]
                 if not missing:
                     break
             if missing:
                 log.info("no mark for %s in any recent snapshot",
                          ", ".join(missing))
+
+        # What the held book is priced on, said once, on the marks the engine
+        # is about to be handed.
+        #
+        # Review found two defects here, and both were the failure this line
+        # exists to prevent -- a report that flatters a book the exit rules are
+        # about to act on.
+        #
+        # *It ran before the back-fill.* `uncorrected_note` was called directly
+        # under `shift_marks`, above the fallback that prices a held contract
+        # the chosen snapshot does not quote -- so on the coverage gap this
+        # closure documents (Cboe 4,704 contracts against Nasdaq's 154 just
+        # after the open) it described a book that was still missing, and a
+        # contract with no mark at all was counted as corrected. It is computed
+        # here instead, below every writer of `detail`.
+        #
+        # *Two branches that could both miss.* The pair was "the cycle refused
+        # and nothing was corrected" or "the note". On a gap cycle the first
+        # was False, because a bounded mark is modelled and counted as
+        # corrected; the second was None, because the note filtered modelled
+        # marks out. Neither fired, on the one cycle where the engine acts on a
+        # one-sided lower bound instead of the correction that was measured to
+        # a win rate -- and `Mark.bound` had no reader in `src/` at all. One
+        # branch now: `uncorrected_note` returns None only when every held
+        # contract is on the measured correction, so anything less than that is
+        # said out loud.
+        #
+        # `why` chooses the words rather than the sentence. A cycle-level
+        # refusal and a per-contract one want different operator responses, and
+        # "marks not corrected this cycle" is the line the operator greps for.
+        # `uncorrected_note` stays the single computer of the body, like
+        # `refusal_reason` is of its own, so the log and anything that reports
+        # either cannot drift apart.
+        corrected = sum(1 for occ in held
+                        if occ in detail and detail[occ].is_modelled
+                        and not detail[occ].bound)
+        note = uncorrected_note(detail, held)
+        if note is not None:
+            log.info("%s: %s",
+                     "marks not corrected this cycle"
+                     if why is not None and not corrected else "held marks",
+                     note)
 
         # Provenance is recorded even though the engine consumes floats: which
         # basis a decision was taken on has to be answerable afterwards, and a

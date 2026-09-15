@@ -294,9 +294,12 @@ dollars per contract of first-order-only error::
 
     $1.00 ->  $3.5     $2.00 -> $13.9     $2.50 -> $21.7     $3.00 -> $31.2
 
-$2.00 is the last whole quarter inside the floor. This is a rare path: in the
-0.30-0.65 delta band a book that publishes a delta essentially always publishes
-a gamma beside it.
+$2.00 is the last whole quarter inside the floor. This is a rare path, and
+widening :data:`SHIFT_DELTA_MIN` did not make it commoner: re-counted on this
+repository's own captured chain rather than carried over, **1,266 of 1,266**
+contracts in the 0.08-0.65 band publish a usable gamma beside their delta,
+exactly as 653 of 653 do inside 0.30-0.65. A book that publishes a delta here
+publishes a gamma with it.
 """
 
 MAX_MOVE = 4.00
@@ -313,7 +316,7 @@ case over the traded delta band (calls and puts, 1-45 DTE, 30-60% implied),
 in dollars per contract::
 
     band            $2.50    $4.00    $4.50    $5.00    $5.30    $6.00
-    0.30-0.65        $1.6     $7.8    $11.1    $13.4    $16.1    $23.5
+    0.30-0.65        $1.6     $6.7     $9.7    $13.4    $16.1    $23.5
     0.08-0.65        $1.9     $7.8    $11.1    $15.2    $18.1    $26.0
 
 This was $5.00, the last whole dollar inside :data:`MATERIAL_DOLLARS` on the
@@ -327,9 +330,47 @@ described it. Re-derived rather than recalled, and
 ``test_the_second_order_residual_stays_inside_the_friction_floor_at_the_ceiling``
 recomputes it from :func:`greeks.bs_price` on every run.
 
-Tightening it costs almost nothing and the direction is the safe one: the p90
-fifteen-minute drift is $2.11, so both $4 and $5 are far out in the same tail,
-and past the ceiling the adverse side is now bounded rather than abandoned.
+The $4.00 and $4.50 cells of the 0.30-0.65 row were the row below them, copied
+up, until review recomputed them: printed as $7.8 and $11.1, they said the two
+bands were *identical* where the wider one is materially worse, which reads as
+evidence against the change they were quoted to justify. Both rows are now
+recomputed cell by cell by
+``test_the_ceiling_table_reports_the_band_it_was_measured_on``, on this
+repository's own :func:`greeks.bs_price`, so a copied cell fails the build.
+The grid is not what decides them: on a 200-700 strike grid every cell of both
+rows is unchanged.
+
+Tightening it is the safe direction on the side that fires a stop, and it is
+rare on both: the p90 fifteen-minute drift is $2.11, so $4 and $5 are far out
+in the same tail, and past the ceiling the adverse side is now bounded rather
+than abandoned.
+
+**What tightening costs, stated rather than implied.** Between $4.00 and $5.00
+of *favourable* move the mark now reverts to the stale recorded mid where the
+old ceiling applied the full second-order correction, and the bound
+deliberately does not cover that side -- so the recorded mid is too LOW by up
+to the first-order term. Two consequences, both real and neither hidden:
+
+* a TARGET that would have fired in that window does not, and for a long-only
+  buyer failing to take profit is a cost, not a conservatism;
+* the entry path prices a candidate at ``max(row.cost, mark.value * 100)``
+  (:meth:`marketview.ContractRow.entry_cost`), so with no correction it costs
+  the candidate off the recorded book alone -- too cheap by the first-order
+  term less the spread already inside ``row.cost``. At the affordable book's
+  own ``|delta|`` ceiling of 0.2512 that term is **$100 at a $4.00 move and
+  $126 at $5.00**. A gate reading a price that is too low is a loosening, and
+  it is accepted here for one reason: the alternative is not a tighter gate
+  but an *estimate measured to be $15.2 a contract wrong* on the band now
+  corrected, which is inventing the number rather than refusing it. Raising
+  the mark on the favourable side would tighten entry and loosen the exit at
+  the same time, on one number both paths read, and the exit is where this
+  module has an invariant it will not break: it may add an exit and never take
+  one away.
+
+The operator should know the window exists. It is a $4-$5 move against a book
+inside the hour, roughly twice the p90 drift, and
+``test_a_move_past_the_measured_band_is_refused_rather_than_extrapolated``
+pins the behaviour on both sides.
 
 *The population it was measured on.* The 84.1% win rate was measured on
 fifteen-minute drifts whose live-against-book gap runs a median $0.64 and a p90
@@ -916,8 +957,23 @@ def shift_marks(
     return out
 
 
+def _grouped(rows: list[tuple[str, str | None]]) -> str:
+    """``occ, occ: why`` groups, one per distinct sentence.
+
+    Grouped rather than listed per contract because on a cycle-level refusal
+    every held contract carries the *same* sentence, and a line that repeats a
+    forty-word refusal once per position is a line that gets skimmed.
+    """
+    groups: dict[str, list[str]] = {}
+    for occ, why in rows:
+        groups.setdefault(why or "no reason recorded", []).append(occ)
+    return "; ".join(f"{', '.join(sorted(occs))}: {why}"
+                     for why, occs in sorted(groups.items(),
+                                             key=lambda kv: sorted(kv[1])[0]))
+
+
 def uncorrected_note(marks: dict[str, Mark], held) -> str | None:
-    """How much of the held book the correction reached, in words, or ``None``.
+    """What the held book is priced on, in words, or ``None``.
 
     The per-contract sibling of :func:`refusal_reason`, and it exists for the
     same measured reason. ``refusal_reason`` answers for the cycle and carries
@@ -930,8 +986,23 @@ def uncorrected_note(marks: dict[str, Mark], held) -> str | None:
     was structurally unreachable -- for the whole of the era when the $250 cap
     could not buy a contract at ``|delta|`` 0.30.
 
-    ``None`` when every held contract was corrected, because a note that prints
-    on a healthy cycle is a note nobody reads on a bad one.
+    **Four groups, because the first version had two and over-reported the
+    book with both of them.** Review found it counting a held contract that had
+    no mark at all as corrected -- ``occ in marks`` was a condition of being
+    *blind*, so absence fell into the corrected numerator -- and returning
+    ``None`` on a whole book of bounded marks, because a bound carries
+    ``basis="shifted"`` and the filter asked only whether a mark was modelled.
+    Both are the same error as the one this function was written to remove: a
+    report that flatters a book the exit rules are about to act on.
+
+    So a held contract is on the **measured correction**, on a one-sided
+    **bound** (:data:`BOUND_PAST_MAX_MOVE` -- modelled, but never the number
+    the 84.1% was scored on), on a **recorded** mid -- this book's or, through
+    the loop's fallback, an earlier one's -- or it has **no mark at all**. Only
+    the first is silent.
+
+    ``None`` when every held contract is on the measured correction, because a
+    note that prints on a healthy cycle is a note nobody reads on a bad one.
 
     One computer of the answer, so the log line and anything that reports it
     cannot drift apart -- exactly the property ``refusal_reason`` was written to
@@ -940,12 +1011,36 @@ def uncorrected_note(marks: dict[str, Mark], held) -> str | None:
     held = [occ for occ in held]
     if not held:
         return None
-    blind = [(occ, marks[occ].reason) for occ in held
-             if occ in marks and not marks[occ].is_modelled]
-    if not blind:
+    corrected: list[str] = []
+    bounded: list[tuple[str, str | None]] = []
+    recorded: list[tuple[str, str | None]] = []
+    unpriced: list[str] = []
+    for occ in held:
+        m = marks.get(occ)
+        if m is None:
+            unpriced.append(occ)
+        elif not m.is_modelled:
+            recorded.append((occ, m.reason))
+        elif m.bound:
+            bounded.append((occ, m.reason))
+        else:
+            corrected.append(occ)
+    if len(corrected) == len(held):
         return None
-    detail = "; ".join(f"{occ}: {why or 'no reason recorded'}"
-                       for occ, why in sorted(blind))
-    return (f"{len(held) - len(blind)} of {len(held)} held contracts are "
-            f"priced on a corrected mark; the rest read the book's own age -- "
-            f"{detail}")
+
+    parts = [f"{len(corrected)} of {len(held)} held contracts are priced on "
+             f"the measured correction"]
+    if bounded:
+        parts.append(f"{len(bounded)} on a one-sided lower bound rather than "
+                     f"the correction -- {_grouped(bounded)}")
+    if recorded:
+        # "a recorded mid", not "the book's own": the loop's fallback prices a
+        # held contract the chosen snapshot does not quote from an *earlier*
+        # snapshot, and that mark is recorded too. Which book it came from is
+        # in the contract's own sentence.
+        parts.append(f"{len(recorded)} on a recorded mid -- "
+                     f"{_grouped(recorded)}")
+    if unpriced:
+        parts.append(f"{len(unpriced)} with no mark at all this cycle -- "
+                     f"{', '.join(sorted(unpriced))}")
+    return "; ".join(parts)
