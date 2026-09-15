@@ -37,6 +37,7 @@ from tbot.compute.freshmark import Mark, refusal_reason, shift_marks
 from tbot.compute.marketview import (
     build_view,
     chart_only_reading,
+    entry_limit,
     structural_reading,
 )
 from tbot.compute.opening_drive import (
@@ -1140,6 +1141,7 @@ def underlying_age_s(snapshot: ChainSnapshot, state: DashboardState,
 def _opening_drive_intents(
     snapshot: ChainSnapshot, result: CycleResult, *, config: dict,
     state: DashboardState, drive_log: OpeningDriveLog, surface, asof: dt.date,
+    view=None,
 ) -> list[OrderIntent]:
     """The Opening Drive's proposal for this cycle: one intent at most, or none.
 
@@ -1186,12 +1188,18 @@ def _opening_drive_intents(
         result.errors.append(f"{reading.describe()}, and {quote.occ_symbol} "
                              f"could not be repriced")
         return []
-    limit = rp.marketable_limit("buy")
-    if limit is None:
+    # The corrected limit, not the recorded one. `entry_limit` asks
+    # `marketable_limit("buy")` first and keeps its refusals whole, so this is
+    # strictly the same gate plus the correction -- and pricing this path any
+    # other way than the news path is the drift the docstring above forbids.
+    el = entry_limit(rp, view.mark(quote.occ_symbol) if view is not None else None,
+                     max_cost=config.get("max_cost_per_contract"))
+    if el is None:
         # A normal outcome, not an error: the market is asking above fair value.
         result.errors.append(f"{reading.describe()}, and {quote.occ_symbol} is "
                              f"offered above fair value")
         return []
+    limit = el.price
     friction = quote.round_trip_friction()
     if friction is None:
         return []
@@ -1207,6 +1215,13 @@ def _opening_drive_intents(
         quote_age_s=snapshot.data_age_s,
         underlying_age_s=underlying_age_s(snapshot, state, result.at),
         meta={"strategy": OPENING_DRIVE,
+              # Whether arithmetic moved this limit, recorded at the moment it
+              # was struck. "A limit derived from a modelled price must be
+              # recorded as such" -- and a ledger that cannot tell a modelled
+              # limit from a printed one cannot grade either of them.
+              "limit_basis": el.basis,
+              "limit_recorded": el.recorded,
+              "limit_shift": el.shift,
               # Graded on its own. Averaged into the news path, a clock-fired
               # trade with no measured edge would be indistinguishable from a
               # corroborated story, which defeats the point of running it.
@@ -1527,7 +1542,8 @@ def _make_proposer(config: dict, state: DashboardState,
         if drive_log is not None:
             drive_intents = _opening_drive_intents(
                 snapshot, result, config=config, state=state,
-                drive_log=drive_log, surface=view.surface, asof=asof)
+                drive_log=drive_log, surface=view.surface, asof=asof,
+                view=view)
         if best_reading is None:
             # `build_view` resolves all three paths -- a corroborated story,
             # then a structural thesis, then the chart alone -- and records
@@ -1648,10 +1664,24 @@ def _make_proposer(config: dict, state: DashboardState,
             if rp is None:
                 dropped["unrepriceable"] += 1
                 continue
-            limit = rp.marketable_limit("buy")
-            if limit is None:
+            # `entry_limit`, not `marketable_limit` alone. Commit 5235fa5
+            # landed both halves of the entry correction and only the
+            # candidate-book half was wired: every OrderIntent this bot built
+            # still priced off the uncorrected repricer, so on a book 900
+            # seconds behind a moved market the order rested and never filled
+            # while the strategy believed it was long -- the failure CLAUDE.md
+            # section 4 records for tick rounding, at thirty times the size.
+            # Measured on the candidates it was written for: 19 of 185 had a
+            # limit below the true live ask by a median of $25.29, against a
+            # $10.00 median round-trip friction on the same contracts.
+            #
+            # Its refusals are a superset of `marketable_limit`'s, so this is
+            # the same gate plus the correction, never a looser one.
+            el = entry_limit(rp, view.mark(quote.occ_symbol), max_cost=cap)
+            if el is None:
                 dropped["asking above fair value"] += 1
                 continue      # the market is asking above fair value
+            limit = el.price
             friction = quote.round_trip_friction()
             if friction is None:
                 dropped["friction not computable"] += 1
@@ -1669,6 +1699,11 @@ def _make_proposer(config: dict, state: DashboardState,
                 quote_age_s=snapshot.data_age_s,
                 underlying_age_s=underlying_age_s(snapshot, state, result.at),
                 meta={"repriced": {quote.occ_symbol: rp.theo},
+                      # Whether arithmetic moved this limit, recorded where the
+                      # belief was formed rather than reconstructed later.
+                      "limit_basis": el.basis,
+                      "limit_recorded": el.recorded,
+                      "limit_shift": el.shift,
                       "confidence": sig.confidence,
                       # Which evidence path produced this belief, carried so the
                       # reflection can grade the paths separately. Recorded at

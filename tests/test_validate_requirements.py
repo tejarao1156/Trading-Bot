@@ -1294,3 +1294,42 @@ def test_quiet_never_swallows_the_reason_a_check_failed():
     assert "here is exactly why" in quiet
     assert "the basis is recorded" in quiet
     assert "some string was present" not in quiet
+
+
+def test_the_load_bearing_computations_are_reachable_from_the_entry_point():
+    """A component that is built, tested and never called is not a feature.
+
+    This repository's signature defect, and it keeps landing in the same shape:
+    a commit implements both halves of a change and only one half gets wired.
+    ``entry_limit`` shipped with 100 lines of measured justification and 650
+    lines of tests, and both live entry paths kept pricing off the uncorrected
+    repricer -- so the correction existed, passed its suite, and never touched
+    an order. ``refresh_rates`` had zero callers for weeks. ``venue_status``
+    was served and rendered with nothing writing it.
+
+    Every name below is one whose absence from the call graph would be silent
+    and would cost money. Listing them here is cheap; discovering the next one
+    by reading a ledger is not.
+    """
+    graph = validator.CallGraph.build(validator.SRC, validator.PACKAGE)
+    reach = graph.reachable()
+
+    load_bearing = (
+        # The entry correction. Both halves: the candidate book and the limit.
+        "tbot.compute.marketview:entry_limit",
+        "tbot.compute.marketview:MarketView.entry_cost",
+        # The curve every option is priced against. Had zero callers for weeks.
+        "tbot.data.rates:refresh_rates",
+        # The exits. Nothing else closes a position.
+        "tbot.risk.exits:should_exit",
+        "tbot.engine:Engine.tick",
+        # The halts, each of which waits on a person once it fires.
+        "tbot.risk.drawdown:float_state",
+        "tbot.risk.losing_streak:losing_streak",
+    )
+
+    unwired = [name for name in load_bearing if not reach.is_wired(name)[0]]
+    assert unwired == [], (
+        "built, tested and never called: " + ", ".join(unwired)
+        + " -- each of these is reachable from tbot.app:main or it does nothing"
+    )
