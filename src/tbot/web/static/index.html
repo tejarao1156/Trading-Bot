@@ -202,6 +202,7 @@
   <span class="chip" id="c-level">—</span>
   <span class="chip" id="c-session">—</span>
   <span class="chip" id="c-mode">—</span>
+  <span class="chip" id="c-profile">—</span>
   <span class="chip" id="c-spot">—</span>
   <span class="chip" id="c-ext">—</span>
   <span class="chip" id="c-drive">drive —</span>
@@ -1611,6 +1612,33 @@ function renderFeatures(f){
 async function get(p){try{const r=await fetch(p);return r.ok?await r.json():null}catch(e){return null}}
 function chip(el,t,c){el.textContent=t;el.className="chip"+(c?" "+c:"")}
 
+// Which objective function is live, and whether the limits agree with it.
+//
+// Paper may lose 80% of the float buying observations; prod is capped at 30%.
+// Every other panel looks identical under both, so an operator could not tell
+// which one is running without reading `.env`. The limits are rendered beside
+// the name deliberately: a chip reading "prod" above a 0.80 drawdown halt means
+// the clamp did not run, and that is exactly the failure worth seeing.
+function renderProfileChip(st){
+  const el=$("c-profile"); if(!el) return;
+  const p=st.profile||"paper";
+  const dd=st.drawdown_halt_fraction, kill=st.kill_switch_daily_loss_fraction;
+  const pct=v=>v==null?"?":`${Math.round(v*100)}%`;
+  if(p==="prod"){
+    // 0.30 is the prod ceiling; anything above it means real money is running
+    // under learning-phase limits, which is the one state that must shout.
+    const loose=(dd!=null&&dd>0.30)||(kill!=null&&kill>0.30);
+    chip(el,loose?`PROD — LIMITS NOT CLAMPED`:`prod — real money`,loose?"dead":"warn");
+    el.title=loose
+      ? `prod is running with drawdown ${pct(dd)} and daily ${pct(kill)}, both above the 30% ceiling`
+      : `real-money limits: drawdown halt ${pct(dd)}, daily kill switch ${pct(kill)}`;
+  }else{
+    chip(el,`paper — learning`,"");
+    el.title=`learning limits: drawdown halt ${pct(dd)}, daily kill switch ${pct(kill)}. `
+      +`Paper is allowed to lose more because its product is observations.`;
+  }
+}
+
 // Whether this page is one cycle or two.
 //
 // `app.py` publishes a cycle as four separate rebinds, so between the first and
@@ -1802,6 +1830,7 @@ async function refresh(){
   const sess=sessionChip(st.session,st.market_open);
   chip($("c-session"),sess.text,sess.cls);
   chip($("c-mode"),st.dry_run?"dry run":"simulated fills",st.dry_run?"":"warn");
+  renderProfileChip(st);
   chip($("c-updated"),new Date().toLocaleTimeString());
   if(mk&&mk.available)chip($("c-spot"),"TSLA "+money(mk.spot));
   const cc=chainChip(mk);

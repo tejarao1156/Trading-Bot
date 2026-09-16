@@ -12,11 +12,32 @@ as ``""`` and must not clobber a default.
 
 from __future__ import annotations
 
+import logging
 import os
+from collections.abc import Mapping
 from typing import Any
 
-__all__ = ["DEFAULTS", "ENV_OVERRIDES", "ConfigError", "env_set_keys",
-           "load_config"]
+log = logging.getLogger(__name__)
+
+__all__ = ["DEFAULTS", "ENV_OVERRIDES", "PAPER", "PROD", "PROD_CEILINGS",
+           "REAL_MONEY_VENUES", "ConfigError", "active_profile", "env_set_keys",
+           "load_config", "real_money_venues"]
+
+PAPER = "paper"
+PROD = "prod"
+
+REAL_MONEY_VENUES: dict[str, tuple[str, ...]] = {
+    "robinhood": ("HOOD_", "ROBINHOOD_"),
+    "ibkr": ("IBKR_", "IB_GATEWAY_"),
+}
+"""Venues where a fill spends the operator's own money, by env-var prefix.
+
+Webull is deliberately **not** here. Its account is a sandbox
+(`api.sandbox.webull.com`), and production Webull reaches only the quotes host
+through a class with no ``submit``; both facts are asserted by test. A venue
+belongs in this table the moment a fill on it can lose real money, and adding
+one is the whole of the work -- everything below keys off this.
+"""
 
 
 class ConfigError(ValueError):
@@ -30,47 +51,33 @@ class ConfigError(ValueError):
 DEFAULTS: dict[str, Any] = {
     # --- instrument and account ---
     "symbol": "TSLA",
-    # $500 since 2026-09-14, and the meaning of the key changed with the number.
-    # It is no longer "the account"; it is **the float** -- the only money that
-    # is ever allowed to trade. Profit above it is swept into
-    # `Portfolio.reserve`, which ratchets up and never funds a loss, so the
-    # float does not compound and every risk rule keeps sizing off $500 however
-    # well the book does. See `tbot.risk.drawdown` for the model and
-    # `Portfolio._sweep` for the arithmetic.
+    # --- which objective function is in force ---
     #
-    # Halving it halves every figure derived from it, and each of those is
-    # re-derived below rather than left at its $1,000 value -- that mismatch is
-    # the exact failure this file has already had twice, where a $250 position
-    # limit sat against an $800 per-contract cap and a $500-a-day intent against
-    # a $1,600 budget.
+    # `paper` or `prod`. The two are not the same product and never were. Paper
+    # is here to LEARN, so it wants observations: the operator's instruction was
+    # "we are afford to lose as much money we want but in that we have to learn
+    # to make money". Prod is here to KEEP THE MONEY, where the instruction was
+    # the opposite -- "making money is most imp part not losing". One set of
+    # numbers cannot serve both, and pretending it can is how a learning setting
+    # reaches real money.
     #
-    # What $250 a trade reaches is unchanged from the $1,000 book, whose
-    # per-position limit was also $250 -- 25% of it then, 50% of the float now.
-    # The account got smaller; the tradeable universe did not. Measured on the
-    # live Nasdaq TSLA chain 2026-09-14: spot $365.44, 1,779 quotes, 352 through
-    # the liquidity gate. Of the contracts inside 45 days that pass R3 and sit
-    # in the 0.08-0.65 delta band, by per-contract cap:
+    # Set it with `TBOT_PROFILE` in `.env` like any other key. Two things make
+    # it different from the rest:
     #
-    #     cap     affordable   in the delta band   highest |delta|
-    #     $150         67              18               0.255
-    #     $250        101              47               0.356
-    #     $400        133              79               0.531
-    #     $800        188             132               0.646
+    #   * A real-money venue OVERRIDES it. Credentials for anything in
+    #     `REAL_MONEY_VENUES` force prod whatever this says, because the
+    #     dangerous direction is not "prod by mistake" -- that is merely tighter
+    #     -- it is real money running under learning-phase limits.
+    #   * Prod may only TIGHTEN. `PROD_CEILINGS` is applied as a clamp after the
+    #     environment, so a stricter explicit value is kept and a looser one is
+    #     refused and logged. Prod cannot be widened by a typo.
     #
-    # The price of this size is the top half of the delta band: nothing above
-    # |delta| 0.356 is purchasable, so every position this float takes is
-    # further out of the money, and needs a larger move, than the same rules
-    # bought at $5,000. The market was closed when this was taken, so these are
-    # counts against the closing book; what the same snapshot says about
-    # spreads is recorded beside `daily_friction_budget_fraction` and is not
-    # treated as intraday.
-    #
-    # $500 is below the $2,000 Reg T margin floor, so R1 refuses every spread
-    # and the book here is single legs only. The floor is not lowered to match:
-    # a margin account may not hold a spread below the Reg T minimum. R1 reads
-    # float equity rather than the whole book, which is stricter and is meant to
-    # be: a reserve is money the operator has taken off the table, and a spread
-    # funded from it would be the float growing by another name.
+    # Documented in a comment and not a string, because a `"""..."""` here is
+    # concatenated with the next line's key by Python's implicit string joining
+    # and becomes a dict KEY -- which silently ate `capital`, the float itself,
+    # with no syntax error and nothing raised. See
+    # `test_defaults_still_has_every_key_the_bot_sizes_off`.
+    "profile": PAPER,
     "capital": 1000.0,   # operator, 2026-09-15: the float is $1,000
     # Half the float, and the halt is cumulative rather than daily: it measures
     # `float_equity` against the float itself, persists across days and across
@@ -559,6 +566,29 @@ ENV_OVERRIDES: dict[str, str] = {
     f"TBOT_{key.upper()}": key for key in DEFAULTS
 }
 
+PROD_CEILINGS: dict[str, float] = {
+    "drawdown_halt_fraction": 0.30,
+    "kill_switch_daily_loss_fraction": 0.30,
+}
+"""The most a prod day or a prod drawdown may ever be allowed to lose.
+
+A **ceiling, not a setting**: :func:`load_config` applies it with ``min`` after
+the environment has been read, so a row here can only ever lower a number. That
+asymmetry is the point. Prod's whole instruction is "we can't afford to lose
+money", and a mechanism that merely *sets* a value can be widened again by an
+explicit ``TBOT_DRAWDOWN_HALT_FRACTION=0.9`` in the same ``.env`` -- silently,
+and looking exactly like an intended override. A clamp cannot be.
+
+0.30 of a $1,000 float is the $300 the operator named. Paper keeps 0.80 and
+0.50, which are not oversights: paper is buying observations with money it has
+already decided it can lose.
+
+Keys here must be fractions where **lower is safer**. A key where lower means
+looser would be silently inverted by the clamp, and
+``test_every_prod_ceiling_is_a_key_where_lower_is_safer`` fails the build rather
+than asking anyone to remember that.
+"""
+
 _BOOL_TRUE = frozenset({"true", "1", "yes", "on"})
 _BOOL_FALSE = frozenset({"false", "0", "no", "off"})
 
@@ -610,11 +640,71 @@ def env_set_keys(env: dict[str, str] | None = None) -> frozenset[str]:
     )
 
 
+def real_money_venues(env: Mapping[str, str] | None = None) -> list[str]:
+    """Which real-money venues have credentials in this environment.
+
+    Presence and non-emptiness only -- never the value, which is a secret and is
+    not read, logged or returned here. An empty string is absence, because that
+    is how an unset variable arrives from a ``.env`` file.
+    """
+    source = os.environ if env is None else env
+    present = {
+        venue
+        for venue, prefixes in REAL_MONEY_VENUES.items()
+        for name, value in source.items()
+        if value and name.startswith(prefixes)
+    }
+    return sorted(present)
+
+
+def active_profile(env: Mapping[str, str] | None = None) -> str:
+    """``paper`` or ``prod``, deciding which objective function is in force.
+
+    Three rules, in this order, and the order is the safety property:
+
+    1. **A configured real-money venue means prod, whatever else is set.** The
+       failure worth engineering against is not "prod by accident" -- that is
+       merely tighter -- it is Robinhood or IBKR credentials landing in ``.env``
+       beside a ``TBOT_PROFILE=paper`` nobody thought to change, so real money
+       trades under a drawdown halt that permits losing 80% of the float. The
+       venue wins, and the override is logged at WARNING so it is never silent.
+    2. An unrecognised value means **prod**, not paper. ``TBOT_PROFILE=production``
+       is a typo somebody makes exactly once, and the two readings of it are not
+       symmetric: guessing prod costs a few refused trades, guessing paper runs
+       real money loose. Logged at ERROR, because the ``.env`` is what to repair.
+    3. Absent or empty means paper. That is this bot's normal state and the
+       state it ships in.
+    """
+    source = os.environ if env is None else env
+    venues = real_money_venues(source)
+    raw = (source.get("TBOT_PROFILE") or "").strip().lower()
+
+    if venues:
+        if raw and raw != PROD:
+            log.warning(
+                "TBOT_PROFILE=%s is overridden to %s: credentials for %s are "
+                "present, and a venue that can lose real money is never run "
+                "under paper limits", raw, PROD, ", ".join(venues))
+        return PROD
+    if not raw:
+        return PAPER
+    if raw in (PAPER, PROD):
+        return raw
+    log.error("TBOT_PROFILE=%r is not %r or %r; reading it as %r, which is the "
+              "direction that cannot lose money by being wrong",
+              raw, PAPER, PROD, PROD)
+    return PROD
+
+
 def load_config(env: dict[str, str] | None = None) -> dict[str, Any]:
-    """Return defaults overlaid with environment values.
+    """Return defaults overlaid with environment values, then clamped by profile.
 
     ``env`` defaults to ``os.environ``. Empty strings are ignored so an unset
     variable in a ``.env`` file cannot clobber a default.
+
+    The profile clamp runs **last**, after every environment override, because
+    :data:`PROD_CEILINGS` is a ceiling on what any source may ask for rather
+    than another value in the precedence chain.
     """
     source = os.environ if env is None else env
     cfg = dict(DEFAULTS)
@@ -631,5 +721,19 @@ def load_config(env: dict[str, str] | None = None) -> dict[str, Any]:
         cfg["sqlite_path"] = os.path.join(cfg["data_dir"], "tbot.sqlite3")
     if not cfg["parquet_dir"]:
         cfg["parquet_dir"] = os.path.join(cfg["data_dir"], "parquet")
+
+    # The profile is decided from the environment, not read off `cfg`: a
+    # real-money venue has to be able to overrule an explicit
+    # `TBOT_PROFILE=paper`, and by this point that value is already in `cfg`.
+    cfg["profile"] = profile = active_profile(source)
+    if profile == PROD:
+        for key, ceiling in PROD_CEILINGS.items():
+            asked = cfg[key]
+            if asked > ceiling:
+                log.warning(
+                    "prod: %s=%s is looser than the %s ceiling; using %s. Prod "
+                    "limits may be tightened, never widened", key, asked,
+                    ceiling, ceiling)
+                cfg[key] = ceiling
 
     return cfg
