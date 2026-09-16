@@ -354,6 +354,31 @@ DEFAULTS: dict[str, Any] = {
     "cycle_seconds": 60,
     "chain_poll_seconds": 120,
     "news_poll_seconds": 60,
+    # How many news feeds may be in flight at once, and the wall clock for the
+    # whole news stage however many of them stall. Both measured, not chosen.
+    #
+    # Sixteen feeds were polled one after another inside a 15s ingest budget
+    # that also has to buy the option chain, each allowed a 10s timeout with two
+    # retries -- so ONE feed could legally spend ~33s, twice the budget. Over
+    # 6,856 live cycles the chain was never the problem (median 5.0s, p99
+    # 10.0s); the news stage was (median 6s, p90 16s, p99 37s, max 68s). Only
+    # 0.94% of individual polls take 9s or more, but sixteen in series means
+    # 14.3% of cycles catch one, and 118 cycles were skipped in a single day for
+    # it, including cycles inside the opening-drive window.
+    #
+    # 5.0s is exactly what is left of the 15s ingest budget at the chain's
+    # measured p99 of 10.0s, so even on the chain's worst cycle the news stage
+    # cannot push ingest over budget. It is spent, not held in reserve: measured
+    # live 2026-09-16, sixteen feeds polled together return in 0.63-0.66s when
+    # nothing stalls and sit on the cap exactly when one feed does, so the cap
+    # is the price of a slow feed. It cuts off little -- 1 of 119 live polls
+    # exceeded 5.0s -- and cuts off nothing permanently, because a request that
+    # misses the cap stays in flight and is harvested on the next cycle. It also
+    # sits below the fetcher's own 10s per-request timeout on purpose: a feed
+    # that has hung is abandoned before its first timeout fires. Read by
+    # tbot.data.sources.NewsPoller, which app.py hands to the engine.
+    "news_max_concurrency": 8,
+    "news_stage_deadline_s": 5.0,
     # The floor on how often any ONE real-time spot source is asked. The
     # rotation already asks a single source per cycle, so with Pyth the only
     # keyed source a 60-second loop asks it about 390 times across a 6.5-hour
@@ -622,6 +647,40 @@ DEFAULTS: dict[str, Any] = {
     "sqlite_path": "",                  # derived from data_dir when empty
     "supabase_url": "",
     "parquet_dir": "",
+    # --- the per-contract research record (tbot.storage.option_book) ---
+    # On by default, because it is free. The chain is already fetched, already
+    # parsed and already discarded: 2,983 snapshots of the live ledger came to
+    # 7,746,876 contract quotes thrown away, against a per-contract price
+    # record of zero rows. A switch exists because a component that cannot be
+    # turned off is a component whose cost cannot be measured, and the cost
+    # here is disk: 6.34 MB a session at the default band and the default
+    # merge, modelled on the real book; and a 5 ms median of a 60-second cycle,
+    # on a stage that runs after the decision and outside the ingest deadline.
+    #
+    # It writes nothing the trading loop reads. Turning it off costs research
+    # and changes no decision.
+    "option_book_enabled": True,
+    # The recorded band, and it deliberately surrounds the traded one rather
+    # than matching it: `single_leg_delta_min` 0.08 to `single_leg_delta_max`
+    # 0.65 inside 0.02-0.70, and `max_dte` 45 inside 60. A record that stops
+    # exactly where the rules stop can never answer whether the rules stop in
+    # the right place. Measured on the 2026-09-03 book: 602 of 4,720 contracts.
+    #
+    # The delta floor is above zero on purpose. `nasdaq_chain._build` and
+    # `yahoo_chain.build_quote` both write delta 0.0 when the implied-vol solve
+    # fails, so a floor of zero would fill the record with rows whose delta
+    # nobody computed.
+    "option_book_min_abs_delta": 0.02,
+    "option_book_max_abs_delta": 0.70,
+    "option_book_max_dte": 60,
+    # Part files merged into one. Half an hour at the 60-second cadence, and 1
+    # means never merge. One file per cycle is 390 files a session and 97,500 a
+    # year, and the contract identifiers are byte-identical across every
+    # snapshot of a session, so merging pays twice. Modelled on the real book
+    # over 390 cycles: 18.53 MB unmerged, 6.34 MB at 30, 5.40 MB merged once at
+    # shutdown -- which is the smallest file and also the one that loses every
+    # part if the process is killed before it gets there.
+    "option_book_compact_every": 30,
     # --- sources (each independently switchable; PRD 4.2) ---
     "source_cboe_enabled": False,       # off by default: terms prohibit automated extraction
     "source_alpaca_enabled": True,

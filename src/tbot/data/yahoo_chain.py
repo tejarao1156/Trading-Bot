@@ -114,7 +114,11 @@ def build_quote(
         delta=delta,
         gamma=gamma,
         theta=theta,
-        vega=0.0,            # not needed downstream; left explicit rather than faked
+        # Vega is not computed here at all. The flag says so, because the
+        # per-contract record stores this column and a bare 0.0 on disk reads
+        # as a measurement a year later.
+        vega=0.0,
+        vega_known=False,
     )
 
 
@@ -253,4 +257,9 @@ class YahooChainClient:
             quotes=quotes,
             publisher_stamped=False,
             assumed_delay_s=ASSUMED_DELAY_S,
+            # Two tiers in one snapshot, and naming it is the only way a later
+            # study can tell the columns apart: `impliedVolatility` is Yahoo's,
+            # while delta, gamma and theta are computed here from it in
+            # `build_quote` and vega is not computed at all.
+            greeks_source="vendor_iv_solved_greeks",
         )

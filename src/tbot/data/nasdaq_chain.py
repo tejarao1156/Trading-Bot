@@ -246,7 +246,13 @@ def _build(root: str, expiry: dt.date, right: str, strike: float, bid: float | N
         volume_known=volume is not None,
         open_interest=oi if oi is not None else 0.0,
         open_interest_known=oi is not None,
-        iv=iv, delta=delta, gamma=gamma, theta=theta, vega=0.0,
+        iv=iv, delta=delta, gamma=gamma, theta=theta,
+        # Vega is not computed here, and 0.0 is a placeholder rather than a
+        # reading. It was harmless while nothing read the field; the
+        # per-contract record reads it, and a placeholder zero on disk is
+        # indistinguishable a year later from a vendor's zero. The flag is what
+        # keeps them apart, exactly as `volume_known` does above.
+        vega=0.0, vega_known=False,
     )
 
 
@@ -363,6 +369,11 @@ def parse_nasdaq(payload: dict, *, symbol: str, ingest_ts: dt.datetime,
         underlying_last_ts=underlying_ts if underlying_stamped else None,
         solved_rates=solved,
         solved_rate_source=solved_source,
+        # Nasdaq publishes neither implied volatility nor greeks: every one of
+        # those five numbers is solved here, from the quoted mid, at the rate in
+        # `solved_rates`. Labelled so a recorded row can never be mistaken for
+        # a vendor measurement.
+        greeks_source="solved",
     )
 
 

@@ -81,11 +81,13 @@ def _empty_replay_cache():
     items left in the cache by an earlier test, a feed mocked to 403 here
     "delivered" ten stories.
     """
-    from tbot.data.sources import _LAST_ITEMS
+    from tbot.data.sources import _LAST_ITEMS, _PENDING
 
     _LAST_ITEMS.clear()
+    _PENDING.clear()
     yield
     _LAST_ITEMS.clear()
+    _PENDING.clear()
 
 
 # ------------------------------------------------------------------ parsing

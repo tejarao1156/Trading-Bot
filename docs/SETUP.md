@@ -227,10 +227,23 @@ without Supabase. What you lose without it is the shared view and access from
 another machine.
 
 Two Supabase limits worth knowing: the free tier is 500 MB and pauses after
-seven days of inactivity. Raw option snapshots were intended for local Parquet
-because they would fill 500 MB in under two days — but note that `parquet_dir`
-is also on the dead list (`tests/test_config.py:175`) and **no parquet file has
-ever been written**. Snapshot archival is unbuilt, not merely unconfigured.
+seven days of inactivity. Raw option snapshots go to local Parquet because they
+would fill 500 MB in under two days.
+
+`parquet_dir` was on the dead list for the whole life of the project — derived
+inside `load_config` and read by nothing, with no parquet file ever written.
+It now has a writer: `src/tbot/storage/option_book.py`, called every cycle from
+`Application._record_history`, which records a bounded research band of the
+per-contract book (|delta| 0.02–0.70, dte ≤ 60 — 602 of 4,720 contracts on the
+captured 2026-09-03 book) partitioned by the **Eastern** trading date.
+
+Measured: 45,161 bytes for one snapshot written alone, at 6.9 ms; modelled over
+a 390-cycle session, 6.34 MB at the default merge setting, at a 5 ms median and
+5.4 ms p90 per cycle — on a stage that runs after the trading decision and
+outside the 15-second ingest deadline. `tbot --status` prints what is on disk, and
+`tbot.storage.option_book.load_option_book(parquet_dir, start, end)` loads a
+date range back into a DataFrame. Turn it off with
+`TBOT_OPTION_BOOK_ENABLED=false`.
 
 ---
 

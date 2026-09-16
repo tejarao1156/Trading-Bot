@@ -621,6 +621,40 @@ def test_a_variable_this_host_sets_is_not_overruled_by_a_shared_settings_row(
         a.close()
 
 
+# ------------------------------------------------------------ the news stage
+def test_the_news_stage_budget_never_reached_the_loop_that_has_to_keep_it(app):
+    """A component that is built, tested and never called is not a feature.
+
+    The concurrency and the stage cap are the operator's two levers over how
+    much of a 15-second ingest budget sixteen feeds may spend. A closure would
+    have hidden which numbers the trading loop was actually running on, and a
+    default that merely exists in DEFAULTS is exactly the defect this project
+    has paid for repeatedly -- `refresh_rates` merged with zero callers,
+    `venue_status` served with nothing writing it. So the poller is an object,
+    and this reads the numbers off the one the engine holds.
+    """
+    from tbot.data.sources import NewsPoller
+
+    poller = app.engine.fetch_news
+    assert isinstance(poller, NewsPoller), (
+        "the engine must hold the poller itself, not a closure over it")
+    assert poller.stage_deadline_s == float(app.config["news_stage_deadline_s"])
+    assert poller.max_workers == int(app.config["news_max_concurrency"])
+    assert poller.fetcher is app.fetcher, (
+        "one fetcher, so the per-host floors and the breaker are shared")
+
+
+@respx.mock
+def test_the_news_stage_stopped_returning_anything_once_it_ran_on_threads(app):
+    """The whole path, end to end, through the application's own poller."""
+    for spec in NEWS_SOURCES:
+        if spec.enabled:
+            respx.get(spec.url).mock(return_value=httpx.Response(200, content=RSS))
+
+    items = app.engine.fetch_news(dt.datetime(2026, 9, 3, 14, 0, tzinfo=dt.UTC))
+    assert items, "the concurrent stage must still deliver news to the engine"
+
+
 # ------------------------------------------------------ the rotating spot
 def test_the_spot_rotation_is_wired_into_the_application(app):
     """A component that is built, tested and never called is not a feature."""

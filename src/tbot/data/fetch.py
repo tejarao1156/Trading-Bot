@@ -13,12 +13,17 @@ What this enforces:
 * **One slow host cannot stall a cycle.** Every request has a timeout, and a host
   that keeps failing is opened by the breaker for a cooldown (EC-99).
 * **Nothing retries blindly.** Backoff is bounded and honours ``Retry-After``.
+* **More than one thread may be in here at once.** The news stage polls its feeds
+  concurrently, so every shared dict and the breaker are serialised by one lock
+  that is never held across a socket read or a sleep. ``httpx.Client`` is
+  documented safe for concurrent requests; the bookkeeping around it was not.
 """
 
 from __future__ import annotations
 
 import datetime as dt
 import random
+import threading
 import time
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
@@ -33,6 +38,13 @@ __all__ = ["DEFAULT_USER_AGENT", "SEC_USER_AGENT", "FetchResult", "Fetcher"]
 # on some sources, an explicit terms violation.
 # A sentinel status, outside the HTTP range, meaning "we did not ask".
 _NOT_DUE = -1
+
+# A second sentinel, also outside the HTTP range: we asked, and the stage this
+# request belongs to ran out of wall clock before the host answered. Distinct
+# from ``_NOT_DUE`` because the two are different facts about the source -- one
+# was never asked, the other was asked and has not replied yet -- and health
+# must not be told the same story about both.
+_OVER_CAP = -2
 
 # The longest a fetch may block to honour a crawl delay. Above this the request
 # is skipped instead: a ten-minute delay is a real instruction from the host,
@@ -80,6 +92,17 @@ class FetchResult:
         """
         return self.status == _NOT_DUE
 
+    @property
+    def over_cap(self) -> bool:
+        """The stage's wall clock ran out before this host answered.
+
+        Not a failure either, and deliberately not recorded as one: the request
+        is still in flight and will record its own outcome against health when
+        it lands. What this says is only that the cycle stopped waiting, which
+        is a fact about the budget and not about the feed.
+        """
+        return self.status == _OVER_CAP
+
 
 @dataclass
 class _CacheEntry:
@@ -97,7 +120,24 @@ class _CacheEntry:
 
 @dataclass
 class Fetcher:
-    """A polite HTTP client shared by every source."""
+    """A polite HTTP client shared by every source, and by more than one thread.
+
+    Everything mutable in here is guarded by ``_lock``:
+
+    ==================== ==========================================================
+    ``_cache``           ETag, Last-Modified and the last body, per URL
+    ``_last_call``       when each host was last asked, and when it may be next
+    ``_min_interval_s``  each host's floor between requests
+    ``breaker``          per-host failure counts and open-until times
+    ``registry``         each source's health record
+    ==================== ==========================================================
+
+    ``_client`` is deliberately *not* in that list: ``httpx.Client`` is
+    documented as safe to share between threads, and holding a lock across a
+    socket read would serialise the very thing the news stage polls in parallel.
+    So the lock is taken for the bookkeeping before a request and for the
+    bookkeeping after it, and never across the request itself or across a sleep.
+    """
 
     registry: SourceRegistry
     breaker: CircuitBreaker = field(default_factory=CircuitBreaker)
@@ -108,6 +148,8 @@ class Fetcher:
     _client: httpx.Client | None = None
     _min_interval_s: dict[str, float] = field(default_factory=dict)
     _last_call: dict[str, float] = field(default_factory=dict)
+    _lock: threading.RLock = field(default_factory=threading.RLock,
+                                   compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if self._client is None:
@@ -123,7 +165,22 @@ class Fetcher:
 
     def set_rate_limit(self, host: str, min_interval_s: float) -> None:
         """Per-host floor between requests, so one source cannot be hammered."""
-        self._min_interval_s[host] = min_interval_s
+        with self._lock:
+            self._min_interval_s[host] = min_interval_s
+
+    def record_content(self, source: str, now: dt.datetime,
+                       content_ts: dt.datetime | None) -> None:
+        """Record what a parsed body actually said, under the fetch's own lock.
+
+        A 200 is not health -- the content timestamp is -- so the caller reports
+        it once it has read the body. It goes through here rather than through
+        ``registry.sources[...].record_success`` directly because the parse may
+        be running on a news worker thread, and a ``SourceHealth`` is a plain
+        mutable record that nothing else serialises.
+        """
+        with self._lock:
+            if (health := self.registry.sources.get(source)) is not None:
+                health.record_success(now, content_ts=content_ts)
 
     # ------------------------------------------------------------------ core
     def get(
@@ -142,24 +199,37 @@ class Fetcher:
         """
         now = now or dt.datetime.now(dt.UTC)
         host = urlsplit(url).netloc
-        health = self.registry.sources.get(source)
 
-        if self.breaker.is_open(host, now):
-            if health:
-                health.record_failure(now, f"circuit open for {host}")
-            return FetchResult(url, 0, None, error=f"circuit open for {host}")
+        with self._lock:
+            health = self.registry.sources.get(source)
+            if self.breaker.is_open(host, now):
+                if health:
+                    health.record_failure(now, f"circuit open for {host}")
+                return FetchResult(url, 0, None, error=f"circuit open for {host}")
 
-        # A host whose crawl delay has not elapsed is skipped, not waited on.
-        if self._rate_limit_wait(host) > _MAX_BLOCKING_WAIT_S:
-            return FetchResult(url, _NOT_DUE, None)
-        self._respect_rate_limit(host)
+            # A host whose crawl delay has not elapsed is skipped, not waited on.
+            wait = self._claim_slot(host)
+            if wait is None:
+                return FetchResult(url, _NOT_DUE, None)
 
-        req_headers = dict(headers or {})
-        if conditional and (entry := self._cache.get(url)):
-            if entry.etag:
-                req_headers["If-None-Match"] = entry.etag
-            if entry.last_modified:
-                req_headers["If-Modified-Since"] = entry.last_modified
+            req_headers = dict(headers or {})
+            entry = self._cache.get(url)
+            if conditional and entry:
+                if entry.etag:
+                    req_headers["If-None-Match"] = entry.etag
+                if entry.last_modified:
+                    req_headers["If-Modified-Since"] = entry.last_modified
+            # Snapshotted here, inside the lock, so the 304 branch below replays
+            # the body this request was conditional *on* rather than whatever
+            # another thread has since written into the cache. Taken whether or
+            # not the request is conditional, because an unconditional request
+            # that is answered 304 anyway still means "unchanged, not empty" --
+            # and reading `entry` outside the walrus it used to be bound by was
+            # a NameError waiting for the first server to do that.
+            cached_body = entry.body if entry else None
+
+        if wait > 0:
+            time.sleep(wait)
 
         last_error = "unknown"
         for attempt in range(self.max_retries + 1):
@@ -174,7 +244,8 @@ class Fetcher:
                 break
 
             elapsed = time.monotonic() - started
-            self._last_call[host] = time.monotonic()
+            with self._lock:
+                self._last_call[host] = time.monotonic()
 
             if resp.status_code in (429, 503):
                 last_error = f"HTTP {resp.status_code}"
@@ -184,11 +255,12 @@ class Fetcher:
                 break
 
             if resp.status_code == 304:
-                self.breaker.record_success(host)
-                # A 304 means alive with nothing new; the caller keeps its prior
-                # content timestamp rather than being marked stale.
-                if health:
-                    health.record_success(now)
+                with self._lock:
+                    self.breaker.record_success(host)
+                    # A 304 means alive with nothing new; the caller keeps its
+                    # prior content timestamp rather than being marked stale.
+                    if health:
+                        health.record_success(now)
                 # Replay the body we already have. Without this the chain
                 # source Cboe -- which serves a long cache window -- answered
                 # once and then read as "no data" on every subsequent cycle,
@@ -198,53 +270,71 @@ class Fetcher:
                 # Replaying does not make stale data look fresh: the age comes
                 # from the timestamp inside the payload, so a replayed body is
                 # correctly reported as older each time it is served.
-                return FetchResult(url, 304, entry.body if entry else None,
+                return FetchResult(url, 304, cached_body,
                                    from_cache=True, elapsed_s=elapsed)
 
             if resp.status_code == 200:
-                self.breaker.record_success(host)
-                self._cache[url] = _CacheEntry(
-                    etag=resp.headers.get("ETag"),
-                    last_modified=resp.headers.get("Last-Modified"),
-                    body=resp.content,
-                )
+                with self._lock:
+                    self.breaker.record_success(host)
+                    self._cache[url] = _CacheEntry(
+                        etag=resp.headers.get("ETag"),
+                        last_modified=resp.headers.get("Last-Modified"),
+                        body=resp.content,
+                    )
                 return FetchResult(url, 200, resp.content, elapsed_s=elapsed)
 
             last_error = f"HTTP {resp.status_code}"
             break
 
-        self.breaker.record_failure(host, now)
-        if health:
-            health.record_failure(now, last_error)
+        with self._lock:
+            self.breaker.record_failure(host, now)
+            if health:
+                health.record_failure(now, last_error)
         return FetchResult(url, 0, None, error=last_error)
 
     # ----------------------------------------------------------------- utils
     def _rate_limit_wait(self, host: str) -> float:
-        """Seconds still owed to this host before it may be asked again."""
+        """Seconds still owed to this host before it may be asked again.
+
+        Caller holds ``self._lock``.
+        """
         floor = self._min_interval_s.get(host)
         last = self._last_call.get(host)
         if floor is None or last is None:
             return 0.0
         return max(0.0, floor - (time.monotonic() - last))
 
-    def _respect_rate_limit(self, host: str) -> None:
-        """Sleep only for a delay short enough not to matter.
+    def _claim_slot(self, host: str) -> float | None:
+        """Take this host's next request slot, or ``None`` when it is not due.
 
-        Blocking used to be unconditional, and it starved the whole system.
+        Returns how long the caller must wait before sending -- always at most
+        ``_MAX_BLOCKING_WAIT_S``, and usually zero. Caller holds ``self._lock``.
+
+        **Blocking used to be unconditional, and it starved the whole system.**
         CleanTechnica's robots.txt sets ``Crawl-delay: 600``, so honouring it by
         sleeping stopped the trading loop for ten minutes: measured on the live
         service, 8 of 22 cycles took 601-602 seconds against a 60-second budget,
         the dashboard reported the bot as not running, and the chain, the news
-        and every decision waited on one blog.
+        and every decision waited on one blog. A polite client that is not yet
+        due **skips the request**; anything above the threshold is skipped and
+        the caller replays what that source last returned, exactly as it already
+        does for a 304.
 
-        A polite client that is not yet due should **skip the request**, not
-        block. Anything above the threshold is skipped and the caller replays
-        what that source last returned, which is exactly what it already does
-        for a 304.
+        The *claim* is what makes the floor hold with more than one thread in
+        here. ``_last_call`` used to be written only once a response came back,
+        so two feeds sharing a host -- ``marketwatch`` and ``reuters_business``
+        both live on feeds.content.dowjones.io -- could both read "due", both
+        pass, and both fire inside the same interval. Writing the moment this
+        request *will* be sent, before the lock is released, means the second
+        thread sees the slot taken. It only ever makes the client politer: the
+        interval is then measured from the start of a request rather than the
+        end of one, and the post-response write below moves it later still.
         """
         wait = self._rate_limit_wait(host)
-        if 0 < wait <= _MAX_BLOCKING_WAIT_S:
-            time.sleep(wait)
+        if wait > _MAX_BLOCKING_WAIT_S:
+            return None
+        self._last_call[host] = time.monotonic() + wait
+        return wait
 
     def _sleep_backoff(self, attempt: int, retry_after: str | None = None) -> None:
         if retry_after:

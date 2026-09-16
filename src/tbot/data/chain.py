@@ -167,6 +167,40 @@ class OptionQuote:
     """
     open_interest_known: bool = True
 
+    vega_known: bool = True
+    """Whether ``vega`` is a number anybody computed.
+
+    ``nasdaq_chain._build`` and ``yahoo_chain.build_quote`` both write
+    ``vega=0.0`` with a comment saying it is "not needed downstream" -- which
+    was true while nothing read it, and stopped being true the moment the
+    per-contract book started being recorded for research. A zero that means
+    "nobody worked this out" is indistinguishable, on disk and a year later,
+    from a zero the vendor published, and the whole point of that record is
+    that a modelled number must never read as a recorded one.
+
+    The same shape as ``volume_known`` and ``open_interest_known``, and for the
+    same reason: a flag rather than ``float | None``, so no arithmetic consumer
+    of vega has to learn about ``None`` to express a distinction only the
+    recorder acts on. Cboe publishes a vega on every row, so the default is
+    True and a parser that computes none sets it False.
+    """
+
+    last_trade_at: dt.datetime | None = None
+    """When this contract last traded, per the source. ``None`` when unstated.
+
+    Timezone-aware or absent; a naive stamp is never stored. Cboe publishes one
+    on 4,216 of the captured book's 4,720 rows, in US Eastern with no suffix
+    (EC-33), and they run *weeks* old -- which is exactly why it is worth
+    keeping: a ``last`` price with no idea how old it is tells a study nothing,
+    and the same price stamped three weeks ago tells it that the contract does
+    not trade.
+
+    It is still not used to price anything. ``snapshot_ts`` dates the quotes and
+    this dates one trade, and conflating the two is the mistake ``parse_cboe``
+    already refuses to make; the change is that the stamp is now written down
+    rather than dropped.
+    """
+
     # ---- derived, and deliberately not stored twice ----
     @property
     def mid(self) -> float | None:
@@ -305,6 +339,37 @@ class ChainSnapshot:
     ``None`` when :attr:`solved_rates` is empty. Provenance travels with the
     result: a book solved on the documented constant is not the same claim as
     one solved on the published curve.
+    """
+
+    greeks_source: str | None = None
+    """Whose numbers ``iv``, ``delta``, ``gamma``, ``theta`` and ``vega`` are.
+
+    Free text rather than a two-valued flag, because the truth on this feed set
+    is not two-valued and rounding it to two would be the blending this project
+    forbids:
+
+    ``"vendor"``
+        Cboe. It publishes implied volatility and all four greeks and they are
+        stored exactly as sent.
+    ``"solved"``
+        Nasdaq. It publishes neither, so ``nasdaq_chain`` solves an implied
+        volatility from the quoted mid and derives delta, gamma and theta from
+        it, at the rate in :attr:`solved_rates`.
+    ``"vendor_iv_solved_greeks"``
+        Yahoo. The implied volatility is the vendor's; the greeks are computed
+        here from it. One snapshot, two tiers, and naming it is the only way a
+        later study can tell which column is which.
+    ``None``
+        A snapshot from somewhere that has not said. Evidence of neither, and
+        the conservative reading is that the greeks are unattributed.
+
+    :attr:`solved_rates` answers a narrower question -- what rate the solve used
+    -- and cannot stand in for this one: Yahoo leaves it empty while still
+    modelling three of the five numbers.
+
+    It is a label, not a safety device. Nothing in the trading path branches on
+    it; :mod:`tbot.storage.option_book` writes it beside every recorded row so
+    that a modelled delta can never be read back as a recorded one.
     """
 
     underlying_realtime: bool | None = None
@@ -590,10 +655,25 @@ def _underlying_price(data: dict[str, Any]) -> float | None:
     return f
 
 
-def _underlying_ts(data: dict[str, Any], tz: dt.tzinfo) -> dt.datetime | None:
-    """The moment of that print, zone made explicit, or ``None`` when unstated.
+_MIDNIGHT = dt.time(0, 0, 0)
+"""Hoisted because this is now a per-row comparison.
 
-    ``data.last_trade_time`` is US Eastern wall clock with no suffix, while the
+``_last_trade_ts`` used to run once per payload and now runs once per contract
+-- 4,720 times on the captured book -- so constructing the same time object
+inside the loop is 4,720 allocations to compare against a constant.
+"""
+
+
+def _last_trade_ts(d: dict[str, Any], tz: dt.tzinfo) -> dt.datetime | None:
+    """A ``last_trade_time``, zone made explicit, or ``None`` when unstated.
+
+    Called for two different objects that carry the field under the same name
+    and the same rules: ``data`` (the *underlying's* print) and each row of
+    ``data.options`` (that *contract's* print). One function rather than two
+    because every refusal below applies identically to both, and a second copy
+    is how the two drift until one of them relabels an offset again.
+
+    ``last_trade_time`` is US Eastern wall clock with no suffix, while the
     file-level ``timestamp`` beside it is UTC with no suffix (EC-33). The two
     are four hours apart in the same file and neither says so, which is why the
     zone is attached here rather than anywhere downstream.
@@ -614,14 +694,14 @@ def _underlying_ts(data: dict[str, Any], tz: dt.tzinfo) -> dt.datetime | None:
       stamp that already carries ``-04:00`` rewrites the instant by four hours.
       The file timestamp above learned this; the same trap is here.
     """
-    raw = data.get("last_trade_time")
+    raw = d.get("last_trade_time")
     if not isinstance(raw, str) or ":" not in raw:
         return None
     try:
         parsed = dt.datetime.fromisoformat(raw)
     except ValueError:
         return None
-    if parsed.time() == dt.time(0, 0, 0):
+    if parsed.time() == _MIDNIGHT:
         # A date that has been formatted as a moment is still a date. Checked
         # on the vendor's own wall clock, before any conversion, because that
         # is the clock the string was written in.
@@ -643,9 +723,21 @@ def parse_cboe(
     The file's ``timestamp`` field carries no zone suffix and is UTC, while
     ``last_trade_time`` in the same file is US Eastern (EC-33). Both are read --
     the former dates the file, the latter dates the *underlying's* print -- and
-    each is given its own zone explicitly. The 4,216 stamped *per-contract*
-    trade times are still ignored rather than guessed: they date individual
-    trades, not the quotes the bot prices from.
+    each is given its own zone explicitly.
+
+    The 4,216 stamped **per-contract** trade times are read too, onto
+    :attr:`OptionQuote.last_trade_at`, and they are still not used to price
+    anything: they date individual trades, not the quotes the bot prices from,
+    which is the distinction that keeps them out of ``snapshot_ts``. They are
+    kept because the record needs them. ``last`` without a stamp is a number
+    with no age, and on this book the stamps run *weeks* back -- so a study
+    reading a recorded ``last`` has no way to tell a price struck a minute ago
+    from one struck in August unless the stamp travels with it.
+
+    Measured cost of reading them, with that one call stubbed out to isolate
+    it: **3.7 ms** over all 4,720 rows, taking the parse from 20.9 ms to
+    24.6 ms. Against the 15-second ingest deadline this stage runs inside that
+    is **0.025%** of the budget, for the only per-contract clock in the payload.
 
     Contracts that expired before ``asof`` are dropped, because the vendor file
     keeps them until the next-day roll (EC-28).
@@ -682,7 +774,7 @@ def parse_cboe(
     # construction -- see CBOE_DELAY_S. Reading it twice with two different
     # notions of missing is how the two silently drift apart.
     underlying_last = _underlying_price(data)
-    underlying_last_ts = _underlying_ts(data, tz)
+    underlying_last_ts = _last_trade_ts(data, tz)
     # `close` remains the fallback for `spot` alone. It is a usable stand-in for
     # "where the stock is" when the vendor omits the live field, and it is not a
     # *print*, so it never reaches `underlying_last`. `_f` keeps the historical
@@ -725,6 +817,11 @@ def parse_cboe(
                 gamma=_f(row, "gamma"),
                 theta=_f(row, "theta"),
                 vega=_f(row, "vega"),
+                # The same parser the underlying's print goes through, so a
+                # contract stamp cannot pick up a different zone, a different
+                # midnight rule or a different notion of missing from the
+                # stamp twelve lines above it in the same file.
+                last_trade_at=_last_trade_ts(row, tz),
             )
         )
     return ChainSnapshot(
@@ -742,4 +839,7 @@ def parse_cboe(
         # makes `correction_available` False and gives the dashboard something
         # to say on a Cboe cycle other than nothing.
         underlying_realtime=False,
+        # Cboe publishes implied volatility and all four greeks; every one of
+        # them is stored exactly as sent and none is computed here.
+        greeks_source="vendor",
     )
