@@ -851,13 +851,28 @@ def test_a_resting_order_does_not_burn_the_day():
 
 def test_the_opening_drive_does_not_run_when_money_can_move(config, log):
     """The mistake, named: the lab strategy ran against whatever broker the desk
-    held, because the only thing asked was a flag the operator never turns off."""
-    config["dry_run"] = False
+    held, because the only thing asked was a flag the operator never turns off.
+
+    The NAME of this test was always right and its mechanism was not. It asked
+    `venue_is_remote`, which was a proxy for "real money" -- and measured
+    2026-09-16 the proxy was wrong both ways: a Webull SANDBOX is remote and is
+    paper, so the only strategy that trades was barred from learning, while real
+    money reached through an in-process adapter reads `remote=False` and would
+    have passed. It now asks the profile, which is decided from credentials and
+    cannot be renamed around. See `tests/test_drive_money_gate.py`.
+    """
+    prod = load_config({"TBOT_PROFILE": "prod"}) | {"dry_run": False}
     series = _series(DAY, open_px=400.0, last_px=402.40)      # +0.60%, fires
-    reading = read_drive(now=_et(DAY, 9, 46), series=series, config=config,
+    reading = read_drive(now=_et(DAY, 9, 46), series=series, config=prod,
                          drive_log=log, venue_is_remote=True)
     assert not reading.fires
-    assert "far side of a network" in reading.why
+    assert "lab strategy" in reading.why
+
+    # And the paper sandbox -- remote, but not the operator's money -- runs.
+    paper = load_config({}) | {"dry_run": False}
+    ok = read_drive(now=_et(DAY, 9, 46), series=series, config=paper,
+                    drive_log=log, venue_is_remote=True)
+    assert ok.fires, f"paper was barred: {ok.why}"
 
 
 def test_an_unknown_venue_refuses_the_drive_rather_than_assuming_it_is_local(
@@ -900,8 +915,13 @@ def _drive_intents_against(tmp_path, chain, *, remote, tag):
 
     state = DashboardState()
     state.intraday = _series(DAY, open_px=400.0, last_px=402.40)   # +0.60%, fires
-    state.venue_status = VenueStatus(venue="webull", connected=True,
-                                     checked_at=_et(DAY, 9, 46), remote=remote)
+    # `remote=None` means UNKNOWN, and unknown is the ABSENCE of a status --
+    # not a status carrying None. `app.py` reads `bool(venue.remote)`, which
+    # turns a None field into False and would quietly test the opposite case.
+    state.venue_status = (
+        None if remote is None
+        else VenueStatus(venue="webull", connected=True,
+                         checked_at=_et(DAY, 9, 46), remote=remote))
     config = load_config({})
     config["dry_run"] = False           # orders are being submitted
     result = CycleResult(at=_et(DAY, 9, 46), level=Level.L4_FULL,
@@ -931,11 +951,16 @@ def test_the_drive_path_reads_the_venue_off_the_state_and_not_a_constant(
     just as well against a constant `True`, which retires the strategy rather
     than gating it.
     """
+    # The venue reading is still wired and still consumed -- it is the backstop
+    # for "orders are leaving and nobody knows where". Asserted through the
+    # UNKNOWN case, which is the one the profile cannot answer: a constant
+    # `venue_is_remote=False` in `_opening_drive_intents` would make this pass
+    # the reading through as False and the refusal would not appear.
     intents, state, _ = _drive_intents_against(
-        tmp_path, drive_chain, remote=True, tag="remote")
+        tmp_path, drive_chain, remote=None, tag="unknown")
     assert not intents
     assert state.opening_drive is not None and not state.opening_drive.fires
-    assert "far side of a network" in state.opening_drive.why
+    assert "no reading of where" in state.opening_drive.why
 
     control, state, result = _drive_intents_against(
         tmp_path, drive_chain, remote=False, tag="local")
