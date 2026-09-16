@@ -99,8 +99,18 @@ def test_the_comment_no_longer_claims_a_safety_it_does_not_have():
     src = inspect.getsource(Portfolio.apply_fill)
     assert "can never manufacture room a risk rule would then spend" not in src, (
         "the refuted claim is still in the source")
-    assert "_move_cash" in src and "_move_position" in src, (
-        "the sign-ordered fill is not present")
+    # The sign-ordered pair it used to assert on is gone, superseded: ordering
+    # two mutations only leans the error the safe way, and the fill now
+    # publishes one immutable `Book` so there is no order left to get right.
+    # Asserted on the mechanism rather than on the absence of the old names,
+    # because "the old thing is gone" passes just as well when the new thing
+    # was never wired -- which is this repository's signature defect.
+    assert "_move_cash" not in src and "_move_position" not in src, (
+        "the sign-ordered fill is still here; the Book was meant to replace it")
+    assert "self._book = Book(" in src, "the fill does not publish a new book"
+    assert src.count("self._book =") == 1, (
+        "more than one rebind: a reader can land between them, which is the "
+        "whole defect the single publish exists to remove")
 
 
 def test_the_opening_drive_reading_has_a_reader():
