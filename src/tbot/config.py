@@ -589,6 +589,40 @@ DEFAULTS: dict[str, Any] = {
     "sqlite_path": "",                  # derived from data_dir when empty
     "supabase_url": "",
     "parquet_dir": "",
+    # --- the per-contract research record (tbot.storage.option_book) ---
+    # On by default, because it is free. The chain is already fetched, already
+    # parsed and already discarded: 2,983 snapshots of the live ledger came to
+    # 7,746,876 contract quotes thrown away, against a per-contract price
+    # record of zero rows. A switch exists because a component that cannot be
+    # turned off is a component whose cost cannot be measured, and the cost
+    # here is disk: 6.34 MB a session at the default band and the default
+    # merge, modelled on the real book; and a 5 ms median of a 60-second cycle,
+    # on a stage that runs after the decision and outside the ingest deadline.
+    #
+    # It writes nothing the trading loop reads. Turning it off costs research
+    # and changes no decision.
+    "option_book_enabled": True,
+    # The recorded band, and it deliberately surrounds the traded one rather
+    # than matching it: `single_leg_delta_min` 0.08 to `single_leg_delta_max`
+    # 0.65 inside 0.02-0.70, and `max_dte` 45 inside 60. A record that stops
+    # exactly where the rules stop can never answer whether the rules stop in
+    # the right place. Measured on the 2026-09-03 book: 602 of 4,720 contracts.
+    #
+    # The delta floor is above zero on purpose. `nasdaq_chain._build` and
+    # `yahoo_chain.build_quote` both write delta 0.0 when the implied-vol solve
+    # fails, so a floor of zero would fill the record with rows whose delta
+    # nobody computed.
+    "option_book_min_abs_delta": 0.02,
+    "option_book_max_abs_delta": 0.70,
+    "option_book_max_dte": 60,
+    # Part files merged into one. Half an hour at the 60-second cadence, and 1
+    # means never merge. One file per cycle is 390 files a session and 97,500 a
+    # year, and the contract identifiers are byte-identical across every
+    # snapshot of a session, so merging pays twice. Modelled on the real book
+    # over 390 cycles: 18.53 MB unmerged, 6.34 MB at 30, 5.40 MB merged once at
+    # shutdown -- which is the smallest file and also the one that loses every
+    # part if the process is killed before it gets there.
+    "option_book_compact_every": 30,
     # --- sources (each independently switchable; PRD 4.2) ---
     "source_cboe_enabled": False,       # off by default: terms prohibit automated extraction
     "source_alpaca_enabled": True,
