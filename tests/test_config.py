@@ -158,15 +158,27 @@ def test_the_defaults_describe_the_account_that_actually_exists():
     # second slot can actually produce a fill rather than only a rejection. A
     # third would ask $750 against $600 and is the rejection-only slot the key's
     # own rule forbids. `load_config({"TBOT_PROFILE": "prod"})` gives 1.
-    assert cfg["max_concurrent_positions"] == 2
+    assert cfg["max_concurrent_positions"] == 4   # 2026-09-16: four on paper (operator: multiple trades, max $1,000), one in prod
     assert cfg["max_cost_per_contract"] == 250.0
     assert cfg["daily_trading_budget"] == 900.0
     assert cfg["kill_switch_daily_loss_fraction"] == 0.50
-    # One position at the cap, well inside the 60% portfolio ceiling of $600.
-    # Concurrency is held at one deliberately: the ceiling would admit a second
-    # $250 position, and `max_concurrent_positions` is the control that says no.
-    committed = cfg["max_concurrent_positions"] * cfg["max_cost_per_contract"]
-    assert committed <= cfg["capital"] * cfg["max_total_exposure_fraction"]
+    # Four slots against a 95% portfolio ceiling of $950, at the operator's
+    # 2026-09-16 instruction: multiple trades, max $1,000. The ceiling is the
+    # binding control now, not the slot count -- three positions fit at the full
+    # $250 cap and the fourth is reachable at anything under $200, which the
+    # live book is full of.
+    #
+    # It is 0.95 and not 1.00 because fees are debited from cash on every fill:
+    # a book with the entire float in options cannot pay its own commission. The
+    # 5% held back is $50, exactly the daily friction budget.
+    cap = cfg["max_cost_per_contract"]
+    ceiling = cfg["capital"] * cfg["max_total_exposure_fraction"]
+    assert (cfg["max_concurrent_positions"] - 1) * cap <= ceiling, \
+        "a slot before the last cannot be funded at the cap"
+    assert cfg["max_concurrent_positions"] * cap > ceiling, \
+        "every slot fits at the cap, so the portfolio ceiling never binds"
+    assert cfg["capital"] - ceiling >= cfg["capital"] * cfg["daily_friction_budget_fraction"], \
+        "the cash buffer no longer covers a full day of friction"
     # The per-contract cap is the per-position limit exactly, so neither makes
     # the other unreachable.
     assert cfg["capital"] * cfg["max_position_fraction"] == cfg["max_cost_per_contract"]
