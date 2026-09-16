@@ -13,7 +13,8 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
-from dataclasses import dataclass, field
+from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
 
 from tbot.broker.base import Fill, PlacedOrder
 from tbot.compute.timeto import market_date
@@ -21,14 +22,24 @@ from tbot.compute.timeto import market_date
 log = logging.getLogger(__name__)
 
 __all__ = [
+    "Book",
     "Portfolio",
     "Position",
     "affordable_cap",
 ]
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class Position:
+    """One contract's holding. **Frozen, so a reader holding one is an instant.**
+
+    It used to be mutated in place, which meant copying the positions dict was
+    not enough to give the dashboard a consistent view: the objects inside the
+    copy went on changing under it, and a read could catch ``quantity`` already
+    updated while ``avg_cost`` still described the position before the fill. A
+    fill now replaces the object rather than editing it.
+    """
+
     occ_symbol: str
     quantity: int = 0
     avg_cost: float = 0.0          # per share, positive for a long
@@ -95,21 +106,39 @@ class Position:
         return (mark - self.avg_cost) * 100.0 * self.quantity
 
 
-@dataclass
-class Portfolio:
-    """Account state derived from fills.
+@dataclass(frozen=True, slots=True)
+class Book:
+    """The whole account as one immutable value.
 
-    ``starting_cash`` is the only input that is not an event. Everything else is
-    replayed, so two portfolios fed the same fills are identical.
+    Everything a reader combines is in here, and a fill publishes all of it with
+    a **single rebind**. Applying a fill used to walk the account through states
+    it was never actually in. Traced with ``sys.settrace`` over every state
+    ``apply_fill`` passed through, on a $2,000 account:
+
+        buying   a $500 contract was readable as $2,500 of equity, because the
+                 position became visible before the cash that paid for it left
+        selling  1 at $6.00 against a $6.00 mark, with true equity $2,100
+                 throughout, was readable at $2,700 for three consecutive
+                 statements -- ``qty`` is negative on a sell, so crediting cash
+                 first adds the proceeds while the position is still on the book
+
+    Ordering the two mutations by sign made the error always an *understatement*,
+    which is the safe direction, but it only narrowed the window. This closes it:
+    nothing a fill computes is reachable by a reader until the last statement of
+    :meth:`Portfolio.apply_fill` rebinds this object.
+
+    Copy-on-write, and cheap enough not to need a lock -- a fill replaces one
+    :class:`Position` and rebuilds the dicts from references rather than from
+    copies of what they hold. The reader wants a consistent snapshot, not a lock
+    the writer would have to wait on.
     """
 
-    starting_cash: float
-    positions: dict[str, Position] = field(default_factory=dict)
-    cash: float = 0.0
+    cash: float
+    positions: Mapping[str, Position] = field(default_factory=dict)
     realised_pnl: float = 0.0
     fees_paid: float = 0.0
-    friction_by_day: dict[dt.date, float] = field(default_factory=dict)
-    fees_by_day: dict[dt.date, float] = field(default_factory=dict)
+    friction_by_day: Mapping[dt.date, float] = field(default_factory=dict)
+    fees_by_day: Mapping[dt.date, float] = field(default_factory=dict)
     """Commission paid, per trading day.
 
     Separate from ``friction_by_day`` because the two are not interchangeable
@@ -126,7 +155,7 @@ class Portfolio:
     answer to "how much bid-ask did the day burn", which is a different
     question from "how much did the account lose".
     """
-    realised_by_day: dict[dt.date, float] = field(default_factory=dict)
+    realised_by_day: Mapping[dt.date, float] = field(default_factory=dict)
     """Realised profit and loss, per trading day.
 
     Needed by the kill switch, which asks how much has been lost *today* rather
@@ -136,22 +165,6 @@ class Portfolio:
 
     Both dicts are keyed by the **Eastern** date, which is the date every caller
     asks with. A day is a session, not a slice of UTC.
-    """
-    float_amount: float | None = None
-    """The only money that ever trades. ``None`` means ``starting_cash``.
-
-    The operator's model has three quantities and this book previously held one.
-
-        float         what may be put at risk, and it never grows
-        reserve       profit swept out of the float, ratcheting upwards
-        float_equity  ``equity - reserve``, what every risk rule sizes off
-
-    ``starting_cash`` and the float come from the same place -- ``capital`` in
-    configuration, by way of ``rebuild_portfolio`` -- so the default keeps every
-    existing construction correct without a second config key that could drift
-    away from the first. It is named separately because the two mean different
-    things: ``starting_cash`` is where the replay began, and the float is the
-    mandate. A book seeded from a broker balance would have them differ.
     """
     reserve: float = 0.0
     """Profit swept out of the float. Monotonic: it never decreases.
@@ -168,18 +181,253 @@ class Portfolio:
     ordered sequence is deterministic. Nothing has to persist it, and replay
     stays pure.
     """
+
+    # --------------------------------------------------------------- the reads
+    @property
+    def open_positions(self) -> list[Position]:
+        return [p for p in self.positions.values() if p.is_open]
+
+    def friction_spent(self, day: dt.date) -> float:
+        """Friction paid on one Eastern trading day."""
+        return self.friction_by_day.get(day, 0.0)
+
+    def realised_on(self, day: dt.date) -> float:
+        """Profit and loss closed out on one Eastern day. Negative is a loss.
+
+        Built from **fill prices**, which already crossed the spread. Anything
+        that subtracts bid-ask from this figure counts it twice.
+        """
+        return self.realised_by_day.get(day, 0.0)
+
+    def fees_on(self, day: dt.date) -> float:
+        """Commission paid on one Eastern trading day."""
+        return self.fees_by_day.get(day, 0.0)
+
+    def closed_at_a_loss_since(self, since: dt.datetime) -> list[str]:
+        """Contracts whose last round trip closed at a loss at or after ``since``.
+
+        The memory the entry path did not have. A stop closed a position and
+        withdrew nothing: no rule and no proposer input read what had just been
+        closed, ``max_concurrent_positions`` is 1 so the slot was free the
+        moment the exit filled, and the chain refreshes every 120s -- so sixty
+        seconds later ``rank_contracts`` ran on an unchanged chart, an
+        unchanged news cluster and an unchanged chain, produced the same
+        ranking, and the desk re-bought the same thesis slightly cheaper into
+        the move that had just stopped it out. Measured sequence on a $500
+        float: 10:05 buy $150, 10:40 stop -$75, 10:41 re-buy, 11:20 stop -$75,
+        11:21 re-buy, 12:05 stop -- -$225, 45% of the float, from one thesis
+        the market falsified three times in two hours, with the kill switch
+        engaging only on the cycle *after* the third loss.
+
+        **A loss rather than a reason.** The reason a position was closed lives
+        in the exit decision, which dies with the process; what the book keeps
+        is what the round trip did. A stop is the case that matters and a stop
+        always realises a loss, so "closed down" is the durable half of the
+        same question -- and it is durable precisely because the book is
+        replayed from the ledger, so it survives the restart that forgets the
+        reason. A profitable close is deliberately not counted: a target that
+        paid out is not a falsified thesis.
+
+        ``since`` must be timezone-aware; a naive one is an error here for the
+        same reason it is on a fill.
+        """
+        if since.tzinfo is None:
+            raise ValueError("timestamps must be timezone-aware")
+        out = []
+        for pos in list(self.positions.values()):
+            if pos.is_open or pos.closed_at is None:
+                continue
+            if pos.closed_at.tzinfo is None:
+                # A naive close stamp belongs to no session. Counted as recent
+                # rather than dropped, which refuses an entry rather than
+                # allowing one, and logged because the stamp upstream is the
+                # thing to repair.
+                log.error("position %s has a naive closed_at (%s); counted as "
+                          "recent", pos.occ_symbol, pos.closed_at)
+            elif pos.closed_at < since:
+                continue
+            if (pos.last_round_trip or 0.0) < 0.0:
+                out.append(pos.occ_symbol)
+        return sorted(out)
+
+
+    def day_loss_fraction(self, day: dt.date, *, equity: float) -> float:
+        """Today's realised loss as a share of equity. Zero when up.
+
+        **Costs count, but each one only once.** This subtracted
+        ``friction_spent(day)`` -- a whole round trip of bid-ask -- from a
+        figure built out of fill prices that had already crossed that spread,
+        so the same dollars were charged twice. Measured: a $500 book that buys
+        at 1.20 and sells at 1.00 on a 0.20 spread, with the stock unmoved,
+        reported an 8.3% day against a real 4.0%.
+
+        It was not a cosmetic error. Both this and
+        ``losing_streak.LossDay.lost`` used the arithmetic, so the kill switch
+        and the losing-streak halt each fired at roughly half the loss they
+        claimed -- while the drawdown halt, which reads realised float equity
+        directly and was therefore correct, did not. The three were documented
+        as an interlock and were measuring two different things. A session
+        ending 34% down could halt for the day with ``breached`` False and no
+        operator approval asked for.
+
+        Commission is still subtracted, because a fee is real money leaving the
+        account and is nowhere in the mid.
+        """
+        if equity <= 0:
+            return 0.0
+        lost = -(self.realised_on(day) - self.fees_on(day))
+        return max(0.0, lost / equity)
+
+    def equity(self, marks: Mapping[str, float] | None = None) -> float:
+        """Cash plus the marked value of open positions.
+
+        A position with no mark contributes at cost, and :meth:`unpriceable`
+        reports it so the capability ladder can freeze rather than guess.
+        """
+        marks = marks or {}
+        total = self.cash
+        for pos in self.open_positions:
+            mark = marks.get(pos.occ_symbol)
+            total += (mark if mark is not None else pos.avg_cost) * 100.0 * pos.quantity
+        return total
+
+    def unpriceable(self, marks: Mapping[str, float] | None = None) -> list[str]:
+        """Open positions with no current mark.
+
+        Drives the frozen capability level: a bot that cannot price what it holds
+        must not place orders.
+        """
+        marks = marks or {}
+        return [p.occ_symbol for p in self.open_positions if marks.get(p.occ_symbol) is None]
+
+    @property
+    def float_cash(self) -> float:
+        """Spendable cash with the reserve taken out of it. May go negative."""
+        return self.cash - self.reserve
+
+    def float_equity(self, marks: Mapping[str, float] | None = None) -> float:
+        """Equity minus the reserve: the money the risk rules may size against."""
+        return self.equity(marks) - self.reserve
+
+    def swept(self, float_amount: float) -> Book:
+        """This book with the reserve ratcheted. ``max(reserve, equity - float)``.
+
+        **Realised equity, not marked equity, and that is the load-bearing
+        choice.** :meth:`equity` with no marks prices every open position at
+        what was paid for it, so this figure moves only when money is actually
+        closed out or a fee is actually paid. It is identical to
+        ``starting_cash + realised_pnl - fees_paid``.
+
+        Sweeping a *marked* gain would be a ratchet on noise. A position $100 up
+        on the screen and back to flat an hour later would move $100 into a
+        reserve that cannot give it back, and the float would be $100 smaller
+        for ever, having earned nothing. Four ordinary round trips like that
+        reach a 50% drawdown halt with no money lost at all. The same reasoning
+        already keeps the daily kill switch on realised losses only: an
+        unrealised swing on an option is normal and reverses routinely.
+
+        The consequence in the other direction is stated rather than hidden: a
+        profit that is up on the screen is not swept, so it is still at risk,
+        which is what "not yet realised" means.
+
+        Returns ``self`` when the ratchet does not move, so the common case
+        allocates nothing.
+        """
+        reserve = max(self.reserve, self.equity() - float(float_amount))
+        return self if reserve == self.reserve else replace(self, reserve=reserve)
+
+
+@dataclass
+class Portfolio:
+    """Account state derived from fills.
+
+    ``starting_cash`` is the only input that is not an event. Everything else is
+    replayed, so two portfolios fed the same fills are identical.
+
+    A thin holder over one immutable :class:`Book`. Every number a reader wants
+    lives on the book, and a fill publishes a whole new one in a single rebind,
+    so no reader can observe a state the account was never in.
+    """
+
+    starting_cash: float
+    float_amount: float | None = None
+    """The only money that ever trades. ``None`` means ``starting_cash``.
+
+    The operator's model has three quantities and this book previously held one.
+
+        float         what may be put at risk, and it never grows
+        reserve       profit swept out of the float, ratcheting upwards
+        float_equity  ``equity - reserve``, what every risk rule sizes off
+
+    ``starting_cash`` and the float come from the same place -- ``capital`` in
+    configuration, by way of ``rebuild_portfolio`` -- so the default keeps every
+    existing construction correct without a second config key that could drift
+    away from the first. It is named separately because the two mean different
+    things: ``starting_cash`` is where the replay began, and the float is the
+    mandate. A book seeded from a broker balance would have them differ.
+
+    Lives on the holder rather than on the book because it is a **mandate, not
+    an observation**: it comes from configuration, never from a fill, and no
+    replay can change it.
+    """
+    _book: Book | None = None
     _seen_fills: set[str] = field(default_factory=set)
 
     def __post_init__(self) -> None:
-        if self.cash == 0.0:
-            self.cash = self.starting_cash
         if self.float_amount is None:
             self.float_amount = float(self.starting_cash)
+        if self._book is None:
+            self._book = Book(cash=self.starting_cash)
         # A book handed a reserve at construction still has to satisfy the
         # ratchet against what it actually holds, and the first fill would do
         # it anyway; doing it here means a portfolio that never trades still
         # reports the right split.
-        self._sweep()
+        self._book = self._book.swept(self.float_amount)
+
+    # ------------------------------------------------------------------ views
+    @property
+    def book(self) -> Book:
+        """The account at one instant.
+
+        A reader that needs more than one number takes this **once** and reads
+        it, rather than asking the portfolio several questions and getting
+        answers from either side of a fill. The per-attribute properties below
+        are for readers that want exactly one number; they are each a single
+        consistent read, but two of them in a row are two instants.
+        """
+        return self._book
+
+    @property
+    def cash(self) -> float:
+        return self._book.cash
+
+    @property
+    def positions(self) -> Mapping[str, Position]:
+        return self._book.positions
+
+    @property
+    def realised_pnl(self) -> float:
+        return self._book.realised_pnl
+
+    @property
+    def fees_paid(self) -> float:
+        return self._book.fees_paid
+
+    @property
+    def reserve(self) -> float:
+        return self._book.reserve
+
+    @property
+    def friction_by_day(self) -> Mapping[dt.date, float]:
+        return self._book.friction_by_day
+
+    @property
+    def fees_by_day(self) -> Mapping[dt.date, float]:
+        return self._book.fees_by_day
+
+    @property
+    def realised_by_day(self) -> Mapping[dt.date, float]:
+        return self._book.realised_by_day
 
     # ------------------------------------------------------------- ingestion
     def has_fill(self, fill_key: str) -> bool:
@@ -232,7 +480,8 @@ class Portfolio:
             return False
         self._seen_fills.add(key)
 
-        pos = self.positions.setdefault(fill.occ_symbol, Position(occ_symbol=fill.occ_symbol))
+        book = self._book
+        pos = book.positions.get(fill.occ_symbol) or Position(occ_symbol=fill.occ_symbol)
         qty, price = fill.quantity, fill.price
 
         if pos.quantity == 0 and qty < 0:
@@ -250,26 +499,37 @@ class Portfolio:
             self._seen_fills.discard(key)
             return False
 
+        # Every branch below computes **locals**. Nothing the account holds is
+        # touched until the single rebind at the end of the method, which is
+        # what stops a dashboard read landing inside here from seeing a state
+        # the account was never in.
+        avg_cost, venue = pos.avg_cost, pos.venue
+        opened_at, closed_at = pos.opened_at, pos.closed_at
+        realised, realised_at_open = pos.realised, pos._realised_at_open
+        last_round_trip = pos.last_round_trip
+        realised_pnl = book.realised_pnl
+        realised_by_day = book.realised_by_day
+
         if pos.quantity == 0:
             # Opening a new position, at whichever venue filled it. Reset rather
             # than kept: a contract closed at one venue and bought again at
             # another is a new position, and inheriting the old label would
             # outlive the position it described.
-            pos.avg_cost = price
-            pos.opened_at = fill.filled_at
-            pos.closed_at = None
-            pos.venue = fill.venue
+            avg_cost = price
+            opened_at = fill.filled_at
+            closed_at = None
+            venue = fill.venue
             # Where this round trip starts counting from. See
             # `Position.last_round_trip`: `realised` is cumulative over every
             # round trip this contract has had, and the question the entry path
             # asks is about the last one.
-            pos._realised_at_open = pos.realised
+            realised_at_open = realised
         elif (pos.quantity > 0) == (qty > 0):
             # Adding to the same side: weighted-average the cost.
-            pos.avg_cost = (
-                (pos.avg_cost * pos.quantity + price * qty) / (pos.quantity + qty)
+            avg_cost = (
+                (avg_cost * pos.quantity + price * qty) / (pos.quantity + qty)
             )
-            if pos.venue is not None and fill.venue != pos.venue:
+            if venue is not None and fill.venue != venue:
                 # Two venues inside one position. It should not happen -- the
                 # bot runs against one venue at a time -- but a price can be
                 # averaged and a provenance cannot, and a silent choice between
@@ -278,16 +538,16 @@ class Portfolio:
                 # to repair is upstream of the book.
                 log.error("position %s now holds fills from two venues, %s and "
                           "%s; the label names both rather than choosing",
-                          fill.occ_symbol, pos.venue, fill.venue)
-                if fill.venue not in pos.venue.split("+"):
-                    pos.venue = f"{pos.venue}+{fill.venue}"
+                          fill.occ_symbol, venue, fill.venue)
+                if fill.venue not in venue.split("+"):
+                    venue = f"{venue}+{fill.venue}"
         else:
             # Reducing or closing: realise the part that closes.
             closing = min(abs(qty), abs(pos.quantity))
             direction = 1 if pos.quantity > 0 else -1
-            gain = (price - pos.avg_cost) * 100.0 * closing * direction
-            pos.realised += gain
-            self.realised_pnl += gain
+            gain = (price - avg_cost) * 100.0 * closing * direction
+            realised += gain
+            realised_pnl += gain
             # Eastern, like `friction_by_day` below and like the date
             # `Engine._kill_switch` asks with. This read `filled_at.date()` --
             # the UTC date on a UTC-stamped fill -- so every fill after 20:00
@@ -295,7 +555,8 @@ class Portfolio:
             # missing its whole evening: the losses that should have halted
             # trading were filed under a date nobody asks about.
             day = market_date(fill.filled_at)
-            self.realised_by_day[day] = self.realised_by_day.get(day, 0.0) + gain
+            realised_by_day = {**realised_by_day,
+                               day: realised_by_day.get(day, 0.0) + gain}
             if abs(qty) > abs(pos.quantity):
                 # The fill closed the position and kept going, so what remains
                 # is a *new* position on the other side, opened at this fill's
@@ -304,24 +565,18 @@ class Portfolio:
                 # $3.00 sold 5 at $1.00 became short 3 still marked at $3.00,
                 # and every later close computed its gain from a number that
                 # described a position no longer held.
-                pos.avg_cost = price
-                pos.opened_at = fill.filled_at
-                pos._realised_at_open = pos.realised
+                avg_cost = price
+                opened_at = fill.filled_at
+                realised_at_open = realised
 
-        # Whichever leg *reduces* equity goes first. The dashboard reads this
-        # book from another thread while the trading loop writes it, and the
-        # order decides what a read landing in the middle sees.
+        # The cash and the position used to move in two separate statements,
+        # and the order of the two decided what a read landing between them saw.
         #
-        # Buying, the cash must leave before the contract arrives.
-        # Position-first made the contract visible while the money that bought
-        # it was still counted as cash, so `equity()` briefly returned cash plus
-        # a position paid for out of that same cash -- on a $2,000 account with
-        # a $500 contract, $2,500 of equity that never existed.
-        #
-        # Selling, the contract must leave before the money arrives -- and the
-        # previous version of this comment claimed cash-first "can never
-        # manufacture room a risk rule would then spend", which is false on
-        # exactly this leg. `qty` is negative on a sell, so
+        # Buying, position-first made the contract visible while the money that
+        # bought it was still counted as cash, so `equity()` briefly returned
+        # cash plus a position paid for out of that same cash -- on a $2,000
+        # account with a $500 contract, $2,500 of equity that never existed.
+        # Selling, cash-first is the mirror: `qty` is negative on a sell, so
         # `cash -= price * 100 * qty` *credits* the account while the position
         # is still on the book at its mark. Traced with `sys.settrace` on a
         # $2,000 account -- buy 1 at $5.00, then sell 1 at $6.00 against a $6.00
@@ -329,39 +584,27 @@ class Portfolio:
         # were readable at **$2,700**. A $600 overstatement, in the direction
         # that loosens every gate sized against equity.
         #
-        # Ordering by sign understates in both directions, which is the safe
-        # error. It narrows the window rather than closing it: the copy-on-write
-        # Book the audit branch proposes closes it, and that is a large refactor
-        # of the most safety-critical file in the system -- not something to
-        # land while the bot is holding live positions mid-session.
-        def _move_cash() -> None:
-            self.cash -= price * 100.0 * qty
-            self.cash -= fill.fees
-            self.fees_paid += fill.fees
-            if fill.fees:
-                fee_day = market_date(fill.filled_at)
-                self.fees_by_day[fee_day] = (
-                    self.fees_by_day.get(fee_day, 0.0) + fill.fees)
+        # Ordering the pair by sign made the error always an understatement,
+        # which is the safe direction, but a window that only leans the right
+        # way is still a window. There is now no order to get right: the cash
+        # and the contract become visible in the same statement or not at all.
+        quantity = pos.quantity + qty
+        if quantity == 0:
+            closed_at = fill.filled_at
+            avg_cost = 0.0
+            # The round trip that has just finished, as its own number. A
+            # partial close followed by a final one is one round trip, so this
+            # is the difference against where it started rather than the gain
+            # on the last fill.
+            last_round_trip = realised - realised_at_open
 
-        def _move_position() -> None:
-            pos.quantity += qty
-            if pos.quantity == 0:
-                pos.closed_at = fill.filled_at
-                pos.avg_cost = 0.0
-                # The round trip that has just finished, as its own number. A
-                # partial close followed by a final one is one round trip, so
-                # this is the difference against where it started rather than
-                # the gain on the last fill.
-                pos.last_round_trip = pos.realised - pos._realised_at_open
-            pos.fees_paid += fill.fees
+        fees_by_day = book.fees_by_day
+        if fill.fees:
+            fee_day = market_date(fill.filled_at)
+            fees_by_day = {**fees_by_day,
+                           fee_day: fees_by_day.get(fee_day, 0.0) + fill.fees}
 
-        if qty > 0:
-            _move_cash()
-            _move_position()
-        else:
-            _move_position()
-            _move_cash()
-
+        friction_by_day = book.friction_by_day
         if fill.spread_at_fill:
             # An estimated spread counts, and it is stated rather than hidden.
             # `Fill.spread_estimated` marks a figure taken from a later quote
@@ -372,41 +615,35 @@ class Portfolio:
             # on the fill and into the ledger; what must never happen is the
             # estimate being read back as a measurement.
             day = market_date(fill.filled_at)
-            self.friction_by_day[day] = (
-                self.friction_by_day.get(day, 0.0)
-                + abs(fill.spread_at_fill) * 100.0 * abs(qty) / 2.0
-            )
-        # Last, after the book is whole. Sweeping mid-fill would ratchet off a
+            friction_by_day = {
+                **friction_by_day,
+                day: (friction_by_day.get(day, 0.0)
+                      + abs(fill.spread_at_fill) * 100.0 * abs(qty) / 2.0),
+            }
+
+        position = Position(
+            occ_symbol=fill.occ_symbol, quantity=quantity, avg_cost=avg_cost,
+            realised=realised, fees_paid=pos.fees_paid + fill.fees,
+            opened_at=opened_at, closed_at=closed_at, venue=venue,
+            last_round_trip=last_round_trip, _realised_at_open=realised_at_open,
+        )
+        # The whole fill, published at once. `swept` is applied to the finished
+        # book before it is published, not to the account after -- sweeping a
         # state that existed for three statements and never described the
-        # account.
-        self._sweep()
+        # account is exactly the bug this method no longer has.
+        self._book = Book(
+            cash=book.cash - price * 100.0 * qty - fill.fees,
+            positions={**book.positions, fill.occ_symbol: position},
+            realised_pnl=realised_pnl,
+            fees_paid=book.fees_paid + fill.fees,
+            friction_by_day=friction_by_day,
+            fees_by_day=fees_by_day,
+            realised_by_day=realised_by_day,
+            reserve=book.reserve,
+        ).swept(self.float_amount)
         return True
 
     # ------------------------------------------------------- the float split
-    def _sweep(self) -> None:
-        """``reserve = max(reserve, equity - float)``. Monotonic, never refunds.
-
-        **Realised equity, not marked equity, and that is the load-bearing
-        choice.** :meth:`equity` with no marks prices every open position at
-        what was paid for it, so this figure moves only when money is actually
-        closed out or a fee is actually paid. It is identical to
-        ``starting_cash + realised_pnl - fees_paid``.
-
-        Sweeping a *marked* gain would be a ratchet on noise. A position $100 up
-        on the screen and back to flat an hour later would move $100 into a
-        reserve that cannot give it back, and the float would be $100 smaller
-        for ever, having earned nothing. Four ordinary round trips like that
-        reach a 50% drawdown halt with no money lost at all. The same reasoning
-        already keeps the daily kill switch on realised losses only: an
-        unrealised swing on an option is normal and reverses routinely.
-
-        The consequence in the other direction is stated rather than hidden: a
-        profit that is up on the screen is not swept, so it is still at risk,
-        which is what "not yet realised" means.
-        """
-        floor = self.starting_cash if self.float_amount is None else self.float_amount
-        self.reserve = max(self.reserve, self.equity() - float(floor))
-
     @property
     def float_cash(self) -> float:
         """Spendable cash with the reserve taken out of it.
@@ -421,9 +658,9 @@ class Portfolio:
         profit. Reported with its sign; the clamp belongs at the one caller that
         needs it (buying power, where no power is not negative power).
         """
-        return self.cash - self.reserve
+        return self._book.float_cash
 
-    def float_equity(self, marks: dict[str, float] | None = None) -> float:
+    def float_equity(self, marks: Mapping[str, float] | None = None) -> float:
         """Equity minus the reserve: the money the risk rules may size against.
 
         This is what ``AccountState.equity`` carries. Every rule that sizes a
@@ -439,7 +676,7 @@ class Portfolio:
         An unrealised loss tightens every gate immediately, which is the
         conservative direction and is the one that matters.
         """
-        return self.equity(marks) - self.reserve
+        return self._book.float_equity(marks)
 
     def apply_order(self, order: PlacedOrder) -> int:
         applied = 0
@@ -454,129 +691,37 @@ class Portfolio:
         return applied
 
     # ------------------------------------------------------------------ views
+    #
+    # One line each, and every one of them a single read of the published book.
+    # The bodies live on :class:`Book`, which is the object that actually holds
+    # a consistent account; these exist so the hundred or so existing callers
+    # that ask the portfolio a question keep working unchanged. A caller that
+    # needs *two* of these numbers to agree with each other must take
+    # :attr:`book` once instead -- two calls here are two instants.
     @property
     def open_positions(self) -> list[Position]:
-        # `list(...)` first, deliberately. The dashboard serves from a separate
-        # thread while the trading loop calls `apply_fill`, which does a
-        # `setdefault` on this dict -- so iterating it live raises
-        # "dictionary changed size during iteration" and 500s the positions
-        # panel at the exact moment a fill lands, which is when someone is most
-        # likely to be looking at it. Copying the values under one bytecode
-        # operation is enough: the reader wants a consistent snapshot, not a
-        # lock the writer would have to wait on.
-        return [p for p in list(self.positions.values()) if p.is_open]
+        return self._book.open_positions
 
     def closed_at_a_loss_since(self, since: dt.datetime) -> list[str]:
-        """Contracts whose last round trip closed at a loss at or after ``since``.
-
-        The memory the entry path did not have. A stop closed a position and
-        withdrew nothing: no rule and no proposer input read what had just been
-        closed, ``max_concurrent_positions`` is 1 so the slot was free the
-        moment the exit filled, and the chain refreshes every 120s -- so sixty
-        seconds later ``rank_contracts`` ran on an unchanged chart, an
-        unchanged news cluster and an unchanged chain, produced the same
-        ranking, and the desk re-bought the same thesis slightly cheaper into
-        the move that had just stopped it out. Measured sequence on a $500
-        float: 10:05 buy $150, 10:40 stop -$75, 10:41 re-buy, 11:20 stop -$75,
-        11:21 re-buy, 12:05 stop -- -$225, 45% of the float, from one thesis
-        the market falsified three times in two hours, with the kill switch
-        engaging only on the cycle *after* the third loss.
-
-        **A loss rather than a reason.** The reason a position was closed lives
-        in the exit decision, which dies with the process; what the book keeps
-        is what the round trip did. A stop is the case that matters and a stop
-        always realises a loss, so "closed down" is the durable half of the
-        same question -- and it is durable precisely because the book is
-        replayed from the ledger, so it survives the restart that forgets the
-        reason. A profitable close is deliberately not counted: a target that
-        paid out is not a falsified thesis.
-
-        ``since`` must be timezone-aware; a naive one is an error here for the
-        same reason it is on a fill.
-        """
-        if since.tzinfo is None:
-            raise ValueError("timestamps must be timezone-aware")
-        out = []
-        for pos in list(self.positions.values()):
-            if pos.is_open or pos.closed_at is None:
-                continue
-            if pos.closed_at.tzinfo is None:
-                # A naive close stamp belongs to no session. Counted as recent
-                # rather than dropped, which refuses an entry rather than
-                # allowing one, and logged because the stamp upstream is the
-                # thing to repair.
-                log.error("position %s has a naive closed_at (%s); counted as "
-                          "recent", pos.occ_symbol, pos.closed_at)
-            elif pos.closed_at < since:
-                continue
-            if (pos.last_round_trip or 0.0) < 0.0:
-                out.append(pos.occ_symbol)
-        return sorted(out)
+        return self._book.closed_at_a_loss_since(since)
 
     def friction_spent(self, day: dt.date) -> float:
-        """Friction paid on one Eastern trading day."""
-        return self.friction_by_day.get(day, 0.0)
+        return self._book.friction_spent(day)
 
     def realised_on(self, day: dt.date) -> float:
-        """Profit and loss closed out on one Eastern day. Negative is a loss.
-
-        Built from **fill prices**, which already crossed the spread. Anything
-        that subtracts bid-ask from this figure counts it twice.
-        """
-        return self.realised_by_day.get(day, 0.0)
+        return self._book.realised_on(day)
 
     def fees_on(self, day: dt.date) -> float:
-        """Commission paid on one Eastern trading day."""
-        return self.fees_by_day.get(day, 0.0)
+        return self._book.fees_on(day)
 
     def day_loss_fraction(self, day: dt.date, *, equity: float) -> float:
-        """Today's realised loss as a share of equity. Zero when up.
+        return self._book.day_loss_fraction(day, equity=equity)
 
-        **Costs count, but each one only once.** This subtracted
-        ``friction_spent(day)`` -- a whole round trip of bid-ask -- from a
-        figure built out of fill prices that had already crossed that spread,
-        so the same dollars were charged twice. Measured: a $500 book that buys
-        at 1.20 and sells at 1.00 on a 0.20 spread, with the stock unmoved,
-        reported an 8.3% day against a real 4.0%.
+    def equity(self, marks: Mapping[str, float] | None = None) -> float:
+        return self._book.equity(marks)
 
-        It was not a cosmetic error. Both this and
-        ``losing_streak.LossDay.lost`` used the arithmetic, so the kill switch
-        and the losing-streak halt each fired at roughly half the loss they
-        claimed -- while the drawdown halt, which reads realised float equity
-        directly and was therefore correct, did not. The three were documented
-        as an interlock and were measuring two different things. A session
-        ending 34% down could halt for the day with ``breached`` False and no
-        operator approval asked for.
-
-        Commission is still subtracted, because a fee is real money leaving the
-        account and is nowhere in the mid.
-        """
-        if equity <= 0:
-            return 0.0
-        lost = -(self.realised_on(day) - self.fees_on(day))
-        return max(0.0, lost / equity)
-
-    def equity(self, marks: dict[str, float] | None = None) -> float:
-        """Cash plus the marked value of open positions.
-
-        A position with no mark contributes at cost, and :meth:`unpriceable`
-        reports it so the capability ladder can freeze rather than guess.
-        """
-        marks = marks or {}
-        total = self.cash
-        for pos in self.open_positions:
-            mark = marks.get(pos.occ_symbol)
-            total += (mark if mark is not None else pos.avg_cost) * 100.0 * pos.quantity
-        return total
-
-    def unpriceable(self, marks: dict[str, float] | None = None) -> list[str]:
-        """Open positions with no current mark.
-
-        Drives the frozen capability level: a bot that cannot price what it holds
-        must not place orders.
-        """
-        marks = marks or {}
-        return [p.occ_symbol for p in self.open_positions if marks.get(p.occ_symbol) is None]
+    def unpriceable(self, marks: Mapping[str, float] | None = None) -> list[str]:
+        return self._book.unpriceable(marks)
 
     @classmethod
     def replay(cls, starting_cash: float, orders: list[PlacedOrder]) -> Portfolio:

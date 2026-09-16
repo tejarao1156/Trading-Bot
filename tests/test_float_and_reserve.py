@@ -8,6 +8,7 @@ operator authorised, and nothing anywhere says so.
 
 Each test is named after the mistake it prevents.
 """
+import dataclasses
 import datetime as dt
 import json
 
@@ -993,8 +994,10 @@ def test_the_proposer_ranked_contracts_r2_would_then_reject():
     pf = Portfolio(starting_cash=500.0, float_amount=500.0)
     assert affordable_cap(cfg, pf) == 250.0, "a whole float buys the full cap"
 
-    # Now lose $65.08, exactly what the live book had lost.
-    pf.cash = 434.92
+    # Now lose $65.08, exactly what the live book had lost. The book is
+    # immutable, so the state is built by replacing it rather than by
+    # poking a field -- which is the property that closed the torn read.
+    pf._book = dataclasses.replace(pf._book, cash=434.92)
     drawn = affordable_cap(cfg, pf)
     assert drawn == pytest.approx(217.46), \
         "a drawn-down float must rank against what it has"
@@ -1011,8 +1014,9 @@ def test_a_swept_profit_does_not_raise_the_proposers_cap():
                max_cost_per_contract=250.0)
 
     pf = Portfolio(starting_cash=500.0, float_amount=500.0)
-    pf.cash = 900.0          # a big win, not yet swept
-    pf._sweep()
+    # A big win, not yet swept. `swept` returns the ratcheted book rather
+    # than mutating in place, so the sweep is part of publishing it.
+    pf._book = dataclasses.replace(pf._book, cash=900.0).swept(pf.float_amount)
 
     assert pf.reserve == pytest.approx(400.0)
     assert affordable_cap(cfg, pf) == 250.0, \

@@ -101,10 +101,10 @@ A component that is built, tested and never called is not a feature.
 | Component | State |
 |---|---|
 | ~~`refresh_rates`~~ | **fixed** — called once a cycle in `run_once`. The module had been warning about this on every cycle of every session, into a log nobody read |
-| `CycleView.publish_cycle()` | reader landed (12 refs in `api.py`), writer side still four raw rebinds at `app.py:281-284`, so every request takes the `_capture_view` fallback |
-| `Portfolio.replay()` | pure, tested, **no caller**; startup uses `rebuild_portfolio` instead |
-| Staleness gate | written, `.claude/worktrees/wf_791da024-306-1`, ships switched off. Partly superseded by F7's move ceiling |
-| Degraded mode | written, `.claude/worktrees/wf_791da024-306-4`, four reviewer items open |
+| ~~`CycleView.publish_cycle()`~~ | **fixed** — the four raw rebinds at `app.py:281-284` are gone; the writer publishes one frozen view and every handler reads `state.view` once |
+| `Portfolio.replay()` | **superseded, not missing.** A four-line wrapper over `apply_order`, which *is* wired (`engine.py:1117`, `:1769`, `lab.py:2251`, `:2654`). The defect this row was opened for — "every restart silently reset the book to its starting cash" — is closed by `rebuild_portfolio`, which replays the **fill** table rather than an in-memory order list. `trades.py`'s own header records it. Kept for the idempotence property tests; deliberately has no live caller |
+| ~~Staleness gate~~ | **shipped and on** — it is R9 `r9_quote_freshness` (`rules.py:350`, registered at `:744`), gating `max_chain_staleness_s` and `max_underlying_staleness_s`. The row described a worktree that was merged |
+| ~~Degraded mode~~ | **shipped** — the capability ladder is the degraded mode CLAUDE.md §6 requires: `L2_DEFENSIVE` (manage and exit only) and `L1_FROZEN` (cannot price what it holds), computed each cycle from live health and read at `engine.py:1010`, `:1028`, `:3072`, `:3189` |
 
 ---
 
@@ -734,14 +734,55 @@ other two:
   edit rather than a merge. Measured at a **35.17% torn-read rate** against the
   four-rebind writer; 0.01% after. See the commit and its call-path test.
 * **The copy-on-write `Book`** (torn equity between a position and the cash that
-  paid for it) is **still open and deliberately deferred**. `portfolio.py`
-  already names it and says why: base has a partial mitigation that orders the
-  two legs so the error always understates, and the full fix "is a large
-  refactor of the most safety-critical file in the system -- not something to
-  land while the bot is holding live positions mid-session." The branch's
-  version is built on the 226-line `portfolio.py` of 2026-09-08; base's is 638
-  lines and has six correctness fixes the branch does not. **Treat it as a
-  planned refactor against today's file, never as a merge.**
+  paid for it) -- **done 2026-09-15 20:0x ET, as the planned refactor this row
+  called for and not as a merge.** The precondition the deferral stated was met
+  exactly: 19:35 ET, market closed, book flat (0 open, cash == equity ==
+  $895.84). The branch's design was ported onto today's 638-line `portfolio.py`
+  rather than its own 226-line ancestor, so none of base's six newer fixes were
+  reverted -- Eastern-date booking, the venue label and its `a+b` disagreement
+  case, `fees_by_day`, `last_round_trip`, the float/reserve ratchet and the
+  idempotency-key change are all still there and still tested.
+
+---
+
+## 12. The previous-days re-audit, 2026-09-15 evening
+
+Asked for directly: *"check from the previous days as well. If there's something
+missing, to be merged, just merge those. Or if there are any features that need
+to be fixed, fix those and merge those."* Answered mechanically rather than from
+memory, because §11's triage was done by reading and reading can miss things.
+
+**Three instruments, not one.**
+
+1. `scripts/validate_requirements.py` -- the repo's own AST call-graph tool,
+   which reports every symbol unreachable from `tbot.app:main` / `:build`.
+   **79 pass, 0 fail.** (16 of the 79 rest on a string match or a file
+   existing, which proves presence and not wiring; that caveat is the tool's
+   own and is printed on every run.)
+2. `git cherry base_tsla <branch>` over **every** branch in the repo, not the
+   nine that were known about. Patch-id equivalence, so it is indifferent to
+   commit hashes, rebases and cherry-picks.
+3. The §3 register, re-checked entry by entry against base rather than trusted.
+
+**What the sweep found.** Ten branches are not ancestors of `base_tsla`. Seven
+of the nine from 09-08 are *provably* already in base -- `git cherry` marks an
+equivalent patch present. Three needed a hand read:
+
+| branch | `git cherry` | verdict on inspection |
+|---|---|---|
+| `feat/opening-drive` | not in base | superseded. Base's `opening_drive.py` is **725 lines to the branch's 525**, with 1,202 lines of tests to its 700, and the same 7 config keys. The feature was rebuilt larger, so the patch-id differs |
+| `fix/consistency-and-durability` | not in base | **five of six now in base; the sixth is the `Book`, done today.** See §11 |
+| `worktree-wf_4537351e-809-2` | not in base (4) | traced commit by commit; every one's substance is on base |
+
+**And the register was stale, in the direction that matters.** Three of §3's
+four open rows were describing work that had since landed -- the staleness gate
+is R9, degraded mode is the capability ladder, `publish_cycle` was wired this
+afternoon. A backlog that over-reports open items is not harmless: it is where
+real ones hide. The rows are corrected above, with file:line for each.
+
+**Nothing is left unmerged that should be merged.** The ten branches stay in
+place, unmerged, for the reason §11 gives: merging any of them would revert
+newer work.
 
 ---
 

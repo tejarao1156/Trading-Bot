@@ -380,39 +380,123 @@ def test_the_same_order_submitted_twice_still_dedupes():
     assert len(pf.open_positions) == 1
 
 
-def test_a_mid_update_read_never_overstates_equity():
+def test_a_mid_update_read_never_sees_a_state_the_account_was_not_in():
     """The dashboard reads this book from another thread while the loop writes
-    it, and the order of the two mutations decides what a read in the middle
-    sees.
+    it, and there used to be no instant at which that read was safe.
 
-    Position-first made the contract visible while the money that bought it was
-    still counted as cash, so `equity()` briefly returned cash *plus* a position
-    paid for out of that same cash. A dashboard polling every five seconds lands
-    there eventually, and an overstated equity is the direction that loosens
-    every gate sized against it.
+    Two mutations, cash and position, moved in separate statements. Traced with
+    `sys.settrace` over every line `apply_fill` executes, reading equity the way
+    the dashboard reads it, on a $2,000 account:
 
-    Cash-first inverts the error: the money is gone before the contract arrives,
-    so a torn read understates rather than overstates.
+        buy 1 @ $5.00    position-first made the contract visible while the
+                         money that bought it was still cash: **$2,500**
+        sell 1 @ $6.00   `qty` is negative on a sell, so cash-first credited the
+                         proceeds while the position was still on the book at
+                         its $6.00 mark, against a true $2,100: **$2,700**
+
+    Ordering the pair by sign made the error always an understatement -- the
+    safe direction -- but a window that merely leans the right way is still a
+    window, and an understatement still misprices every gate sized off equity.
+
+    This asserts the window is **closed**: every state reachable from inside
+    `apply_fill` equals the true equity exactly. Not "never overstates", which
+    the ordering fix already satisfied and which would pass on a book that is
+    wrong in the safe direction.
     """
     import datetime as dt
-    import inspect
+    import sys
 
     from tbot.broker.base import Fill
     from tbot.risk.portfolio import Portfolio
 
-    src = inspect.getsource(Portfolio.apply_fill)
-    cash_at = src.find("self.cash -= price * 100.0 * qty")
-    pos_at = src.find("pos.quantity += qty")
-    assert cash_at != -1 and pos_at != -1
-    assert cash_at < pos_at, "the contract became visible before it was paid for"
+    T = dt.datetime(2026, 9, 8, 14, tzinfo=dt.UTC)
 
-    # And the finished state is unchanged by the reordering.
+    def states(pf, fill, marks, key):
+        """Equity at every line `apply_fill` executes."""
+        seen = []
+
+        def tracer(frame, event, _arg):
+            if event == "line" and frame.f_code.co_name == "apply_fill":
+                seen.append(round(pf.equity(marks), 6))
+            return tracer
+
+        sys.settrace(tracer)
+        try:
+            pf.apply_fill(fill, fill_key=key)
+        finally:
+            sys.settrace(None)
+        return set(seen)
+
     pf = Portfolio(starting_cash=2000.0)
-    pf.apply_fill(Fill(occ_symbol="X", quantity=1, price=5.00, fees=0.04,
-                       filled_at=dt.datetime(2026, 9, 8, 14, tzinfo=dt.UTC)),
-                  fill_key="k")
-    assert pf.cash == pytest.approx(2000.0 - 500.0 - 0.04)
-    assert pf.equity({"X": 5.00}) == pytest.approx(2000.0 - 0.04)
+
+    buying = states(pf, Fill(occ_symbol="X", quantity=1, price=5.00, fees=0.0,
+                             filled_at=T), {"X": 5.00}, "buy")
+    assert buying == {2000.0}, (
+        f"a read inside the buy saw {sorted(buying)}; the contract and the cash "
+        f"that paid for it must become visible together or not at all")
+
+    selling = states(pf, Fill(occ_symbol="X", quantity=-1, price=6.00, fees=0.0,
+                              filled_at=T), {"X": 6.00}, "sell")
+    assert selling == {2100.0}, (
+        f"a read inside the sell saw {sorted(selling)}; $2,700 was the traced "
+        f"overstatement and $2,100 is the truth throughout")
+
+    # And the finished state is unchanged by the refactor.
+    assert pf.cash == pytest.approx(2100.0)
+    assert pf.equity() == pytest.approx(2100.0)
+
+
+def test_a_position_handed_to_a_reader_cannot_change_under_it():
+    """Copying the positions dict was not enough while `Position` was mutable.
+
+    The objects inside the copy went on being edited, so a reader could hold a
+    position whose `quantity` had already been updated by a fill while its
+    `avg_cost` still described the holding before it -- a cost basis and a size
+    that never coexisted, which is what `cost_basis()` multiplies together.
+    """
+    import dataclasses
+    import datetime as dt
+
+    from tbot.broker.base import Fill
+    from tbot.risk.portfolio import Portfolio, Position
+
+    assert dataclasses.fields(Position) and Position.__dataclass_params__.frozen, \
+        "Position must be frozen or a reader's snapshot is not one"
+
+    T = dt.datetime(2026, 9, 8, 14, tzinfo=dt.UTC)
+    pf = Portfolio(starting_cash=5000.0)
+    pf.apply_fill(Fill(occ_symbol="X", quantity=2, price=3.00, fees=0.0,
+                       filled_at=T), fill_key="a")
+    held = pf.positions["X"]          # what a reader took away
+    before = (held.quantity, held.avg_cost, held.cost_basis())
+
+    pf.apply_fill(Fill(occ_symbol="X", quantity=-1, price=4.00, fees=0.0,
+                       filled_at=T), fill_key="b")
+
+    assert (held.quantity, held.avg_cost, held.cost_basis()) == before, \
+        "the position the reader is holding changed under it"
+    assert pf.positions["X"].quantity == 1, "the book itself did move on"
+    assert pf.positions["X"] is not held, "a fill replaces the object"
+
+
+def test_the_book_is_published_by_exactly_one_rebind():
+    """The property that makes the copy-on-write safe without a lock.
+
+    A reader takes `_book` in one bytecode operation and then reads a value
+    nothing will ever edit. That holds only while the writer publishes once: a
+    fill that rebound twice would put a reachable intermediate book back, which
+    is the defect in a different shape.
+    """
+    import inspect
+
+    from tbot.risk.portfolio import Portfolio
+
+    src = inspect.getsource(Portfolio.apply_fill)
+    assert src.count("self._book =") == 1, "apply_fill rebinds the book more than once"
+    # Nothing inside the method may mutate the account either.
+    for forbidden in ("self.cash", "self.positions[", "self.realised_pnl",
+                      "self.fees_paid", "self.reserve"):
+        assert forbidden not in src, f"apply_fill still writes {forbidden} directly"
 
 
 # ==================================== the day boundary is Eastern, everywhere
