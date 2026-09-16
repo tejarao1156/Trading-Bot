@@ -66,10 +66,16 @@ from tbot.data.chain import ChainSnapshot
 from tbot.data.chain_router import ChainRouter, SourceNotDue
 from tbot.data.fetch import Fetcher
 from tbot.data.nasdaq_chain import NasdaqChainClient
-from tbot.data.news import NewsCluster, NewsItem
+from tbot.data.news import NewsCluster
 from tbot.data.quote import StockAnalysisQuoteClient
 from tbot.data.rates import refresh_rates
-from tbot.data.sources import CHAIN_SOURCES, NEWS_SOURCES, fetch_chain, fetch_news
+from tbot.data.sources import (
+    CHAIN_SOURCES,
+    NEWS_SOURCES,
+    NewsPoller,
+    close_news_pool,
+    fetch_chain,
+)
 from tbot.data.spot import (
     MIN_POLL_INTERVAL_S,
     RotatingSpot,
@@ -953,6 +959,12 @@ class Application:
                 flush()
         except Exception:
             log.exception("the lab's final heartbeat bucket was not written")
+        # The news stage's threads go before the client they fetch through, so a
+        # poll that is still in flight fails on a closed transport rather than
+        # holding a socket open against a process that has finished. Nothing is
+        # waited on: a stalled feed is exactly what the stage cap exists to stop
+        # the bot waiting for, and a shutdown path is the last place to start.
+        close_news_pool()
         self.fetcher.close()
         for closer in self._closers:
             closer()
@@ -2352,9 +2364,22 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
     nasdaq = NasdaqChainClient()
     yahoo_enabled = any(s.name == "yahoo_chain" and s.enabled for s in CHAIN_SOURCES)
 
-    def get_news(now: dt.datetime) -> list[NewsItem]:
-        items, _ = fetch_news(fetcher, now=now)
-        return items
+    # The news stage: every enabled feed at once, under one wall clock.
+    #
+    # Sixteen feeds used to be polled one after another inside the 15s ingest
+    # budget that also buys the chain, and each was allowed a 10s timeout with
+    # two retries -- so one feed could legally spend twice the whole budget.
+    # Measured over 6,856 live cycles, 81% of in-session breaches were exactly
+    # one such stall, and 118 cycles were skipped for it in a single day,
+    # including cycles inside the opening-drive window.
+    #
+    # Both numbers are the operator's to change and both are read here, so the
+    # cap the loop actually runs on is the cap the configuration states.
+    news_poller = NewsPoller(
+        fetcher,
+        max_workers=int(config["news_max_concurrency"]),
+        stage_deadline_s=float(config["news_stage_deadline_s"]),
+    )
 
     latest: dict[str, ChainSnapshot | None] = {"chain": None}
     intraday_client = StockAnalysisIntradayClient()
@@ -3095,7 +3120,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
                 for occ, m in (latest.get("marks_detail") or {}).items()
                 if getattr(m, "basis", "") == "shifted"}),
         config=config,
-        fetch_news=get_news,
+        fetch_news=news_poller,
         fetch_chain=get_chain,
         propose=_make_proposer(config, dashboard, drive_log),
         on_order=_on_order,

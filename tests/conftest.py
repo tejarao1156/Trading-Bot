@@ -152,12 +152,20 @@ def _empty_news_replay_cache():
     ``test_fetch.py`` carries its own copy of this cleanup, written when the
     leak was found there. This is the durable home: the leak crosses files, so
     the containment has to as well.
+
+    ``_PENDING`` goes with it, and for the same reason. It holds the futures of
+    feeds that had not answered when the stage's clock ran out, so that the next
+    cycle harvests them rather than asking twice; one left behind by an earlier
+    test would make the next test's poll reuse a stale answer, or skip the
+    request the test is about.
     """
-    from tbot.data.sources import _LAST_ITEMS
+    from tbot.data.sources import _LAST_ITEMS, _PENDING
 
     _LAST_ITEMS.clear()
+    _PENDING.clear()
     yield
     _LAST_ITEMS.clear()
+    _PENDING.clear()
 
 
 @pytest.fixture(autouse=True)

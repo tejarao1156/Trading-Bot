@@ -11,25 +11,32 @@ health panel rather than silently missing.
 
 from __future__ import annotations
 
+import concurrent.futures as cf
 import datetime as dt
 import email.utils
 import json
 import logging
+import threading
+import time
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from tbot.data.chain import ChainSnapshot, parse_cboe
 from tbot.data.chain_router import SourceNotDue
-from tbot.data.fetch import SEC_USER_AGENT, Fetcher, FetchResult
+from tbot.data.fetch import _OVER_CAP, SEC_USER_AGENT, Fetcher, FetchResult
 from tbot.data.news import NewsItem, TimestampKind, TimestampPrecision, origin_from_url
 
 log = logging.getLogger(__name__)
 
 __all__ = [
     "CHAIN_SOURCES",
+    "DEFAULT_NEWS_MAX_CONCURRENCY",
+    "DEFAULT_NEWS_STAGE_DEADLINE_S",
     "NEWS_SOURCES",
+    "NewsPoller",
     "SourceSpec",
+    "close_news_pool",
     "fetch_chain",
     "fetch_news",
     "parse_rss",
@@ -373,56 +380,253 @@ CHAIN_SOURCES: list[SourceSpec] = [
 # than a cache expiry having to guess when they stop mattering.
 _LAST_ITEMS: dict[str, tuple] = {}
 
+# ---------------------------------------------------------------- the news stage
+#
+# Sixteen feeds used to be polled one after another inside a 15-second ingest
+# budget that also has to buy the option chain. Each was allowed
+# ``timeout_s=10.0`` with ``max_retries=2``, so ONE feed could legally spend
+# ~33 seconds -- twice the whole budget -- and 81% of in-session breaches were
+# exactly one such stall rather than aggregate volume.
+#
+# Measured over 6,856 live cycles: the chain is not the problem (median 5.0s,
+# p99 10.0s); the news stage is (median 6s, p90 16s, p99 37s, max 68s). Only
+# 0.94% of individual polls take 9s or more, but with sixteen chained in series
+# 14.3% of cycles catch at least one. On one day 118 cycles were skipped for it,
+# including cycles inside the opening-drive window.
+#
+# Where that time goes is worth knowing, because it is not where the per-source
+# numbers say it is. Probed directly 2026-09-16, eight polls of `sec_edgar` ten
+# seconds apart: 0.33s, 0.35s, 0.35s, 10.7s, 10.7s, 11.3s, 12.4s, 30.9s. The
+# *successful attempt* in each of those long ones took 0.19-0.35s. The rest was
+# a first attempt that hung for its full 10-second timeout before a retry
+# answered instantly, and the 30.9s one was all three attempts hanging. So
+# `FetchResult.elapsed_s` -- which times only the attempt that returned -- reads
+# 0.3s for a call that cost the cycle half a minute, and a per-request timeout
+# cannot bound a stage that is allowed to retry inside it.
+#
+# So the feeds are polled together, under one wall clock.
+
+DEFAULT_NEWS_MAX_CONCURRENCY = 8
+"""How many feeds may be in flight at once.
+
+Sockets and threads, not politeness: the per-host floor is enforced by the
+fetcher whatever this says, and two feeds that share a host serialise each other
+through its claim rather than through this number. Sixteen feeds are enabled and
+today each is on a distinct host (verified 2026-09-16; the only shared pairs in
+the table, the two Yahoo feeds and the two Dow Jones feeds, each have a member
+disabled).
+
+Eight makes the common case two short waves -- the median individual poll is
+well under a second -- while a stalled feed holds one slot of eight rather than
+blocking the fifteen behind it. Raising it to sixteen buys about one wave and
+costs sixteen simultaneous connections; the measured stage time barely moves,
+because the stage is bounded by its slowest feed, not by its total.
+"""
+
+DEFAULT_NEWS_STAGE_DEADLINE_S = 5.0
+"""The wall clock for the whole stage, however many feeds stall.
+
+Derived from the budget it has to fit inside, not chosen. Ingest is 15s, the
+chain runs first, and the chain's measured p99 is 10.0s: 5.0 + 10.0 = 15.0, so
+**even at the chain's worst measured cycle the news stage cannot push ingest
+over budget**. That is the whole property, and 8.0s -- tried first -- did not
+have it.
+
+The cost of a cap is paid on the cycles that reach it, and the stage reaches it
+whenever one feed is still outstanding, however fast the other fifteen were.
+Measured live 2026-09-16 on the real feed list: 16 feeds polled together return
+in 0.63-0.66s when nothing stalls, and sit on the cap exactly when one feed
+does. So the cap is not a safety margin that is rarely spent -- it is the price
+of a slow feed, and it should be the smallest price that does not cut off feeds
+that were going to answer.
+
+It does not cut off much that was going to answer. Across 119 live polls of the
+sixteen enabled feeds the median poll took 0.164s. What it does cut off is the
+retry path: a feed whose first attempt hangs costs 10s before the retry that
+answers in 0.3s, and that is the whole of the problem. A feed that is cut off is
+not lost -- its request stays in flight and is harvested on the next cycle.
+
+It also sits below the fetcher's own 10s per-request timeout on purpose: a feed
+that has simply hung is abandoned by the stage before its first timeout even
+fires, so it costs the cycle the cap and nothing more.
+"""
+
+# Polls that had not answered when the stage's clock ran out, by source name.
+#
+# They are not abandoned. The request is still in flight, and dropping the future
+# would leave the fetcher's ETag cache advanced -- the worker writes it -- while
+# `_LAST_ITEMS` still held the previous parse, so the feed's new stories would
+# sit in a cached body nothing ever parsed and the next cycle's 304 would replay
+# the old ones. Instead the future is kept and harvested at the top of the next
+# cycle, which also means the host is not asked twice while it is still thinking.
+#
+# A feed that is reliably slower than the cap therefore settles into being polled
+# every *other* cycle: one cycle submits and is capped, the next harvests what
+# came back. Measured live at the 60-second cadence on 2026-09-16, `sec_edgar`
+# is the one that does this, on four cycles in ten -- and that is the right
+# outcome for it. Tesla files 8-Ks a median of 21 days apart, so a filing
+# arriving one 60-second cycle later costs nothing, while the cycles it used to
+# stall are cycles the bot spent inside the opening drive. The stage returned
+# 485-487 items on every one of those ten cycles, capped or not.
+_PENDING: dict[str, cf.Future] = {}
+
+_POOL: cf.ThreadPoolExecutor | None = None
+_POOL_WORKERS = 0
+_POOL_LOCK = threading.Lock()
+
+
+def _pool(workers: int) -> cf.ThreadPoolExecutor:
+    """The news stage's thread pool, one per process and kept between cycles.
+
+    Kept rather than rebuilt because `_PENDING` holds futures across cycles, and
+    a future outlives the executor that produced it only by keeping that
+    executor alive. Resizing is therefore only safe when nothing is pending.
+    """
+    global _POOL, _POOL_WORKERS
+    with _POOL_LOCK:
+        if _POOL is None or (workers != _POOL_WORKERS and not _PENDING):
+            if _POOL is not None:
+                _POOL.shutdown(wait=False)
+            _POOL = cf.ThreadPoolExecutor(max_workers=workers,
+                                          thread_name_prefix="news")
+            _POOL_WORKERS = workers
+        return _POOL
+
+
+def close_news_pool() -> None:
+    """Drop the pool without waiting on anything still in it.
+
+    Nothing in a trading cycle calls this: the pool is a process-level resource
+    like `_LAST_ITEMS`. It exists so a test, or a shutdown that wants to be
+    tidy, can let the threads go.
+    """
+    global _POOL, _POOL_WORKERS
+    with _POOL_LOCK:
+        if _POOL is not None:
+            _POOL.shutdown(wait=False)
+        _POOL = None
+        _POOL_WORKERS = 0
+
+
+def _poll_one(fetcher: Fetcher, spec: SourceSpec,
+              now: dt.datetime) -> tuple[FetchResult, tuple[NewsItem, ...] | None]:
+    """Fetch and parse one feed. Runs on a worker thread.
+
+    Returns the fetch result and, when there was a fresh body to read, the items
+    parsed out of it. ``None`` for the items means "nothing new to parse" -- not
+    due, unchanged, or a failed request -- which the caller answers by replaying
+    what that feed last returned.
+
+    Everything this touches on the fetcher is serialised by the fetcher's lock,
+    including the health record: ``record_content`` exists so that the content
+    timestamp, which can only be known after the parse, is written under the
+    same lock as the request that produced it.
+    """
+    result = fetcher.get(spec.url, source=spec.name, headers=spec.headers, now=now)
+    if result.not_due or result.unchanged or not result.ok:
+        return result, None
+    parsed = spec.parser(result.body, spec.name)
+    newest = max((i.published_ts for i in parsed if i.published_ts), default=None)
+    fetcher.record_content(spec.name, now, newest)
+    return result, tuple(parsed)
+
 
 def fetch_news(
     fetcher: Fetcher, specs: list[SourceSpec] | None = None,
     *, now: dt.datetime | None = None,
+    max_workers: int = DEFAULT_NEWS_MAX_CONCURRENCY,
+    stage_deadline_s: float = DEFAULT_NEWS_STAGE_DEADLINE_S,
 ) -> tuple[list[NewsItem], dict[str, FetchResult]]:
-    """Poll every enabled feed once.
+    """Poll every enabled feed once, together, under one wall clock.
 
     A failing feed is recorded and skipped. The others still return items, which
     is the whole point of the design: one dead source degrades the score, it does
-    not stop the cycle.
+    not stop the cycle. A *slow* feed used to be the exception -- it stopped the
+    cycle for everyone behind it -- and that is what the deadline removes.
+
+    The result is deterministic in order and in content whatever order the feeds
+    answer in: the reduction below walks ``specs``, not completions, and it is
+    the only writer of ``_LAST_ITEMS``. Workers never touch it, so a straggler
+    landing mid-reduction cannot change what this cycle returns.
     """
     specs = NEWS_SOURCES if specs is None else specs
     now = now or dt.datetime.now(dt.UTC)
+    workers = max(1, int(max_workers))
+    cap = max(0.0, float(stage_deadline_s))
+    deadline = time.monotonic() + cap
+
+    enabled = [spec for spec in specs if spec.enabled]
+    futures: dict[str, cf.Future] = {}
+    for spec in enabled:
+        pending = _PENDING.get(spec.name)
+        if pending is None:
+            pending = _pool(workers).submit(_poll_one, fetcher, spec, now)
+            _PENDING[spec.name] = pending
+        futures[spec.name] = pending
+
+    if futures:
+        cf.wait(list(futures.values()),
+                timeout=max(0.0, deadline - time.monotonic()))
+
     items: list[NewsItem] = []
     results: dict[str, FetchResult] = {}
+    capped: list[str] = []
 
-    for spec in specs:
-        if not spec.enabled:
+    for spec in enabled:
+        future = futures[spec.name]
+        if not future.done():
+            # Treated exactly as a not-due source is: we have no fresh answer,
+            # so the feed's last parse is replayed and the miss is recorded.
+            # Absent is not empty. Nothing is written against health -- the
+            # request is still in flight and will record its own outcome when it
+            # lands -- because a feed that is merely slow must not be walked
+            # towards DEAD by a budget decision this side of the wire.
+            capped.append(spec.name)
+            results[spec.name] = FetchResult(
+                spec.url, _OVER_CAP, None,
+                error=f"news stage cap of {cap:.1f}s reached before "
+                      f"{spec.name} answered")
+            items.extend(_LAST_ITEMS.get(spec.name, ()))
             continue
-        result = fetcher.get(spec.url, source=spec.name, headers=spec.headers, now=now)
+
+        _PENDING.pop(spec.name, None)
+        try:
+            result, parsed = future.result()
+        except Exception as exc:
+            # A cycle never raises, and one feed's parser is not the news stage.
+            # This used to be a bare call in the loop, so an exception out of any
+            # parser took all sixteen feeds with it.
+            log.warning("news: %s raised %s: %s", spec.name, type(exc).__name__, exc)
+            results[spec.name] = FetchResult(
+                spec.url, 0, None, error=f"{type(exc).__name__}: {exc}")
+            items.extend(_LAST_ITEMS.get(spec.name, ()))
+            continue
+
         results[spec.name] = result
-        if result.not_due or result.unchanged:
-            # Two cases, one answer. A 304 means "unchanged since you last
+        if parsed is None:
+            # Three cases, one answer. A 304 means "unchanged since you last
             # asked"; a not-due result means we deliberately did not ask,
-            # because the host's crawl delay had not elapsed. In both the
-            # source's news still exists and replaying it is correct. The
-            # conditional request is what makes polling 21 feeds every 60
-            # seconds polite, but dropping the items on a 304 meant a feed's
+            # because the host's crawl delay had not elapsed; a failed request
+            # is a fact about the host, not about the news. In all three the
+            # source's news still exists and replaying it is correct.
+            #
+            # The conditional request is what makes polling sixteen feeds every
+            # 60 seconds polite, but dropping the items on a 304 meant a feed's
             # news existed for exactly one cycle and then vanished. Feed
             # cadences run 30 minutes to two days against a 60-second cycle, so
             # nearly every cycle saw an almost empty news list, which starved
             # corroboration and made confidence collapse for reasons that had
-            # nothing to do with the news.
-            items.extend(_LAST_ITEMS.get(spec.name, ()))
-            continue
-        if not result.ok:
-            # A failed request is a fact about the host, not about the news.
-            # This branch used to `continue`, which deleted that feed's stories
-            # for the cycle: pr_newswire fails about one request in three
+            # nothing to do with the news. The failure case is the same lesson
+            # reached twice: pr_newswire fails about one request in three
             # (measured 2026-09-08, 18 of 54 requests answered 301 to a target
             # that returns 404), so a cluster lost an origin on a third of
             # cycles and the same story was tradeable on one cycle and not the
-            # next. The failure is already recorded against health by the
-            # fetcher, which is where a flaky host belongs; the items stay,
-            # carrying their own timestamps, and the recency term retires them.
+            # next.
             items.extend(_LAST_ITEMS.get(spec.name, ()))
             continue
-        parsed = spec.parser(result.body, spec.name)
+
         if parsed:
-            _LAST_ITEMS[spec.name] = tuple(parsed)
+            _LAST_ITEMS[spec.name] = parsed
             items.extend(parsed)
         else:
             # An empty parse is almost always a truncated or error body. Writing
@@ -434,10 +638,39 @@ def fetch_news(
             # returned anyway. Health is still told the request succeeded, with
             # no content timestamp, which is what an unreadable body is.
             items.extend(_LAST_ITEMS.get(spec.name, ()))
-        newest = max((i.published_ts for i in parsed if i.published_ts), default=None)
-        if (health := fetcher.registry.sources.get(spec.name)) is not None:
-            health.record_success(now, content_ts=newest)
+
+    if capped:
+        log.warning(
+            "news stage cap of %.1fs reached; %d of %d feeds replayed their last "
+            "parse instead of answering: %s", cap, len(capped), len(enabled),
+            ", ".join(capped))
     return items, results
+
+
+@dataclass
+class NewsPoller:
+    """The news stage, bound to its fetcher and to the budget it must fit in.
+
+    An object rather than the closure it replaces, for one reason: a closure
+    hides what it was built with. The engine holds this where it held
+    ``get_news``, and ``app.engine.fetch_news.stage_deadline_s`` is now something
+    a test can read, so the operator's configured cap is provably the cap the
+    trading loop runs on rather than a number that merely exists in DEFAULTS.
+    """
+
+    fetcher: Fetcher
+    max_workers: int = DEFAULT_NEWS_MAX_CONCURRENCY
+    stage_deadline_s: float = DEFAULT_NEWS_STAGE_DEADLINE_S
+    specs: list[SourceSpec] | None = None
+
+    def __call__(self, now: dt.datetime) -> list[NewsItem]:
+        return self.poll(now=now)[0]
+
+    def poll(self, *, now: dt.datetime | None = None
+             ) -> tuple[list[NewsItem], dict[str, FetchResult]]:
+        return fetch_news(self.fetcher, self.specs, now=now,
+                          max_workers=self.max_workers,
+                          stage_deadline_s=self.stage_deadline_s)
 
 
 # The chain parsers this function can drive on a response body alone. Cboe is
