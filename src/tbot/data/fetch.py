@@ -245,7 +245,25 @@ class Fetcher:
 
             elapsed = time.monotonic() - started
             with self._lock:
-                self._last_call[host] = time.monotonic()
+                # `max`, not a bare assignment. `_claim_slot` writes the time a
+                # request *will* be sent, so a response landing now may be from
+                # a request that started BEFORE a later claim -- and overwriting
+                # with the current instant moved the host's clock BACKWARDS over
+                # a live claim, releasing a slot another thread was already
+                # waiting on.
+                #
+                # Reproduced on one host with a 2.0s floor and three requests:
+                # A fires and claims 0.0; B claims 2.0 and sleeps; A's response
+                # at 0.3 erased B's claim; C then claimed 2.30 and fired 0.30s
+                # behind B -- a 0.303s gap against a declared 2.0s floor.
+                #
+                # Latent while the sixteen enabled feeds sit on distinct hosts,
+                # but the claim exists precisely for the shared-host case:
+                # `marketwatch` and `reuters_business` are both on
+                # feeds.content.dowjones.io. Being impolite to a source is how
+                # this project loses one.
+                self._last_call[host] = max(
+                    self._last_call.get(host, 0.0), time.monotonic())
 
             if resp.status_code in (429, 503):
                 last_error = f"HTTP {resp.status_code}"
@@ -328,7 +346,9 @@ class Fetcher:
         request *will* be sent, before the lock is released, means the second
         thread sees the slot taken. It only ever makes the client politer: the
         interval is then measured from the start of a request rather than the
-        end of one, and the post-response write below moves it later still.
+        end of one, and the post-response write below can only move it later
+        still -- it takes a `max` against this claim rather than overwriting
+        it, which is what makes that sentence true under concurrency.
         """
         wait = self._rate_limit_wait(host)
         if wait > _MAX_BLOCKING_WAIT_S:

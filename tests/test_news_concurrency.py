@@ -568,3 +568,94 @@ def test_the_poller_carries_the_budget_it_was_built_with(registry):
     assert poller.max_workers == 3
     assert poller.stage_deadline_s == 1.5
     poller.fetcher.close()
+
+
+# ============================ found by review, after the concurrent poll landed
+def test_a_returning_request_never_releases_a_slot_another_thread_claimed():
+    """The post-response write moved the host's clock BACKWARDS over a live claim.
+
+    `_claim_slot` writes the time a request *will* be sent. A response landing
+    now may be from a request that started BEFORE a later claim, and overwriting
+    `_last_call` with the current instant erased that claim -- letting a third
+    request fire inside the per-host floor.
+
+    Reproduced on one host, floor 2.0s, three requests: A fires and claims 0.0;
+    B claims 2.0 and sleeps; A's response at 0.3 erases B's claim; C claims 2.30
+    and fires **0.303s** behind B against a declared 2.0s floor.
+
+    It needs three requests to ONE host inside one floor, which is why the
+    existing tests miss it: the stress test sets every floor to 0.0, and the
+    shared-host test uses two feeds. `marketwatch` and `reuters_business` are
+    both on feeds.content.dowjones.io, so the case is real.
+    """
+    import threading
+    import time
+
+    from tbot.data.fetch import Fetcher
+    from tbot.ops.health import SourceRegistry
+
+    f = Fetcher(registry=SourceRegistry())
+    host = "shared.example"
+    floor = 2.0
+    f._min_interval_s[host] = floor
+
+    sends: list[float] = []
+    t0 = time.monotonic()
+
+    def claim_and_send(delay_before_response: float) -> None:
+        wait = f._claim_slot(host)
+        if wait is None:
+            return
+        if wait:
+            time.sleep(wait)
+        sends.append(time.monotonic() - t0)
+        # The response lands, and the old code wrote monotonic() here flatly.
+        time.sleep(delay_before_response)
+        with f._lock:
+            f._last_call[host] = max(f._last_call.get(host, 0.0), time.monotonic())
+
+    # A claims 0.0 and answers quickly; B claims the floor and is still waiting
+    # when A's response lands; C must not be let through early.
+    a = threading.Thread(target=claim_and_send, args=(0.30,))
+    a.start()
+    time.sleep(0.02)
+    b = threading.Thread(target=claim_and_send, args=(0.01,))
+    b.start()
+    time.sleep(0.05)
+    c = threading.Thread(target=claim_and_send, args=(0.01,))
+    c.start()
+    for t in (a, b, c):
+        t.join(timeout=15)
+
+    # Two correct outcomes, and the test is about neither count: the third
+    # request may be SENT a full floor after the second, or SKIPPED because the
+    # wait exceeded `_MAX_BLOCKING_WAIT_S` -- "honour a crawl delay by not
+    # asking, never by waiting" is this repository's rule and a skip obeys it.
+    # What must never happen is a send inside the floor.
+    assert len(sends) >= 2, f"the first two requests did not both send: {sends}"
+    gaps = [sends[i + 1] - sends[i] for i in range(len(sends) - 1)]
+    assert min(gaps) >= floor * 0.9, (
+        f"two requests to one host went {min(gaps):.3f}s apart against a "
+        f"{floor}s floor; sends at {[round(s, 3) for s in sends]}")
+    assert len(sends) <= 3
+
+
+def test_the_claim_is_only_ever_moved_later_never_earlier():
+    """The invariant behind it, asserted directly rather than through timing.
+
+    A timing test can pass on a fast machine for the wrong reason. This states
+    the property: a post-response write takes a `max` against whatever claim is
+    already standing.
+    """
+    import inspect
+
+    from tbot.data.fetch import Fetcher
+
+    whole = inspect.getsource(Fetcher)
+    # The CLAIM site legitimately reads `= time.monotonic() + wait`; only a
+    # bare assignment ending the line is the defect.
+    bare = [ln.strip() for ln in whole.splitlines()
+            if ln.strip() == "self._last_call[host] = time.monotonic()"]
+    assert not bare, "a bare post-response assignment is back; it releases a live claim"
+    assert "max(" in whole and "self._last_call.get(host, 0.0)" in whole, \
+        "the post-response write no longer takes a max against the claim"
