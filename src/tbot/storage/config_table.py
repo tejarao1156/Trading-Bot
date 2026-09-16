@@ -182,6 +182,18 @@ BOUNDS: dict[str, tuple[float, float]] = {
     "max_chain_staleness_s": (30, 7_200),
     "max_underlying_staleness_s": (5, 3_600),
     "cycle_seconds": (5, 3_600),
+    # The news stage's share of ingest. The upper bound is arithmetic, not
+    # taste: ingest is budgeted at 15s (`Engine.ingest_deadline_s`) and the
+    # chain is fetched first, so a row setting this above 15 would be obeyed
+    # silently and would put the stage back outside the budget it exists to fit
+    # inside. The floor is one second, below which a feed on a healthy
+    # connection would be cut off mid-body every cycle.
+    "news_stage_deadline_s": (1.0, 15.0),
+    # Sockets and threads, not politeness -- the per-host floor is enforced by
+    # the fetcher whatever this says. One means the feeds are polled one after
+    # another again, which is the escape hatch back to the old behaviour; the
+    # ceiling is twice the number of feeds that exist.
+    "news_max_concurrency": (1, 32),
     # How rarely one spot source may be asked. The upper bound is arithmetic,
     # not taste: a source's reading must still be young enough to vote when its
     # next turn comes, and `tbot.data.spot.MAX_READING_AGE_S` is 300s against a

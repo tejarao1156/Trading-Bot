@@ -321,6 +321,31 @@ DEFAULTS: dict[str, Any] = {
     "cycle_seconds": 60,
     "chain_poll_seconds": 120,
     "news_poll_seconds": 60,
+    # How many news feeds may be in flight at once, and the wall clock for the
+    # whole news stage however many of them stall. Both measured, not chosen.
+    #
+    # Sixteen feeds were polled one after another inside a 15s ingest budget
+    # that also has to buy the option chain, each allowed a 10s timeout with two
+    # retries -- so ONE feed could legally spend ~33s, twice the budget. Over
+    # 6,856 live cycles the chain was never the problem (median 5.0s, p99
+    # 10.0s); the news stage was (median 6s, p90 16s, p99 37s, max 68s). Only
+    # 0.94% of individual polls take 9s or more, but sixteen in series means
+    # 14.3% of cycles catch one, and 118 cycles were skipped in a single day for
+    # it, including cycles inside the opening-drive window.
+    #
+    # 5.0s is exactly what is left of the 15s ingest budget at the chain's
+    # measured p99 of 10.0s, so even on the chain's worst cycle the news stage
+    # cannot push ingest over budget. It is spent, not held in reserve: measured
+    # live 2026-09-16, sixteen feeds polled together return in 0.63-0.66s when
+    # nothing stalls and sit on the cap exactly when one feed does, so the cap
+    # is the price of a slow feed. It cuts off little -- 1 of 119 live polls
+    # exceeded 5.0s -- and cuts off nothing permanently, because a request that
+    # misses the cap stays in flight and is harvested on the next cycle. It also
+    # sits below the fetcher's own 10s per-request timeout on purpose: a feed
+    # that has hung is abandoned before its first timeout fires. Read by
+    # tbot.data.sources.NewsPoller, which app.py hands to the engine.
+    "news_max_concurrency": 8,
+    "news_stage_deadline_s": 5.0,
     # The floor on how often any ONE real-time spot source is asked. The
     # rotation already asks a single source per cycle, so with Pyth the only
     # keyed source a 60-second loop asks it about 390 times across a 6.5-hour
