@@ -135,6 +135,9 @@ from tbot.risk.rules import passes_liquidity
 
 log = logging.getLogger(__name__)
 
+_UNCOUNTABLE = 1 << 30
+"""A fire count that will not parse. Large enough to exceed any limit."""
+
 __all__ = [
     "MIN_DTE",
     "OPENING_DRIVE_CONFIDENCE",
@@ -254,21 +257,50 @@ class OpeningDriveLog:
     def _key(day: dt.date) -> str:
         return day.isoformat()
 
+    def fires_on(self, day: dt.date) -> int:
+        """How many times the drive has already fired on ``day``.
+
+        A row written before the count existed has no ``fires`` field and means
+        one: the file is the durable record of a strategy that fired once a day
+        by construction, so an absent count is not zero.
+        """
+        row = self.days.get(self._key(day))
+        if row is None:
+            return 0
+        try:
+            return max(1, int(row.get("fires", 1)))
+        except (TypeError, ValueError):
+            # A hand-edited count that will not parse. Read as spent rather than
+            # as free, so a damaged row cannot hand out unlimited entries.
+            log.error("opening-drive log for %s has an unreadable fire count "
+                      "(%r); counted as spent", day, row.get("fires"))
+            return _UNCOUNTABLE
+
     def fired_on(self, day: dt.date) -> bool:
         if not self.readable:
             return True
         return self._key(day) in self.days
 
-    def blocked(self, day: dt.date) -> str | None:
-        """Why the drive may not fire today, or ``None`` if it may."""
+    def blocked(self, day: dt.date, *, limit: int = 1) -> str | None:
+        """Why the drive may not fire again today, or ``None`` if it may.
+
+        ``limit`` is ``opening_drive_max_fires_per_day``: one in prod, which is
+        the strategy as designed and measured, and twenty on paper, where the
+        product is observations. Defaulted to one so a caller that forgets to
+        pass it gets the strict reading rather than the loose one.
+        """
         if not self.readable:
             return (f"the opening-drive log at {self.path} is unreadable, so "
                     "whether today already fired is unknown")
         row = self.days.get(self._key(day))
         if row is None:
             return None
-        return (f"already fired today at {row.get('at', '?')} "
-                f"({row.get('direction', '?')} {row.get('occ_symbol', '?')})")
+        fires = self.fires_on(day)
+        if fires < max(1, int(limit)):
+            return None
+        return (f"already fired {fires}x today, the limit for this profile "
+                f"(last at {row.get('at', '?')}: {row.get('direction', '?')} "
+                f"{row.get('occ_symbol', '?')})")
 
     def record(self, day: dt.date, *, occ_symbol: str, direction: str,
                move: float | None, at: dt.datetime) -> bool:
@@ -287,13 +319,17 @@ class OpeningDriveLog:
         silent no-trade.
         """
         key = self._key(day)
-        if key in self.days:
-            return False
+        prior = self.days.get(key)
+        # Not idempotent on the date any more -- the date is no longer the
+        # whole key, the count is. `record` is called once per *submission*
+        # that filled, and on paper a session may hold several; the caller's
+        # `blocked(day, limit=...)` is what stops the count running away.
         self.days[key] = {
             "occ_symbol": occ_symbol,
             "direction": direction,
             "move": move,
             "at": at.astimezone(ET).isoformat(),
+            "fires": (self.fires_on(day) + 1) if prior else 1,
         }
         self.save()
         return True
@@ -509,7 +545,13 @@ def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
     # ``log`` to its logger, and a parameter that shadows it would make the next
     # ``log.error`` here an AttributeError on a dataclass.
     if drive_log is not None:
-        blocked = drive_log.blocked(local.date())
+        # The per-session fire limit is the profile speaking: one in prod, which
+        # is the strategy as designed and measured, and twenty on paper, where
+        # the product is observations rather than money. Read from `config` like
+        # every other bound, so a settings row and the prod clamp both reach it.
+        blocked = drive_log.blocked(
+            local.date(),
+            limit=int(config.get("opening_drive_max_fires_per_day", 1) or 1))
         if blocked is not None:
             return no(blocked, in_window=True)
 

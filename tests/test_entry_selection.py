@@ -435,7 +435,12 @@ def test_the_selection_changes_can_only_ever_remove_a_candidate():
     assert len(intents) == 2
     assert _published(state) == {f"TSLA{slow:%y%m%d}P00385000",
                                  f"TSLA{later:%y%m%d}P00380000"}
-    assert cfg["max_concurrent_positions"] == 1
+    # The premise, stated: two intents are published while the desk can hold
+    # two. Stage went from one to two on 2026-09-15 when the exposure ceiling at
+    # the $1,000 float turned out to permit it (2 x $250 = $500 against $600);
+    # prod clamps it back to one. The assertions above are about the funnel and
+    # are unchanged either way -- this line only records what was measured.
+    assert cfg["max_concurrent_positions"] == 2
 
 
 @pytest.mark.parametrize("theta,expected", [(-0.19, True), (-1.05, False)])

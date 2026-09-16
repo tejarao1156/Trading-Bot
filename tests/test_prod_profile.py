@@ -111,12 +111,27 @@ def test_every_prod_ceiling_is_a_key_where_lower_is_safer():
     key like a minimum-confidence floor, where clamping down would loosen the
     gate it was meant to tighten.
     """
+    # Hand-maintained, and that is the point: adding a row to PROD_CEILINGS
+    # requires adding it here too, which is the moment to ask whether `min`
+    # actually tightens the key. A minimum-confidence floor or a minimum premium
+    # would be silently inverted by the clamp -- loosened, not tightened.
+    lower_is_safer = {
+        "drawdown_halt_fraction",           # smaller share of the float lost
+        "kill_switch_daily_loss_fraction",  # smaller share lost in one day
+        "max_concurrent_positions",         # fewer positions open at once
+        "opening_drive_max_fires_per_day",  # fewer entries per session
+    }
+    assert set(PROD_CEILINGS) <= lower_is_safer, (
+        f"{sorted(set(PROD_CEILINGS) - lower_is_safer)}: added to PROD_CEILINGS "
+        f"without confirming that LOWER is SAFER. The clamp is min(), so a key "
+        f"where lower means looser would be silently inverted")
+
     for key, ceiling in PROD_CEILINGS.items():
         assert key in DEFAULTS, f"{key} is not a real config key"
-        assert 0.0 < ceiling <= 1.0, f"{key} is not a fraction"
-        assert "loss" in key or "drawdown" in key or "halt" in key, (
-            f"{key} does not read as a loss limit; confirm that LOWER is SAFER "
-            f"for it before adding it to PROD_CEILINGS, because the clamp is min()")
+        assert ceiling > 0, f"{key}: a ceiling of zero is a disabled bot, not a limit"
+        assert type(ceiling) is type(DEFAULTS[key]), (
+            f"{key}: ceiling is {type(ceiling).__name__} against a default of "
+            f"{type(DEFAULTS[key]).__name__}; the coercion reads the default's type")
         assert DEFAULTS[key] >= ceiling, (
             f"paper's {key} is already tighter than prod's ceiling, so the "
             f"clamp is dead code and the split is not doing anything")
