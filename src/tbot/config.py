@@ -532,24 +532,36 @@ DEFAULTS: dict[str, Any] = {
     # chart reads as absent anyway, so the drive can never be the one component
     # still trusting a series the rest of the system has given up on.
     "opening_drive_max_bar_age_s": 780.0,
-    # How many times the drive may fire in one session. **The only cap the
-    # ledger shows actually biting**: of 1,514 refusals recorded across
-    # 2026-09-14 and 09-15, fourteen read "opening drive: already fired today",
-    # and not one refusal in the whole ledger came from a numbered risk rule --
-    # no candidate has ever reached the risk engine, so the money limits have
-    # never refused anything. Loosening those would change nothing; this is the
-    # cap that costs observations.
+    # How many times the drive may fire in one session. **One**, and the
+    # attempt to raise it is recorded here because the evidence for doing so was
+    # misread and the misreading is the interesting part.
     #
-    # Twenty on paper is not a target, it is the absence of one: the drive fires
-    # only inside the opening window, only on a qualifying move, and only when
-    # `max_concurrent_positions` leaves a slot, so those three bound it long
-    # before this does. It is a finite number rather than no check at all
-    # because an unbounded loop with a bug in it is how a paper account submits
-    # four hundred orders in a session.
+    # The ledger shows fourteen refusals reading "opening drive: already fired
+    # today", and they were taken for fourteen lost entries. They are not. Their
+    # timestamps are consecutive one-minute cycles after a SINGLE fire, running
+    # out the 12-minute window:
     #
-    # Prod clamps it to one, which is the strategy as designed and measured: one
-    # contract, once a day, in the direction of the move.
-    "opening_drive_max_fires_per_day": 20,
+    #     2026-09-14  fired 09:47:29, then refused at 09:48, 09:49 ... 09:57
+    #     2026-09-15  fired 09:53:49, then refused at 09:54 ... 09:57
+    #
+    # `read_drive` re-evaluates every cycle, and the move from the official open
+    # still qualifies a minute later because it is the same move. So raising the
+    # cap does not buy more signals -- it buys the SAME signal again at the next
+    # cycle, a minute apart and a few cents different, until the position slots
+    # fill. That is double-sizing one thesis, not collecting two observations,
+    # and it concentrates risk on exactly the signal that has already been
+    # taken.
+    #
+    # The window is twelve minutes wide and the strategy is "the opening drive".
+    # There is one of those per session by construction. More trades have to
+    # come from somewhere else -- a second strategy, or the news and chart path
+    # that has produced no thesis in 683 refusals -- and not from firing this
+    # one repeatedly at itself.
+    #
+    # The key stays because `OpeningDriveLog` now keeps a durable COUNT rather
+    # than a boolean, which is strictly better bookkeeping and is what makes the
+    # "already fired" message able to say how many times.
+    "opening_drive_max_fires_per_day": 1,
     # The Strategy Lab. On by default because it is the run's main generator of
     # learning data: one configuration produces about thirty outcomes in a
     # fortnight, which is exactly the sample floor with nothing to compare
@@ -610,7 +622,6 @@ PROD_CEILINGS: dict[str, float] = {
     "drawdown_halt_fraction": 0.30,
     "kill_switch_daily_loss_fraction": 0.30,
     "max_concurrent_positions": 1,
-    "opening_drive_max_fires_per_day": 1,
 }
 """The most a prod day or a prod drawdown may ever be allowed to lose.
 

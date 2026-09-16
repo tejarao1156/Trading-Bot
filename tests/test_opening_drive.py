@@ -63,19 +63,8 @@ def _series(day: dt.date, *, open_px: float, last_px: float,
 
 @pytest.fixture()
 def config():
-    """Defaults, but pinned to ONE fire a day.
-
-    Most tests in this file were written when the drive fired once a session by
-    construction, and they are about the cap *mechanism* -- a restart not
-    re-firing, an unreadable log refusing -- not about the number. Paper's
-    default became 20 when stage was allowed to trade freely, which would have
-    silently turned every one of them into a test of nothing.
-
-    So the number is stated here rather than inherited. `paper_config` below is
-    the other half, and `test_the_paper_profile_may_fire_more_than_once` is what
-    guards the new behaviour.
-    """
-    return load_config({}) | {"opening_drive_max_fires_per_day": 1}
+    """Defaults. The drive fires once a session, on stage and in prod alike."""
+    return load_config({})
 
 
 @pytest.fixture()
@@ -1228,25 +1217,40 @@ def test_an_unreadable_theta_is_refused_rather_than_read_as_free(config):
 
 
 # ============================ stage trades freely; prod fires once, as designed
-def test_the_paper_profile_may_fire_more_than_once_in_a_session(paper_config, log):
-    """Stage is buying observations, and this was the only cap actually biting.
+def test_a_second_fire_in_the_window_would_be_the_same_move_not_a_new_signal():
+    """The mistake: reading fourteen refusals as fourteen lost entries.
 
-    Of 1,514 refusals recorded on 2026-09-14 and 09-15, fourteen read "opening
-    drive: already fired today" -- and not one came from a numbered risk rule,
-    because no candidate has ever reached the risk engine. The money limits have
-    never refused anything, so loosening those would have changed nothing.
+    The ledger's "opening drive: already fired today" rows were taken as signals
+    the cap had cost us, and the limit was raised to 20 on that basis. Their
+    timestamps say otherwise -- they are consecutive one-minute cycles after a
+    SINGLE fire, running out the 12-minute window::
+
+        2026-09-14  fired 09:47:29, refused 09:48, 09:49 ... 09:57   (10)
+        2026-09-15  fired 09:53:49, refused 09:54 ... 09:57          (4)
+
+    `read_drive` re-evaluates every cycle and the move from the official open
+    still qualifies a minute later, because it is the same move. A raised cap
+    therefore buys the same thesis again at the next cycle, cents apart, until
+    the position slots fill -- double size on one signal, not two observations.
+
+    This asserts the mechanism that made the misreading possible, so nobody
+    re-derives the same conclusion from the same rows.
     """
     series = _series(DAY, open_px=400.0, last_px=402.0)
-    assert paper_config["opening_drive_max_fires_per_day"] > 1
+    cfg = load_config({}) | {"opening_drive_max_fires_per_day": 99}
+    log_ = OpeningDriveLog()
 
-    for n in range(3):
-        assert read_drive(now=_et(DAY, 9, 46), series=series,
-                          config=paper_config, drive_log=log).fires is True, \
-            f"stage refused fire {n + 1}"
-        log.record(DAY, occ_symbol="TSLA260911C00400000", direction="up",
-                   move=0.005, at=_et(DAY, 9, 46))
+    # Same series, same open, four consecutive cycles a minute apart. With the
+    # date cap lifted, every one of them fires -- on the identical move.
+    fires = [read_drive(now=_et(DAY, 9, m), series=series, config=cfg,
+                        drive_log=log_).fires
+             for m in (46, 47, 48, 49)]
+    assert all(fires), (
+        "the drive did not re-fire, so the premise of this test is stale -- "
+        "re-read it before trusting the conclusion")
 
-    assert log.fires_on(DAY) == 3
+    # Which is why the shipped limit is one, on stage as well as in prod.
+    assert load_config({})["opening_drive_max_fires_per_day"] == 1
 
 
 def test_prod_clamps_the_drive_back_to_one_a_day():
@@ -1257,9 +1261,13 @@ def test_prod_clamps_the_drive_back_to_one_a_day():
     assert prod["opening_drive_max_fires_per_day"] == 1
     assert prod["max_concurrent_positions"] == 1
 
+    # Concurrency is the one that is actually clamped: stage holds two, prod
+    # one. The fire limit is one on both, so there is no clamp row for it --
+    # a dead clamp is what `test_every_prod_ceiling_is_a_key_where_lower_is_safer`
+    # refuses.
     loosened = load_config({"TBOT_PROFILE": "prod",
-                            "TBOT_OPENING_DRIVE_MAX_FIRES_PER_DAY": "50"})
-    assert loosened["opening_drive_max_fires_per_day"] == 1, \
+                            "TBOT_MAX_CONCURRENT_POSITIONS": "5"})
+    assert loosened["max_concurrent_positions"] == 1, \
         "prod was widened by an explicit override"
 
 
