@@ -651,6 +651,23 @@ def r17_no_premium_across_earnings(intent: OrderIntent, ctx: RuleContext) -> Ver
             "R17", f"inside the blackout for {event.name}: buying premium into a "
                    f"scheduled announcement measured -11% at t=19.55"
         )
+    if event is not None and event.kind == "macro":
+        # A macro release moves the whole tape at a published minute, so the
+        # window is intraday and narrow rather than the multi-day blackout
+        # above: 13:30-15:30 around an FOMC statement and its press conference,
+        # and 08:00-09:00 around an 08:30 BLS release, which closes before the
+        # opening bell and therefore refuses nothing.
+        #
+        # Narrow on purpose. The day-granularity window applied to the 2026
+        # FOMC, CPI and jobs calendars blocks 106 of 261 weekdays -- 41% of the
+        # trading year -- on a bot whose measured problem is that it trades too
+        # little. What this stops is one specific thing: opening a position
+        # into a binary that is about to print.
+        return Verdict.fail(
+            "R17", f"{event.name} is inside its release window "
+                   f"({event.when:%H:%M} ET); no new position into a scheduled "
+                   f"macro print"
+        )
 
     # Asked of `tbot.data.events` every time rather than bound at import, so a
     # refreshed calendar reaches the gate that reads it.

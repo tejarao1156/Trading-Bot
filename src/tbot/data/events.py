@@ -31,6 +31,8 @@ from tbot.data.news import EventClass, NewsCluster
 from tbot.market_calendar import ET
 
 __all__ = [
+    "MACRO_NOTE",
+    "MACRO_SCHEDULE",
     "SCHEDULED_CLASSES",
     "TSLA_SCHEDULE",
     "UNSCHEDULED_CLASSES",
@@ -75,6 +77,25 @@ class ScheduledEvent:
     confirmed: bool = False        # True only when the company has announced it
     blackout_days_before: int = 2
     note: str = ""
+    blackout_before: dt.timedelta | None = None
+    blackout_after: dt.timedelta | None = None
+    """An **intraday** window, for events measured in minutes rather than days.
+
+    A company announcement moves one stock and the premium builds over days, so
+    ``blackout_days_before`` is the right unit for earnings and deliveries. A
+    macro release does not work that way: it lands at a published minute, moves
+    the whole tape at once, and is over.
+
+    Measured before this existed: applying the day window to the 2026 FOMC, CPI
+    and Employment Situation calendars blocks **106 of 261 weekdays, 41% of the
+    trading year**. This repository has already paid for exactly that shape of
+    mistake once -- R17's spanning half against deliveries rejected 11 of 13
+    otherwise-actionable candidates in a live session -- and 41% would be the
+    same error an order of magnitude larger, on a bot whose measured problem is
+    that it trades too little.
+
+    When either is set, :meth:`window` uses them and ignores the day count.
+    """
 
     def __post_init__(self) -> None:
         # A naive datetime is an error, not a default-to-UTC. Guessing a zone is
@@ -103,6 +124,10 @@ class ScheduledEvent:
         mistake once, in R17's spanning half against deliveries: 11 of 13
         otherwise-actionable candidates rejected in a live simulated session.
         """
+        if self.blackout_before is not None or self.blackout_after is not None:
+            before = self.blackout_before or dt.timedelta(0)
+            after = self.blackout_after or dt.timedelta(0)
+            return (self.when - before, self.when + after)
         return (
             self.when - dt.timedelta(days=self.blackout_days_before),
             self.when + dt.timedelta(days=1),
@@ -266,6 +291,78 @@ _DELIVERIES_CADENCE = (
     "01-02, Q1 2026 04-02, Q2 2026 07-02, each read off the 8-K Tesla filed "
     "that day); unconfirmed by Tesla as of 2026-09-15")
 
+_FOMC_SOURCE = (
+    "federalreserve.gov/monetarypolicy/fomccalendars.htm, read 2026-09-15: the "
+    "2026 calendar lists eight two-day meetings with the statement released on "
+    "the second day. The 14:00 ET release time is the Fed's long-standing "
+    "practice, not a figure on that page, which is why `confirmed` is True for "
+    "the DATE and this note carries the caveat on the MINUTE")
+_BLS_CPI_SOURCE = (
+    "bls.gov/schedule/news_release/cpi.htm, read 2026-09-15: every 2026 CPI "
+    "release is published for 08:30 ET")
+_BLS_JOBS_SOURCE = (
+    "bls.gov/schedule/news_release/empsit.htm, read 2026-09-15: every 2026 "
+    "Employment Situation release is published for 08:30 ET")
+
+# An announcement plus the half hour before it and the press conference after.
+# Entries are refused inside this and nowhere else -- see `MACRO_NOTE` below.
+_FOMC_BEFORE = dt.timedelta(minutes=30)
+_FOMC_AFTER = dt.timedelta(minutes=90)
+
+# 08:30 releases get a window that CLOSES BEFORE THE OPENING BELL, deliberately.
+# It exists to colour the morning's news as scheduled rather than to refuse
+# anything: by 09:30 the number is an hour old and is already in the opening
+# print, which is the price the opening drive measures its move from. A window
+# that reached 09:46 would kill the drive on all 24 CPI and jobs days -- the
+# only strategy that has ever traded here -- for a risk that R10 already prices
+# directly off the volatility term structure rather than guessing from a date.
+_PREOPEN_BEFORE = dt.timedelta(minutes=30)
+_PREOPEN_AFTER = dt.timedelta(minutes=30)
+
+MACRO_NOTE = """Macro releases move the whole tape, and this bot trades one stock's options.
+
+They are here for two jobs and no others. They tell `classify_timing` that a
+morning's news is scheduled rather than a surprise, and the FOMC window refuses
+new entries while the statement and the press conference are happening.
+
+They deliberately do NOT trigger R17's blackout: that rule fires on
+`kind in ("earnings", "deliveries")`, and its measurement -- -11% at t=19.55 for
+premium bought into an announcement -- is about a single company's own event,
+not about a rate decision. Applying the day-granularity blackout to these
+calendars would block 41% of the trading year.
+"""
+
+def _fomc(month: int, day: int) -> ScheduledEvent:
+    """One FOMC statement. 14:00 ET, the second day of a two-day meeting."""
+    return ScheduledEvent(
+        f"FOMC statement {dt.date(2026, month, day):%b %-d}",
+        dt.datetime(2026, month, day, 14, 0, tzinfo=ET),
+        "macro", source=_FOMC_SOURCE, confirmed=True,
+        blackout_before=_FOMC_BEFORE, blackout_after=_FOMC_AFTER,
+        note="statement 14:00 ET, press conference 14:30; no new entries inside")
+
+
+def _bls(name: str, month: int, day: int, source: str) -> ScheduledEvent:
+    """One 08:30 ET Bureau of Labor Statistics release, before the open."""
+    return ScheduledEvent(
+        name, dt.datetime(2026, month, day, 8, 30, tzinfo=ET),
+        "macro", source=source, confirmed=True,
+        blackout_before=_PREOPEN_BEFORE, blackout_after=_PREOPEN_AFTER,
+        note="pre-open; the number is in the opening print the drive measures from")
+
+
+MACRO_SCHEDULE: list[ScheduledEvent] = [
+    # Statement released on the second day of each two-day meeting.
+    *(_fomc(m, d) for m, d in
+      ((1, 28), (3, 18), (4, 29), (6, 17), (7, 29), (9, 16), (10, 28), (12, 9))),
+    *(_bls(f"CPI {dt.date(2026, m, d):%b}", m, d, _BLS_CPI_SOURCE) for m, d in
+      ((1, 13), (2, 13), (3, 11), (4, 10), (5, 12), (6, 10),
+       (7, 14), (8, 12), (9, 11), (10, 14), (11, 10), (12, 10))),
+    *(_bls(f"jobs report {dt.date(2026, m, d):%b}", m, d, _BLS_JOBS_SOURCE)
+      for m, d in ((1, 9), (2, 11), (3, 6), (4, 3), (5, 8), (6, 5),
+                   (7, 2), (8, 7), (9, 4), (10, 2), (11, 6), (12, 4))),
+]
+
 TSLA_SCHEDULE: list[ScheduledEvent] = [
     ScheduledEvent("Q3 2026 deliveries", dt.datetime(2026, 10, 2, 9, 1, tzinfo=ET),
                    "deliveries", source=_DELIVERIES_CADENCE,
@@ -291,7 +388,10 @@ def classify_timing(cluster: NewsCluster, *, now: dt.datetime | None = None,
     A headline merely *announcing* a future event is scheduled news about it, not
     the event itself, and must not be treated as a reaction to trade.
     """
-    schedule = TSLA_SCHEDULE if schedule is None else schedule
+    # Both calendars: the company's own events and the macro releases are
+    # different risks refused by different rules, but "is now inside some
+    # published event window" is one question with one answer.
+    schedule = (TSLA_SCHEDULE + MACRO_SCHEDULE) if schedule is None else schedule
     now = now or cluster.first_seen or dt.datetime.now(dt.UTC)
 
     titles = " ".join(i.title for i in cluster.items)
@@ -315,7 +415,10 @@ def classify_timing(cluster: NewsCluster, *, now: dt.datetime | None = None,
 
 def upcoming_events(now: dt.datetime, *, days: int = 90,
                     schedule: list[ScheduledEvent] | None = None) -> list[ScheduledEvent]:
-    schedule = TSLA_SCHEDULE if schedule is None else schedule
+    # Both calendars: the company's own events and the macro releases are
+    # different risks refused by different rules, but "is now inside some
+    # published event window" is one question with one answer.
+    schedule = (TSLA_SCHEDULE + MACRO_SCHEDULE) if schedule is None else schedule
     horizon = now + dt.timedelta(days=days)
     return sorted(
         (e for e in schedule if now <= e.when <= horizon), key=lambda e: e.when
@@ -387,7 +490,10 @@ def is_in_event_window(now: dt.datetime,
                        schedule: list[ScheduledEvent] | None = None
                        ) -> ScheduledEvent | None:
     """The scheduled event whose blackout window contains ``now``, if any."""
-    schedule = TSLA_SCHEDULE if schedule is None else schedule
+    # Both calendars: the company's own events and the macro releases are
+    # different risks refused by different rules, but "is now inside some
+    # published event window" is one question with one answer.
+    schedule = (TSLA_SCHEDULE + MACRO_SCHEDULE) if schedule is None else schedule
     for event in schedule:
         if event.contains(now):
             return event
