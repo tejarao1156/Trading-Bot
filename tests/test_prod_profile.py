@@ -119,7 +119,6 @@ def test_every_prod_ceiling_is_a_key_where_lower_is_safer():
         "drawdown_halt_fraction",           # smaller share of the float lost
         "kill_switch_daily_loss_fraction",  # smaller share lost in one day
         "max_concurrent_positions",         # fewer positions open at once
-        "opening_drive_max_fires_per_day",  # fewer entries per session
     }
     assert set(PROD_CEILINGS) <= lower_is_safer, (
         f"{sorted(set(PROD_CEILINGS) - lower_is_safer)}: added to PROD_CEILINGS "
