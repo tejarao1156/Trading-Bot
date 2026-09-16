@@ -36,7 +36,7 @@ from tbot.compute.gex import compute_gex, gamma_profile, zero_gamma_level
 from tbot.compute.polarity import direction_for_cluster
 from tbot.compute.timeto import market_date
 from tbot.compute.watchlist import MIN_SAMPLE, Trigger
-from tbot.config import DEFAULTS
+from tbot.config import DEFAULTS, PAPER
 from tbot.data.chain import ChainSnapshot
 from tbot.data.events import (
     Timing,
@@ -2160,6 +2160,17 @@ def create_app(state: DashboardState) -> FastAPI:
             "capital": state.config.get("capital"),
             "symbol": state.config.get("symbol"),
             "cycles": len(view.cycles),
+            # Which objective function is in force. An operator must be able to
+            # see this without reading `.env`: paper is permitted to lose 80% of
+            # the float buying observations, prod is capped at 30%, and the two
+            # look identical from every other panel on this page. Served beside
+            # the loss limits themselves so the claim can be checked rather than
+            # trusted -- a badge reading "prod" above a 0.80 drawdown halt is
+            # the failure this exists to make visible.
+            "profile": state.config.get("profile", PAPER),
+            "drawdown_halt_fraction": state.config.get("drawdown_halt_fraction"),
+            "kill_switch_daily_loss_fraction":
+                state.config.get("kill_switch_daily_loss_fraction"),
         }
 
     @app.get("/api/drawdown")
