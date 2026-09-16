@@ -127,6 +127,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from tbot.compute.volatility import Richness, VolReading
+from tbot.config import PROD
 from tbot.data.bars import BarSeries
 from tbot.data.chain import ChainSnapshot, OptionQuote
 from tbot.market_calendar import ET, Session, session_for
@@ -506,6 +507,10 @@ def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
                             session_open=session_open, last=last, why=why,
                             bar_age_s=bar_age_s)
 
+    # Read off `config`, which `load_config`/`enforce_profile` set from the
+    # environment on every construction -- never passed in, so no caller can
+    # hand the drive a friendlier profile than the one the bot is running.
+    profile = str(config.get("profile", PROD)).strip().lower() or PROD
     if not bool(config.get("opening_drive_enabled", True)):
         return no("switched off in configuration")
     if not bool(config.get("learning_mode", True)):
@@ -514,19 +519,41 @@ def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
         # cycle this bot has ever run, so on its own it refused nothing.
         return no("live mode: the opening drive is a lab strategy and does not "
                   "run on the main desk")
-    if not bool(config.get("dry_run", True)):
-        # Orders are being submitted. The only question left is whether they
-        # leave the process, and the answer has to be evidence rather than an
-        # assumption in either direction.
-        if venue_is_remote is None:
-            return no("dry run is off and this cycle has no reading of where "
-                      "the desk's orders go, so it cannot be shown that they "
-                      "stay inside this process")
-        if venue_is_remote:
-            return no("dry run is off and the desk's venue is on the far side "
-                      "of a network, so an order from this path would reach a "
-                      "market: the opening drive is a lab strategy with a "
-                      "measured premium expectancy of -2% to -6%")
+    # **Whose money, not which network.** This asked `venue_is_remote`, and the
+    # docstring above says what it was really protecting: "the ceiling that
+    # exists for real money was off at exactly the moment real money could
+    # move". Remoteness was a proxy for real money, chosen because it could not
+    # be switched off by renaming an endpoint. Measured 2026-09-16, the proxy is
+    # wrong in BOTH directions:
+    #
+    #   too strict  Webull's account is a SANDBOX on the far side of a network.
+    #               Paper money, remote, and therefore barred -- so the strategy
+    #               that has produced every decision this bot has ever made
+    #               could not place a single one, and the learning loop sat at
+    #               5 observations with nothing arriving. Zero trades on
+    #               2026-09-16 for exactly this reason.
+    #   too loose   real money reached through an IN-PROCESS adapter reads
+    #               `remote=False`, and the drive would have fired straight into
+    #               it. The proxy protects the wrong case.
+    #
+    # `active_profile` answers the real question and cannot be renamed around
+    # either: it returns `prod` whenever credentials for any venue in
+    # `REAL_MONEY_VENUES` are present, whatever `TBOT_PROFILE` says, and an
+    # unparseable profile also reads `prod`. So the drive is barred exactly when
+    # the operator's own money could move, and runs when it cannot -- which is
+    # the sentence the docstring was always trying to write.
+    #
+    # `venue_is_remote` is still read, one line down, as a backstop for the case
+    # this cannot see: orders leaving the process on a paper profile with no
+    # recognised credentials at all.
+    if profile == PROD:
+        return no("prod: the opening drive is a lab strategy with a measured "
+                  "premium expectancy of -2% to -6% and does not run where the "
+                  "operator's own money can move")
+    if not bool(config.get("dry_run", True)) and venue_is_remote is None:
+        return no("dry run is off and this cycle has no reading of where the "
+                  "desk's orders go, so it cannot be shown whose money is at "
+                  "risk")
 
     session = session_for(local.date())
     if session is None:
