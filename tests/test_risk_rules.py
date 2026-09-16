@@ -364,19 +364,41 @@ def test_friction_accounts_for_both_legs_of_a_spread():
 
 # --------------------------------------------------- R15 concurrent exposure
 def test_r15_caps_the_number_of_open_positions():
-    d = evaluate(single_leg(), ctx(account=account(open_positions=3)))
-    assert "R15" in d.reason_codes
+    """Derived from the configured limit, not hardcoded beside it.
+
+    This read `open_positions=3` against a limit of 1, and went on passing when
+    the limit became 2. At 4 it finally stopped exercising R15 at all and the
+    refusal came back R16 -- a test named after one rule asserting another. The
+    slot count has moved three times in two days ($500 float -> $1,000 float ->
+    the operator's multi-position mandate); the test now moves with it.
+    """
+    limit = load_config(env={})["max_concurrent_positions"]
+    d = evaluate(single_leg(), ctx(account=account(open_positions=limit)))
+    assert "R15" in d.reason_codes, (
+        f"R15 did not fire with {limit} of {limit} slots taken; got {d.reason_codes}")
+
+    room = evaluate(single_leg(), ctx(account=account(open_positions=limit - 1)))
+    assert "R15" not in room.reason_codes, "R15 refused a position there was room for"
 
 
 def test_r15_caps_total_deployed_capital():
     """Four positions each inside the 25% per-position cap together committed
     88% of the account. A per-position limit says nothing about the portfolio.
     """
-    nearly_full = account(equity=5000.0, cash=500.0, buying_power=5000.0,
-                          maintenance_excess=5000.0, open_positions=1)
-    # deployed = 4500, already over 60% of equity
+    cfg = load_config(env={})
+    equity = 5000.0
+    # Deployed is equity minus cash, so size the cash to sit just OVER the
+    # configured ceiling whatever that ceiling is. Hardcoding "deployed = 4500"
+    # tested a 60% ceiling and silently stopped testing anything when the
+    # ceiling moved to 95%.
+    over = cfg["max_total_exposure_fraction"] + 0.02
+    nearly_full = account(equity=equity, cash=equity * (1.0 - over),
+                          buying_power=equity, maintenance_excess=equity,
+                          open_positions=1)
     d = evaluate(single_leg(), ctx(account=nearly_full))
-    assert "R15" in d.reason_codes
+    assert "R15" in d.reason_codes, (
+        f"R15 did not fire at {over:.0%} deployed against a "
+        f"{cfg['max_total_exposure_fraction']:.0%} ceiling; got {d.reason_codes}")
 
 
 def test_r15_allows_an_empty_account():

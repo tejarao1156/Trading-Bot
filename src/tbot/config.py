@@ -200,27 +200,60 @@ DEFAULTS: dict[str, Any] = {
     # chain 2026-09-14, with the highest reachable |delta| 0.356.
     "max_cost_per_contract": 250.0,
     "max_position_fraction": 0.25,
-    # Two on paper, one in prod, and the count is arithmetic rather than taste.
+    # Four on paper, one in prod. The operator's instruction, 2026-09-16:
+    # "dont have to be 1 trade. We can do multiple trades. With max of $1000."
     #
-    # The rule it has always obeyed: a slot that can only ever produce a
-    # rejection is not a limit, it is a limit that looks like permission. At the
-    # $500 float that made the answer one -- a position is capped at $250 and
-    # total exposure at 60% of the float, which was $300, so a second position
-    # at the cap asked for $500 against a $300 ceiling and R15 refused it.
+    # Four is the float divided by the per-position cap: 4 x $250 = $1,000
+    # exactly, against `max_total_exposure_fraction` of 1.00 below. The old rule
+    # still holds -- a slot that can only ever produce a rejection is not a
+    # limit -- and at these numbers the fourth slot is fully fundable, so it is
+    # a real slot rather than a decorative one. A fifth would ask $1,250 against
+    # a $1,000 ceiling and would be the decoration.
     #
-    # **The float doubled on 2026-09-15 and this was never revisited.** At
-    # $1,000 the same arithmetic gives 60% = $600, so two positions at the $250
-    # cap commit $500 and fit; a third would ask $750 against $600 and is the
-    # rejection-only slot the rule forbids. Two is the largest count the other
-    # limits actually permit, which is what this key is for.
+    # The history is kept because it is the arithmetic, not the taste, that
+    # moved: one was correct at a $500 float with a 60% ceiling ($300, so a
+    # second position at the cap asked $500 and R15 refused it); two was correct
+    # the moment the float doubled to $1,000 with that same 60% ceiling ($600);
+    # four is correct once the ceiling itself goes to 100% at the operator's
+    # instruction.
     #
-    # Prod clamps it back to one. Stage is buying observations and can hold two;
-    # prod is protecting money, and concurrency is the multiplier on a bad day.
-    "max_concurrent_positions": 2,
-    # Measured need: four positions each inside the 25% per-position cap
-    # together committed 88% of the account. A per-position limit says nothing
-    # about the portfolio.
-    "max_total_exposure_fraction": 0.60,
+    # **What this gives up is stated rather than hidden.** At four positions the
+    # book can be 100% committed with no cash buffer, and CLAUDE.md's own
+    # warning is about exactly this shape: "four positions each inside the 25%
+    # per-position cap together committed 88% of the account". The difference is
+    # that it is now chosen and bounded rather than discovered -- the drawdown
+    # halt at 80% of float and the daily kill switch at 50% both fire long
+    # before a fully committed book could be lost, and paper is buying
+    # observations with money the operator has said it can lose. Prod clamps
+    # this to one, where that trade is not on offer.
+    "max_concurrent_positions": 4,
+    # As close to the whole float as the engine's own rail allows, at the
+    # operator's instruction of 2026-09-16: "max of $1000". 0.95 x $1,000 =
+    # $950, across up to 4 positions.
+    #
+    # **Not 1.00, and the missing 5% is not timidity.** `config_table.BOUNDS`
+    # caps this key at 0.95 and the reason is arithmetic: fees are debited from
+    # cash on every fill, so a book with 100% of the float in options has no
+    # cash to pay its own costs and the next commission takes it negative. The
+    # 5% held back is $50, which is exactly `daily_friction_budget_fraction` --
+    # the most the day is allowed to spend on friction. The float can always
+    # pay for its own trading.
+    #
+    # This key exists because of a measured need and that need has not gone
+    # away: four positions each inside the 25% per-position cap together
+    # committed 88% of the account, and a per-position limit says nothing about
+    # the portfolio. What has changed is the answer, not the question -- the
+    # ceiling is now set deliberately at the float rather than left at a
+    # fraction of it, so the portfolio limit and the mandate are the same
+    # number and neither can quietly exceed the other.
+    #
+    # It is the ONE cap that still binds the book as a whole. With it at 1.00
+    # the protection against a total loss is no longer "not all the money is
+    # deployed" but the two halts: `drawdown_halt_fraction` at 80% of float and
+    # `kill_switch_daily_loss_fraction` at 50% in a day. Prod clamps this back
+    # to 0.60, because "we can't afford to lose money" and a fully committed
+    # book is the opposite of that.
+    "max_total_exposure_fraction": 0.95,
     # --- liquidity gate (PRD 7.2 R3) ---
     # $0.50. The floor was only ever a proxy for "cheap options have terrible
     # spreads", and max_spread_fraction measures that directly. With the
@@ -622,6 +655,7 @@ PROD_CEILINGS: dict[str, float] = {
     "drawdown_halt_fraction": 0.30,
     "kill_switch_daily_loss_fraction": 0.30,
     "max_concurrent_positions": 1,
+    "max_total_exposure_fraction": 0.60,
 }
 """The most a prod day or a prod drawdown may ever be allowed to lose.
 

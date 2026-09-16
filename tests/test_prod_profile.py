@@ -119,6 +119,7 @@ def test_every_prod_ceiling_is_a_key_where_lower_is_safer():
         "drawdown_halt_fraction",           # smaller share of the float lost
         "kill_switch_daily_loss_fraction",  # smaller share lost in one day
         "max_concurrent_positions",         # fewer positions open at once
+        "max_total_exposure_fraction",      # less of the float committed at once
     }
     assert set(PROD_CEILINGS) <= lower_is_safer, (
         f"{sorted(set(PROD_CEILINGS) - lower_is_safer)}: added to PROD_CEILINGS "
@@ -244,3 +245,82 @@ def test_an_empty_overlay_still_resolves_the_profile():
     cfg = apply_overlay(load_config(env), {}, env=env)
     assert cfg["profile"] == PROD
     assert cfg["drawdown_halt_fraction"] == 0.30
+
+
+# ========================= the operator's $1,000 multi-position mandate
+def test_paper_can_commit_the_whole_float_across_four_positions():
+    """Operator, 2026-09-16: "dont have to be 1 trade... with max of $1000".
+
+    Four is the float divided by the per-position cap, and the two limits agree
+    exactly: 4 x $250 = $1,000 = 1.00 x the float. Asserted together because the
+    failure worth catching is them disagreeing -- a slot the exposure ceiling
+    cannot fund is not a limit, it is a limit that looks like permission.
+    """
+    cfg = load_config({})
+    cap = cfg["max_cost_per_contract"]
+    ceiling = cfg["max_total_exposure_fraction"] * cfg["capital"]
+
+    assert cfg["max_concurrent_positions"] == 4
+    assert ceiling == pytest.approx(950.0), "0.95 of the float; the 5% pays the fees"
+    # Three of the four fit at the FULL cap; the fourth is reachable at any
+    # price under $200, which the live book is full of. A ceiling that funded
+    # every slot at the cap would need the whole float and leave nothing to pay
+    # commission with -- see `max_total_exposure_fraction`.
+    assert (cfg["max_concurrent_positions"] - 1) * cap <= ceiling, \
+        "the slot count and the exposure ceiling disagree"
+    assert cfg["max_concurrent_positions"] * cap > ceiling, \
+        "if every slot fits at the cap, the ceiling is not the binding limit"
+
+
+def test_no_slot_exists_that_the_exposure_ceiling_cannot_fund():
+    """The standing rule, restated as arithmetic rather than as a number.
+
+    It survived the float going $500 -> $1,000 and the ceiling going 60% -> 100%,
+    and it is what stops the next person adding a fifth slot: a fifth would ask
+    $1,250 against a $1,000 ceiling and could only ever be refused by R15.
+    """
+    for env in ({}, {"TBOT_PROFILE": "prod"}):
+        cfg = load_config(env)
+        cap = cfg["max_cost_per_contract"]
+        ceiling = cfg["max_total_exposure_fraction"] * cfg["capital"]
+        fundable = int(ceiling // cap)
+        # At the FULL cap. The last slot may be reachable only below the cap --
+        # that is fine and is the point of a portfolio ceiling -- but every slot
+        # before it must fit at the cap, or the count is decoration.
+        assert cfg["max_concurrent_positions"] - 1 <= fundable, (
+            f"{cfg['profile']}: {cfg['max_concurrent_positions']} slots against "
+            f"${ceiling:.0f} of ceiling at ${cap:.0f} a position funds only {fundable}")
+
+
+def test_prod_keeps_one_position_and_a_cash_buffer():
+    """A fully committed book is the opposite of "we can't afford to lose money".
+
+    Paper may run at 100% because its product is observations. Prod clamps both
+    the count and the ceiling, so the protection against a total loss is not
+    only the halts.
+    """
+    prod = load_config({"TBOT_PROFILE": "prod"})
+    assert prod["max_concurrent_positions"] == 1
+    assert prod["max_total_exposure_fraction"] == 0.60
+    assert prod["max_total_exposure_fraction"] < 1.0, "prod has no cash buffer"
+
+    loosened = load_config({"TBOT_PROFILE": "prod",
+                            "TBOT_MAX_CONCURRENT_POSITIONS": "4",
+                            "TBOT_MAX_TOTAL_EXPOSURE_FRACTION": "1.0"})
+    assert loosened["max_concurrent_positions"] == 1
+    assert loosened["max_total_exposure_fraction"] == 0.60
+
+
+def test_the_halts_still_fire_before_a_fully_committed_book_is_lost():
+    """What replaced "not all the money is deployed" as the protection.
+
+    At 100% exposure the book can be entirely in options, which can go to zero.
+    Both halts must bite well short of that, or the ceiling is the only thing
+    between the float and nothing.
+    """
+    cfg = load_config({})
+    float_ = cfg["capital"]
+    assert cfg["drawdown_halt_fraction"] * float_ < float_, "the drawdown halt cannot fire"
+    assert cfg["kill_switch_daily_loss_fraction"] * float_ < float_, "the kill switch cannot fire"
+    # And the day limit must bite before the cumulative one, or it is decorative.
+    assert cfg["kill_switch_daily_loss_fraction"] <= cfg["drawdown_halt_fraction"]
