@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import math
 import os
 import signal
 import threading
@@ -1305,6 +1306,34 @@ def underlying_age_s(snapshot: ChainSnapshot, state: DashboardState,
     return snapshot.data_age_s
 
 
+# TSLA's median absolute move over one five-minute bar, in dollars. Measured
+# 2026-09-16 over 374 bars of the live series: median |close-open| = $0.41,
+# against a median bar RANGE of $0.86. The NET move is the right one here --
+# a position is opened and closed at two instants, not at the high and the low.
+#
+# Stated as a constant rather than recomputed per cycle because it is used to
+# ORDER candidates, and an ordering is unchanged by a common factor: scaling
+# every contract's payoff by the same number leaves the ranking identical. It
+# affects the absolute hit-rate figure this function reports, which is why the
+# figure is documented as indicative. When the option-book recorder has a month
+# of data this becomes a measurement per regime rather than one constant.
+_MEDIAN_5M_MOVE = 0.41
+_BARS_PER_HOUR = 12.0
+
+
+def _median_move(hold_hours: float) -> float:
+    """Median absolute move of the underlying over ``hold_hours``, in dollars.
+
+    Square-root-of-time from the five-minute measurement. Diffusion scaling is
+    an assumption, and it is the conservative one for ranking: it neither
+    rewards nor punishes any particular tenor, so the ordering it produces is
+    driven by delta and cost -- which are measured per contract -- rather than
+    by a guess about how this symbol trends.
+    """
+    bars = max(hold_hours, 0.0) * _BARS_PER_HOUR
+    return _MEDIAN_5M_MOVE * math.sqrt(max(bars, 1e-9))
+
+
 def _opening_drive_intents(
     snapshot: ChainSnapshot, result: CycleResult, *, config: dict,
     state: DashboardState, drive_log: OpeningDriveLog, surface, asof: dt.date,
@@ -2301,7 +2330,57 @@ def _make_proposer(config: dict, state: DashboardState,
             hold = exit_rules.max_hold_hours / SESSION_HOURS
             return friction + decay * hold * 100.0 * intent.quantity
 
-        intents.sort(key=_round_trip_cost)
+        def _hit_rate_needed(intent) -> float:
+            """The share of trades this contract must win to break even.
+
+            **The cost was already right; the payoff was missing.** The sort
+            above ranks by `friction + decay`, which is what a round trip
+            COSTS. It never asks what the contract PAYS -- and that is decided
+            by delta, because delta is how much of the underlying's move the
+            option actually captures. Ranking on cost alone therefore ranks on
+            cheapness, and the cheapest options on this board are the far
+            out-of-the-money ones that barely move.
+
+            Measured on the recorded book, 2026-09-16, 293 contracts affordable
+            under the real $250 cap:
+
+                                delta   spread   theta(2h)   must win
+                best contract   0.072    $2.00     $3.38        70.0%
+                worst           0.022   $17.00     $1.43       270.2%
+
+            The live sort picks near the bottom of that range -- delta 0.017 to
+            0.039 -- because those cost least. Same signal, same account, same
+            eighteen rules, and a bar two hundred points higher.
+
+            `cost` is `_round_trip_cost`, unchanged and reused rather than
+            recomputed, so the two rankings cannot drift apart. `pays` is the
+            median absolute move of the underlying over the hold, converted
+            through delta. A contract with no delta cannot be ranked and sorts
+            last rather than first: unknown is not the favourable value.
+
+            This is a RELATIVE ordering, not a claim that any contract is
+            profitable. Every number here says the opposite -- 70% is far above
+            anything this bot has been shown to predict. It picks the least bad
+            of what the rules already permitted.
+            """
+            cost = _round_trip_cost(intent)
+            if cost == float("inf"):
+                return float("inf")
+            hold_h = exit_rules.max_hold_hours
+            pays = 0.0
+            for leg in intent.legs:
+                dl = leg.quote.delta
+                if dl is None:
+                    return float("inf")
+                pays += abs(dl) * leg.ratio
+            pays *= _median_move(hold_h) * 100.0 * intent.quantity
+            if pays <= 0.0:
+                return float("inf")
+            return (pays + cost) / (2.0 * pays)
+
+        # Least-bad first. `_round_trip_cost` is kept as the tie-break so a
+        # contract that cannot be ranked on payoff still orders sensibly.
+        intents.sort(key=lambda i: (_hit_rate_needed(i), _round_trip_cost(i)))
         return drive_intents + intents
 
     return propose
