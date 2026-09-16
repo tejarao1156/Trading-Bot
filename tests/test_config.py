@@ -284,7 +284,6 @@ _PENDING_KEYS = frozenset({
     "chain_poll_seconds",
     "news_poll_seconds",
     "supabase_url",
-    "parquet_dir",
     "source_cboe_enabled",
     "source_alpaca_enabled",
     "source_x_syndication_enabled",
@@ -295,8 +294,11 @@ _PENDING_KEYS = frozenset({
 # the database: load_config turns it into ``sqlite_path``, and app.py opens that.
 # Derivation inside load_config is not counted as a read in general, because a
 # key can be turned into another key without either ever reaching the system —
-# which is exactly how ``parquet_dir`` came to look wired while nothing has ever
-# written a parquet file.
+# which is exactly how ``parquet_dir`` came to look wired for the whole life of
+# this project while nothing had ever written a parquet file. It is off this
+# list now because ``storage/option_book.py`` names it and ``app.py`` hands it
+# to a recorder that runs every cycle; the rule is unchanged, the key simply
+# grew a reader.
 _LIVE_BY_DERIVATION = frozenset({"data_dir"})
 
 
