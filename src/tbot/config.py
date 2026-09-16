@@ -200,12 +200,23 @@ DEFAULTS: dict[str, Any] = {
     # chain 2026-09-14, with the highest reachable |delta| 0.356.
     "max_cost_per_contract": 250.0,
     "max_position_fraction": 0.25,
-    # One, and at a $500 float it is the only count the other limits permit. A
-    # position is capped at $250 and total exposure at 60% of the float, which
-    # is $300, so a second position at the cap would ask for $500 against that
-    # $300 ceiling and R15 would refuse it. A slot that can only ever produce a
-    # rejection is not a limit, it is a limit that looks like permission.
-    "max_concurrent_positions": 1,
+    # Two on paper, one in prod, and the count is arithmetic rather than taste.
+    #
+    # The rule it has always obeyed: a slot that can only ever produce a
+    # rejection is not a limit, it is a limit that looks like permission. At the
+    # $500 float that made the answer one -- a position is capped at $250 and
+    # total exposure at 60% of the float, which was $300, so a second position
+    # at the cap asked for $500 against a $300 ceiling and R15 refused it.
+    #
+    # **The float doubled on 2026-09-15 and this was never revisited.** At
+    # $1,000 the same arithmetic gives 60% = $600, so two positions at the $250
+    # cap commit $500 and fit; a third would ask $750 against $600 and is the
+    # rejection-only slot the rule forbids. Two is the largest count the other
+    # limits actually permit, which is what this key is for.
+    #
+    # Prod clamps it back to one. Stage is buying observations and can hold two;
+    # prod is protecting money, and concurrency is the multiplier on a bad day.
+    "max_concurrent_positions": 2,
     # Measured need: four positions each inside the 25% per-position cap
     # together committed 88% of the account. A per-position limit says nothing
     # about the portfolio.
@@ -521,6 +532,24 @@ DEFAULTS: dict[str, Any] = {
     # chart reads as absent anyway, so the drive can never be the one component
     # still trusting a series the rest of the system has given up on.
     "opening_drive_max_bar_age_s": 780.0,
+    # How many times the drive may fire in one session. **The only cap the
+    # ledger shows actually biting**: of 1,514 refusals recorded across
+    # 2026-09-14 and 09-15, fourteen read "opening drive: already fired today",
+    # and not one refusal in the whole ledger came from a numbered risk rule --
+    # no candidate has ever reached the risk engine, so the money limits have
+    # never refused anything. Loosening those would change nothing; this is the
+    # cap that costs observations.
+    #
+    # Twenty on paper is not a target, it is the absence of one: the drive fires
+    # only inside the opening window, only on a qualifying move, and only when
+    # `max_concurrent_positions` leaves a slot, so those three bound it long
+    # before this does. It is a finite number rather than no check at all
+    # because an unbounded loop with a bug in it is how a paper account submits
+    # four hundred orders in a session.
+    #
+    # Prod clamps it to one, which is the strategy as designed and measured: one
+    # contract, once a day, in the direction of the move.
+    "opening_drive_max_fires_per_day": 20,
     # The Strategy Lab. On by default because it is the run's main generator of
     # learning data: one configuration produces about thirty outcomes in a
     # fortnight, which is exactly the sample floor with nothing to compare
@@ -580,6 +609,8 @@ ENV_OVERRIDES: dict[str, str] = {
 PROD_CEILINGS: dict[str, float] = {
     "drawdown_halt_fraction": 0.30,
     "kill_switch_daily_loss_fraction": 0.30,
+    "max_concurrent_positions": 1,
+    "opening_drive_max_fires_per_day": 1,
 }
 """The most a prod day or a prod drawdown may ever be allowed to lose.
 
@@ -594,10 +625,18 @@ and looking exactly like an intended override. A clamp cannot be.
 0.50, which are not oversights: paper is buying observations with money it has
 already decided it can lose.
 
-Keys here must be fractions where **lower is safer**. A key where lower means
-looser would be silently inverted by the clamp, and
-``test_every_prod_ceiling_is_a_key_where_lower_is_safer`` fails the build rather
-than asking anyone to remember that.
+Every key here must be one where **lower is safer**, because the clamp is
+``min``. A key where lower means *looser* -- a minimum-confidence floor, a
+minimum premium -- would be silently inverted, tightening nothing and loosening
+the gate it was meant to enforce. ``test_every_prod_ceiling_is_a_key_where_lower_is_safer``
+fails the build rather than asking anyone to remember that.
+
+The two counts are here for the same reason as the two fractions. Concurrency is
+the multiplier on a bad day: prod holds one position, stage holds the two the
+exposure ceiling permits. And the drive fires once a day in prod, which is the
+strategy as designed and measured -- one contract, once a day, in the direction
+of the move -- against twenty on stage, which is not a target but the absence of
+one.
 """
 
 _BOOL_TRUE = frozenset({"true", "1", "yes", "on"})

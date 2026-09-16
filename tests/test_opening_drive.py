@@ -63,6 +63,24 @@ def _series(day: dt.date, *, open_px: float, last_px: float,
 
 @pytest.fixture()
 def config():
+    """Defaults, but pinned to ONE fire a day.
+
+    Most tests in this file were written when the drive fired once a session by
+    construction, and they are about the cap *mechanism* -- a restart not
+    re-firing, an unreadable log refusing -- not about the number. Paper's
+    default became 20 when stage was allowed to trade freely, which would have
+    silently turned every one of them into a test of nothing.
+
+    So the number is stated here rather than inherited. `paper_config` below is
+    the other half, and `test_the_paper_profile_may_fire_more_than_once` is what
+    guards the new behaviour.
+    """
+    return load_config({}) | {"opening_drive_max_fires_per_day": 1}
+
+
+@pytest.fixture()
+def paper_config():
+    """Defaults as they actually ship on stage, fire limit included."""
     return load_config({})
 
 
@@ -571,7 +589,14 @@ def _application(tmp_path, chain, series, *, ticks=(9, 43), env=None):
     """
     from tbot.app import build
 
+    # ONE fire a day unless a test says otherwise, stated rather than inherited.
+    # These end-to-end tests are about the cap mechanism -- a restart not
+    # re-firing, a second cycle in one process not re-firing -- and paper's
+    # shipping default became 20 when stage was allowed to trade freely. A test
+    # that inherits a limit which later moves stops testing what it is named
+    # after, silently, which is the failure this file has already paid for once.
     app = build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "false",
+                 "TBOT_OPENING_DRIVE_MAX_FIRES_PER_DAY": "1",
                  **(env or {})})
     app.engine.fetch_chain = lambda now: chain
     app.engine.fetch_news = lambda now: []
@@ -1200,3 +1225,94 @@ def test_an_unreadable_theta_is_refused_rather_than_read_as_free(config):
                    theta=0.0, **_at(0.6, config))
     assert select_contract(_snapshot([blank]), _reading(),
                            asof=DAY, config=config) is None
+
+
+# ============================ stage trades freely; prod fires once, as designed
+def test_the_paper_profile_may_fire_more_than_once_in_a_session(paper_config, log):
+    """Stage is buying observations, and this was the only cap actually biting.
+
+    Of 1,514 refusals recorded on 2026-09-14 and 09-15, fourteen read "opening
+    drive: already fired today" -- and not one came from a numbered risk rule,
+    because no candidate has ever reached the risk engine. The money limits have
+    never refused anything, so loosening those would have changed nothing.
+    """
+    series = _series(DAY, open_px=400.0, last_px=402.0)
+    assert paper_config["opening_drive_max_fires_per_day"] > 1
+
+    for n in range(3):
+        assert read_drive(now=_et(DAY, 9, 46), series=series,
+                          config=paper_config, drive_log=log).fires is True, \
+            f"stage refused fire {n + 1}"
+        log.record(DAY, occ_symbol="TSLA260911C00400000", direction="up",
+                   move=0.005, at=_et(DAY, 9, 46))
+
+    assert log.fires_on(DAY) == 3
+
+
+def test_prod_clamps_the_drive_back_to_one_a_day():
+    """The strategy as designed and measured: one contract, once a day."""
+    from tbot.config import load_config
+
+    prod = load_config({"TBOT_PROFILE": "prod"})
+    assert prod["opening_drive_max_fires_per_day"] == 1
+    assert prod["max_concurrent_positions"] == 1
+
+    loosened = load_config({"TBOT_PROFILE": "prod",
+                            "TBOT_OPENING_DRIVE_MAX_FIRES_PER_DAY": "50"})
+    assert loosened["opening_drive_max_fires_per_day"] == 1, \
+        "prod was widened by an explicit override"
+
+
+def test_the_fire_count_survives_a_restart(tmp_path, paper_config):
+    """The original defect, which raising the limit must not reintroduce.
+
+    An in-memory counter is reset inside the twelve-minute window it guards --
+    this bot restarted six times in four days. The count, not merely the date,
+    has to be on disk.
+    """
+    path = tmp_path / "opening_drive.json"
+    before = OpeningDriveLog(path=path)
+    for _ in range(2):
+        before.record(DAY, occ_symbol="TSLA260911C00400000", direction="up",
+                      move=0.005, at=_et(DAY, 9, 46))
+    assert before.fires_on(DAY) == 2
+
+    after = OpeningDriveLog(path=path)          # a fresh process
+    assert after.fires_on(DAY) == 2, "the count did not survive the restart"
+
+    at_limit = paper_config | {"opening_drive_max_fires_per_day": 2}
+    series = _series(DAY, open_px=400.0, last_px=402.0)
+    assert read_drive(now=_et(DAY, 9, 50), series=series,
+                      config=at_limit, drive_log=after).fires is False
+
+
+def test_a_row_written_before_the_count_existed_means_one_not_zero():
+    """Absent is not zero here.
+
+    The file is the durable record of a strategy that fired once a day by
+    construction, so a row with no `fires` field describes one fire. Reading it
+    as zero would hand a fresh entry to every day already spent.
+    """
+    log_ = OpeningDriveLog()
+    log_.days[DAY.isoformat()] = {"occ_symbol": "X", "direction": "up",
+                               "at": "2026-09-11T09:46:00-04:00"}
+    assert log_.fires_on(DAY) == 1
+    assert log_.blocked(DAY, limit=1) is not None
+    assert log_.blocked(DAY, limit=2) is None
+
+
+def test_an_unparseable_fire_count_is_read_as_spent():
+    """A hand-edited row that will not parse must not hand out free entries."""
+    log_ = OpeningDriveLog()
+    log_.days[DAY.isoformat()] = {"occ_symbol": "X", "direction": "up",
+                               "at": "?", "fires": "lots"}
+    assert log_.fires_on(DAY) > 1_000
+    assert log_.blocked(DAY, limit=20) is not None
+
+
+def test_blocked_defaults_to_the_strict_reading():
+    """A caller that forgets the limit gets prod's number, not stage's."""
+    log_ = OpeningDriveLog()
+    log_.days[DAY.isoformat()] = {"occ_symbol": "X", "direction": "up", "at": "?",
+                               "fires": 1}
+    assert log_.blocked(DAY) is not None

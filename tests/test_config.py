@@ -153,7 +153,12 @@ def test_the_defaults_describe_the_account_that_actually_exists():
     cfg = load_config(env={})
     assert cfg["capital"] == 1000.0
     assert cfg["drawdown_halt_fraction"] == 0.80
-    assert cfg["max_concurrent_positions"] == 1
+    # Two on stage since 2026-09-15: at the $1,000 float the 60% exposure
+    # ceiling is $600 and two positions at the $250 cap commit $500, so the
+    # second slot can actually produce a fill rather than only a rejection. A
+    # third would ask $750 against $600 and is the rejection-only slot the key's
+    # own rule forbids. `load_config({"TBOT_PROFILE": "prod"})` gives 1.
+    assert cfg["max_concurrent_positions"] == 2
     assert cfg["max_cost_per_contract"] == 250.0
     assert cfg["daily_trading_budget"] == 900.0
     assert cfg["kill_switch_daily_loss_fraction"] == 0.50
