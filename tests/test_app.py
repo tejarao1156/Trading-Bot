@@ -962,8 +962,21 @@ def test_the_lab_still_sees_the_market_inside_the_flatten_window(app,
     from tbot.market_calendar import ET
 
     ran: list = []
-    app.lab = type("L", (), {"run_cycle": lambda self, view, now=None:
-                             ran.append(view)})()
+    # The double takes `capability_level` because the real `run_cycle` does.
+    # It recorded `(view, now)` only, so when the real signature grew the
+    # parameter this test went on passing while the live caller was still
+    # omitting it -- every lab round trip stamped "" and the readiness gate
+    # grading zero trades. A double that is kinder than the thing it stands in
+    # for is how that stays invisible, so this one records the level and
+    # `test_the_lab_is_told_which_capability_level_it_ran_at` asserts on it.
+    ran: list = []
+    levels: list = []
+
+    def _run_cycle(self, view, now=None, capability_level=None):
+        ran.append(view)
+        levels.append(capability_level)
+
+    app.lab = type("L", (), {"run_cycle": _run_cycle})()
     app.engine.last_snapshot = _chain_for_lab()
     app.engine.last_clusters = []
     # Mid-session with a chain in hand: the desk is at full capability and is
@@ -986,8 +999,21 @@ def test_the_lab_never_runs_the_same_view_twice(app):
     from tbot.market_calendar import ET
 
     ran: list = []
-    app.lab = type("L", (), {"run_cycle": lambda self, view, now=None:
-                             ran.append(view)})()
+    # The double takes `capability_level` because the real `run_cycle` does.
+    # It recorded `(view, now)` only, so when the real signature grew the
+    # parameter this test went on passing while the live caller was still
+    # omitting it -- every lab round trip stamped "" and the readiness gate
+    # grading zero trades. A double that is kinder than the thing it stands in
+    # for is how that stays invisible, so this one records the level and
+    # `test_the_lab_is_told_which_capability_level_it_ran_at` asserts on it.
+    ran: list = []
+    levels: list = []
+
+    def _run_cycle(self, view, now=None, capability_level=None):
+        ran.append(view)
+        levels.append(capability_level)
+
+    app.lab = type("L", (), {"run_cycle": _run_cycle})()
     app.engine.last_snapshot = _chain_for_lab()
     app.engine.last_clusters = []
     app.engine.ladder._level = Level.L4_FULL

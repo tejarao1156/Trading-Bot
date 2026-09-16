@@ -253,8 +253,14 @@ def calibrate(
         # true. A path whose costs are incomplete reports its net as unknown.
         priced = [r for r in rows if r.outcome.friction is not None
                   and r.outcome.fees is not None]
-        net = (round(sum(r.outcome.realised_pnl - r.outcome.friction
-                         - r.outcome.fees for r in priced), 2)
+        # Fees only: the crossing is already inside `realised_pnl` (see
+        # `Outcome.gross_pnl`), so subtracting `friction` as well charged the
+        # spread twice and made every path look worse than it was. `priced`
+        # still requires BOTH costs to have been measured -- an unmeasured
+        # friction means the row's costs are incomplete and its net is unknown,
+        # which is a different claim from "friction was zero".
+        net = (round(sum(r.outcome.realised_pnl - r.outcome.fees
+                         for r in priced), 2)
                if len(priced) == len(rows) else None)
         entry = {"n": len(rows), "wins": wins, "net_after_costs": net,
                  "priced": len(priced)}

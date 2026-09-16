@@ -1364,7 +1364,11 @@ def _readiness_view(state: DashboardState) -> dict[str, Any]:
 
         def __init__(self, refl):
             o = refl.outcome
-            self.net = o.realised_pnl - o.total_cost
+            # Fees, not `total_cost`. `total_cost` is friction + fees, and
+            # the friction half is already inside `realised_pnl`; charging it
+            # again flipped `won` on any trade whose gross move was smaller
+            # than its own spread.
+            self.net = o.realised_pnl - (o.fees or 0.0)
             self.opened = entry_date(loop, refl.decision_id)
             self.won = self.net > 0
 

@@ -684,7 +684,20 @@ class Application:
                 config=self.config,
                 confidence_ceiling=self.engine.ladder.level.confidence_ceiling)
         self._last_lab_snapshot = snapshot
-        self.lab.run_cycle(view, now=now)
+        # The ladder's level, passed rather than defaulted. `run_cycle` grew
+        # this parameter the same day and this caller was not updated with it,
+        # so every lab round trip was stamped `""`: `usable_for_learning` was
+        # False on all of them, `taken_while_healthy()` was empty, and
+        # `readiness()` graded **zero** trades. Measured on the live journal --
+        # 12 open rows, all `capability_level: ""`, none L4 or L3 -- and the
+        # lab produces 100% of the go-live evidence, so the one number the
+        # cutover depends on was computed from an empty sample and reported as
+        # a verdict. The same shape as `refresh_rates` and `publish_cycle`:
+        # built, tested, and reached by nobody.
+        # The enum itself: `_capability` accepts the enum, its value or its
+        # name, and says that which one the caller holds is not its business.
+        self.lab.run_cycle(view, now=now,
+                           capability_level=self.engine.ladder.level)
 
     def _record_history(self) -> None:
         """Write the cycle to local disk, then copy what is new to Postgres.

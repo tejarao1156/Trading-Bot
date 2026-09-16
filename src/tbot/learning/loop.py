@@ -305,7 +305,19 @@ class LearningLoop:
                     if spot_out is not None and entry["spot"] else None)
             g = entry.get("greeks") or {}
             split = attribute(
-                net=realised - (friction or 0.0) - (fees or 0.0),
+                # Fees only. `Portfolio.apply_fill` books `realised` as
+                # `(price - avg_cost) * 100 * closing * direction` from FILL
+                # prices, so the crossing is already inside it -- which is
+                # exactly what `Outcome.gross_pnl` says when it recovers the
+                # gross move as `realised_pnl + friction`. Subtracting friction
+                # here charged the same dollars a second time, and on the five
+                # live lessons it understated every net by its own friction:
+                # $11, $7, $10, $4, $2. `_read` selects the verdict on
+                # `net > 0`, so a trade that realised +$5 against $11 of spread
+                # was graded "wrong on direction" about a move that went the
+                # right way. Fees are a separate counter that never touches
+                # `realised`, so they are still subtracted.
+                net=realised - (fees or 0.0),
                 entry_price=entry["price"],
                 exit_price=exit_price if exit_price is not None else entry["price"],
                 quantity=entry.get("quantity", 1),
