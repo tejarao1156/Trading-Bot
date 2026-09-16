@@ -172,3 +172,61 @@ def test_the_profile_key_is_overridable_like_every_other_key():
     only while `profile` is actually a key in the table."""
     from tbot.config import ENV_OVERRIDES
     assert ENV_OVERRIDES["TBOT_PROFILE"] == "profile"
+
+
+# ================= the settings table does not get a vote on whose money it is
+def test_a_settings_row_cannot_pin_a_real_money_host_to_paper():
+    """The table is shared and durable; the profile answers "whose money is this".
+
+    `validate_overlay` accepted `{"profile": "paper"}` without complaint, and
+    `apply_overlay` runs after `load_config`, so one row could run Robinhood
+    under a halt permitting the loss of 80% of the float. It does not look like
+    an error -- a settings row looks like policy.
+    """
+    from tbot.storage.config_sync import apply_overlay
+
+    env = {"HOOD_TOKEN": "t"}
+    cfg = apply_overlay(load_config(env), {"profile": "paper"}, env=env)
+    assert cfg["profile"] == PROD
+    assert cfg["drawdown_halt_fraction"] == 0.30
+
+
+def test_a_settings_row_cannot_widen_prod_limits():
+    """The other half: the row need not mention the profile to defeat it."""
+    from tbot.storage.config_sync import apply_overlay
+
+    env = {"TBOT_PROFILE": "prod"}
+    cfg = apply_overlay(load_config(env), {"drawdown_halt_fraction": 0.9,
+                                           "kill_switch_daily_loss_fraction": 0.9},
+                        env=env)
+    assert cfg["drawdown_halt_fraction"] == 0.30
+    assert cfg["kill_switch_daily_loss_fraction"] == 0.30
+
+
+def test_a_settings_row_may_still_tighten_prod_and_may_do_anything_on_paper():
+    """The clamp must not turn into "the table is ignored"."""
+    from tbot.storage.config_sync import apply_overlay
+
+    prod_env = {"TBOT_PROFILE": "prod"}
+    tightened = apply_overlay(load_config(prod_env),
+                              {"drawdown_halt_fraction": 0.1}, env=prod_env)
+    assert tightened["drawdown_halt_fraction"] == 0.10, "a stricter row was discarded"
+
+    paper = apply_overlay(load_config({}), {"drawdown_halt_fraction": 0.9}, env={})
+    assert paper["profile"] == PAPER
+    assert paper["drawdown_halt_fraction"] == 0.90, "the clamp leaked into paper"
+
+
+def test_an_empty_overlay_still_resolves_the_profile():
+    """The early return for "no rows" skipped the enforcement on the first pass.
+
+    An unreachable Postgres yields `{}`, which is exactly the moment an operator
+    has least visibility -- and the state in which the profile most needs to be
+    the one thing still decided correctly.
+    """
+    from tbot.storage.config_sync import apply_overlay
+
+    env = {"IBKR_ACCOUNT": "U1"}
+    cfg = apply_overlay(load_config(env), {}, env=env)
+    assert cfg["profile"] == PROD
+    assert cfg["drawdown_halt_fraction"] == 0.30

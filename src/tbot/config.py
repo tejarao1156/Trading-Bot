@@ -19,9 +19,20 @@ from typing import Any
 
 log = logging.getLogger(__name__)
 
-__all__ = ["DEFAULTS", "ENV_OVERRIDES", "PAPER", "PROD", "PROD_CEILINGS",
-           "REAL_MONEY_VENUES", "ConfigError", "active_profile", "env_set_keys",
-           "load_config", "real_money_venues"]
+__all__ = [
+    "DEFAULTS",
+    "ENV_OVERRIDES",
+    "PAPER",
+    "PROD",
+    "PROD_CEILINGS",
+    "REAL_MONEY_VENUES",
+    "ConfigError",
+    "active_profile",
+    "enforce_profile",
+    "env_set_keys",
+    "load_config",
+    "real_money_venues",
+]
 
 PAPER = "paper"
 PROD = "prod"
@@ -722,18 +733,48 @@ def load_config(env: dict[str, str] | None = None) -> dict[str, Any]:
     if not cfg["parquet_dir"]:
         cfg["parquet_dir"] = os.path.join(cfg["data_dir"], "parquet")
 
-    # The profile is decided from the environment, not read off `cfg`: a
-    # real-money venue has to be able to overrule an explicit
-    # `TBOT_PROFILE=paper`, and by this point that value is already in `cfg`.
-    cfg["profile"] = profile = active_profile(source)
-    if profile == PROD:
+    return enforce_profile(cfg, source)
+
+
+def enforce_profile(cfg: dict[str, Any],
+                    env: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """Decide the profile from the environment and clamp prod's ceilings.
+
+    Called by :func:`load_config`, and again by
+    ``tbot.storage.config_sync.apply_overlay`` after the settings table has had
+    its say. Twice, deliberately: the profile answers *whose money is this*, and
+    a shared durable Postgres row is the one input that must not be able to
+    answer it. Both of these were accepted by ``validate_overlay`` without
+    complaint before this ran last::
+
+        {"profile": "paper"}              with HOOD_ credentials in .env
+        {"drawdown_halt_fraction": 0.9}   on a prod host
+
+    The first runs real money under a halt permitting the loss of 80% of the
+    float; the second widens the very limit prod exists to impose. Neither looks
+    like an error, because a settings row looks like policy.
+
+    The profile is read from ``env`` rather than from ``cfg`` because a
+    real-money venue has to be able to overrule an explicit
+    ``TBOT_PROFILE=paper``, and by this point that value is already in ``cfg``.
+
+    Mutates and returns ``cfg``. Never raises: this runs inside ``build``, and a
+    malformed environment must degrade to the configuration already in hand
+    rather than stop the bot from starting.
+    """
+    try:
+        cfg["profile"] = profile = active_profile(env)
+        if profile != PROD:
+            return cfg
         for key, ceiling in PROD_CEILINGS.items():
-            asked = cfg[key]
-            if asked > ceiling:
+            asked = cfg.get(key)
+            if isinstance(asked, (int, float)) and asked > ceiling:
                 log.warning(
                     "prod: %s=%s is looser than the %s ceiling; using %s. Prod "
                     "limits may be tightened, never widened", key, asked,
                     ceiling, ceiling)
                 cfg[key] = ceiling
-
+    except Exception as exc:                        # pragma: no cover - guard
+        log.error("could not enforce the profile (%s); the configuration in "
+                  "hand stands", type(exc).__name__)
     return cfg

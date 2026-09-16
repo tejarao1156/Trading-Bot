@@ -51,7 +51,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from tbot.config import DEFAULTS, env_set_keys, load_config
+from tbot.config import DEFAULTS, enforce_profile, env_set_keys, load_config
 
 log = logging.getLogger(__name__)
 
@@ -127,10 +127,20 @@ def apply_overlay(config: Mapping[str, Any], overlay: Mapping[str, Any], *,
 
     Never raises: this runs inside ``build`` and a malformed table must degrade
     to the previous configuration rather than stop the bot.
+
+    **The profile is not negotiable here, and neither are prod's ceilings.**
+    The settings table is shared and durable, so without the re-assertion at the
+    end a single row could do either of the two things the profile exists to
+    prevent: pin ``profile`` to ``paper`` while Robinhood credentials sit in
+    ``.env``, or widen ``drawdown_halt_fraction`` back to 0.9 on a prod host.
+    Both were reachable when the profile first landed -- ``validate_overlay``
+    accepted ``{"profile": "prod"}`` and ``{"drawdown_halt_fraction": 0.9}``
+    without complaint -- and both are silent, because a settings row looks like
+    policy rather than like an order. A row still wins for every other key.
     """
     merged = dict(config)
     if not overlay:
-        return merged
+        return enforce_profile(merged, env)
 
     try:
         pinned = env_set_keys(env)
@@ -147,7 +157,7 @@ def apply_overlay(config: Mapping[str, Any], overlay: Mapping[str, Any], *,
         log.warning("could not reconcile the settings table (%s); using it "
                     "unchanged", type(exc).__name__)
         merged.update(overlay)
-    return merged
+    return enforce_profile(merged, env)
 
 
 # ----------------------------------------------------------------- clearing
