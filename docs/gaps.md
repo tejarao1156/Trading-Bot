@@ -2,8 +2,14 @@
 
 Everything known to be missing or wrong, with the measurement behind it.
 Written 2026-09-14 before the $1,000 cutover, **revised 05:55 the same morning**
-once eight features had merged. Nothing here is forgotten; each item is deferred
-with a reason, and a closed item says what closed it rather than vanishing.
+once eight features had merged, and again on **2026-09-17** (section 11).
+Nothing here is forgotten; each item is deferred with a reason, and a closed item
+says what closed it rather than vanishing.
+
+> **Read section 11 first.** Sections 1 and 2 ask how well the bot executes.
+> Section 11 asks whether there is anything worth executing, and measures the
+> only strategy it trades at **chance** over 1,492 out-of-sample sessions. A
+> gap in execution quality is worth fixing only after that one is.
 
 A gap is listed here whether or not anyone intends to fix it. An item that cannot
 be fixed at any price is still recorded, so it is not chased again.
@@ -31,12 +37,25 @@ sat six minutes at a true +32% while the dashboard showed −2.4%.
 *parameter*, not the data — that is not proof of a delayed plan. Whether its
 default feed is real-time is unsettled and measured at the open.
 
+**2026-09-17: a paid vendor was tried and does not close this.** Databento was
+added with a $125 grant. Every live gateway refuses the account — the key is
+valid, the entitlement is absent — and its *historical* OPRA runs **194 minutes**
+behind the clock, which is worse than the 900s assumed here. See §11.5. This gap
+stands, and closing it needs a live OPRA licence that has not been bought.
+
 ### 1.2 No quote sizes
 `bid_size` present on **0 of 400** quoted contracts. The simulator falls back to
 `assumed_size_when_unknown = 1`.
 
 **Cost:** every fill in the entire record is a **one-lot**. Position sizing has
 never once been exercised, so the trading record says nothing about size.
+
+**2026-09-17: answerable for backtests, still not for live fills.** Historical
+OPRA from Databento carries real `bid_sz_00` / `ask_sz_00` — 54,732 rows of a
+single TSLA session read 311 bid / 238 ask on the first contract, against the
+`assumed_size_when_unknown = 1` the simulator falls back on. So a replay can
+now model a fill against displayed depth. A *live* fill cannot, because there is
+no live entitlement (§11.5).
 
 **Available:** marketdata.app returns sizes on **303 of 384** contracts; Webull
 returned `bid_size 38 / ask_size 42` on the contract tested. Neither needs a
@@ -104,6 +123,8 @@ A component that is built, tested and never called is not a feature.
 | ~~`CycleView.publish_cycle()`~~ | **fixed** — the four raw rebinds at `app.py:281-284` are gone; the writer publishes one frozen view and every handler reads `state.view` once |
 | `Portfolio.replay()` | **superseded, not missing.** A four-line wrapper over `apply_order`, which *is* wired (`engine.py:1117`, `:1769`, `lab.py:2251`, `:2654`). The defect this row was opened for — "every restart silently reset the book to its starting cash" — is closed by `rebuild_portfolio`, which replays the **fill** table rather than an in-memory order list. `trades.py`'s own header records it. Kept for the idempotence property tests; deliberately has no live caller |
 | Staleness gate | **half shipped, and the earlier entry here was wrong.** R9 `r9_quote_freshness` (`rules.py:350`, registered `:744`) is the *declared-age* half: it gates `max_chain_staleness_s` / `max_underlying_staleness_s`, which is the vendor's own claim about itself. The *measured* half — dating the book from put-call parity against a trusted real-time spot — is not on base at all (`measured_staleness`, `staleness_budget`, `staleness_error_dollars`, `explained_divergence`: 0 hits). It exists only as never-committed work in `.claude/worktrees/wf_791da024-306-1`, and **it is inert even there**: every verdict returns `GATE_NOT_WIRED` and its own wiring test is a strict xfail. A prototype, not a feature. Base is not defenceless — `freshmark.py:749` refuses the fresh-mark correction past `MAX_SPOT_DISAGREEMENT` $0.75 — but no rule refuses a *trade* on measured age. Deferred to the prod profile: R9 has fired **0 of 1,512** refusals, so tightening it buys nothing in a learning phase whose binding constraint is too few trades |
+| ~~`path_performance` / `earned_confidence`~~ | **fixed 2026-09-17, and it was the worst of these.** The reader was wired, the writer was wired, and the value between them was always `None`: `LearningLoop.record` never took a venue, so `calibrate` set every reflection aside rather than blend tiers, `path_performance` stayed `{}`, and `earned_confidence` returned the prior on every path forever. The loop recorded, resolved and adapted nothing while reporting 6 observations. See §11.4 |
+| Signal desk | **running, contributing nothing.** All ten tags report `no view` every cycle since it went live. Silence may be correct — the signals are documented as strict — but that is verified for one of five. See §11.7 |
 | Degraded mode | **shipped, but not the cross-source half.** The capability ladder is the degraded mode CLAUDE.md §6 requires: `L2_DEFENSIVE` (manage and exit only) and `L1_FROZEN` (cannot price what it holds), computed each cycle and read at `engine.py:1010`, `:1028`, `:3072`, `:3189`. What it does **not** take is any cross-source input — `health.py:333` sees market_open, kill_switch, unpriceable, venue_halt, critical_dead, impaired, and nothing about two chain sources disagreeing. That detector is never-committed work in `.claude/worktrees/wf_791da024-306-4` and is **dormant even there** (`chain_divergence_source` is assigned nowhere; `app.py`/`engine.py` untouched). Its `DIVERGENCE_FAULT_THRESHOLD = 0.01` was derived against a 0.635 data-accuracy score with 0.035 of headroom; base's recorded live readings are 0.605–0.616, so the constant must be re-derived before it means anything. Deferred to the prod profile |
 
 ---
@@ -795,3 +816,163 @@ Operator action, outstanding.
 The Webull SDK writes a live bearer token to `./conf/token.txt` relative to the
 working directory, which the launchd plist sets to this repository. `conf/` and
 `webull_*.log` are now gitignored; see `.gitignore`.
+
+---
+
+## 11. Measured 2026-09-17 — the strategy has no measured edge
+
+Eight years of TSLA one-minute bars were bought from Databento for **$1.10** to
+settle this. Everything below is measured on real quotes, not modelled.
+
+This section outranks the rest of the document. Sections 1 and 2 are about
+*quality* of execution; this one is about whether there is anything to execute.
+
+### 11.1 The opening drive picks direction at chance
+Out of sample, 2018-09 to 2024-09, **1,492 sessions**, entering the way the live
+rule actually fires — first crossing of the 0.30% threshold inside 09:46–09:58,
+held two hours, drift removed, **one observation per session** so the windows
+never overlap:
+
+    continuation (what the bot trades)   ~49.5%
+    fade (the opposite)                   50.5%
+    break-even an option needs            52.9%   (ExitRules.target_fraction)
+
+`admits` refuses every variant. A directional rule at 50% loses money by the
+spread and the decay; 52.9% is where it stops doing so.
+
+**Cost:** this is the *only* strategy the bot trades. The whole live record is
+4 round trips, 4 losses, 0 wins, **−$170 on a $1,000 float (−17.0%)**. The
+record is consistent with chance minus friction, and no longer needs bad luck as
+an explanation.
+
+**The threshold is not a filter either.** The median |move from open| already
+reached inside that window is **1.219%** — four times the 0.30% threshold — and
+the rule fires on **97.8%** of sessions. A signal that fires on 97.8% of days
+selects nothing. Raising the threshold does not help: swept to 2.00% it still
+does not clear the base rate.
+
+**Not fixed, and not fixable by tuning.** The remedy is to search for a
+different edge, which is what the signal desk exists to do, and to keep refusing
+until something clears the gate.
+
+### 11.2 The backfill's win rate is withdrawn
+`replay_drive_history` computes `move = (close - open) / open`, takes the sign of
+that as the direction, enters at `open` and exits at `close`. The same number
+chooses the side and settles the trade, so it buys a call at the open on exactly
+the days that closed up. Measured on the real bars:
+
+    direction from the day's close, exit at the close      98.7%
+    forward return from an entry the live rule could make   ~50%
+
+The verdict **"ADMITTED, 2,255 independent sessions, 56.7% drift-removed against
+a 50.9% base, lower bound 54.6%"**, reported on the morning of 2026-09-17, is
+**withdrawn**.
+
+The module had disclosed that its signal was the day's direction rather than a
+replay of the twelve-minute window — but framed the consequence as one of *how
+often* the rule fires. That made a validity problem read as a frequency one, and
+a win rate was then taken off it as evidence about direction.
+
+The frequency claim was also backwards: the live 16–28 minute window crosses
+0.30% on **97.8%** of sessions against the proxy's 89.7%.
+
+**Status:** docstring corrected, verdict withdrawn in the module itself, and
+`tests/test_backfill_reads_its_own_outcome.py` fails the build if a direction
+claim is read out of the replay again — including any module that builds an
+evidence `Claim` from its output.
+
+### 11.3 An artefact produced and killed the same hour
+Recorded because the next person to sweep this data will reach for the same
+convenient entry point.
+
+A first pass entered at the minute of **largest** move inside 09:46–09:58 and
+measured **60.1%, ADMITTED, lower bound 57.6%** over 1,518 sessions, consistent
+across all seven years. It was wrong. That minute is a local extreme *by
+construction*, so measuring reversion from it is circular, and at 09:46 nobody
+knows 09:58 will be bigger. Re-entering at the first threshold crossing
+collapsed it to 50.5%.
+
+The gate did not catch this one — the look-ahead was inside the feature, not in
+the statistics — which is why it is written down rather than merely fixed.
+
+### 11.4 `path_performance` was permanently empty — **FIXED, and it mattered**
+`LearningLoop.record` never took a venue, so every `PendingDecision` carried
+`None`. `calibrate` sets an untiered reflection aside rather than blend a
+simulator's wins with a venue's losses, so **every** reflection was set aside and
+`path_performance` stayed `{}` forever. That dict is exactly what
+`earned_confidence` reads, so every path reported "never graded" and returned its
+prior unchanged.
+
+The loop recorded, resolved, and adapted **nothing**, while looking healthy.
+Measured on the live service: 6 observations, `path_performance {}`.
+
+`fill.venue` was in scope at the call site the entire time. Fixed by passing it,
+persisting it across a restart, and restoring it; guarded by a test named after
+the mistake.
+
+### 11.5 Databento cannot fix §1.1 or §1.2 — there is no live licence
+The key is valid: `opra-pillar.lsg.databento.com` accepts the CRAM digest and
+then answers **"A live data license is required to access OPRA.PILLAR."** The
+same for `XNAS.BASIC`, `XNAS.ITCH`, `DBEQ.BASIC`, `EQUS.MINI`, `EQUS.SUMMARY`.
+Zero live entitlements.
+
+Historical is no substitute: `metadata.get_dataset_range` for OPRA ended
+`2026-09-17T13:30Z` against a `16:43Z` clock — **194 minutes behind**, against the
+900s the live chain already assumes.
+
+**So the $125 credit buys backfill for the learning path and nothing for the
+trading path.** §1.1 (fifteen-minute book) and §1.2 (no quote sizes) stand
+unchanged for live trading.
+
+What it *can* do, priced from the vendor's own free `metadata.get_cost`:
+
+    TSLA option chain, true 12-min window, real NBBO, per session   $0.0141
+    TSLA equity one-minute bars, two years                          $0.29
+    TSLA option chain cbbo-1s, one full session                     $11.12
+
+Historical OPRA **does** carry `bid_sz_00` / `ask_sz_00` — real displayed sizes,
+which no free source publishes — so §1.2 is answerable for *backtests* even
+though it is not for live fills.
+
+**Spend guard:** `tbot.data.databento` refuses any request whose reservation
+would pass `databento_budget_usd` (default $100, leaving $25 of the grant in
+hand). The ceiling is checked before the socket opens, an interrupted request
+keeps counting at its estimate, and the total is re-read from disk every call.
+Arming is a host action (`TBOT_ALLOW_DATABENTO`), never `.env`.
+
+### 11.6 The hold is no longer a stopwatch
+Behaviour change worth recording because it makes a formerly impossible reading
+normal: `hours_held` can now legitimately exceed `max_hold_hours`.
+
+`should_exit` consults the underlying's trend before selling on the clock alone,
+extending in `hold_extension_hours` steps while the move still favours the
+position, capped at `max_hold_hours_ceiling` (4.0, not 6.0 — at six the
+session-end flatten always arrived first, and a cap that never binds is not a
+limit). The branch sits **below** every money rule, so a favourable trend cannot
+carry a position through its stop, its target, the decay budget or the flatten.
+
+An unknown trend is **not** favourable, so an empty trail after a restart falls
+back to the plain limit: the degraded mode of a feature that lengthens holds is
+the shorter hold.
+
+`/api/positions` now serves `exit_reason`/`exit_detail` and the page labels a
+trend-extended hold, because otherwise it is indistinguishable from a stuck exit.
+
+### 11.7 The signal desk proposes nothing
+All ten tags — five signals and their five mirrors — report `no view` on every
+cycle since the desk went live:
+
+    signal desk: conviction: no view; conviction_inverted: no view;
+    momentum: no view; ... negative_gamma_inverted: no view
+
+The desk was merged specifically to widen the search for an edge, and is
+currently contributing zero candidates. `momentum`'s docstring says its regime
+test is strict by design ("an ordinary session produces nothing here. That is
+the point"), which would make silence correct — but that has been verified for
+one signal out of five, and the failure mode it would hide is the one this
+repository has hit five times in a single day: a live `MarketView` missing a
+field the lab view supplies, so the signal cannot fire *regardless* of the
+market.
+
+**Status: under investigation, verdict not yet reached.** Do not loosen any
+threshold to make it speak; §11.1 is what manufacturing trades produces.
