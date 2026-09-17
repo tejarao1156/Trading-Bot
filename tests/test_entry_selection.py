@@ -440,7 +440,7 @@ def test_the_selection_changes_can_only_ever_remove_a_candidate():
     # the $1,000 float turned out to permit it (2 x $250 = $500 against $600);
     # prod clamps it back to one. The assertions above are about the funnel and
     # are unchanged either way -- this line only records what was measured.
-    assert cfg["max_concurrent_positions"] == 4   # 2026-09-16: four on paper (operator: multiple trades, max $1,000), one in prod
+    assert cfg["max_concurrent_positions"] == 5   # 2026-09-17: five on paper (operator: "max parallel trades can be 5"), one in prod
 
 
 @pytest.mark.parametrize("theta,expected", [(-0.19, True), (-1.05, False)])

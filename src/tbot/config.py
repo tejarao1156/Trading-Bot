@@ -235,7 +235,24 @@ DEFAULTS: dict[str, Any] = {
     # before a fully committed book could be lost, and paper is buying
     # observations with money the operator has said it can lose. Prod clamps
     # this to one, where that trade is not on offer.
-    "max_concurrent_positions": 4,
+    # Five on paper, one in prod. Operator, 2026-09-17: "max parallel trades can
+    # be 5."
+    #
+    # The standing rule -- a slot that can only ever produce a rejection is not
+    # a limit -- is now checked against the RECORDED book rather than against
+    # the cap, because the cap turned out to be the wrong yardstick. Measured on
+    # the option book recorded 2026-09-17, 276 contracts affordable under the
+    # $250 cap with dte>=1 and a two-sided market:
+    #
+    #     p10 $29    p25 $48    p50 $83    p75 $140    p90 $196
+    #
+    # Five at the median is $415 against a $950 ceiling; today's actual trade
+    # cost $82. So a fifth slot is comfortably fundable at real prices. It is
+    # NOT fundable at the $250 cap -- but neither is the fourth (4 x $250 =
+    # $1,000 > $950), which is the point: `max_total_exposure_fraction` is the
+    # binding control on the book as a whole, and the slot count only says how
+    # many separate ideas may be open at once. That is the right way round.
+    "max_concurrent_positions": 5,
     # As close to the whole float as the engine's own rail allows, at the
     # operator's instruction of 2026-09-16: "max of $1000". 0.95 x $1,000 =
     # $950, across up to 4 positions.
