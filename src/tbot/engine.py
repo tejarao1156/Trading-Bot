@@ -1057,6 +1057,11 @@ class Engine:
         # :meth:`_term_structure`.
         term = self._term_structure(snapshot, local.date()) if intents else None
 
+        # Keys already offered to the venue THIS tick, so a second candidate
+        # describing the identical decision is never submitted twice inside
+        # one cycle -- see the note where it is checked, below.
+        offered_this_tick: set[str] = set()
+
         for n, intent in enumerate(intents):
             if time.monotonic() - started > self.deadline_s:
                 # Every intent the deadline stopped us reaching leaves a
@@ -1102,6 +1107,37 @@ class Engine:
             if self.dry_run:
                 continue
             key = self._idempotency_key(intent, now)
+            if key in offered_this_tick:
+                # Two proposers can describe the identical decision -- most
+                # often the news path and the live signal desk's own
+                # `conviction` (the desk's own reading, scored on its own
+                # evidence: it is often *the same* reading). `_idempotency_key`
+                # is deliberately built from the session, the contracts, the
+                # size and the limit, and nothing about which proposer asked
+                # -- "what identifies a decision" -- so a second candidate on
+                # the identical key is not a second decision, it is the same
+                # one asked twice inside one cycle. `Portfolio.apply_order`
+                # would refuse the duplicate fill anyway (idempotent on this
+                # same key), but not before `self.broker.submit` had already
+                # returned the first candidate's own order object a second
+                # time -- so `result.orders` carried the same fill twice, and
+                # whichever candidate's belief the learning loop recorded
+                # second was silently attributed to nothing (recording is
+                # idempotent on the decision id too, and returns False rather
+                # than overwriting). Skipped here, before the venue and the
+                # ledger see it at all, so a fill is counted once and
+                # attributed to whichever candidate reached it first -- the
+                # one ranked best by the same ordering that chose it.
+                result.errors.append(
+                    f"{intent.legs[0].quote.occ_symbol}: an earlier candidate "
+                    f"this cycle already asked for the identical contract, "
+                    f"size and limit; not submitted a second time")
+                continue
+            # Marked before the attempt, not after: the outcome of the
+            # attempt below is unknown until it returns (a timeout may have
+            # reached the venue despite raising), and a second candidate on
+            # this same key must not race it either way.
+            offered_this_tick.add(key)
             try:
                 self._offer_budget(started)
                 order = self.broker.submit(intent, key)

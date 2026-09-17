@@ -101,6 +101,8 @@ dashboard has already shipped one of those.
 
 NORMAL_CYCLE_NOTES = (
     "inside the session-end flatten window",
+    "signal desk: ",
+    "signal desk (paper-only",
 )
 """Entries the engine records on ``CycleResult.errors`` that are not failures.
 
@@ -115,6 +117,18 @@ Matched on the engine's own wording rather than on a code, because the engine
 has no code to give. If that sentence ever changes this stops matching and the
 entry goes back to being reported as an error, which is the safe direction for
 this to fail in: a real fault is never hidden by a stale pattern here.
+
+The two ``"signal desk"`` patterns are the live signal desk's own
+(:mod:`tbot.compute.signal_desk`), and they are its two ROUTINE, every-cycle
+shapes -- gated on paper or not -- of "here is what each of the five signals
+read", "so a human watching the dashboard can see six opinions instead of one
+silence" rather than a fault. Both carry the trailing colon-and-space or the
+open paren deliberately, so neither matches the desk's own outright failure,
+worded differently on purpose -- ``"signal desk crashed: ..."`` -- so that one
+specific case still paints red: the desk no longer working at all is exactly
+the kind of thing an operator should see, where a single signal misbehaving
+(reported *inside* the routine note, by ``propose_signal_desk`` itself) is
+the "working as designed" case this list exists for.
 """
 
 

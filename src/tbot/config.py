@@ -656,6 +656,48 @@ DEFAULTS: dict[str, Any] = {
     # leaves room for three non-overlapping entries.
     "opening_drive_max_fires_per_day": 3,
     "drive_refire_min_gap_min": 120.0,
+    # --- the live signal desk (tbot.compute.signal_desk) ---
+    # `tbot.research.lab_signals` has six direction generators -- conviction,
+    # momentum, mean_reversion, macd_cross, negative_gamma, clock -- and until
+    # this existed they had only ever run inside the offline Strategy Lab. The
+    # opening drive is this bot's only live strategy, nine trades ever, and
+    # the news/chart desk has refused 683 cycles in a row for "no thesis".
+    # This desk runs five of the six live (see `signal_desk.LIVE_SIGNALS` for
+    # why `clock` is the one exclusion), each against its own mirror, through
+    # the SAME acting threshold, contract picker and risk rules as everything
+    # else this bot proposes.
+    #
+    # On by default for the same reason `lab_enabled` is: it is paper-only by
+    # construction -- see `tbot.compute.money_gate.real_money_refusal`, the
+    # exact gate `read_drive` already runs, checked on every signal before an
+    # intent is ever built -- so a switch that defaulted to off would cost a
+    # fortnight of the observations this entire session's work exists to
+    # collect, for no reduction in what real money is ever exposed to. Not
+    # added to `PROD_CEILINGS`: that dict is a clamp on a *limit*, guarded by
+    # `test_every_prod_ceiling_is_a_key_where_lower_is_safer`'s own "a ceiling
+    # of zero is a disabled bot, not a limit", and this key is not a limit --
+    # it is a kill switch the money gate already is. Two independent
+    # mechanisms answering the same question in two different vocabularies
+    # would be the second, different way of asking it this session was told
+    # not to build.
+    "signal_desk_enabled": True,
+    # One switch per signal, matching the pattern the `source_*_enabled` keys
+    # already set (PRD 4.2: "each independently switchable") rather than one
+    # key holding a list -- `_coerce` already knows how to read a boolean
+    # environment override and would have to be taught a new shape for a list
+    # it does not otherwise need. Each defaults on: "RUN ALL SIX, EVERY CYCLE,
+    # NOT A HAND-PICKED SUBSET... the point is to let the evidence gate find
+    # out which ones (if any) work, not to decide in advance." A key exists
+    # per signal only so that if one turns out to be pathological -- flooding
+    # the candidate budget, say, or producing a stream of decisions nobody
+    # can act on -- an operator can silence exactly that one without
+    # softening the acting threshold or the risk rules every other signal
+    # (and the news path, and the opening drive) still has to clear.
+    "signal_desk_conviction_enabled": True,
+    "signal_desk_momentum_enabled": True,
+    "signal_desk_mean_reversion_enabled": True,
+    "signal_desk_macd_cross_enabled": True,
+    "signal_desk_negative_gamma_enabled": True,
     # The Strategy Lab. On by default because it is the run's main generator of
     # learning data: one configuration produces about thirty outcomes in a
     # fortnight, which is exactly the sample floor with nothing to compare

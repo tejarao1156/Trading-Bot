@@ -62,7 +62,7 @@ from tbot.learning.precedent import Precedent
 __all__ = ["ACT_THRESHOLD", "GAMMA_DAMPED_FACTOR", "MIN_FLOW_PEERS",
            "TYPICAL_VOL_OI_BY_DTE", "ContractSignal", "apply_volatility",
            "flow_baselines", "rank_contracts", "score_contract",
-           "tenor_bucket", "typical_vol_oi"]
+           "sized_for_level", "tenor_bucket", "typical_vol_oi"]
 
 # The operator's number: at 75% the bot trades one contract.
 ACT_THRESHOLD = 0.75
@@ -836,3 +836,34 @@ def apply_volatility(
         ))
     out.sort(key=lambda s: -s.confidence)
     return out
+
+
+def sized_for_level(quantity: int, level) -> int:
+    """Apply the capability ladder's size multiplier to a proposed quantity.
+
+    Moved here from ``tbot.app._sized_for_level`` so a second caller --
+    :mod:`tbot.compute.signal_desk` -- asks for a size the identical way the
+    two existing call sites (the news path and the opening drive) already do,
+    rather than a third, driftable copy of the same eight lines. ``level`` is
+    duck-typed on purpose: it is
+    :class:`tbot.ops.health.CapabilityLadder`'s ``Level``, and importing that
+    type here would pull the health module into every caller of this one for
+    a signature this function never needs to enforce.
+
+    ``Level.size_multiplier`` promises that "position sizing is halved in a
+    degraded state rather than unchanged". There is a tension worth naming
+    rather than resolving silently: the smallest tradeable size is one
+    contract, so halving one gives zero, and taking that literally would turn
+    a degraded-but-open level into a no-trade state -- which contradicts
+    ``may_open``, which explicitly admits it. So the multiplier scales the
+    quantity and the floor holds at one *for levels that may open at all*. A
+    level that may not open is refused earlier, by the ladder, not here.
+    """
+    try:
+        multiplier = float(level.size_multiplier)
+        may_open = bool(level.may_open)
+    except AttributeError:
+        return quantity
+    if not may_open or multiplier <= 0:
+        return 0
+    return max(1, int(quantity * multiplier))

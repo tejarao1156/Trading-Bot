@@ -103,8 +103,17 @@ def _propose(quotes: list[OptionQuote], *, clusters=None):
     `DashboardState.daily_closes` is empty, which is the state these tests are
     about -- the daily-bar vendor returned nothing, `realised_vol` is None, and
     every `VolReading` is UNKNOWN at a neutral `buyer_factor` of 1.0.
+
+    The live signal desk (`tbot.compute.signal_desk`) is switched off here.
+    These tests are about the news path's own contract selection and
+    ordering, on a fixture whose chart also reads a clear direction -- so on
+    the live default the desk's own `conviction` signal reads the identical
+    view and proposes alongside the news path, changing the length and order
+    of what this file asserts on for a reason that has nothing to do with the
+    selection logic under test. A test's result must depend on what it does
+    and nothing else.
     """
-    cfg = load_config(env={})
+    cfg = load_config(env={}) | {"signal_desk_enabled": False}
     state = DashboardState(config=cfg)
     snap = ChainSnapshot(source="cboe_delayed", snapshot_ts=TS, ingest_ts=TS,
                          spot=SPOT, quotes=quotes, publisher_stamped=True)
