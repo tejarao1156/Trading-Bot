@@ -493,9 +493,32 @@ DEFAULTS: dict[str, Any] = {
     # noise: today's best news cluster scores 0.275, which yields 0.220 against
     # the same quality terms and still does not clear.
     #
+    # **0.40 since 2026-09-17**, at the operator's instruction: "even if it
+    # doesn't hit that particular rate ... make it like for confidence of 50% or
+    # 40% you can recalibrate the learning."
+    #
+    # 0.44 was derived above as the point where the chart's own minimum
+    # directional signal becomes actionable on good data. That derivation still
+    # holds -- what changed is the purpose it is being set for. At 0.44 the
+    # desk produced a thesis ZERO times in 683 attempts and the drive was the
+    # only strategy that ever traded, so the readiness gate had nine outcomes to
+    # judge six strategies by. A bar that is never cleared teaches nothing.
+    #
+    # The 0.04 it gives up is bounded and is not a loosening of the risk
+    # engine: all eighteen rules still run afterwards, R16 still caps the day at
+    # twenty trades, and the five position slots and $950 ceiling are unchanged.
+    # What it buys is graded observations, which is the only currency the
+    # evidence gate accepts.
+    #
+    # The news path is still not opened to noise by it: today's best news
+    # cluster scores 0.275, which yields 0.220 against the same quality terms
+    # and does not clear 0.40 either.
+    #
     # Ignored entirely once learning_mode is false, where the operator's 0.75
-    # stands.
-    "learning_act_threshold": 0.44,
+    # stands. Confidence itself is no longer a constant per strategy either --
+    # see `tbot.learning.earned`, which lets a path's own graded record move
+    # what it acts on, upward only through a Wilson lower bound.
+    "learning_act_threshold": 0.40,
     # The chart path's ceiling once real money is at risk, and it is read
     # against `dry_run` rather than `learning_mode`. Those two were conflated:
     # the cap was lifted to 1.0 whenever learning_mode was on, learning stays on

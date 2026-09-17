@@ -212,7 +212,7 @@ def test_the_per_path_record_is_not_thrown_away_by_the_save(tmp_path):
                    event_class="STRUCTURAL", sources=("cboe",),
                    outcome=Outcome(realised_pnl=-40.0, friction=8.0, fees=0.5,
                                    holding_s=3600.0, benchmark_move=-0.01),
-                   lesson="", carried_by="chart")
+                   lesson="", carried_by="chart", venue="webull")
         for i in range(31)
     ]
     cal = run(rows)

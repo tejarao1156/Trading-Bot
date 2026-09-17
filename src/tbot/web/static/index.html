@@ -1470,6 +1470,31 @@ function renderQuote(q){
   el.title=`last extended trade${age}; regular close $${q.close.toFixed(2)}`;
 }
 
+
+// The expiry, read out of the OCC symbol itself.
+//
+// Every contract identifier carries it -- `TSLA260921P00347500` is root TSLA,
+// 2026-09-21, put, $347.50 -- so no panel needs the API to send it separately
+// and no panel can disagree with another about which date a row is. The
+// positions table showed `P00347500` (the last nine characters), which is the
+// right and the strike with the expiry sliced off, and the potential table
+// showed only "2d" -- a relative number that is a different date depending on
+// when you read it.
+function occExpiry(sym){
+  const m=String(sym||"").match(/[A-Z]+(\d{2})(\d{2})(\d{2})[CP]\d{8}$/);
+  if(!m) return null;
+  return {iso:`20${m[1]}-${m[2]}-${m[3]}`, short:`${m[2]}/${m[3]}`};
+}
+function expiryCell(sym, dte){
+  const e=occExpiry(sym);
+  const d=dte==null?"":`${dte}d`;
+  if(!e) return `<span class="muted">${esc(d)}</span>`;
+  // Absolute first, relative after: "09/21" is the fact, "2d" is how it reads
+  // today. A row kept open across a session should not silently change meaning.
+  return `<span class="muted" title="expires ${esc(e.iso)}">${esc(e.short)}`
+    +(d?` · ${esc(d)}`:"")+`</span>`;
+}
+
 function renderPotential(d){
   const tb=$("potential"); if(!tb) return;
   if(!d||!d.available){
@@ -1504,7 +1529,7 @@ function renderPotential(d){
         ? '<span class="up">CALL</span>' : '<span class="down">PUT</span>';
       return `<tr class="bs-${esc(b.state||"UNSCORED")}">`
         +`<td>${n(r.strike,1)}${r.right} ${side} `
-        +`<span class="muted">${r.dte}d</span></td>`
+        +expiryCell(r.symbol, r.dte)+`</td>`
         +`<td>${money(r.cost)}</td><td>${conf}</td>`
         +`<td style="font-size:10.5px" class="muted">${esc(b.why||"")}</td>`
         +buyCell(b)+`</tr>`;
@@ -2077,7 +2102,7 @@ async function refresh(){
     // written before the venue column existed: it reads "unknown", never
     // "simulator", because a label nobody recorded is not evidence that the
     // paper venue filled it.
-    tr.innerHTML=`<td>${esc(String(p.symbol||"").slice(-9))}</td>`
+    tr.innerHTML=`<td>${esc(String(p.symbol||"").slice(-9))}<br>${expiryCell(p.symbol, p.dte)}</td>`
       +`<td class="muted">${esc(p.venue||"unknown")}</td><td>${p.quantity}</td>`
       +`<td>${money(p.bought_at)}</td>`
       +`<td>${p.mark==null?'<span style="color:var(--warn)">unpriced</span>':money(p.mark)}</td>`

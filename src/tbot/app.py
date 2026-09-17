@@ -84,6 +84,7 @@ from tbot.data.spot import (
 )
 from tbot.data.yahoo_chain import YahooChainClient
 from tbot.engine import CycleResult, Engine
+from tbot.learning.earned import earned_confidence
 from tbot.learning.loop import LearningLoop
 from tbot.learning.precedent import PrecedentBook
 from tbot.llm.catalog import ModelCatalog
@@ -1452,7 +1453,24 @@ def _opening_drive_intents(
     # acting below 0.60 while the clock-fired path with no measured edge carried
     # on at 0.55.
     _, act_threshold = decision_levels(config)
-    confidence = min(OPENING_DRIVE_CONFIDENCE,
+    # EARNED, not asserted. `OPENING_DRIVE_CONFIDENCE` is a constant, and until
+    # 2026-09-17 it was the whole of what this path believed about itself: as
+    # confident after six trades as after six hundred, and as confident having
+    # lost money as having made it. `path_performance` had graded every one of
+    # those trades and was read by nobody.
+    #
+    # Below the sample floor this returns the prior unchanged, deliberately --
+    # a strategy capped to nothing below the floor can never reach the floor,
+    # and the operator's purpose is to learn by trading. Above it, the Wilson
+    # LOWER bound decides, through `learning.evidence`, which is the gate that
+    # refuses all three of this project's false edges by name.
+    earned = earned_confidence(
+        "opening_drive", OPENING_DRIVE_CONFIDENCE,
+        (state.calibration.path_performance or {}).get("opening_drive")
+        if getattr(state, "calibration", None) else None,
+        break_even=float(config.get("drive_break_even", 0.70)),
+    )
+    confidence = min(earned.confidence,
                      float(result.level.confidence_ceiling))
     if confidence < act_threshold:
         result.errors.append(
