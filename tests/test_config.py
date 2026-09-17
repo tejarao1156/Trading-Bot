@@ -185,23 +185,27 @@ def test_the_defaults_describe_the_account_that_actually_exists():
 
 
 def test_operator_limits_are_present():
-    """$450 of premium a day, $250 per contract, no practical trade count.
+    """$900 of premium a day, $250 per contract, 20 trades a day.
 
     The per-contract cap has moved five times -- $150, $400, $800, $500 and now
     $250 for the $500 float -- and twice the decision was made and never
     applied. That is why this pins the numbers rather than trusting the comment
     beside them.
 
-    $250 is the 50% position cap at a $500 float exactly. $450 is the largest
-    daily budget the friction guard leaves available: the most a compliant day
-    can cost is ``daily_trading_budget * max_spread_fraction``, and that has to
-    stay strictly under R7's ``capital * daily_friction_budget_fraction`` of
-    $50.00 at the $1,000 float, which puts the budget under $1,000. The count is parked at the top of
-    its bound because what bounds the day is money.
+    $900 is the largest daily budget the friction guard leaves available: the
+    most a compliant day can cost is ``daily_trading_budget * max_spread_fraction``,
+    and that has to stay strictly under R7's ``capital * daily_friction_budget_fraction``
+    of $50.00 at the $1,000 float.
+
+    20 is the operator's own instruction, 2026-09-17: "Max 20 trades." It moved
+    from 500 -- a count so large it had never once bound anything in this bot's
+    history -- to an explicit ceiling R16 enforces before an order reaches the
+    venue, independent of the dollar caps above and of any single strategy's
+    own limit.
     """
     cfg = load_config(env={})
     assert cfg["daily_trading_budget"] == 900.0
-    assert cfg["max_trades_per_day"] == 500
+    assert cfg["max_trades_per_day"] == 20
     assert cfg["max_cost_per_contract"] == 250.0
 
 
