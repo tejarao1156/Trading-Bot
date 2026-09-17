@@ -590,6 +590,13 @@ class DashboardState:
     regime_reader: object | None = None
     chain_router: object | None = None
     spot_rotation: object | None = None
+    exit_looks: dict[str, tuple[str, str]] = field(default_factory=dict)
+    """``{occ_symbol: (reason, detail)}`` from the engine's last exit check.
+
+    The data and not the engine, deliberately. The dashboard is read-only and
+    enforced so by test; a handle on the object that closes positions would be
+    a second path to trading whatever this module promised to do with it.
+    """
     """The rotating real-time spot, held here so the *view* can ask it.
 
     It lived only on the Service, which meant ``publish_view`` -- the one
@@ -2349,7 +2356,13 @@ def create_app(state: DashboardState) -> FastAPI:
         now = dt.datetime.now(dt.UTC)
 
         out = []
+        # The engine's own last word on each position. Read defensively: the
+        # dashboard is a separate process's view of a live object, and a page
+        # that raised because an engine had not ticked yet would be a dashboard
+        # that dies exactly when the bot is starting up.
+        looks = state.exit_looks or {}
         for pos in pf.open_positions:
+            look = looks.get(pos.occ_symbol)
             mark = view.marks.get(pos.occ_symbol)
             quote = by_symbol.get(pos.occ_symbol)
             friction = quote.round_trip_friction() if quote else None
@@ -2432,6 +2445,12 @@ def create_app(state: DashboardState) -> FastAPI:
                     "no quote in this cycle's book to measure the spread from"),
                 "hours_held": round(held_h, 2) if held_h is not None else None,
                 "max_hold_hours": rules.max_hold_hours,
+                # Why this position is still open, in the exit engine's own
+                # words. Without it a trend-extended hold is indistinguishable
+                # on the page from a stuck one: hours_held passes
+                # max_hold_hours and nothing says that was a decision.
+                "exit_reason": look[0] if look else None,
+                "exit_detail": look[1] if look else None,
             })
         return out
 

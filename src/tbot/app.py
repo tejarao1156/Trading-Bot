@@ -512,6 +512,11 @@ class Application:
                 # those apart is a panel that looks fine while the stage is not
                 # running at all.
                 self.dashboard.protection = self.engine.protection_readings()
+                # Why each open position is still open, in the exit engine's
+                # own words. Copied rather than referenced, so the page always
+                # renders one consistent cycle's answers instead of a dict the
+                # trading thread may be rewriting mid-request.
+                self.dashboard.exit_looks = dict(self.engine.last_exit_look)
                 # `venue_status` is NOT re-taken here. It was published above,
                 # before the tick, from the one round trip this cycle makes.
             except Exception:

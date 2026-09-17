@@ -243,3 +243,51 @@ def test_a_nonsense_spot_is_never_recorded():
     for bad in (None, 0.0, -1.0, float("nan"), "not a price"):
         trail.note(bad, now)
     assert trail._points == []
+
+
+# ----------------------------------------------------- visible on the page
+def test_a_trend_extended_hold_is_explained_on_the_dashboard():
+    """`hours_held` can now exceed `max_hold_hours` legitimately.
+
+    A reader seeing 3.1 against a 2.0 limit with nothing to explain it would
+    reasonably conclude the exit was stuck, which is the opposite of what
+    happened. The reason travels from the engine, through the cycle, onto the
+    page -- writer, carrier and reader all asserted, because every one of the
+    five defects the "built and never called" rule is named after had a working
+    component at one end and nobody at the other.
+    """
+    import pathlib as _pl
+
+    import tbot.app as app_mod
+    import tbot.engine as eng
+    import tbot.web.api as api_mod
+
+    eng_src = _pl.Path(eng.__file__).read_text()
+    assert "self.last_exit_look[pos.occ_symbol]" in eng_src, (
+        "the engine never records the exit decision it just made")
+
+    app_src = _pl.Path(app_mod.__file__).read_text()
+    assert "self.dashboard.exit_looks = dict(self.engine.last_exit_look)" in app_src, (
+        "the cycle never hands the exit reasons to the dashboard")
+
+    api_src = _pl.Path(api_mod.__file__).read_text()
+    assert '"exit_reason"' in api_src and '"exit_detail"' in api_src, (
+        "/api/positions does not serve the reason")
+
+    page = (_pl.Path(api_mod.__file__).parent / "static" / "index.html").read_text()
+    assert "exit_reason" in page and "held on trend" in page, (
+        "the page serves the reason to nobody")
+
+
+def test_the_dashboard_is_handed_data_and_never_the_engine():
+    """The dashboard is read-only, and that is enforced rather than promised.
+
+    Handing it the engine so it could read `last_exit_look` would also hand it
+    everything else the engine can do -- a second path to trading that bypasses
+    the risk rules. It gets a copy of the dict instead.
+    """
+    from tbot.web.api import DashboardState
+
+    assert "exit_looks" in DashboardState.__dataclass_fields__
+    assert "engine" not in DashboardState.__dataclass_fields__, (
+        "the dashboard now holds the engine itself")

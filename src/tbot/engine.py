@@ -460,6 +460,19 @@ class Engine:
     The same class the Strategy Lab uses, deliberately: two copies of the
     predicate an exit fires on is the discrepancy nobody investigates.
     """
+
+    last_exit_look: dict[str, tuple[str, str]] = field(default_factory=dict)
+    """``{occ_symbol: (reason, detail)}`` from the most recent exit check.
+
+    Written so the dashboard can say *why* a position is still open. A position
+    held past its own `max_hold_hours` otherwise looks on the page exactly like
+    one that is not: the limit says 2.0, the hours say 3.1, and nothing explains
+    the gap. Reading that as a stuck exit is the obvious conclusion and the
+    wrong one.
+
+    Not persisted. It describes this process's last look, and a stale reason
+    served after a restart would be worse than no reason at all.
+    """
     last_clusters: list[NewsCluster] = field(default_factory=list)
     exit_rules: ExitRules | None = field(default_factory=ExitRules)
     drawdown_halt: DrawdownHalt | None = None
@@ -1783,6 +1796,8 @@ class Engine:
                            else (quote.theta if quote else None)),
                     rules=self.exit_rules,
                 )
+                self.last_exit_look[pos.occ_symbol] = (
+                    str(decision.reason), decision.detail)
                 if not decision.should_close:
                     # The rules no longer want out of this one, so any run of
                     # unfilled exits behind it is over. Without this the

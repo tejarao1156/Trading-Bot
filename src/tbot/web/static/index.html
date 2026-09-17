@@ -2094,9 +2094,21 @@ async function refresh(){
     // The clock is an exit too, and it has closed as many of this bot's
     // positions as the target has. Unknown stays a dash: a hold that could not
     // be measured is not a hold of zero hours.
+    // A hold past the limit is a DECISION, not a stuck exit, and the page has
+    // to say which. `should_exit` now consults the underlying's trend before
+    // selling on the clock alone, so hours_held can exceed max_hold_hours
+    // legitimately -- and a reader seeing 3.1 against a 2.0 limit with no
+    // explanation would reasonably conclude the exit was broken.
+    const over=p.hours_held!=null&&p.max_hold_hours!=null
+               &&p.hours_held>p.max_hold_hours;
+    const extended=over&&p.exit_reason==="hold";
     const held=p.hours_held==null?"—"
-      :`${p.hours_held.toFixed(1)}<span class="muted" style="font-size:9.5px">/${
-         p.max_hold_hours==null?"?":p.max_hold_hours.toFixed(1)}h</span>`;
+      :`<span${extended?' style="color:var(--accent)"':over?' style="color:var(--warn)"':''}`
+       +`${p.exit_detail?` title="${esc(p.exit_detail)}"`:""}>`
+       +`${p.hours_held.toFixed(1)}</span>`
+       +`<span class="muted" style="font-size:9.5px">/${
+         p.max_hold_hours==null?"?":p.max_hold_hours.toFixed(1)}h${
+         extended?" held on trend":""}</span>`;
     const tr=document.createElement("tr");
     // Which venue is holding this. `null` is a position replayed off a ledger
     // written before the venue column existed: it reads "unknown", never
