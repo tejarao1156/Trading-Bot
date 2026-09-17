@@ -34,11 +34,29 @@ substitution in two ways, not a silent one:
   session that moved at least the threshold by its close tend to keep moving
   in that direction") rather than a live-equivalent replay of the 12-minute
   window. Stated, not hidden.
-* **The threshold fires on more days this way than the true 12-minute window
-  would**, because a full session's range is wider than the first twelve
-  minutes of it (the module's own docstring measures the opening half hour at
-  3.1x the 14:00 bar's average move) -- so this is the *optimistic* direction
-  for how often the rule appears to have a signal to act on.
+* **THE DIRECTION IS READ OFF THE OUTCOME, so no win rate from this replay is
+  evidence about the live rule.** ``move`` is ``(close - open) / open`` and the
+  trade is entered at ``open`` and exited at ``close``: the same price that
+  decides whether to buy a call or a put is the price the position is sold at.
+  It buys a call at the open precisely on the days that closed up. Measured on
+  real one-minute bars, 2018-09 to 2024-09, 1,518 sessions: deciding direction
+  from the close wins **98.7%** of the time, against **~50%** for the forward
+  return from an entry the live rule could actually have made (first crossing of
+  the threshold inside 09:46-09:58, held two hours). The gap is look-ahead.
+
+  This was previously described here as a difference in *how often* the rule
+  fires, which framed a validity problem as a frequency one, and a verdict of
+  "ADMITTED, 56.7%, lower bound 54.6%" was reported off it on 2026-09-17. That
+  verdict is withdrawn. The replay is still useful for what it was built to
+  measure -- the shape of the modelled option's payoff -- and is not usable as
+  evidence that the rule picks direction.
+
+* **It also fires on fewer days than the true window, not more.** The claim that
+  a full session's range is wider than the first twelve minutes is right about
+  ranges and wrong about this threshold: measured on the same real bars, the
+  live 16-28 minute window crosses 0.30% on **97.8%** of sessions against the
+  proxy's 89.7%. The median move already reached inside that window is 1.219%,
+  four times the threshold, so 0.30% selects almost nothing either way.
 
 The exit is priced at the same day's close for the same reason and carries the
 same statement: the live exit ladder caps the hold at ``max_hold_hours`` (2.0),
