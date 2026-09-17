@@ -590,6 +590,14 @@ class DashboardState:
     regime_reader: object | None = None
     chain_router: object | None = None
     spot_rotation: object | None = None
+    forecast: object | None = None
+    """The current price band from `tbot.compute.forecast`, or None.
+
+    A magnitude forecast and deliberately never a direction one: direction was
+    measured at 0.5019 against a 0.5051 base rate with a calibration worse than
+    a coin, and the band was measured at 79.66% realised against 80% claimed.
+    """
+
     exit_looks: dict[str, tuple[str, str]] = field(default_factory=dict)
     """``{occ_symbol: (reason, detail)}`` from the engine's last exit check.
 
@@ -2298,6 +2306,38 @@ def create_app(state: DashboardState) -> FastAPI:
             "open_positions": len(pf.open_positions),
             "unpriceable": pf.unpriceable(marks),
         }
+
+    @app.get("/api/forecast")
+    def forecast() -> dict[str, Any]:
+        """How far TSLA is expected to move, and how often that has held.
+
+        There is no direction field and there will not be one. A logistic model
+        on 24 causal features scored 0.5019 against a 0.5051 base rate -- below
+        "always guess up" -- with a Brier of 0.250134 against 0.250000 for a
+        flat coin. The band is the part that survived: 79.66% realised against
+        80% claimed, flat across the session and across nine quarters.
+        """
+        from tbot.compute.forecast import HORIZONS, band_for
+
+        b = state.forecast
+        if b is None:
+            return {"available": False,
+                    "why": "no measurable recent volatility yet"}
+        out = {"available": True, "spot": b.spot,
+               "volatility_1m": b.volatility, "horizons": []}
+        for h in HORIZONS:
+            for nominal in (0.80, 0.90):
+                band = band_for(spot=b.spot, volatility=b.volatility,
+                                horizon_min=h, nominal=nominal)
+                if band is None:
+                    continue
+                out["horizons"].append({
+                    "horizon_min": h, "nominal": nominal,
+                    "low": band.low, "high": band.high,
+                    "fraction": band.fraction,
+                    "realised": band.realised,
+                    "text": band.describe()})
+        return out
 
     @app.get("/api/positions")
     def positions() -> list[dict[str, Any]]:

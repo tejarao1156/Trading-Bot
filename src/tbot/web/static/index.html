@@ -257,6 +257,15 @@
     <div id="pcboxes" class="pcwrap"></div>
   </section>
 
+  <section class="s12">
+    <h2>How far it is expected to move
+      <span class="tag" id="t-fcast">magnitude only, never direction</span></h2>
+    <div class="muted" style="font-size:10.5px;margin-bottom:6px" id="fcastnote"></div>
+    <table><thead><tr><th>Next</th><th>80% range</th><th>held</th>
+      <th>90% range</th><th>held</th></tr></thead>
+      <tbody id="fcast"></tbody></table>
+  </section>
+
   <section class="s8">
     <h2>What it is looking at <span class="tag" id="t-pot"></span></h2>
     <div class="muted" style="font-size:10.5px;margin-bottom:6px" id="potnote"></div>
@@ -1808,6 +1817,39 @@ function renderDrawdown(d){
     +`the halt, which would stop new positions until you run: ${d.clear_command}`;
 }
 
+// How far, never which way. A direction call was measured at 0.5019 against a
+// 0.5051 base rate with a calibration worse than a coin, so this panel shows a
+// RANGE and the rate that range actually held out of sample. "held" is the
+// measurement; the percentage in the header is only the claim.
+function renderForecast(fc){
+  const tb=document.getElementById("fcast");
+  const note=document.getElementById("fcastnote");
+  if(!tb) return;
+  tb.innerHTML="";
+  if(!fc||!fc.available){
+    note.textContent=(fc&&fc.why)?fc.why:"no forecast this cycle";
+    return;
+  }
+  note.innerHTML=`from $${fc.spot.toFixed(2)}, built on recent 1-min movement of `
+    +`${(fc.volatility_1m*100).toFixed(4)}%. <b>No direction is shown on purpose</b>: `
+    +`direction measured 50.2% against a 50.5% base rate, worse than a coin. `
+    +`The range is the part that survived validation.`;
+  const by={};
+  (fc.horizons||[]).forEach(h=>{ (by[h.horizon_min]=by[h.horizon_min]||{})[h.nominal]=h; });
+  Object.keys(by).map(Number).sort((a,b)=>a-b).forEach(h=>{
+    const a=by[h][0.8], b=by[h][0.9];
+    if(!a) return;
+    const cell=x=>x?`$${x.low.toFixed(2)} – $${x.high.toFixed(2)}`:"—";
+    const held=x=>(x&&x.realised!=null)
+      ?`<span class="muted">${(x.realised*100).toFixed(1)}%</span>`
+      :'<span class="muted">not verified</span>';
+    const tr=document.createElement("tr");
+    tr.innerHTML=`<td>${h} min</td><td>${cell(a)}</td><td>${held(a)}</td>`
+      +`<td>${cell(b)}</td><td>${held(b)}</td>`;
+    tb.appendChild(tr);
+  });
+}
+
 async function refresh(){
   const [st,acct,pos,hp,mk,cy,rj,nw,ct,cf,lr,cl,rg]=await Promise.all([
     get("/api/status"),get("/api/account"),get("/api/positions"),get("/api/health"),
@@ -1822,10 +1864,12 @@ async function refresh(){
   // /api/signals, /api/precedent and /api/refusals were served on every request
   // and read by nothing; tests/test_dashboard_render.py now enumerates the
   // routes so a new one cannot quietly join them.
-  const [sg,pr,rf,rt,od,fr,dd,pv]=await Promise.all([get("/api/signals"),
+  const [sg,pr,rf,rt,od,fr,dd,pv,fc]=await Promise.all([get("/api/signals"),
     get("/api/precedent"),get("/api/refusals"),get("/api/router"),
     get("/api/opening_drive"),get("/api/freshness"),get("/api/drawdown"),
-    get("/api/protection")]);
+    get("/api/protection"),get("/api/forecast")]);
+
+  renderForecast(fc);
 
   renderProtection(pv);
   renderDrawdown(dd);
