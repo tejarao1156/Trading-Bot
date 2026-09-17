@@ -242,8 +242,28 @@ def calibrate(
     # from 10 and 700 from 1000 are the same rate and not the same evidence.
     from tbot.research.metrics import wilson_interval
 
-    by_path: dict[str, list[Reflection]] = {}
+    # **One tier, not two.** Outcomes from a venue that was its own
+    # counterparty are excluded, because averaging them with real fills is how
+    # a strategy reports twice the record it has. Measured 2026-09-17: the
+    # drive read 2 wins from 6, and BOTH wins were 09-10 and 09-11, before the
+    # Webull cutover -- at the real venue it was 0 from 3.
+    #
+    # A lesson with NO recorded venue is also excluded rather than assumed
+    # live: unknown is not the favourable value, and every lesson written
+    # before `Reflection.venue` existed carries None. The count of what was set
+    # aside is reported beside the result, so a path is never silently graded
+    # on a sample smaller than it appears.
+    SIMULATED = {"simulator", "sim", "paper_sim", "backtest", "lab"}
+    graded, set_aside = [], 0
     for r in usable:
+        venue = (getattr(r, "venue", None) or "").strip().lower()
+        if not venue or venue in SIMULATED:
+            set_aside += 1
+            continue
+        graded.append(r)
+
+    by_path: dict[str, list[Reflection]] = {}
+    for r in graded:
         by_path.setdefault(r.carried_by, []).append(r)
     for path, rows in by_path.items():
         wins = sum(1 for r in rows if r.outcome.was_right_directionally)
@@ -263,7 +283,7 @@ def calibrate(
                          for r in priced), 2)
                if len(priced) == len(rows) else None)
         entry = {"n": len(rows), "wins": wins, "net_after_costs": net,
-                 "priced": len(priced)}
+                 "priced": len(priced), "set_aside_untiered": set_aside}
         if len(rows) < MIN_PATH_SAMPLE:
             entry["verdict"] = "insufficient"
             entry["needs"] = MIN_PATH_SAMPLE - len(rows)

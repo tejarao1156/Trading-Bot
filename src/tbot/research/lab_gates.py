@@ -222,13 +222,20 @@ LIVE = LabGates(
     name="live",
     # The desk's own numbers, so a book declaring `gates="live"` is the control
     # for the loosening itself rather than a second thing that changed.
-    act_threshold=0.44,
+    # Updated deliberately with the desk, 2026-09-17, on three values that had
+    # drifted: act 0.44 -> 0.40, concurrent 1 -> 5, exposure 0.60 -> 0.95.
+    # `test_the_live_desk_settings_are_untouched_by_the_scheduled_books` is the
+    # drift detector that caught all three -- it asserts this block equals the
+    # shipped defaults, so editing the desk forces a decision here rather than
+    # leaving the lab's "live" control quietly describing a desk that no longer
+    # exists. A frozen comparison is only honest while somebody is told it froze.
+    act_threshold=0.40,
     single_leg_delta_min=0.08,
     single_leg_delta_max=0.65,
     min_open_interest=200,
     min_premium=0.50,
-    max_concurrent_positions=1,
-    max_total_exposure_fraction=0.60,
+    max_concurrent_positions=5,
+    max_total_exposure_fraction=0.95,
     daily_friction_budget_fraction=0.05,
 )
 """The live desk's entry gates, restated so a lab book can be run on them.

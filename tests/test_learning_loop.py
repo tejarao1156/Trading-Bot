@@ -574,7 +574,7 @@ def test_each_evidence_path_is_graded_on_its_own_record():
             outcome=Outcome(
                 realised_pnl=40.0 if won else -40.0, friction=8.0, fees=0.5,
                 holding_s=3600.0, benchmark_move=0.004 if won else -0.004),
-            lesson="", carried_by=path)
+            lesson="", carried_by=path, venue="webull")
 
     # news: 24 of 32 right. chart: 10 of 32 right, and losing money.
     rows = ([refl(i, "news", i < 24) for i in range(32)]
@@ -608,7 +608,7 @@ def test_a_path_below_the_sample_floor_reports_insufficient_not_a_rate():
                    event_class="STRUCTURAL", sources=("cboe",),
                    outcome=Outcome(realised_pnl=50.0, friction=8.0, fees=0.5,
                                    holding_s=3600.0, benchmark_move=0.01),
-                   lesson="", carried_by="chart")
+                   lesson="", carried_by="chart", venue="webull")
         for i in range(11)
     ]
     cal = calibrate(rows, prior_band_floors={}, prior_source_weights={},
@@ -635,7 +635,7 @@ def test_an_unmeasured_cost_makes_the_net_unknown_rather_than_zero():
                                    friction=None if i == 0 else 8.0,
                                    fees=0.5, holding_s=3600.0,
                                    benchmark_move=0.01),
-                   lesson="", carried_by="news")
+                   lesson="", carried_by="news", venue="webull")
         for i in range(31)
     ]
     cal = calibrate(rows, prior_band_floors={}, prior_source_weights={},
@@ -660,7 +660,7 @@ def test_the_carrying_path_survives_a_restart():
         sources=("cboe",), occ_symbol="TSLA260918C00370000",
         capability_level="L4",
         resolve_after=dt.datetime(2026, 9, 8, 15, tzinfo=dt.UTC),
-        carried_by="chart")
+        carried_by="chart", venue="webull")
     assert p.carried_by == "chart"
 
 
@@ -732,7 +732,7 @@ def test_learning_is_derived_from_the_frozen_prior_not_the_last_learned_value():
                    event_class="RECALL", sources=("electrek",),
                    outcome=Outcome(realised_pnl=-40.0, friction=8.0, fees=0.5,
                                    holding_s=3600.0, benchmark_move=-0.01),
-                   lesson="", carried_by="news")
+                   lesson="", carried_by="news", venue="webull")
         for i in range(40)
     ]
     priors = dict(SOURCE_RELIABILITY)

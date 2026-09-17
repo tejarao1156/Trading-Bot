@@ -143,6 +143,19 @@ class PendingDecision:
     paths average into a single win rate, and a path that never works cannot be
     told from one that always does.
     """
+    venue: str | None = None
+    """Where this decision's fill happened, or ``None`` on an ungraded venue.
+
+    The same argument as ``carried_by`` above, applied to whose market it was.
+    Measured 2026-09-17: `path_performance` reported the drive at 2 wins from 6
+    -- and BOTH wins were 09-10 and 09-11, before the Webull cutover, from a
+    simulator that was its own counterparty. At the real venue the record was
+    0 from 3. No lesson carried a venue, so the calibrator averaged the two
+    tiers into one number and the strategy looked twice as good as it was.
+
+    CLAUDE.md: "Data provenance travels with every result and tiers are never
+    blended." This is the field that lets the calibrator honour that.
+    """
 
     def is_resolvable(self, now: dt.datetime) -> bool:
         return now >= self.resolve_after
@@ -159,6 +172,8 @@ class Reflection:
     sources: tuple[str, ...]
     outcome: Outcome
     lesson: str
+    venue: str | None = None
+    """Whose market this outcome came from. See `PendingDecision.venue`."""
     provisional: bool = False
     """True while the position it grades is still open.
 
@@ -252,6 +267,7 @@ class ReflectionLog:
             lesson=lesson or self._describe(decision, outcome),
             impaired=decision.capability_level not in ("L4", "L3"),
             carried_by=decision.carried_by,
+            venue=decision.venue,
         )
         self.resolved.append(reflection)
         return reflection

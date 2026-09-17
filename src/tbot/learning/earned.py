@@ -1,0 +1,128 @@
+"""What a strategy has EARNED the right to believe about itself.
+
+The loop recorded outcomes and adapted nothing. Measured 2026-09-17, after six
+resolved lessons: ``adjustments: []``, ``class_direction: {}``,
+``model_error_abs: None``, every band floor still at its prior, and
+``path_performance`` -- which computes n, wins, net and a Wilson interval per
+strategy -- read by **nobody**. Its only mention outside its own module was a
+comment. Meanwhile the one strategy that trades acted on
+``OPENING_DRIVE_CONFIDENCE = 0.55``, a constant: exactly as confident after six
+trades as after six hundred, and exactly as confident having lost money as
+having made it.
+
+This is the reader.
+
+**The floor is where adaptation begins, not where trading begins.** Below the
+sample floor a strategy keeps its prior and goes on trading -- it has to, or it
+can never gather the evidence the floor demands, and the whole loop deadlocks on
+its own caution. Above the floor it trades on what it has earned:
+
+    below the floor      the prior, unchanged, and said so
+    above, admitted      raised toward the Wilson LOWER bound
+    above, refused       capped DOWN, and the reason travels with it
+
+Raised toward the *lower* bound and never the observed rate, because the
+observed rate is what each of this project's three false edges reported -- a
+credit spread that was 70% sample drift, an "81.6% accurate" rule whose base
+rate was 62%, and a z=5.36 that was 344 overlapping windows standing in for 15.
+:mod:`tbot.learning.evidence` is the gate all of that is enforced by; this
+module only decides what to do with its verdict.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from tbot.learning.evidence import MIN_INDEPENDENT, Claim, admits
+
+__all__ = ["Earned", "earned_confidence"]
+
+
+@dataclass(frozen=True, slots=True)
+class Earned:
+    """A strategy's confidence, and how it came to have it."""
+
+    confidence: float
+    prior: float
+    adapted: bool
+    """False while the strategy is still on its prior, for any reason."""
+    reason: str
+    n: int = 0
+    lower_bound: float | None = None
+
+    @property
+    def demoted(self) -> bool:
+        return self.adapted and self.confidence < self.prior
+
+
+def earned_confidence(
+    path: str,
+    prior: float,
+    performance: dict | None,
+    *,
+    break_even: float,
+    base_rate: float = 0.50,
+    hypotheses_tested: int = 1,
+    ceiling: float = 0.95,
+) -> Earned:
+    """What ``path`` may act on, given its own graded record.
+
+    ``performance`` is one entry out of ``Calibration.path_performance`` --
+    ``{"n": .., "wins": .., "net_after_costs": .., "verdict": ..}`` -- or
+    ``None`` when the path has never been graded.
+
+    ``break_even`` is the hit rate at which this trade stops losing money after
+    costs, measured per contract rather than assumed: 70.0% on the best contract
+    affordable at this float on 2026-09-17, 270.2% on the worst. Beating a coin
+    flip is not the bar; paying for the spread and the decay is.
+
+    Never raises. A malformed record leaves the strategy on its prior, which is
+    the behaviour it had before this module existed.
+    """
+    if not performance:
+        return Earned(prior, prior, False,
+                      f"{path}: never graded, so it acts on its prior", 0)
+    try:
+        n = int(performance.get("n") or 0)
+        wins = int(performance.get("wins") or 0)
+    except (TypeError, ValueError):
+        return Earned(prior, prior, False,
+                      f"{path}: its record will not parse, so it acts on its prior", 0)
+
+    if n < MIN_INDEPENDENT:
+        # Deliberately still trading. A strategy capped to nothing below the
+        # floor can never reach the floor -- the loop would deadlock on its own
+        # caution, and the operator's stated purpose is to learn by trading.
+        return Earned(
+            prior, prior, False,
+            f"{path}: {n} of {MIN_INDEPENDENT} graded outcomes, so it acts on "
+            f"its prior and keeps collecting", n)
+
+    verdict = admits(Claim(
+        name=path, wins=wins, n=n, base_rate=base_rate, break_even=break_even,
+        hypotheses_tested=hypotheses_tested,
+        # A live record is out-of-sample by construction: every one of these
+        # outcomes was unknown when the trade that produced it was placed.
+        out_of_sample=True,
+        # Trading through a real session cannot select its own drift the way a
+        # backtest over a chosen window can.
+        drift_removed=True,
+    ))
+    lower = verdict.lower_bound
+
+    if verdict.admitted and lower is not None:
+        # Toward the lower bound, and never past the operator's own ceiling.
+        # Raising confidence to the OBSERVED rate is what every false edge in
+        # this project did.
+        return Earned(min(max(prior, lower), ceiling), prior, True,
+                      verdict.reason, n, lower)
+
+    # Refused. The strategy is not stopped -- that is the risk engine's job and
+    # the operator's -- but it no longer acts on a belief its own record does
+    # not support. Held at the break-even it cannot clear, scaled by how far
+    # short it fell, so a path that is merely unproven is treated differently
+    # from one that is measurably losing.
+    if lower is None:
+        return Earned(prior, prior, False, verdict.reason, n)
+    demoted = max(0.0, min(prior, lower))
+    return Earned(demoted, prior, True, verdict.reason, n, lower)

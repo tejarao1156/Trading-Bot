@@ -1624,7 +1624,7 @@ def test_the_live_desk_thresholds_are_untouched_by_the_lab(lab):
             assert out[key] == base[key] == DEFAULTS[key], (
                 f"the lab moved {key}, which belongs to the live desk")
     # And the shipped defaults themselves are where the operator left them.
-    assert DEFAULTS["learning_act_threshold"] == 0.44
+    assert DEFAULTS["learning_act_threshold"] == 0.40   # 0.44 -> 0.40, 2026-09-17 (operator: act at 40-50% while learning)
     assert DEFAULTS["chart_cap"] == 0.35
     assert DEFAULTS["capital"] == 1000.0
 
@@ -2217,14 +2217,14 @@ def test_the_live_desk_settings_are_untouched_by_the_scheduled_books():
     from tbot.config import DEFAULTS
     from tbot.research.lab_gates import LIVE
 
-    assert DEFAULTS["learning_act_threshold"] == 0.44
+    assert DEFAULTS["learning_act_threshold"] == 0.40   # 0.44 -> 0.40, 2026-09-17 (operator: act at 40-50% while learning)
     assert DEFAULTS["chart_cap"] == 0.35
     assert DEFAULTS["capital"] == 1000.0
     assert DEFAULTS["drawdown_halt_fraction"] == 0.80
     assert DEFAULTS["kill_switch_daily_loss_fraction"] == 0.50
     assert DEFAULTS["consecutive_loss_days"] == 2
-    assert LIVE.act_threshold == 0.44
-    assert LIVE.max_concurrent_positions == 1
+    assert LIVE.act_threshold == 0.40   # tracks the desk; see config.py
+    assert LIVE.max_concurrent_positions == 5   # 1 -> 5, 2026-09-17
 
     base = load_config({})
     for spec in _scheduled_specs():

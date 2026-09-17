@@ -623,3 +623,37 @@ def test_an_unmeasured_flow_factor_is_shipped_as_null_not_as_zero():
     flow = next(f for f in body["factors"] if f["name"] == "flow")
     assert flow["value"] is None
     assert body["binding_factor"] != "flow"
+
+
+def test_the_expiry_is_read_from_the_occ_symbol_on_every_contract_row():
+    """Positions showed `P00347500` -- the right and strike, expiry sliced off.
+
+    The symbol cell took the last nine characters of the OCC identifier, which
+    on `TSLA260921P00347500` is exactly the part that is NOT the date. The
+    potential table showed only "2d", a relative number that means a different
+    date depending on when it is read.
+
+    The expiry is in the identifier itself, so no panel needs the API to send it
+    separately and no two panels can disagree about which date a row is.
+    """
+    import pathlib
+    import re
+
+    page = pathlib.Path("src/tbot/web/static/index.html").read_text()
+    assert "function occExpiry(" in page, "the expiry parser is gone"
+    assert "function expiryCell(" in page
+
+    # Both contract tables use it, not just one.
+    assert page.count("expiryCell(") >= 3, \
+        "expiryCell is defined but a contract table is not using it"
+    assert "${r.dte}d</span></td>" not in page, \
+        "the potential table is back to showing only a relative day count"
+
+    # The regex in the page must actually parse a real OCC symbol, including
+    # the one this bot traded on 2026-09-17.
+    m = re.search(r"const m=String\(sym\|\|\"\"\)\.match\((/.+?/)\);", page)
+    assert m, "could not find the OCC pattern in the page"
+    pattern = m.group(1)[1:-1].replace("\\\\d", r"\d")
+    got = re.match(pattern, "TSLA260921P00347500")
+    assert got, "the page's own pattern does not parse a real OCC symbol"
+    assert got.groups() == ("26", "09", "21")

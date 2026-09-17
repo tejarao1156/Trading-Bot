@@ -333,7 +333,8 @@ def _may_open(level: str) -> bool:
         return True
 
 
-def _budget_for(cap: float, concurrent: int = 3) -> float:
+def _budget_for(cap: float, concurrent: int = 3,
+                desk_budget: float | None = None) -> float:
     """The daily deployment budget R16 reads, derived rather than typed.
 
     R16 rejects an order that would take the deployed total past this, so a
@@ -352,8 +353,31 @@ def _budget_for(cap: float, concurrent: int = 3) -> float:
     $450 and the verdict refused it for an over-funding that was an artefact of
     this function rather than a property of the book. At three slots the value
     is unchanged, which is every book on today's roster.
+    **Capped at the desk's own budget when one is supplied**, and the same
+    artefact is why. Concurrency went 1 -> 5 on 2026-09-17, so this derived
+    $250 x 5 = $1,250 against a live `daily_trading_budget` of $900, and the
+    readiness verdict refused a book built on the desk's own economics for
+    "handing the risk engine economics the live desk does not have". That is the
+    $750-against-$450 failure in the paragraph above, recurring at new numbers
+    the moment the slot count moved.
+
+    A slot count is permission to hold several positions at once; it is not
+    permission to deploy more premium in a day than the desk may. The desk caps
+    the day at $900 because `daily_trading_budget * max_spread_fraction` has to
+    stay under R7's friction budget, and that arithmetic does not move because
+    the lab opened more slots.
     """
-    return float(max(1, concurrent)) * cap
+    derived = float(max(1, concurrent)) * cap
+    if desk_budget is None:
+        return derived
+    # The per-contract cap is a FLOOR on the result, and it outranks the desk
+    # ceiling. A budget below the cap means no trade at the cap can ever be
+    # placed -- the inconsistency the paragraph above exists to prevent -- and
+    # capping at the desk's $900 reintroduced it immediately for any book whose
+    # own cap is larger. A book richer than the desk is refused by the readiness
+    # verdict, which is the right place for that judgement; it is not made
+    # un-runnable here by a budget it cannot spend.
+    return max(float(cap), min(derived, float(desk_budget)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -601,7 +625,16 @@ class BookSpec:
                 "max_cost_per_contract": self.max_cost_per_contract,
                 "daily_trading_budget": _budget_for(
                     self.max_cost_per_contract,
-                    self.gate_profile.max_concurrent_positions),
+                    self.gate_profile.max_concurrent_positions,
+                    # Only the LIVE profile is held to the desk's own daily
+                    # budget. That profile exists to BE the desk, so a budget it
+                    # derives above the desk's is an artefact; every other
+                    # profile is deliberately running economics the desk does
+                    # not have, and the readiness verdict is where that is
+                    # judged -- capping them here would quietly make a rich book
+                    # un-runnable instead of refusing it out loud.
+                    desk_budget=(base.get("daily_trading_budget")
+                                 if self.gate_profile.name == "live" else None)),
             },
             target_fraction=self.target_fraction,
         )
