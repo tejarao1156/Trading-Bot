@@ -594,13 +594,24 @@ DEFAULTS: dict[str, Any] = {
     # from the first closes at ~11:50 and the session has four hours left with
     # nothing able to trade. That was the real blocker, not the cap.
     #
-    # It stops at 13:30, not the bell and not 15:00. The arithmetic is the exit
-    # ladder's: `close_before_end_min` flattens at 15:40, and a 2-hour hold
-    # started later than 13:40 cannot finish before that. An entry that is
-    # flattened early is not a clean observation of the strategy -- it is an
-    # observation of the clock -- so the window ends ten minutes inside the
-    # bound rather than on it.
-    "opening_drive_end_min": 240.0,
+    # 15:30 on paper -- ten minutes inside the 15:40 flatten. Operator,
+    # 2026-09-17: "try max with paper trade all day ... when the market is open
+    # do it."
+    #
+    # This was 13:30, chosen so the LAST entry could still complete a full
+    # 2-hour hold before `close_before_end_min` flattens the book. That is the
+    # right boundary for measuring the 2-hour strategy cleanly, and the wrong
+    # one for an operator who wants the session used: it left 2h10m of every
+    # session in which nothing could be opened at all.
+    #
+    # The trade is stated rather than hidden. An entry after 13:40 is cut short
+    # by the flatten -- 15:30 gives a 10-minute hold, not 2 hours -- so those
+    # are observations of a SHORTER hold, not of the strategy as designed. They
+    # are still real, graded observations; they simply have to be separated by
+    # realised hold length when the record is read, which is why the shadow
+    # scorer records the hold each trade actually got rather than the hold it
+    # was promised.
+    "opening_drive_end_min": 360.0,
     # The move from the official open that arms the entry. TSLA's opening half
     # hour averages 35.8 bp per five-minute bar against 11.4 bp at 14:00, so
     # 30 bp is under one opening bar of movement: this selects the direction of
@@ -669,10 +680,38 @@ DEFAULTS: dict[str, Any] = {
     # from the open must have changed by at least one threshold, which covers
     # continuation and reversal alike while excluding "the same move, later".
     #
-    # Three is what the clock allows: a 2-hour hold inside a 6.5-hour session
-    # leaves room for three non-overlapping entries.
-    "opening_drive_max_fires_per_day": 3,
-    "drive_refire_min_gap_min": 120.0,
+    # Eight on paper. Three was what a 120-minute gap allowed across a
+    # 09:46-13:30 window; at a 30-minute gap across 09:46-15:30 the clock would
+    # allow twelve, and eight is set below that deliberately so the binding
+    # constraint is the MOVE condition and the five position slots, not this
+    # number. A cap that never binds is not a limit, but a cap that binds before
+    # the real guards do would hide which guard is actually working.
+    #
+    # The day's hard ceiling is elsewhere and unchanged: `max_trades_per_day` is
+    # 20 and R16 enforces it across every strategy, not just this one.
+    "opening_drive_max_fires_per_day": 8,
+    # 30 minutes. It was 120 -- deliberately equal to `max_hold_hours` -- so the
+    # previous position had closed and its outcome was a separate fact before
+    # another could open. **Five concurrent slots removed that reason.** The
+    # positions no longer have to queue, so the gap no longer has to cover a
+    # hold; it only has to be long enough that the next reading is a genuinely
+    # new one rather than the same bar re-read.
+    #
+    # The real guard against re-trading one signal was never the gap, it is the
+    # move-change condition beside it: the move from the open must have shifted
+    # by a full `opening_drive_move_threshold` (0.3%) since the fire that was
+    # recorded. That is what makes a re-fire new information -- continuation or
+    # reversal -- and it is unchanged. The gap is the cheap second check.
+    #
+    # 30 minutes over a 09:46-15:30 window admits up to twelve fires, so the
+    # MOVE condition and the five position slots become the binding limits
+    # rather than the clock -- which is the right way round.
+    #
+    # Not in PROD_CEILINGS, and it cannot be: a LONGER gap is the safer one, and
+    # the clamp there is `min`, which would shorten it. Prod does not need it --
+    # `opening_drive_max_fires_per_day` is clamped to 1 there, so there is never
+    # a second fire for a gap to gate.
+    "drive_refire_min_gap_min": 30.0,
     # The Strategy Lab. On by default because it is the run's main generator of
     # learning data: one configuration produces about thirty outcomes in a
     # fortnight, which is exactly the sample floor with nothing to compare

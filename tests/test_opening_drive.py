@@ -1450,23 +1450,53 @@ def test_prod_keeps_one_entry_in_a_twelve_minute_window():
     assert prod["opening_drive_end_min"] == 28.0
 
     paper = load_config({})
-    assert paper["opening_drive_max_fires_per_day"] == 3
-    # 240.0 (13:30 ET), not the bell and not 15:00. The exit ladder flattens at
-    # 15:40 (close_before_end_min=20), and a 2-hour hold started later than
-    # 13:40 cannot finish before that -- an entry flattened early would be an
-    # observation of the clock, not of the strategy.
-    assert paper["opening_drive_end_min"] == 240.0
+    assert paper["opening_drive_max_fires_per_day"] == 8
+    # 360.0 (15:30 ET), ten minutes inside the 15:40 flatten. It was 240 (13:30)
+    # so the last entry could complete a full 2-hour hold -- the clean boundary
+    # for measuring the strategy, but it left 2h10m of every session unusable.
+    # Entries after 13:40 are cut short by the flatten and are observations of a
+    # SHORTER hold; they are separated by realised hold length when read, not
+    # excluded.
+    assert paper["opening_drive_end_min"] == 360.0
+    # The gap no longer has to cover a hold: five concurrent slots mean
+    # positions do not queue. The move-change condition is the real guard.
+    assert paper["drive_refire_min_gap_min"] == 30.0
+    assert prod["drive_refire_min_gap_min"] == 30.0, (
+        "a re-fire gap cannot be a PROD_CEILING -- longer is safer and the "
+        "clamp is min(); prod is protected by its 1-fire cap instead")
 
 
-def test_the_paper_window_leaves_room_for_the_last_entry_to_be_held():
-    """15:00 rather than the bell, so a re-entry gets its full hold before the
-    session-end flatten."""
+def test_no_entry_is_opened_that_the_session_cannot_close():
+    """The window must end INSIDE the flatten, not after it.
+
+    This used to assert the stronger property -- that the last entry could
+    complete a full 2-hour hold -- which put the window at 13:30 and left 2h10m
+    of every session in which nothing could open. The operator asked for the
+    session to be used, so that property was deliberately traded away on
+    2026-09-17: entries after 13:40 are now cut short by the flatten and are
+    observations of a SHORTER hold, separated by realised hold length when the
+    record is read rather than excluded.
+
+    What must NOT be traded away is this: an entry opened after the flatten
+    would be a position the session has no mechanism to close, left to the
+    overnight gap. The window ends ten minutes inside the flatten so that
+    cannot happen.
+    """
     from tbot.config import load_config
     from tbot.risk.exits import ExitRules
 
     c = load_config({})
-    open_min, end_min = 9 * 60 + 30, c["opening_drive_end_min"]
-    last_entry = open_min + end_min
-    flatten = 16 * 60 - ExitRules().close_before_end_min
-    assert last_entry + ExitRules().max_hold_hours * 60 <= flatten + 60, \
-        "the last permitted entry cannot complete its hold before the flatten"
+    e = ExitRules()
+    last_entry = 9 * 60 + 30 + c["opening_drive_end_min"]
+    flatten = 16 * 60 - e.close_before_end_min
+
+    assert last_entry < flatten, (
+        f"the last entry ({last_entry/60:.2f}h) is at or after the flatten "
+        f"({flatten/60:.2f}h) -- a position could be opened that nothing closes")
+    assert flatten - last_entry >= 5, \
+        "less than five minutes between the last entry and the flatten"
+
+    prod = load_config({"TBOT_PROFILE": "prod"})
+    prod_last = 9 * 60 + 30 + prod["opening_drive_end_min"]
+    assert prod_last + e.max_hold_hours * 60 <= flatten, \
+        "prod's window no longer guarantees a full hold"
