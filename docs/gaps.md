@@ -958,24 +958,43 @@ the shorter hold.
 `/api/positions` now serves `exit_reason`/`exit_detail` and the page labels a
 trend-extended hold, because otherwise it is indistinguishable from a stuck exit.
 
-### 11.7 The signal desk proposes nothing
-All ten tags — five signals and their five mirrors — report `no view` on every
-cycle since the desk went live:
+### 11.7 The signal desk proposes nothing — **verified silent by design, not broken**
+The desk was merged to widen the search for an edge and has contributed zero
+candidates. Six independent investigations plus adversarial refutation of each
+reached the same verdict: **the signals are correctly wired and correctly
+silent.** No fix is warranted.
 
-    signal desk: conviction: no view; conviction_inverted: no view;
-    momentum: no view; ... negative_gamma_inverted: no view
+An earlier draft of this row said "all ten tags report `no view` on every cycle".
+That was read off a single log line and is **wrong**. The measured behaviour:
 
-The desk was merged specifically to widen the search for an edge, and is
-currently contributing zero candidates. `momentum`'s docstring says its regime
-test is strict by design ("an ordinary session produces nothing here. That is
-the point"), which would make silence correct — but that has been verified for
-one signal out of five, and the failure mode it would hide is the one this
-repository has hit five times in a single day: a live `MarketView` missing a
-field the lab view supplies, so the signal cannot fire *regardless* of the
-market.
+    macd_cross:          down 0.20     (a real reading on the live view)
+    macd_cross_inverted: up   0.20
+    live desk requires:       >= 0.40  (learning_act_threshold)
 
-**Status: under investigation, verdict not yet reached.** Do not loosen any
-threshold to make it speak; §11.1 is what manufacturing trades produces.
+So the desk is stopped by its *acting threshold*, not by a missing input — the
+distinction that separates "strict" from "defective". Three further facts settle
+it, each checked against the running process:
+
+* **There is one `MarketView`.** A single `build_view()` call site exists in all
+  of `src/` (`app.py:1174`, inside `publish_view`); `Engine._run_lab` reads the
+  same published object and `propose_signal_desk(view=view, ...)` receives it.
+  `MarketView` is `@dataclass(frozen=True, slots=True)`. There is no field the
+  lab view has and the live view lacks, which is the failure mode this row was
+  opened to rule out.
+* **The reading proves the inputs are populated.** A `macd_cross` reading of
+  `down 0.20` can only be produced with `view.chart`, `chart.is_known`,
+  `chart.just_crossed` and `accuracy.is_tradeable` all live-populated.
+* **The lab trades on these same signals through that same view** — 14 books
+  with 2–4 trades each. Those books run gate profiles with a lower bar
+  (`EXPLORE` 0.30, `SCHEDULED` 0.00) than the live desk's 0.40, which is the
+  intended division of labour: the lab explores, the desk acts.
+
+`momentum`'s own docstring is the general case — "an ordinary session produces
+nothing here. That is the point."
+
+**Do not lower 0.40 to 0.20 to make the desk speak.** The best live reading
+observed is exactly half the bar, and §11.1 is the measured result of trading a
+signal that does not clear one.
 
 ### 11.8 The shadow loop collects nothing on the days it exists for
 `shadow_prediction` held **0 rows** at 14:25 on 2026-09-17, the day it was
