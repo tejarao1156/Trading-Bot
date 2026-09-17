@@ -717,6 +717,19 @@ DEFAULTS: dict[str, Any] = {
     # shutdown -- which is the smallest file and also the one that loses every
     # part if the process is killed before it gets there.
     "option_book_compact_every": 30,
+    # --- the forward shadow loop (tbot.learning.shadow) ---
+    # Records what the bot WOULD do every cycle -- top-ranked candidates and
+    # what the risk rules refused -- and scores it once the exit ladder's hold
+    # elapses, against the option book already recorded above. On by default
+    # for the same reason as the option book: it is read-only research,
+    # written after the cycle has already decided (see
+    # `Application._record_shadow_loop`), and never feeds a decision back in.
+    "shadow_loop_enabled": True,
+    # How many of the cycle's ranked, priced candidates to record. A handful,
+    # not the whole book: `select_contract` and the news proposer both narrow
+    # to a short ranked list before this point, and this mirrors that -- wide
+    # enough to see what the risk rules refused beside what they allowed.
+    "shadow_loop_top_n": 5,
     # --- sources (each independently switchable; PRD 4.2) ---
     "source_cboe_enabled": False,       # off by default: terms prohibit automated extraction
     "source_alpaca_enabled": True,

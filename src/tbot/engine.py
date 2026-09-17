@@ -303,6 +303,24 @@ class CycleResult:
     so the record of the session says the desk was shut rather than merely
     saying nothing was bought.
     """
+    priced_candidates: list[tuple[OrderIntent, RiskDecision]] = field(default_factory=list)
+    """Every candidate this cycle actually priced and ran through the risk
+    rules, in ranked order, paired with the decision that was struck.
+
+    Populated in the same loop that submits orders, from the same ``intent``
+    and the same ``decision`` -- never a second, separate pricing pass. Read by
+    ``tbot.learning.shadow`` from ``Application._record_shadow_loop`` (outside
+    the ingest deadline, after this cycle has already decided) to record what
+    the bot would do, including candidates the risk rules refused. It is not
+    only the intents that became orders: ``decision.allowed`` says which of
+    these were refused and by which rule, and that is exactly the distinction
+    the shadow loop exists to keep.
+
+    Every ``OrderIntent`` here, allowed or refused, so a component that reads
+    only the traded ones would silently drop every refusal -- the same
+    survivorship-bias mistake the option-book recorder was written to avoid at
+    the contract level.
+    """
     consecutive_loss_halt: str | None = None
     """Why no position was opened, when the bot has bled for N days running.
 
@@ -1097,6 +1115,12 @@ class Engine:
             ctx = self._rule_context(now, marks, snapshot, term=term)
             decision = evaluate(intent, ctx)
             result.decisions.append(decision)
+            # Kept whether or not the risk rules allowed it, and before the
+            # `not decision.allowed` branch below -- a refusal is exactly the
+            # observation the shadow loop wants, not one to be dropped here
+            # and reconstructed later from a rejection code with no intent
+            # beside it.
+            result.priced_candidates.append((intent, decision))
             if not decision.allowed:
                 continue
             if self.dry_run:

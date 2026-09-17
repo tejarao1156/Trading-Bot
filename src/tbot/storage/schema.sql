@@ -340,3 +340,56 @@ CREATE TABLE IF NOT EXISTS schema_version (
     version    INTEGER PRIMARY KEY,
     applied_at TEXT NOT NULL
 );
+
+-- --------------------------------------------------------- the shadow loop
+-- What the bot WOULD do every cycle, whether or not it traded, and what
+-- actually happened once the hold elapsed. See tbot.learning.shadow.
+--
+-- Idempotent on (cycle_at, occ_symbol): the same cycle recorded twice (a
+-- retry, a restart) replaces the row rather than duplicating it. Unresolved
+-- until scored, and scored predictions carry "resolution" of WIN, LOSS or
+-- UNKNOWN -- UNKNOWN is a real, kept outcome (no option-book snapshot near
+-- the exit instant), never a dropped row and never read as a loss.
+CREATE TABLE IF NOT EXISTS shadow_prediction (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    cycle_at        TEXT NOT NULL,             -- ISO, tz-aware, the engine's clock
+    market_date     TEXT NOT NULL,             -- Eastern trading date
+    rank            INTEGER NOT NULL,          -- position in this cycle's ranked list
+    occ_symbol      TEXT NOT NULL,
+    root            TEXT,
+    right           TEXT NOT NULL,
+    strike          REAL NOT NULL,
+    expiry          TEXT NOT NULL,
+    dte             INTEGER,
+    entry_price     REAL,                      -- marketable: crosses the spread
+    bid             REAL,
+    ask             REAL,
+    mid             REAL,
+    delta           REAL,
+    gamma           REAL,
+    theta           REAL,
+    vega            REAL,
+    iv              REAL,
+    spot            REAL,
+    spot_source     TEXT,
+    signal          TEXT,                      -- the proposing strategy
+    confidence      REAL,
+    hold_hours      REAL,                      -- the exit ladder's max_hold_hours
+    risk_allowed    INTEGER NOT NULL,           -- 1 if the risk rules allowed it
+    refusing_rule   TEXT,                       -- reason codes, when refused
+    quantity        INTEGER NOT NULL DEFAULT 1,
+    resolve_after   TEXT NOT NULL,              -- cycle_at + hold_hours
+    resolved        INTEGER NOT NULL DEFAULT 0,
+    resolution      TEXT,                       -- WIN | LOSS | UNKNOWN
+    exit_at         TEXT,
+    exit_price      REAL,
+    exit_source     TEXT,                       -- option_book snapshot key used
+    pnl_dollars     REAL,
+    pnl_pct         REAL,
+    recorded_at     TEXT NOT NULL,
+    UNIQUE (cycle_at, occ_symbol)
+);
+CREATE INDEX IF NOT EXISTS ix_shadow_pending
+    ON shadow_prediction(resolved, resolve_after);
+CREATE INDEX IF NOT EXISTS ix_shadow_market_date
+    ON shadow_prediction(market_date);

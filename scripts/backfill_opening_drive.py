@@ -1,0 +1,214 @@
+#!/usr/bin/env python
+"""Predict and score everything the opening drive has already traded.
+
+Offline research, never part of the trading loop -- nothing this script
+imports is reached from ``tbot.app`` or from any cycle, and this script places
+no order, changes no risk limit and writes nothing to the live bot's database
+(the real ledger is opened read-only; see
+``tbot.learning.backfill.read_only_connect``).
+
+Two backfills, kept in one comparable schema and never blended into one
+number -- see ``tbot/learning/backfill.py`` for exactly what each one is and
+the approximation Part B states about daily bars having no 09:46-09:58 ET
+resolution:
+
+  A. REPLAY THE REAL LEDGER. The handful of real fills this bot has actually
+     made, reconstructed from ``tbot.sqlite3`` and labelled ``recorded`` --
+     real fills, never a model.
+  B. REPLAY THE DRIVE'S FIXED RULE AGAINST ~10 YEARS OF DAILY BARS. One
+     pre-specified, unchanged rule -- not a hunt across many -- scored with
+     Black-Scholes repricing at a stated, ASSUMED constant volatility, and
+     labelled ``MODEL-REPRICED, ASSUMED IV`` throughout.
+
+Both are then run through ``tbot.learning.evidence.admits`` and the verdict is
+printed plainly, whatever it is.
+
+Usage::
+
+    python scripts/backfill_opening_drive.py
+    python scripts/backfill_opening_drive.py --db ~/.trading-bot/tbot.sqlite3 --range 10Y
+    python scripts/backfill_opening_drive.py --no-real-ledger   # Part B only, no local DB read
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import statistics
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+import httpx
+
+from tbot.compute.opening_drive import OPENING_DRIVE_CONFIDENCE
+from tbot.config import DEFAULTS
+from tbot.learning import backfill as bf
+from tbot.learning.evidence import admits
+
+_SA_URL = "https://stockanalysis.com/api/symbol/s/{symbol}/history"
+_UA = "Mozilla/5.0 (Macintosh) TSLA-PaperBot/0.1 (contact: aiteam@wybe.ai)"
+
+
+def _fetch_daily_bars(symbol: str, range_: str) -> list[bf.DailyBar]:
+    """Ask stockanalysis.com directly for open+close, not just closes.
+
+    ``tbot.data.bars.StockAnalysisBarClient.closes()`` throws the open away,
+    and Part B needs both. Same host, same endpoint, same terms position as
+    that client (``stockanalysis.com/robots.txt`` disallows only ``/e/`` and
+    ``/p/``, verified 2026-09-04; this uses ``/api/``) -- duplicated here
+    rather than adding an ``ohlc()`` method to a client built for something
+    narrower, since this is the only caller of the open field in the tree.
+    """
+    with httpx.Client(timeout=25.0, follow_redirects=True,
+                      headers={"User-Agent": _UA}) as client:
+        resp = client.get(_SA_URL.format(symbol=symbol),
+                          params={"range": range_, "period": "Day"})
+        resp.raise_for_status()
+        rows = (resp.json() or {}).get("data") or []
+    return bf.daily_bars_from_rows(rows)
+
+
+def _pct(x: float | None) -> str:
+    return "n/a" if x is None else f"{x:+.2%}"
+
+
+def _fmt_pnl_stats(pcts: list[float]) -> str:
+    if not pcts:
+        return "n/a (no resolved trades)"
+    mean = statistics.fmean(pcts)
+    median = statistics.median(pcts)
+    return f"mean {mean:+.1%}, median {median:+.1%}"
+
+
+def _report_part_a(trades: list) -> None:
+    print("=" * 78)
+    print("PART 2a -- REAL LEDGER REPLAY  (provenance: recorded)")
+    print("=" * 78)
+    resolved = [t for t in trades if t.resolved]
+    open_ = [t for t in trades if not t.resolved]
+    print(f"round trips found: {len(trades)}  "
+         f"(resolved {len(resolved)}, still open {len(open_)})")
+    for t in trades:
+        state = "OPEN" if not t.resolved else ("WIN" if t.win else "LOSS")
+        pnl = "" if t.pnl_dollars is None else f"  P&L ${t.pnl_dollars:+.2f} ({_pct(t.pnl_pct)})"
+        drive = "" if t.drive_direction is None else (
+            f"  drive={t.drive_direction} move={_pct(t.drive_move)} "
+            f"open={t.drive_session_open}")
+        print(f"  {t.entry_at:%Y-%m-%d %H:%M} {t.occ_symbol} {state}{pnl}{drive}")
+    n = len(resolved)
+    if n < 1:
+        print("evidence gate: INSUFFICIENT -- no resolved real trades yet")
+        return
+    wins = sum(1 for t in resolved if t.win)
+    print(f"win rate: {wins}/{n} = {wins / n:.1%}  "
+         f"({_fmt_pnl_stats([t.pnl_pct for t in resolved if t.pnl_pct is not None])})")
+    print(f"n={n} is far below the 30-observation floor "
+         f"(CLAUDE.md, tbot.learning.evidence.MIN_INDEPENDENT). Reported as "
+         f"insufficient, which is the honest finding at this sample size --")
+    print("not forced through the gate.")
+
+
+def _report_part_b(trades: list, claim, detail: dict) -> None:
+    print()
+    print("=" * 78)
+    print("PART 2b -- 10-YEAR DAILY-BAR REPLAY  (provenance: "
+         f"{bf.MODELED})")
+    print("=" * 78)
+    print(f"sessions replayed: {detail['total_days']}")
+    print(f"sessions the +/-0.30% threshold fired on: {detail['n']} "
+         f"({detail['n'] / max(detail['total_days'], 1):.1%})")
+    print(f"independent n (non-overlapping -- entry and exit never cross a "
+         f"day, see module docstring): {detail['independent_n']}")
+    print(f"fired-sample win rate (drift-removed): {detail['wins']}/{detail['n']} "
+         f"= {detail['wins'] / max(detail['n'], 1):.1%}")
+    print(f"base rate (SAME BS replay, unconditioned, every day): "
+         f"{detail['base_rate']:.1%}")
+    if detail.get("break_even") is not None:
+        print(f"break-even hit rate (fired sample's own win/loss economics, "
+             f"${bf.ASSUMED_FRICTION_USD:.0f} assumed round-trip friction): "
+             f"{detail['break_even']:.1%}")
+    else:
+        print(f"break-even hit rate: could not be computed "
+             f"({detail.get('refused_reason')})")
+    fired_pcts = [t.pnl_pct for t in trades if t.fires]
+    print(f"fired-sample P&L: {_fmt_pnl_stats(fired_pcts)}")
+    print("(mean %% P&L on a short-dated, out-of-the-money long option is "
+         "structurally skewed -- loss is bounded near -100% of the premium "
+         "paid, a win that moves the contract in the money is not bounded the "
+         "same way -- so the mean is pulled well above the median here and "
+         "neither should be read as a typical outcome on its own.)")
+    print(f"ASSUMED constant IV: {bf.ASSUMED_IV:.0%}  |  DTE: {bf.DTE_ASSUMED}  "
+         f"|  target |delta|: {bf.TARGET_ABS_DELTA:.2f}")
+    print("IV limitation: a single constant across every session. NOT "
+         "adjusted for earnings or macro days -- no cheap, reliable source of "
+         "10 years of TSLA event dates was used here, so this is a stated "
+         "limitation rather than a silent one. See the module docstring.")
+    print()
+    if claim is None:
+        print("evidence gate: INSUFFICIENT / REFUSED --", detail.get("refused_reason"))
+        return
+    verdict = admits(claim)
+    print(f"evidence gate verdict: {'ADMITTED' if verdict.admitted else 'REFUSED'}")
+    print(f"  {verdict.reason}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--symbol", default="TSLA")
+    ap.add_argument("--range", default="10Y", help="StockAnalysis range, e.g. 10Y")
+    ap.add_argument("--db", default=os.path.join(
+        os.path.expanduser("~"), ".trading-bot", "tbot.sqlite3"),
+        help="Path to the LIVE bot's sqlite ledger. Opened READ-ONLY.")
+    ap.add_argument("--no-real-ledger", action="store_true",
+                    help="Skip Part 2a; do not touch the live database at all.")
+    ap.add_argument("--threshold", type=float,
+                    default=DEFAULTS["opening_drive_move_threshold"],
+                    help="Same as opening_drive_move_threshold in config.py")
+    args = ap.parse_args(argv)
+
+    print(f"opening drive confidence recorded on a real entry: "
+         f"{OPENING_DRIVE_CONFIDENCE:.2f} (unrelated to any number below; "
+         f"included so a reader can cross-check this script against the "
+         f"live module it replays)")
+    print()
+
+    bars = _fetch_daily_bars(args.symbol, args.range)
+    if not bars:
+        print("could not fetch daily bars; Part 2b cannot run", file=sys.stderr)
+        b_trades, claim, detail = [], None, {
+            "n": 0, "independent_n": 0, "wins": 0, "base_rate": 0.0,
+            "break_even": None, "total_days": 0,
+            "refused_reason": "no bars fetched",
+        }
+    else:
+        b_trades = bf.replay_drive_history(bars, threshold=args.threshold)
+        claim, detail = bf.claim_from_drive_replay(b_trades)
+
+    if not args.no_real_ledger and os.path.exists(args.db):
+        conn = bf.read_only_connect(args.db)
+        try:
+            a_trades = bf.replay_real_ledger(conn)
+        finally:
+            conn.close()
+        _report_part_a(a_trades)
+        base_rate = detail.get("base_rate", 0.5)
+        break_even = detail.get("break_even") or 0.5
+        real_claim = bf.claim_from_real_ledger(
+            a_trades, base_rate=base_rate, break_even=break_even)
+        if real_claim is None:
+            print("evidence gate (real ledger): INSUFFICIENT -- 0 resolved "
+                 "real trades")
+        else:
+            print(f"[if the real ledger ever reaches n>=30: gate would read "
+                 f"n={real_claim.n}]")
+    else:
+        print("Part 2a skipped (--no-real-ledger or no local ledger found)")
+
+    _report_part_b(b_trades, claim, detail)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
