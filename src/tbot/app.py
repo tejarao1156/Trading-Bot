@@ -129,6 +129,7 @@ from tbot.risk.losing_streak import (
 from tbot.risk.order import Leg, OrderIntent, Side
 from tbot.risk.portfolio import affordable_cap
 from tbot.risk.rules import passes_liquidity
+from tbot.storage import signal_reading
 from tbot.storage.config_sync import apply_overlay
 from tbot.storage.config_table import ConfigTable
 from tbot.storage.db import connect, migrate, utcnow_iso
@@ -768,9 +769,60 @@ class Application:
         # already recorded on a prior cycle can still be due for resolution
         # today even when this cycle fetched no chain at all.
         self._record_shadow_loop(result, snap)
+        self._record_signal_readings(result, snap)
         if self.conn is None:
             return
         self._mirror_ledger()
+
+    def _record_signal_readings(self, result: CycleResult | None,
+                                snap) -> None:
+        """Write down every directional claim, and grade the ones now due.
+
+        The arithmetic this exists for: the bot makes about three round trips a
+        day and needs thirty independent observations before a path may adapt,
+        so nothing has ever adapted. It also throws away roughly 3,900 readings
+        a day. On a five-minute horizon those readings are independent five
+        minutes apart, which turns one session into hundreds of gradeable facts
+        for the price of writing them down.
+
+        Never raises, never trades, and never on the critical path: it runs
+        beside the option-book recorder, after `engine.tick` has returned.
+        """
+        config = getattr(self, "config", None) or {}
+        if self.conn is None or not bool(
+                config.get("signal_grading_enabled", True)):
+            return
+        horizon = float(config.get("signal_grading_horizon_min", 5.0))
+        now = dt.datetime.now(dt.UTC)
+        spot = getattr(snap, "spot", None) if snap is not None else None
+        source = getattr(snap, "source", None) if snap is not None else None
+
+        try:
+            if result is not None and result.signal_readings and spot:
+                md = market_date(result.at)
+                for tag, direction, confidence, cleared in result.signal_readings:
+                    signal_reading.record_reading(
+                        self.conn, cycle_at=result.at, market_date=md, tag=tag,
+                        direction=direction, confidence=confidence,
+                        spot_at=float(spot), spot_source=source,
+                        horizon_min=horizon, acted_on=bool(cleared))
+        except Exception:
+            log.exception("signal grading: recording failed; cycle unaffected")
+
+        try:
+            # Resolved against the CURRENT spot, which is the whole reason the
+            # horizon is short: a claim made five minutes ago is settled by the
+            # price now, with no option book and no fill to reconstruct.
+            due = signal_reading.due_readings(self.conn, now)
+            graded = 0
+            for row in due:
+                if signal_reading.resolve_reading(
+                        self.conn, row, spot_now=spot, source=source):
+                    graded += 1
+            if graded:
+                log.debug("signal grading: resolved %d reading(s)", graded)
+        except Exception:
+            log.exception("signal grading: resolution failed; cycle unaffected")
 
     def _record_shadow_loop(self, result: CycleResult | None,
                             snap: ChainSnapshot | None) -> None:
@@ -2110,7 +2162,10 @@ def _make_proposer(config: dict, state: DashboardState,
                 cap=cap, act_threshold=act_threshold, chart_cap=chart_cap,
                 level=result.level,
                 venue_is_remote=(None if state.venue_status is None
-                                 else bool(state.venue_status.remote)))
+                                 else bool(state.venue_status.remote)),
+                # Collected for grading, never for trading. See
+                # `Application._record_signal_readings`.
+                readings_out=result.signal_readings)
         except Exception as exc:
             log.exception("signal desk: propose_signal_desk raised; treated "
                           "as no proposals this cycle")

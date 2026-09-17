@@ -63,11 +63,11 @@ def test_the_real_schema_translates_without_leftovers():
     import pathlib
     src = pathlib.Path("src/tbot/storage/schema.sql")
     out = to_postgres_schema(src.read_text())
-    # Eleven tables with an `INTEGER PRIMARY KEY AUTOINCREMENT` id: ten, plus
-    # `databento_spend` (tbot.data.databento), which is the enforcement point
-    # for the vendor budget rather than a report and so has to survive a
-    # restart as faithfully as the ledger does.
-    assert out.count("BIGSERIAL") == 11
+    # Twelve tables with an `INTEGER PRIMARY KEY AUTOINCREMENT` id: eleven, plus
+    # `signal_reading` (tbot.storage.signal_reading), which holds the graded
+    # directional claims that let a bot making three round trips a day still
+    # gather hundreds of independent observations from one session.
+    assert out.count("BIGSERIAL") == 12
     assert "PRAGMA" not in out and "AUTOINCREMENT" not in out
     assert not [ln for ln in out.splitlines()
                 if " REAL " in ln or ln.rstrip().endswith(" REAL")]

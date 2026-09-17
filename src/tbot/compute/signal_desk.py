@@ -125,6 +125,7 @@ def propose_signal_desk(
     chart_cap: float,
     level,
     venue_is_remote: bool | None,
+    readings_out: list | None = None,
 ) -> tuple[list[OrderIntent], str | None]:
     """Run every live signal once, independent of the news/chart thesis.
 
@@ -187,6 +188,17 @@ def propose_signal_desk(
             reports.append(
                 f"{tag}: {reading.direction} {reading.confidence:.2f}"
                 + ("" if cleared else f" (<{act_threshold:.2f})"))
+            # Every reading is a testable claim, and the ones BELOW the acting
+            # threshold are the bulk of them. Collected here -- an out-parameter
+            # rather than a changed return, so no caller has to be touched and
+            # there is still exactly one place a reading is produced. The
+            # recorder grades these against the underlying; it never trades
+            # them, and `tbot.storage.signal_reading` keeps them in their own
+            # table so a graded reading can never be mistaken for a fill.
+            if readings_out is not None:
+                readings_out.append(
+                    (tag, reading.direction, float(reading.confidence),
+                     bool(cleared)))
             if not cleared:
                 continue
             if gate_refusal is not None:

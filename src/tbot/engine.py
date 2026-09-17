@@ -304,6 +304,16 @@ class CycleResult:
     so the record of the session says the desk was shut rather than merely
     saying nothing was bought.
     """
+    signal_readings: list[tuple[str, str, float, bool]] = field(default_factory=list)
+    """``(tag, direction, confidence, cleared_the_bar)`` for every signal read.
+
+    Including -- especially -- the readings BELOW the acting threshold, which are
+    the overwhelming majority. They are claims about where the underlying goes
+    next, and grading them costs nothing and risks nothing, which is how a bot
+    making three round trips a day can still gather hundreds of independent
+    observations from one session.
+    """
+
     priced_candidates: list[tuple[OrderIntent, RiskDecision]] = field(default_factory=list)
     """Every candidate this cycle actually priced and ran through the risk
     rules, in ranked order, paired with the decision that was struck.

@@ -428,3 +428,51 @@ CREATE TABLE IF NOT EXISTS databento_spend (
 );
 CREATE INDEX IF NOT EXISTS ix_databento_spend_state
     ON databento_spend(state);
+
+-- Every directional reading a signal produced, whether or not it was acted on.
+--
+-- The bot learns from round trips, and it makes about three a day while
+-- discarding roughly 3,900 readings -- ten signal tags across ~390 cycles, each
+-- carrying a direction and a confidence. At three observations a day a strategy
+-- needs ten trading days before `earned.MIN_INDEPENDENT` even permits it to
+-- adapt, which is why nothing in this system has ever adapted.
+--
+-- A reading is a testable claim on its own: "momentum says down at 0.20, now".
+-- Grading it against the underlying costs nothing, risks nothing, and needs no
+-- option book -- only the spot then and the spot later. On a five-minute horizon
+-- the readings five minutes apart do not overlap, so one session yields ~78
+-- independent observations per tag instead of three.
+--
+-- DELIBERATELY A SEPARATE TABLE FROM `fill` AND `shadow_prediction`. These are
+-- predictions about the underlying, never trades, and CLAUDE.md is explicit that
+-- data provenance travels with every result and tiers are never blended. A
+-- reading that was right is not evidence that a trade would have paid: it says
+-- nothing about spread, decay or fill. Keeping them in one table would make that
+-- mistake a single careless JOIN away.
+--
+-- Idempotent on (cycle_at, tag, horizon_min): a retried cycle or a restart
+-- replaces the row rather than duplicating it.
+CREATE TABLE IF NOT EXISTS signal_reading (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    cycle_at        TEXT NOT NULL,             -- ISO, tz-aware, the engine's clock
+    market_date     TEXT NOT NULL,             -- Eastern trading date
+    tag             TEXT NOT NULL,             -- signal name, or name_inverted
+    direction       TEXT NOT NULL,             -- up | down
+    confidence      REAL,
+    acted_on        INTEGER NOT NULL DEFAULT 0, -- 1 if it cleared the acting bar
+    spot_at         REAL,                      -- underlying when the claim was made
+    spot_source     TEXT,
+    horizon_min     REAL NOT NULL,
+    resolve_after   TEXT NOT NULL,             -- cycle_at + horizon_min
+    resolved        INTEGER NOT NULL DEFAULT 0,
+    spot_at_resolve REAL,
+    realised_move   REAL,                      -- signed fraction of spot_at
+    correct         INTEGER,                   -- 1 | 0, NULL while unresolved
+    resolve_source  TEXT,
+    recorded_at     TEXT NOT NULL,
+    UNIQUE (cycle_at, tag, horizon_min)
+);
+CREATE INDEX IF NOT EXISTS ix_signal_reading_pending
+    ON signal_reading(resolved, resolve_after);
+CREATE INDEX IF NOT EXISTS ix_signal_reading_tag
+    ON signal_reading(tag, market_date);

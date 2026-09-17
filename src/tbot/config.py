@@ -813,6 +813,24 @@ DEFAULTS: dict[str, Any] = {
     # 2026-09-17) and therefore cannot serve a trading decision at all; the
     # money buys backfill for the learning path and nothing else.
     "databento_budget_usd": 100.0,
+    # --- grading every signal reading (tbot.storage.signal_reading) ---
+    # On by default because it is free: no order, no money, no venue. It writes
+    # down each signal's directional claim -- overwhelmingly the ones BELOW the
+    # acting threshold -- and settles it against the underlying later.
+    #
+    # The arithmetic it exists for: the bot makes ~3 round trips a day, a path
+    # needs 30 independent observations before it may adapt, and ~3,900 readings
+    # a day are discarded. That is why nothing in this system has ever adapted.
+    "signal_grading_enabled": True,
+    # Five minutes, and the number is doing real work rather than being round.
+    # It sets INDEPENDENCE: readings a horizon apart do not share their outcome
+    # window, so a 6.5-hour session yields ~78 independent observations per tag
+    # instead of the ~3 a 2-hour hold allows. Measured against what is knowable:
+    # a directional run in TSLA lasts a median of 2 minutes and only 5.2% last
+    # 5 minutes or more, so five minutes is already past the horizon at which
+    # the current move tells you anything -- which makes it a fair test rather
+    # than a flattering one.
+    "signal_grading_horizon_min": 5.0,
     # --- the per-contract research record (tbot.storage.option_book) ---
     # On by default, because it is free. The chain is already fetched, already
     # parsed and already discarded: 2,983 snapshots of the live ledger came to
