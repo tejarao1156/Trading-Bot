@@ -976,3 +976,29 @@ market.
 
 **Status: under investigation, verdict not yet reached.** Do not loosen any
 threshold to make it speak; §11.1 is what manufacturing trades produces.
+
+### 11.8 The shadow loop collects nothing on the days it exists for
+`shadow_prediction` held **0 rows** at 14:25 on 2026-09-17, the day it was
+merged, after fifteen live cycles.
+
+Not a wiring fault — `Application._record_shadow_loop` is called from the cycle
+(`app.py:770`) and the table, the writer and the resolver are all present. The
+condition is upstream: `record_forward_cycle` reads
+`result.priced_candidates`, which `Engine.tick` appends to **inside its loop over
+proposed intents** (`engine.py:1149`). No proposal, no pricing, no recording.
+
+And nothing proposed anything all day: news 0.131 against a 0.40 floor, the
+opening drive reporting "the same signal, not a new one", and all ten
+signal-desk tags reporting "no view" (§11.7).
+
+So the loop built to learn from cycles the bot does not trade learns nothing
+from exactly those cycles. Its docstring said "Every cycle — trading or not",
+which was true of the intent and false of the behaviour; corrected, and guarded
+by a test.
+
+**Not fixable in that module.** A candidate needs a *direction* before it can be
+ranked or priced, and direction is what a strategy supplies. Inventing one in the
+shadow loop would record the shadow loop's guess rather than the desk's decision,
+which is worse than recording nothing. The missing piece is a strategy with a
+view — §11.1 and §11.7 — and this row exists so an empty table is not read as
+evidence that nothing was happening.

@@ -83,3 +83,26 @@ def test_no_caller_treats_a_replay_win_rate_as_a_direction_claim():
     assert offenders == [], (
         f"{offenders} build an evidence Claim from the replay, whose direction "
         f"is decided by the price it exits at")
+
+
+# ---------------------------------------------------------------------------
+# Same defect class, different module: a true sentence whose consequence is
+# hidden by the sentence beside it.
+# ---------------------------------------------------------------------------
+def test_the_shadow_loop_does_not_claim_to_record_every_cycle():
+    """It records only cycles where a strategy proposed something.
+
+    `result.priced_candidates` is appended inside `Engine.tick`'s loop over
+    proposed intents, so a cycle with no proposal records nothing -- which is
+    the cycle whose data would be worth the most. Measured 2026-09-17: fifteen
+    consecutive live cycles proposed nothing and `shadow_prediction` held 0 rows
+    for the day, while the module's docstring said "Every cycle -- trading or
+    not". An empty table must not read as "nothing was happening".
+    """
+    import tbot.learning.shadow as sh
+
+    doc = sh.__doc__ or ""
+    assert "Every cycle -- trading or not -- this records" not in doc, (
+        "the docstring claims a coverage the module does not have")
+    assert "records nothing on a cycle where no strategy proposed" in doc, (
+        "the docstring no longer states when it records nothing")

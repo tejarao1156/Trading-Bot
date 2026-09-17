@@ -1,9 +1,27 @@
 """The forward shadow loop: record what the bot would do, then score it.
 
-Every cycle -- trading or not -- this records the top few ranked candidates
-the engine actually priced this tick, exactly as :meth:`tbot.engine.Engine.tick`
-built and evaluated them, together with what the risk rules did with each one.
-A refusal is recorded with the refusing rule; nothing is dropped.
+On every cycle in which a strategy **proposed** something, this records the top
+few ranked candidates the engine actually priced, exactly as
+:meth:`tbot.engine.Engine.tick` built and evaluated them, together with what the
+risk rules did with each one. A refusal is recorded with the refusing rule;
+nothing that reached pricing is dropped.
+
+**It records nothing on a cycle where no strategy proposed anything, and that is
+the case this loop would be most valuable in.** ``result.priced_candidates`` is
+appended inside ``Engine.tick``'s loop over proposed intents (``engine.py:1149``),
+so an empty proposal list is an empty recording. This docstring previously said
+"every cycle -- trading or not", which was true of the *intent* and false of the
+behaviour, and the difference is not academic: measured on 2026-09-17, fifteen
+consecutive live cycles proposed nothing -- news 0.131 against a 0.40 floor, the
+opening drive reporting "the same signal, not a new one", and all ten signal-desk
+tags reporting "no view" -- and `shadow_prediction` held **0 rows** for the day.
+
+The fix is not in this module. A candidate needs a *direction* before it can be
+ranked or priced, and direction is what a strategy supplies; inventing one here
+to have something to record would be recording this module's guess rather than
+the desk's decision. What is missing upstream is a strategy with a view, which
+is ``docs/gaps.md`` section 11.1 and 11.7. Recorded here so that a reader does
+not take an empty table as evidence that nothing was happening.
 
 Once a candidate's hold has elapsed (:attr:`tbot.risk.exits.ExitRules.max_hold_hours`),
 :func:`resolve_due` scores it against the option-book recorder
