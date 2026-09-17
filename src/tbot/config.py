@@ -762,6 +762,15 @@ DEFAULTS: dict[str, Any] = {
     "sqlite_path": "",                  # derived from data_dir when empty
     "supabase_url": "",
     "parquet_dir": "",
+    # --- the Databento spend ceiling (tbot.data.databento) ---
+    # The grant is $125 and the instruction was to stop before reaching it, so
+    # the default keeps $25 in hand. It is a *ceiling*, not a target: nothing
+    # spends automatically, because `TBOT_ALLOW_DATABENTO` is read from the
+    # environment as it was before `.env` was merged, and no cycle calls this
+    # module. Historical data runs 194 minutes behind the live chain (measured
+    # 2026-09-17) and therefore cannot serve a trading decision at all; the
+    # money buys backfill for the learning path and nothing else.
+    "databento_budget_usd": 100.0,
     # --- the per-contract research record (tbot.storage.option_book) ---
     # On by default, because it is free. The chain is already fetched, already
     # parsed and already discarded: 2,983 snapshots of the live ledger came to

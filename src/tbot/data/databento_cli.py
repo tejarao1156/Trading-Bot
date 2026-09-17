@@ -1,0 +1,148 @@
+"""The operator's way in and out of the Databento budget.
+
+``python -m tbot.data.databento_cli status`` reads the ledger and says what is
+left. ``... price`` asks the vendor what a query would cost without buying it.
+``... fetch`` is the only subcommand that can spend, and it still refuses
+unless this host is armed with ``TBOT_ALLOW_DATABENTO``.
+
+This module is also where ``databento_budget_usd`` is read, which is the whole
+reason it exists as a module rather than as a handful of shell commands: a
+config key nothing reads is a lie to the operator, and the audit in
+``tests/test_config.py`` fails the build over exactly that.
+
+Nothing here runs on a cycle and nothing here is imported by the trading loop.
+Historical OPRA data trailed the clock by 194 minutes when this was written,
+which is worse than the 900s the live chain already assumes, so it cannot
+price a decision. It can only grade one after the fact.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from typing import Any
+
+from tbot.config import load_config
+from tbot.data.databento import (
+    BudgetExceeded,
+    DatabentoClient,
+    DatabentoUnavailable,
+    allow_databento,
+    summarise_spend,
+    timeseries_params,
+)
+from tbot.storage.db import connect, migrate
+
+CACHE_DIRNAME = "databento_cache"
+
+
+def _open(config: dict[str, Any]) -> tuple[Any, DatabentoClient]:
+    from pathlib import Path
+
+    from tbot.storage.postgres import load_dotenv
+
+    load_dotenv()
+    conn = connect(config["sqlite_path"])
+    migrate(conn)
+    client = DatabentoClient(
+        conn,
+        budget_usd=float(config["databento_budget_usd"]),
+        cache_dir=Path(config["data_dir"]) / CACHE_DIRNAME,
+    )
+    return conn, client
+
+
+def _status(config: dict[str, Any], _args: argparse.Namespace) -> int:
+    conn, _ = _open(config)
+    s = summarise_spend(conn, float(config["databento_budget_usd"]))
+    print(s.describe())
+    for row in conn.execute(
+            "SELECT requested_at, endpoint, state, estimate_usd, reserved_usd, "
+            "settled_usd, dataset, schema_name FROM databento_spend "
+            "ORDER BY id DESC LIMIT 15"):
+        charged = row["settled_usd"] if row["state"] == "SETTLED" else row["reserved_usd"]
+        print(f"  {row['requested_at'][:19]}  {row['state']:<8} "
+              f"${float(charged or 0):>8.4f}  {row['dataset'] or '-'} "
+              f"{row['schema_name'] or ''}")
+    return 0
+
+
+def _price(config: dict[str, Any], args: argparse.Namespace) -> int:
+    """What would this cost? Free, and never buys anything."""
+    _, client = _open(config)
+    params = timeseries_params(args.dataset, args.symbols, args.schema,
+                               args.start, args.end, stype_in=args.stype_in)
+    params.pop("encoding")
+    try:
+        cost = client.estimate_usd(**params)
+    except DatabentoUnavailable as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    s = client.summary()
+    print(f"estimate      ${cost:.4f}")
+    print(f"reserved as   ${cost * 1.25:.4f}  (estimate x margin)")
+    print(f"budget left   ${s.remaining_usd:.4f} of ${s.budget_usd:.2f}")
+    print("affordable" if cost * 1.25 <= s.remaining_usd
+          else "REFUSED: this would pass the ceiling")
+    return 0
+
+
+def _fetch(config: dict[str, Any], args: argparse.Namespace) -> int:
+    """The only subcommand that can spend money."""
+    if not allow_databento(os.environ):
+        print("refusing: TBOT_ALLOW_DATABENTO is not set in this environment.\n"
+              "Arming is a host action, not a file: run this as\n"
+              "  TBOT_ALLOW_DATABENTO=1 python -m tbot.data.databento_cli fetch ...",
+              file=sys.stderr)
+        return 3
+    _, client = _open(config)
+    params = timeseries_params(args.dataset, args.symbols, args.schema,
+                               args.start, args.end, stype_in=args.stype_in)
+    try:
+        body = client.billable("timeseries.get_range", **params)
+    except BudgetExceeded as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 4
+    except DatabentoUnavailable as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.out:
+        with open(args.out, "wb") as fh:
+            fh.write(body)
+        print(f"wrote {len(body):,} bytes to {args.out}")
+    else:
+        sys.stdout.buffer.write(body)
+    print(client.summary().describe(), file=sys.stderr)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m tbot.data.databento_cli",
+        description="Databento historical data, behind a hard spend ceiling.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("status", help="what has been spent, and what is left")
+
+    def _query_args(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--dataset", default="OPRA.PILLAR")
+        p.add_argument("--symbols", default="TSLA.OPT")
+        p.add_argument("--schema", default="cbbo-1m")
+        p.add_argument("--stype-in", dest="stype_in", default="parent")
+        p.add_argument("--start", required=True)
+        p.add_argument("--end", required=True)
+
+    _query_args(sub.add_parser("price", help="what a query would cost (free)"))
+    f = sub.add_parser("fetch", help="buy a query (needs TBOT_ALLOW_DATABENTO)")
+    _query_args(f)
+    f.add_argument("--out", help="write the body here instead of stdout")
+
+    args = parser.parse_args(argv)
+    config = load_config()
+    return {"status": _status, "price": _price, "fetch": _fetch}[args.cmd](
+        config, args)
+
+
+if __name__ == "__main__":                          # pragma: no cover
+    raise SystemExit(main())

@@ -393,3 +393,38 @@ CREATE INDEX IF NOT EXISTS ix_shadow_pending
     ON shadow_prediction(resolved, resolve_after);
 CREATE INDEX IF NOT EXISTS ix_shadow_market_date
     ON shadow_prediction(market_date);
+
+-- Every Databento request that could be billed, and what it cost.
+--
+-- The operator's grant is $125 of credit and the instruction was to stop
+-- before reaching it. That makes this table the enforcement point, not a
+-- report: `tbot.data.databento` refuses to issue a request whose reservation
+-- would carry the running total past the configured ceiling, and the total is
+-- read from here on every single call rather than held in memory, for the same
+-- reason account state is recomputed for every candidate -- a cached total is
+-- a total that is wrong as soon as anything else spends.
+--
+-- Append-only, one row per attempt. Deliberately NOT idempotent on the query
+-- fingerprint: two identical requests are two real charges, and a UNIQUE that
+-- collapsed them would under-count the bill. Avoiding the second charge is the
+-- response cache's job, which is a different concern and sits upstream.
+CREATE TABLE IF NOT EXISTS databento_spend (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    requested_at    TEXT NOT NULL,              -- ISO, tz-aware
+    endpoint        TEXT NOT NULL,              -- e.g. timeseries.get_range
+    fingerprint     TEXT NOT NULL,              -- stable hash of the parameters
+    dataset         TEXT,
+    schema_name     TEXT,
+    symbols         TEXT,
+    start_at        TEXT,
+    end_at          TEXT,
+    estimate_usd    REAL NOT NULL,              -- get_cost, before the request
+    reserved_usd    REAL NOT NULL,              -- estimate * margin; what we hold
+    settled_usd     REAL,                       -- NULL while in flight
+    bytes_received  INTEGER,
+    state           TEXT NOT NULL,              -- RESERVED | SETTLED | REFUSED | FAILED
+    detail          TEXT,
+    settled_at      TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_databento_spend_state
+    ON databento_spend(state);
