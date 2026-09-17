@@ -63,8 +63,16 @@ def _series(day: dt.date, *, open_px: float, last_px: float,
 
 @pytest.fixture()
 def config():
-    """Defaults. The drive fires once a session, on stage and in prod alike."""
-    return load_config({})
+    """Defaults, pinned to the PROD drive window and one fire.
+
+    Most tests here were written when the drive was a 12-minute once-a-session
+    strategy, and they are about that mechanism -- the boundary, the log, the
+    restart. Paper widened to 13:30 with up to 3 entries on 2026-09-16, which
+    would have turned every boundary assertion into a test of nothing. The
+    numbers are stated rather than inherited; `paper_config` is the other half.
+    """
+    return load_config({}) | {"opening_drive_max_fires_per_day": 1,
+                              "opening_drive_end_min": 28.0}
 
 
 @pytest.fixture()
@@ -578,14 +586,17 @@ def _application(tmp_path, chain, series, *, ticks=(9, 43), env=None):
     """
     from tbot.app import build
 
-    # ONE fire a day unless a test says otherwise, stated rather than inherited.
-    # These end-to-end tests are about the cap mechanism -- a restart not
-    # re-firing, a second cycle in one process not re-firing -- and paper's
-    # shipping default became 20 when stage was allowed to trade freely. A test
-    # that inherits a limit which later moves stops testing what it is named
-    # after, silently, which is the failure this file has already paid for once.
+    # ONE fire a day in a TWELVE-MINUTE window unless a test says otherwise,
+    # stated rather than inherited. These end-to-end tests are about the cap
+    # mechanism -- a restart not re-firing, a second cycle in one process not
+    # re-firing -- and paper's shipping defaults became 3 fires across a
+    # 09:46-13:30 window when re-entry on a genuinely new signal was allowed. A
+    # test that inherits a limit which later moves stops testing what it is
+    # named after, silently, which is the failure this file has already paid
+    # for twice.
     app = build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "false",
                  "TBOT_OPENING_DRIVE_MAX_FIRES_PER_DAY": "1",
+                 "TBOT_OPENING_DRIVE_END_MIN": "28.0",
                  **(env or {})})
     app.engine.fetch_chain = lambda now: chain
     app.engine.fetch_news = lambda now: []
@@ -1243,39 +1254,33 @@ def test_an_unreadable_theta_is_refused_rather_than_read_as_free(config):
 
 # ============================ stage trades freely; prod fires once, as designed
 def test_a_second_fire_in_the_window_would_be_the_same_move_not_a_new_signal():
-    """The mistake: reading fourteen refusals as fourteen lost entries.
+    """The 2026-09-15 mistake, now guarded instead of merely reverted.
 
-    The ledger's "opening drive: already fired today" rows were taken as signals
-    the cap had cost us, and the limit was raised to 20 on that basis. Their
-    timestamps say otherwise -- they are consecutive one-minute cycles after a
-    SINGLE fire, running out the 12-minute window::
+    Fourteen ledger refusals reading "already fired today" were read as fourteen
+    lost entries and the cap was raised to 20. Their timestamps were consecutive
+    one-minute cycles after a SINGLE fire -- `read_drive` re-evaluates every
+    cycle and the move from the open still qualifies a minute later, because it
+    IS the same move.
 
-        2026-09-14  fired 09:47:29, refused 09:48, 09:49 ... 09:57   (10)
-        2026-09-15  fired 09:53:49, refused 09:54 ... 09:57          (4)
-
-    `read_drive` re-evaluates every cycle and the move from the official open
-    still qualifies a minute later, because it is the same move. A raised cap
-    therefore buys the same thesis again at the next cycle, cents apart, until
-    the position slots fill -- double size on one signal, not two observations.
-
-    This asserts the mechanism that made the misreading possible, so nobody
-    re-derives the same conclusion from the same rows.
+    The cap is now 3 on paper, so the arithmetic that made the mistake possible
+    is back. What stops it is `blocked`'s two conditions. This asserts the
+    behaviour that used to be wrong: four consecutive cycles, one fire.
     """
     series = _series(DAY, open_px=400.0, last_px=402.0)
     cfg = load_config({}) | {"opening_drive_max_fires_per_day": 99}
     log_ = OpeningDriveLog()
 
-    # Same series, same open, four consecutive cycles a minute apart. With the
-    # date cap lifted, every one of them fires -- on the identical move.
-    fires = [read_drive(now=_et(DAY, 9, m), series=series, config=cfg,
-                        drive_log=log_).fires
-             for m in (46, 47, 48, 49)]
-    assert all(fires), (
-        "the drive did not re-fire, so the premise of this test is stale -- "
-        "re-read it before trusting the conclusion")
-
-    # Which is why the shipped limit is one, on stage as well as in prod.
-    assert load_config({})["opening_drive_max_fires_per_day"] == 1
+    fired = 0
+    for m in (46, 47, 48, 49):
+        r = read_drive(now=_et(DAY, 9, m), series=series, config=cfg,
+                       drive_log=log_)
+        if r.fires:
+            fired += 1
+            log_.record(DAY, occ_symbol="X", direction=r.direction,
+                        move=r.move, at=_et(DAY, 9, m))
+    assert fired == 1, (
+        f"the same move fired {fired} times across four consecutive cycles; "
+        f"that is one trade in {fired}x size, not {fired} observations")
 
 
 def test_prod_clamps_the_drive_back_to_one_a_day():
@@ -1349,3 +1354,119 @@ def test_blocked_defaults_to_the_strict_reading():
     log_.days[DAY.isoformat()] = {"occ_symbol": "X", "direction": "up", "at": "?",
                                "fires": 1}
     assert log_.blocked(DAY) is not None
+
+
+# ================ more than one entry a session, without repeating the mistake
+def _log_with_fire(move, at):
+    lg = OpeningDriveLog()
+    lg.days[DAY.isoformat()] = {"occ_symbol": "TSLA260911C00400000",
+                                "direction": "up", "move": move,
+                                "at": at.isoformat(), "fires": 1}
+    return lg
+
+
+def test_the_same_move_a_minute_later_is_still_refused():
+    """The 2026-09-15 mistake, kept refused now that the cap has been raised.
+
+    Fourteen ledger refusals reading "already fired today" were taken for
+    fourteen lost entries. Their timestamps were consecutive one-minute cycles
+    after a SINGLE fire: `read_drive` re-evaluates every cycle and the move from
+    the open still qualifies a minute later, because it is the same move.
+    Raising the cap without this check would reinstate it exactly.
+    """
+    fired_at = _et(DAY, 9, 47)
+    lg = _log_with_fire(0.0060, fired_at)
+    why = lg.blocked(DAY, limit=3, move=0.0061, now=_et(DAY, 9, 48),
+                     min_gap_min=120.0, min_move_change=0.003)
+    assert why is not None
+    assert "120m" in why or "same signal" in why
+
+
+def test_a_later_but_unchanged_move_is_refused():
+    """Waiting is not new information.
+
+    The gap alone is not enough: four hours later on an unchanged reading is
+    still the same reading, and letting it through would be a slow version of
+    the same double-size.
+    """
+    lg = _log_with_fire(0.0060, _et(DAY, 9, 47))
+    why = lg.blocked(DAY, limit=3, move=0.0061, now=_et(DAY, 13, 47),
+                     min_gap_min=120.0, min_move_change=0.003)
+    assert why is not None and "same signal" in why
+
+
+def test_a_changed_move_after_the_hold_is_a_new_signal():
+    """Both halves satisfied: the position has had its hold AND the move moved."""
+    lg = _log_with_fire(0.0060, _et(DAY, 9, 47))
+    assert lg.blocked(DAY, limit=3, move=0.0110, now=_et(DAY, 12, 0),
+                      min_gap_min=120.0, min_move_change=0.003) is None
+
+
+def test_a_reversal_is_a_new_signal_too():
+    """Continuation and reversal are both new information.
+
+    The check is on the SIZE of the change, not its sign, so a move that turns
+    around qualifies -- and the drive will buy the other side.
+    """
+    lg = _log_with_fire(0.0060, _et(DAY, 9, 47))
+    assert lg.blocked(DAY, limit=3, move=-0.0040, now=_et(DAY, 12, 0),
+                      min_gap_min=120.0, min_move_change=0.003) is None
+
+
+def test_the_fire_cap_still_binds_however_new_the_signal():
+    """Three is the clock's answer, and a genuinely new move cannot exceed it."""
+    lg = _log_with_fire(0.0060, _et(DAY, 9, 47))
+    lg.days[DAY.isoformat()]["fires"] = 3
+    why = lg.blocked(DAY, limit=3, move=0.0200, now=_et(DAY, 14, 0),
+                     min_gap_min=120.0, min_move_change=0.003)
+    assert why is not None and "already fired 3x" in why
+
+
+def test_an_unreadable_timestamp_refuses_rather_than_permits():
+    """Unknown is not the favourable value, and a hand-edited log must not hand
+    out entries."""
+    lg = OpeningDriveLog()
+    lg.days[DAY.isoformat()] = {"occ_symbol": "X", "direction": "up",
+                                "move": 0.006, "at": "not-a-time", "fires": 1}
+    why = lg.blocked(DAY, limit=3, move=0.02, now=_et(DAY, 14, 0),
+                     min_gap_min=120.0, min_move_change=0.003)
+    assert why is not None and "will not parse" in why
+
+
+def test_an_unknown_move_is_treated_as_the_one_already_traded():
+    """If it cannot be shown to be different, it is the same."""
+    lg = _log_with_fire(0.0060, _et(DAY, 9, 47))
+    why = lg.blocked(DAY, limit=3, move=None, now=_et(DAY, 14, 0),
+                     min_gap_min=120.0, min_move_change=0.003)
+    assert why is not None and "same one" in why
+
+
+def test_prod_keeps_one_entry_in_a_twelve_minute_window():
+    """The strategy as designed and measured. Paper widens; prod does not."""
+    from tbot.config import load_config
+
+    prod = load_config({"TBOT_PROFILE": "prod"})
+    assert prod["opening_drive_max_fires_per_day"] == 1
+    assert prod["opening_drive_end_min"] == 28.0
+
+    paper = load_config({})
+    assert paper["opening_drive_max_fires_per_day"] == 3
+    # 240.0 (13:30 ET), not the bell and not 15:00. The exit ladder flattens at
+    # 15:40 (close_before_end_min=20), and a 2-hour hold started later than
+    # 13:40 cannot finish before that -- an entry flattened early would be an
+    # observation of the clock, not of the strategy.
+    assert paper["opening_drive_end_min"] == 240.0
+
+
+def test_the_paper_window_leaves_room_for_the_last_entry_to_be_held():
+    """15:00 rather than the bell, so a re-entry gets its full hold before the
+    session-end flatten."""
+    from tbot.config import load_config
+    from tbot.risk.exits import ExitRules
+
+    c = load_config({})
+    open_min, end_min = 9 * 60 + 30, c["opening_drive_end_min"]
+    last_entry = open_min + end_min
+    flatten = 16 * 60 - ExitRules().close_before_end_min
+    assert last_entry + ExitRules().max_hold_hours * 60 <= flatten + 60, \
+        "the last permitted entry cannot complete its hold before the flatten"

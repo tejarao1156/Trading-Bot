@@ -282,7 +282,14 @@ class OpeningDriveLog:
             return True
         return self._key(day) in self.days
 
-    def blocked(self, day: dt.date, *, limit: int = 1) -> str | None:
+    def last_fire(self, day: dt.date) -> dict | None:
+        """The most recent fire on ``day``, or ``None``. Read-only."""
+        return self.days.get(self._key(day))
+
+    def blocked(self, day: dt.date, *, limit: int = 1,
+                move: float | None = None, now: dt.datetime | None = None,
+                min_gap_min: float = 0.0,
+                min_move_change: float = 0.0) -> str | None:
         """Why the drive may not fire again today, or ``None`` if it may.
 
         ``limit`` is ``opening_drive_max_fires_per_day``: one in prod, which is
@@ -297,11 +304,61 @@ class OpeningDriveLog:
         if row is None:
             return None
         fires = self.fires_on(day)
-        if fires < max(1, int(limit)):
-            return None
-        return (f"already fired {fires}x today, the limit for this profile "
-                f"(last at {row.get('at', '?')}: {row.get('direction', '?')} "
-                f"{row.get('occ_symbol', '?')})")
+        if fires >= max(1, int(limit)):
+            return (f"already fired {fires}x today, the limit for this profile "
+                    f"(last at {row.get('at', '?')}: {row.get('direction', '?')} "
+                    f"{row.get('occ_symbol', '?')})")
+
+        # Under the limit, so a re-fire is permitted -- but only on a signal
+        # that is genuinely NEW. Firing again on the same reading is not a
+        # second observation, it is the first one in double size.
+        #
+        # This was learned the expensive way on 2026-09-15. Fourteen ledger
+        # refusals reading "already fired today" were taken for fourteen lost
+        # entries and the cap was raised to 20 on that basis. Their timestamps
+        # said otherwise: consecutive one-minute cycles after a SINGLE fire,
+        # running out the window. `read_drive` re-evaluates every cycle and the
+        # move from the open still qualifies a minute later, because it is the
+        # same move. The change was reverted the same day.
+        #
+        # Two conditions make a re-fire a new signal rather than a re-read:
+        #
+        #   TIME   at least `min_gap_min` since the last fire. Defaulted by the
+        #          caller to the exit ladder's own hold, so the previous
+        #          position has closed and its outcome is a separate fact.
+        #   MOVE   the move from the open has changed by at least
+        #          `min_move_change` since the fire that was recorded. That
+        #          covers both continuation (it extended) and reversal (it went
+        #          the other way) -- each of which is new information -- while
+        #          excluding "the same move, later".
+        #
+        # Both must hold. Either alone lets the same reading through: a long
+        # enough wait on an unchanged move is still the same move.
+        at_raw = row.get("at")
+        if now is not None and min_gap_min > 0 and at_raw:
+            try:
+                since = (now - dt.datetime.fromisoformat(at_raw)).total_seconds() / 60.0
+            except (TypeError, ValueError):
+                # An unreadable stamp cannot be shown to be old enough.
+                # Refused rather than permitted: unknown is not the favourable
+                # value, and a hand-edited log must not hand out entries.
+                return (f"the last fire's timestamp ({at_raw!r}) will not parse, "
+                        f"so it cannot be shown that {min_gap_min:.0f}m have passed")
+            if since < min_gap_min:
+                return (f"fired {since:.0f}m ago and a re-entry needs "
+                        f"{min_gap_min:.0f}m, so the previous position has not "
+                        f"had its hold")
+
+        if min_move_change > 0:
+            prior = row.get("move")
+            if move is None or prior is None:
+                return ("cannot tell whether this is a new move or the one "
+                        "already traded, so it is treated as the same one")
+            if abs(move - float(prior)) < min_move_change:
+                return (f"the move is {move:+.2%} against {float(prior):+.2%} "
+                        f"when it fired -- the same signal, not a new one "
+                        f"({min_move_change:.2%} of change is needed)")
+        return None
 
     def record(self, day: dt.date, *, occ_symbol: str, direction: str,
                move: float | None, at: dt.datetime) -> bool:
@@ -571,17 +628,6 @@ def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
     # Named ``drive_log`` rather than ``log`` because this module already binds
     # ``log`` to its logger, and a parameter that shadows it would make the next
     # ``log.error`` here an AttributeError on a dataclass.
-    if drive_log is not None:
-        # The per-session fire limit is the profile speaking: one in prod, which
-        # is the strategy as designed and measured, and twenty on paper, where
-        # the product is observations rather than money. Read from `config` like
-        # every other bound, so a settings row and the prod clamp both reach it.
-        blocked = drive_log.blocked(
-            local.date(),
-            limit=int(config.get("opening_drive_max_fires_per_day", 1) or 1))
-        if blocked is not None:
-            return no(blocked, in_window=True)
-
     open_px = official_open_price(series, session)
     if open_px is None or open_px <= 0:
         return no("no bar stamped at the official open, so there is no open to "
@@ -598,6 +644,21 @@ def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
     # strategy wearing a breakout's name: a stock that opens 2% higher and then
     # stands still would fire every time on a move it took no part in.
     move = (last - open_px) / open_px
+
+    # Asked AFTER the move is known, because a re-fire is permitted only on a
+    # move that differs from the one already traded -- see `blocked`. The gate
+    # used to sit above this and could only ever count fires.
+    if drive_log is not None:
+        blocked = drive_log.blocked(
+            local.date(),
+            limit=int(config.get("opening_drive_max_fires_per_day", 1) or 1),
+            move=move, now=local,
+            min_gap_min=float(config.get("drive_refire_min_gap_min", 120.0)),
+            min_move_change=float(config.get("drive_refire_min_move_change",
+                                             config.get("opening_drive_move_threshold", 0.003))))
+        if blocked is not None:
+            return no(blocked, in_window=True, move=move, session_open=open_px,
+                      last=last, bar_age_s=bar_age)
     threshold = float(config.get("opening_drive_move_threshold", 0.0030))
     if abs(move) + _MOVE_EPS < threshold:
         return no(f"{move:+.2%} is inside the +/-{threshold:.2%} threshold",

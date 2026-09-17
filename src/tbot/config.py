@@ -186,7 +186,16 @@ DEFAULTS: dict[str, Any] = {
     # which is the same ratio the $1,000 book had ($45 against $50). $500 would
     # make the two exactly equal, which is the contradiction itself.
     "daily_trading_budget": 900.0,
-    "max_trades_per_day": 500,
+    # Operator, 2026-09-17: "Max 20 trades." Previously 500, which was no
+    # practical limit at all -- nothing in this bot's history has come close to
+    # it, so it never refused anything. R16 (risk/rules.py) is the enforcement:
+    # a request that would make trades_today reach 20 is refused before it
+    # reaches the venue, whatever strategy proposed it. Independent of, and
+    # tighter than, the drive's own opening_drive_max_fires_per_day (3) and the
+    # dollar ceilings (max_total_exposure_fraction, daily_trading_budget) --
+    # a count cap, a dollar cap and a per-strategy cap are three different
+    # questions and none of them makes the other two redundant.
+    "max_trades_per_day": 20,
     # $250: the per-position limit exactly, so the cap and the fraction agree
     # rather than one quietly making the other unreachable.
     # `capital x max_position_fraction` = $500 x 0.50 = $250, and
@@ -562,7 +571,19 @@ DEFAULTS: dict[str, Any] = {
     # not move -- which a hard-coded "09:46" would also get right today and
     # would stop getting right the moment an open ever shifts.
     "opening_drive_start_min": 16.0,
-    "opening_drive_end_min": 28.0,
+    # 09:58 in prod -- twelve minutes, the strategy as designed and measured.
+    # On paper it runs to 15:00, because a 12-minute window makes a second entry
+    # arithmetically impossible however high the fire cap is set: the position
+    # from the first closes at ~11:50 and the session has four hours left with
+    # nothing able to trade. That was the real blocker, not the cap.
+    #
+    # It stops at 13:30, not the bell and not 15:00. The arithmetic is the exit
+    # ladder's: `close_before_end_min` flattens at 15:40, and a 2-hour hold
+    # started later than 13:40 cannot finish before that. An entry that is
+    # flattened early is not a clean observation of the strategy -- it is an
+    # observation of the clock -- so the window ends ten minutes inside the
+    # bound rather than on it.
+    "opening_drive_end_min": 240.0,
     # The move from the official open that arms the entry. TSLA's opening half
     # hour averages 35.8 bp per five-minute bar against 11.4 bp at 14:00, so
     # 30 bp is under one opening bar of movement: this selects the direction of
@@ -619,7 +640,22 @@ DEFAULTS: dict[str, Any] = {
     # The key stays because `OpeningDriveLog` now keeps a durable COUNT rather
     # than a boolean, which is strictly better bookkeeping and is what makes the
     # "already fired" message able to say how many times.
-    "opening_drive_max_fires_per_day": 1,
+    # Three on paper, one in prod. The operator asked twice for more than one
+    # trade a session, and this is the version that is defensible.
+    #
+    # What was reverted on 2026-09-15 was firing again SIXTY SECONDS later on
+    # the same reading -- that is the first trade in double size, not a second
+    # observation. What is permitted here is a re-entry that is a genuinely new
+    # signal, and `OpeningDriveLog.blocked` enforces both halves: at least
+    # `drive_refire_min_gap_min` since the last fire, so the previous position
+    # has had its full hold and its outcome is a separate fact; AND the move
+    # from the open must have changed by at least one threshold, which covers
+    # continuation and reversal alike while excluding "the same move, later".
+    #
+    # Three is what the clock allows: a 2-hour hold inside a 6.5-hour session
+    # leaves room for three non-overlapping entries.
+    "opening_drive_max_fires_per_day": 3,
+    "drive_refire_min_gap_min": 120.0,
     # The Strategy Lab. On by default because it is the run's main generator of
     # learning data: one configuration produces about thirty outcomes in a
     # fortnight, which is exactly the sample floor with nothing to compare
@@ -715,6 +751,8 @@ PROD_CEILINGS: dict[str, float] = {
     "kill_switch_daily_loss_fraction": 0.30,
     "max_concurrent_positions": 1,
     "max_total_exposure_fraction": 0.60,
+    "opening_drive_max_fires_per_day": 1,
+    "opening_drive_end_min": 28.0,
 }
 """The most a prod day or a prod drawdown may ever be allowed to lose.
 
