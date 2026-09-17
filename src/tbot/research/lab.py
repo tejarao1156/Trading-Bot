@@ -154,6 +154,7 @@ from tbot.research.strategy import rank as rank_survivors
 from tbot.research.trials import TrialRegistry
 from tbot.risk.exits import (
     ExitRules,
+    SpotTrail,
     exit_limit,
     sellable_mark,
     should_exit,
@@ -1989,6 +1990,15 @@ class StrategyLab:
     cycles: int = 0
     """Cycles run **by this process**. See :attr:`cycles_run` for the whole run."""
 
+    spot_trail: SpotTrail = field(default_factory=SpotTrail)
+    """The underlying's recent direction, for the exit's trend test.
+
+    The same class `Engine` holds, so the lab's exits consult the same trend the
+    live desk does. One implementation and not two, because
+    `test_the_lab_and_the_desk_close_on_the_same_predicate` exists precisely
+    because a second copy of this predicate drifted once already.
+    """
+
     heartbeat: Heartbeat = field(default_factory=Heartbeat)
     """Per-book, per-cycle outcomes, folded into five-minute rows.
 
@@ -2163,6 +2173,7 @@ class StrategyLab:
         """
         at = now or view.now
         self.cycles += 1
+        self.spot_trail.note(view.snapshot.spot if view.snapshot else None, at)
         marks = {sym: q.mid for sym, q in view.quotes.items() if q.mid is not None}
         report: dict = {"at": at, "books": {}}
         level = _capability(capability_level)
@@ -2257,6 +2268,15 @@ class StrategyLab:
                 # and `test_the_lab_and_the_desk_close_on_the_same_predicate`
                 # now reads both call sites rather than trusting that sentence.
                 sellable=sellable_mark(mark, quote),
+                # The trend half of the same predicate. The engine consults the
+                # underlying's recent direction before selling a position purely
+                # because the clock ran out, and a lab that did not would grade
+                # a different exit rule than the one that trades -- the exact
+                # discrepancy the stop's price basis already cost this file once.
+                # One `SpotTrail` class serves both so there is no second copy
+                # to drift.
+                occ_symbol=pos.occ_symbol,
+                trend=self.spot_trail.trend(at),
                 opened_at=pos.opened_at or at, expiry=expiry,
                 theta=quote.theta if quote else None, rules=rules)
             if not decision.should_close:

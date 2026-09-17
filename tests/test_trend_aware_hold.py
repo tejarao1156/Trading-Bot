@@ -161,68 +161,85 @@ def test_behaviour_is_unchanged_when_no_trend_is_supplied():
 
 
 # ------------------------------------------------------------- the wiring
-def test_the_engine_measures_a_trend_and_hands_it_to_the_exit():
+def test_both_call_sites_measure_a_trend_and_hand_it_to_the_exit():
     """A component that is built, tested and never called is not a feature.
 
-    Both halves: the engine can compute a trend from the spots it already sees,
-    and `tick` actually passes it to `should_exit`.
+    Both halves, in both places. The engine and the Strategy Lab each feed a
+    trail and each pass its trend, because a lab that graded a different exit
+    rule than the desk trades would make the one comparison the funding decision
+    rests on incomparable -- which is what
+    ``test_the_lab_and_the_desk_close_on_the_same_predicate`` already caught
+    once for this exact change.
     """
     import inspect
-    import pathlib
+    import pathlib as _pl
 
     import tbot.engine as eng
+    import tbot.research.lab as lab
 
-    src = pathlib.Path(eng.__file__).read_text()
-    assert "trend=self.spot_trend(now)" in src, (
+    eng_src = _pl.Path(eng.__file__).read_text()
+    assert "trend=self.spot_trail.trend(now)" in eng_src, (
         "the engine computes a trend nobody passes to should_exit")
-    assert "self._note_spot(snapshot.spot, now)" in src, (
-        "nothing feeds the spot trail, so spot_trend can only ever be None")
+    assert "self.spot_trail.note(snapshot.spot, now)" in eng_src, (
+        "nothing feeds the engine's trail, so the trend is always None")
+
+    lab_src = _pl.Path(lab.__file__).read_text()
+    assert "trend=self.spot_trail.trend(at)" in lab_src, (
+        "the lab closes on a different predicate than the desk")
+    assert "self.spot_trail.note(" in lab_src, (
+        "nothing feeds the lab's trail, so its trend is always None")
+
     assert "trend" in inspect.signature(eng.should_exit).parameters
 
 
-def test_spot_trend_refuses_to_invent_a_direction():
-    """Empty, thin and zeroed trails all answer None rather than a number."""
+def test_one_trail_class_serves_both_so_there_is_no_copy_to_drift():
     from tbot.engine import Engine
+    from tbot.research.lab import StrategyLab
+    from tbot.risk.exits import SpotTrail
 
-    e = Engine.__new__(Engine)
-    e._spot_trail = []
+    for cls in (Engine, StrategyLab):
+        field = cls.__dataclass_fields__["spot_trail"]
+        assert field.default_factory is SpotTrail, (
+            f"{cls.__name__} holds its own trail rather than the shared one")
+
+
+def test_the_trail_refuses_to_invent_a_direction():
+    """Empty, thin and zeroed trails all answer None rather than a number."""
+    from tbot.risk.exits import SpotTrail
+
     now = dt.datetime(2026, 9, 17, 12, 0, tzinfo=ET)
-    assert e.spot_trend(now) is None, "an empty trail has no direction"
+    trail = SpotTrail()
+    assert trail.trend(now) is None, "an empty trail has no direction"
 
-    # Two readings is below TREND_MIN_READINGS.
-    e._spot_trail = [(now - dt.timedelta(minutes=5), 100.0),
+    trail._points = [(now - dt.timedelta(minutes=5), 100.0),
                      (now - dt.timedelta(minutes=1), 101.0)]
-    assert e.spot_trend(now) is None, "two points are a line through noise"
+    assert trail.trend(now) is None, "two points are a line through noise"
 
-    e._spot_trail = [(now - dt.timedelta(minutes=m), 100.0 + m)
+    trail._points = [(now - dt.timedelta(minutes=m), 100.0 + m)
                      for m in (9, 6, 3, 1)]
-    got = e.spot_trend(now)
+    got = trail.trend(now)
     assert got is not None
-    # oldest 109.0 -> newest 101.0, i.e. falling
-    assert got == pytest.approx((101.0 - 109.0) / 109.0)
+    assert got == pytest.approx((101.0 - 109.0) / 109.0)   # falling
 
 
 def test_readings_outside_the_window_do_not_count():
     """A trend must describe the market being held into, not this morning's."""
-    from tbot.engine import Engine
+    from tbot.risk.exits import SpotTrail
 
-    e = Engine.__new__(Engine)
     now = dt.datetime(2026, 9, 17, 12, 0, tzinfo=ET)
-    e._spot_trail = [(now - dt.timedelta(minutes=m), px)
+    trail = SpotTrail()
+    trail._points = [(now - dt.timedelta(minutes=m), px)
                      for m, px in ((60, 50.0), (9, 100.0), (6, 101.0),
                                    (1, 102.0))]
-    got = e.spot_trend(now)
-    assert got == pytest.approx((102.0 - 100.0) / 100.0), (
-        "the hour-old reading was inside the window it should have been "
-        "excluded from")
+    assert trail.trend(now) == pytest.approx((102.0 - 100.0) / 100.0), (
+        "the hour-old reading was counted inside a 15-minute window")
 
 
-def test_a_nonsense_spot_is_not_recorded():
-    from tbot.engine import Engine
+def test_a_nonsense_spot_is_never_recorded():
+    from tbot.risk.exits import SpotTrail
 
-    e = Engine.__new__(Engine)
-    e._spot_trail = []
     now = dt.datetime(2026, 9, 17, 12, 0, tzinfo=ET)
+    trail = SpotTrail()
     for bad in (None, 0.0, -1.0, float("nan"), "not a price"):
-        e._note_spot(bad, now)
-    assert e._spot_trail == []
+        trail.note(bad, now)
+    assert trail._points == []

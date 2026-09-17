@@ -94,9 +94,19 @@ from enum import StrEnum
 from tbot.config import load_config
 from tbot.market_calendar import ET, session_for
 
-__all__ = ["MIN_TICK", "ExitDecision", "ExitReason", "ExitRules", "exit_limit",
-           "sellable_mark", "should_exit", "too_late_to_open",
-           "trading_hours_between", "trend_favours"]
+__all__ = [
+    "MIN_TICK",
+    "ExitDecision",
+    "ExitReason",
+    "ExitRules",
+    "SpotTrail",
+    "exit_limit",
+    "sellable_mark",
+    "should_exit",
+    "too_late_to_open",
+    "trading_hours_between",
+    "trend_favours",
+]
 
 MIN_TICK = 0.01
 """The smallest price an option order can carry.
@@ -436,6 +446,74 @@ def _hours_until_close(now: dt.datetime) -> float | None:
     if session is None:
         return None
     return (session.close - local).total_seconds() / 3600.0
+
+
+class SpotTrail:
+    """Recent readings of the underlying, and the direction they imply.
+
+    One implementation, used by both the live engine and the Strategy Lab. They
+    are kept in step by ``test_the_lab_and_the_desk_close_on_the_same_predicate``
+    for the same reason the stop's price basis is: two copies of the predicate an
+    exit fires on is a discrepancy nobody investigates, because each side looks
+    right on its own. That test has already caught this once, when the trend was
+    wired into the engine and not the lab.
+
+    In memory only, which is the safe way round. A restart empties it,
+    :meth:`trend` then returns ``None``, :func:`trend_favours` reads ``None`` as
+    "not favourable", and every position falls back to the plain
+    ``max_hold_hours`` limit. The degraded mode of a feature that *lengthens*
+    holds has to be the shorter hold.
+    """
+
+    WINDOW_MIN = 15.0
+    """How far back the trend looks.
+
+    Fifteen minutes: short enough to describe the market a position is being
+    held *into* rather than the one it was opened in, and long enough that a
+    single 60-second cycle's tick cannot flip it.
+    """
+
+    MIN_READINGS = 3
+    """Below this the window has not been sampled enough to have a direction.
+
+    Two points are a line through noise, and a trend built from them would
+    extend a hold on the strength of one cycle.
+    """
+
+    __slots__ = ("_points",)
+
+    def __init__(self) -> None:
+        self._points: list[tuple[dt.datetime, float]] = []
+
+    def note(self, spot: object, now: dt.datetime) -> None:
+        """Record one reading, and forget those well outside the window."""
+        try:
+            price = float(spot)                     # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return
+        if price != price or price <= 0:            # NaN, zero, negative
+            return
+        self._points.append((now, price))
+        cutoff = now - dt.timedelta(minutes=self.WINDOW_MIN * 2)
+        if self._points[0][0] < cutoff:
+            self._points = [(at, px) for at, px in self._points if at >= cutoff]
+
+    def trend(self, now: dt.datetime) -> float | None:
+        """The signed move across the window, or ``None`` rather than a guess.
+
+        ``None`` whenever the answer would be invented: an empty trail after a
+        restart, a window sampled too thinly, or a first reading of zero.
+        """
+        if not self._points:
+            return None
+        cutoff = now - dt.timedelta(minutes=self.WINDOW_MIN)
+        window = [(at, px) for at, px in self._points if at >= cutoff]
+        if len(window) < self.MIN_READINGS:
+            return None
+        first, last = window[0][1], window[-1][1]
+        if first <= 0:
+            return None
+        return (last - first) / first
 
 
 def trend_favours(occ_symbol: str, trend: float | None, *,
