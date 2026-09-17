@@ -51,7 +51,11 @@ from __future__ import annotations
 import dataclasses
 
 from tbot.compute.confidence import ConfidenceReading, explain
-from tbot.compute.conviction import chart_path, combine_paths, news_path
+from tbot.compute.conviction import (
+    chart_path,
+    combine_paths,
+    reading_path,
+)
 from tbot.compute.gex import GammaRegime
 from tbot.compute.marketview import MarketView, chart_only_reading
 
@@ -133,7 +137,35 @@ def conviction(view: MarketView, *, chart_cap: float = 1.0) -> ConfidenceReading
     reading = view.reading
     if reading is None:
         return None
-    paths = [news_path(reading.confidence, reading.direction, reading.band)]
+    # The reading's OWN provenance, never an assumption. This hardcoded
+    # `news_path`, which is the exact bug `conviction.reading_path`'s docstring
+    # records as already fixed *there* -- and the copy here kept it.
+    #
+    # It is not merely a labelling error. `INSTRUMENT_READ_BY` maps both
+    # `chart` and `structure` onto the chart instrument while `news` is its
+    # own, so calling a chart-carried reading "news" made
+    # `_one_per_instrument` keep it *and* `chart_path` as two independent
+    # witnesses -- one chart read corroborating itself, which is the failure
+    # `combine_paths` and that map exist to prevent.
+    #
+    # Measured at the live pairing (chart_cap 0.32, act_threshold 0.40, a
+    # chart-carried reading of 0.20, Regime RSI 72 RISING+OVERBOUGHT):
+    #
+    #     mislabelled "news"  0.4560  news+chart  agreed   -> CLEARS the bar
+    #     true provenance     0.3200  chart       single   -> does not
+    #
+    # 1.43x, and it flipped the decision. Fixing this makes `conviction` fire
+    # LESS often, which is the direction a correctness fix should move in.
+    # Written as the desk writes it (`decision.py:579`), character for
+    # character in meaning, because the property under test is that this book
+    # combines *exactly* as the desk combines. A conservative variant here --
+    # folding an unknown provenance onto "chart" rather than "news" -- would be
+    # safer in isolation and would silently make the control book measure a
+    # different rule than the one that trades, which is the failure
+    # `test_the_lab_and_the_desk_close_on_the_same_predicate` already caught
+    # twice for the exit path.
+    paths = [reading_path(reading.confidence, reading.direction, reading.band,
+                          name=getattr(reading, "carried_by", "news") or "news")]
     if view.chart is not None:
         paths.append(chart_path(view.chart, cap=chart_cap))
     c = combine_paths(paths)

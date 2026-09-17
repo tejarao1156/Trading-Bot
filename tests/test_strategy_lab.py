@@ -806,7 +806,7 @@ def test_the_control_book_combines_exactly_as_the_desk_combines(chain):
     `regime=None` for all of them.
     """
 
-    from tbot.compute.conviction import chart_path, combine_paths, news_path
+    from tbot.compute.conviction import chart_path, combine_paths, reading_path
     from tbot.compute.marketview import build_view
     from tbot.research.lab_signals import reading_for
 
@@ -826,9 +826,17 @@ def test_the_control_book_combines_exactly_as_the_desk_combines(chain):
     got = reading_for(view, "conviction")
     assert got is not None
 
+    # Built the way the desk builds it (`decision.py:579`): the reading enters
+    # under its OWN provenance. This used to construct `news_path`, which
+    # stopped matching the desk when the desk was fixed -- so a test named for
+    # equivalence was pinning the lab to a superseded desk, and it failed the
+    # moment the lab was brought into line. On this fixture the reading is
+    # chart-carried: the mislabel scored 0.8208 (two witnesses) against the
+    # honest 0.7760 (one instrument, the stronger kept).
     expected = combine_paths([
-        news_path(view.reading.confidence, view.reading.direction,
-                  view.reading.band),
+        reading_path(view.reading.confidence, view.reading.direction,
+                     view.reading.band,
+                     name=getattr(view.reading, "carried_by", "news") or "news"),
         chart_path(view.chart),
     ])
     assert got.confidence == pytest.approx(round(expected.score, 4))

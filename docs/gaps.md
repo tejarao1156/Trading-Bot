@@ -1021,3 +1021,45 @@ shadow loop would record the shadow loop's guess rather than the desk's decision
 which is worse than recording nothing. The missing piece is a strategy with a
 view — §11.1 and §11.7 — and this row exists so an empty table is not read as
 evidence that nothing was happening.
+
+### 11.9 One chart read corroborated itself in the lab's control book — **FIXED**
+Found while ruling out §11.7, which is the only reason it was found at all.
+
+`lab_signals.conviction` built its first evidence path with `news_path(...)`
+regardless of where the reading came from. `INSTRUMENT_READ_BY` maps both
+`chart` and `structure` onto the **chart** instrument while `news` is its own,
+so a chart-carried reading labelled "news" survived `_one_per_instrument`
+*alongside* `chart_path` and `combine_paths` scored the two as independent
+witnesses — one chart read corroborating itself, which is precisely the failure
+that map and that function exist to prevent.
+
+Reproduced at the live pairing (chart_cap 0.32, act_threshold 0.40, a
+chart-carried reading of 0.20, Regime RSI 72 RISING+OVERBOUGHT):
+
+    mislabelled "news"   0.4560   carried_by news+chart   agreed    -> CLEARS
+    true provenance      0.3200   carried_by chart        single    -> does not
+
+**1.43×, and it flipped the decision.** It also credited *news* for a trade no
+headline was part of, which corrupts `path_performance` — the per-path grading
+repaired the same day in §11.4.
+
+`conviction.reading_path`'s own docstring records this bug as already fixed *in
+that module*, and `decision.py:579` (the desk) has carried the fix for some
+time. Only the lab's copy still had it. The lab now uses the desk's expression
+character for character, deliberately: a *safer* variant here — folding an
+unknown provenance onto "chart" rather than the desk's "news" — would have made
+the control book measure a different rule than the one that trades, which is the
+failure `test_the_lab_and_the_desk_close_on_the_same_predicate` has already
+caught twice on the exit path.
+
+`test_the_control_book_combines_exactly_as_the_desk_combines` did **not** catch
+this, and is worth studying: it is named for equivalence with the desk, but
+built its expectation by calling `news_path` directly. When the desk was fixed
+the test kept asserting the old desk, so it pinned the lab to a superseded
+version and went green. It failed the moment the lab was brought into line —
+the correct behaviour looked like the regression. A test that reconstructs what
+it is comparing against can drift from it silently.
+
+**The fix makes `conviction` fire less often.** That is the direction a
+correctness fix moves in, and it is another reason nothing here should be tuned
+toward more trades.
