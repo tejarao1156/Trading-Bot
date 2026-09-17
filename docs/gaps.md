@@ -1124,3 +1124,54 @@ fifth false edge and the first one the gate itself certified.
 **Fixed as documentation, because the gate cannot infer a payoff shape from a
 win count — only the caller knows it.** `Claim.break_even` now carries the
 measurement and the warning, guarded by a test.
+
+### 11.12 Money without direction: measured, and it is not there
+Three sessions of real OPRA quotes (650 MB, $0.87) against the two ways an
+option can pay when direction is unavailable. Neither survives.
+
+**Buying premium is short by a factor of ten, not a factor of 1.1.**
+
+    to clear the spread on a 30-minute hold, realised variance must be   3.64x implied
+    measured, three sessions                                            0.85x implied
+    (60-minute hold needs 2.09x; 15-minute needs 6.75x)
+
+The straddle -- the pure no-direction bet -- lost **-$23.48 per round trip at
+fill prices, 1.77% of premium**, with 12.4% of windows profitable. The toll is
+$22.26 a straddle and barely moves across the day. No plausible mispricing
+closes a tenfold gap, so this line of attack is closed rather than
+under-sampled.
+
+**The open is expensive, and it is where this bot trades.** The morning really
+does move more -- realised/implied variance 2.18, above 1.4 on all three
+sessions, so "mornings are cheap" is confirmed on the *movement* side. It does
+not survive the toll:
+
+    break-even penalty, first 5 min    +2.34 / +1.04 / +1.34 pp
+    first 10 min (same sign 3/3)       +1.54 / +1.06 / +0.55 pp
+    opening straddle, at fill prices   -$28.97
+
+More movement, more spread, no net. The opening drive fires inside that window.
+
+**Time of day is not a lever.** The full-day span of half-hour break-even is
+1.12 / 0.73 / 0.64 pp, and after 10:00 the ordering does not repeat between
+sessions (Spearman -0.73 to +0.39 -- the cheapest half-hour was 14:00, 14:30 and
+11:00 on the three days). Against a 2.0-3.2 pp shortfall, the entire clock lever
+is at most a third of the gap and is a penalty to avoid rather than an edge.
+
+**The cross-section IS the lever -- and it is already pulled.** The cheapest
+affordable contract's break-even sits 0.81-1.10 pp below the median's at any
+instant, which beats the clock on 2 of 3 sessions and is available every minute.
+That is exactly `app._hit_rate_needed`, `(pays + cost) / (2 * pays)`, which has
+been the primary sort key for both the news path and the signal desk for some
+time; its own docstring already records the same 70.0%-270.2% spread this
+measurement rediscovered.
+
+So the one lever that exists was already implemented, and the gap survives it.
+
+**What this closes.** Every source of edge this project has tested is now
+measured and absent: direction at 2 hours (~50%, 1,492 sessions), direction at 5
+minutes (0.5019 against a 0.5051 base, calibration worse than a coin), 961 rule
+variants over six dimensions, volatility mispricing, time-of-day friction, and
+the convexity of a long option. What has NOT been tested is the option chain's
+own information -- flow, put/call balance, skew, gamma exposure -- which the bot
+collects on 4,882 contracts every cycle and has never mined.
