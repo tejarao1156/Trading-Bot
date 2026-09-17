@@ -149,7 +149,7 @@ class LearningLoop:
                sources: tuple[str, ...], level: str, entry_price: float,
                spot: float, quantity: int = 1,
                entry_friction: float | None = None, portfolio=None,
-               carried_by: str = "news",
+               carried_by: str = "news", venue: str | None = None,
                greeks: dict | None = None) -> bool:
         """Store what the bot believed, before the outcome is known.
 
@@ -174,7 +174,7 @@ class LearningLoop:
             confidence=confidence, event_class=event_class, sources=sources,
             occ_symbol=occ_symbol, capability_level=level,
             resolve_after=now + dt.timedelta(minutes=self.horizon_min),
-            carried_by=carried_by,
+            carried_by=carried_by, venue=venue,
         ))
         if stored:
             claimed = self._attributed.get(occ_symbol, _NOTHING_CLAIMED)
@@ -593,7 +593,7 @@ class LearningLoop:
                      "occ_symbol": p.occ_symbol,
                      "capability_level": p.capability_level,
                      "resolve_after": p.resolve_after.isoformat(),
-                     "carried_by": p.carried_by}
+                     "carried_by": p.carried_by, "venue": p.venue}
                     for p in self.reflections.pending.values()
                 ],
                 "entry": {
@@ -724,6 +724,7 @@ class LearningLoop:
                 capability_level=row["capability_level"],
                 resolve_after=dt.datetime.fromisoformat(row["resolve_after"]),
                 carried_by=row.get("carried_by", "news"),
+                venue=row.get("venue"),
             ))
         for did, row in payload.get("entry", {}).items():
             self._entry[did] = {**row,

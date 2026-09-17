@@ -1,0 +1,312 @@
+"""The live signal desk: the lab's own direction generators, run for real.
+
+``tbot.research.lab_signals`` has six generators behind a uniform interface,
+``reading_for(view, name, ...) -> ConfidenceReading | None`` --
+``conviction``, ``momentum``, ``mean_reversion``, ``macd_cross``,
+``negative_gamma`` and ``clock``. Until this module they had only ever run
+inside the offline Strategy Lab. The opening drive is this bot's only live
+strategy and it has traded nine times, ever; the news/chart desk has refused
+683 cycles in a row for "no thesis" because the news floor is arithmetically
+unreachable most days and the chart's own ``Regime.direction`` has no down
+leg. This module widens the stream of real, graded observations the evidence
+gate and the shadow-prediction loop need, independent of whether either of
+those two paths has anything to say this cycle.
+
+**Not a claim of edge.** Today's twelve-family sweep found none anywhere, and
+``mean_reversion`` specifically measured *below* chance (40.0% against a
+50.2% base, n=140). Nothing here is tuned to win; it is tuned to be gradable
+-- separately, per signal, per direction -- which is what lets the evidence
+gate find out whether any of it works.
+
+**Five signals, not six.** ``clock`` is the one exclusion this desk makes,
+and it is a *deliberate* one, not an oversight -- see :data:`LIVE_SIGNALS`.
+
+**Money.** Every signal below, and its mirror, is paper-only. See
+:mod:`tbot.compute.money_gate`, which this module shares with
+:func:`tbot.compute.opening_drive.read_drive` rather than asking the question
+a second, different way. Treat that gate as the single most important thing
+this module does.
+
+**Same contract-selection path, not a second one.** Once a reading clears the
+desk's own acting threshold, the candidate is scored through
+:func:`tbot.compute.decision.rank_contracts` and
+:func:`tbot.compute.decision.apply_volatility` -- the same functions, the
+same call shape ``tbot.research.lab.StrategyLab`` already uses for its own
+books (``regime=None``, because every ``lab_signals`` reading already folds
+the chart in where it is relevant, and scoring the chart again would count
+one instrument's reading twice -- see ``lab_signals.conviction``'s own
+docstring) -- and priced through the same repricer and the same
+freshness-corrected entry limit the news path and the opening drive both use.
+No second picker, no second pricer.
+
+**No new sizing.** Quantity comes from
+:func:`tbot.compute.decision.sized_for_level`, the same capability-ladder
+scaling the news path and the opening drive already apply. The account-wide
+caps -- 20 trades a day, 4 concurrent positions, a 95% exposure ceiling, $250
+a contract -- are unchanged and untouched; six more proposers compete for the
+same account through the same eighteen rules, nothing raises a second limit
+beside them.
+"""
+
+from __future__ import annotations
+
+import logging
+
+from tbot.compute.decision import apply_volatility, rank_contracts, sized_for_level
+from tbot.compute.marketview import MarketView, entry_limit
+from tbot.compute.money_gate import real_money_refusal
+from tbot.compute.repricer import reprice
+from tbot.data.chain import ChainSnapshot
+from tbot.research.lab_signals import SIGNALS, reading_for
+from tbot.risk.order import Leg, OrderIntent, Side
+
+log = logging.getLogger(__name__)
+
+__all__ = ["LIVE_SIGNALS", "SIGNAL_CONFIG_KEYS", "propose_signal_desk"]
+
+
+LIVE_SIGNALS: tuple[str, ...] = tuple(name for name in SIGNALS if name != "clock")
+"""Every ``lab_signals`` generator this desk runs, in a stable order.
+
+Stable so a cycle's candidates are reproducible from its inputs alone, and
+derived from :data:`tbot.research.lab_signals.SIGNALS` rather than typed out a
+second time, so a signal added to the registry is added here automatically
+and a name removed from it cannot go on being asked for.
+
+**Why ``clock`` is not one of them.** ``reading_for`` raises unless ``clock``
+is given a ``side`` -- by its own docstring, "a scheduled book's direction is
+declared rather than read", so it has to arrive from the book -- and this
+desk has no schedule to declare one from. The opening drive is already this
+repository's clock-triggered strategy: a window, a direction taken from the
+tape rather than asserted, a once-a-day durable log. Calling ``clock`` here
+with an invented side would stand up a second, unguarded copy of that
+strategy under a signal's name, and it would face a comparison its own
+docstring says it must never face: ``lab_signals.CLOCK_READING`` (0.50) is
+safe only because the lab's own scheduled books are scored at
+``lab_gates.SCHEDULED``'s ``act_threshold=0.0`` -- "it cannot decide
+anything... the product it feeds is compared against nothing". This desk
+compares every signal to the real ``learning_act_threshold``, which is
+exactly the comparison that reading was built to never face. Excluding it is
+not picking a favourite among the six -- it is the one signal whose own
+interface this desk cannot honestly call.
+"""
+
+SIGNAL_CONFIG_KEYS: dict[str, str] = {
+    "conviction": "signal_desk_conviction_enabled",
+    "momentum": "signal_desk_momentum_enabled",
+    "mean_reversion": "signal_desk_mean_reversion_enabled",
+    "macd_cross": "signal_desk_macd_cross_enabled",
+    "negative_gamma": "signal_desk_negative_gamma_enabled",
+}
+"""Each live signal's own switch, spelled out as literal keys rather than
+built with an f-string (``f"signal_desk_{name}_enabled"`` would have read
+exactly as well at runtime). Two reasons, one of them enforced.
+
+Enforced: ``test_every_config_key_is_either_read_or_listed_as_pending`` finds
+a config key "read" by looking for it as a literal string constant in the
+AST, and an f-string builds its value at run time, not parse time -- a
+dynamically-built key is invisible to that check and five real switches would
+have reported as declared and read nowhere.
+
+Chosen beyond that: a typo in an f-string template silently reads every
+signal's switch as the wrong key and nothing would say so, where a typo in
+one line of this dict is a ``KeyError`` on the next cycle.
+"""
+
+
+def propose_signal_desk(
+    *,
+    view: MarketView,
+    rows: list,
+    snapshot: ChainSnapshot,
+    config: dict,
+    cap: float,
+    act_threshold: float,
+    chart_cap: float,
+    level,
+    venue_is_remote: bool | None,
+) -> tuple[list[OrderIntent], str | None]:
+    """Run every live signal once, independent of the news/chart thesis.
+
+    ``rows`` is the identical candidate universe the news path is about to
+    score (or has just refused) -- the desk's own affordable, liquid,
+    in-band, decay-safe, non-event-kinked set -- passed in rather than
+    recomputed, so the two paths cannot see two different books.
+
+    Returns ``(intents, note)``. ``note`` is one short line naming what each
+    signal read this cycle, for the same ``result.errors`` the desk already
+    reports its refusals through -- see ``tbot.app._make_proposer``, which
+    read as a wall of "no thesis" silence before this existed. ``None`` when
+    the desk is switched off in configuration, so a silenced desk adds
+    nothing to read.
+
+    **Never raises.** A signal that throws is caught, logged, and treated as
+    no reading, exactly the discipline the rest of the cycle already has
+    ("a cycle never raises"); the caller wraps this function itself as a
+    second line of the same defence, so a defect here can cost this desk's
+    own candidates and nothing else this cycle proposes.
+    """
+    if not bool(config.get("signal_desk_enabled", True)):
+        return [], None
+
+    gate_refusal = real_money_refusal(config, venue_is_remote=venue_is_remote)
+    intents: list[OrderIntent] = []
+    reports: list[str] = []
+
+    for name in LIVE_SIGNALS:
+        if not bool(config.get(SIGNAL_CONFIG_KEYS[name], True)):
+            reports.append(f"{name}: off")
+            continue
+        for tag, invert in ((name, False), (f"{name}_inverted", True)):
+            try:
+                reading = reading_for(view, name, invert=invert,
+                                      chart_cap=chart_cap)
+            except Exception as exc:
+                # Caught here, at the narrowest point, so one signal's defect
+                # cannot be mistaken for another's and cannot cost the rest
+                # of this loop -- the same reasoning
+                # `tbot.app._agent_read`'s own call site applies to the model
+                # layer, for the same underlying rule.
+                log.exception("signal desk: %s raised; treated as no reading",
+                             tag)
+                reports.append(f"{tag}: error ({type(exc).__name__})")
+                continue
+            if reading is None:
+                reports.append(f"{tag}: no view")
+                continue
+            if reading.direction not in ("up", "down"):
+                # `mean_reversion` and `macd_cross` cannot return this --
+                # `opposite` maps every direction they emit onto its
+                # opposite -- but `conviction` can, whenever `combine_paths`
+                # itself reads "unclear", and defending the read rather than
+                # trusting the caller is the same rule every other consumer
+                # of a `ConfidenceReading` already follows.
+                reports.append(f"{tag}: {reading.direction}")
+                continue
+            cleared = reading.confidence >= act_threshold
+            reports.append(
+                f"{tag}: {reading.direction} {reading.confidence:.2f}"
+                + ("" if cleared else f" (<{act_threshold:.2f})"))
+            if not cleared:
+                continue
+            if gate_refusal is not None:
+                # Read, reported, and stopped here -- never silently, and
+                # never by building the intent and discarding it, which
+                # would leave a paper-only signal's belief indistinguishable
+                # from a decision this process actually took.
+                continue
+            try:
+                intent = _best_intent(
+                    reading, tag=tag, rows=rows, view=view, snapshot=snapshot,
+                    config=config, cap=cap, act_threshold=act_threshold,
+                    chart_cap=chart_cap, level=level)
+            except Exception as exc:
+                log.exception(
+                    "signal desk: %s raised while pricing; treated as no "
+                    "candidate", tag)
+                reports.append(f"{tag}: pricing error ({type(exc).__name__})")
+                continue
+            if intent is not None:
+                intents.append(intent)
+
+    prefix = "signal desk"
+    if gate_refusal is not None:
+        prefix += f" (paper-only, money-gated: {gate_refusal})"
+    note = f"{prefix}: " + "; ".join(reports) if reports else None
+    return intents, note
+
+
+def _best_intent(reading, *, tag: str, rows: list, view: MarketView,
+                 snapshot: ChainSnapshot, config: dict, cap: float,
+                 act_threshold: float, chart_cap: float, level,
+                 ) -> OrderIntent | None:
+    """This signal's one candidate this cycle, or ``None``.
+
+    Only the side the reading actually expresses is ranked. ``rank_contracts``
+    alone does not exclude the other side -- ``score_contract``'s flow factor
+    merely penalises it (0.35, "a P does not express a up view") -- and at an
+    exploring bar that penalty is not fatal. ``tbot.research.lab.StrategyLab``
+    measured exactly this on 2026-09-08: without the filter, a book and its
+    own mirror both held calls *and* puts, and "the pair -- the thing that
+    makes an inverted book interpretable -- measured nothing." The filter is
+    applied here for the identical reason it is applied there, against
+    ``rows`` rather than a second copy of the affordability walk -- "rank
+    only what you can buy."
+    """
+    want = "C" if reading.direction == "up" else "P"
+    side_rows = [r for r in rows if r.right == want]
+    if not side_rows:
+        return None
+
+    signals = rank_contracts(side_rows, reading, regime=None, data=view.accuracy,
+                             chart_cap=chart_cap, act_threshold=act_threshold)
+    signals = apply_volatility(signals, view.vols, act_threshold=act_threshold)
+
+    now, asof = view.now, view.asof
+    for sig in signals:
+        if not sig.is_actionable:
+            continue
+        quote = view.quote(sig.row.occ_symbol)
+        if quote is None or quote.ask * 100.0 > cap:
+            continue
+        rp = reprice(quote, surface=view.surface, live_spot=snapshot.spot,
+                     asof=asof, staleness_s=snapshot.data_age_s, now=now)
+        if rp is None:
+            continue
+        # `entry_limit`, not the repricer's own `marketable_limit` alone --
+        # the freshness-corrected limit the news path and the opening drive
+        # both price against, so a book 900 seconds behind a moved market
+        # cannot leave this desk's orders resting short. See
+        # `marketview.entry_limit` and `_opening_drive_intents`.
+        el = entry_limit(rp, view.mark(quote.occ_symbol), max_cost=cap)
+        if el is None:
+            continue      # the market is asking above fair value
+        friction = quote.round_trip_friction()
+        if friction is None:
+            continue
+        qty = sized_for_level(sig.quantity, level)
+        if qty <= 0:
+            continue
+        return OrderIntent(
+            legs=[Leg(quote=quote, side=Side.BUY)],
+            quantity=qty,
+            limit_price=el.price,
+            submitted_at=now,
+            profit_target=friction * config["target_friction_multiple"],
+            quote_age_s=snapshot.data_age_s,
+            # `underlying_age_s` is `snapshot.data_age_s` by construction --
+            # see `tbot.app.underlying_age_s`, whose own body reads it and
+            # nothing else -- read directly here so this module needs
+            # neither the dashboard state nor the engine's clock it exists
+            # to future-proof.
+            underlying_age_s=snapshot.data_age_s,
+            meta={
+                # Tagged the way the opening drive tags itself: `strategy`
+                # for the per-contract research record
+                # (`tbot.storage.roundtrips`), and `event_class` +
+                # `carried_by` together, because `calibration.calibrate`
+                # grades `path_performance` by `carried_by` and
+                # `class_direction` by `event_class` -- two different
+                # dictionaries, both keyed off what this desk writes here.
+                # The mirror gets its own tag rather than the parent's: a
+                # rule and the rule it is testing against are two different
+                # hypotheses, and averaging their outcomes into one bucket
+                # would hide exactly the "reliably wrong" case this desk
+                # exists to find.
+                "strategy": tag,
+                "event_class": tag,
+                "carried_by": tag,
+                "limit_basis": el.basis,
+                "limit_recorded": el.recorded,
+                "limit_shift": el.shift,
+                "confidence": reading.confidence,
+                "agreement": sig.agreement,
+                "headline": f"signal desk: {tag} reads {reading.direction} "
+                           f"{reading.confidence:.2f}",
+                "repriced": {quote.occ_symbol: rp.theo},
+                "greeks": {"delta": quote.delta, "theta": quote.theta,
+                          "vega": quote.vega, "iv": quote.iv},
+                "factors": {"signal_desk": sig.confidence},
+            },
+        )
+    return None

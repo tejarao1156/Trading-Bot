@@ -96,7 +96,7 @@ from tbot.market_calendar import ET, session_for
 
 __all__ = ["MIN_TICK", "ExitDecision", "ExitReason", "ExitRules", "exit_limit",
            "sellable_mark", "should_exit", "too_late_to_open",
-           "trading_hours_between"]
+           "trading_hours_between", "trend_favours"]
 
 MIN_TICK = 0.01
 """The smallest price an option order can carry.
@@ -195,6 +195,49 @@ class ExitRules:
     Measured: a one-hour hold costs $5-$19 in decay and friction against a
     one-sigma hourly move of $3.49, so the trade has a real chance. By the
     second day, decay alone has taken half the premium on most of this universe.
+    """
+
+    hold_extension_hours: float = 0.5
+    """How much longer a position may run each time the trend still favours it.
+
+    The operator's instruction was to stop selling on a stopwatch: "intelligently
+    decide instead of having 2hrs hard limit look at trend and market to see when
+    it can sell." This is that, expressed so it cannot become an open-ended hold.
+
+    The extension is granted one step at a time and re-earned on every cycle. The
+    moment the trend stops favouring the position, the ordinary TIME exit fires
+    on the next pass -- so this lengthens a hold that is working and does nothing
+    at all for one that is not.
+    """
+
+    max_hold_hours_ceiling: float = 4.0
+    """The hold can never pass this, however good the trend looks.
+
+    Without a ceiling a position that keeps ticking the right way is never sold,
+    which is not a strategy but the absence of one.
+
+    Four trading hours, not six, because a cap that never binds is not a limit.
+    At six the `SESSION_END` flatten always arrived first -- a position has to
+    open before 09:40 to reach six trading hours before 15:40, and this bot's
+    entry window starts at 09:46 -- so the ceiling could never be the rule that
+    fired and existed only to look like a limit. Four is reachable: a 09:46
+    entry meets it at 13:46, inside the session, with the flatten still behind
+    it as the backstop.
+
+    It is the outermost of three, and the loosest: the decay budget
+    (`theta_budget`, 20% of premium) and the stop both bind earlier on any
+    position actually going wrong. This one only catches the position that is
+    neither winning enough to hit the target nor losing enough to be stopped.
+    """
+
+    trend_min_move: float = 0.002
+    """How far the underlying must have moved *the position's way* to earn more time.
+
+    0.2%. Below this a reading is noise, and extending a hold on noise is how a
+    time limit becomes decorative. Deliberately larger than a tick and smaller
+    than `opening_drive_move_threshold` (0.3%), which is a signal to open on --
+    a weaker condition is right for continuing to hold something already owned
+    than for taking a new position.
     """
 
     theta_budget: float = 0.20
@@ -395,6 +438,35 @@ def _hours_until_close(now: dt.datetime) -> float | None:
     return (session.close - local).total_seconds() / 3600.0
 
 
+def trend_favours(occ_symbol: str, trend: float | None, *,
+                  min_move: float) -> bool:
+    """Is the underlying moving the way this position needs it to?
+
+    ``trend`` is a signed fraction of the underlying -- ``+0.004`` for 0.4% up
+    over the window the caller measured. A call needs up, a put needs down.
+
+    ``None`` is **not** favourable. An unreadable trend is the one case where
+    the conservative answer and the silent one differ: treating unknown as
+    permission would extend every hold on every feed outage, which is exactly
+    when a position should not be getting extra rope. Unknown is not zero and it
+    is not yes either.
+    """
+    if trend is None:
+        return False
+    try:
+        move = float(trend)
+    except (TypeError, ValueError):
+        return False
+    if move != move:                        # NaN
+        return False
+    right = occ_symbol[-9:-8].upper() if len(occ_symbol) >= 9 else ""
+    if right == "C":
+        return move >= min_move
+    if right == "P":
+        return move <= -min_move
+    return False
+
+
 def should_exit(
     *,
     now: dt.datetime,
@@ -405,6 +477,8 @@ def should_exit(
     theta: float | None = None,
     sellable: float | None = None,
     rules: ExitRules | None = None,
+    occ_symbol: str = "",
+    trend: float | None = None,
 ) -> ExitDecision:
     """Decide whether to close one position.
 
@@ -557,6 +631,31 @@ def should_exit(
 
     # 7. The hard clock.
     if held_h >= r.max_hold_hours:
+        # The stopwatch is where the decision *starts*, not where it ends. Every
+        # rule that protects money has already been checked above and none of
+        # them fired: not the stop, not the target, not the decay budget, not
+        # the session-end flatten, not expiry. So the only question left is
+        # whether a position that is behaving should be sold for no reason other
+        # than that two hours passed.
+        #
+        # It is extended only while the underlying is still moving the
+        # position's way, only in `hold_extension_hours` steps, and never past
+        # `max_hold_hours_ceiling`. The test is re-run every cycle, so the
+        # extension is re-earned rather than granted once.
+        allowance = min(
+            r.max_hold_hours_ceiling,
+            r.max_hold_hours + r.hold_extension_hours * (
+                1 + int((held_h - r.max_hold_hours) / max(
+                    r.hold_extension_hours, 1e-9))))
+        if (held_h < allowance
+                and trend_favours(occ_symbol, trend,
+                                  min_move=r.trend_min_move)):
+            return ExitDecision(
+                ExitReason.HOLD,
+                f"{change:+.0%}, held {held_h:.1f} trading hours past the "
+                f"{r.max_hold_hours:.1f}h limit: the underlying is still "
+                f"moving this position's way ({trend:+.2%}), extended to "
+                f"{allowance:.1f}h of {r.max_hold_hours_ceiling:.1f}h")
         return ExitDecision(ExitReason.TIME,
                             f"held {held_h:.1f} trading hours against a "
                             f"{r.max_hold_hours:.1f}h limit")

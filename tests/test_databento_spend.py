@@ -331,3 +331,35 @@ def test_the_budget_default_leaves_headroom_under_the_grant():
     """The grant is $125 and the instruction was to stop *before* reaching it."""
     from tbot.config import DEFAULTS
     assert DEFAULTS["databento_budget_usd"] <= 110.0
+
+
+# ---------------------------------------------------------------------------
+# Not about Databento. Filed here because it was found by this session's merge
+# and nothing else in the suite asserts it end to end.
+# ---------------------------------------------------------------------------
+def test_a_recorded_decision_carries_the_venue_it_was_filled_on():
+    """Without it the calibrator sets every reflection aside and learns nothing.
+
+    `calibrate` refuses to blend a simulator's wins with a venue's losses, so a
+    reflection with no venue is graded by nothing. `LearningLoop.record` did not
+    take a venue and `PendingDecision` therefore always got `None`, which made
+    `path_performance` permanently empty -- and `earned_confidence` reads
+    exactly that dict, so every path reported "never graded" and returned its
+    prior unchanged. The loop ran, recorded, resolved, and adapted nothing.
+
+    Measured on the live service the day this was found: 6 observations,
+    `path_performance` {}.
+    """
+    import inspect
+
+    from tbot.learning.loop import LearningLoop
+
+    assert "venue" in inspect.signature(LearningLoop.record).parameters, (
+        "LearningLoop.record does not accept a venue, so every reflection it "
+        "stores is untiered and the calibrator will set all of them aside")
+
+    src = pathlib.Path(dbmod.__file__).resolve().parents[1] / "app.py"
+    text = src.read_text()
+    assert "venue=fill.venue" in text, (
+        "app.py records decisions without the fill's venue; path_performance "
+        "will stay empty and no path will ever earn its confidence")

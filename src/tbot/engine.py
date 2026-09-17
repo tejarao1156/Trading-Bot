@@ -453,6 +453,15 @@ class Engine:
     """
     reconciled: bool = False
     last_snapshot: ChainSnapshot | None = None
+    _spot_trail: list[tuple[dt.datetime, float]] = field(default_factory=list)
+    """Recent (instant, spot) readings, oldest first, for the exit's trend test.
+
+    In memory only, and that is the safe way round: a restart empties it,
+    `spot_trend` then returns None, `trend_favours` reads None as "not
+    favourable", and every position falls back to the plain `max_hold_hours`
+    limit. The degraded mode of a feature that lengthens holds must be the
+    shorter hold, never the longer one.
+    """
     last_clusters: list[NewsCluster] = field(default_factory=list)
     exit_rules: ExitRules | None = field(default_factory=ExitRules)
     drawdown_halt: DrawdownHalt | None = None
@@ -652,6 +661,57 @@ class Engine:
     """
 
     # ------------------------------------------------------------------ tick
+    TREND_WINDOW_MIN = 15.0
+    """How far back the exit's trend looks.
+
+    Fifteen minutes: short enough to describe the market the position is being
+    held *into* rather than the one it was opened in, and long enough that a
+    single 60-second cycle's tick cannot flip it.
+    """
+
+    TREND_MIN_READINGS = 3
+    """Below this the window has not been sampled enough to have a direction.
+
+    Two points are a line through noise, and a trend built from them would
+    extend a hold on the strength of one cycle. An under-sampled window returns
+    None, which the exit reads as "not favourable", so the ordinary limit stands.
+    """
+
+    def _note_spot(self, spot: float | None, now: dt.datetime) -> None:
+        """Remember one reading, and forget those well outside the window."""
+        if spot is None:
+            return
+        try:
+            price = float(spot)
+        except (TypeError, ValueError):
+            return
+        if price != price or price <= 0:            # NaN or nonsense
+            return
+        self._spot_trail.append((now, price))
+        cutoff = now - dt.timedelta(minutes=self.TREND_WINDOW_MIN * 2)
+        if self._spot_trail and self._spot_trail[0][0] < cutoff:
+            self._spot_trail = [(at, px) for at, px in self._spot_trail
+                                if at >= cutoff]
+
+    def spot_trend(self, now: dt.datetime) -> float | None:
+        """The underlying's signed move over the trend window, or None.
+
+        None whenever the answer would be invented: an empty trail after a
+        restart, a window sampled too thinly, or a first reading of zero. The
+        exit reads None as "no reason to extend", so each of those falls back to
+        the plain time limit rather than to a guess.
+        """
+        if not self._spot_trail:
+            return None
+        cutoff = now - dt.timedelta(minutes=self.TREND_WINDOW_MIN)
+        window = [(at, px) for at, px in self._spot_trail if at >= cutoff]
+        if len(window) < self.TREND_MIN_READINGS:
+            return None
+        first, last = window[0][1], window[-1][1]
+        if first <= 0:
+            return None
+        return (last - first) / first
+
     def tick(self, now: dt.datetime) -> CycleResult:
         started = time.monotonic()
         local = now.astimezone(ET)
@@ -711,6 +771,7 @@ class Engine:
         result.chain_contracts = len(snapshot.quotes) if snapshot else 0
         if snapshot is not None:
             self.last_snapshot = snapshot
+            self._note_spot(snapshot.spot, now)
 
         # 2. Capability level, from live health plus what we can price.
         marks = self._safe_marks(result)
@@ -1075,6 +1136,11 @@ class Engine:
         # :meth:`_term_structure`.
         term = self._term_structure(snapshot, local.date()) if intents else None
 
+        # Keys already offered to the venue THIS tick, so a second candidate
+        # describing the identical decision is never submitted twice inside
+        # one cycle -- see the note where it is checked, below.
+        offered_this_tick: set[str] = set()
+
         for n, intent in enumerate(intents):
             if time.monotonic() - started > self.deadline_s:
                 # Every intent the deadline stopped us reaching leaves a
@@ -1126,6 +1192,37 @@ class Engine:
             if self.dry_run:
                 continue
             key = self._idempotency_key(intent, now)
+            if key in offered_this_tick:
+                # Two proposers can describe the identical decision -- most
+                # often the news path and the live signal desk's own
+                # `conviction` (the desk's own reading, scored on its own
+                # evidence: it is often *the same* reading). `_idempotency_key`
+                # is deliberately built from the session, the contracts, the
+                # size and the limit, and nothing about which proposer asked
+                # -- "what identifies a decision" -- so a second candidate on
+                # the identical key is not a second decision, it is the same
+                # one asked twice inside one cycle. `Portfolio.apply_order`
+                # would refuse the duplicate fill anyway (idempotent on this
+                # same key), but not before `self.broker.submit` had already
+                # returned the first candidate's own order object a second
+                # time -- so `result.orders` carried the same fill twice, and
+                # whichever candidate's belief the learning loop recorded
+                # second was silently attributed to nothing (recording is
+                # idempotent on the decision id too, and returns False rather
+                # than overwriting). Skipped here, before the venue and the
+                # ledger see it at all, so a fill is counted once and
+                # attributed to whichever candidate reached it first -- the
+                # one ranked best by the same ordering that chose it.
+                result.errors.append(
+                    f"{intent.legs[0].quote.occ_symbol}: an earlier candidate "
+                    f"this cycle already asked for the identical contract, "
+                    f"size and limit; not submitted a second time")
+                continue
+            # Marked before the attempt, not after: the outcome of the
+            # attempt below is unknown until it returns (a timeout may have
+            # reached the venue despite raising), and a second candidate on
+            # this same key must not race it either way.
+            offered_this_tick.add(key)
             try:
                 self._offer_budget(started)
                 order = self.broker.submit(intent, key)
@@ -1713,6 +1810,12 @@ class Engine:
                     # dropped out of the snapshot is the one most in need of an
                     # exit, so an absent spread must never be what stops one.
                     sellable=sellable,
+                    # What lets a working position outlive the stopwatch. Every
+                    # money rule above is unaffected: the trend is consulted
+                    # only after the stop, the target, the decay budget, the
+                    # session-end flatten and expiry have all declined to fire.
+                    occ_symbol=pos.occ_symbol,
+                    trend=self.spot_trend(now),
                     opened_at=pos.opened_at or now,
                     expiry=quote.expiry if quote else _expiry_from_occ(pos.occ_symbol),
                     # A remembered quote supplies a spread and a bid ceiling

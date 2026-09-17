@@ -313,6 +313,52 @@ def test_two_ticks_in_the_same_minute_do_not_double_position(ladder, snapshot):
     assert sum(f.quantity for o in entries for f in o.fills) == 1
 
 
+def test_two_candidates_in_one_cycle_describing_the_same_decision_do_not_double_position(
+        ladder, snapshot):
+    """The within-cycle counterpart to the test above it, and the one the live
+    signal desk (`tbot.compute.signal_desk`) made reachable for the first
+    time: `propose` can now return several independent candidates from
+    several independent proposers in ONE call, and two of them -- most often
+    the news path and the desk's own `conviction`, which is the news path's
+    own reading scored on its own evidence and therefore often IS it -- can
+    describe the identical decision: same contract, side, size and limit.
+
+    `_idempotency_key` is deliberately built from exactly those four things
+    and nothing about which proposer asked (`tbot.engine.Engine.
+    _idempotency_key`'s own docstring: "what identifies a decision is the
+    session, the contracts, the size and the limit"), so the second candidate
+    must not reach the venue at all: `Portfolio.apply_order` would refuse the
+    duplicate fill anyway, but not before `result.orders` had already carried
+    the same fill twice and a belief had been attributed to whichever
+    candidate happened to be evaluated second.
+    """
+    q = quote(bid=1.38, ask=1.42, last=1.40)
+
+    def two_identical(snap, clusters, result):
+        intent = OrderIntent(
+            legs=[Leg(quote=q, side=Side.BUY)], quantity=1, limit_price=1.42,
+            submitted_at=OPEN, profit_target=q.round_trip_friction() * 10,
+            quote_age_s=60.0, underlying_age_s=5.0)
+        # Two DIFFERENT OrderIntent objects -- as two different proposers
+        # would build -- describing the identical decision, tagged as two
+        # different strategies would tag them so a bug that instead
+        # deduplicated on `meta` rather than on the decision itself would not
+        # accidentally pass this test.
+        from dataclasses import replace as _replace
+        return [_replace(intent, meta={"strategy": "news"}),
+               _replace(intent, meta={"strategy": "conviction"})]
+
+    eng = make_engine(ladder, snapshot, propose=two_identical, dry_run=False)
+    result = eng.tick(OPEN)
+    entries = [o for o in result.orders if not (o.intent.meta or {}).get("exit")]
+    assert len(entries) == 1, (
+        f"two candidates for the identical decision produced {len(entries)} "
+        f"orders instead of one")
+    assert sum(f.quantity for o in entries for f in o.fills) == 1
+    assert any("already asked for" in e for e in result.errors), (
+        "the collision was silently dropped rather than reported")
+
+
 # ---------------------------------------------------------------- reporting
 def test_the_summary_is_readable_in_every_state(ladder, snapshot):
     eng = make_engine(ladder, snapshot)
