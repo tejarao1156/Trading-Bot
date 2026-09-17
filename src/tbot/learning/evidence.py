@@ -80,6 +80,29 @@ class Claim:
     Measured per contract from the recorded book: 70.0% on the best contract
     affordable at this float, 270.2% on the worst. Beating the base rate is not
     enough; it has to beat the toll.
+
+    **It belongs to the PAYOFF SHAPE, not to the instrument, and a constant here
+    will admit losing rules.** 52.9% is the break-even of the symmetric
+    +50%/-50% option pair it was measured on -- win ``0.5P - c``, lose
+    ``0.5P + c`` -- and it is correct only while wins and losses are that size.
+    Any rule that changes the shape changes the number with it.
+
+    Measured 2026-09-17 while sweeping 52 exit rules over 998 sessions:
+
+        first green close after 30m   76.7% hit,  own break-even 77.8%  LOSES
+        first green close after 60m   72.9% hit,  own break-even 72.4%  ~zero
+        target 1% / stop 3%           65.2% hit,  own break-even 66.1%  LOSES
+        target 1% / stop 2%           62.9% hit,  own break-even 63.0%  LOSES
+
+    Handed ``break_even=0.529``, :func:`admits` **ADMITTED** the third of those
+    at a lower bound of 60.1% -- a rule with a drift-adjusted expectancy of
+    **-0.024% per trade**. Every one of them is the lottery-ticket-selling
+    shape: win small, lose big, look wonderful on hit rate.
+
+    So a caller testing an exit rule, a trailing stop, or any asymmetric
+    target/stop pair must compute this from that rule's own measured win and
+    loss magnitudes. Passing the symmetric constant is not conservative; it is
+    the one direction that turns this gate from a filter into a rubber stamp.
     """
     hypotheses_tested: int
     """How many rules were tried to find this one.

@@ -1063,3 +1063,64 @@ it is comparing against can drift from it silently.
 **The fix makes `conviction` fire less often.** That is the direction a
 correctness fix moves in, and it is another reason nothing here should be tuned
 toward more trades.
+
+### 11.10 Entry and exit timing searched, 961 variants, nothing found
+The question "did we learn when to buy and sell from past data" now has a
+measured answer: **yes — that neither carries information in this data.**
+
+Six dimensions, each swept on 2018-09..2022-09 only (≈1,000 independent
+sessions, one observation per session), each candidate then re-tested on the
+untouched 2022-09..2024-09 block. The 2024-09..2026-09 file was never opened.
+
+| dimension | variants | candidates | best, and why it failed |
+|---|---|---|---|
+| time of day | 312 | 0 | 54.7%, lower bound 48.7% at k=312 — fails the base rate |
+| **hold length (when to sell)** | 52 | 0 | flat: 9 clock exits span 49.7–52.4%, 1 s.e. is 1.58pp |
+| overnight gap | 81 | 1, failing | 58.2% on n=201, lower bound 51.3% at k=1, 46.3% at k=68 |
+| volatility regime | 200 | 0 | best 62% on n=100, lower bound 43.8% at k=200 |
+| opening-range break | 48 | 0 | best pooled 52.58% — *below* break-even before any interval |
+| intraday reversal | 268 | 0 | 26 cells above break-even against a null expectation of **26.0** |
+
+**Zero survivors.** Three of the six are not merely unproven but affirmatively
+empty:
+
+* **Hold length carries no information.** Nine clock exits from 15 minutes to
+  the close span 2.7 points when one standard error is 1.58. That is a flat
+  line inside noise, not a curve with a peak, and a paired McNemar against the
+  bot's existing 2h hold gives p=0.29. The dimension this project assumed was
+  under-explored appears to be genuinely empty.
+* **Intraday reversal is exactly noise.** A 4,000-draw null simulation matched
+  to each cell's own n expected 26.0 cells above break-even; the sweep produced
+  26, p=0.537. The best of 268 cells has null p(any cell ≥ this) = 0.499.
+* **Opening-range breaks fail before statistics.** A coin-flip placebo on the
+  same entries gives a 95% band of 46.69–53.10%, and the best pooled cell
+  (52.58%) sits inside it.
+
+The live rule was independently reproduced at **51.19%** on this split, matching
+the ~50% measured out of sample in §11.1.
+
+### 11.11 A constant `break_even` turns the evidence gate into a rubber stamp
+The most valuable thing the sweep produced, and it is a defect in how the gate
+is *used* rather than in the gate.
+
+`Claim.break_even` was being passed the constant 52.9% for exit rules. That
+number is the break-even of the **symmetric** +50%/-50% option pair it was
+measured on. An exit rule changes the payoff shape, and with it the number:
+
+    rule                        hit rate   its OWN break-even   expectancy
+    first green close after 30m   76.7%          77.8%          -0.029%
+    first green close after 60m   72.9%          72.4%           ~0
+    target 1% / stop 3%           65.2%          66.1%          -0.024%
+    target 1% / stop 2%           62.9%          63.0%          -0.002%
+
+Handed 0.529, `admits` **ADMITTED** `target 1% / stop 3%` at a lower bound of
+60.1% — a rule that loses money on every trade in expectation. These are
+lottery-ticket-selling shapes: win small, lose big, superb hit rate.
+
+Had the exit search found a "winner", this is the trap it would have walked
+into, and the gate would have blessed it. That would have been the project's
+fifth false edge and the first one the gate itself certified.
+
+**Fixed as documentation, because the gate cannot infer a payoff shape from a
+win count — only the caller knows it.** `Claim.break_even` now carries the
+measurement and the warning, guarded by a test.

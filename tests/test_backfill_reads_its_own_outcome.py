@@ -106,3 +106,30 @@ def test_the_shadow_loop_does_not_claim_to_record_every_cycle():
         "the docstring claims a coverage the module does not have")
     assert "records nothing on a cycle where no strategy proposed" in doc, (
         "the docstring no longer states when it records nothing")
+
+
+def test_the_break_even_field_warns_that_it_is_payoff_shaped():
+    """A constant break-even turns the gate into a rubber stamp for asymmetry.
+
+    Measured 2026-09-17 over 998 sessions: `target 1% / stop 3%` hits 65.2% and
+    `admits` ADMITTED it at a 60.1% lower bound when handed break_even=0.529 --
+    a rule whose drift-adjusted expectancy is -0.024% per trade. 52.9% is the
+    break-even of the symmetric +50%/-50% option pair it was measured on, and an
+    exit rule changes the payoff shape it describes.
+
+    Guarded as documentation rather than as code because the gate cannot infer a
+    payoff shape from a win count; only the caller knows it. The docstring is
+    the only place that warning can live, so it must not quietly disappear.
+    """
+    from tbot.learning.evidence import Claim
+
+    doc = Claim.__dataclass_fields__["break_even"].__doc__ or ""
+    if not doc:
+        import pathlib
+
+        import tbot.learning.evidence as ev
+        doc = pathlib.Path(ev.__file__).read_text()
+    assert "PAYOFF SHAPE" in doc, (
+        "the break-even field no longer warns that a constant admits losing "
+        "asymmetric rules")
+    assert "lottery-ticket-selling" in doc
