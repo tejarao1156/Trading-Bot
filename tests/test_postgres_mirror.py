@@ -63,7 +63,9 @@ def test_the_real_schema_translates_without_leftovers():
     import pathlib
     src = pathlib.Path("src/tbot/storage/schema.sql")
     out = to_postgres_schema(src.read_text())
-    assert out.count("BIGSERIAL") == 9
+    # Ten tables with an `INTEGER PRIMARY KEY AUTOINCREMENT` id, one more than
+    # before `shadow_prediction` (tbot.learning.shadow) added its own.
+    assert out.count("BIGSERIAL") == 10
     assert "PRAGMA" not in out and "AUTOINCREMENT" not in out
     assert not [ln for ln in out.splitlines()
                 if " REAL " in ln or ln.rstrip().endswith(" REAL")]

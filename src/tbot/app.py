@@ -84,6 +84,7 @@ from tbot.data.spot import (
 )
 from tbot.data.yahoo_chain import YahooChainClient
 from tbot.engine import CycleResult, Engine
+from tbot.learning import shadow as shadow_loop
 from tbot.learning.earned import earned_confidence
 from tbot.learning.loop import LearningLoop
 from tbot.learning.precedent import PrecedentBook
@@ -439,7 +440,7 @@ class Application:
         # Market-structure history. Without this there is nothing to ever ask
         # whether gamma or flow predicted anything, because there is no record.
         try:
-            self._record_history()
+            self._record_history(result)
         except Exception:
             log.exception("history write failed; cycle unaffected")
 
@@ -719,13 +720,20 @@ class Application:
         self.lab.run_cycle(view, now=now,
                            capability_level=self.engine.ladder.level)
 
-    def _record_history(self) -> None:
+    def _record_history(self, result: CycleResult | None = None) -> None:
         """Write the cycle to local disk, then copy what is new to Postgres.
 
         The mirror runs even on a cycle that fetched no chain. It used to be
         reached only through the snapshot write, so a session of cycles that
         produced refusals and no chain -- which is most of a quiet morning --
         mirrored nothing at all.
+
+        ``result`` is the tick this history belongs to, optional and defaulted
+        to ``None`` so the existing call sites (tests included) that write
+        history for its own sake, with no cycle to attach, keep working
+        unchanged. It is what the forward shadow loop needs and nothing here
+        that predates it: the ranked, priced candidates and the risk verdict on
+        each one live on ``result.priced_candidates``, not on the snapshot.
         """
         snap = self.engine.last_snapshot
         if snap is not None:
@@ -740,9 +748,67 @@ class Application:
             # to do with sqlite and must not be switched off by the absence of
             # a database it does not use.
             self._record_option_book(snap, asof)
+        # The forward shadow loop. Its own `conn is None` guard, because unlike
+        # the option book it is a SQLite table, not a Parquet file -- the
+        # local primary store, not the Postgres mirror -- so it needs the
+        # connection whether or not `snap` is present this cycle: a prediction
+        # already recorded on a prior cycle can still be due for resolution
+        # today even when this cycle fetched no chain at all.
+        self._record_shadow_loop(result, snap)
         if self.conn is None:
             return
         self._mirror_ledger()
+
+    def _record_shadow_loop(self, result: CycleResult | None,
+                            snap: ChainSnapshot | None) -> None:
+        """Record this cycle's ranked candidates and score whatever is due.
+
+        Never raises and never blocks a cycle: this runs from
+        ``_record_history``, itself called only after ``engine.tick`` has
+        returned, so it shares that method's exemption from
+        ``engine.ingest_deadline_s`` and ``engine.deadline_s`` -- both are
+        measured from a clock started inside ``tick`` and read only there.
+
+        Two independent halves, each guarded on its own so a failure in one
+        cannot silence the other: recording this cycle's candidates (needs
+        ``result`` and a chain snapshot to have been fetched) and resolving
+        whatever predictions from earlier cycles have reached their hold
+        (needs neither -- a quiet cycle with no chain can still be the one
+        that finally scores yesterday's last prediction).
+
+        ``getattr(self, "config", None)`` rather than ``self.config``: several
+        tests build an ``Application`` with ``__new__`` and set only the
+        attributes the method under test reads (see
+        ``test_postgres_mirror_covers_the_trade_record.py``'s ``_loop``), so a
+        bare ``self.config`` here would turn a test double with no ``config``
+        into a raised ``AttributeError`` where the option-book write beside it
+        stays silent -- a cycle never raises, and a test double is not exempt
+        from that.
+        """
+        config = getattr(self, "config", None) or {}
+        if self.conn is None or not bool(config.get("shadow_loop_enabled", True)):
+            return
+        if result is not None and snap is not None and result.priced_candidates:
+            try:
+                written = shadow_loop.record_forward_cycle(
+                    self.conn, result, config=config, spot=snap.spot,
+                    spot_source=snap.source)
+                if written:
+                    log.debug("shadow loop: %d candidate(s) recorded for %s",
+                             written, result.at)
+            except Exception:
+                log.exception("shadow loop: recording failed; cycle unaffected")
+        try:
+            root = config.get("parquet_dir") or ""
+            if root:
+                summary = shadow_loop.resolve_due(
+                    self.conn, root, now=dt.datetime.now(dt.UTC))
+                if summary.resolved:
+                    log.debug("shadow loop: resolved %d (%d win, %d loss, "
+                             "%d unknown)", summary.resolved, summary.wins,
+                             summary.losses, summary.unknown)
+        except Exception:
+            log.exception("shadow loop: resolution failed; cycle unaffected")
 
     def _record_option_book(self, snap: ChainSnapshot, asof: dt.date) -> None:
         """Write the cycle's banded per-contract book. Never raises.
