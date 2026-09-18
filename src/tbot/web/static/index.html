@@ -1901,7 +1901,31 @@ async function refresh(){
   chip($("c-mode"),st.dry_run?"dry run":"simulated fills",st.dry_run?"":"warn");
   renderProfileChip(st);
   chip($("c-updated"),new Date().toLocaleTimeString());
-  if(mk&&mk.available)chip($("c-spot"),"TSLA "+money(mk.spot));
+  // The LIVE price, not the chain's fifteen-minute-old one. `mk.spot` is the
+  // chain's underlying at an assumed 900s, so a header rendering it only moves
+  // when the chain refreshes and reads as a frozen ticker -- which is what was
+  // reported. The bot polls two independent real-time sources every cycle and
+  // they agree to pennies; when they answer, that is what belongs here.
+  // When they do not, the chain's number is shown with its age attached rather
+  // than silently, because stale data is always visibly stale.
+  if(mk&&mk.available){
+    if(mk.realtime_spot!=null){
+      const n=(mk.realtime_sources||[]).length;
+      chip($("c-spot"),"TSLA "+money(mk.realtime_spot)+(n>1?" · "+n+" sources":" · live"));
+      const el=$("c-spot");
+      if(el) el.title=(mk.realtime_sources||[]).join(", ")
+        +(mk.realtime_disagreement!=null
+          ? " — agree to "+money(mk.realtime_disagreement) : "")
+        +(mk.spot!=null ? "; the option chain is marked at "+money(mk.spot) : "");
+    }else{
+      // No live source answered. Show the chain's price WITH its age rather
+      // than passing it off as current.
+      const age=mk.data_age_s==null?"?":Math.round(mk.data_age_s/60)+"m";
+      chip($("c-spot"),"TSLA "+money(mk.spot)+" ("+age+" old)","warn");
+      const el=$("c-spot");
+      if(el) el.title=mk.realtime_why||"no live quote this cycle";
+    }
+  }
   const cc=chainChip(mk);
   chip($("c-chain"),cc.text,cc.cls); $("c-chain").title=cc.title;
 

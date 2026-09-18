@@ -2162,6 +2162,35 @@ def _streak_payload(state: DashboardState, pf) -> dict[str, Any]:
     return out
 
 
+def _realtime_spot(state: DashboardState) -> dict[str, Any]:
+    """The independently-polled spot, or an explicit absence.
+
+    Never falls back to the chain's own spot: a fresh price and a
+    fifteen-minute-old one reported under the same name is how a stale feed
+    stops being visible. When the rotation has nothing, `realtime_spot` is
+    None and the page says so rather than showing the chain's number twice.
+    """
+    rot = getattr(state, "spot_rotation", None)
+    if rot is None:
+        return {"realtime_spot": None, "realtime_why": "no spot rotation"}
+    now = dt.datetime.now(dt.UTC)
+    try:
+        price = rot.consensus(now)
+        fresh = list(rot.fresh(now))
+        disagree = rot.disagreement(now)
+    except Exception:                                # a panel never raises
+        return {"realtime_spot": None, "realtime_why": "rotation unreadable"}
+    if price is None or not fresh:
+        return {"realtime_spot": None,
+                "realtime_why": "no source answered inside its freshness window"}
+    return {
+        "realtime_spot": float(price),
+        "realtime_sources": sorted(getattr(r, "name", "?") for r in fresh),
+        "realtime_age_s": min((r.age_s(now) for r in fresh), default=None),
+        "realtime_disagreement": disagree,
+    }
+
+
 def create_app(state: DashboardState) -> FastAPI:
     app = FastAPI(title="Trading-Bot command centre", docs_url="/api/docs")
 
@@ -2919,6 +2948,22 @@ def create_app(state: DashboardState) -> FastAPI:
             "available": True,
             "source": snap.source,
             "spot": snap.spot,
+            # THE PRICE THE HEADER SHOULD SHOW, and it is not `spot`.
+            #
+            # `spot` is the CHAIN's underlying, carried at an assumed 900s and
+            # with `age_is_measured` False, so it only moves when the chain
+            # refreshes -- which reads on the page as a frozen ticker, and was
+            # reported as exactly that. Meanwhile the bot polls two independent
+            # real-time sources every cycle and they agree to pennies: measured
+            # this session, pyth $363.22 +/-$0.084 against stockanalysis
+            # $363.20, while the chain still said $365.54. A $2.34 divergence
+            # the system already measures and already prices conservatively
+            # against, shown to the operator as a live quote.
+            #
+            # "Stale data is always visibly stale" is rule 7, and a header that
+            # renders a fifteen-minute-old number with no age beside it is the
+            # dashboard that looks fine while the feed is behind.
+            **_realtime_spot(state),
             "snapshot_ts": snap.snapshot_ts.isoformat(),
             "data_age_s": snap.data_age_s,
             "age_is_measured": snap.age_is_measured,
