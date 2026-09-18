@@ -2162,6 +2162,24 @@ def _streak_payload(state: DashboardState, pf) -> dict[str, Any]:
     return out
 
 
+def _binding_factor_note(state: DashboardState) -> str:
+    """Which factor was short, phrased for the end of a sentence.
+
+    The blockers endpoint already computes this every cycle. Repeating the
+    computation here would be a second implementation of the same decision, so
+    this reads the same `state` it does and says nothing when it cannot.
+    """
+    try:
+        best = getattr(state.view, "best_confidence", None)
+        thresh = getattr(state.view, "signals_threshold", None)
+        if best is None or thresh is None:
+            return ""
+        return (f" -- the strongest read {best:.2f} against a "
+                f"{thresh:.2f} bar")
+    except Exception:
+        return ""
+
+
 def _realtime_spot(state: DashboardState) -> dict[str, Any]:
     """The independently-polled spot, or an explicit absence.
 
@@ -3229,12 +3247,30 @@ def create_app(state: DashboardState) -> FastAPI:
         threshold = (view.signals_threshold if view.signals_threshold is not None
                      else _threshold_in_force(state))
         if not sigs:
+            # SAY WHICH ONE. This used to offer three candidate causes -- "no
+            # chain, no reading, or nothing survived the funnel" -- and leave
+            # the reader to guess, which on a quiet session is the whole
+            # content of the panel. All three are decidable from state that is
+            # already in hand, so the guess-list was a choice not to look.
+            snap = getattr(state.view, "snapshot", None)
+            quotes = len(getattr(snap, "quotes", ()) or ()) if snap else 0
+            reading = getattr(state.view, "reading", None)
+            if snap is None or not quotes:
+                why = ("no option chain this cycle, so there was nothing to "
+                       "rank at all")
+            elif reading is None:
+                blocker = _binding_factor_note(state)
+                why = (f"the chain had {quotes:,} contracts, but no strategy "
+                       f"formed a view{blocker}")
+            else:
+                why = (f"a view was formed, but none of the {quotes:,} "
+                       f"contracts survived the affordability and liquidity "
+                       f"funnel -- see the cost cap and the spread limit")
             return {
                 "available": False, "threshold": threshold, "signals": [],
-                "actionable": 0,
-                "note": ("the proposer has not ranked anything this cycle -- no "
-                         "chain, no reading, or nothing survived the "
-                         "affordability and liquidity funnel"),
+                "actionable": 0, "contracts": quotes,
+                "had_reading": reading is not None,
+                "note": why,
             }
         rows = [
             {
