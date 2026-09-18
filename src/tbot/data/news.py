@@ -33,6 +33,7 @@ from urllib.parse import parse_qs, urlsplit
 
 __all__ = [
     "AGGREGATOR_SOURCES",
+    "FILING_SOURCES",
     "HALF_LIFE_S",
     "SOCIAL_SOURCES",
     "SOURCE_RELIABILITY",
@@ -157,6 +158,23 @@ SOURCE_RELIABILITY: dict[str, float] = {
 }
 
 TIER1 = frozenset({"sec_edgar", "nasdaq_halts", "fred", "nhtsa"})
+
+FILING_SOURCES = frozenset({"sec_edgar"})
+"""Sources whose items are the company's own filings rather than reporting.
+
+`classify` has taken an `is_filing` flag since it was written, `EventClass`
+has had `FILING_8K` since it was written, `HALF_LIFE_S` gives filings a
+90-minute half-life because "a filing is the primary source, so it reaches
+C = 1.0 from one origin", and `test_news.py` asserts all of it works.
+
+**Nothing ever passed the flag.** The single call site was
+`classify(item.title)`, so `FILING_8K` was unreachable in production and every
+8-K Tesla filed was scored as an ordinary headline: the 6-hour default
+half-life instead of 90 minutes, and no self-corroboration. Forty filings are
+in the store carrying a class they could never have been given.
+
+Tests prove a component works; they do not prove anyone calls it.
+"""
 SOCIAL_SOURCES = frozenset({"stocktwits", "reddit"})
 SOCIAL_CONFIDENCE_CAP = 0.30
 
@@ -495,6 +513,16 @@ class NewsItem:
         return bool(_RELEVANCE.search(self.title))
 
 
+def _class_for(item: NewsItem) -> EventClass:
+    """This item's event class, telling `classify` when it is a filing.
+
+    The flag existed, `FILING_8K` existed, the half-life table had an entry for
+    it and a test asserted the whole path -- and the only caller in the codebase
+    passed the title alone. See `FILING_SOURCES`.
+    """
+    return classify(item.title, is_filing=item.source in FILING_SOURCES)
+
+
 @dataclass(slots=True)
 class NewsCluster:
     cluster_id: str
@@ -579,10 +607,36 @@ def cluster_items(
                 best, best_score = c, score
         if best is not None:
             best.items.append(item)
+            # A cluster's class is revised as its members arrive, because a
+            # cluster is ONE EVENT and any member that names it names the whole
+            # thing. It used to be set once, from whichever item happened to
+            # seed the cluster, and never revisited -- so a generic opener
+            # ("Tesla Stock Has a Potential Catalyst Wall Street Can't Ignore")
+            # kept three NHTSA stories filed under UNCLASSIFIED.
+            #
+            # Measured on the live store, 2026-09-18: the classifier recognises
+            # 1,010 of 3,205 headlines, and 129 of 137 CLUSTERS were still
+            # UNCLASSIFIED. At ~23 items per cluster the seed is usually the
+            # generic one, so the class was decided by arrival order.
+            #
+            # That is not cosmetic. `score_cluster` reads
+            # `HALF_LIFE_S.get(cluster.event_class, DEFAULT_HALF_LIFE_S)`, so
+            # the class sets the decay of the recency term -- and recency
+            # MULTIPLIES into confidence. A misfiled cluster is scored on the
+            # wrong clock.
+            #
+            # First specific class wins, rather than last or most common:
+            # `ordered` is sorted by publication time, so this is deterministic
+            # and the earliest recognisable description of an event is the one
+            # that stands. An already-classified cluster is never overwritten.
+            if best.event_class is EventClass.UNCLASSIFIED:
+                joined = _class_for(item)
+                if joined is not EventClass.UNCLASSIFIED:
+                    best.event_class = joined
         else:
             clusters.append(NewsCluster(
                 cluster_id=f"{item.title_hash}-{int(item.published_ts.timestamp())}",
-                items=[item], event_class=classify(item.title),
+                items=[item], event_class=_class_for(item),
             ))
     return clusters
 
