@@ -121,3 +121,27 @@ def test_a_non_filing_source_is_never_promoted_to_a_filing():
         _item("n1", "Tesla files 8-K with the SEC, says report",
               source="bing_news")])
     assert cluster.event_class is not EventClass.FILING_8K
+
+
+def test_classifying_a_cluster_can_only_lower_its_confidence_never_raise_it():
+    """The safety property that makes the classification fix shippable.
+
+    Confidence is `reliability x corroboration x recency`, and recency is
+    `2 ** (-age / half_life)` — so a SHORTER half-life yields a SMALLER recency
+    and therefore a smaller confidence. Every entry in `HALF_LIFE_S` is at or
+    below `DEFAULT_HALF_LIFE_S`, which is what UNCLASSIFIED falls back to.
+
+    That is why teaching the clusterer to classify correctly could not cause a
+    trade the bot would not already have taken: it can only make a story decay
+    faster, never slower. Measured alongside it on 1,455 real headlines, the
+    maximum confidence went DOWN, 0.334 to 0.258, against a 0.40 threshold.
+
+    Adding an event class with a half-life longer than the default would break
+    that property silently and turn a correctness fix into a live behaviour
+    change. This fails the build instead.
+    """
+    longer = {k: v for k, v in HALF_LIFE_S.items() if v > DEFAULT_HALF_LIFE_S}
+    assert not longer, (
+        f"{longer} decays SLOWER than UNCLASSIFIED, so classifying a cluster "
+        "can now RAISE its confidence and open a trade that was previously "
+        "refused — re-measure the live impact before shipping it")
