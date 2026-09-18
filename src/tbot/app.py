@@ -1309,7 +1309,20 @@ def configure_logging(level: int = logging.INFO) -> None:
     logging.basicConfig(
         level=level,
         format="%(asctime)s ET %(levelname)-7s %(message)s",
-        datefmt="%H:%M:%S",
+        # The DATE, not just the time. launchd appends this file across every
+        # restart and never truncates it, so it is the only durable,
+        # append-only, multi-outage liveness record this system has -- 127
+        # "resuming after a previous run" markers are in the live copy already,
+        # one per process since the service was installed. Every one of them was
+        # unreadable as history because the stamp was time-of-day only: the head
+        # of the file said 13:57:58 and the tail said 17:59:32, with no way to
+        # tell which day either belonged to, or how many days lay between them.
+        #
+        # Nothing parses this format (checked across src/, tests/ and
+        # scripts/), it costs one line and no schema change, and it is the only
+        # part of "work out what we missed while the bot was down" that works
+        # on day one rather than after a migration.
+        datefmt="%Y-%m-%d %H:%M:%S",
         force=True,
     )
     logging.Formatter.converter = lambda *_: dt.datetime.now(ET).timetuple()

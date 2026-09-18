@@ -122,3 +122,32 @@ def test_a_reading_exactly_one_horizon_late_is_still_graded(tmp_path):
 
     outside = made + dt.timedelta(minutes=HORIZON * 2 + 1)
     assert due_readings(conn, outside) == [], "the boundary is not enforced"
+
+
+def test_the_log_stamp_carries_the_date_so_an_outage_can_be_measured(tmp_path):
+    """The log is the only durable multi-outage record on this host: launchd
+    appends it across every restart and never truncates it, and the live copy
+    already holds 127 "resuming after a previous run" markers.
+
+    Every one was useless as history because the stamp was time-of-day only --
+    the head of the file read 13:57:58, the tail 17:59:32, and nothing said
+    which day either belonged to. Without the date there is no way to answer
+    "it stopped at 2:49 PM and came back the next day at 2:40 PM", which is the
+    whole question.
+    """
+    import ast
+    import pathlib
+
+    src = pathlib.Path("src/tbot/app.py").read_text()
+    tree = ast.parse(src)
+    fmts = [
+        kw.value.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        for kw in node.keywords
+        if kw.arg == "datefmt" and isinstance(kw.value, ast.Constant)
+    ]
+    assert fmts, "no datefmt is configured at all"
+    assert all("%Y" in f and "%d" in f for f in fmts), (
+        f"a log stamp carries no date: {fmts} -- an outage spanning midnight "
+        "cannot be measured from it")
