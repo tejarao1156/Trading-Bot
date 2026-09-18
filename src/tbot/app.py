@@ -63,6 +63,7 @@ from tbot.compute.opening_drive import (
 from tbot.compute.opening_drive import STRATEGY as OPENING_DRIVE
 from tbot.compute.regime import read_regime
 from tbot.compute.repricer import reprice
+from tbot.compute.shock import read_shock
 from tbot.compute.signal_desk import propose_signal_desk
 from tbot.compute.timeto import market_date
 from tbot.config import load_config
@@ -856,6 +857,27 @@ class Application:
         now = dt.datetime.now(dt.UTC)
         spot = getattr(snap, "spot", None) if snap is not None else None
         source = getattr(snap, "source", None) if snap is not None else None
+
+        # A sudden mid-session move, which `opening_drive` cannot see at all: it
+        # only ever measures from the session OPEN, so a 3% spike at 14:00 on a
+        # flat day produces no signal. Appended here rather than in the proposer
+        # because the proposer is handed a `DashboardState`, which carries no
+        # engine and therefore no spot trail -- the first draft read
+        # `state.engine.spot_trail` there and would have been silently inert,
+        # which is the defect this repository has shipped five times in a day.
+        #
+        # It is a READING, graded like every other tag, and it does NOT trade:
+        # buying the direction of a fast move measured 42.5-47.2% against the
+        # ~53% an option needs, and fading it failed out of sample.
+        try:
+            if result is not None:
+                sk = read_shock(self.engine.spot_trail, result.at)
+                if sk is not None:
+                    result.signal_readings.append(
+                        (sk.tag, sk.direction, abs(sk.move), False))
+                    log.info("shock: %s", sk.describe())
+        except Exception:
+            log.exception("shock read failed; cycle unaffected")
 
         try:
             if result is not None and result.signal_readings and spot:
@@ -2290,6 +2312,7 @@ def _make_proposer(config: dict, state: DashboardState,
                 # Collected for grading, never for trading. See
                 # `Application._record_signal_readings`.
                 readings_out=result.signal_readings)
+
         except Exception as exc:
             log.exception("signal desk: propose_signal_desk raised; treated "
                           "as no proposals this cycle")
