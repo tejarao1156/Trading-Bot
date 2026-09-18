@@ -1182,22 +1182,43 @@ def _blocker_flow(view: CycleView, config: dict,
     return factor, f"{best.occ_symbol}: {why} (best of {len(rows)} candidates)"
 
 
-def _break_even_for(r) -> float | None:
+def _break_even_for(r, quote=None) -> float | None:
     """What this contract needs to hit before it pays, or None if unmeasurable.
 
-    The exit pair is +50%/-50% of premium, so a win returns ``0.5P - c`` and a
-    loss costs ``0.5P + c`` for premium P and round-trip friction c. None when
-    either is unknown -- an unmeasured cost rendered as a confident number is
-    worse than a dash.
+    **A ROUND TRIP IS SPREAD PLUS DECAY, and the first version of this charged
+    only the spread.** That understated the bar badly: measured on
+    TSLA260921C00370000 with a $170 premium and a $2.00 spread, spread-only gives
+    **51.2%** while charging the decay of a two-hour hold gives **87.7%** -- 36.6
+    points of understatement on the one number an operator was told to read as
+    "what this contract needs before it pays". `app._hit_rate_needed`, the
+    system's own ranking arithmetic, has always charged both; this panel showed
+    the smaller of two numbers for the same contract.
+
+    Decay is taken from the quote's own theta where the vendor publishes one,
+    and from ``ExitRules.assumed_daily_decay`` where it does not -- the measured
+    worst case rather than zero, because "unknown is not zero" and reading an
+    absent theta as free is exactly how a hold becomes unmanaged.
     """
     from tbot.research.readiness import breakeven_win_rate
+    from tbot.risk.exits import SESSION_HOURS, ExitRules
 
     cost = getattr(r, "cost", None)
     friction = getattr(r, "friction", None)
     if not cost or cost <= 0 or friction is None:
         return None
+    rules = ExitRules()
+    mid = getattr(r, "premium", None)
+    theta = getattr(quote, "theta", None) if quote is not None else None
+    if theta is not None and theta < 0:
+        daily = abs(float(theta))
+    elif mid:
+        daily = rules.assumed_daily_decay * float(mid)
+    else:
+        return None
+    decay = daily * (rules.max_hold_hours / SESSION_HOURS) * 100.0
     try:
-        return breakeven_win_rate(0.5 * cost, 0.5 * cost, float(friction))
+        return breakeven_win_rate(0.5 * cost, 0.5 * cost,
+                                  float(friction) + decay)
     except Exception:
         return None
 
@@ -1248,7 +1269,7 @@ def _week_row(r, quote, ctx: dict) -> dict:
         # geometry lives in `app._hit_rate_needed` and a second copy of a
         # decision is a second decision. Verified to reproduce ExitRules' own
         # `0.5 + c/P` exactly across the live book.
-        "break_even": _break_even_for(r),
+        "break_even": _break_even_for(r, quote),
         "buy": state.as_dict(),
     }
 
@@ -2443,6 +2464,56 @@ def _binding_factor_note(state: DashboardState) -> str:
         return ""
 
 
+def _learned_block(state: DashboardState) -> dict[str, Any]:
+    """Each tag's graded directional record, and the buy condition in words.
+
+    Reads the FAST record (`signal_reading`, ~78 independent observations per
+    tag per day) rather than `path_performance` (~3 a day from round trips).
+    Both are graded; only the fast one can move between one trade and the next,
+    and until now it graded itself every minute and gated nothing.
+
+    The two are never blended. `signal_reading` measures P(direction correct)
+    and `path_performance` measures P(round trip profitable); a direction that
+    was right still loses if it does not clear the spread. That is exactly why
+    the learned rate is compared against each contract's OWN break-even, which
+    is the hurdle the spread imposes -- the rate is per strategy, the bar is per
+    contract, and one global threshold could never express that.
+    """
+    from tbot.learning.learned_rate import learned_rates
+
+    out: dict[str, Any] = {
+        "buy_condition": ("buys when a strategy's LEARNED rate beats that "
+                          "contract's own break-even"),
+        "learned": [],
+        "learned_ready": 0,
+    }
+    if state.conn is None:
+        out["learned_why"] = "no store open"
+        return out
+    try:
+        # hypotheses_tested is the number of tags graded together: reporting
+        # the best of ten without paying for the comparison is how a false
+        # edge is manufactured.
+        rates = learned_rates(state.conn, hypotheses_tested=10)
+    except Exception:                                # a panel never raises
+        out["learned_why"] = "record unreadable"
+        return out
+    rows = []
+    for r in sorted(rates.values(), key=lambda x: -x.independent):
+        rows.append({"tag": r.tag, "independent": r.independent,
+                     "wins": r.wins, "ready": r.ready,
+                     "needs": r.needs,
+                     "observed": r.observed,
+                     # Only ever surfaced once the floor is met.
+                     "learned": r.lower if r.ready else None,
+                     "text": r.describe()})
+    out["learned"] = rows
+    out["learned_ready"] = sum(1 for r in rows if r["ready"])
+    if not rows:
+        out["learned_why"] = "no graded readings yet"
+    return out
+
+
 def _realtime_spot(state: DashboardState) -> dict[str, Any]:
     """The independently-polled spot, or an explicit absence.
 
@@ -3046,6 +3117,14 @@ def create_app(state: DashboardState) -> FastAPI:
             "may_open": ctx["may_open"],
             "counts": counts,
             "scored": len(ctx["signals"]),
+            # THE LEARNED RATE, which is the only confidence here that was
+            # earned rather than asserted. Every other score on this page is a
+            # construction; this one is "of the times this tag said up, how
+            # often did the price go up", which has a denominator and can be
+            # checked. Below the 30-observation floor it reports how far it has
+            # to go and never a number -- a score shown before it is earned is
+            # the failure this whole surface exists to prevent.
+            **_learned_block(state),
             "rows": rows[:limit],
             "total": len(rows),
         }

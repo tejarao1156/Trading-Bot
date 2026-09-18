@@ -1727,9 +1727,22 @@ function renderPotential(d){
   // rendered nowhere -- so the Conf column showed numbers with nothing to
   // compare them against.
   const bar=d.threshold==null?null:Math.round(d.threshold*100);
+  // The LEARNED state leads, because it is the only earned number here. When
+  // no tag has reached the floor the header says so rather than implying the
+  // acting threshold is a probability -- 0.40 is a conviction score and each
+  // contract's break-even is a probability, and they were being shown side by
+  // side as though a reader should compare them.
+  const lrn=(d.learned||[]), ready=Number(d.learned_ready)||0;
+  const closest=lrn.length?lrn.reduce((a,b)=>(a.independent>=b.independent?a:b)):null;
+  const learnBit = ready>0
+    ? `${ready} strategy${ready===1?"":"s"} has a learned rate`
+    : (closest
+        ? `learning — best ${esc(String(closest.tag))} ${Number(closest.independent)||0}/30`
+        : "no graded readings yet");
   $("t-pot").textContent =
-    (bar==null?"":`buys at ${bar}%+ · `)
-    +`${buying} buying · ${close} close · ${waiting} waiting`;
+    learnBit + " · "
+    + (bar==null?"":`conviction bar ${bar}% · `)
+    + `${buying} buying · ${close} close · ${waiting} waiting`;
   // The count of what was NOT considered, stated. A short list must never read
   // as "there is nothing out there" when most of the chain was never ranked.
   $("potnote").textContent =
@@ -1738,7 +1751,10 @@ function renderPotential(d){
     +`${c.UNSCORED||0} never ranked — not scored is not the same as no. `
     +`Cost cap $${Math.round(d.cap||0).toLocaleString()} per contract.`
     +(bar==null?"":` A contract is bought when a strategy reads ${bar}% or `
-      +`more on it; below that it is watched, not bought.`);
+      +`more on it; below that it is watched, not bought.`)
+    +(d.buy_condition?` <b>${esc(String(d.buy_condition))}</b>`:"")
+    +(lrn.length?` Learned so far: `+lrn.map(r=>
+        `${esc(String(r.tag))} ${esc(String(r.text||""))}`).join(" · "):"");
   if(!rows.length){
     tb.innerHTML='<tr><td colspan="5" class="empty">nothing is under '
       +'consideration this cycle</td></tr>';
@@ -1760,9 +1776,26 @@ function renderPotential(d){
             ? `<span class="up" style="font-size:9.5px"> +${Math.round(gap)}</span>`
             : `<span class="muted" style="font-size:9.5px"> ${Math.round(gap)}</span>`))
         : (r.break_even!=null
-            ? `<span class="muted" title="no strategy view this cycle; this is `
-              +`the hit rate this contract needs before it pays">needs `
-              +`${Math.round(Number(r.break_even)*100)}%</span>`
+            ? (()=>{
+                const be=Number(r.break_even)*100;
+                // An EARNED rate beside the bar it has to beat. Until a tag
+                // reaches the floor there is no rate, and the cell says how far
+                // away it is rather than showing an unearned number.
+                const best=lrn.filter(x=>x.ready)
+                              .reduce((a,b)=>(a&&Number(a.learned)>=Number(b.learned)?a:b),null);
+                if(best){
+                  const lv=Number(best.learned)*100;
+                  const cls=lv>be?"up":"neg";
+                  return `<span class="${cls}" title="${esc(String(best.tag))} `
+                    +`learned rate against this contract's break-even">`
+                    +`${Math.round(lv)}%</span>`
+                    +`<span class="muted" style="font-size:9.5px"> / needs `
+                    +`${Math.round(be)}%</span>`;
+                }
+                return `<span class="muted" title="no strategy has earned a rate `
+                  +`yet; this is the hit rate this contract needs before it pays">`
+                  +`needs ${Math.round(be)}%</span>`;
+              })()
             : '<span class="muted">—</span>');
       // CALL/PUT from `right`, never from `action`: a "sell" signal buys a put,
       // it does not short, and the proposer builds Side.BUY unconditionally.

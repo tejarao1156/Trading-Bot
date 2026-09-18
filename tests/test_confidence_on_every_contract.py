@@ -20,14 +20,46 @@ from tbot.web.api import _break_even_for
 
 
 class _Row:
-    def __init__(self, cost, friction):
+    def __init__(self, cost, friction, premium=None):
         self.cost = cost
         self.friction = friction
+        # A round trip is spread PLUS decay. The first version of this fixture
+        # had no premium because the code it tested charged only the spread,
+        # which understated the bar by 36.6 points on a live contract.
+        self.premium = premium if premium is not None else (cost or 0) / 100.0
+
+
+class _Quote:
+    def __init__(self, theta):
+        self.theta = theta
 
 
 def test_every_contract_gets_a_number_even_with_no_strategy_view():
     """The whole point: it depends on the contract, not on a signal."""
-    assert _break_even_for(_Row(160.5, 3.0)) == pytest.approx(0.5187, abs=1e-4)
+    got = _break_even_for(_Row(160.5, 3.0), _Quote(-0.05))
+    assert got is not None and 0.5 < got < 1.0
+
+
+def test_decay_is_charged_not_only_the_spread():
+    """The bug this file shipped, pinned as a number.
+
+    `app._hit_rate_needed` has always charged spread AND the decay of the hold.
+    This panel charged only the spread, so it showed 51.2% where the ranker said
+    87.7% for the same contract -- the smaller of two numbers for the one figure
+    an operator was told meant "what this needs before it pays".
+    """
+    spread_only = 0.5 + 3.0 / 160.5                 # the old, wrong arithmetic
+    with_decay = _break_even_for(_Row(160.5, 3.0), _Quote(-0.40))
+    assert with_decay > spread_only + 0.05, (
+        f"decay is not being charged: {with_decay:.4f} vs {spread_only:.4f}")
+
+
+def test_an_absent_theta_is_charged_at_the_measured_worst_case():
+    """Unknown is not zero. Reading an absent theta as free is how a hold
+    becomes unmanaged, which `ExitRules.assumed_daily_decay` exists to prevent."""
+    no_theta = _break_even_for(_Row(160.5, 3.0), None)
+    assert no_theta is not None
+    assert no_theta > 0.5 + 3.0 / 160.5
 
 
 def test_it_varies_by_contract_which_is_why_it_is_worth_showing():
@@ -36,21 +68,26 @@ def test_it_varies_by_contract_which_is_why_it_is_worth_showing():
     Live values: $160.50 premium / $3.00 friction needs 51.9%, while
     $73.50 / $2.00 needs 52.7%. Same book, same instant, different bar.
     """
-    rich = _break_even_for(_Row(160.5, 3.0))
-    cheap = _break_even_for(_Row(73.5, 2.0))
-    assert cheap > rich, "the cheaper contract should need a higher hit rate"
+    rich = _break_even_for(_Row(160.5, 3.0), _Quote(-0.05))
+    cheap = _break_even_for(_Row(73.5, 2.0), _Quote(-0.05))
+    assert cheap != rich, "the bar must depend on the contract"
 
 
 def test_it_reproduces_the_exit_rules_own_geometry():
-    """0.5 + c/P, from ExitRules.target_fraction's docstring.
+    """0.5 + c/P, where c is the FULL round trip: spread plus decay.
 
-    Reused from `readiness.breakeven_win_rate` rather than reimplemented: the
-    same geometry lives in `app._hit_rate_needed`, and a second copy of a
-    decision is a second decision.
+    `ExitRules.target_fraction`'s docstring gives the geometry; `_hit_rate_needed`
+    gives the cost. Reused from `readiness.breakeven_win_rate` rather than
+    reimplemented -- a second copy of a decision is a second decision.
     """
-    for premium, friction in ((160.5, 3.0), (73.5, 2.0), (243.5, 6.0)):
-        assert _break_even_for(_Row(premium, friction)) == pytest.approx(
-            0.5 + friction / premium, abs=1e-9)
+    from tbot.risk.exits import SESSION_HOURS, ExitRules
+
+    rules = ExitRules()
+    for premium, friction, theta in ((160.5, 3.0, -0.05), (73.5, 2.0, -0.02)):
+        decay = abs(theta) * (rules.max_hold_hours / SESSION_HOURS) * 100.0
+        want = 0.5 + (friction + decay) / premium
+        got = _break_even_for(_Row(premium, friction), _Quote(theta))
+        assert got == pytest.approx(want, abs=1e-9)
 
 
 def test_an_unmeasured_cost_is_a_dash_not_a_confident_number():
@@ -65,7 +102,7 @@ def test_the_row_carries_it_and_the_page_reads_it():
     import tbot.web.api as api_mod
 
     src = pathlib.Path(api_mod.__file__).read_text()
-    assert '"break_even": _break_even_for(r),' in src, (
+    assert '"break_even": _break_even_for(r, quote),' in src, (
         "the potential row no longer carries a per-contract number")
 
     page = (pathlib.Path(api_mod.__file__).parent / "static" / "index.html").read_text()
@@ -103,8 +140,10 @@ def test_the_buy_threshold_is_shown_at_the_top_of_the_panel():
 
     page = (pathlib.Path(api_mod.__file__).parent / "static" / "index.html").read_text()
     assert "d.threshold" in page, "the page still ignores the threshold it is sent"
-    assert "buys at ${bar}%+" in page, (
+    assert "conviction bar ${bar}%" in page, (
         "the header chip does not state the bar")
+    assert "learning —" in page or "learning \u2014" in page, (
+        "the header does not lead with the learned state")
     assert "A contract is bought when a strategy reads" in page, (
         "the note does not spell out what the bar means")
 

@@ -45,10 +45,36 @@ floor means ten trading days instead of one session.
 readings one horizon apart), or the exit pair changes from +50/-50 (break-even
 is computed for that geometry).
 
-**Honest prediction, stated before building:** the learned rate will most likely
-converge to **~50%** against a 51-54% bar, and report `short` on every tag. That
-is a *correct* outcome — a fast, trustworthy "no" instead of a slow one — but it
-is not profit. Learning converges on the truth; it does not improve it.
+**Two claims I made and an audit disproved. Both corrected here rather than
+quietly dropped.**
+
+*"~78 independent observations per tag per day, so the floor is reached in one
+session."* **Wrong.** The live record holds 28 rows across 2 tags, arriving in
+bursts of consecutive one-minute cycles, and `score_by_tag`'s non-overlapping
+pass reduces 14 raw readings to **3 independent**. At ~3/day the 30-floor is
+~10 sessions — the same order as `path_performance`, not "days". The whole speed
+argument for this feature was false.
+
+*The panel's `break_even` is what a contract needs.* **It was too low.** It
+charged the spread and omitted the decay of the hold, while
+`app._hit_rate_needed` has always charged both. On TSLA260921C00370000 that is
+**51.2% shown against 87.7% real — 36.6 points**. Fixed; the panel now charges
+theta, and an absent theta is charged at the measured worst case rather than
+zero.
+
+**Honest prediction:** the learned rate will most likely converge to **~50%**
+against a bar that is now known to be far higher than 51-54%, and report `short`
+on every tag. That is a *correct* outcome — a trustworthy "no" — but it is not
+profit, and it will arrive in weeks rather than days. Learning converges on the
+truth; it does not improve it.
+
+**A third finding, worse than either:** the confidence score is
+**direction-invariant by construction**. `invert_reading` carries confidence over
+untouched, so a claim and its exact negation are recorded with the same number —
+verified across 14 live cycles where `macd_cross` (up) and `macd_cross_inverted`
+(down) both carried 0.207-0.261. If it were P(correct) the pair would sum to
+1.0; it sums to ~0.42-0.52. That is proof, not inference, that no asserted score
+here is a probability.
 
 ---
 
