@@ -109,6 +109,19 @@
   .hist .n{color:var(--dim)}
   .conf{font-variant-numeric:tabular-nums;font-weight:600}
   .conf.act{color:var(--accent)}.conf.lean{color:var(--warn)}.conf.none,.conf.watch{color:var(--dim)}
+  /* News -> trade. One row per live story, and the whole chain from a headline
+     to a decision on it: the rating, what is capping the rating, whether the
+     chart agrees with that story's own direction, and the product against the
+     bar. The terms are drawn left to right in the order the engine forms them. */
+  .n2t{border-left:2px solid var(--line);padding:5px 0 7px 9px;margin-bottom:9px}
+  .n2t.clears{border-left-color:var(--good)}
+  .n2t h3{margin:0 0 3px;font-size:11.5px;font-weight:400;line-height:1.3}
+  .n2t .meta{color:var(--dim);font-size:10px;display:flex;gap:8px;flex-wrap:wrap}
+  .n2t .step{display:flex;gap:6px;flex-wrap:wrap;align-items:baseline;font-size:10.5px;
+             margin-top:4px;font-variant-numeric:tabular-nums}
+  .n2t .fix{color:var(--warn);font-size:10px;margin-top:3px}
+  .n2t .miss{color:var(--dim);font-size:10px;margin-top:2px}
+  .n2t .gapbar{margin-top:4px;max-width:340px}
   .gexrow{display:grid;grid-template-columns:52px 1fr 70px;gap:7px;align-items:center;margin-bottom:2px}
   .gexbar{height:11px;background:#0c0e12;position:relative}
   .gexbar>i{position:absolute;top:0;bottom:0;background:var(--accent)}
@@ -250,6 +263,23 @@
         <div id="social" class="scroll" style="margin-top:8px;max-height:120px"></div>
       </div>
     </div>
+  </section>
+
+  <!-- The operator's question, in the operator's own order: news arrives, it is
+       rated, the chart either confirms that story's direction or does not, and
+       out of it comes a buy or a named reason there was not one.
+       Every part of this was already being served and no panel drew the chain,
+       so the one number that kept being asked about -- why a story rated 0.097
+       reaches the bar as 0.061 -- was visible on no page at all. The missing
+       third of it is the data factor, and it is now written out term by term.
+       Read-only, like the rest of this page. It names what is missing; it
+       cannot supply it, and the risk engine remains the only route to an
+       order. -->
+  <section class="s12">
+    <h2 class="big">Will this news make it buy? <span class="tag" id="t-n2t"></span></h2>
+    <div class="muted" style="font-size:10.5px;margin-bottom:8px" id="n2thead"></div>
+    <div id="n2t"></div>
+    <div class="muted" style="font-size:10px;margin-top:8px" id="n2tnote"></div>
   </section>
 
   <section class="s12">
@@ -629,6 +659,139 @@ function renderBlockers(bl){
         ? ` The ${unmeasured.map(esc).join(" and ")} factor could not be measured `
           +`this cycle, so it is not the named constraint.` : "")
     + `</div>`;
+}
+
+// ---- Will this news make it buy?
+//
+// The question the operator actually asks, per story, and nothing answered it:
+// "is this one going to make us buy, and if not, what is missing?" Both halves
+// were already on the wire -- /api/news carried each story's confidence and the
+// three components behind it, /api/blockers carried the factors that multiply
+// it and the bar in force -- and no panel put them together. So the fact that
+// the data factor takes 37% out of every score on its way to the bar, turning
+// a 0.097 story into 0.061, could be derived from two panels and was stated on
+// neither.
+//
+// Nothing is decided here and nothing is re-scored. Every number arrives
+// already measured, from the endpoint that published it; this draws the chain.
+// A second implementation of a decision is a second decision, and the server
+// side is pinned to /api/blockers by test so this cannot drift into being one.
+function n2tWord(v){
+  return v==="with" ? "the chart agrees with this story"
+    : v==="against" ? "the chart is against this story"
+    : v==="unread" ? "the chart has not been read yet"
+    : v==="no direction" ? "no direction to check the chart against"
+    : "the chart is neutral on this";
+}
+
+function n2tCard(s,x){
+  const conf=factorPct(s.news_confidence), comb=factorPct(s.combined);
+  const bar=factorPct(x.threshold), cap=s.capping, ch=s.chart||{};
+  const flow=x.flow||{}, data=x.data||{};
+  const fpct=factorPct(flow.used), dpct=factorPct(data.value);
+  const chpct=factorPct(ch.factor);
+  const dirCls=s.direction==="up"?"up":s.direction==="down"?"down":"neutral";
+  const chCls=ch.verdict==="with"?"up":ch.verdict==="against"?"down":"neutral";
+
+  // The product, term by term, in the order the engine forms it. An unmeasured
+  // term is labelled, never printed as a measurement: `/api/blockers` decides
+  // what an unmeasurable flow factor is carried at and says so, and this reads
+  // that rather than inventing a second answer.
+  const chain = comb==null
+    ? `<span class="muted">${esc(s.verdict)}</span>`
+    : `<span>news <b>${conf==null?"—":conf+"%"}</b></span><span class="muted">×</span>`
+      + `<span>flow <b>${fpct==null?"—":fpct+"%"}</b>`
+      + (flow.measured?"":' <span class="muted">(assumed, not measured)</span>')
+      + `</span><span class="muted">×</span>`
+      + `<span class="${chCls}">chart <b>${chpct==null?"—":chpct+"%"}</b>`
+      + (ch.measured?"":' <span class="muted">(no chart read)</span>')
+      + `</span><span class="muted">×</span>`
+      + `<span style="color:var(--warn)">data <b>${dpct==null?"—":dpct+"%"}</b></span>`
+      + `<span class="muted">=</span><span><b>${comb}%</b> against the `
+      + `${bar==null?"bar":bar+"% bar"}</span>`;
+
+  // How far short, drawn against the bar rather than against 100%: the gap is
+  // the thing being asked about, so it is the thing the bar measures.
+  const gapbar = (comb==null||bar==null||bar<=0) ? "" :
+    `<div class="bar gapbar"><i style="width:${Math.min(100,Math.round(comb/bar*100))}%`
+    + `${comb>=bar?";background:var(--good)":""}"></i></div>`;
+
+  // The single most useful sentence on this panel. A score with no stated
+  // reason is a number to stare at; the reason is a thing to go and fix.
+  const capline = cap
+    ? `<div class="fix">capped by ${esc(cap.label)} at `
+      + `${Number(cap.value).toFixed(2)} — ${esc(cap.fix||"no fix is stated for this term")}</div>`
+    : `<div class="miss">the components behind this rating were not published, `
+      + `so what is capping it cannot be said</div>`;
+
+  const miss=(s.missing||[]).map(m=>`<div class="miss">— ${esc(m)}</div>`).join("");
+
+  return `<div class="n2t${s.clears?" clears":""}">
+    <h3>${esc(s.headline)}</h3>
+    <div class="meta"><span class="conf ${esc(s.band)}">${conf==null?"—":conf+"%"}</span>
+      <span>${esc(s.band)}</span> <span class="${dirCls}">${esc(s.direction)}</span>
+      <span>${esc(s.event_class)}</span> <span>${Number(s.source_count)} src</span>
+      <span>${ago(s.age_s)}</span> <span>${esc(s.timing)}</span></div>
+    ${capline}
+    <div class="miss">${esc(n2tWord(ch.verdict))} — ${esc(ch.why)}</div>
+    <div class="step">${chain}</div>
+    ${gapbar}
+    ${miss}
+  </div>`;
+}
+
+function renderNewsToTrade(x){
+  const el=$("n2t"); if(!el) return;
+  const tag=$("t-n2t"), head=$("n2thead"), note=$("n2tnote");
+  if(!x){
+    el.innerHTML='<div class="empty">/api/news_to_trade did not answer — '
+      +'nothing on this panel is current</div>';
+    if(tag) tag.textContent="no reading";
+    if(head) head.textContent="";
+    if(note) note.textContent="";
+    return;
+  }
+  const bar=factorPct(x.threshold), stories=x.stories||[];
+  const data=x.data||{}, dpct=factorPct(data.value), hair=factorPct(data.haircut);
+  if(tag) tag.textContent = !stories.length ? "no story to rate"
+    : x.clearing ? `${Number(x.clearing)} of ${stories.length} clears `
+        + `${bar==null?"the bar":bar+"%"}`
+    : `none of ${stories.length} clears ${bar==null?"the bar":bar+"%"}`;
+
+  // Absence is a state, not an empty box, and it has more than one cause: no
+  // feed read at all, an archive with nothing recent in it, and a page of
+  // message-board chatter are three different situations that a blank panel
+  // renders identically. The server says which one this is.
+  el.innerHTML = stories.length
+    ? stories.map(s=>n2tCard(s,x)).join("")
+    : `<div class="empty">${esc(x.note||"no story above the floor this cycle")}</div>`;
+
+  if(head){
+    head.innerHTML = `The weakest factor this cycle is `
+      + `<b>${esc(String(x.binding_factor||"unmeasured"))}</b>`
+      + (x.binding_fix?` — <span style="color:var(--warn)">${esc(x.binding_fix)}</span>`:"")
+      + (dpct!=null&&hair!=null
+          ? `. Data quality is ${dpct}%, so <b>${hair}%</b> comes off every rating `
+            + `below before it is compared with the bar.`
+          : `. No chain was read this cycle, so none of the ratings below can be `
+            + `turned into a score.`);
+  }
+  if(note){
+    const bits=["Read-only. This panel names what is missing; it cannot supply "
+      +"it, and the risk engine is the only route to an order."];
+    bits.push(`Recomputed once per ${Math.round(Number(x.cycle_seconds)||60)}-second `
+      +`cycle. This page re-reads the same published reading every 5 seconds, so `
+      +`it is not a live tape: a number that has not moved has not changed.`);
+    bits.push(x.cycle_age_s!=null ? `Last cycle ${ago(x.cycle_age_s)} ago.`
+      : "No cycle has finished yet.");
+    if(x.one_cycle===false)
+      bits.push("The news and the factors in this reading came from two "
+        +"different cycles; that is shown rather than smoothed over.");
+    if(x.total_clusters!=null)
+      bits.push(`${Number(x.considered)} of ${Number(x.total_clusters)} clusters `
+        +`were inside the window this cycle.`);
+    note.textContent=bits.join(" ");
+  }
 }
 
 // A half day is not a full one, and the page could not tell them apart.
@@ -1895,12 +2058,15 @@ async function refresh(){
   // /api/signals, /api/precedent and /api/refusals were served on every request
   // and read by nothing; tests/test_dashboard_render.py now enumerates the
   // routes so a new one cannot quietly join them.
-  const [sg,pr,rf,rt,od,fr,dd,pv,fc]=await Promise.all([get("/api/signals"),
+  const [sg,pr,rf,rt,od,fr,dd,pv,fc,n2t]=await Promise.all([get("/api/signals"),
     get("/api/precedent"),get("/api/refusals"),get("/api/router"),
     get("/api/opening_drive"),get("/api/freshness"),get("/api/drawdown"),
-    get("/api/protection"),get("/api/forecast")]);
+    get("/api/protection"),get("/api/forecast"),get("/api/news_to_trade")]);
 
   renderForecast(fc);
+  // The news -> trade box. Fetched here rather than in a panel of its own
+  // so it lands in the same refresh as everything else on the page.
+  renderNewsToTrade(n2t);
 
   renderProtection(pv);
   renderDrawdown(dd);

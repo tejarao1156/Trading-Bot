@@ -76,7 +76,7 @@ from tbot.data.chain import ChainSnapshot
 from tbot.data.chain_router import ChainRouter, SourceNotDue
 from tbot.data.fetch import Fetcher
 from tbot.data.nasdaq_chain import NasdaqChainClient
-from tbot.data.news import NewsCluster
+from tbot.data.news import NewsCluster, NewsItem
 from tbot.data.quote import StockAnalysisQuoteClient
 from tbot.data.rates import refresh_rates
 from tbot.data.sources import (
@@ -130,7 +130,7 @@ from tbot.risk.losing_streak import (
 from tbot.risk.order import Leg, OrderIntent, Side
 from tbot.risk.portfolio import affordable_cap
 from tbot.risk.rules import passes_liquidity
-from tbot.storage import signal_reading
+from tbot.storage import news_store, signal_reading
 from tbot.storage.config_sync import apply_overlay
 from tbot.storage.config_table import ConfigTable
 from tbot.storage.db import connect, migrate, utcnow_iso
@@ -151,6 +151,44 @@ from tbot.web.api import DashboardState, VenueStatus
 __all__ = ["Application", "build", "main"]
 
 log = logging.getLogger("tbot")
+
+
+class _CapturingNewsPoller(NewsPoller):
+    """The news stage, plus a handle on the batch it last returned.
+
+    The raw items exist for the length of one ``Engine.tick`` and then go: the
+    engine keeps ``last_clusters`` and a *count* of items, and ``cluster_items``
+    has already dropped everything with no timestamp and everything not about
+    this symbol. So the only place the whole batch is reachable after the tick
+    is the poller itself, and the recorder (``Application._record_news``) needs
+    it there because "what the bot saw" is the record -- an item whose feed
+    published no date is exactly the kind a study of arrival times must be able
+    to see was discarded.
+
+    A subclass rather than a wrapper so ``stage_deadline_s``, ``max_workers``
+    and ``fetcher`` stay readable on the object the engine holds; a closure
+    hides what it was built with, which is the reason ``NewsPoller`` became an
+    object in the first place.
+
+    The capture is one attribute assignment inside the ingest stage. The
+    writing is not: that happens in ``_record_history``, after ``tick`` has
+    returned and outside every ingest budget.
+    """
+
+    last_items: tuple[()] | list = ()
+    """The batch the last successful poll returned; ``()`` before the first.
+
+    An immutable class-level default, so an instance that has never polled
+    cannot be handed a list that some other instance would later append to.
+    Identity matters to the recorder: a cycle that skipped the news poll leaves
+    this object unchanged, and re-writing the previous cycle's batch would cost
+    the write without recording anything new.
+    """
+
+    def __call__(self, now: dt.datetime) -> list[NewsItem]:
+        items = self.poll(now=now)[0]
+        self.last_items = items
+        return items
 
 _WEBULL_ARMED_AT_START: bool = webull_armed(os.environ)
 """Was the live venue asked for by the *host*, before anything read a file?
@@ -270,6 +308,15 @@ class Application:
     for that half second every observer was told the wrong thing.
     """
     _closers: list = field(default_factory=list)
+    _last_news_batch: object | None = None
+    """The item batch ``_record_news`` last wrote, held for identity only.
+
+    A cycle whose chain took the whole ingest budget does not poll news at all,
+    and the poller then still holds the previous cycle's list -- the same
+    object. Writing it again is harmless (every key is deterministic) but it is
+    a few hundred upserts that record nothing, so the repeat is refused on
+    identity, exactly as ``_last_lab_snapshot`` refuses a repeated chain.
+    """
     _last_lab_snapshot: object | None = None
     """The chain the lab has already traded.
 
@@ -782,6 +829,7 @@ class Application:
         # today even when this cycle fetched no chain at all.
         self._record_shadow_loop(result, snap)
         self._record_signal_readings(result, snap)
+        self._record_news(result)
         if self.conn is None:
             return
         self._mirror_ledger()
@@ -835,6 +883,70 @@ class Application:
                 log.debug("signal grading: resolved %d reading(s)", graded)
         except Exception:
             log.exception("signal grading: resolution failed; cycle unaffected")
+
+    def _record_news(self, result: CycleResult | None) -> None:
+        """Write down the news this cycle read, before the tick throws it away.
+
+        The defect: ``news_item``, ``news_cluster`` and ``news_cluster_member``
+        have been in the schema since the first version, with a deterministic
+        natural key and 0 rows, and no writer existed anywhere in ``src/``. The
+        loop reads ~486 items and builds ~299 clusters every 60 seconds and
+        discards all of it, so the operator's question -- does a headline
+        arriving lead the price? -- could not be asked of this system at all.
+        A rolling feed does not remember last Tuesday, so the evidence was
+        being destroyed rather than merely not collected.
+
+        Never on the critical path: ``_record_history`` runs after
+        ``engine.tick`` has returned, so neither ``engine.ingest_deadline_s``
+        nor ``engine.deadline_s`` covers it -- both are measured from a clock
+        started inside ``tick``. Never raises. Writes nothing any decision
+        reads.
+
+        ``result.at`` and ``result.level.confidence_ceiling`` are passed rather
+        than a fresh clock and a default, so the confidence recorded for a
+        cluster is the number ``tick`` itself computed on this cycle. Scoring
+        it again a second later would file a second, quietly different opinion
+        under the same cluster id.
+
+        ``getattr(self, "config", None)`` for the same reason as its siblings:
+        tests build an ``Application`` with ``__new__`` and set only what the
+        method under test reads, and a cycle never raises -- a test double is
+        not exempt from that.
+        """
+        config = getattr(self, "config", None) or {}
+        if self.conn is None or not bool(
+                config.get("news_persistence_enabled", True)):
+            return
+        poller = getattr(self.engine, "fetch_news", None)
+        batch = getattr(poller, "last_items", None) or ()
+        clusters = list(getattr(self.engine, "last_clusters", None) or ())
+        if batch is self._last_news_batch and not clusters:
+            # The news poll was skipped this cycle (the chain took the ingest
+            # budget) and the poller still holds the previous batch. Nothing
+            # new to record.
+            return
+        if not batch and not clusters:
+            return
+        now = result.at if result is not None else dt.datetime.now(dt.UTC)
+        ceiling = 1.0
+        if result is not None and result.level is not None:
+            ceiling = float(getattr(result.level, "confidence_ceiling", 1.0))
+        try:
+            summary = news_store.record_cycle(
+                self.conn, list(batch), clusters, now=now, ceiling=ceiling)
+            self._last_news_batch = batch
+            if summary.ok:
+                log.debug("news persistence: %d item(s), %d cluster(s), "
+                          "%d membership(s) in %.1fms",
+                          summary.items, summary.clusters, summary.members,
+                          summary.elapsed_ms)
+            if summary.failed_rows or summary.skipped_clusters:
+                log.info("news persistence: %d row(s) unwritable, %d cluster(s)"
+                         " had no arrival time", summary.failed_rows,
+                         summary.skipped_clusters)
+        except Exception:
+            log.exception("news persistence: recording failed; cycle "
+                          "unaffected")
 
     def _record_shadow_loop(self, result: CycleResult | None,
                             snap: ChainSnapshot | None) -> None:
@@ -2640,7 +2752,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
     #
     # Both numbers are the operator's to change and both are read here, so the
     # cap the loop actually runs on is the cap the configuration states.
-    news_poller = NewsPoller(
+    news_poller = _CapturingNewsPoller(
         fetcher,
         max_workers=int(config["news_max_concurrency"]),
         stage_deadline_s=float(config["news_stage_deadline_s"]),

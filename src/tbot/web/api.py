@@ -1310,6 +1310,223 @@ def _threshold_in_force(state: DashboardState) -> float:
     return ACT_THRESHOLD
 
 
+# ------------------------------------------------ news -> trade, per story
+_CAPPING_TERM: dict[str, tuple[str, str]] = {
+    "R": ("source reliability",
+          "no tier-one outlet is carrying this story yet"),
+    "C": ("corroboration",
+          "needs a second independent outlet on one story"),
+    "D": ("recency",
+          "the story is decaying; nothing new has landed on it"),
+}
+"""The three terms ``score_cluster`` multiplies, and what would fix each.
+
+The corroboration sentence is ``/api/blockers``' own wording, character for
+character. The two panels are naming one constraint on one number, and an
+operator reading both must not be told two different things about it.
+"""
+
+
+def _capping_term(
+        components: Mapping[str, float] | None) -> dict[str, Any] | None:
+    """Which term of the published ``R x C x D`` product is holding a story down.
+
+    ``score_cluster`` multiplies source reliability, corroboration and recency,
+    so one weak term caps a story's score exactly as one weak factor caps the
+    product ``/api/blockers`` names. This *names the smallest published term*.
+    It computes no score of its own: the numbers arrive already scored.
+
+    ``None`` when the components were not published, which reads as "this
+    cannot be said" and never as "nothing is capping it".
+    """
+    known = {k: v for k, v in (components or {}).items() if v is not None}
+    if not known:
+        return None
+    term = min(known, key=lambda k: known[k])
+    label, fix = _CAPPING_TERM.get(term, (term, ""))
+    return {"term": term, "label": label,
+            "value": round(float(known[term]), 3), "fix": fix}
+
+
+def _news_to_trade(
+    news_payload: Mapping[str, Any],
+    blockers_payload: Mapping[str, Any],
+    *,
+    chart: Mapping[str, Mapping[str, Any]],
+    chart_measured: bool,
+    data_measured: bool,
+    limit: int = 6,
+) -> dict[str, Any]:
+    """Per story: is this one going to make it buy, and if not, what is missing?
+
+    Both halves of the answer were already being served and nothing put them
+    together. ``/api/news`` publishes each cluster's confidence and the three
+    components behind it; ``/api/blockers`` publishes the cycle's flow, chart
+    and data factors and the bar in force. So the operator could read that the
+    best story scores 0.097 and that the bot is at 0.061, and find nowhere at
+    all the fact that the data factor is what takes the 37% out.
+
+    Nothing here re-scores. Every confidence, direction, band and blocker is
+    carried through verbatim from the reading ``/api/news`` published, every
+    factor verbatim from ``/api/blockers``, and the only arithmetic is the
+    product that endpoint already forms. A second implementation of a decision
+    is a second decision, and this repository has paid for that twice:
+    ``tests/test_news_to_trade_panel.py`` pins this product to ``current_best``
+    so it cannot quietly become one.
+
+    The one deliberate difference is the chart term. ``/api/blockers`` reads
+    the chart for an *up* view because it names one constraint for the whole
+    cycle; the engine reads it for the direction of the thing being scored
+    (``decision.py`` calls ``regime.factor(direction)``), and so does this,
+    because "does the chart confirm *this* story" is the question that was
+    asked. For an up story the two agree exactly, which is what the test pins.
+    """
+    factors = {str(f.get("name")): f
+               for f in (blockers_payload.get("factors") or ())}
+    threshold = blockers_payload.get("threshold")
+
+    flow = factors.get("flow") or {}
+    flow_value = flow.get("value")
+    # Unknown is not zero, and it is not the old optimistic 0.95 either.
+    # `/api/blockers` has already decided what an unmeasurable flow factor is
+    # carried through the product at, and states it in the payload. This reads
+    # that decision rather than making a second one.
+    flow_used = (flow.get("assumed_for_product")
+                 if flow_value is None else flow_value)
+
+    data = factors.get("data") or {}
+    # An unread chain reaches `/api/blockers` as a data factor of 0.0, which is
+    # right for its product and wrong to print here: rendered as a haircut it
+    # would read as "the data is bad" when the truth is "no chain was fetched".
+    # Carried as unmeasured instead, and then no product is formed at all --
+    # an unmeasured factor must never produce a measured-looking score.
+    data_value = data.get("value") if data_measured else None
+    haircut = None if data_value is None else round(1.0 - float(data_value), 3)
+
+    rows = [r for bucket in ("unscheduled", "unknown", "scheduled")
+            for r in (news_payload.get(bucket) or ())]
+    # The key `/api/news` already sorts each of its buckets by, applied across
+    # all three so the operator reads one list. Not a new ranking: the same
+    # key, over the same confidences, produced by the same scorer.
+    rows.sort(key=lambda r: (-(r.get("confidence") or 0.0), r.get("age_s") or 0.0))
+
+    stories: list[dict[str, Any]] = []
+    for r in rows[:max(int(limit), 0)]:
+        direction = r.get("direction") or "unclear"
+        reading = dict(chart.get(direction) or chart.get("unclear") or {})
+        reading["measured"] = chart_measured
+        chart_factor = reading.get("factor")
+        conf = r.get("confidence")
+
+        combined = None
+        if None not in (conf, flow_used, chart_factor, data_value):
+            combined = round(float(conf) * float(flow_used)
+                             * float(chart_factor) * float(data_value), 4)
+        gap = (None if combined is None or threshold is None
+               else round(float(threshold) - combined, 4))
+
+        published = [str(b) for b in (r.get("blockers") or ())]
+        cap = _capping_term(r.get("components"))
+
+        # What is missing, hard stops first: a blackout window or a scheduled
+        # event stops the story whatever its score, so naming the capping term
+        # above it would send the operator to fix the wrong thing.
+        missing = list(published)
+        if cap and cap["fix"]:
+            missing.append(cap["fix"])
+        if reading.get("verdict") == "against":
+            missing.append(str(reading.get("why")
+                               or "the chart is against this direction"))
+        if haircut is not None and haircut >= 0.05:
+            missing.append(
+                f"data quality is {float(data_value):.0%}, taking "
+                f"{haircut:.0%} off every score this cycle")
+
+        clears = bool(combined is not None and threshold is not None
+                      and combined >= float(threshold) and not published)
+        if combined is None:
+            verdict = ("cannot be scored: no chain was read this cycle"
+                       if not data_measured else
+                       "cannot be scored: a factor it needs was not measured")
+        elif published:
+            verdict = f"blocked: {published[0]}"
+        elif clears:
+            verdict = ("clears the bar on this reading — the risk engine "
+                       "still decides whether anything is bought")
+        else:
+            verdict = (f"{combined:.1%} against a {float(threshold):.0%} bar"
+                       if threshold is not None else f"{combined:.1%}")
+
+        stories.append({
+            "cluster_id": r.get("cluster_id"),
+            "headline": r.get("headline"),
+            "age_s": r.get("age_s"),
+            "event_class": r.get("event_class"),
+            "timing": r.get("timing"),
+            "direction": direction,
+            "band": r.get("band"),
+            "action": r.get("action"),
+            "sources": list(r.get("sources") or ()),
+            "source_count": r.get("source_count"),
+            "news_confidence": conf,
+            "components": r.get("components"),
+            "capping": cap,
+            "chart": reading,
+            "combined": combined,
+            "gap": gap,
+            "clears": clears,
+            "blockers": published,
+            "missing": missing,
+            "verdict": verdict,
+        })
+
+    total = news_payload.get("total_clusters")
+    fresh = news_payload.get("fresh_clusters")
+    social = news_payload.get("social_count")
+    # Absence is a state, not an empty box. "Nothing above the floor" is the
+    # common reading and it has several different causes, which demand
+    # different responses: no feed read at all, an archive with nothing recent
+    # in it, and a page of message-board chatter are three situations, and a
+    # blank panel renders all three identically.
+    if stories:
+        note = ""
+    elif not total:
+        note = ("no news clusters at all this cycle — nothing was read, which "
+                "is not the same as nothing having happened")
+    elif not fresh:
+        note = (f"{total} clusters and none inside the "
+                f"{news_payload.get('window_hours')}-hour window: this is an "
+                f"archive, not breaking news")
+    elif social:
+        note = (f"{fresh} fresh clusters, all of them social chatter, which is "
+                f"capped at 30% confidence and can never trade on its own")
+    else:
+        note = f"{fresh} fresh clusters and none of them reached this panel"
+
+    binding_name = blockers_payload.get("binding_factor")
+    binding = factors.get(str(binding_name)) or {}
+
+    return {
+        "threshold": threshold,
+        "stories": stories,
+        "listed": len(stories),
+        "clearing": sum(1 for s in stories if s["clears"]),
+        "considered": fresh,
+        "total_clusters": total,
+        "cycle_best": blockers_payload.get("current_best"),
+        "binding_factor": binding_name,
+        "binding_fix": binding.get("fix") or "",
+        "flow": {"value": flow_value, "used": flow_used,
+                 "measured": flow_value is not None,
+                 "why": flow.get("why"), "fix": flow.get("fix") or ""},
+        "chart": {"measured": chart_measured, "by_direction": dict(chart)},
+        "data": {"value": data_value, "measured": data_measured,
+                 "haircut": haircut, "why": data.get("why"),
+                 "fix": data.get("fix") or ""},
+        "note": note,
+    }
+
+
 def _readiness_view(state: DashboardState) -> dict[str, Any]:
     """Whether any strategy has earned real money yet. Usually not, and it says why.
 
@@ -3596,6 +3813,72 @@ def create_app(state: DashboardState) -> FastAPI:
                  and getattr(state.chain_router, "last", None) else [])
             ],
         }
+
+    @app.get("/api/news_to_trade")
+    def news_to_trade(limit: int = 6) -> dict[str, Any]:
+        """Story by story: will this one make it buy, and if not, what is missing?
+
+        The operator asked for one box. News arrives, it gets rated, the chart
+        either confirms the direction or does not, and out of that comes a buy
+        or a reason there was not one. Every part of that already existed and
+        no single panel showed the chain: `/api/news` had the confidence,
+        `/api/blockers` had the factors that multiply it, and the 37% the data
+        factor takes off appeared on no page at all.
+
+        Read-only, like everything here. It names what is missing; it cannot
+        supply it, and it cannot buy anything.
+
+        Both readings are taken inside one request, so the news on this panel
+        and the factors beside it come from one cycle rather than from two
+        requests landing either side of a publish. `one_cycle` reports whether
+        that held: the trading loop can publish while this handler runs, and a
+        reading that spans two cycles says so rather than looking clean.
+        """
+        view = state.view
+        r = view.regime
+        # The chart, read for each direction a story can carry. `regime.factor`
+        # is the engine's own function -- `decision.py` calls exactly this to
+        # ask whether the chart agrees with the direction it is scoring -- so
+        # the panel and the decision cannot disagree about the chart.
+        #
+        # A missing chart is carried at 1.0 because that is what the engine
+        # does with one, and it is labelled unread rather than printed as a
+        # measurement.
+        chart: dict[str, dict[str, Any]] = {}
+        for d in ("up", "down", "unclear"):
+            if r is None:
+                chart[d] = {"factor": 1.0, "why": "no chart read available",
+                            "verdict": "unread"}
+                continue
+            factor, why = r.factor(d)
+            chart[d] = {
+                "factor": round(float(factor), 3), "why": why,
+                "verdict": ("no direction" if d not in ("up", "down")
+                            else "with" if factor > 1.0
+                            else "against" if factor < 1.0 else "neutral"),
+            }
+
+        # A wide read of the news buckets, narrowed to `limit` after the join:
+        # the ordering is the news endpoint's own, and truncating before the
+        # sort would pick from three separately-capped lists.
+        payload = _news_to_trade(
+            news(limit=24, max_age_h=24.0), blockers(),
+            chart=chart, chart_measured=r is not None,
+            data_measured=view.snapshot is not None, limit=limit)
+
+        cycle = view.cycle
+        now = dt.datetime.now(dt.UTC)
+        payload["cycle_at"] = cycle.at.isoformat() if cycle else None
+        payload["cycle_age_s"] = (
+            round((now - cycle.at).total_seconds(), 1) if cycle else None)
+        # The page polls every five seconds and the loop runs every sixty, so
+        # this is a re-read of one cycle's published reading, not a stream. A
+        # panel that implies otherwise invites the operator to watch it for a
+        # move that cannot appear between polls.
+        payload["cycle_seconds"] = float(
+            (getattr(state, "config", None) or {}).get("cycle_seconds", 60))
+        payload["one_cycle"] = state.view.cycle is cycle
+        return payload
 
     @app.get("/api/regime")
     def regime() -> dict[str, Any]:

@@ -117,6 +117,32 @@ exists. Every day it is deferred is a day of evidence discarded.
 
 ---
 
+## 5c. Mid-session shock detector — **record only** (`docs/PRD-shock-detector.md`)
+
+**Owner: claude. Cheap. Does not trade.**
+
+The bot has no mid-session shock detector: `opening_drive` only ever measures
+from the session open, so a 3% spike at 14:00 produces no signal. That gap is
+real and the operator identified it.
+
+The *directional* trade on it is measured dead — 42.5–47.2% continuation against
+a ~53% requirement, flat across every feature (40.1–45.5% in every bucket), and
+none of 316 tested detectors predicts direction. One precursor survived:
+pre-market volume ≥8× normal lifts shock-day probability from 9.8% to 42.8%, out
+of sample — but it predicts *that*, never *which way*.
+
+| # | work |
+|---|---|
+| 5c.1 | `compute/shock.py`, fires causally, emits `shock_up`/`shock_down` into `signal_readings` |
+| 5c.2 | Pre-market volume ratio as a daily flag |
+| 5c.3 | Panel row with its graded record |
+| 5c.4 | Falsification test: straddles bought only on precursor bars, ~$8.70 of Databento credit |
+
+It must not trade. `earned_confidence` already refuses any path below 30
+independent observations and uses the Wilson lower bound of the real record.
+
+---
+
 ## 6. The option chain's own information — the one untested edge
 
 **Owner: claude. Not scheduled.**

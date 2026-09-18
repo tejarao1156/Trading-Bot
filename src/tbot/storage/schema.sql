@@ -114,30 +114,52 @@ CREATE TABLE IF NOT EXISTS flow_interval (
 );
 
 -- ------------------------------------------------------------------- news
+-- Written by `tbot.storage.news_store`, from `Application._record_news` after
+-- the tick has returned. Every feed is re-read every 60 seconds and carries
+-- mostly the same items, which is exactly why `news_id` is deterministic:
+-- ~486 items a cycle collapse onto the few hundred distinct stories a day.
 CREATE TABLE IF NOT EXISTS news_item (
     news_id        TEXT PRIMARY KEY,          -- source:native_id, deterministic
     source         TEXT NOT NULL,
     origin_domain  TEXT,                      -- origination, distinct from delivery (EC-93)
     url            TEXT,
     title          TEXT NOT NULL,
-    published_ts   TEXT,
+    published_ts   TEXT,                      -- UTC ISO, or NULL when the feed gave none
     ts_kind        TEXT NOT NULL,             -- published | accepted | seen | captured
     ts_precision   TEXT NOT NULL,             -- second | minute | 15min_batch | day
     title_hash     TEXT NOT NULL,
+    -- FIRST observation, never rewritten by the upsert that re-reads the item
+    -- on the next cycle. It is the only honest arrival time this table has for
+    -- an item whose feed published no timestamp (`published_ts` NULL) or a
+    -- day-precision one, and "when did the bot first see it" is the whole
+    -- question an event study asks. Overwriting it each cycle would make every
+    -- story look like it arrived a minute ago, forever.
     recorded_at    TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ix_news_published ON news_item(published_ts);
 CREATE INDEX IF NOT EXISTS ix_news_hash ON news_item(title_hash);
 
+-- One row per cluster, holding its PEAK score rather than its latest one.
+-- `d_component` is a recency decay, so a cluster re-scored every cycle falls
+-- monotonically towards zero: "latest wins" would file a story that peaked at
+-- 0.41 as a 0.02 an hour later, and the recorded number would be the one no
+-- trigger ever saw. `news_store.record_cluster` updates the four score columns
+-- only when the new confidence is higher, so the row keeps the value a trigger
+-- would have fired on, with the R/C/D that produced it.
+--
+-- `first_seen` is not in that update because it cannot change: `cluster_id` is
+-- `{title_hash}-{epoch}` of the earliest item, and `cluster_items` seeds a
+-- cluster from the earliest item it has, so a given cluster_id's first_seen is
+-- invariant by construction.
 CREATE TABLE IF NOT EXISTS news_cluster (
     cluster_id   TEXT PRIMARY KEY,
-    first_seen   TEXT NOT NULL,
+    first_seen   TEXT NOT NULL,               -- UTC ISO; a cluster with none is not recorded
     event_class  TEXT,
     r_component  REAL,                        -- source reliability
     c_component  REAL,                        -- corroboration
     d_component  REAL,                        -- recency decay
     confidence   REAL,
-    recorded_at  TEXT NOT NULL
+    recorded_at  TEXT NOT NULL                -- first write, never rewritten
 );
 
 CREATE TABLE IF NOT EXISTS news_cluster_member (

@@ -878,6 +878,20 @@ DEFAULTS: dict[str, Any] = {
     # to a short ranked list before this point, and this mirrors that -- wide
     # enough to see what the risk rules refused beside what they allowed.
     "shadow_loop_top_n": 5,
+    # --- persisting the news that was being thrown away (tbot.storage.news_store) ---
+    # On by default because it is free and because the evidence is perishable.
+    # The loop already fetches, parses and clusters ~486 items and ~299
+    # clusters every 60 seconds and then discards all of it: `news_item`,
+    # `news_cluster` and `news_cluster_member` have existed in the schema since
+    # the first version with 0 rows and no writer anywhere in `src/`. A rolling
+    # RSS feed does not remember last Tuesday, so every session this stayed off
+    # destroyed evidence that cannot be re-fetched.
+    #
+    # Measured cost, on the real feeds rather than a fixture: see the header of
+    # `tbot.storage.news_store`. It writes nothing any decision reads, runs
+    # after the tick has returned, and turning it off changes no decision --
+    # only what can be studied afterwards.
+    "news_persistence_enabled": True,
     # --- sources (each independently switchable; PRD 4.2) ---
     "source_cboe_enabled": False,       # off by default: terms prohibit automated extraction
     "source_alpaca_enabled": True,
