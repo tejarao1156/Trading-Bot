@@ -2121,7 +2121,13 @@ async function refresh(){
     get("/api/status"),get("/api/account"),get("/api/positions"),get("/api/health"),
     get("/api/market"),get("/api/cycles?limit=30"),get("/api/rejections"),
     get("/api/news"),get("/api/contracts"),get("/api/confidence"),get("/api/learning"),
-    get("/api/closed"),get("/api/regime")]);
+    get("/api/closed?limit=200"),get("/api/regime")]);
+  // An explicit limit, because the endpoint's default is 20 and this
+  // book already holds 13 round trips at ~8 a day. Truncating the list
+  // of closed trades is the same complaint this panel was just fixed
+  // for -- "I don't see all the trades" -- arriving a week later and
+  // looking like a different bug. The default is left alone so no other
+  // caller's contract moves.
   const [bl,rs,wl,ft,lb,pl,tr,pt,qt,wb]=await Promise.all([get("/api/blockers"),
     get("/api/resilience"),get("/api/watchlist"),get("/api/features"),
     get("/api/lab"),get("/api/pnl"),get("/api/trades"),get("/api/potential"),

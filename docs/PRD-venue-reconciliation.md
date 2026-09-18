@@ -128,3 +128,76 @@ is currently unmeasurable and is plausibly larger than the fee gap above.
   stated rather than modelled silently
 * Every order placed has a terminal state in the book
 * Full suite green, ruff clean, safe merge
+
+---
+
+# Gap 4 — "I don't see all the trades", traced to the end
+
+Asked directly: *are there edge cases we are missing that cause this?* There
+were six, not one. Four were live and are fixed; two are not defects and the
+reasoning is recorded so they are not re-opened.
+
+## The six, measured on the live book (2026-09-18)
+
+| # | edge case | effect | status |
+|---|---|---|---|
+| 1 | `positions` is keyed by SYMBOL | **13 round trips shown as 8 rows** | **fixed** |
+| 2 | `realised` is cumulative per contract | the surviving row carried its predecessors' P&L under its own timestamp | **fixed** |
+| 3 | `not p.is_open` drops a re-entered contract | **3 finished trips invisible at once**, at 14:54 on the week's busiest day | **fixed** |
+| 4 | stamped UTC while `/api/trades` stamped ET | one trade on one page four hours apart; neither column checkable against the export | **fixed** |
+| 5 | `symbol.slice(-9)` hides the expiry | `260921P00355000` and `260928P00355000` render identically, and this book re-traded one strike across two expiries | **fixed** |
+| 6 | the page asked for no `limit`, so it got 20 | latent: at ~8 trades/day, the same complaint returns within a week wearing a different face | **fixed** |
+
+Number 3 is the one that answers the question as asked. The collapse alone is a
+steady 13→8; the `is_open` filter is *transient*, and it is worst exactly while
+the bot is busiest, so the operator looking during an active session saw fewer
+trades than the operator looking after the close. Replayed against the real
+fill sequence:
+
+    14:24  7 done, 6 shown    re-entered P00352500
+    14:54  8 done, 6 shown    re-entered P00355000, two hidden
+    16:52 10 done, 7 shown    three hidden
+
+## The same collapse everywhere else it appears — and why none of it is a bug
+
+`positions.values()` is read at four sites. Traced all four before changing one:
+
+* **`engine._opened_on` -> R16's daily trade cap.** **Safe, and safe by
+  design.** An undercount here does not loosen the cap: `_observe_day` marks a
+  day with inherited positions as *unmeasured* and R16 falls back to open
+  exposure. Its own docstring: *"A restart therefore tightens the gate rather
+  than resetting it, which is the safe direction: the alternative is a fresh
+  budget every crash."* I flagged this as a possible risk gap and it is not one.
+* **`portfolio.closed_at_a_loss_since` -> the re-entry cooldown.** **Correct.**
+  The question is "did I just lose on this contract", and the latest close is
+  the right answer to it. Keeping the newest per symbol is the intended
+  semantics, not an accident of the key.
+* **`portfolio.open_positions`.** **Correct.** A symbol can only be open once.
+* **`lab.trades_today`.** Collapses, lab only, gates no money. Left open.
+
+## What was verified rather than assumed
+
+    /api/closed rows        13  ==  /api/trades count 13
+    gross                   $105.00  ==  book realised_pnl  $105.00
+    fees                    $1.05    ==  book fees_paid     $1.05
+    equity, before/after    $1,103.95 unchanged
+    orphan sells            0
+    buy qty != sell qty     none
+    closed_at tz            all UTC in store, all ET on the wire
+
+Sorting is on the datetimes, not their ISO strings: Eastern offsets change at a
+DST boundary (`-05:00` to `-04:00`) and comparing those as text puts an autumn
+trade before a summer one — the same class of bug that resolved every signal
+reading against the wrong clock last week.
+
+Five regression tests, each named after the specific mistake, in
+`tests/test_closed_trades_panel.py`. All five were confirmed to FAIL against the
+old handler before the new one was kept; an Eastern-stamped fixture passed
+against the broken endpoint, so the timezone test builds its fills in UTC, the
+way the venue actually delivers them.
+
+## Still open from this document
+
+Gap 1 (tier separation in the displayed headline), Gap 2 (the fee model 33%
+light), Gap 3 (26 cancelled orders recorded nowhere) are unchanged and
+unstarted. Gap 4 is closed.
