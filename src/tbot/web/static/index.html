@@ -663,19 +663,20 @@ function renderBlockers(bl){
 
 // ---- Will this news make it buy?
 //
-// The question the operator actually asks, per story, and nothing answered it:
-// "is this one going to make us buy, and if not, what is missing?" Both halves
-// were already on the wire -- /api/news carried each story's confidence and the
-// three components behind it, /api/blockers carried the factors that multiply
-// it and the bar in force -- and no panel put them together. So the fact that
-// the data factor takes 37% out of every score on its way to the bar, turning
-// a 0.097 story into 0.061, could be derived from two panels and was stated on
-// neither.
+// The question the operator actually asks, story by story, and nothing
+// answered it: "is this one going to make us buy, and if not, what is
+// missing?" Both halves were already on the wire -- /api/news carried each
+// story's rating and the three components behind it, /api/blockers carried the
+// factors that multiply it and the bar in force -- and no panel put them
+// together. So the fact that the data factor takes 37% out of every rating on
+// its way to the bar, turning a 0.097 story into 0.061, could be derived from
+// two panels and was stated on neither.
 //
 // Nothing is decided here and nothing is re-scored. Every number arrives
-// already measured, from the endpoint that published it; this draws the chain.
-// A second implementation of a decision is a second decision, and the server
-// side is pinned to /api/blockers by test so this cannot drift into being one.
+// already measured from the endpoint that published it; this draws the chain
+// between them. A second implementation of a decision is a second decision,
+// and the server side is pinned to /api/blockers by test so it cannot drift
+// into being one.
 function n2tWord(v){
   return v==="with" ? "the chart agrees with this story"
     : v==="against" ? "the chart is against this story"
@@ -686,19 +687,41 @@ function n2tWord(v){
 
 function n2tCard(s,x){
   const conf=factorPct(s.news_confidence), comb=factorPct(s.combined);
-  const bar=factorPct(x.threshold), cap=s.capping, ch=s.chart||{};
+  const bar=factorPct(x.threshold), gap=factorPct(s.gap);
+  const cap=s.capping, ch=s.chart||{}, comp=s.components||{};
   const flow=x.flow||{}, data=x.data||{};
-  const fpct=factorPct(flow.used), dpct=factorPct(data.value);
-  const chpct=factorPct(ch.factor);
+  const fpct=factorPct(flow.used), dpct=factorPct(data.value), chpct=factorPct(ch.factor);
   const dirCls=s.direction==="up"?"up":s.direction==="down"?"down":"neutral";
   const chCls=ch.verdict==="with"?"up":ch.verdict==="against"?"down":"neutral";
 
+  // The rating's own three terms, as the scorer published them. Printed beside
+  // the capping sentence because the sentence is only believable next to the
+  // numbers it was read off.
+  const terms=[["reliability",comp.R],["corroboration",comp.C],["recency",comp.D]]
+    .filter(t=>t[1]!=null).map(t=>`${t[0]} ${Number(t[1]).toFixed(2)}`).join(" × ");
+
+  // The single most useful sentence on this panel. A rating with no stated
+  // reason is a number to stare at; the reason is a thing to go and fix.
+  const capline = cap
+    ? `<div class="fix">capped by ${esc(cap.label)} at ${Number(cap.value).toFixed(2)}`
+      + ` — ${esc(cap.fix||"no fix is stated for this term")}</div>`
+    : `<div class="miss">the components behind this rating were not published, `
+      + `so what is capping it cannot be said</div>`;
+
+  // "Does the chart confirm this story" in the chart's own words. The verdict
+  // and the reason are printed once: on a direction the chart cannot check,
+  // `n2tWord` and the engine's own `why` are the same sentence, and the live
+  // panel printed it twice with a dash between.
+  const chWord=n2tWord(ch.verdict), chWhy=ch.why||"";
+  const chLine = (chWhy && chWhy!==chWord)
+    ? `${esc(chWord)} — ${esc(chWhy)}` : esc(chWord||chWhy);
+
   // The product, term by term, in the order the engine forms it. An unmeasured
-  // term is labelled, never printed as a measurement: `/api/blockers` decides
+  // term is labelled and never printed as a measurement: /api/blockers decides
   // what an unmeasurable flow factor is carried at and says so, and this reads
-  // that rather than inventing a second answer.
+  // that answer rather than inventing a second one.
   const chain = comb==null
-    ? `<span class="muted">${esc(s.verdict)}</span>`
+    ? `<span class="muted">no score could be formed from this cycle's factors</span>`
     : `<span>news <b>${conf==null?"—":conf+"%"}</b></span><span class="muted">×</span>`
       + `<span>flow <b>${fpct==null?"—":fpct+"%"}</b>`
       + (flow.measured?"":' <span class="muted">(assumed, not measured)</span>')
@@ -708,34 +731,35 @@ function n2tCard(s,x){
       + `</span><span class="muted">×</span>`
       + `<span style="color:var(--warn)">data <b>${dpct==null?"—":dpct+"%"}</b></span>`
       + `<span class="muted">=</span><span><b>${comb}%</b> against the `
-      + `${bar==null?"bar":bar+"% bar"}</span>`;
+      + `${bar==null?"bar":bar+"% bar"}</span>`
+      + (gap!=null&&gap>0?`<span class="muted">short by ${gap} points</span>`:"");
 
-  // How far short, drawn against the bar rather than against 100%: the gap is
-  // the thing being asked about, so it is the thing the bar measures.
+  // Drawn against the bar rather than against 100%: the gap is the thing being
+  // asked about, so it is the thing the bar measures.
   const gapbar = (comb==null||bar==null||bar<=0) ? "" :
     `<div class="bar gapbar"><i style="width:${Math.min(100,Math.round(comb/bar*100))}%`
     + `${comb>=bar?";background:var(--good)":""}"></i></div>`;
 
-  // The single most useful sentence on this panel. A score with no stated
-  // reason is a number to stare at; the reason is a thing to go and fix.
-  const capline = cap
-    ? `<div class="fix">capped by ${esc(cap.label)} at `
-      + `${Number(cap.value).toFixed(2)} — ${esc(cap.fix||"no fix is stated for this term")}</div>`
-    : `<div class="miss">the components behind this rating were not published, `
-      + `so what is capping it cannot be said</div>`;
-
+  // Hard stops first and marked as stops: a blackout window or a scheduled
+  // event holds the story whatever it rates, so listing it among the things
+  // that could be fixed would send the operator at the wrong one.
+  const stops=(s.blockers||[]).map(b=>`<div class="fix">⚠ ${esc(b)}</div>`).join("");
   const miss=(s.missing||[]).map(m=>`<div class="miss">— ${esc(m)}</div>`).join("");
 
-  return `<div class="n2t${s.clears?" clears":""}">
+  return `<div class="n2t${s.clears?" clears":""}" title="cluster ${esc(s.cluster_id)}">
     <h3>${esc(s.headline)}</h3>
     <div class="meta"><span class="conf ${esc(s.band)}">${conf==null?"—":conf+"%"}</span>
       <span>${esc(s.band)}</span> <span class="${dirCls}">${esc(s.direction)}</span>
-      <span>${esc(s.event_class)}</span> <span>${Number(s.source_count)} src</span>
-      <span>${ago(s.age_s)}</span> <span>${esc(s.timing)}</span></div>
+      <span>${esc(s.event_class)}</span> <span>${esc(s.timing)}</span>
+      <span>${Number(s.source_count)} src: ${esc((s.sources||[]).join(", "))}</span>
+      <span>${ago(s.age_s)}</span> <span>${esc(s.action)}</span></div>
+    <div class="step"><b class="${s.clears?"buy":""}">${esc(s.verdict)}</b></div>
+    <div class="miss">rating = ${esc(terms)}</div>
     ${capline}
-    <div class="miss">${esc(n2tWord(ch.verdict))} — ${esc(ch.why)}</div>
+    <div class="miss">${chLine}</div>
     <div class="step">${chain}</div>
     ${gapbar}
+    ${stops}
     ${miss}
   </div>`;
 }
@@ -752,7 +776,8 @@ function renderNewsToTrade(x){
     return;
   }
   const bar=factorPct(x.threshold), stories=x.stories||[];
-  const data=x.data||{}, dpct=factorPct(data.value), hair=factorPct(data.haircut);
+  const flow=x.flow||{}, data=x.data||{};
+  const fpct=factorPct(flow.used), dpct=factorPct(data.value), hair=factorPct(data.haircut);
   if(tag) tag.textContent = !stories.length ? "no story to rate"
     : x.clearing ? `${Number(x.clearing)} of ${stories.length} clears `
         + `${bar==null?"the bar":bar+"%"}`
@@ -767,16 +792,29 @@ function renderNewsToTrade(x){
     : `<div class="empty">${esc(x.note||"no story above the floor this cycle")}</div>`;
 
   if(head){
-    head.innerHTML = `The weakest factor this cycle is `
+    // The two cycle-wide terms, written out. The data one is the reason this
+    // panel exists: a 37% haircut applied to every rating on the page was
+    // computed every cycle and displayed nowhere.
+    head.innerHTML = `<div>The weakest factor this cycle is `
       + `<b>${esc(String(x.binding_factor||"unmeasured"))}</b>`
       + (x.binding_fix?` — <span style="color:var(--warn)">${esc(x.binding_fix)}</span>`:"")
+      + `</div>`
+      + `<div>Every rating below is multiplied by flow `
+      + `<b>${fpct==null?"unmeasured":fpct+"%"}</b>`
+      + (flow.measured?"":" (assumed, not measured)")
+      + `<span class="muted"> — ${esc(flow.why)}</span></div>`
       + (dpct!=null&&hair!=null
-          ? `. Data quality is ${dpct}%, so <b>${hair}%</b> comes off every rating `
-            + `below before it is compared with the bar.`
-          : `. No chain was read this cycle, so none of the ratings below can be `
-            + `turned into a score.`);
+          ? `<div>and by data quality <b>${dpct}%</b>, which takes <b>${hair}%</b> off `
+            + `every rating before it meets the bar`
+            + `<span class="muted"> — ${esc(data.why)}</span></div>`
+          : `<div>No chain was read this cycle, so no rating below can be turned `
+            + `into a score.</div>`)
+      + (data.fix?`<div class="fix">${esc(data.fix)}</div>`:"");
   }
   if(note){
+    // Never a live tape. The loop runs on its own clock and this page re-reads
+    // one published reading; a panel that implies otherwise invites the
+    // operator to watch it for a move that cannot appear between polls.
     const bits=["Read-only. This panel names what is missing; it cannot supply "
       +"it, and the risk engine is the only route to an order."];
     bits.push(`Recomputed once per ${Math.round(Number(x.cycle_seconds)||60)}-second `

@@ -1428,10 +1428,12 @@ def _news_to_trade(
         published = [str(b) for b in (r.get("blockers") or ())]
         cap = _capping_term(r.get("components"))
 
-        # What is missing, hard stops first: a blackout window or a scheduled
-        # event stops the story whatever its score, so naming the capping term
-        # above it would send the operator to fix the wrong thing.
-        missing = list(published)
+        # What is missing that could be fixed. The published blockers travel
+        # separately and are rendered as stops rather than as gaps: a blackout
+        # window or a scheduled event holds the story whatever it rates, so
+        # listing it among the fixable things sends the operator at the wrong
+        # one.
+        missing: list[str] = []
         if cap and cap["fix"]:
             missing.append(cap["fix"])
         if reading.get("verdict") == "against":
@@ -1506,20 +1508,25 @@ def _news_to_trade(
     binding_name = blockers_payload.get("binding_factor")
     binding = factors.get(str(binding_name)) or {}
 
+    # Every key below has a reader in `renderNewsToTrade`, and every field the
+    # page reads is served here. That is not a tidiness preference: this
+    # repository has shipped `refresh_rates` with no callers, a `venue_status`
+    # served and rendered with nothing writing it, and a `reconcile()` whose
+    # return value was discarded -- five instances of one defect in a single
+    # day, every one with passing tests.
+    # `tests/test_news_to_trade_panel.py` walks both directions so a field
+    # cannot be added to one side alone.
     return {
         "threshold": threshold,
         "stories": stories,
-        "listed": len(stories),
         "clearing": sum(1 for s in stories if s["clears"]),
         "considered": fresh,
         "total_clusters": total,
-        "cycle_best": blockers_payload.get("current_best"),
         "binding_factor": binding_name,
         "binding_fix": binding.get("fix") or "",
         "flow": {"value": flow_value, "used": flow_used,
                  "measured": flow_value is not None,
                  "why": flow.get("why"), "fix": flow.get("fix") or ""},
-        "chart": {"measured": chart_measured, "by_direction": dict(chart)},
         "data": {"value": data_value, "measured": data_measured,
                  "haircut": haircut, "why": data.get("why"),
                  "fix": data.get("fix") or ""},
@@ -3833,6 +3840,17 @@ def create_app(state: DashboardState) -> FastAPI:
         requests landing either side of a publish. `one_cycle` reports whether
         that held: the trading loop can publish while this handler runs, and a
         reading that spans two cycles says so rather than looking clean.
+
+        Upstream and downstream, named rather than assumed. The input is
+        published by the trading loop's `publish_cycle`, once per 60-second
+        cycle, as the clusters, the snapshot and the chart read this reads back
+        through `state.view`. The output is consumed by `renderNewsToTrade` in
+        `web/static/index.html`, visible as the "Will this news make it buy?"
+        section, fetched inside `refresh()` on the page's five-second poll.
+        Across a restart it holds nothing: this endpoint persists nothing and
+        remembers nothing, so a fresh process answers with no stories and says
+        no cycle has finished rather than serving the last one it saw. Nothing
+        here is per-venue, so there is no venue for a consumer to confuse.
         """
         view = state.view
         r = view.regime
@@ -3868,7 +3886,6 @@ def create_app(state: DashboardState) -> FastAPI:
 
         cycle = view.cycle
         now = dt.datetime.now(dt.UTC)
-        payload["cycle_at"] = cycle.at.isoformat() if cycle else None
         payload["cycle_age_s"] = (
             round((now - cycle.at).total_seconds(), 1) if cycle else None)
         # The page polls every five seconds and the loop runs every sixty, so

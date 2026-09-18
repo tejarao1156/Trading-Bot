@@ -32,6 +32,34 @@ recency decay: re-scored every cycle, a story that peaked at 0.41 would be
 filed as 0.02 an hour later and the recorded number would be the one no trigger
 ever saw. Both rules are in the DDL comments beside the columns.
 
+**What it costs, measured rather than modelled.** Twelve consecutive cycles
+against the real sixteen feeds at the live 60-second cadence, 2026-09-18:
+
+* 486 items polled every cycle, 300-311 clusters built every cycle.
+* **12.6 new ``news_item`` rows per cycle** -- the other 473 collapse onto the
+  rows already there, which is the deterministic key doing its job.
+* write time **11.2 ms median, ~15 ms p90, 80.7 ms worst** of a 60,000 ms
+  cadence: 0.019% of the loop, spent after the tick has returned.
+* on disk, including both of this table's indexes: **562 B per item row**,
+  158 B per cluster, 169 B per membership.
+* extrapolated over 390 cycles: **~5,000 item rows, ~350 new clusters and
+  ~4,800 memberships a day, about 3.7 MB -- roughly 77 MB a month.**
+
+**A caveat that dominates that number.** 121 of the 141 new rows in that run
+came from one source. ``bing_news`` delivers its links through
+``bing.com/news/apiclick.aspx?...&tid=<token>``, and the token is regenerated
+on every request -- so its 11 items get 11 brand-new ``news_id`` values every
+cycle and can never deduplicate: 132 rows for 13 distinct headlines. That is
+~4,290 phantom rows a day, ~86% of this table's growth and ~85% of its disk,
+and worse than the disk, it means a naive ``COUNT(*)`` over arrivals reads 11
+fabricated stories a minute. The fix belongs in ``data.sources.parse_rss``
+(key on the unwrapped target URL, which ``origin_from_url`` already extracts),
+not here: a storage layer that mints its own identifier would leave the ledger
+and the running system calling different things the same story. Until then,
+``title_hash`` -- which the schema already indexes -- is the handle any study
+must deduplicate on. Without that source the whole record costs ~0.57 MB a
+day, ~12 MB a month.
+
 **Local disk is the primary store.** Nothing here reaches Postgres --
 ``storage.postgres`` deliberately excludes these tables -- so the mirror being
 down costs this nothing.

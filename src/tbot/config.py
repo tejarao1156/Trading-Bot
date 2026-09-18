@@ -887,10 +887,15 @@ DEFAULTS: dict[str, Any] = {
     # RSS feed does not remember last Tuesday, so every session this stayed off
     # destroyed evidence that cannot be re-fetched.
     #
-    # Measured cost, on the real feeds rather than a fixture: see the header of
-    # `tbot.storage.news_store`. It writes nothing any decision reads, runs
-    # after the tick has returned, and turning it off changes no decision --
-    # only what can be studied afterwards.
+    # Measured cost, on the real feeds rather than a fixture -- twelve cycles
+    # at the live 60-second cadence, 2026-09-18: 486 items polled a cycle of
+    # which 12.6 are new, an 11.2 ms median write (0.019% of the cadence, and
+    # spent after the tick has returned, outside both the ingest and cycle
+    # deadlines), and about 3.7 MB of disk a day. 86% of that growth is one
+    # source whose guid is unstable; see the header of `tbot.storage.news_store`.
+    #
+    # It writes nothing any decision reads, and turning it off changes no
+    # decision -- only what can be studied afterwards.
     "news_persistence_enabled": True,
     # --- sources (each independently switchable; PRD 4.2) ---
     "source_cboe_enabled": False,       # off by default: terms prohibit automated extraction
