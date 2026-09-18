@@ -900,6 +900,18 @@ class Application:
             # Resolved against the CURRENT spot, which is the whole reason the
             # horizon is short: a claim made five minutes ago is settled by the
             # price now, with no option book and no fill to reconstruct.
+            # Close out anything the clock has left behind BEFORE grading.
+            # A reading pending through an outage used to be settled against
+            # whatever the price was when the bot came back -- on a restart the
+            # next afternoon, a five-minute claim graded by a twenty-four-hour
+            # move, written into the record the learned rates are built from.
+            # `expire_stale_readings` scores those with no verdict so they are
+            # neither re-checked forever nor counted as losses.
+            expired = signal_reading.expire_stale_readings(self.conn, now)
+            if expired:
+                log.warning("signal grading: %d reading(s) outlived their "
+                            "grading window and were closed out unscored; the "
+                            "bot was not running when they came due", expired)
             due = signal_reading.due_readings(self.conn, now)
             graded = 0
             for row in due:

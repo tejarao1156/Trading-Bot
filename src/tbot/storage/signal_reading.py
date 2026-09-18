@@ -37,12 +37,15 @@ from tbot.storage.db import utcnow_iso, write_lock
 log = logging.getLogger(__name__)
 
 __all__ = [
+    "GRADE_TOLERANCE_MULTIPLE",
     "ReadingRow",
     "TagScore",
     "due_readings",
+    "expire_stale_readings",
     "record_reading",
     "resolve_reading",
     "score_by_tag",
+    "stale_cutoff",
 ]
 
 
@@ -127,9 +130,80 @@ def record_reading(conn: sqlite3.Connection, *, cycle_at: dt.datetime,
     return True
 
 
+GRADE_TOLERANCE_MULTIPLE = 1.0
+"""How late a reading may be graded, as a multiple of its own horizon.
+
+A reading claims "over the next ``horizon_min``, price moves ``direction``".
+Grading it ``t`` late measures a ``horizon + t`` move against a ``horizon``
+claim, so the tolerance is what bounds how wrong the measured window may be.
+At 1.0 the worst case is a five-minute claim settled by a ten-minute move.
+
+**Why any bound at all.** There was none: `due_readings` selected every row with
+``resolve_after <= now`` and `resolve_reading` graded it against *this cycle's*
+spot. After an outage -- the operator's own scenario, stop at 14:49 and restart
+the next day at 14:40 -- the first cycle back would settle every pending
+five-minute claim against a price nearly twenty-four hours later, and write the
+overnight move into `signal_reading.correct` as evidence about a five-minute
+signal. That record is the entire sample the learned rates are built from.
+
+The correct pattern was already in the repository: `learning/shadow.py` resolves
+against the snapshot nearest the exit instant within `DEFAULT_EXIT_TOLERANCE_S`
+and marks anything else UNKNOWN -- *"scored (so it stops being re-checked every
+cycle)"* and never counted. This mirrors it.
+
+Normal operation is unaffected: the cycle is 60s, and all 30 readings in the
+live store resolved within about a minute of falling due.
+"""
+
+
+def stale_cutoff(now: dt.datetime, horizon_min: float) -> dt.datetime:
+    """The oldest ``resolve_after`` still gradeable for this horizon."""
+    utc = now.astimezone(dt.UTC) if now.tzinfo else now.replace(tzinfo=dt.UTC)
+    return utc - dt.timedelta(
+        minutes=float(horizon_min) * GRADE_TOLERANCE_MULTIPLE)
+
+
+def expire_stale_readings(conn: sqlite3.Connection, now: dt.datetime) -> int:
+    """Close out readings too old to grade honestly. Returns how many.
+
+    Marked ``resolved = 1`` with ``correct = NULL`` -- scored so no later cycle
+    re-checks them forever, and carrying no verdict so they can never be counted
+    as a win or a loss. `score_by_tag` excludes them explicitly.
+
+    This is deliberately not "delete": the reading was really made, and an
+    outage that swallowed its outcome is a fact about the system rather than a
+    reason to pretend the claim never happened. *An outage is not a market
+    condition.*
+    """
+    # Selected and compared in PYTHON, never as a SQL TEXT comparison against a
+    # `datetime(...)` expression. `resolve_after` is stored as an isoformat
+    # string -- "2026-09-18T18:54:00+00:00" -- while SQLite's `datetime()`
+    # returns "2026-09-18 18:44:00", and "T" (0x54) sorts above " " (0x20), so
+    # every stored row compares GREATER than any computed bound and the floor
+    # silently matched nothing. The first version of this function had exactly
+    # that bug and its own test caught it. It is the same mixed-format string
+    # comparison that once resolved all 70 live readings in their own cycle.
+    stale = [
+        int(r["id"]) for r in conn.execute(
+            "SELECT id, horizon_min, resolve_after FROM signal_reading"
+            " WHERE resolved = 0")
+        if dt.datetime.fromisoformat(r["resolve_after"])
+        <= stale_cutoff(now, float(r["horizon_min"]))
+    ]
+    if not stale:
+        return 0
+    with write_lock():
+        conn.executemany(
+            "UPDATE signal_reading SET resolved = 1, correct = NULL,"
+            " resolve_source = 'stale' WHERE id = ?",
+            [(i,) for i in stale])
+    return len(stale)
+
+
 def due_readings(conn: sqlite3.Connection, now: dt.datetime,
                  limit: int = 2000) -> list[ReadingRow]:
-    """Unresolved readings whose horizon has elapsed."""
+    """Unresolved readings whose horizon has elapsed AND which are still fresh
+    enough to grade honestly. See `GRADE_TOLERANCE_MULTIPLE`."""
     # Compared in UTC against UTC. See `record_reading` for what a mixed-offset
     # comparison did to the first live session.
     cutoff = now.astimezone(dt.UTC) if now.tzinfo else now.replace(tzinfo=dt.UTC)
@@ -138,6 +212,12 @@ def due_readings(conn: sqlite3.Connection, now: dt.datetime,
         " resolve_after FROM signal_reading WHERE resolved = 0"
         " AND resolve_after <= ? ORDER BY resolve_after LIMIT ?",
         (cutoff.isoformat(), int(limit))).fetchall()
+    # The floor that was missing, applied in Python for the reason spelled out
+    # in `expire_stale_readings`: a reading pending through an outage must not
+    # be graded against whatever the price happens to be when the bot returns.
+    rows = [r for r in rows
+            if dt.datetime.fromisoformat(r["resolve_after"])
+            > stale_cutoff(now, float(r["horizon_min"]))]
     out = []
     for r in rows:
         out.append(ReadingRow(
@@ -188,7 +268,13 @@ def score_by_tag(conn: sqlite3.Connection, *, market_date: dt.date | None = None
     Only readings at least ``horizon_min`` apart are counted as independent, and
     a greedy left-to-right pass over the ordered readings is what selects them.
     """
-    where, args = "WHERE resolved = 1", []
+    # `correct IS NOT NULL` is load-bearing. A reading closed out by
+    # `expire_stale_readings` is `resolved = 1` with a NULL verdict, and the
+    # row-reading below does `int(r["correct"] or 0)` -- so without this clause
+    # every reading an outage swallowed would be counted as a LOSS, which is
+    # the poisoning this whole change exists to prevent, arriving by the other
+    # door.
+    where, args = "WHERE resolved = 1 AND correct IS NOT NULL", []
     if market_date is not None:
         where += " AND market_date = ?"
         args.append(market_date.isoformat())
