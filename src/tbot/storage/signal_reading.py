@@ -97,7 +97,21 @@ def record_reading(conn: sqlite3.Connection, *, cycle_at: dt.datetime,
     """
     if direction not in ("up", "down") or spot_at is None or spot_at <= 0:
         return False
-    resolve_after = cycle_at + dt.timedelta(minutes=float(horizon_min))
+    if cycle_at.tzinfo is None:
+        # A naive timestamp is an error, not a default-to-UTC: guessing a zone
+        # is how sessions end up an hour wrong.
+        return False
+    # STORED IN UTC, because these columns are compared as TEXT by SQLite and a
+    # mixed-offset ISO string does not sort by instant. `cycle_at` arrives on
+    # the engine's clock, which is Eastern, so `2026-09-18T09:40:56-04:00` was
+    # being compared against a UTC `2026-09-18T13:36:00+00:00` -- and "09:40"
+    # sorts before "13:36", so every reading looked due the moment it was
+    # written. It resolved in its own cycle against its own spot: all 70 rows of
+    # the first live session recorded a realised move of exactly 0.0, which
+    # scored a signal AND its inverse at 0% simultaneously, an impossibility
+    # that is what exposed it.
+    cycle_utc = cycle_at.astimezone(dt.UTC)
+    resolve_after = cycle_utc + dt.timedelta(minutes=float(horizon_min))
     with write_lock():
         conn.execute(
             "INSERT INTO signal_reading (cycle_at, market_date, tag, direction,"
@@ -106,7 +120,7 @@ def record_reading(conn: sqlite3.Connection, *, cycle_at: dt.datetime,
             " ON CONFLICT (cycle_at, tag, horizon_min) DO UPDATE SET"
             " direction=excluded.direction, confidence=excluded.confidence,"
             " acted_on=excluded.acted_on, spot_at=excluded.spot_at",
-            (cycle_at.isoformat(), market_date.isoformat(), tag, direction,
+            (cycle_utc.isoformat(), market_date.isoformat(), tag, direction,
              None if confidence is None else float(confidence),
              1 if acted_on else 0, float(spot_at), spot_source,
              float(horizon_min), resolve_after.isoformat(), utcnow_iso()))
@@ -116,11 +130,14 @@ def record_reading(conn: sqlite3.Connection, *, cycle_at: dt.datetime,
 def due_readings(conn: sqlite3.Connection, now: dt.datetime,
                  limit: int = 2000) -> list[ReadingRow]:
     """Unresolved readings whose horizon has elapsed."""
+    # Compared in UTC against UTC. See `record_reading` for what a mixed-offset
+    # comparison did to the first live session.
+    cutoff = now.astimezone(dt.UTC) if now.tzinfo else now.replace(tzinfo=dt.UTC)
     rows = conn.execute(
         "SELECT id, cycle_at, tag, direction, confidence, spot_at, horizon_min,"
         " resolve_after FROM signal_reading WHERE resolved = 0"
         " AND resolve_after <= ? ORDER BY resolve_after LIMIT ?",
-        (now.isoformat(), int(limit))).fetchall()
+        (cutoff.isoformat(), int(limit))).fetchall()
     out = []
     for r in rows:
         out.append(ReadingRow(
@@ -145,6 +162,12 @@ def resolve_reading(conn: sqlite3.Connection, row: ReadingRow, *,
     if spot_now is None or spot_now <= 0 or not row.spot_at:
         return False
     move = (float(spot_now) - row.spot_at) / row.spot_at
+    if move == 0.0:
+        # Neither right nor wrong, and scoring it as wrong marks every reading
+        # AND its mirror incorrect at once -- which is what made the timezone
+        # bug above visible rather than plausible. Left unresolved so a later
+        # cycle with a moved price can settle it honestly.
+        return False
     correct = (move > 0) if row.direction == "up" else (move < 0)
     with write_lock():
         conn.execute(

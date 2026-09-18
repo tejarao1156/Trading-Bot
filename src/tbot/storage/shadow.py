@@ -141,6 +141,18 @@ def record_shadow_candidate(conn: sqlite3.Connection, *,
     resolution already written by :func:`resolve_prediction`.
     """
     now = utcnow_iso()
+    # STORED IN UTC. These columns are compared as TEXT by SQLite, and an ISO
+    # string does not sort by instant across offsets: the engine's clock is
+    # Eastern, so `2026-09-18T11:54:00-04:00` sorted before a UTC
+    # `2026-09-18T14:40:00+00:00` although it is 15:54 UTC and therefore later.
+    # Every prediction read as due the moment it was written and resolved inside
+    # its own cycle. Found 2026-09-18 in the sibling `signal_reading` table,
+    # where the same defect scored a signal and its own mirror both wrong --
+    # an impossibility, which is what made it visible.
+    if cycle_at.tzinfo is not None:
+        cycle_at = cycle_at.astimezone(dt.UTC)
+    if resolve_after.tzinfo is not None:
+        resolve_after = resolve_after.astimezone(dt.UTC)
     try:
         with write_lock():
             conn.execute(
@@ -186,7 +198,8 @@ def pending_predictions(conn: sqlite3.Connection, now: dt.datetime,
         """SELECT * FROM shadow_prediction
              WHERE resolved = 0 AND resolve_after <= ?
              ORDER BY resolve_after ASC LIMIT ?""",
-        (now.isoformat(), limit),
+        # Compared in UTC against UTC; see `record_shadow_candidate`.
+        ((now.astimezone(dt.UTC) if now.tzinfo else now).isoformat(), limit),
     ).fetchall()
     return [_row_to_prediction(r) for r in rows]
 
