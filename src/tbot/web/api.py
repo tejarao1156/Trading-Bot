@@ -2185,7 +2185,12 @@ def _realtime_spot(state: DashboardState) -> dict[str, Any]:
                 "realtime_why": "no source answered inside its freshness window"}
     return {
         "realtime_spot": float(price),
-        "realtime_sources": sorted(getattr(r, "name", "?") for r in fresh),
+        # `SpotReading.source`, not `.name`. The first version read `.name`,
+        # defaulted to "?" and rendered "? ?" on the live page while every test
+        # passed -- because the test double had the attribute the real class
+        # does not. A fixture that is kinder than production is how a live path
+        # stays broken behind a green suite.
+        "realtime_sources": sorted(r.source for r in fresh),
         "realtime_age_s": min((r.age_s(now) for r in fresh), default=None),
         "realtime_disagreement": disagree,
     }

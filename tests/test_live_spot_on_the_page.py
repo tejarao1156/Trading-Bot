@@ -18,13 +18,20 @@ import pathlib
 from tbot.web.api import _realtime_spot
 
 
-class _Reading:
-    def __init__(self, name, age):
-        self.name = name
-        self._age = age
+def _Reading(source, age):
+    """A REAL `SpotReading`, not a hand-rolled stand-in.
 
-    def age_s(self, now):
-        return self._age
+    The first version of this test used a double carrying `.name`, which
+    `SpotReading` does not have. `_realtime_spot` read `.name`, defaulted to
+    "?", and shipped "? ?" to the live header while this file stayed green.
+    Building the genuine object is what makes the test able to fail.
+    """
+    import datetime as _dt
+
+    from tbot.data.spot import SpotReading
+    return SpotReading(price=1.0, source=source,
+                       at=_dt.datetime.now(_dt.UTC) - _dt.timedelta(seconds=age),
+                       conf=None)
 
 
 class _Rotation:
@@ -50,10 +57,11 @@ class _State:
 
 def test_the_live_price_is_served_when_sources_answer():
     got = _realtime_spot(_State(_Rotation(
-        363.20, [_Reading("pyth", 0.4), _Reading("stockanalysis", 1.2)])))
+        363.20, [_Reading("pyth", 0.4), _Reading("stockanalysis", 30.0)])))
     assert got["realtime_spot"] == 363.20
-    assert got["realtime_sources"] == ["pyth", "stockanalysis"]
-    assert got["realtime_age_s"] == 0.4, "the freshest source dates the quote"
+    assert got["realtime_sources"] == ["pyth", "stockanalysis"], (
+        "source names came back wrong -- this is what rendered '? ?' live")
+    assert got["realtime_age_s"] < 5.0, "the freshest source dates the quote"
     assert got["realtime_disagreement"] == 0.02
 
 
