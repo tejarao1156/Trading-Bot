@@ -127,3 +127,65 @@ def test_a_shock_never_becomes_an_order():
         "a shock reading must be recorded as NOT having cleared the bar")
     for forbidden in ("OrderIntent", "submit(", "intents.append"):
         assert forbidden not in body, f"the shock path touches {forbidden}"
+
+
+# ------------------------------------------------------- seen on the screen
+def test_the_shock_is_published_served_and_rendered():
+    """An event lasting minutes that appears nowhere is the same as not existing.
+
+    It was recorded into the graded record and written to the log, and the log
+    is not a place anyone is watching during the two minutes a shock is live.
+    """
+    import tbot.app as app_mod
+    import tbot.web.api as api_mod
+    from tbot.web.api import DashboardState
+
+    assert "shock" in DashboardState.__dataclass_fields__, (
+        "the dashboard cannot carry a shock")
+
+    app_src = pathlib.Path(app_mod.__file__).read_text()
+    assert "self.dashboard.shock = sk" in app_src, "the cycle publishes nothing"
+
+    api_src = pathlib.Path(api_mod.__file__).read_text()
+    assert '"shock": (None if state.shock is None else {' in api_src, (
+        "/api/market does not serve it")
+
+    page = (pathlib.Path(api_mod.__file__).parent / "static" / "index.html").read_text()
+    assert 'id="c-shock"' in page, "there is no chip to show it"
+    assert "SHOCK UP" in page and "SHOCK DOWN" in page
+
+
+def test_a_dump_is_not_coloured_green():
+    """Colouring both directions green would be the page cheering a fall."""
+    import tbot.web.api as api_mod
+
+    page = (pathlib.Path(api_mod.__file__).parent / "static" / "index.html").read_text()
+    body = page[page.index("const el=$(\"c-shock\")"):][:900]
+    assert 'up?"up":"neg"' in body.replace(" ", ""), (
+        "direction does not drive the colour")
+
+
+def test_the_banner_never_reads_as_a_buy_signal():
+    """The page must not contradict its own evidence.
+
+    42.5-47.2% continuation against a ~53% requirement, flat in every feature
+    bucket. A chip reading "BUY" would be the dashboard recommending the one
+    thing this repository has measured as losing.
+    """
+    import tbot.web.api as api_mod
+
+    page = (pathlib.Path(api_mod.__file__).parent / "static" / "index.html").read_text()
+    body = page[page.index("const el=$(\"c-shock\")"):][:1200]
+    assert "watching" in body, "the chip does not say it is only watching"
+    for forbidden in ("BUY", "SELL", "ENTER", "opportunity"):
+        assert forbidden not in body, f"the shock chip says {forbidden!r}"
+
+
+def test_a_stale_shock_chip_is_cleared():
+    """Published every cycle including the None, or the banner outlives the move."""
+    import tbot.web.api as api_mod
+
+    page = (pathlib.Path(api_mod.__file__).parent / "static" / "index.html").read_text()
+    body = page[page.index("const el=$(\"c-shock\")"):][:600]
+    assert "el.hidden=true" in body.replace(" ", ""), (
+        "the chip is never hidden again once shown")

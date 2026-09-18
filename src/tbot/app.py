@@ -876,6 +876,11 @@ class Application:
                     result.signal_readings.append(
                         (sk.tag, sk.direction, abs(sk.move), False))
                     log.info("shock: %s", sk.describe())
+                if self.dashboard is not None:
+                    # Published every cycle, including the None that clears a
+                    # stale banner. A shock chip left showing after the move is
+                    # over is worse than no chip.
+                    self.dashboard.shock = sk
         except Exception:
             log.exception("shock read failed; cycle unaffected")
 

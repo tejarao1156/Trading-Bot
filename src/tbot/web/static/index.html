@@ -219,6 +219,7 @@
   <span class="chip" id="c-spot">—</span>
   <span class="chip" id="c-ext">—</span>
   <span class="chip" id="c-drive">drive —</span>
+  <span class="chip" id="c-shock" hidden></span>
   <span class="chip" id="c-chain">—</span>
   <!-- Silent while the page is one cycle, loud when it is not. `/api/status`
        reports whether the parts of the cycle the handlers read agreed with
@@ -2176,6 +2177,30 @@ async function refresh(){
   // they agree to pennies; when they answer, that is what belongs here.
   // When they do not, the chain's number is shown with its age attached rather
   // than silently, because stale data is always visibly stale.
+  // A shock is an event lasting minutes; it was being recorded and logged and
+  // shown nowhere, which for something that short is the same as not existing.
+  // UP is green and DOWN is red -- a dump is not good news, and colouring both
+  // green would be the panel cheering a fall.
+  //
+  // The label says WATCHING, not a call to act. Buying the direction of a fast
+  // move measured 42.5-47.2% against the ~53% an option needs, and the
+  // conditional version was flat in every feature bucket, so a banner that read
+  // like a buy signal would be the page contradicting its own evidence.
+  (function(){
+    const el=$("c-shock"); if(!el) return;
+    const s=mk&&mk.shock;
+    if(!s){ el.hidden=true; el.textContent=""; return; }
+    const up=s.direction==="up";
+    el.hidden=false;
+    el.className="chip "+(up?"up":"neg");
+    el.textContent=(up?"▲ SHOCK UP ":"▼ SHOCK DOWN ")
+      +(Number(s.move)*100).toFixed(2)+"% / "
+      +Math.round(Number(s.window_min))+"m · watching";
+    el.title=String(s.text||"")
+      +" — recorded and graded, NOT traded: buying the direction of a fast move"
+      +" measures 42.5-47.2% against the ~53% an option needs.";
+  })();
+
   if(mk&&mk.available){
     if(mk.realtime_spot!=null){
       const n=(mk.realtime_sources||[]).length;
@@ -2482,7 +2507,15 @@ async function refresh(){
   const cd=$("closed");cd.innerHTML="";
   for(const c of (cl||[])){
     const tr=document.createElement("tr");
-    tr.innerHTML=`<td>${esc(String(c.symbol||"").slice(-9))}</td>`
+    // The expiry, not just the right and strike. `slice(-9)` renders
+    // TSLA260921P00355000 and TSLA260928P00355000 as the same "P00355000", so
+    // two different contracts were indistinguishable in the one panel whose job
+    // is to list them -- and this book has re-traded the same strike across
+    // expiries. Time reads Eastern now, like the venue's own statements.
+    const ex=occExpiry(c.symbol);
+    tr.innerHTML=`<td>${esc(String(c.symbol||"").slice(-9))}`
+      +(ex?` <span class="muted" title="expires ${esc(ex.iso)}">${esc(ex.short)}</span>`:"")
+      +`</td>`
       +`<td class="muted">${esc(c.venue||"unknown")}</td>`
       +`<td class="${c.realised>0?'pos':c.realised<0?'neg':''}">${money(c.realised)}</td>`
       +`<td class="muted">${money(c.fees)}</td>`

@@ -57,3 +57,7 @@ htmlcov/
 
 # agent worktrees and session state
 .claude/
+
+# Rotated copies of the same file. `webull_*.log` does not match
+# `webull_trade_sdk.log.2026-09-14_00`, so one appeared untracked.
+webull_*.log.*

@@ -590,6 +590,13 @@ class DashboardState:
     regime_reader: object | None = None
     chain_router: object | None = None
     spot_rotation: object | None = None
+    shock: object | None = None
+    """The current mid-session shock reading, or None. See `compute/shock.py`.
+
+    Published so it can be SEEN. It was recorded and logged and appeared nowhere
+    on the page, which for an event lasting minutes is the same as not existing.
+    """
+
     forecast: object | None = None
     """The current price band from `tbot.compute.forecast`, or None.
 
@@ -2882,7 +2889,64 @@ def create_app(state: DashboardState) -> FastAPI:
 
     @app.get("/api/closed")
     def closed(limit: int = 20) -> list[dict[str, Any]]:
-        """Closed round trips: what was paid, what it sold for, what was made."""
+        """Closed round trips: what was paid, what it sold for, what was made.
+
+        Read from the LEDGER, never from `portfolio.positions`. That mapping is
+        keyed by symbol (`Mapping[str, Position]`), so a contract traded more
+        than once keeps only its most recent round trip, and the `realised` it
+        carries is cumulative over every round trip that contract has ever had.
+        Measured on the live book on 2026-09-18: **13 round trips rendered as 8
+        rows**, three of them merged into one.
+
+        Worse, the filter was `not p.is_open`, so re-entering a contract hid its
+        completed history entirely -- replayed against the real fill sequence,
+        **three finished round trips were missing from this page at once** while
+        a re-entered contract was open. The operator asked why not all the
+        trades were showing; this is the answer, and it was at its worst exactly
+        when the bot was busiest.
+
+        `/api/trades` has always read `load_round_trips`, so the same page
+        showed 13 trades in one panel and 8 in another. One source now.
+        """
+        conn = state.conn
+        if conn is not None:
+            try:
+                trips, _orphans = load_round_trips(conn)
+            except Exception:
+                # `load_round_trips` logs and returns empty on a ledger it
+                # cannot read; an unexpected failure here falls through to the
+                # book rather than 500ing a panel.
+                log.exception("could not read round trips for /api/closed")
+            else:
+                # Sorted on the datetimes, not on their ISO strings. Eastern
+                # offsets change at a DST boundary (-05:00 to -04:00), and
+                # comparing those as text puts an autumn trade before a summer
+                # one -- the same class of bug that silently resolved every
+                # signal reading against the wrong clock last week.
+                trips = sorted(trips, key=lambda t: t.closed_at, reverse=True)
+                return [
+                    {
+                        "symbol": t.occ_symbol,
+                        "venue": t.venue,
+                        "bought_at": t.opened_at.astimezone(ET).isoformat(),
+                        "sold_at": t.closed_at.astimezone(ET).isoformat(),
+                        # Gross, because `fees` is its own column beside it.
+                        "realised": round(t.gross, 2),
+                        "fees": round(t.fees, 4),
+                        # Eastern, matching `/api/trades` and matching the
+                        # venue's own statements. These were served in UTC while
+                        # the panel beside them served Eastern, so one trade
+                        # appeared on the same page four hours apart and neither
+                        # column could be checked against Webull.
+                        "opened_at": t.opened_at.astimezone(ET).isoformat(),
+                        "closed_at": t.closed_at.astimezone(ET).isoformat(),
+                    }
+                    for t in trips[:limit]
+                ]
+
+        # No ledger: the book is all there is. It under-reports for the reasons
+        # above and cannot be made to do better, so it is the fallback and never
+        # the source.
         pf = state.portfolio
         if pf is None:
             return []
@@ -3329,6 +3393,19 @@ def create_app(state: DashboardState) -> FastAPI:
             # renders a fifteen-minute-old number with no age beside it is the
             # dashboard that looks fine while the feed is behind.
             **_realtime_spot(state),
+            # A sudden move, for the banner. Carried with `acted` FALSE always:
+            # buying the direction of a fast move measured 42.5-47.2% against
+            # the ~53% an option needs, so this is recorded and graded, never
+            # traded, and the page must not imply otherwise.
+            "shock": (None if state.shock is None else {
+                "direction": state.shock.direction,
+                "move": state.shock.move,
+                "window_min": state.shock.window_min,
+                "reference": state.shock.reference,
+                "spot": state.shock.spot,
+                "text": state.shock.describe(),
+                "acted": False,
+            }),
             "snapshot_ts": snap.snapshot_ts.isoformat(),
             "data_age_s": snap.data_age_s,
             "age_is_measured": snap.age_is_measured,
