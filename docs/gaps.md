@@ -189,10 +189,49 @@ are **18**.
   `AccountType` is only `MARGIN`/`CASH`. The sandbox endpoint *is* the paper
   environment. If picked up: production keys reach only the quotes host, through a
   class with no `submit` method, with a test asserting the trading host is sandbox.
-- **Webull market-data subscription (~$10–15/mo).** The OpenAPI exposes no
-  market-data entitlement endpoint at all; `/app/subscriptions/list` returns 404;
-  and a sandbox environment may ignore account entitlements by design. Tradier is
-  roughly a third the price with real-time OPRA confirmed.
+- **Webull market-data subscription — PRICED WRONG HERE, and corrected
+  2026-09-18.** This row said "~$10-15/mo" and that figure was an estimate that
+  then got quoted back as though it were researched. Webull's own market-data
+  page says **OPRA Real-Time is $2.99/month for non-professional users**, $45 for
+  professional — and **complimentary for any month in which the account trades
+  options at least once**. This bot placed 24 option fills in September, so the
+  complimentary tier covers it and the realistic price is **$0**.
+
+  Everything else on that page is irrelevant to this system and should not be
+  bought: NBBO for stocks is $9.99/mo and pyth+stockanalysis already agree to
+  $0.0076 at sub-second age; Level 2 TotalView is equity depth this bot never
+  reads; Level 1 NASDAQ Basic is already free and already covered.
+
+  **Measured on the live account, 2026-09-18**, using the SDK already pinned as
+  an optional dependency and the credentials already in use:
+  `OptionMarketData.get_option_snapshot(["TSLA260921C00370000"], "US_OPTION")`
+  answers, and returns `bid 1.39 / ask 1.41`, **`bid_size 4 / ask_size 116`**,
+  vendor greeks (delta, gamma, theta, vega, rho, imp_vol), `open_interest`,
+  `quote_time`, and `delay_minutes: 15`. The timestamp confirms the delay
+  independently -- `quote_time` read 12:42:18 ET against a 12:57:53 clock, 15.6
+  minutes.
+
+  **Two gaps close on the FREE tier, before any subscription.** §1.2 (no quote
+  sizes -- the reason all 12 round trips are one-lots and position sizing has
+  never been exercised) is answered by `bid_size`/`ask_size`. Half of §1.1 is
+  answered by `quote_time`, which makes staleness **measured** rather than
+  assumed and would finally give R9's freshness gate something real to read
+  after 0 firings in 1,512 cycles. Webull's book on the contract the bot would
+  actually buy also showed **$2.00 round-trip friction against the $3.00 the
+  bot's own chain assumed**.
+
+  **The open question, and it must be answered first:** the credentials point at
+  `api.sandbox.webull.com`, and an entitlement bought on a real account may not
+  reach the sandbox. There is no endpoint to ask -- `/app/subscriptions/list`
+  still 404s -- so the only test is to complete the in-app OPRA questionnaire
+  (Markets -> stock -> Options -> Options Chain -> "Get Started") and re-read
+  `delay_minutes`. 15 -> 0 means it works. That test costs nothing and must come
+  before the adapter is written, or the adapter may be built for a feed this
+  account cannot receive.
+
+  **Scheduled by the operator for the end of the week commencing 2026-09-21.**
+  Nothing in `src/tbot/data/` reads a Webull quote today, so the subscription
+  alone changes nothing until that adapter exists.
 
 ---
 
