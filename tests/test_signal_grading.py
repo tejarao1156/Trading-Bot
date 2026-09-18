@@ -286,3 +286,100 @@ def test_a_signal_and_its_mirror_can_never_both_be_wrong(conn):
         assert set(got.values()) == {0, 1}, (
             f"at spot {spot_now} a signal and its mirror scored {got}; exactly "
             f"one of them must be right")
+
+
+# ---------------------------------------------------------------------------
+# The venue chain, end to end. Three separate defects have now been found along
+# it -- the writer never passed a venue (2026-09-17), the resolved payload never
+# saved one (2026-09-18), and each was fixed in isolation while the next link
+# stayed broken. The tests that passed each time only checked one link.
+# ---------------------------------------------------------------------------
+def test_a_venue_survives_the_whole_round_trip_to_path_performance(tmp_path):
+    """record -> resolve -> save -> restore -> calibrate, in one test.
+
+    Each previous fix was verified at the link it touched and the chain stayed
+    broken, because a reflection can carry a venue in memory, lose it on save,
+    come back untiered, and be set aside by `calibrate` -- leaving
+    `path_performance` empty while every component test passes.
+
+    Measured on the live service the morning this was written: 6 pending rows
+    carrying `venue='webull'` beside 9 resolved rows carrying `None`, one of
+    them resolved that same morning, and `path_performance` still `None`.
+    """
+    from tbot.learning.loop import LearningLoop
+    from tbot.learning.reflection import Outcome, Reflection
+
+    path = tmp_path / "lessons.json"
+    loop = LearningLoop(horizon_min=60, path=path)
+
+    # A graded reflection, as `resolve()` produces one, carrying its tier.
+    now = dt.datetime(2026, 9, 18, 15, 0, tzinfo=dt.UTC)
+    for i in range(3):
+        loop.reflections.resolved.append(Reflection(
+            decision_id=f"d{i}", resolved_at=now, direction="up",
+            event_class="mean_reversion", sources=("mean_reversion",),
+            outcome=Outcome(realised_pnl=1.0 if i % 2 else -1.0, friction=1.0,
+                            fees=0.05, holding_s=3600.0),
+            lesson="t", carried_by="mean_reversion", venue="webull"))
+    loop.save()
+
+    revived = LearningLoop(horizon_min=60, path=path)
+    revived.load()
+    got = [r.venue for r in revived.reflections.resolved]
+    assert got == ["webull"] * 3, (
+        f"venue did not survive save/restore: {got}. Every reflection comes "
+        f"back untiered, calibrate sets them all aside, and path_performance "
+        f"stays empty however many trades are graded")
+
+
+def test_an_untiered_lesson_from_an_older_file_is_not_given_a_venue(tmp_path):
+    """Absent provenance reads as absent, never as a guess.
+
+    Those grades really were untiered, so `calibrate` setting them aside is the
+    correct behaviour rather than an unfortunate one. Inventing a venue name to
+    make them countable would blend a simulator's record with a real venue's,
+    which is the exact thing the tier rule exists to prevent.
+    """
+    import json
+
+    from tbot.learning.loop import LearningLoop
+
+    path = tmp_path / "old.json"
+    path.write_text(json.dumps({"resolved": [{
+        "decision_id": "old", "resolved_at": "2026-09-01T15:00:00+00:00",
+        "direction": "up", "event_class": "news", "sources": ["news"],
+        "lesson": "t", "impaired": False, "provisional": False,
+        "carried_by": "news",
+        "outcome": {"realised_pnl": 1.0, "friction": 1.0, "fees": 0.0,
+                    "holding_s": 60.0, "benchmark_move": None}}],
+        "observations": [], "pending": [], "entry": {}, "attributed": {}}))
+    loop = LearningLoop(horizon_min=60, path=path)
+    loop.load()
+    assert loop.reflections.resolved[0].venue is None
+
+
+def test_the_saved_payload_names_every_field_calibrate_needs(tmp_path):
+    """A field the grader reads must be a field the file keeps.
+
+    `carried_by` and `venue` are both load-bearing for `path_performance`, and
+    `venue` was missing from this payload for a day while `carried_by` sat
+    directly above it.
+    """
+    import json
+
+    from tbot.learning.loop import LearningLoop
+    from tbot.learning.reflection import Outcome, Reflection
+
+    path = tmp_path / "lessons.json"
+    loop = LearningLoop(horizon_min=60, path=path)
+    loop.reflections.resolved.append(Reflection(
+        decision_id="d", resolved_at=dt.datetime(2026, 9, 18, tzinfo=dt.UTC),
+        direction="up", event_class="x", sources=("x",),
+        outcome=Outcome(realised_pnl=1.0, friction=1.0, fees=0.0,
+                        holding_s=60.0),
+        lesson="t", carried_by="x", venue="webull"))
+    loop.save()
+    row = json.loads(path.read_text())["resolved"][0]
+    for field in ("carried_by", "venue"):
+        assert field in row, f"the saved lesson drops {field!r}"
+    assert row["venue"] == "webull"

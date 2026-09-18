@@ -573,6 +573,21 @@ class LearningLoop:
                      "sources": list(r.sources), "lesson": r.lesson,
                      "impaired": r.impaired, "provisional": r.provisional,
                      "carried_by": r.carried_by,
+                     # The TIER. Without it every reflection comes back from
+                     # disk untiered, `calibrate` sets all of them aside rather
+                     # than average a simulator's wins with a venue's losses,
+                     # and `path_performance` stays empty forever -- so
+                     # `earned_confidence` reads "never graded" on every path
+                     # and returns the prior unchanged.
+                     #
+                     # This is the same defect as the one fixed in `record` on
+                     # 2026-09-17, one layer deeper: the writer was given a
+                     # venue and the PENDING payload was taught to persist it,
+                     # while the RESOLVED payload beside it was not. Measured
+                     # 2026-09-18: 6 pending rows carrying venue='webull' and 9
+                     # resolved rows carrying None, one of them resolved that
+                     # same morning.
+                     "venue": r.venue,
                      "outcome": {"realised_pnl": r.outcome.realised_pnl,
                                  "friction": r.outcome.friction,
                                  "fees": r.outcome.fees,
@@ -688,6 +703,12 @@ class LearningLoop:
                     # Older logs predate the field; they were all news-path
                     # trades, because that was the only path there was.
                     carried_by=row.get("carried_by", "news"),
+                    # `None` for a file written before the field existed, which
+                    # is the honest reading: those grades really were untiered,
+                    # and `calibrate` setting them aside is correct rather than
+                    # unfortunate. Never defaulted to a venue name -- inventing
+                    # provenance is worse than admitting there is none.
+                    venue=row.get("venue"),
                 ))
             except Exception as exc:
                 skipped += 1
