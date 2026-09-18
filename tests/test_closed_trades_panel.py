@@ -40,19 +40,20 @@ OTHER = "TSLA260928P00355000"
 identically, because it printed only the last nine characters of the symbol."""
 
 
-def _pair(conn, occ, key, *, buy_at, sell_at, buy=1.00, sell=1.50):
+def _pair(conn, occ, key, *, buy_at, sell_at, buy=1.00, sell=1.50,
+          venue="webull"):
     """One complete round trip in the ledger: bought, then sold."""
     for tag, qty, px, at in (("in", 1, buy, buy_at), ("out", -1, sell, sell_at)):
         record_order(conn, PlacedOrder(
-            order_id=f"webull-{key}-{tag}", idempotency_key=f"{key}-{tag}",
+            order_id=f"{venue}-{key}-{tag}", idempotency_key=f"{key}-{tag}",
             status=OrderStatus.FILLED,
             intent=OrderIntent(legs=[Leg(quote=quote(), side=Side.BUY)],
                                quantity=1, limit_price=px,
                                submitted_at=TRADING_TS, profit_target=1000.0),
             submitted_at=TRADING_TS,
             fills=[Fill(occ_symbol=occ, quantity=qty, price=px, fees=0.05,
-                        filled_at=at, venue="webull")],
-            venue="webull"))
+                        filled_at=at, venue=venue)],
+            venue=venue))
 
 
 def _open(conn, occ, key, *, at, px=1.00):
@@ -167,3 +168,42 @@ def test_a_closed_row_says_when_it_was_bought(ledger):
     (row,) = _client(ledger).get("/api/closed").json()
     assert row["bought_at"] and row["sold_at"]
     assert row["bought_at"][11:19] == "09:54:00"
+
+
+# ------------------------------------------- the headline nobody could check
+def test_realised_pnl_is_reported_per_venue_and_never_summed_across_them(ledger):
+    """The operator compared Webull's account screen with this panel and they
+    could not be reconciled: the headline added ONE simulator round trip from
+    before the venue went live to twelve real ones, so the number on the page
+    described no account that exists.
+
+    "Data provenance travels with every result and tiers are never blended."
+    """
+    t0 = dt.datetime(2026, 9, 18, 13, 54, tzinfo=dt.UTC)
+    _pair(ledger, OCC, "sim", buy_at=t0, sell_at=t0 + dt.timedelta(minutes=20),
+          buy=1.00, sell=0.50, venue="simulator")
+    _pair(ledger, OTHER, "real", buy_at=t0 + dt.timedelta(hours=1),
+          sell_at=t0 + dt.timedelta(hours=1, minutes=20), buy=1.00, sell=2.00,
+          venue="webull")
+
+    body = _client(ledger).get("/api/account").json()
+    split = {r["venue"]: r for r in body["realised_by_venue"]}
+    assert set(split) == {"simulator", "webull"}, \
+        "the two tiers are not being carried separately"
+    assert split["webull"]["net"] == pytest.approx(100.0 - 0.10)
+    assert split["simulator"]["net"] == pytest.approx(-50.0 - 0.10)
+    assert split["simulator"]["simulated"] is True
+    assert split["webull"]["simulated"] is False
+    # The real venue leads, because it is the only figure a statement can be
+    # checked against.
+    assert body["realised_by_venue"][0]["venue"] == "webull"
+
+
+def test_the_simulator_venue_name_matches_the_broker(ledger):
+    """`SIMULATED_VENUES` is spelled out in the API. If `SimulatedBroker.venue`
+    were ever renamed, the split would silently start reporting the simulator
+    as a real venue -- which is the exact blending this exists to prevent."""
+    from tbot.broker.simulator import SimulatedBroker
+    from tbot.web.api import SIMULATED_VENUES
+
+    assert SimulatedBroker.venue in SIMULATED_VENUES

@@ -2344,8 +2344,23 @@ async function refresh(){
 
   // ---- account
   if(acct&&acct.available){
+    // Realised P&L is shown PER VENUE and never summed across them. The
+    // operator held Webull's account screen beside this panel and the two could
+    // not be reconciled, because the single figure added one simulator round
+    // trip from before the venue went live to twelve real ones. A simulator is
+    // its own counterparty; its result is not evidence about a market, and
+    // "tiers are never blended". The venue row is the only one that can be
+    // checked against a statement, so it leads.
+    const vsplit=(acct.realised_by_venue||[]);
+    const pnlRows = vsplit.length
+      ? vsplit.map(v=>[
+          `Realised · ${esc(v.venue)}${v.simulated?' <span class="muted">(paper)</span>':''}`,
+          `<span class="${v.simulated?'muted':(v.net>0?'pos':v.net<0?'neg':'')}">`
+            +`${money(v.net)}</span> <span class="muted">${v.trips} trade`
+            +`${v.trips===1?'':'s'}</span>`])
+      : [["Realised",`<span class="${acct.realised_pnl>0?'pos':acct.realised_pnl<0?'neg':''}">${money(acct.realised_pnl)}</span>`]];
     kv($("account"),[["Equity",money(acct.equity)],["Cash",money(acct.cash)],
-      ["Realised",`<span class="${acct.realised_pnl>0?'pos':acct.realised_pnl<0?'neg':''}">${money(acct.realised_pnl)}</span>`],
+      ...pnlRows,
       ["Fees",money(acct.fees_paid)],["Open",acct.open_positions],
       ["Unpriceable",acct.unpriceable.length?acct.unpriceable.length+" ⚠":"none"]]);
     const sh=acct.friction_budget?Math.min(1,acct.friction_today/acct.friction_budget):0;

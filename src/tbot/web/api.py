@@ -2555,6 +2555,54 @@ def _realtime_spot(state: DashboardState) -> dict[str, Any]:
     }
 
 
+SIMULATED_VENUES = frozenset({"simulator"})
+"""Venues whose results are not evidence about a market.
+
+A simulator is its own counterparty, so its wins say nothing about whether a
+price was available. Kept beside the real venues on the page and never added to
+them. `test_the_simulator_venue_name_matches_the_broker` pins this against
+`SimulatedBroker.venue` so the two cannot drift.
+"""
+
+
+def _realised_by_venue(conn) -> list[dict[str, Any]] | None:
+    """Realised P&L per venue, from the ledger. ``None`` when there is no store.
+
+    Read from round trips rather than the book because `Portfolio.positions` is
+    keyed by symbol and carries a `venue` that is reset on every re-open, so a
+    contract traded at two venues reports only the later one. `RoundTrip.venue`
+    names both halves and labels a mismatch `"<entry>-><exit>"` rather than
+    picking one.
+
+    Ordered with real venues first and the simulator last, so the figure a
+    statement can be checked against leads.
+    """
+    if conn is None:
+        return None
+    try:
+        trips, _orphans = load_round_trips(conn)
+    except Exception:
+        log.exception("could not read round trips for the venue split")
+        return None
+    agg: dict[str, dict[str, float]] = {}
+    for t in trips:
+        # `None` is provenance nobody recorded, and it is its own tier. Folding
+        # it into either real or simulated would be a positive claim about a
+        # fill that never carried one.
+        key = t.venue if t.venue else VENUE_UNKNOWN
+        row = agg.setdefault(key, {"trips": 0, "gross": 0.0, "fees": 0.0})
+        row["trips"] += 1
+        row["gross"] += t.gross
+        row["fees"] += t.fees
+    out = [{"venue": v, "trips": int(r["trips"]),
+            "gross": round(r["gross"], 2), "fees": round(r["fees"], 4),
+            "net": round(r["gross"] - r["fees"], 2),
+            "simulated": v in SIMULATED_VENUES}
+           for v, r in agg.items()]
+    out.sort(key=lambda r: (r["simulated"], -abs(r["net"])))
+    return out
+
+
 def create_app(state: DashboardState) -> FastAPI:
     app = FastAPI(title="Trading-Bot command centre", docs_url="/api/docs")
 
@@ -2694,6 +2742,21 @@ def create_app(state: DashboardState) -> FastAPI:
             "float_equity": pf.float_equity(marks),
             "realised_pnl": pf.realised_pnl,
             "fees_paid": pf.fees_paid,
+            # Split by the venue that executed it, never summed across.
+            # The operator held Webull's account screen (+$168.55) beside the
+            # dashboard (+$103.95) and the two could not be reconciled, because
+            # the headline adds ONE simulator round trip from before the venue
+            # went live (-$65.08) to twelve real Webull ones (+$169.03). A
+            # simulator is its own counterparty and its result is not evidence
+            # about a market: "Data provenance travels with every result and
+            # tiers are never blended."
+            #
+            # The totals above stay whole-book, because that is what the
+            # account holds and renaming them would answer a question about the
+            # mandate with a number about the account. The split sits beside
+            # them so the page can show the venue figure on its own, which is
+            # the only one comparable to a statement.
+            "realised_by_venue": _realised_by_venue(state.conn),
             "friction_today": pf.friction_spent(today),
             "friction_budget": budget,
             "open_positions": len(pf.open_positions),
