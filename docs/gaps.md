@@ -6,6 +6,9 @@ once eight features had merged, and again on **2026-09-17** (section 11).
 Nothing here is forgotten; each item is deferred with a reason, and a closed item
 says what closed it rather than vanishing.
 
+> **`docs/BACKLOG.md` is what to DO; this file is what is WRONG.** Every item
+> there names an owner and a next action.
+>
 > **Read section 11 first.** Sections 1 and 2 ask how well the bot executes.
 > Section 11 asks whether there is anything worth executing, and measures the
 > only strategy it trades at **chance** over 1,492 out-of-sample sessions. A

@@ -1,0 +1,134 @@
+# Backlog
+
+What is still to be done, who has to do it, and what it is worth. Every state
+below was verified against the running system on 2026-09-18 rather than
+remembered.
+
+`docs/gaps.md` records what is *wrong* and why. This records what to *do*.
+Nothing is listed here without an owner and a next action.
+
+---
+
+## 1. Webull real-time option data — **scheduled, end of week commencing 2026-09-21**
+
+**Worth:** the largest correctable error in the system. The option book is 15
+minutes stale, and TSLA moves a median **0.237% / $0.86** in 15 minutes (p90
+**0.761% / $2.76**, measured over 187,799 windows). Through the watchlist's own
+deltas that is **~$21 of mispricing per contract, against a $3.00 round-trip
+spread** — the staleness error is seven times the friction the bot optimises
+against.
+
+**Price, corrected 2026-09-18:** OPRA Real-Time is **$2.99/month**
+non-professional, **complimentary in any calendar month the account trades
+options at least once**. This bot placed 24 option fills in September, so the
+realistic cost is **$0**. (An earlier "~$10–15/mo" note in `gaps.md` was an
+estimate and was wrong.)
+
+| # | step | owner | state |
+|---|---|---|---|
+| 1.1 | Complete the in-app OPRA questionnaire — Markets → stock → Options → Options Chain → "Get Started". Answer **non-professional**; professional is $45/mo. | **operator** | not started |
+| 1.2 | Re-read `delay_minutes` on `get_option_snapshot`. **15 → 0 means the entitlement reached the API.** | either | **blocks 1.3** |
+| 1.3 | Write `src/tbot/data/webull_chain.py` — nothing in the data layer reads a Webull quote today | claude | blocked on 1.2 |
+| 1.4 | Register it in the chain router so it competes on measured quality every cycle | claude | blocked on 1.3 |
+| 1.5 | Test asserting `delay_minutes == 0` and that `age_is_measured` becomes True | claude | blocked on 1.3 |
+
+**Do 1.2 before 1.3.** The credentials point at `api.sandbox.webull.com`, an
+entitlement bought on a real account may not reach the sandbox, and there is no
+endpoint to ask — `/app/subscriptions/list` returns 404. The test is free; the
+adapter is not, and could be built for a feed this account cannot receive.
+
+**Already available on the FREE tier**, verified live: `bid_size`/`ask_size`
+(closes §1.2 — the reason all 12 round trips are one-lots and position sizing
+has never been exercised), `quote_time` (makes staleness measured rather than
+assumed, half of §1.1), vendor greeks, and a **$2.00 round-trip spread against
+the $3.00 the bot's own chain assumes**.
+
+---
+
+## 2. Step 7 of the standing sell — `protective_orders_enabled`
+
+**State:** `False`. **Owner: operator** — it needs someone watching the first
+time it arms, which is the whole reason it was left off.
+
+---
+
+## 3. Prod cutover
+
+**Owner: operator decision, claude to execute.** Not urgent while the profile is
+`paper`, and it must not be done silently: these are the two controls that stop
+real money.
+
+| setting | now | prod ceiling |
+|---|---|---|
+| `profile` | `paper` | `prod` |
+| `drawdown_halt_fraction` | 0.80 | **0.30** |
+| `kill_switch_daily_loss_fraction` | 0.50 | **0.30** |
+
+`PROD_CEILINGS` clamps these automatically when the profile flips, so the risk
+is not forgetting them — it is flipping the profile without intending to.
+
+---
+
+## 4. `friction_paid` — 4 commits unmerged
+
+**Branch:** `worktree-wf_4537351e-809-2`. **Owner: claude.**
+
+One genuinely new field (`friction_paid`, so the spread is not charged twice)
+plus three commits of work that `main` has since reimplemented independently.
+Merging produced **10 conflicts across 5 files**, all of them parallel versions
+of fixes `main` already has.
+
+Deliberately not rushed: this is the learning loop, where three separate defects
+have already been found, and resolving parallel reimplementations at speed is
+exactly how the fourth gets introduced. Worth doing deliberately, outside market
+hours.
+
+---
+
+## 5. Credential rotation — **operator**
+
+`SUPABASE_DB_URL`, `OPENROUTER_API_KEY` and a Cloudflare token were exposed in a
+chat transcript. `.env` is mode 600 and gitignored, and no key has been printed
+since, but exposure is not undone by later care.
+
+---
+
+## 6. The option chain's own information — the one untested edge
+
+**Owner: claude. Not scheduled.**
+
+Every source of edge tested so far has been measured and found absent: direction
+at 2h (~50% over 1,492 out-of-sample sessions), direction at 5 min (0.5019
+against a 0.5051 base rate, calibration worse than a coin), 961 rule variants
+across six dimensions, volatility mispricing (short by a factor of **ten**),
+time-of-day friction, and the convexity of a long option.
+
+What has **not** been tested is the chain's own information — flow, put/call
+balance, skew, gamma exposure. The bot collects 4,882 contracts every cycle and
+has never mined one of them. It is a different information class from everything
+that failed, and the data is already being gathered for free.
+
+The prior should be low. Four false edges have died here, one of them this week.
+
+---
+
+## 7. Databento budget — informational
+
+**$1.96 of $100 spent** (grant is $125; the ceiling leaves $25 in hand).
+Estimates have run at exactly 1.00×. Historical only — there is no live licence
+on this account and every live gateway refuses, so this money buys research and
+nothing for the trading path.
+
+---
+
+## Closed this week, for context
+
+- Venue provenance through the learning loop — **three** separate defects, each
+  fixed at the link being looked at while the chain stayed broken.
+- `signal_reading` grading, so a bot making 3 round trips a day gathers hundreds
+  of independent observations instead.
+- A timezone comparison that resolved every prediction inside its own cycle.
+- The live price on the header, the buy threshold, a per-contract break-even,
+  and three panels that reported an absence without naming its cause.
+- The forecast band: 79.66% realised against 80% claimed, verified once on a
+  held-out block.
