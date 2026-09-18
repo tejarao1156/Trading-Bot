@@ -45,10 +45,45 @@ the $3.00 the bot's own chain assumes**.
 
 ---
 
-## 2. Step 7 of the standing sell — `protective_orders_enabled`
+## 2. Step 7 of the standing sell — **armed 2026-09-18, and the venue refused**
 
-**State:** `False`. **Owner: operator** — it needs someone watching the first
-time it arms, which is the whole reason it was left off.
+**Deferred to the prod cutover by the operator. Owner: claude at that point.**
+
+Armed on this host via the launchd plist (`TBOT_PROTECTIVE_ORDERS_ENABLED=true`),
+**not** by changing the shipped default — `DEFAULTS` stays `False` so CI,
+containers and fresh installs remain disarmed, and
+`test_the_protective_switch_ships_off_and_is_overridable_by_name` still passes.
+Arming is a host action, the same rule `TBOT_ALLOW_WEBULL` follows.
+
+**What we learned, which is the point of having armed it.** It attempted a real
+placement on a live position and logged:
+
+    NO STANDING SELL for TSLA260921P00355000: the venue answered none to a
+    placement under a7a8530616a631c99a25b15f2fcbc283. The position is closed by
+    this process's own exit
+
+This is the first order ever attempted through the adapter, and it is exactly the
+caveat `broker/webull.py` predicted: the venue's field names for a working
+order's status are read through **alias lists** rather than from an observed
+response, and anything unrecognised is treated as non-terminal and unfilled,
+never as a fill. We now have an observed response and it is not one the aliases
+recognise.
+
+The bot behaved correctly: it refused to claim protection it does not have,
+raised an alarm, retried the next cycle, and stated that the position is covered
+only by its own in-process exit. A version that shrugged and reported
+"protected" would have been the dangerous outcome.
+
+**Open question for prod:** is it the sandbox refusing stop-limit orders, or an
+unrecognised response shape? Diagnose against `api.webull.com` rather than
+`api.sandbox.webull.com`, since the sandbox may not support the order type at
+all.
+
+**Already correct and worth keeping:** the stop RATCHETS. It is priced at
+`-stop_fraction` of `max(entry, mark)` — the same 50% `should_exit` cuts at — so
+a position that runs has its stop pulled up behind it, and a retrace can never
+lower it. The operator asked whether the sell price updates with the market; it
+does, by design, once it can actually rest.
 
 ---
 
