@@ -502,6 +502,13 @@
   </section>
 
   <section class="s6">
+    <h2>How each strategy is grading
+      <span class="tag">per path, live venue fills only</span></h2>
+    <table><thead><tr><th>Strategy</th><th>W/N</th><th>Net</th>
+      <th>State</th></tr></thead><tbody id="learnpaths"></tbody></table>
+  </section>
+
+  <section class="s6">
     <h2>Refusal log <span class="tag" id="t-refusals"></span></h2>
     <div class="muted" style="font-size:10.5px;margin-bottom:6px" id="refusalnote"></div>
     <div class="scroll" style="max-height:220px">
@@ -2225,7 +2232,54 @@ async function refresh(){
   const rb=$("rejections");rb.innerHTML="";
   const ent=Object.entries(rj||{});
   for(const[c,v]of ent){const tr=document.createElement("tr");tr.innerHTML=`<td>${c}</td><td class="muted">${v}</td>`;rb.appendChild(tr)}
-  if(!ent.length)rb.innerHTML='<tr><td class="empty">nothing rejected</td></tr>';
+  // "nothing rejected" is TRUE and useless. A rejection only exists once a
+  // candidate has been proposed, so on a cycle where no strategy had a view
+  // this panel went blank at exactly the moment its question -- why is it not
+  // trading -- most needed an answer. The reason was already computed and
+  // served next door in /api/blockers, and read by nobody here.
+  // Per-strategy grading, beside the reason nothing traded. `insufficient`
+  // with a `needs` count is the honest state for a path that has not yet
+  // reached the sample floor -- it is not "nothing learned", it is "not enough
+  // yet", and the two read very differently to someone watching.
+  const pp=(lr&&lr.path_performance)||{};
+  const ppKeys=Object.keys(pp);
+  if(ppKeys.length){
+    const lb=$("learnpaths");
+    if(lb){
+      // Everything interpolated below is coerced to a Number or passed through
+      // `esc` first. The guard that failed this on its first draft is right to
+      // be strict: these values come off the wire, and "it is obviously a
+      // number" is exactly the assumption that stops being true later.
+      lb.innerHTML=ppKeys.map(k=>{
+        const v=pp[k]||{};
+        const n=Number(v.n)||0, wins=Number(v.wins)||0;
+        const needs=Number(v.needs)||0, net=Number(v.net_after_costs)||0;
+        const floor=n+needs;
+        const verdict=v.verdict==="insufficient"
+          ? `<span class="muted">${n}/${floor} graded</span>`
+          : esc(String(v.verdict||""));
+        return `<tr><td>${esc(k)}</td><td>${wins}/${n}</td>`
+          +`<td class="${net>0?'pos':'neg'}">${money(net)}</td>`
+          +`<td>${verdict}</td></tr>`;
+      }).join("");
+    }
+  }
+  if(!ent.length){
+    if(bl&&bl.binding_factor){
+      const best=bl.current_best==null?"?":(bl.current_factor_value!=null
+        ?bl.current_factor_value:bl.current_best);
+      rb.innerHTML=`<tr><td class="empty">nothing was proposed, so nothing was `
+        +`rejected</td></tr>`
+        +`<tr><td><b>${esc(bl.binding_factor)}</b> is the binding factor `
+        +`<span class="muted">${esc(String(best))} against a `
+        +`${esc(String(bl.threshold))} threshold</span></td></tr>`
+        +(bl.verdict?`<tr><td class="muted">${esc(bl.verdict)}</td></tr>`:"");
+      const fx=((bl.factors||[]).find(f=>f.name===bl.binding_factor)||{}).fix;
+      if(fx)rb.innerHTML+=`<tr><td class="muted">needs: ${esc(fx)}</td></tr>`;
+    }else{
+      rb.innerHTML='<tr><td class="empty">nothing rejected</td></tr>';
+    }
+  }
   const cb=$("cycles");cb.innerHTML="";
   $("t-cycles").textContent=(cy||[]).length?`${cy.length} shown`:"";
   for(const c of (cy||[])){

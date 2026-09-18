@@ -3629,6 +3629,14 @@ def create_app(state: DashboardState) -> FastAPI:
             ],
             "source_weights": getattr(cal, "source_weights", {}),
             "class_direction": getattr(cal, "class_direction", {}),
+            # Per-strategy grading, which `earned_confidence` reads to decide
+            # whether a path has earned its confidence or must keep its prior.
+            # It was computed on every cycle and served to nobody, so three
+            # separate defects along the venue chain -- the writer, the pending
+            # payload, the resolved payload -- each stayed invisible from the
+            # page while the number that would have exposed them sat one
+            # attribute away. Carried now, with the tier that was being lost.
+            "path_performance": getattr(cal, "path_performance", None) or {},
             "model_error_abs": getattr(cal, "model_error_abs", None),
         }
 
