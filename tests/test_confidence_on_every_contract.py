@@ -87,3 +87,45 @@ def test_it_is_never_presented_as_a_direction_call():
     window = page[i - 400:i + 400]
     for banned in ("chance it goes", "probability up", "will rise"):
         assert banned not in window
+
+
+# ---------------------------------------------------------------------------
+# "on the top can i have what confidence it havt to reach to buy that order"
+# ---------------------------------------------------------------------------
+def test_the_buy_threshold_is_shown_at_the_top_of_the_panel():
+    """The bar was served by this endpoint and rendered nowhere.
+
+    So the Conf column showed numbers with nothing to compare them against: a
+    reader seeing "31%" had no way to know whether that was close to buying or
+    nowhere near it.
+    """
+    import tbot.web.api as api_mod
+
+    page = (pathlib.Path(api_mod.__file__).parent / "static" / "index.html").read_text()
+    assert "d.threshold" in page, "the page still ignores the threshold it is sent"
+    assert "buys at ${bar}%+" in page, (
+        "the header chip does not state the bar")
+    assert "A contract is bought when a strategy reads" in page, (
+        "the note does not spell out what the bar means")
+
+
+def test_a_reading_is_shown_against_the_bar_not_on_its_own():
+    """A bare 31% beside a 40% bar is two numbers the reader must subtract."""
+    import tbot.web.api as api_mod
+
+    page = (pathlib.Path(api_mod.__file__).parent / "static" / "index.html").read_text()
+    assert "confPct-barPct" in page, "the gap to the bar is not computed"
+    i = page.index("confPct-barPct")
+    window = page[i:i + 600]
+    assert "+${Math.round(gap)}" in window, "a clearing reading shows no margin"
+
+
+def test_the_threshold_is_actually_served_by_the_endpoint():
+    """The page can only render what it is given."""
+    import inspect
+
+    import tbot.web.api as api_mod
+
+    src = inspect.getsource(api_mod)
+    assert '"threshold": threshold' in src or '"threshold":' in src, (
+        "/api/potential no longer serves the acting threshold")

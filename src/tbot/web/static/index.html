@@ -1521,15 +1521,23 @@ function renderPotential(d){
   }
   const rows=d.rows||[], c=d.counts||{};
   const buying=(c.BUYING||0), close=(c.CLOSE||0), waiting=(c.WAITING||0);
+  // THE BAR, first. The operator asked to see "what confidence it has to reach
+  // to buy that order", and the threshold was served by this very endpoint and
+  // rendered nowhere -- so the Conf column showed numbers with nothing to
+  // compare them against.
+  const bar=d.threshold==null?null:Math.round(d.threshold*100);
   $("t-pot").textContent =
-    `${buying} buying · ${close} close · ${waiting} waiting`;
+    (bar==null?"":`buys at ${bar}%+ · `)
+    +`${buying} buying · ${close} close · ${waiting} waiting`;
   // The count of what was NOT considered, stated. A short list must never read
   // as "there is nothing out there" when most of the chain was never ranked.
   $("potnote").textContent =
     `${d.scored||0} contract${(d.scored||0)===1?"":"s"} scored by the engine this `
     +`cycle. Counted but not listed: ${c.NO||0} that fail a rule outright and `
     +`${c.UNSCORED||0} never ranked — not scored is not the same as no. `
-    +`Cost cap $${Math.round(d.cap||0).toLocaleString()} per contract.`;
+    +`Cost cap $${Math.round(d.cap||0).toLocaleString()} per contract.`
+    +(bar==null?"":` A contract is bought when a strategy reads ${bar}% or `
+      +`more on it; below that it is watched, not bought.`);
   if(!rows.length){
     tb.innerHTML='<tr><td colspan="5" class="empty">nothing is under '
       +'consideration this cycle</td></tr>';
@@ -1540,8 +1548,16 @@ function renderPotential(d){
       // exists only once a contract has been ranked; `r.break_even` is what
       // THIS contract needs to clear before it pays, and is always computable.
       // The column used to be a dash on every cycle where nothing had a view.
+      // When a strategy has read it, show the reading AND how far it is from
+      // the bar -- a bare "31%" beside a 40% threshold is two numbers the
+      // reader has to subtract themselves.
+      const barPct=d.threshold==null?null:d.threshold*100;
+      const confPct=b.confidence==null?null:b.confidence*100;
+      const gap=(barPct!=null&&confPct!=null)?confPct-barPct:null;
       const conf=b.confidence!=null
-        ? Math.round(b.confidence*100)+"%"
+        ? Math.round(confPct)+"%"+(gap==null?"":(gap>=0
+            ? `<span class="up" style="font-size:9.5px"> +${Math.round(gap)}</span>`
+            : `<span class="muted" style="font-size:9.5px"> ${Math.round(gap)}</span>`))
         : (r.break_even!=null
             ? `<span class="muted" title="no strategy view this cycle; this is `
               +`the hit rate this contract needs before it pays">needs `
