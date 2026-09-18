@@ -172,13 +172,25 @@ Three gaps, stated rather than papered over:
   from an observed response, and anything unrecognised is treated as
   non-terminal and unfilled -- never as a fill. The first live order is the
   measurement that closes this, and it should be watched by a human.
-* **Nothing calls the standing sell yet.** The four methods and the config key
-  are here; the engine does not ask for them. That is the staging and not an
-  oversight, and it is written down because "a component that is built, tested
-  and never called is not a feature" has caught five instances of the same
-  defect in this repository in one day. Until a caller lands, the only thing
-  this section changes about a running bot is that a discovered stop order is
-  labelled in the ledger instead of looking like a stranger's.
+* **The caller landed, and this paragraph used to say it had not.** It read
+  "nothing calls the standing sell yet" long after ``Engine._place_protection``
+  (``engine.py:2410``) began calling :meth:`protect`, from two sites in
+  ``tick``. A stale comment asserting a feature is inert is worse than no
+  comment: it invites an operator to flip the config believing nothing will
+  happen. Armed on 2026-09-18 at the operator's request, with the book flat.
+
+  What arming actually does: a DAY stop-limit rests at the venue for each open
+  position, priced off ``-stop_fraction`` of ``max(entry, mark)`` -- the same
+  50% ``should_exit`` cuts at, so the venue-resident order and the in-process
+  rule are one policy expressed twice. The reference RATCHETS and never falls,
+  so a position that has run has its stop pulled up behind it.
+
+* **No order had ever been placed through this adapter when it was armed.**
+  Every fill-shaped path below is exercised against mocks; the venue's field
+  names for a working order's status are read through alias lists rather than
+  from an observed response, and anything unrecognised is treated as
+  non-terminal and unfilled, never as a fill. **The first live standing sell is
+  the measurement that closes this, and it should be watched.**
 
 One residual leak, stated rather than fixed. ``urllib3.connectionpool`` logs the
 request URL at DEBUG, and the account id is a query parameter, so an operator who
