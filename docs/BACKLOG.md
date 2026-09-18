@@ -93,6 +93,30 @@ since, but exposure is not undone by later care.
 
 ---
 
+## 5b. News is read 486 times a cycle and persisted zero times — **blocks the shock plan**
+
+**Owner: claude. Free. Do first.**
+
+`news_item` and `news_cluster` have **0 rows**, and
+`grep "INSERT INTO news_item"` across `src/` returns nothing. The tables, the
+schema and the reader all exist; no writer was ever built. The bot has been
+reading ~486 headlines and 299 clusters every 60 seconds for weeks and
+discarding every one.
+
+This is the sole blocker on the operator's shock-trading hypothesis
+(`docs/PLAN-shock-trading.md`). Price-triggered shock trading is already measured
+dead — 42.5–47% continuation against a 53% requirement, and the fade fails out of
+sample — but the *news* version cannot be tested at all while no news history
+exists. Every day it is deferred is a day of evidence discarded.
+
+| # | work |
+|---|---|
+| 5b.1 | Writer for `news_item`, idempotent on the `news_id` the schema already defines |
+| 5b.2 | Writer for `news_cluster` + `news_cluster_member` |
+| 5b.3 | `shock_event` table, and backfill it from the 8 years of bars already owned |
+
+---
+
 ## 6. The option chain's own information — the one untested edge
 
 **Owner: claude. Not scheduled.**
