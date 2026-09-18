@@ -1182,6 +1182,26 @@ def _blocker_flow(view: CycleView, config: dict,
     return factor, f"{best.occ_symbol}: {why} (best of {len(rows)} candidates)"
 
 
+def _break_even_for(r) -> float | None:
+    """What this contract needs to hit before it pays, or None if unmeasurable.
+
+    The exit pair is +50%/-50% of premium, so a win returns ``0.5P - c`` and a
+    loss costs ``0.5P + c`` for premium P and round-trip friction c. None when
+    either is unknown -- an unmeasured cost rendered as a confident number is
+    worse than a dash.
+    """
+    from tbot.research.readiness import breakeven_win_rate
+
+    cost = getattr(r, "cost", None)
+    friction = getattr(r, "friction", None)
+    if not cost or cost <= 0 or friction is None:
+        return None
+    try:
+        return breakeven_win_rate(0.5 * cost, 0.5 * cost, float(friction))
+    except Exception:
+        return None
+
+
 def _week_row(r, quote, ctx: dict) -> dict:
     """One week-table row, with how close the bot is to buying it.
 
@@ -1210,6 +1230,25 @@ def _week_row(r, quote, ctx: dict) -> dict:
         "vol_oi": r.vol_oi, "gex": r.gex, "delta": r.delta,
         "iv": r.iv, "friction": r.friction,
         "unusual": r.unusual, "bias": r.bias,
+        # THE BAR THIS CONTRACT HAS TO CLEAR, on every row and every cycle.
+        #
+        # `buy.confidence` only exists once a contract has been RANKED, which
+        # needs a strategy to have formed a view -- so the operator asked for a
+        # confidence per contract and got a column of dashes on every cycle
+        # where nothing had a view, which is most of them.
+        #
+        # This is the honest always-available number: the hit rate this
+        # specific contract needs before it pays, which varies with its own
+        # premium and spread (measured live: 51.9% at $160.50/$3.00 against
+        # 52.7% at $73.50/$2.00). It is NOT a claim that the contract will go
+        # up -- direction was measured at ~50% and this module does not pretend
+        # otherwise -- it is what the contract costs to be right about.
+        #
+        # `breakeven_win_rate` is reused rather than reimplemented: the same
+        # geometry lives in `app._hit_rate_needed` and a second copy of a
+        # decision is a second decision. Verified to reproduce ExitRules' own
+        # `0.5 + c/P` exactly across the live book.
+        "break_even": _break_even_for(r),
         "buy": state.as_dict(),
     }
 

@@ -1536,9 +1536,17 @@ function renderPotential(d){
   } else {
     tb.innerHTML=rows.map(r=>{
       const b=r.buy||{};
-      const conf=b.confidence==null
-        ? '<span class="muted">—</span>'
-        : Math.round(b.confidence*100)+"%";
+      // A number on every row. `b.confidence` is the strategy's conviction and
+      // exists only once a contract has been ranked; `r.break_even` is what
+      // THIS contract needs to clear before it pays, and is always computable.
+      // The column used to be a dash on every cycle where nothing had a view.
+      const conf=b.confidence!=null
+        ? Math.round(b.confidence*100)+"%"
+        : (r.break_even!=null
+            ? `<span class="muted" title="no strategy view this cycle; this is `
+              +`the hit rate this contract needs before it pays">needs `
+              +`${Math.round(Number(r.break_even)*100)}%</span>`
+            : '<span class="muted">—</span>');
       // CALL/PUT from `right`, never from `action`: a "sell" signal buys a put,
       // it does not short, and the proposer builds Side.BUY unconditionally.
       const side=r.right==="C"
