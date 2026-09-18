@@ -186,6 +186,10 @@ class LearningLoop:
                 "quantity": int(quantity), "friction": entry_friction,
                 "realised_at_entry": (pos.realised if pos is not None
                                       else claimed["realised"]),
+                # How many lots share this contract's realised pool. Revised by
+                # `_claim_pool_lot` below as each further lot arrives, so the
+                # denominator is the same for every sibling however they settle.
+                "pool_lots": int(quantity),
                 # Not the position's current fee total: a decision is recorded
                 # from a fill the portfolio has already applied, so reading it
                 # here would drop the entry leg from the trade's cost. What
@@ -197,6 +201,13 @@ class LearningLoop:
                 # different and much less useful thing.
                 "greeks": greeks or {},
             }
+            # Bring every lot of this contract into agreement about how many
+            # lots share its realised pool, INCLUDING the ones recorded before
+            # this one. Done here rather than at settle because a denominator
+            # derived from whichever lots happen to be resolvable in one cycle
+            # changes between cycles, and three lots settling in two batches
+            # would then book more than the contract ever made.
+            self._claim_pool_lot(decision_id)
             # Written now rather than when something else happens to settle.
             # `save` used to be reached only from the calibration branch, which
             # runs only when a lesson resolved in the same cycle -- and in an
@@ -228,7 +239,9 @@ class LearningLoop:
         self._remember_spot(now, spot)
         self._freeze_exit_spots(portfolio)
         out: list[Reflection] = []
-        for pending in self.reflections.resolvable(now):
+        resolvable = list(self.reflections.resolvable(now))
+        shares = self._pool_shares(resolvable)
+        for pending in resolvable:
             entry = self._entry.get(pending.decision_id)
             if entry is None:
                 # A decision with no entry conditions has nothing to be judged
@@ -250,7 +263,16 @@ class LearningLoop:
                 # the same contract twice made the second lesson report the sum
                 # of both round trips, so only the part since entry is this
                 # decision's.
-                realised = pos.realised - entry["realised_at_entry"]
+                # `realised_at_entry` handles a contract traded twice in
+                # SEQUENCE, which is what the comment below was written for.
+                # The SHARE handles lots bought before any is sold, which it
+                # cannot: each of those captured the same zero. See
+                # `_pool_shares` -- the denominator is fixed when the lot is
+                # recorded, so it does not matter which cycle each lot settles
+                # in, and three winning lots read as three wins rather than one
+                # win and two blanks.
+                realised = ((pos.realised - entry["realised_at_entry"])
+                            * shares.get(pending.decision_id, 1.0))
             elif exit_price is None:
                 continue
             else:
@@ -263,7 +285,8 @@ class LearningLoop:
             if pos is not None and entry.get("fees_at_entry") is not None:
                 # Position.fees_paid is cumulative as well, so only what has
                 # been paid since this decision opened belongs to it.
-                fees = pos.fees_paid - entry["fees_at_entry"]
+                fees = ((pos.fees_paid - entry["fees_at_entry"])
+                        * shares.get(pending.decision_id, 1.0))
             friction = _friction_of(entry)
 
             # To the exit when there was one, not to whenever the cycle loop
@@ -415,6 +438,74 @@ class LearningLoop:
         return out
 
     # ----------------------------------------------------------- the spot trail
+    def _pool_shares(self, resolvable) -> dict[str, float]:
+        """What fraction of a contract's realised pool belongs to each decision.
+
+        `Position.realised` is one pool for the whole contract, and
+        `realised_at_entry` gives a decision only the part since it opened. That
+        works when the same contract is traded twice in SEQUENCE -- the case the
+        comment at the call site was written for -- and fails completely when
+        several lots are bought before any is sold.
+
+        Measured on the live book, 2026-09-18: three decisions bought
+        TSLA260928C00390000 one minute apart, each recorded
+        `realised_at_entry: 0.0` because nothing had been sold yet, and each
+        settled to the position's FULL $241.00. `calibration.json` carried the
+        consequence exactly -- `path_performance["mean_reversion"]` with
+        `net_after_costs: 710.17`, which is `3 x (241 - 0.2494) + (-12 -
+        0.0798)`. One $241 result booked three times, with the fee side tripled
+        alongside it.
+
+        That number gates money: `calibrate` requires `net_after_costs` to be
+        positive before a path may act, so the error ran in the LOOSENING
+        direction. It was held back only by `MIN_PATH_SAMPLE = 30` against n=4.
+
+        **Split by quantity, not by cost.** `apply_fill` weighted-averages the
+        lots into one `avg_cost`, so after the second buy the position itself
+        cannot tell them apart -- every contract in it is economically
+        identical, and a finer split would invent a precision the book does not
+        have.
+
+        **The denominator is fixed when the lot is RECORDED, not here.** Deriving
+        it from whichever decisions happen to be resolvable in this cycle looks
+        equivalent and is not: three lots that settle in two different cycles
+        would take a half share each and then a whole one, booking more than the
+        contract ever made. `_claim_pool_lot` keeps every sibling's denominator
+        in step as each new lot arrives.
+        """
+        shares: dict[str, float] = {}
+        for pending in resolvable:
+            entry = self._entry.get(pending.decision_id)
+            if entry is None:
+                continue
+            qty = int(entry.get("quantity", 1) or 1)
+            lots = int(entry.get("pool_lots", qty) or qty)
+            # An unreadable denominator gives the decision its whole pool, which
+            # is the pre-existing behaviour and the only honest answer when the
+            # split cannot be established.
+            shares[pending.decision_id] = (qty / lots) if lots > 0 else 1.0
+        return shares
+
+    def _claim_pool_lot(self, decision_id: str) -> None:
+        """Keep every lot of one contract agreeing on how many lots there are.
+
+        Called as each decision is recorded. Decisions sharing a contract AND a
+        `realised_at_entry` are lots of one realised pool; a genuinely
+        sequential re-entry carries a different baseline and forms its own pool
+        of one, so it is untouched.
+        """
+        entry = self._entry.get(decision_id)
+        if entry is None:
+            return
+        key = (entry.get("occ"), entry.get("realised_at_entry"))
+        siblings = [d for d, e in self._entry.items()
+                    if (e.get("occ"), e.get("realised_at_entry")) == key
+                    and d in self.reflections.pending]
+        total = sum(int(self._entry[d].get("quantity", 1) or 1)
+                    for d in siblings)
+        for d in siblings:
+            self._entry[d]["pool_lots"] = total
+
     def _remember_spot(self, now: dt.datetime, spot: float | None) -> None:
         """Note where the underlying was on this cycle.
 
