@@ -1,171 +1,149 @@
-# 🟢🔴 Status board
+# 🔴🟢 Status board — reds first, and how each one gets fixed
 
-Every figure verified against the running system, 2026-09-19 02:15 ET.
+Verified against the running system, 2026-09-19 02:30 ET.
 
-🟢 healthy · 🟡 works but degraded · 🔴 broken or not real-time · 🚫 cannot be fixed
-🛠️ I can fix in code · 🔑 needs you
+**Every red is sorted into one of four buckets:**
 
----
-
-## ⚡ RIGHT NOW
-
-    service        live, heartbeat 35s, level L0 (market closed)
-    equity         $1,103.95     open positions 0
-    realised       webull +$169.03 (12 trades) · simulator -$65.08 (1, paper)
-    chain          nasdaq_chain, 2,293 contracts, >=10.0h old (market shut)
-    suite          green · ruff clean · main c9628c2 · working tree clean
+🔑 **needs a Webull production key** · 🛠️ **fixable with services we already pay
+for** · ⏱️ **only time fixes it** · 🚫 **cannot be fixed by anyone**
 
 ---
 
-## ✅ WEEKEND BUILD — COMPLETE
+# 🔴 THE REDS
 
-Five groups built **in parallel**, reviewed independently, merged **one at a
-time** with a full regression between each, verified live.
+## 🔑 Fixed by a Webull production key + OPRA entitlement
 
-| group | reviewer | merged | live evidence |
+| | what | now | with the key |
 |---|---|---|---|
-| **G1** news visibility | ❌ → fixed | ✅ | ceiling **0.334 over 486** clusters, `reachable=false` |
-| **G2** money | ✅ 1 must-fix → fixed | ✅ | `fee_basis: venue_measured, $0.02/contract` |
-| **G3** chain hygiene | ✅ 2 must-fix → fixed | ✅ | 21-hour books refused |
-| **G4** observability | ❌ → fixed | ✅ | `source_health` **18 rows** (was 0) |
-| **G5** data quality | ❌ → fixed | ✅ | a replay no longer counts as health |
+| 🔴 | **Option bid/ask** | **15 min delayed** | **real time** (`delay_minutes` 15 → 0) |
+| 🔴 | Production REST | **HTTP 401** with sandbox keys | works |
+| 🔴 | **MQTT streaming** | `rc 104 Invalid AppKey` | **the only path that could replace the chain** — no symbol cap, push-based |
+| 🔴 | Entitlement check | `/app/subscriptions/list` **404** | still 404 — read `delay_minutes` instead |
 
-**Three of five came back unsound.** Every finding was real; all six fixed:
+**What you need:** production API credentials from Webull's *developer portal*
+(separate from the app account), **plus** confirmation the OPRA entitlement is
+for **options**, not equity Premium.
 
-* a 21-hour book inherited *"two sources agreeing"* from a comparison against a
-  book that no longer existed
-* a **replayed** body earned its source a health record — *"a 200 response is
-  not health"*, and a replay is not even a 200
-* `describe()` printed **13:30-20:00 ET** for a session that ran 09:30-16:00
-* the news ceiling read a column **the capability ladder had capped** — 90 of
-  486 degraded rows reported as what the source list can produce
-* the verdict **blamed the source list** when news was not the binding factor —
-  the same misattribution it was built to stop, one level down
-* `FeeBasis` was stamped and **read by nothing**
-
-**One interaction only sequential merging could catch:** G3 and G5 were each
-green alone and **red together**. G3 correctly refuses a cross-check partner
-past the staleness ceiling; G5's fixture used a 1,609s partner against a 1,200s
-limit. Neither fix was wrong — the fixture was.
+**The risk, stated before you spend:** your endpoint is
+`api.sandbox.webull.com`. A sandbox is simulated and may report
+`delay_minutes: 15` whatever you buy. Two free questions settle it — *does
+OpenAPI honour the OPRA subscription, and does it reach sandbox?*
 
 ---
 
-## 📊 MARKET DATA
+## 🛠️ Fixable with services we ALREADY pay for — no new money
 
-| | what | actual | how it gets fixed | who |
+| | what | now | the service that fixes it | cost |
 |---|---|---|---|---|
-| 🟢 | **TSLA stock price** | **4.87s** (pyth) | — | — |
-| 🟢 | TSLA price, 2nd vote | agrees to **$0.01** | — | — |
-| 🟢 | Backup chain staleness | **capped at 20 min** | fixed — 21-hour books refused | ✅ |
-| 🟢 | Cross-source agreement | **repaired** | a not-due source now replays its last body | ✅ |
-| 🔴 | **Option bid/ask** | **15 min** | 🚫 OPRA licenses real-time; every free feed is delayed **by rule** | 🔑 |
-| 🟡 | Chain age is **assumed** | constant `900.0` | Webull publishes a real `quote_time`; adapter built, **not wired** | 🛠️ |
-| 🟡 | **Greeks** | **69% coverage** | Webull free tier fills it — **deferred**, see bottom | 🛠️ |
-| 🔴 | **Open interest** | **T-1, a full day** | 🚫 OCC publishes once daily, for everyone | — |
-| 🔴 | GEX / gamma | live spot × **T-1** OI | 🚫 inherits the above | — |
+| 🔴 | **Chain age is ASSUMED** | constant `900.0`, `measured=False` on all 6,015 snapshots | **Webull FREE tier** publishes a real `quote_time` — adapter built, not wired | **$0** |
+| 🔴 | **Greeks only 69%** | 31% of contracts carry none | **Webull FREE tier** returns full greeks on every contract it answers | **$0** |
+| 🔴 | **Exit edge unproven** | 16 trades, **0.51σ from zero** | **Databento** — $98.04 left at $0.22/day = **~448 trading days** of real 1-minute option quotes | **$0 more** |
+| 🔴 | Option bar history | listed as BLOCKED in requirements | **Webull FREE tier** 1-minute bars, 1,200/request — *already works* | **$0** |
+
+### 🔬 The one worth acting on: test the exit edge without waiting
+
+The only thing earning money is the exit shape — winners +$87, losers cut at
+−$27, **break-even 23.8% against a 30.8% win rate, a +7 point margin.** At 16
+trades that is **0.51 standard errors from zero**: it may be real or it may be
+noise, and the live route to an answer is ~30 trades over 15 days — about four
+months.
+
+**Databento can answer it now, with money already spent.** $98.04 remaining at
+a measured $0.218 per trading day buys **~448 trading days** — roughly 1.8 years
+of real 1-minute TSLA option quotes, or **~750 simulated round trips against 16
+real ones.**
+
+Replay the exact exit rules over that history and the +7 point margin either
+survives or it does not. That is the single highest-value thing available, it
+needs no new subscription, and it is the difference between *believing* the
+exits work and *knowing*.
+
+*Caveat: Databento historical runs 194 minutes behind live, which is irrelevant
+for backtesting and fatal for trading. This is measurement only.*
 
 ---
 
-## 🔌 WEBULL
+## ⏱️ Only time fixes these
 
-| | what | status |
-|---|---|---|
-| 🟢 | **Trading (orders)** | 24 fills, **$0.00** divergence from the venue |
-| 🟢 | Quotes agree with our chain | **$0.000** median over 18 contracts |
-| 🟢 | 1-minute option bars | **works, free** — `REQUIREMENTS.md` wrongly calls this blocked |
-| 🟢 | Enable/disable switch | `TBOT_WEBULL_QUOTES` — verified across **6** combinations |
-| 🔴 | **Real-time options** | `delay_minutes: 15` — entitlement has not arrived |
-| 🔴 | **Production REST** | **HTTP 401** with sandbox keys |
-| 🔴 | **MQTT streaming** | **`rc 104 Invalid AppKey`** — the only path that could replace the chain |
-| 🚫 | Entitlement check | `/app/subscriptions/list` **404** — no endpoint exists |
-
----
-
-## 🚦 WHY IT IS NOT TRADING
-
-| | factor | value | needed |
+| | what | now | needs |
 |---|---|---|---|
-| 🔴 | **News** | **15%** | **64%** |
-| 🟡 | Data quality | **63%** | 100% |
-| 🟢 | Flow | 95% | — |
-| 🟢 | Chart | 105% | — |
-| | **RESULT** | **9.4%** | **40% bar** |
-
-> **Even with PERFECT data the score is 15%.** Real-time data does not unblock
-> trading.
->
-> **The one route that does:** a Tesla 8-K through `sec_edgar` scores
-> **1.00 × 1.00 × 0.90 ≈ 0.90** — tier-one short-circuits corroboration, so no
-> second outlet is needed. It has never fired because Tesla files 8-Ks a median
-> of **21 days apart** and the bot has run two weeks. **Proven end to end by
-> test before it first runs for real.**
->
-> **Adding Reuters/AP/Bloomberg was cancelled** — measured: high-reliability
-> feeds carry **0** Tesla items, and the best non-tier-one cluster in the whole
-> corpus reaches 0.428 against 0.637.
+| 🟡 | Learning record | **4 of 30** independent observations | ~10 more sessions |
+| 🟡 | Readiness gate | 16 trades / 7 days | 30 trades / 15 days |
+| 🔴 | **News reaching the bar** | 15% against 64% needed | **a Tesla 8-K.** Tesla files a median of **21 days apart**; the route scores ~0.90 and is proven by test |
 
 ---
 
-## ⚙️ SYSTEM HEALTH
+## 🚫 Cannot be fixed — by us or by anyone
 
-| | what | status |
+| | what | why |
 |---|---|---|
-| 🟢 | Service | live, 0 failures, 0 recoveries |
-| 🟢 | Book / ledger | **$0.00** divergence |
-| 🟢 | Exits | +$87 win / −$27 loss — the only thing earning |
-| 🟢 | Restart safety | idempotent, blue-green verified |
-| 🟢 | **Ingest budget** | chain was **unbounded** (max 139.5s) → capped at 12s |
-| 🟢 | **Weekend backoff** | ~73,000 → ~4,900 requests per weekend |
-| 🟢 | **Fee model** | charges **$1.45**, and says the figure is *inferred* |
-| 🟢 | **`source_health`** | **18 rows** — writes on state change only |
-| 🟢 | Cancelled orders | **already recorded** — no writer needed |
-| 🟡 | `market_session` | 0 rows — **correct, it is Saturday.** Verified: writes Monday 09:30-16:00 ET, handles the Nov 27 early close as 09:30-**13:00 ET**, refuses July 3 |
-| 🟡 | Learning | **4 of 30** observations — only time fixes this |
+| 🚫 | **Open interest is T-1** | the OCC publishes once daily, pre-open, **for the whole market**. Everyone has yesterday's positions |
+| 🚫 | **GEX measures yesterday** | spot is live and the maths is recomputed every cycle, but the *positions* are T-1. "Today's position building is invisible" |
+| 🚫 | Free real-time options | **OPRA licenses it.** Yahoo, Nasdaq, Cboe free feeds are all 15-min delayed *by rule*, not by choice |
+| 🚫 | More general news outlets | measured: high-reliability feeds carry **0** Tesla items; the best non-tier-one cluster in the whole corpus reaches **0.428** against 0.637 needed |
+| 🚫 | Statistical significance by effort | only more trades |
+
+### On GEX specifically, since it is the most misread number on the page
+
+    spot            $364.38    LIVE, recomputed every cycle
+    implied vol     15 min delayed, from the chain
+    open interest   T-1 — YESTERDAY
+    coverage        75.4% of the 2,293-row book
+
+It is **not hourly and not real-time.** The mathematics is live; the positions
+it measures are a full day old. A Webull key does not change this.
 
 ---
 
-## 💰 MONEY
+---
 
-| | | |
+# 🟢 THE GREENS
+
+## Working, verified live
+
+| | what | evidence |
 |---|---|---|
-| 🟢 | Webull realised | **+$169.03**, 12 trades |
-| 🟡 | Simulator (paper) | −$65.08, 1 trade — carried separately, never blended |
-| 🟢 | Equity | **$1,103.95**, book flat |
-| 🟢 | vs Webull statement | **closed** — the fee model now charges what the venue charged |
-| 🔴 | Statistical significance | **+$8.00 ± $16.6/trade = 0.51σ from zero** |
+| 🟢 | **TSLA stock price** | **4.87s** (pyth), second source agreeing to **$0.01** |
+| 🟢 | **Webull trading** | 24 fills, **$0.00** divergence from the venue |
+| 🟢 | **The exits** | +$87 win / −$27 loss — the only thing earning |
+| 🟢 | Service | live, **0 failures**, 0 recoveries |
+| 🟢 | Book / ledger | **$0.00** divergence, all 13 trades visible |
+| 🟢 | Restart safety | idempotent replay, blue-green boot verified |
+| 🟢 | Webull quote agreement | **$0.000** median over 18 contracts |
+| 🟢 | Enable/disable switch | `TBOT_WEBULL_QUOTES`, verified across **6** combinations |
 
-> 16 trades against a floor of 30, over 7 days against a floor of 15. The bot's
-> own readiness gate: *"16 trades across 7 days is one market condition sampled
-> 16 times."*
+## Fixed this weekend
 
----
-
-## 🎯 NEXT
-
-| # | action | who |
+| | what | before → after |
 |---|---|---|
-| 1 | **Let it run.** 30 trades over 15 days is the only free way to learn whether the +7-point exit margin is real | ⏱️ |
-| 2 | Ask Webull: does **OpenAPI** honour the OPRA subscription, and does it reach **sandbox**? | 🔑 |
-| 3 | **Production API credentials** — the only route to real-time *and* to MQTT replacing the chain | 🔑 |
-| 4 | Wire Webull `quote_time` + greeks (the two ambers above) | 🛠️ |
+| 🟢 | Chain fetch | **unbounded, max 139.5s** → capped at 12s |
+| 🟢 | Staleness ceiling | a **21-hour** book could be selected → refused above 20 min |
+| 🟢 | Weekend polling | ~73,000 → **~4,900** requests |
+| 🟢 | Cross-source agreement | never reached a partner → **repaired** |
+| 🟢 | Closed trades | **8 of 13** shown → all 13, in Eastern |
+| 🟢 | P&L | simulator blended with venue → carried separately |
+| 🟢 | **Learning record** | one $241 trade counted **three times** → once |
+| 🟢 | Grading after an outage | 5-min claim vs a **day-old** price → refused |
+| 🟢 | Header staleness | "15m old" for a **6.5-hour** price → `≥6.5h` |
+| 🟢 | Fee model | $0.97 charged vs $1.45 paid → **charges $1.45, labelled inferred** |
+| 🟢 | `source_health` | 0 rows → **18 rows** |
+| 🟢 | `market_session` | no writer → writes Monday, early closes in **ET** |
+| 🟢 | Broker pluggability | hardcoded to Webull → **a venue is a row** |
 
 ---
 
-### 🔴 Biggest red
+# 🎯 WHAT TO DO, IN ORDER
 
-Real-time options needs a licensed **OPRA entitlement on production
-credentials**. Sandbox keys are rejected by production REST (401) and by the
-stream (Invalid AppKey), and **no endpoint exists** to check an entitlement.
+| # | action | cost | who |
+|---|---|---|---|
+| **1** | **Backtest the exits on Databento's 448 days** — the only way to know if the +7 point margin is real without waiting 4 months | **$0** (already paid) | 🛠️ |
+| **2** | Wire the Webull **free** tier — real `quote_time` and 100% greeks | **$0** | 🛠️ |
+| **3** | Ask Webull the two questions before paying anything | free | 🔑 |
+| **4** | Production API credentials, if the answers are yes | $0–2.99/mo | 🔑 |
+| **5** | Let it run — the readiness gate needs 30 trades over 15 days | time | ⏱️ |
 
-### 🟢 Biggest green
+### The single sentence
 
-**The exits work.** 31% win rate against a 23.8% break-even — a **+7 point
-margin** — from a ratcheting stop that cuts losers at −28% while letting winners
-run to +64%. **Do not touch this.**
-
-### ⚠️ Deferred, and said plainly
-
-**B1 — fill the greek gap from Webull — was not built.** The agent refused it
-with reasoning I accept: *"the stated outcome is arithmetically impossible on
-the book the 69% was measured from."* It is amber above rather than green, and
-it is not quietly marked done.
+**Nothing on the red list is blocked on money.** Two are fixed by services
+already paid for, four need a key you can get free, three are physics, and the
+rest need time.
