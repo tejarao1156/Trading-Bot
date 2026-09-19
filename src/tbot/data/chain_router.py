@@ -31,6 +31,7 @@ over 2,348 shared contracts and differed by a median of **$0.000**.
 from __future__ import annotations
 
 import datetime as dt
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
@@ -230,6 +231,33 @@ class ChainRouter:
     min_quality: float = 0.70
     min_quotable_share: float = 0.30
 
+    deadline_s: float = 12.0
+    """Total wall-clock this router may spend across ALL sources in one cycle.
+
+    Each source already carries its own timeout -- Nasdaq's is 40 seconds -- but
+    nothing bounded the loop that tries them one after another, so the worst
+    case was the sum of every source's patience. Measured on the live log:
+
+        chain fetch, when it breached the 15s ingest budget
+        min 15.1s   median 27.2s   p90 72.6s   MAX 139.5s
+
+    A 139-second chain fetch inside a 60-second cycle is the failure this
+    repository has already paid for once, when honouring a crawl delay with
+    `time.sleep` made 8 of 22 cycles take 601 seconds and the dashboard reported
+    the bot as not running.
+
+    It is worse than a slow cycle. `Engine.run_once` drops the NEWS poll when
+    the chain has eaten the ingest budget -- deliberately, because a price is
+    load-bearing and a headline is not -- so an unbounded chain silently starves
+    the news path. 666 INGEST_SLOW refusals are on the live ledger, and news is
+    the binding factor keeping every trade below its bar.
+
+    Twelve seconds, inside the 15s ingest budget, so a normal cycle still polls
+    news. When the budget is spent the router stops asking and returns the best
+    source it already has: a slightly worse chain now beats a better one after
+    the cycle is over.
+    """
+
     min_tradeable: int = 20
     """Contracts the account can actually buy before a source is preferred.
 
@@ -316,8 +344,17 @@ class ChainRouter:
         """
         attempts: list[ChainAttempt] = []
         best: tuple[float, ChainSnapshot, str] | None = None
+        started = time.monotonic()
 
         for name, fetch in self.fetchers:
+            # Checked BEFORE asking, never after: a source that has not been
+            # called cannot overrun. Recorded as skipped rather than failed,
+            # because being out of time is not a verdict on the provider.
+            if self.deadline_s > 0 and time.monotonic() - started > self.deadline_s:
+                attempts.append(ChainAttempt(
+                    name, False, skipped=True,
+                    error=f"router out of time ({self.deadline_s:.0f}s)"))
+                continue
             try:
                 snap = fetch(now)
             except SourceNotDue:
