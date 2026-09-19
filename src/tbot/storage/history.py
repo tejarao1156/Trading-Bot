@@ -83,14 +83,15 @@ _CHAIN_SUMMARY_SQL = """INSERT INTO chain_summary
 
 _GEX_SQL = """INSERT INTO gex_levels
      (snapshot_key, snapshot_ts, total_gex, call_gex, put_gex, zero_gamma_level,
-      call_wall, put_wall, source, recorded_at)
-   VALUES (?,?,?,?,?,?,?,?,?,?)
+      call_wall, put_wall, source, oi_asof, recorded_at)
+   VALUES (?,?,?,?,?,?,?,?,?,?,?)
    ON CONFLICT(snapshot_key) DO UPDATE SET
      snapshot_ts=excluded.snapshot_ts,
      total_gex=excluded.total_gex, call_gex=excluded.call_gex,
      put_gex=excluded.put_gex, zero_gamma_level=excluded.zero_gamma_level,
      call_wall=excluded.call_wall, put_wall=excluded.put_wall,
-     source=excluded.source, recorded_at=excluded.recorded_at"""
+     source=excluded.source, oi_asof=excluded.oi_asof,
+     recorded_at=excluded.recorded_at"""
 
 
 def snapshot_key(snap: ChainSnapshot, *, cycle_s: float | None = None) -> str:
@@ -167,10 +168,17 @@ def _gex_row(snap: ChainSnapshot, asof: dt.date,
     # number from a recorded one — 3,059 live rows of blended tiers — and the
     # join back to `chain_summary` cannot recover it, because that row is
     # overwritten by whichever feed last carried the timestamp.
+    # The vintage of the open interest these dollars are computed from, from
+    # the same `GexResult` the API serves it off, so the stored row and the
+    # panel can never disagree. `None` when the exchange calendar could not
+    # answer: unknown is not a date, and a column that guessed would be worse
+    # than one that admits it. Open interest is T-1 by OPRA's design -- this
+    # records WHICH session, not a claim that it is current.
     return (snapshot_key(snap, cycle_s=cycle_s), snap.snapshot_ts.isoformat(),
             g.total, g.call_total, g.put_total,
             flip, front.call_wall if front else None,
-            front.put_wall if front else None, snap.source, utcnow_iso())
+            front.put_wall if front else None, snap.source,
+            g.oi_asof.isoformat() if g.oi_asof else None, utcnow_iso())
 
 
 def record_snapshot(conn: sqlite3.Connection, snap: ChainSnapshot,

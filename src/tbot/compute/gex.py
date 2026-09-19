@@ -67,7 +67,7 @@ from tbot.compute.repricer import VolSurface, build_surface
 from tbot.compute.timeto import market_date, years_to_expiry
 from tbot.data.chain import ChainSnapshot, OptionQuote
 from tbot.data.rates import current_rate
-from tbot.market_calendar import is_trading_day
+from tbot.market_calendar import ET, is_trading_day
 
 __all__ = [
     "DEALER_SIGN_ASSUMPTION",
@@ -86,6 +86,7 @@ __all__ = [
     "contract_gex",
     "flip_sensitivity",
     "gamma_profile",
+    "open_interest_asof",
     "priced_rows",
     "read_gamma_regime",
     "walls_for_expiry",
@@ -176,6 +177,74 @@ def _previous_session(day: dt.date) -> dt.date | None:
     except Exception:                      # a calendar failure is not a date
         return None
     return None
+
+
+OPRA_OPEN_INTEREST_ET = dt.time(6, 30)
+"""When OPRA publishes the day's open interest, Eastern. Once, and only once.
+
+**Provenance, because a constant nobody sourced is a constant nobody can
+check.** The 6:30 a.m. cycle is DOCUMENTED in OPRA's own interface
+specification (Appendix C, "6:30 a.m. Open Interest messages"), quoted here
+from ``docs/PRD-databento-realtime-and-today.md`` T9 -- **the OPRA document
+itself was not re-read in this session and that is stated rather than
+implied**. It is corroborated by a measurement that was free to take: priced
+through ``metadata.get_cost``, OPRA.PILLAR ``statistics`` for TSLA.OPT on
+2026-09-18 costs **$0.000000 across the entire 13:30-20:00Z session** and
+**$0.057616 in the 10:30-10:35Z window**, which is 06:30-06:35 Eastern. Nothing
+arrives intraday, at any price.
+
+The one thing this constant must never become is ``today - 1``. Open interest
+is T-1 by the exchange's design and no feed and no amount of money changes
+that; what CAN be told truthfully is *which* session's close it describes, and
+that is what this exists for.
+"""
+
+
+def open_interest_asof(at: dt.datetime) -> dt.date | None:
+    """The session whose close this instant's open interest describes.
+
+    Two defects this replaces, and the PRD named one of them.
+
+    **(a) Before the publication boundary** (PRD T9). ``at`` at 02:00 Eastern
+    on a Tuesday sits after midnight and before OPRA's 06:30 cycle, so the
+    freshest open interest on the wire is still Monday morning's -- which
+    describes **Friday's** close, not Monday's. Reading it as
+    ``previous_session(market_date(at))`` claimed Monday, one whole session too
+    recent, on every GEX computed in those six and a half hours.
+
+    **(b) Any non-trading day**, which the PRD does not mention and which is
+    the same error with a different cause. At 10:00 Eastern on a Saturday there
+    has been no publication since Friday 06:30, so the open interest describes
+    **Thursday's** close; the old arithmetic answered Friday. This matters here
+    rather than being academic: the bot recorded 332 ``cboe_delayed`` snapshots
+    across 2026-09-16..19, and it runs at weekends.
+
+    Both fall out of asking the question the right way round. Find the most
+    recent 06:30 Eastern publication at or before ``at``; the session it
+    describes is the one before the day it was published on.
+
+    ``None`` when the exchange calendar cannot answer. Unknown is not a date,
+    and :func:`_assumptions` prints nothing rather than a guess when it is
+    ``None`` -- which is the whole point of the field.
+
+    ``at`` must be timezone-aware; :func:`tbot.compute.timeto.market_date`
+    raises on a naive one and that raise is caught here, because a cycle never
+    raises for a provenance label.
+    """
+    try:
+        local = at.astimezone(ET)
+        day = market_date(at)
+        published_on: dt.date | None = day
+        if not is_trading_day(day) or local.time() < OPRA_OPEN_INTEREST_ET:
+            # No cycle has run on `day` yet -- either the market is shut or the
+            # clock has not reached 06:30 -- so the last one ran on the
+            # previous session.
+            published_on = _previous_session(day)
+        if published_on is None:
+            return None
+        return _previous_session(published_on)
+    except Exception:                      # a calendar failure is not a date
+        return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -672,7 +741,7 @@ def compute_gex(
         detail=detail,
         book_spot=snap.spot,
         priced_at=at,
-        oi_asof=_previous_session(market_date(at)),
+        oi_asof=open_interest_asof(at),
         min_dte_days=min_dte_days,
     )
 
@@ -1067,6 +1136,6 @@ def walls_for_expiry(
         net=net,
         assumptions=_assumptions(
             basis=basis, spot=s, book_spot=snap.spot, min_dte_days=min_dte_days,
-            oi_asof=_previous_session(market_date(at)), detail=detail,
+            oi_asof=open_interest_asof(at), detail=detail,
         ),
     )

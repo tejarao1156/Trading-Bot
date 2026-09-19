@@ -112,6 +112,12 @@ CREATE TABLE IF NOT EXISTS gex_levels (
     call_wall         REAL,
     put_wall          REAL,
     source            TEXT,                    -- NULL on rows written before v2
+    -- Which session's CLOSE the open interest behind these numbers describes.
+    -- OPRA publishes it once, ~06:30 ET, so it is T-1 by design and no feed
+    -- can fix that -- but a row that cannot say which session it means cannot
+    -- be studied at all. NULL on rows written before v6: those rows do not
+    -- know their own vintage and must never be handed a computed one.
+    oi_asof           TEXT,
     recorded_at       TEXT NOT NULL,
     FOREIGN KEY (snapshot_key) REFERENCES chain_summary(snapshot_key)
 );
