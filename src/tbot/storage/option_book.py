@@ -248,6 +248,32 @@ SCHEMA = pa.schema([
     ("greeks_source", pa.string()),
     ("solved_rate", pa.float64()),
     ("solved_rate_source", pa.string()),
+    # ---- provenance of the FIELDS, where it differs from the snapshot's ----
+    #
+    # Six columns above describe the snapshot. These three describe the row,
+    # and they exist because a snapshot-level label cannot say "these five
+    # rows' greeks are a second vendor's and the other 2,288 are solved here".
+    # A study that cannot tell them apart will average them, and the whole
+    # point of this record is that a modelled number never reads as a recorded
+    # one.
+    #
+    # NULL on every row written before 2026-09-19 and on every row the overlay
+    # did not touch, which is the normal case: `pq.read_table(path,
+    # schema=SCHEMA)` fills a column an older file does not have, so the
+    # history stays readable rather than needing a migration.
+    #
+    # When the venue says this contract's overlaid fields were true. The one
+    # thing no free chain in this tree publishes: `age_is_measured` is 0 on all
+    # 6,069 chain snapshots this bot has ever taken.
+    ("quoted_at", pa.timestamp("us", tz="UTC")),
+    # That stamp as an age, against the snapshot's own ingest time, so a reader
+    # need not carry two clocks to compare it with `data_age_s` beside it.
+    ("quote_age_s", pa.float64()),
+    # `field=source;field=source`, sorted, for every value on this row that did
+    # not come from `source`. A string rather than a map because it is read by
+    # eye as often as by code, and because a map column is not worth a
+    # dependency for a field that is empty on 99% of rows.
+    ("field_sources", pa.string()),
     ("recorded_at", pa.timestamp("us", tz="UTC")),
 ])
 
@@ -368,6 +394,15 @@ def band_rows(snap: ChainSnapshot, asof: dt.date, *,
             # was introduced to fix.
             "solved_rate": rates.get(q.expiry) if rates else None,
             "solved_rate_source": rate_source,
+            # Per row, not per snapshot: `age` and `measured` above are the
+            # book's, and these are this contract's. They differ precisely when
+            # a second source stamped the contracts under consideration, which
+            # is the first time in 6,069 snapshots that any row of this record
+            # carries a staleness somebody measured.
+            "quoted_at": q.quoted_at,
+            "quote_age_s": q.measured_age_s(snap.ingest_ts),
+            "field_sources": (";".join(f"{f}={s}" for f, s in q.field_sources)
+                              or None),
             "recorded_at": now,
         })
     return rows
@@ -733,7 +768,19 @@ def load_option_book(root: str | Path,
         directory = _day_dir(root, day)
         for path in sorted([*_books(directory), *_parts(directory)]):
             try:
-                frames.append(pq.read_table(path, columns=wanted).to_pandas())
+                # `schema=SCHEMA` is not decoration and it is not a type
+                # assertion: it is what makes a column added later readable
+                # from a file written before it existed. Without it, pyarrow
+                # raises `ArrowInvalid: No match for FieldRef.Name(quoted_at)`
+                # on every one of the 2,945 snapshots already on disk, the
+                # `except` below swallows it as "unreadable file", and a caller
+                # that asked for the new column gets an empty history with a
+                # warning rather than an error. Verified against the live store:
+                # 18,690 rows of a 39-column file read back as 42 columns with
+                # the three new ones null.
+                frames.append(
+                    pq.read_table(path, columns=wanted,
+                                  schema=SCHEMA).to_pandas())
             except Exception as exc:
                 # A file this reader cannot parse is reported and skipped. The
                 # alternative -- raising -- turns one bad file into "there is no

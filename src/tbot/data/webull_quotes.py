@@ -68,9 +68,31 @@ trading keys, and the trading adapter cannot pick them up by accident.
 ``TBOT_PROTECTIVE_ORDERS_ENABLED``: arming is a host action, never a shipped
 default, so a container or a CI run cannot reach a venue nobody asked it to.
 
-**Nothing calls this yet.** It is a source that can be read and measured against
-the chain the bot already trusts, before any decision depends on it. Wiring it
-into the router is a separate change with its own evidence.
+**What calls this, since 2026-09-19.** ``app.build`` constructs it once from
+the host environment -- ``None`` unless armed -- and ``get_chain`` asks it for
+:meth:`WebullQuotes.overlays` on the contracts under consideration, at most
+twenty, once a cycle. The answer goes to :func:`tbot.data.quote_overlay.apply_overlay`,
+which decides what may be taken from it; the trading loop holds no type from
+this module beyond the reader itself, and never sees a Webull row.
+
+It is **not** in the router's source list and must not be. The router chooses
+between books, and twenty symbols a request cannot produce one.
+
+**What the wiring is measured to be worth**, on a real live Nasdaq book of
+2,293 contracts, 2026-09-19, with the vendor answering all twenty perfectly::
+
+    greek coverage  0.732 -> 0.736     data 0.641 -> 0.642    trade score x1.002
+    open interest filled on 9 rows, sizes on 20, stamps on 20
+    R3-liquid contracts in the book   482 -> 491
+
+and, if ``quote_time`` turns out to date a TRADE rather than a quote, so that
+the stamp comes back past the 1,200-second staleness ceiling::
+
+    data 0.641 -> 0.554                               trade score x0.864
+
+That second row is why the freshness half of this is not a free win and why
+the source ships disarmed. See ``docs/RUNBOOK-enable-webull-data.md`` for the
+one in-session check to run before arming it.
 """
 
 from __future__ import annotations
@@ -82,12 +104,14 @@ from dataclasses import dataclass
 from typing import Any
 
 from tbot.data.chain import OptionQuote, parse_occ_symbol
+from tbot.data.quote_overlay import Overlay
 
 __all__ = [
     "ARM_KEY",
     "DEFAULT_DATA_ENDPOINT",
     "MAX_SYMBOLS_PER_REQUEST",
     "WebullQuotes",
+    "overlay_from_snapshot",
     "quote_from_snapshot",
 ]
 
@@ -137,10 +161,22 @@ trusting its caller to remember, because a 417 mid-session is a source that
 silently stops answering.
 """
 
-CONNECT_TIMEOUT_S = 5.0
-READ_TIMEOUT_S = 15.0
-"""Every network call has a timeout. Measured: the sandbox answered a one-symbol
-snapshot well inside this, and a slow vendor must not consume the cycle budget."""
+CONNECT_TIMEOUT_S = 2.0
+READ_TIMEOUT_S = 3.0
+"""Every network call has a timeout, and this one sits inside a cycle budget.
+
+They were 5.0 and 15.0, which was right while nothing in the loop called this
+module: a standalone script can afford to wait twenty seconds. The loop cannot.
+``engine.ingest_deadline_s`` is 15 seconds and the live log already carries
+``ingest over budget: the chain took 15.4s against a 15s ingest budget``, so a
+*supplement* that could add twenty more would make itself the reason a cycle
+overran -- the exact failure the crawl-delay rule was written for.
+
+Measured against the venue on 2026-09-18: n=1 140 ms, n=10 152 ms, n=20 231 ms.
+Five seconds of total patience is 22x the worst of those, so a normal answer is
+nowhere near the limit and only a hanging host reaches it. A caller that wants
+to wait longer -- ``scripts/compare_webull_chain.py`` -- passes its own.
+"""
 
 
 def _f(row: dict, key: str) -> float | None:
@@ -245,6 +281,53 @@ def quote_from_snapshot(row: dict) -> Snapshot | None:
         ),
         quote_time=_when(row, "quote_time"),
         delay_minutes=_f(row, "delay_minutes"),
+    )
+
+
+SOURCE_NAME = "webull_quotes"
+"""The name that travels onto every field this source fills.
+
+It is written onto :attr:`tbot.data.chain.OptionQuote.field_sources`, into the
+per-contract Parquet record and into the dashboard's notes, so it is a stored
+identifier rather than a label: changing it orphans every row already written.
+"""
+
+
+def overlay_from_snapshot(snap: Snapshot) -> Overlay:
+    """One vendor snapshot as a source-agnostic :class:`Overlay`.
+
+    The translation is deliberately lossy in one direction. ``bid`` and ``ask``
+    are carried across but are never written onto a quote: the overlay uses
+    them only to answer "is this vendor looking at the same market", because a
+    size that is not attached to a price level is depth at a price nobody
+    showed.
+
+    ``quote_time`` becomes :attr:`Overlay.quoted_at`. **It is not read as a
+    freshness claim about anything but the fields it travels with.** In the one
+    row captured live from the venue, ``quote_time`` and ``last_trade_time``
+    were byte-identical -- ``1789761599000``, 15:59:59 Eastern, the final second
+    of the 2026-09-18 session -- so it is not established that this field dates
+    a quote rather than a trade. On an illiquid contract those are days apart.
+    :func:`tbot.compute.confidence.assess_data` therefore lets the measurement
+    make the book look older and never younger, which is the right reading
+    under either meaning.
+    """
+    q = snap.quote
+    return Overlay(
+        source=SOURCE_NAME,
+        quoted_at=snap.quote_time,
+        bid=q.bid, ask=q.ask,
+        bid_size=q.bid_size, ask_size=q.ask_size,
+        # `None` where the vendor said nothing, never the conservative zero the
+        # quote carries: `_f` already returned None and `quote_from_snapshot`
+        # substituted a zero with a `*_known` flag beside it. The overlay wants
+        # the distinction back, because filling a gap with a zero is the gap.
+        iv=q.iv or None,
+        delta=q.delta or None,
+        gamma=q.gamma or None,
+        theta=q.theta or None,
+        vega=q.vega if q.vega_known else None,
+        open_interest=q.open_interest if q.open_interest_known else None,
     )
 
 
@@ -371,3 +454,24 @@ class WebullQuotes:
                 if snap is not None:
                     out[snap.quote.occ_symbol] = snap
         return out
+
+    def overlays(self, symbols: list[str]) -> dict[str, Overlay]:
+        """:meth:`snapshot`, translated into what the chain layer can use.
+
+        This is the method the cycle calls. It exists so the trading loop never
+        holds a Webull type: the loop asks for overlays, and
+        :func:`tbot.data.quote_overlay.apply_overlay` decides what may be taken
+        from them. A second source could be added tomorrow by writing another
+        `overlay_from_...` and nothing above this line would change.
+
+        Never raises, for the same reason :meth:`snapshot` does not: an empty
+        answer is a degraded cycle, and the chain the bot already trusts is
+        untouched.
+        """
+        try:
+            return {sym: overlay_from_snapshot(snap)
+                    for sym, snap in self.snapshot(symbols).items()}
+        except Exception as exc:                       # pragma: no cover - guard
+            log.warning("webull quotes: overlays failed (%s)",
+                        type(exc).__name__)
+            return {}

@@ -87,15 +87,66 @@ one run answers both "did it arrive" and "is it better".
 
 ---
 
+## ⚠️ The one check to run BEFORE arming it, now that it is wired in
+
+Since 2026-09-19 the switch does more than fetch: the contracts under
+consideration get the vendor's greeks, its open interest, its sizes and its
+`quote_time`, and **`quote_time` feeds `assess_data`'s freshness term**, which
+is 35% of a data score that multiplies every contract's confidence.
+
+`assess_data` takes the **worse** of the assumed 900 seconds and the measured
+stamp — a sample of twenty rows may show the book is older than assumed, and can
+never show that the other 2,273 are fresher — so a stamp past the 1,200-second
+staleness ceiling zeroes the whole freshness term.
+
+**Why that is a live risk and not a hypothetical.** In the one row ever captured
+from the venue, `quote_time` and `last_trade_time` were *byte-identical*:
+`1789761599000`, 15:59:59 Eastern, the last second of the 2026-09-18 session. So
+it is **not established** that `quote_time` dates a quote rather than a trade,
+and on an illiquid contract those are days apart. This repository has made the
+same mistake once already, reading Cboe's file-header stamp as a price stamp and
+understating every age by 900 seconds.
+
+Measured on a real live Nasdaq book of 2,293 contracts on 2026-09-19, with the
+vendor answering all twenty candidates perfectly:
+
+| what the stamp turns out to mean | data score | trade score | of the 88 recorded scores, above the 0.40 bar |
+|---|---|---|---|
+| a quote stamp, 900s (declared)   | 0.641 → 0.642 | ×1.002 | 18 → 18 |
+| a trade stamp, past 1,200s       | 0.641 → 0.554 | ×0.864 | 18 → **6** |
+
+So, **during market hours**, before arming:
+
+    ./.venv/bin/python scripts/compare_webull_chain.py
+
+and read `quote_time` against `last_trade_time` on a liquid contract and on an
+illiquid one. If they differ in-session, `quote_time` is a quote stamp and the
+top row applies. If they are still identical, it is a trade stamp: the freshness
+half of this feature will make the score *worse* and you should decide that
+deliberately rather than discover it.
+
+    ./.venv/bin/python scripts/measure_quote_overlay_effect.py --live
+
+re-runs the whole before/after table against today's book at any time.
+
+---
+
 ## What is still true after you turn it on
 
 * **The 20-symbol cap stays.** It is a server limit (HTTP 417 at 21), not a
   subscription tier. Webull enriches the contracts under consideration; the full
   2,212-contract chain still comes from the existing sources. Replacing that
   would be 111 requests a cycle.
-* **No existing source is removed.** Webull becomes a fourth input the router may
-  prefer on measured quality. *"No single point of failure. Every component has
-  a defined degraded mode."*
+* **No existing source is removed, and Webull is not one.** It is *not* in the
+  router's source list and cannot be: the router chooses between whole books and
+  twenty symbols a request is not a book. It supplements whichever book won, and
+  only where that book published nothing — it never overwrites a figure the
+  chosen source did answer with. *"No single point of failure. Every component
+  has a defined degraded mode."*
+* **Filling an unpublished open interest can admit contracts R3 was refusing.**
+  Measured on the 2026-09-19 book, 482 → 491 R3-liquid contracts. That is a
+  loosening, and it is the intended one: the zero those rows were refused on was
+  ours, not the vendor's. Nothing is ever refused that was not refused before.
 * **If Webull stops answering mid-session**, `snapshot` returns `{}` and the
   cycle continues on the existing chain. The degraded mode is "no sizes this
   cycle", never "no chain".

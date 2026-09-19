@@ -4568,6 +4568,15 @@ def create_app(state: DashboardState) -> FastAPI:
             "data_accuracy": (
                 {"score": accuracy.score, "label": accuracy.label,
                  "staleness_s": accuracy.staleness_s,
+                 # Whether that staleness was measured or assumed. It has been
+                 # assumed on all 6,069 chain snapshots this bot has ever
+                 # taken, while the page printed it as a fact. "Stale data is
+                 # always visibly stale" cuts both ways: a number nobody
+                 # measured must not be drawn as one somebody did.
+                 "age_is_measured": accuracy.age_is_measured,
+                 "measured_age_s": accuracy.measured_age_s,
+                 "measured_age_contracts": accuracy.measured_age_contracts,
+                 "greeks_from_overlay": accuracy.greeks_from_overlay,
                  "greek_coverage": accuracy.greek_coverage,
                  "quotable_share": accuracy.quotable_share,
                  "sources_agreeing": accuracy.sources_agreeing,
