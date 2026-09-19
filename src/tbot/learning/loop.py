@@ -46,7 +46,7 @@ import json
 import logging
 import os
 import tempfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from tbot.learning.attribution import attribute
@@ -650,6 +650,91 @@ class LearningLoop:
         )
         self.calibration = cal
         return cal
+
+    def repair_from_ledger(self, conn, *, apply: bool = False,
+                           tolerance: float = 0.005) -> dict:
+        """Re-price already-resolved lessons against the fill ledger.
+
+        `_pool_shares` divides a contract's realised pool by the number of lots
+        sharing it, with the denominator fixed when the lot is recorded. That
+        fix is live and **inert on history**: every one of the sixteen entry
+        records in the live ``lessons.json`` predates it and carries no
+        ``pool_lots`` at all (**MEASURED**: ``Counter({'None': 16})``), so
+        ``int(entry.get("pool_lots", qty) or qty)`` yields 1 and the share is
+        1.0. Resolved reflections are terminal and are never re-graded, so the
+        three $241.00 rows stay $241.00 each.
+
+        **The repair joins the ledger; it does not divide by a lot count.**
+        The PRD's recipe -- group the persisted entries by
+        ``(occ, realised_at_entry)`` and divide -- is wrong on this file, and
+        measurably so. ``TSLA260921P00355000`` appears twice with the same
+        ``realised_at_entry`` of 108.999..., at 14:54:28 and at 17:41:47, two
+        hours and forty-seven minutes apart on a sixty-minute horizon: they are
+        SEQUENTIAL re-entries, each a pool of one, and the live
+        `_claim_pool_lot` correctly gave each ``pool_lots`` 1 because the first
+        had left ``pending`` before the second was recorded. The persisted file
+        keeps no record of what was pending when, so that key cannot tell the
+        two cases apart. Grouping them would halve a row the ledger already
+        agrees with to the cent: -$6.08 would become -$3.04.
+
+        The ledger has no such ambiguity. FIFO pairs each lot to its own exit,
+        which is also *more* exact than an equal split: the three lots of
+        ``TSLA260928C00390000`` are +$74.92, +$88.92 and +$76.92, not $80.25
+        three times. They sum to the same $240.75 either way, and only one of
+        the two is what happened.
+
+        Read-only unless ``apply`` is true, and a row that cannot be joined is
+        left exactly as it is and reported. Returns the report either way, so a
+        dry run and a real run answer the same question.
+        """
+
+        from tbot.storage.ledger_join import join_round_trips
+
+        join = join_round_trips(conn)
+        if not join.available:
+            return {"available": False, "changed": [], "unjoinable": [],
+                    "already_correct": 0, "applied": False}
+        net_by = join.by_decision
+
+        changed, unjoinable = [], []
+        replacements: dict[int, Reflection] = {}
+        already = 0
+        for i, refl in enumerate(self.reflections.resolved):
+            trip = net_by.get(refl.decision_id)
+            if trip is None:
+                unjoinable.append(refl.decision_id)
+                continue
+            was = refl.outcome.realised_pnl - (refl.outcome.fees or 0.0)
+            now_net = trip.net
+            if abs(was - now_net) <= tolerance:
+                already += 1
+                continue
+            changed.append({"decision_id": refl.decision_id,
+                            "occ_symbol": trip.occ_symbol,
+                            "was": round(was, 4), "now": round(now_net, 4),
+                            "delta": round(now_net - was, 4)})
+            # `friction` is untouched: it is the spread this decision crossed,
+            # which the caller measured on the way in and the ledger does not
+            # record per decision. Only the two fields the ledger is
+            # authoritative about are rewritten.
+            replacements[i] = replace(
+                refl, outcome=replace(refl.outcome,
+                                      realised_pnl=trip.gross,
+                                      fees=trip.fees))
+        if apply:
+            for i, refl in replacements.items():
+                self.reflections.resolved[i] = refl
+            for did, trip in net_by.items():
+                entry = self._entry.get(did)
+                if entry is not None:
+                    # Recorded so the next reader can see this row has been
+                    # reconciled, and so `_pool_shares` can never divide it
+                    # again: its money now comes from the ledger, whole.
+                    entry["pool_lots"] = 1
+                    entry["repriced_from_ledger"] = trip.closed_at.isoformat()
+        return {"available": True, "changed": changed,
+                "unjoinable": unjoinable, "already_correct": already,
+                "applied": bool(apply)}
 
     @staticmethod
     def round_trip_net(conn) -> dict[str, float] | None:
