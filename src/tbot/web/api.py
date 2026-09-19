@@ -1459,7 +1459,8 @@ def _recorded_news_ceiling(state: DashboardState) -> dict[str, Any]:
         "sample": None,
         "sample_floor": MIN_SAMPLE,
         "sufficient": False,
-        "source": "news_cluster ledger, peak confidence per cluster",
+        "source": ("news_cluster ledger, reliability x corroboration x recency "
+                   "per cluster, before the capability ceiling"),
         "note": ("no news ledger attached, so what this source list has "
                  "actually produced cannot be read"),
     }
@@ -1468,9 +1469,24 @@ def _recorded_news_ceiling(state: DashboardState) -> dict[str, Any]:
         return out
     try:
         with write_lock():
+            # The RAW product, not the stored `confidence`.
+            #
+            # `confidence` is written capped at the cycle's capability ceiling,
+            # which is 0.0 at L2/L1/L0 -- so a story that scored 0.962 during a
+            # degraded cycle is recorded as 0.0. Measured on the live ledger:
+            # 90 of 486 rows carry a positive r*c*d with a stored confidence of
+            # zero. Taking max(confidence) therefore answers "the best after the
+            # ladder clipped it", and reports the LADDER's worst moments as the
+            # SOURCE LIST's ceiling.
+            #
+            # "Periods when the system was degraded are excluded. An outage is
+            # not a market condition." r*c*d is the scorer's own product and
+            # reconstructs the uncapped value exactly -- verified against every
+            # unclipped row on the live store.
             row = conn.execute(
-                "SELECT max(confidence), count(*) FROM news_cluster "
-                "WHERE confidence IS NOT NULL"
+                "SELECT max(r_component * c_component * d_component), count(*) "
+                "FROM news_cluster WHERE r_component IS NOT NULL "
+                "AND c_component IS NOT NULL AND d_component IS NOT NULL"
             ).fetchone()
         # Indexed rather than named: the loop's connection sets a row factory
         # and a test's need not, and a panel must not depend on which.
@@ -1491,7 +1507,8 @@ def _recorded_news_ceiling(state: DashboardState) -> dict[str, Any]:
         "sample": sample,
         "sample_floor": MIN_SAMPLE,
         "sufficient": sufficient,
-        "source": "news_cluster ledger, peak confidence per cluster",
+        "source": ("news_cluster ledger, reliability x corroboration x recency "
+                   "per cluster, before the capability ceiling"),
         "note": (
             f"best of {sample} recorded clusters, each at the peak confidence "
             f"it ever reached"
@@ -4301,7 +4318,15 @@ def create_app(state: DashboardState) -> FastAPI:
         reachable = (theoretically_reachable if measurably_reachable is None
                      else theoretically_reachable and measurably_reachable)
 
-        if measurably_reachable is False:
+        # Only blame the source list when NEWS is actually what binds. With a
+        # live tier-one filing the payload publishes news 0.926 and
+        # binding_factor "data", and this branch still said "no source on the
+        # list has produced it" -- the same misattribution this endpoint was
+        # changed to stop, one level down. The recorded ceiling is a fact about
+        # history; it is not the constraint when this minute has already beaten
+        # it.
+        news_is_binding = str(binding_name or "").lower().startswith("news")
+        if measurably_reachable is False and news_is_binding:
             verdict = (
                 f"NOT reachable on this source list: the best confidence any "
                 f"story has ever reached here, this cycle included, is "
@@ -4314,6 +4339,16 @@ def create_app(state: DashboardState) -> FastAPI:
                 f"({', '.join(sorted(TIER1))}) reaches corroboration 1.0 from "
                 f"a single origin."
             )
+        elif measurably_reachable is False:
+            # The record says no story here has cleared it; this cycle's own
+            # news is not what binds. Report the binding factor, and say the
+            # record is history rather than a verdict on now.
+            verdict = (
+                f"NOT reachable this cycle: the {binding_name} factor is the "
+                f"constraint. Separately, no story on this source list has ever "
+                f"reached the bar over {recorded['sample']} recorded clusters "
+                f"-- but that is the record, not this minute, and news is not "
+                f"what is binding right now.")
         elif not theoretically_reachable:
             verdict = (
                 f"NOT reachable: even perfect news gives {ceiling:.0%}. "

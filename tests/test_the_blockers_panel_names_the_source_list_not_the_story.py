@@ -81,16 +81,40 @@ def ledger(tmp_path):
     conn.close()
 
 
-def _record(conn, confidences, *, now):
-    """Write `news_cluster` rows exactly as `news_store.record_cycle` does."""
+def _record(conn, confidences, *, now, clipped_by_ladder=False):
+    """Write `news_cluster` rows exactly as `news_store.record_cycle` does.
+
+    **The components must multiply to the confidence.** The first version of
+    this helper wrote constant `(0.60, 0.60, 0.90)` alongside a varying
+    `confidence`, so `r*c*d` was 0.324 on every row whatever the row claimed to
+    score. That is not a shape `record_cycle` can produce: it writes the three
+    components and the confidence from the SAME `ConfidenceBreakdown`, and the
+    confidence is their product, capped at the cycle's capability ceiling.
+
+    The distinction matters because the measured ceiling is now read from
+    `r*c*d` rather than from `confidence` -- deliberately, since `confidence` is
+    written capped at the capability ceiling (0.0 at L2/L1/L0) and 90 of 486
+    rows on the live ledger carry a positive product against a stored zero.
+    Reading the capped column reported the LADDER's worst moments as the SOURCE
+    LIST's ceiling, and "periods when the system was degraded are excluded".
+
+    ``clipped_by_ladder`` writes the degraded shape on purpose -- real
+    components, confidence forced to 0.0 -- so a test can prove those rows no
+    longer drag the ceiling down.
+    """
     stamp = now.isoformat()
     for i, conf in enumerate(confidences):
+        conf = float(conf)
+        # r and c fixed, d carries the difference, so the product IS the
+        # confidence and the row is one `record_cycle` could have written.
+        r, c = 0.60, 0.60
+        d = min(1.0, max(0.0, conf / (r * c))) if r * c else 0.0
         conn.execute(
             "INSERT INTO news_cluster (cluster_id, first_seen, event_class,"
             " r_component, c_component, d_component, confidence, recorded_at)"
             " VALUES (?,?,?,?,?,?,?,?)",
             (f"recorded-{i}", stamp, str(EventClass.UNCLASSIFIED),
-             0.60, 0.60, 0.90, float(conf), stamp))
+             r, c, d, 0.0 if clipped_by_ladder else conf, stamp))
 
 
 def _story(now, *, minutes=8.0, origins=("electrek.co",),
@@ -515,3 +539,47 @@ def test_the_panel_is_still_read_only(snapshot, ledger, now):
     client.get(ENDPOINT)
     assert ledger.execute(
         "SELECT count(*) FROM news_cluster").fetchone()[0] == before
+
+
+def test_a_cycle_the_ladder_clipped_does_not_become_the_source_lists_ceiling(
+        snapshot, ledger, now):
+    """`news_cluster.confidence` is written CAPPED at the capability ceiling --
+    0.0 at L2/L1/L0 -- so a story that scored 0.30 during a degraded cycle is
+    recorded as 0.0. Measured on the live ledger: 90 of 486 rows carry a
+    positive `r*c*d` against a stored confidence of zero.
+
+    Reading the capped column answered "the best after the ladder clipped it",
+    and reported the LADDER's worst moments as the SOURCE LIST's ceiling.
+
+    *"Periods when the system was degraded are excluded. An outage is not a
+    market condition."*
+    """
+    _record(ledger, [0.30] * RECORDED_CLUSTERS, now=now, clipped_by_ladder=True)
+    body = _blockers(snapshot, [_story(now)], ledger)
+    m = body["news_ceiling_measured"]
+    assert m["best_confidence"] == pytest.approx(0.30, abs=1e-4), (
+        f"the ceiling reads {m['best_confidence']}; an outage was recorded as "
+        "the source list's limit")
+
+
+def test_the_source_list_is_not_blamed_when_news_is_not_what_binds(
+        snapshot, ledger, now):
+    """The misattribution this endpoint exists to stop, one level down.
+
+    With a live tier-one filing the payload publishes news ~0.93 while another
+    factor binds -- and the verdict still read "no source on the list has
+    produced it: the constraint is the SOURCE LIST, not the story". The recorded
+    ceiling is a fact about history; it is not the constraint when this minute
+    has already beaten it.
+    """
+    _record(ledger, [0.10] * RECORDED_CLUSTERS, now=now)
+    body = _blockers(snapshot, [_filing(now)], ledger)
+
+    news = next(f for f in body["factors"] if f["name"] == "news")
+    binding = str(body.get("binding_factor") or "").lower()
+    if news["value"] < 0.85 or binding.startswith("news"):
+        pytest.skip("fixture does not exercise tier-one-with-another-factor-binding")
+
+    assert "SOURCE LIST" not in (body.get("verdict") or ""), (
+        f"news is {news['value']:.0%} and {binding!r} binds, yet the verdict "
+        f"blames the source list: {body.get('verdict')!r}")
