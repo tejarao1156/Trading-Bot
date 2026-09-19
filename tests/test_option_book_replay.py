@@ -500,6 +500,34 @@ def test_the_two_arms_are_compared_paired_rather_than_as_two_win_rates():
     assert "INSUFFICIENT" in paired.describe()
 
 
+def test_the_two_unpaired_win_rates_are_labelled_as_not_the_comparison(
+        tmp_path):
+    """verdict() prints the ladder's win rate beside the account's, over the
+    same entries, and the author's own report led with the difference of them.
+
+    "+25.0 points +/-15.0 against +17.6 +/-14.5" reads far more decisively
+    than "+$51.00, 0.45 SE from zero", and it is the comparison
+    PairedDifference's own docstring calls the wrong one: two independent win
+    rates throw away the pairing and buy an error bar several times wider than
+    the design supports. Both blocks are already stamped INSUFFICIENT and the
+    paired block is printed first; what was missing is the sentence saying so.
+    """
+    rows = _walk([(0, 0.98, 1.00), (1, 0.99, 1.01), (2, 0.45, 0.49),
+                  (3, 0.50, 0.54)])
+    _write(tmp_path, rows)
+    study = build_study([_trip(entry=1.00, exit_price=0.50, opened_min=0,
+                               closed_min=1)],
+                        parquet_dir=tmp_path, config=CFG)
+    verdict = study.verdict()
+    assert "NOT THE COMPARISON" in verdict
+    assert "throws away the pairing" in verdict
+    # ...and it stands between the paired block and the per-arm blocks, so a
+    # reader meets it before the win rates rather than after them.
+    assert verdict.index("PAIRED DIFFERENCE") < verdict.index(
+        "NOT THE COMPARISON") < verdict.index("EXIT LADDER over the recorded")
+    assert verdict.index("NOT THE COMPARISON") < verdict.index("THE BOT, per")
+
+
 def _with_delta(trip: RoundTrip, delta: float) -> obr.TripReplay:
     """A covered TripReplay whose two arms differ by exactly ``delta``."""
     return obr.TripReplay(
