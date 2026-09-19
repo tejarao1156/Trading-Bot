@@ -20,7 +20,7 @@ import os
 import signal
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -79,6 +79,7 @@ from tbot.data.fetch import Fetcher
 from tbot.data.nasdaq_chain import NasdaqChainClient
 from tbot.data.news import NewsCluster, NewsItem
 from tbot.data.quote import StockAnalysisQuoteClient
+from tbot.data.quote_overlay import apply_overlay as apply_quote_overlay
 from tbot.data.rates import refresh_rates
 from tbot.data.sources import (
     CHAIN_SOURCES,
@@ -92,6 +93,7 @@ from tbot.data.spot import (
     RotatingSpot,
     pyth_source,
 )
+from tbot.data.webull_quotes import MAX_SYMBOLS_PER_REQUEST, WebullQuotes
 from tbot.data.yahoo_chain import YahooChainClient
 from tbot.engine import CycleResult, Engine
 from tbot.learning import shadow as shadow_loop
@@ -1346,6 +1348,26 @@ One cycle. These bars supply the spot the Nasdaq chain is priced against, and
 staleness there costs real money -- see the comment at the fetch site.
 """
 
+QUOTE_OVERLAY_BUDGET_S = 5.0
+"""How long the supplementary quote reader may take before it is skipped.
+
+Twenty-two times the 231 ms measured against the venue for a twenty-symbol
+snapshot, so a normal answer is nowhere near it and only a hanging host trips
+it. The adapter's own timeouts are 5s connect and 15s read, and 20 seconds
+inside a 15-second ingest budget would make a *supplement* the reason a cycle
+overran -- which is the failure the crawl-delay rule was written for: 8 of 22
+live cycles took 601 seconds and the dashboard reported the bot as not running.
+"""
+
+QUOTE_OVERLAY_COOLDOWN_S = 300.0
+"""How long to stop asking after one overrun.
+
+Five minutes, not one cycle. "Honour a delay by not asking, never by waiting":
+a host that has just hung is the one thing that must not be given another
+chance on the very next cycle, because the cost of asking is paid before the
+answer says anything.
+"""
+
 STALE_BAR_LIMIT_S = 900.0
 """How old the intraday series may be before the chart reads as absent.
 
@@ -1627,6 +1649,102 @@ def _agent_read(panel, cluster, direction: str, now: dt.datetime,
     return not agrees, record
 
 
+def measured_quote_candidates(
+    snapshot: ChainSnapshot, *, config: dict, cap: float, asof: dt.date,
+    held: Iterable[str] = (), limit: int = MAX_SYMBOLS_PER_REQUEST,
+) -> list[str]:
+    """Which contracts to ask a stamping source about this cycle.
+
+    **Why there is a choice at all.** The one source in this tree that publishes
+    a quote timestamp and a full greek set answers **twenty symbols a request**,
+    enforced server-side with an HTTP 417. The live book holds 2,293 contracts,
+    which is 115 requests and 26 seconds of a 60-second cycle to cover it all --
+    against a repository that has already measured what one slow source does to
+    the loop: 8 of 22 cycles took 601 seconds and the dashboard reported the bot
+    as not running. So the supplement is a sample, and this function decides
+    which sample is worth having.
+
+    Three groups, in order, because they answer different questions:
+
+    1. **Open positions.** An exit is priced every cycle and a position the
+       book cannot price drives the capability ladder to L1_FROZEN. These get
+       the measured staleness first.
+    2. **Contracts the proposer is about to rank.** This is the "contracts
+       under consideration" the measured age is for: a freshness claim about
+       rows nobody is pricing is a claim about nothing.
+    3. **Contracts blocked *only* by something the source did not publish.**
+       Nasdaq writes ``--`` for open interest on roughly a quarter of quoted
+       rows -- 24.6% of 2,293 measured 2026-09-19, 28.9% on the 2026-09-09
+       capture -- and ``open_interest >= min_open_interest`` rejects them on a zero that
+       is ours rather than the vendor's. Unknown is not zero, so the honest
+       move is to ask rather than to refuse -- and asking is exactly what fills
+       the greek gap, since ``usable_for_gex`` needs a non-zero open interest.
+
+    Groups 2 and 3 are **interleaved** rather than concatenated. Measured on
+    the live chain there are more than twenty contracts in group 2 alone, so a
+    strict ordering would spend every slot on it and group 3 -- the entire
+    greek-coverage half of this feature -- would never be asked about once.
+
+    Ranked inside each group by distance from spot and then by symbol, so the
+    same book always produces the same request. A sample that moves for no
+    reason cannot be compared with yesterday's.
+    """
+    if limit <= 0 or not snapshot.quotes:
+        return []
+    spot = snapshot.spot or 0.0
+    max_dte = int(config.get("max_dte", 45))
+    min_premium = float(config.get("min_premium", 0.0))
+    max_spread = float(config.get("max_spread_fraction", 1.0))
+    held_set = {str(s) for s in held}
+
+    def near(q) -> tuple[float, str]:
+        return (abs(q.strike - spot), q.occ_symbol)
+
+    open_now: list = []
+    ranked: list = []
+    blocked_by_unknown: list = []
+    for q in snapshot.quotes:
+        if q.occ_symbol in held_set:
+            open_now.append(q)
+            continue
+        mid = q.mid
+        if mid is None or mid <= 0:
+            continue
+        if not (0 <= q.dte(asof) <= max_dte):
+            continue
+        if mid < min_premium or mid * 100.0 > cap:
+            continue
+        frac = q.spread_fraction
+        if frac is None or frac > max_spread:
+            continue
+        if passes_liquidity(q, config):
+            ranked.append(q)
+        elif not q.open_interest_known:
+            # Refused on a zero this code substituted, not on a figure the
+            # vendor published. That is the one refusal worth a request.
+            blocked_by_unknown.append(q)
+
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def take(q) -> bool:
+        if q.occ_symbol in seen:
+            return False
+        seen.add(q.occ_symbol)
+        out.append(q.occ_symbol)
+        return len(out) >= limit
+
+    for q in sorted(open_now, key=near):
+        if take(q):
+            return out
+    a, b = sorted(ranked, key=near), sorted(blocked_by_unknown, key=near)
+    for i in range(max(len(a), len(b))):
+        if i < len(a) and take(a[i]):
+            return out
+        if i < len(b) and take(b[i]):
+            return out
+    return out
+
 
 def underlying_age_s(snapshot: ChainSnapshot, state: DashboardState,
                      now: dt.datetime) -> float:
@@ -1887,7 +2005,22 @@ def _opening_drive_intents(
         limit_price=limit,
         submitted_at=now,
         profit_target=friction * config["target_friction_multiple"],
-        quote_age_s=snapshot.data_age_s,
+        # The gate reads the contract it is gating, not the book's
+        # declared constant. `quote_age_for` falls back to `data_age_s`
+        # for every unstamped row and can only ever return a LARGER
+        # number.
+        #
+        # R9 has two halves and only one of them can move. The absolute
+        # check, `quote_age_s > max_chain_staleness_s`, tightens. The
+        # relative check is `underlying_age_s - quote_age_s > 120`, and
+        # `underlying_age_s` below is `snapshot.data_age_s` -- read the
+        # body of `underlying_age_s`, it returns that and nothing else --
+        # so that difference is exactly 0 today and can only go negative
+        # as the measured age rises. A negative lag cannot exceed a
+        # positive limit, so no refusal can turn into a pass.
+        # `test_the_measured_age_cannot_loosen_r9s_relative_lag_half`
+        # fails the build if either of those stops being true.
+        quote_age_s=snapshot.quote_age_for(quote),
         underlying_age_s=underlying_age_s(snapshot, state, result.at),
         meta={"strategy": OPENING_DRIVE,
               # Whether arithmetic moved this limit, recorded at the moment it
@@ -2697,7 +2830,10 @@ def _make_proposer(config: dict, state: DashboardState,
                 limit_price=limit,
                 submitted_at=now,
                 profit_target=friction * config["target_friction_multiple"],
-                quote_age_s=snapshot.data_age_s,
+                # See `_opening_drive_intents`: the per-contract measured
+                # age when a venue supplied one, the book's declared age
+                # otherwise. Worse-of, so R9 only ever tightens.
+                quote_age_s=snapshot.quote_age_for(quote),
                 underlying_age_s=underlying_age_s(snapshot, state, result.at),
                 meta={"repriced": {quote.occ_symbol: rp.theo},
                       # Whether arithmetic moved this limit, recorded where the
@@ -2801,8 +2937,17 @@ def _make_proposer(config: dict, state: DashboardState,
     return propose
 
 
-def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) -> Application:
-    """Assemble the application from configuration."""
+def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
+          quotes_source: object | None = None) -> Application:
+    """Assemble the application from configuration.
+
+    ``quotes_source`` is the supplementary quote reader -- anything with an
+    ``overlays(symbols) -> dict[str, Overlay]`` method. ``None``, the default,
+    builds one from the host environment, which itself returns ``None`` unless
+    ``TBOT_WEBULL_QUOTES`` is set. It is a parameter for the same reason
+    ``broker`` is: a wiring test must be able to prove the cycle really calls
+    it, and a test that has to arm a venue to find out is a test nobody runs.
+    """
     config = load_config(env)
     configure_logging()
 
@@ -3421,6 +3566,81 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
         count_tradeable=_count_tradeable,
     )
 
+    # A supplementary reader, not a chain source, and deliberately not in the
+    # router's list. The router chooses between books; this one cannot produce
+    # a book -- twenty symbols a request against 2,293 contracts -- so it fills
+    # gaps in whichever book won. `None` unless the host armed it: arming a
+    # venue is a host action, and a shipped default would reach a market from
+    # machines that never asked.
+    measured_quotes = (quotes_source if quotes_source is not None
+                       else WebullQuotes.from_env(env))
+    if measured_quotes is not None:
+        log.info("measured quotes armed: the contracts under consideration "
+                 "will carry a venue stamp and filled greeks")
+
+    def _measure_quotes(snap: ChainSnapshot | None) -> ChainSnapshot | None:
+        """Fill the chosen book's gaps for the contracts under consideration.
+
+        Never raises and never replaces the book. A vendor that fails leaves
+        the snapshot exactly as the router produced it, which is the degraded
+        mode this feature promises: "no sizes this cycle", never "no chain".
+
+        **And never waits.** The measured latency is 231 ms for twenty symbols,
+        so one call that takes longer than ``QUOTE_OVERLAY_BUDGET_S`` is not a
+        slow answer, it is a hanging host -- and this repository has already
+        measured what one of those costs: 8 of 22 live cycles took 601 seconds
+        against a 60-second budget, the dashboard reported the bot as not
+        running, and the chain, the news and every decision waited on one blog.
+        The rule that came out of it is "honour a delay by not asking, never by
+        waiting", so a host that overruns is skipped for a cooldown rather than
+        given another chance next cycle.
+        """
+        if measured_quotes is None or snap is None or not snap.quotes:
+            return snap
+        started = time.monotonic()
+        until = latest.get("overlay_skip_until")
+        if until is not None and started < until:
+            return snap
+        try:
+            portfolio = getattr(dashboard, "portfolio", None)
+            symbols = measured_quote_candidates(
+                snap, config=config,
+                cap=affordable_cap(config, portfolio,
+                                   getattr(dashboard, "marks", None)),
+                asof=market_date(snap.snapshot_ts),
+                held=list(getattr(portfolio, "positions", {}) or {}))
+            if not symbols:
+                return snap
+            out, report = apply_quote_overlay(
+                snap, measured_quotes.overlays(symbols), asked=symbols)
+            # The log is the reader, deliberately, and it is the only one.
+            #
+            # The first version of this line also stashed the report on
+            # `latest` "so the dashboard can say what was filled", which
+            # nothing then read -- a value written for a reader that does not
+            # exist, which is the exact defect this repository produced five of
+            # in one day. What the dashboard actually shows comes from
+            # `DataAccuracy`: `greeks_from_overlay`, `measured_age_contracts`
+            # and `measured_age_s` are computed from the snapshot itself and
+            # rendered in the data-accuracy panel, so they cannot go stale and
+            # cannot be forgotten.
+            log.info("quote overlay: %s", report.describe())
+            return out
+        except Exception:
+            log.exception("the quote overlay could not be applied; the chain "
+                          "this cycle is the router's own")
+            return snap
+        finally:
+            spent = time.monotonic() - started
+            if spent > QUOTE_OVERLAY_BUDGET_S:
+                latest["overlay_skip_until"] = (
+                    time.monotonic() + QUOTE_OVERLAY_COOLDOWN_S)
+                log.warning(
+                    "the quote overlay took %.1fs against a %.1fs budget; "
+                    "not asking again for %.0fs. A supplement must never be "
+                    "the reason a cycle overruns.",
+                    spent, QUOTE_OVERLAY_BUDGET_S, QUOTE_OVERLAY_COOLDOWN_S)
+
     def get_chain(now: dt.datetime) -> ChainSnapshot | None:
         """Best available source this cycle. Sources are never blended."""
         selection = chain_router.fetch(now)
@@ -3486,13 +3706,21 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
                 health.record_success(now, content_ts=content)
             else:
                 health.record_failure(now, attempt.error)
-        if selection.snapshot is not None:
+        snap = _measure_quotes(selection.snapshot)
+        if snap is not None:
             # Through _publish, so the snapshot also joins the short history
             # the mark fallback reads. Assigning latest["chain"] directly here
             # bypassed that and left the history holding only cross-check
             # snapshots.
-            _publish(selection.snapshot)
-        return selection.snapshot
+            #
+            # The OVERLAID book is what is published, not the router's own
+            # `selection.snapshot`. Publishing the bare one would leave the
+            # mark fallback, the per-contract Parquet record and the view all
+            # reading a book whose gaps had been filled for nobody -- the
+            # "built, tested and never called" defect, arriving through the one
+            # line that decides what the rest of the cycle sees.
+            _publish(snap)
+        return snap
 
     dashboard = DashboardState(
         config=config, portfolio=None, registry=registry, snapshot=None,

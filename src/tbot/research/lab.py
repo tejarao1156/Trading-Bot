@@ -2671,7 +2671,12 @@ class StrategyLab:
                 legs=[Leg(quote=quote, side=Side.BUY)], quantity=1,
                 limit_price=limit, submitted_at=at,
                 profit_target=book.spec.target_fraction * limit * 100.0,
-                quote_age_s=view.snapshot.data_age_s,
+                # The same worse-of the live path uses, so a backtest and
+                # a session gate on the same number. Recorded books carry
+                # no vendor stamp, so this is `data_age_s` on every row of
+                # every book on disk today -- and stops being so silently
+                # the moment one does.
+                quote_age_s=view.snapshot.quote_age_for(quote),
                 meta={"confidence": sig.confidence, "carried_by": sig.carried_by,
                       "repriced": {quote.occ_symbol: repriced.theo}})
             account = self._account_state(book, marks, at)

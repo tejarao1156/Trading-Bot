@@ -365,6 +365,19 @@ def r9_quote_freshness(intent: OrderIntent, ctx: RuleContext) -> Verdict:
     parity the Nasdaq path was priced against a five-minute bar close up to
     eight minutes older than the quotes it priced.
 
+    **Where `quote_age_s` comes from**, because this rule spent its whole life
+    reading a constant. Every `OrderIntent` in this tree sets it from
+    `ChainSnapshot.quote_age_for(quote)` -- the worse of the book's declared age
+    and any second venue's stamp on *that contract* -- and not from
+    `data_age_s`, which is the assumed 900 on every Nasdaq row of the live store
+    and so could never trip the absolute check. `quote_age_for` returns
+    `data_age_s` unchanged for an unstamped row, which today is every row: the
+    stamping venue ships disarmed and no file in the option-book store carries a
+    `quoted_at` at all. So this rule's behaviour is unchanged until a stamp
+    exists, and then it tightens.
+    `test_every_order_intent_in_the_tree_reads_the_per_contract_age` fails the
+    build if a construction site goes back to the constant.
+
     The underlying half used to compare the **absolute** age against 120s.
     Cboe's own quotes carry a 900s assumed delay, so `underlying_age_s` is 900
     on every Cboe snapshot, and the moment that age stopped being a hardcoded

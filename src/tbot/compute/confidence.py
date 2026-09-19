@@ -109,6 +109,70 @@ class DataAccuracy:
     cross_source_error: float | None = None    # relative disagreement, if measured
     notes: list[str] = field(default_factory=list)
 
+    staleness_is_measured: bool = False
+    """Whether :attr:`staleness_s` is a measurement or the source's assumption.
+
+    False on every snapshot in the live store. This is the one place that
+    census is written down in full; everywhere else in the tree points here.
+
+    Queried read-only 2026-09-19T19:35Z: ``age_is_measured`` is 0 on **all
+    6,080 rows** of ``chain_summary``, and ``nasdaq_chain``'s ``data_age_s`` is
+    exactly 900 on **all 5,339** of its own. The zero is the load-bearing part;
+    the totals move every cycle the bot runs and are dated for that reason, not
+    for decoration. (``cboe_delayed`` is 900 on *none* of its 741: Cboe's own
+    header lag is added to the assumed delay, so its age varies without any of
+    it being measured. Varying is not measured.)
+
+    **Scope, because the earlier wording was wrong.** This says "the live
+    store", which begins 2026-09-14, and NOT "every snapshot this bot has ever
+    taken". Checked against the pre-Webull archive
+    (``tbot.sqlite3.bak-pre-webull-20260914T033517``, 2026-09-04 to
+    2026-09-14): 293 ``nasdaq_chain`` rows written between 13:32Z and 21:27Z on
+    2026-09-09 carry ``age_is_measured = 1``, and 3,137 older rows carry NULL
+    from before the column existed. Those 293 are not a counter-example, they
+    are the bug ``e1a8506`` fixed at 21:51Z that same day -- a delayed option
+    book stamped with the underlying's real-time equity clock, reporting itself
+    25.6s old against a true 947s, a 37x understatement. A measurement that was
+    wrong is not a measurement, and an unqualified "ever" that a five-day table
+    cannot support is the same kind of claim this attribute exists to stop.
+
+    An assumption read back as a measurement is the "a 200 response is not
+    health" mistake, and 35% of this score rests on it.
+
+    **Not** named ``age_is_measured``. Three things in this tree could carry
+    that name -- ``ChainSnapshot.age_is_measured`` (the publisher stamped the
+    book), ``OptionQuote.has_vendor_stamp`` (a second source stamped one
+    contract), and this (the age the score was computed at is a measurement) --
+    and two of them were being served to the dashboard under the same JSON key
+    on ``/api/market`` and ``/api/confidence``. They are different questions
+    and disagree in every combination.
+
+    It turns True only when a venue stamp actually *binds* -- which, by the
+    conservative rule in :func:`assess_data`, means the measurement came back
+    worse than the assumption. A measurement that came back better is recorded
+    in :attr:`measured_age_s` and does not move the score, because a stamp
+    covering the contracts under consideration is not a statement about the
+    2,273 rows nobody stamped.
+    """
+
+    measured_age_s: float | None = None
+    """The oldest venue-stamped age in the book, or ``None`` when none is.
+
+    Recorded whether or not it bound, so "we measured 60s and still scored the
+    book at 900s" is visible rather than being a silent discard.
+    """
+
+    measured_age_contracts: int = 0
+    """How many contracts carried that stamp. Context for the number above: a
+    measurement over 4 rows and one over 400 are not the same evidence."""
+
+    greeks_from_overlay: int = 0
+    """Rows whose greeks came from a second source, filled into a gap.
+
+    Provenance travels with the result. The snapshot's ``greeks_source`` says
+    ``"solved"`` for the whole Nasdaq book; this says how many of those rows
+    are not."""
+
     @property
     def is_tradeable(self) -> bool:
         return self.score >= 0.60
@@ -130,15 +194,69 @@ def assess_data(snap: ChainSnapshot, *, max_staleness_s: float = 1200.0,
     Four things degrade it, each measured rather than assumed: age, how much of
     the book has usable greeks, how much has a two-sided market, and whether an
     independent source agrees.
+
+    **"Measured rather than assumed" was not true of the first of the four**,
+    and had never been true. ``data_age_s`` is the source's declared delay --
+    exactly 900 on all 5,339 Nasdaq rows of the live store, with
+    ``age_is_measured`` 0 on all 6,080 of its snapshots (queried read-only
+    2026-09-19T19:35Z; see :attr:`DataAccuracy.staleness_is_measured` for the
+    scope of that census). A second source that stamps its rows can now supply a real
+    number for the contracts under consideration, and this function takes **the
+    worse of the two** -- unconditionally, for every stamped row, whether or
+    not that row had a gap the overlay filled. That qualifier is not
+    decoration: an earlier draft of :func:`tbot.data.quote_overlay.apply_overlay`
+    attached the stamp only alongside a fill, so on a source that publishes
+    everything nothing was ever stamped and this paragraph was simply false.
+
+    Worse-of, rather than simply preferring the measurement, because the only
+    source in this tree that stamps anything answers twenty symbols a request:
+    2,293 contracts would be 115 requests and 25.6 seconds of a 60-second
+    cycle, so the stamp will always cover a sample.
+
+    **What the asymmetry is, precisely.** It is a rule about what to do when an
+    assumption is contradicted, NOT an inference about the chosen source's
+    clock. A second venue saying its own numbers for a contract are 23,400
+    seconds old does not prove Nasdaq's bid and ask for that contract are, and
+    this function does not claim it does: what it claims is that a 900-second
+    assumption which a second venue's evidence contradicts is no longer worth
+    scoring at, and the conservative resolution of a contradiction is the worse
+    number. The opposite move has no such defence -- a sample cannot show that
+    the 2,273 rows nobody stamped are fresher than their source says, and a
+    freshness term that accepted it would import optimism from twenty rows into
+    a score that multiplies every rating. That is why the direction is fixed
+    rather than symmetric, and why :attr:`DataAccuracy.staleness_is_measured`
+    turns True only when the measurement binds.
     """
     notes: list[str] = []
     total = max(len(snap.quotes), 1)
     quotable = len(snap.quotable()) / total
     greeks = len(snap.usable_for_gex()) / total
 
-    freshness = max(0.0, 1.0 - snap.data_age_s / max(max_staleness_s, 1.0))
-    if snap.data_age_s > max_staleness_s:
-        notes.append(f"snapshot is {snap.data_age_s / 60:.0f} minutes old")
+    assumed_age = snap.data_age_s
+    measured_age = getattr(snap, "measured_age_s", None)
+    stamped = getattr(snap, "measured_age_contracts", 0)
+    age = assumed_age
+    # The BOOK-level flag: whether the publisher stamped the snapshot. A
+    # different question from the two below, which is why they no longer
+    # share a name. See `OptionQuote.has_vendor_stamp`.
+    age_measured = bool(getattr(snap, "age_is_measured", False))
+    if measured_age is not None:
+        if measured_age > assumed_age:
+            age = measured_age
+            age_measured = True
+            notes.append(
+                f"{stamped} stamped contract(s) measure {measured_age / 60:.0f} "
+                f"minutes, worse than the {assumed_age / 60:.0f} assumed; the "
+                f"measurement binds")
+        else:
+            notes.append(
+                f"{stamped} stamped contract(s) measure {measured_age:.0f}s, "
+                f"better than the {assumed_age:.0f}s assumed; recorded but not "
+                f"used, because a sample cannot speak for the unstamped book")
+
+    freshness = max(0.0, 1.0 - age / max(max_staleness_s, 1.0))
+    if age > max_staleness_s:
+        notes.append(f"snapshot is {age / 60:.0f} minutes old")
     if greeks < 0.5:
         notes.append(f"only {greeks:.0%} of the book has usable greeks")
     if quotable < 0.7:
@@ -155,15 +273,32 @@ def assess_data(snap: ChainSnapshot, *, max_staleness_s: float = 1200.0,
         notes.append("only one source; no cross-check available")
         agreement = 0.85
 
+    # `getattr` because this function is handed stand-in snapshots by several
+    # tests and by the dashboard's degraded paths, and a quality score that
+    # raises would take the cycle with it.
+    overlaid_greeks = 0
+    for q in snap.quotes:
+        source_of = getattr(q, "source_of", None)
+        if source_of is not None and source_of("delta") is not None:
+            overlaid_greeks += 1
+    if overlaid_greeks:
+        notes.append(
+            f"{overlaid_greeks} row(s) carry greeks filled from another source, "
+            f"labelled per field rather than blended into the book's own")
+
     score = 0.35 * freshness + 0.25 * greeks + 0.20 * quotable + 0.20 * agreement
     return DataAccuracy(
         score=round(min(max(score, 0.0), 1.0), 3),
-        staleness_s=snap.data_age_s,
+        staleness_s=age,
         greek_coverage=round(greeks, 3),
         quotable_share=round(quotable, 3),
         sources_agreeing=sources_agreeing,
         cross_source_error=cross_source_error,
         notes=notes,
+        staleness_is_measured=age_measured,
+        measured_age_s=measured_age,
+        measured_age_contracts=stamped,
+        greeks_from_overlay=overlaid_greeks,
     )
 
 

@@ -377,8 +377,10 @@ def test_a_chain_past_the_ceiling_is_flagged_not_silently_priced(snap):
     that ``/api/blockers`` renders, so a stale book is visibly stale.
 
     Nothing is lost by admitting it. ``max_age_s`` is the same 1,200s that
-    ``r9_quote_freshness`` refuses an entry on (``quote_age_s`` is exactly this
-    ``data_age_s``, set at app.py:1826), so a snapshot past the ceiling could
+    ``r9_quote_freshness`` refuses an entry on (``quote_age_s`` is
+    ``quote_age_for(quote)``, the worse of this ``data_age_s`` and any
+    per-contract vendor stamp, so it is never younger), so a snapshot past the
+    ceiling could
     never have opened a position anyway. The ceiling changes which source is
     *preferred*; the risk engine still decides what may be traded.
     """

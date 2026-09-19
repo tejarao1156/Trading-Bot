@@ -252,15 +252,55 @@ def test_the_twenty_symbol_cap_is_written_down_where_a_caller_will_see_it():
         "the batch cap and what it implies are not recorded in the module")
 
 
-def test_nothing_in_the_live_path_reads_this_module_yet():
-    """It is a source that can be measured against the chain the bot already
-    trusts, before any decision depends on it. Wiring is a separate change with
-    its own evidence -- and until then, this module cannot affect a trade."""
+def test_exactly_one_place_in_the_live_path_reads_this_module():
+    """This replaces ``test_nothing_in_the_live_path_reads_this_module_yet``,
+    which that test's own message asked for the moment the wiring existed.
+
+    The wiring is one line in ``app.build`` and nothing else, and keeping it to
+    one line is the safety property. On production the quotes host and the
+    real-money order host are the same endpoint, so every additional module
+    that can construct this class is another place a credential can be handed
+    to the wrong client. The trading loop holds no Webull type at all: it asks
+    for ``overlays`` and hands the result to ``data.quote_overlay``, which
+    knows nothing about any venue.
+    """
     import subprocess
-    hits = [h for h in subprocess.run(
+    hits = sorted(h for h in subprocess.run(
         ["grep", "-rln", "--exclude-dir=__pycache__", "webull_quotes", "src/"],
         capture_output=True, text=True).stdout.split()
-        if not h.endswith(".pyc")]
-    assert hits == ["src/tbot/data/webull_quotes.py"], (
-        f"webull_quotes is now read by {hits} -- if that is deliberate, this "
-        "test should be replaced by one that proves the wiring is safe")
+        if not h.endswith(".pyc"))
+    assert hits == ["src/tbot/app.py", "src/tbot/data/webull_quotes.py"], (
+        f"webull_quotes is now read by {hits}. Every reader is a place the "
+        "quotes credentials can reach a client that trades; if a new one is "
+        "deliberate, say here why it cannot construct an order path")
+
+    app_src = pathlib.Path("src/tbot/app.py").read_text()
+    assert app_src.count("WebullQuotes.from_env") == 1, (
+        "the quotes reader is constructed in more than one place in the loop")
+    assert "WebullQuotes(" not in app_src, (
+        "the loop builds the reader directly, bypassing the arming check that "
+        "`from_env` is the only place to make")
+    assert "WebullQuotes.from_env(env)" in app_src, (
+        "the loop builds the reader some way other than the disarmed-by-default "
+        "one, so a host that never armed it could reach the venue")
+
+
+def test_the_loop_ships_disarmed_so_an_unasked_host_reaches_no_venue():
+    """`build` must produce a working application with no quotes source at all.
+
+    Arming is a host action. The failure this guards is the one that costs
+    money rather than data: a default that reaches a venue from every container
+    and every CI run that installs the package.
+    """
+    import inspect
+
+    from tbot.app import build
+
+    src = inspect.getsource(build)
+    assert "WebullQuotes.from_env(env)" in src
+    # `from_env` returns None unless ARM_KEY is set, and the overlay is a no-op
+    # on None. Both halves asserted, because either alone is satisfiable by a
+    # version that reaches the venue.
+    assert WebullQuotes.from_env({}) is None
+    assert "if measured_quotes is None or snap is None" in src, (
+        "an unarmed host must short-circuit before anything is asked")

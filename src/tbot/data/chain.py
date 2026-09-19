@@ -201,7 +201,115 @@ class OptionQuote:
     rather than dropped.
     """
 
+    quoted_at: dt.datetime | None = None
+    """When a venue says the fields named in :attr:`field_sources` were true.
+
+    ``None`` -- the normal case, and every row this bot has ever recorded --
+    means nobody stamped this contract and its age is whatever the snapshot
+    assumes. A value here is the one thing no free chain in this tree
+    publishes: a **measured** staleness for one contract, rather than the
+    hard-coded 900 seconds `ChainSnapshot.assumed_delay_s` stands in with.
+
+    What it may move, and what it may not. It never refreshes ``bid`` and
+    ``ask``: those came from the snapshot's own source and are exactly as old
+    as that source says, and no second venue's clock can make them younger.
+    :func:`tbot.compute.confidence.assess_data` reads it in **one direction
+    only** -- it may raise the age the data score is computed at, never lower
+    it -- and :meth:`ChainSnapshot.quote_age_for` applies the same rule to the
+    one number ``r9_quote_freshness`` gates on. Reading it in the other
+    direction would be the Cboe header-stamp mistake in a new costume: "the
+    header stamp is honest about when the *file* was written. It says nothing
+    about when the *prices* were true."
+
+    Attached to every row a second source answered about, whether or not that
+    row had a gap to fill. A row's completeness is a fact about the chosen
+    source; how old the second source says its numbers are is a fact about
+    time, and letting the first gate the second discarded the worse
+    measurement on precisely the rows that had nothing else wrong with them.
+
+    Timezone-aware or absent. A naive stamp is an error rather than a
+    default-to-UTC, and :class:`tbot.data.quote_overlay.Overlay` refuses one at
+    construction so it can never reach a quote.
+    """
+
+    field_sources: tuple[tuple[str, str], ...] = ()
+    """Per-field provenance: ``(field name, source name)``, sorted, for every
+    value that did **not** come from this snapshot's own source.
+
+    Empty on every row every parser in this tree produces, which is what makes
+    a non-empty one meaningful. "Never mix sources inside one snapshot" is the
+    standing rule and this is the narrow, named exception it was written for: a
+    gap the chosen source published nothing for, filled from a second source,
+    with the second source's name travelling on the field itself rather than on
+    the snapshot. A snapshot-level ``greeks_source`` cannot express "these five
+    rows' greeks are Webull's and the other 2,288 are solved here", and a study
+    that cannot tell them apart will average them.
+
+    A tuple of pairs rather than a dict because :class:`OptionQuote` is frozen
+    and hashable-by-construction, and because the storage layer writes it as
+    one stable string. Read it with :meth:`source_of`.
+    """
+
     # ---- derived, and deliberately not stored twice ----
+    def source_of(self, field: str) -> str | None:
+        """Who supplied ``field``, or ``None`` when the snapshot's source did.
+
+        ``None`` is not "unknown": it means this value came from wherever
+        :attr:`ChainSnapshot.source` says the rest of the book came from.
+        """
+        for name, src in self.field_sources:
+            if name == field:
+                return src
+        return None
+
+    @property
+    def overlaid_fields(self) -> tuple[str, ...]:
+        """The fields on this quote that came from somewhere else."""
+        return tuple(name for name, _ in self.field_sources)
+
+    @property
+    def has_vendor_stamp(self) -> bool:
+        """Whether a second source stamped its answer for this contract.
+
+        **Not** named ``age_is_measured``, and that is deliberate. Three
+        different things in this tree could reasonably carry that name and two
+        of them were served to the dashboard under the same JSON key on
+        different endpoints:
+
+        =============================================  =======================
+        ``ChainSnapshot.age_is_measured``              the *publisher* stamped
+                                                       the whole book, so
+                                                       ``data_age_s`` is a
+                                                       subtraction rather than
+                                                       an assumed delay
+        ``OptionQuote.has_vendor_stamp`` (this)        a *second* source
+                                                       stamped *this contract*
+        ``DataAccuracy.staleness_is_measured``         the age
+                                                       ``assess_data`` scored
+                                                       at came from a
+                                                       measurement rather than
+                                                       the assumption
+        =============================================  =======================
+
+        They answer different questions and can disagree in every combination:
+        a book with ``age_is_measured`` False can hold twenty rows with
+        ``has_vendor_stamp`` True and still score at the assumed age, because a
+        measurement that came back *better* than the assumption does not bind.
+        """
+        return self.quoted_at is not None
+
+    def measured_age_s(self, asof: dt.datetime) -> float | None:
+        """Seconds between ``asof`` and the venue's stamp, or ``None``.
+
+        Clamped at zero for the reason ``ChainSnapshot.data_age_s`` is: a
+        vendor clock 26 seconds ahead of this machine's produced a negative age
+        once already, and nothing downstream expects data that is fresher than
+        now.
+        """
+        if self.quoted_at is None:
+            return None
+        return max(0.0, (asof - self.quoted_at).total_seconds())
+
     @property
     def mid(self) -> float | None:
         """Mid price, or ``None`` when the quote is one-sided or crossed.
@@ -517,6 +625,78 @@ class ChainSnapshot:
     @property
     def age_is_measured(self) -> bool:
         return self.publisher_stamped
+
+    # ------------------------------------------------- measured, per contract
+    @property
+    def stamped_quotes(self) -> list[OptionQuote]:
+        """Quotes a venue stamped, which is never all of them here.
+
+        The 20-symbol cap on the only source that stamps anything is what makes
+        that permanent: 2,212 contracts is 111 requests a cycle at 25.6 seconds
+        of a 60-second budget, so the overlay covers the contracts under
+        consideration and the rest of the book keeps its assumed age.
+        """
+        return [q for q in self.quotes if q.quoted_at is not None]
+
+    @property
+    def measured_age_contracts(self) -> int:
+        return sum(1 for q in self.quotes if q.quoted_at is not None)
+
+    @property
+    def measured_age_s(self) -> float | None:
+        """The **oldest** venue-stamped age in this book, or ``None``.
+
+        The oldest rather than the median, and that choice is the conservative
+        one for a measurement that covers a sample. It is the only summary that
+        cannot claim, on the strength of twenty rows, that the book is fresher
+        than it is; and freshness claimed from a sample is the failure this
+        repository has already paid for twice -- Cboe's file header read as a
+        price stamp, and an HTTP 200 read as health.
+
+        Measured against ``ingest_ts``, the same clock ``data_age_s`` uses, so
+        the two numbers are comparable and a caller can take the worse.
+        """
+        ages = [q.measured_age_s(self.ingest_ts) for q in self.quotes
+                if q.quoted_at is not None]
+        return max(ages) if ages else None
+
+    def quote_age_for(self, *quotes: OptionQuote) -> float:
+        """The age a **per-order** risk gate should read for these contracts.
+
+        ``data_age_s`` is what the source declares about the *book*: on the
+        live store it is exactly 900 on all 5,339 ``nasdaq_chain`` rows, with
+        ``age_is_measured`` 0 on all 6,080 of its snapshots (queried read-only
+        2026-09-19T19:35Z; the census and its scope are written out in full at
+        :attr:`tbot.compute.confidence.DataAccuracy.staleness_is_measured`).
+        ``r9_quote_freshness`` gates on exactly
+        that number, so the gate has never in its life had a measurement to
+        read -- it has been comparing one constant against another.
+
+        This is the number it should read instead, and it is a **worse-of**,
+        for the same reason :attr:`measured_age_s` is the oldest rather than
+        the median. A second venue stamping *this contract* 40 minutes old is
+        evidence about the very row an order is about to be written against; a
+        second venue stamping it 60 seconds old says nothing about the book's
+        own bid and ask, which came from somewhere else and are still as old as
+        that source says. So the measurement may raise the age and may never
+        lower it.
+
+        Per contract rather than per book, deliberately: the overlay stamps the
+        exact contracts under consideration, and the whole point of a hard gate
+        is that it asks about the thing being bought. Falls straight back to
+        ``data_age_s`` for every row nobody stamped, which today is all of them.
+        """
+        age = self.data_age_s
+        for q in quotes:
+            measured = q.measured_age_s(self.ingest_ts)
+            if measured is not None and measured > age:
+                age = measured
+        return age
+
+    @property
+    def overlaid_contracts(self) -> int:
+        """Rows carrying at least one value from a second source."""
+        return sum(1 for q in self.quotes if q.field_sources)
 
     def quotable(self) -> list[OptionQuote]:
         """Quotes with a usable two-sided market."""

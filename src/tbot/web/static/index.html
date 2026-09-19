@@ -2496,10 +2496,29 @@ async function refresh(){
     const a=cf.data_accuracy;
     if(a){
       chip($("c-acc"),"data "+a.label,a.score>=.85?"live":a.score>=.6?"warn":"dead");
-      kv($("accuracy"),[["Score",`${(a.score*100).toFixed(0)}% (${esc(a.label)})`],
-        ["Chain age",ago(a.staleness_s)],["Greeks coverage",pct(a.greek_coverage)],
+      // The age, and whether anybody measured it. The book-level flag is 0 on
+      // all 6,080 rows of the live chain_summary (queried read-only
+      // 2026-09-19T19:35Z) and the page drew the assumed 900s as though it
+      // were a reading. A
+      // measurement over a sample of contracts says how many, because twenty
+      // stamped rows and four hundred are not the same evidence.
+      //
+      // `staleness_is_measured`, not `age_is_measured`: /api/market serves
+      // that key for a DIFFERENT question (did the publisher stamp the book),
+      // and `chainChip` above reads it. One name, two meanings, two endpoints.
+      const measured=a.staleness_is_measured?"measured":"assumed";
+      const stampedBy=a.measured_age_contracts>0
+        ?` <span class="muted">(${a.measured_age_contracts} stamped: ${ago(a.measured_age_s)})</span>`:"";
+      const rows=[["Score",`${(a.score*100).toFixed(0)}% (${esc(a.label)})`],
+        ["Chain age",`${ago(a.staleness_s)} <span class="muted">${measured}</span>${stampedBy}`],
+        ["Greeks coverage",pct(a.greek_coverage)],
         ["Two-sided quotes",pct(a.quotable_share)],["Sources agreeing",a.sources_agreeing],
-        ["Tradeable",a.tradeable?"yes":"<span style='color:var(--bad)'>no</span>"]]);
+        ["Tradeable",a.tradeable?"yes":"<span style='color:var(--bad)'>no</span>"]];
+      // Provenance travels with the number, on the page too: a row whose
+      // greeks came from a second source is not what `greeks_source` says.
+      if(a.greeks_from_overlay>0)
+        rows.splice(3,0,["Greeks filled",`${a.greeks_from_overlay} row(s) from another source`]);
+      kv($("accuracy"),rows);
       $("accnotes").innerHTML=a.notes.map(x=>`<div class="muted" style="font-size:10.5px">· ${x}</div>`).join("");
     }
   }

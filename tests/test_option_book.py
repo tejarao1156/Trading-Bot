@@ -730,3 +730,85 @@ def test_the_reader_skips_a_file_it_cannot_parse_rather_than_returning_nothing(
     day = tmp_path / DIR_NAME / f"date={ASOF.isoformat()}"
     (day / "part-broken-0000000000.parquet").write_bytes(b"junk")
     assert len(load_option_book(tmp_path)) == 602
+
+
+def test_a_column_added_later_does_not_make_every_older_file_unreadable(
+        recorder, tmp_path, snapshot):
+    """The mistake: widening the schema and silently orphaning the history.
+
+    ``load_option_book`` reads each file and **skips** anything it cannot
+    parse, which is right -- one bad file must not read as "there is no
+    research data" -- and it is exactly what turns a new column into a silent
+    data loss. ``pq.read_table(path, columns=["quoted_at"])`` on a file written
+    before that column existed raises ``ArrowInvalid: No match for
+    FieldRef.Name(quoted_at)``; the skip swallows it, and a caller asking for
+    the new column gets an empty frame and a warning instead of an error.
+
+    Measured on the live store, read-only on 2026-09-19T19:35Z: **every one**
+    of its 174 files is 39 columns and none carries ``quoted_at`` -- 2,955
+    snapshots and 1,695,664 rows -- while this reader now has 42. Those totals
+    grow every cycle and an earlier draft quoted two of them (2,945 and 2,947)
+    that disagreed for no better reason than being counted minutes apart; the
+    claim that has to hold is the "every one", not the count. Passing
+    ``schema=SCHEMA`` is what makes the older 39 read back as 42 with the three
+    new ones null.
+
+    Simulated here by writing a file with the columns removed, because the
+    suite has no 39-column fixture and will need this guard again the next time
+    the schema grows.
+    """
+    from tbot.storage.option_book import SCHEMA
+
+    recorder.record(snapshot, ASOF)
+    day = tmp_path / DIR_NAME / f"date={ASOF.isoformat()}"
+    path = next(iter(day.glob("*.parquet")))
+    narrowed = pq.read_table(path).drop_columns(
+        ["quoted_at", "quote_age_s", "field_sources"])
+    assert "quoted_at" not in narrowed.schema.names
+    pq.write_table(narrowed, path)
+
+    whole = load_option_book(tmp_path)
+    assert len(whole) == 602, "an older file was skipped as unreadable"
+    assert "quoted_at" in whole.columns
+    assert whole["quoted_at"].isna().all()
+
+    asked = load_option_book(tmp_path, columns=["delta", "quoted_at"])
+    assert len(asked) == 602, (
+        "asking for the new column emptied the whole history")
+    assert set(SCHEMA.names) >= set(asked.columns)
+
+
+def test_an_overlaid_greek_is_recorded_with_its_own_source_not_the_books(
+        recorder, tmp_path):
+    """The mistake: a modelled number read back as a recorded one.
+
+    ``greeks_source`` is one label for the whole snapshot. A row whose greeks
+    were filled from a second source is not what that label says, and a year
+    later the row is the only place that can say so.
+    """
+    from tbot.data.quote_overlay import Overlay, apply_overlay
+
+    gap = _quote(occ_symbol="TSLA260918C00380000", strike=380.0,
+                 iv=0.0, delta=0.0, gamma=0.0, theta=0.0, vega=0.0,
+                 vega_known=False, open_interest=0.0, open_interest_known=False)
+    snap = _snap([_quote(), gap], greeks_source="solved")
+    stamped = snap.ingest_ts - dt.timedelta(minutes=15)
+    out, _ = apply_overlay(snap, {gap.occ_symbol: Overlay(
+        source="webull_quotes", quoted_at=stamped, bid=gap.bid, ask=gap.ask,
+        iv=0.42, delta=0.31, gamma=0.011, theta=-0.25, vega=0.30,
+        open_interest=4100.0)})
+
+    recorder.record(out, ASOF)
+    frame = load_option_book(tmp_path).set_index("occ_symbol")
+    filled = frame.loc["TSLA260918C00380000"]
+    recorded = frame.loc["TSLA260918C00370000"]
+
+    assert filled["greeks_source"] == "solved", (
+        "the snapshot's own label must survive; the row says what differs")
+    assert "delta=webull_quotes" in filled["field_sources"]
+    assert "open_interest=webull_quotes" in filled["field_sources"]
+    assert filled["quote_age_s"] == pytest.approx(900.0)
+    assert filled["delta"] == pytest.approx(0.31)
+    assert recorded["field_sources"] is None or \
+        recorded["field_sources"] != recorded["field_sources"], \
+        "an untouched row claimed a second source"
