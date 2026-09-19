@@ -25,6 +25,7 @@ from tbot.research.intraday_exit_replay import (
     ReplayConfig,
     ReplayTrade,
     measure_break_even_floor,
+    measure_session_calm,
     replay_cached_sessions,
     replay_session,
     summarise,
@@ -32,6 +33,7 @@ from tbot.research.intraday_exit_replay import (
 from tbot.research.metrics import MIN_SAMPLE
 from tbot.research.opra_cache import (
     CBBO_HEADER,
+    OHLCV_HEADER,
     PRICE_NULL,
     TS_NULL,
     MinuteQuote,
@@ -71,6 +73,19 @@ def _session(tmp_path: Path, rows: list[str], name: str = "s.bin"):
     return found[0]
 
 
+def _ohlcv(tmp_path: Path, bars: list[tuple[dt.datetime, float, float, float, float]],
+           name: str = "u.bin") -> Path:
+    """An ohlcv-1m fixture. ``ts_event`` is the interval START, prices are 1e-9."""
+    rows = [OHLCV_HEADER]
+    for at, o, h, lo, c in bars:
+        ns = int(at.timestamp() * 1e9)
+        rows.append(f"{ns},33,2,16244,{round(o * 1e9)},{round(h * 1e9)},"
+                    f"{round(lo * 1e9)},{round(c * 1e9)},100")
+    path = tmp_path / name
+    path.write_text("\n".join(rows) + "\n")
+    return path
+
+
 def _run(tmp_path, rows, *, symbols=None, config=CFG, name="s.bin"):
     resolver = FixtureResolver.from_symbols(symbols or {1: SYMBOL})
     return replay_session(_session(tmp_path, rows, name), resolver, config=config)
@@ -80,10 +95,13 @@ def _run(tmp_path, rows, *, symbols=None, config=CFG, name="s.bin"):
 def test_the_replay_buys_at_the_ask_and_sells_at_the_bid(tmp_path):
     """A mid-to-mid replay hands back the whole round-trip spread.
 
-    On the affordable TSLA book that is a median 14% of mid, which is several
-    times the margin under test: the replay would report an edge made entirely
-    of spread it never paid. So the buy is at the ask, the sell is at the bid,
-    and the net is checked against the arithmetic rather than against the mids.
+    Measured on the affordable two-sided book of the three cached sessions, that
+    is a median 16.1%, 18.2% and 20.6% of mid -- several times the margin under
+    test, so the replay would report an edge made entirely of spread it never
+    paid. So the buy is at the ask, the sell is at the bid, and the net is
+    checked against the arithmetic rather than against the mids. The figure is
+    measured rather than recalled; see
+    ``test_the_mid_to_mid_giveback_is_measured_rather_than_asserted_in_prose``.
     """
     result = _run(tmp_path, [
         _row(0, 1, 0.98, 1.00),                    # entry decided here
@@ -651,17 +669,51 @@ def test_the_overlap_is_read_from_the_live_config_not_chosen(tmp_path):
     assert cfg.max_concurrent_positions == 3
     assert cfg.entry_stride_minutes == 1
     assert cfg.as_dict()["profile"] == "paper"
+    # The cap is enforced TWICE -- by this replay's own book and by the live
+    # R15, which reads it out of the rule config -- so the two have to be the
+    # same number. Laying it over the live configuration is what makes them so.
+    # CFG is the case that proves it: it names 1 while the live file names
+    # something else, and without the overlay the book would hold 1 while R15
+    # governed by the file. Two overlap limits disagreeing inside one run is
+    # the drift this module keeps testing for elsewhere.
+    assert CFG.max_concurrent_positions == 1
+    assert CFG.live["max_concurrent_positions"] != 1, (
+        "this assertion only means something while the live file disagrees")
+    assert CFG.rule_config()["max_concurrent_positions"] == 1
+    assert cfg.rule_config()["max_concurrent_positions"] == 3
 
+    symbols = {1: SYMBOL, 2: PUT, 3: "TSLA260918C00380000",
+               4: "TSLA260918P00330000"}
     rows = []
-    for minute in range(3):
-        for iid in (1, 2, 3, 4):
+    for minute in range(80):
+        for iid in symbols:
             rows.append(_row(minute, iid, 0.98, 1.00))
-    result = _run(tmp_path, rows, config=cfg,
-                  symbols={1: SYMBOL, 2: PUT, 3: "TSLA260918C00380000",
-                           4: "TSLA260918P00330000"})
-    # Three slots, so three buys fill on the second minute and no more.
-    opened = {t.opened_at for t in result.trades}
-    assert len(result.trades) <= 3 or len(opened) > 1
+
+    # The old assertion here was `len(result.trades) <= 3 or len(opened) > 1`,
+    # which is true of almost any run and passes with the cap ignored entirely.
+    # What the cap means is how many positions are open AT ONCE, so that is
+    # what is measured -- and it is measured at two different caps, so a run
+    # that ignored the setting would produce the same number twice.
+    def peak(result) -> int:
+        edges = sorted(
+            [(t.opened_at, 1) for t in result.trades]
+            + [(t.closed_at, -1) for t in result.trades])
+        held = best = 0
+        for _at, delta in edges:
+            held += delta
+            best = max(best, held)
+        return best
+
+    three = _run(tmp_path, rows, config=cfg, symbols=symbols)
+    assert peak(three) == 3, f"cap 3 held {peak(three)} at once"
+
+    one = _run(tmp_path, rows, symbols=symbols, name="one.bin",
+               config=ReplayConfig.from_live_config(
+                   {**{k: v for k, v in cfg.live.items()},
+                    "max_concurrent_positions": 1}))
+    assert peak(one) == 1, f"cap 1 held {peak(one)} at once"
+    assert len(one.trades) < len(three.trades), (
+        "the overlap cap changed and the book did not, so it is not being read")
 
 
 # ------------------------------------------------------------------- costs
@@ -702,6 +754,171 @@ def test_the_break_even_floor_needs_no_contract_identity_at_all(tmp_path):
     fees = schedule_for(SESSION).buy_fees(1) + schedule_for(SESSION).sell_fees(1, 100.0)
     assert floor.p50 == pytest.approx(0.5 + (2.0 + fees) / 100.0)
     assert 0.52 < floor.p50 < 0.53
+
+
+def test_the_mid_to_mid_giveback_is_measured_rather_than_asserted_in_prose(
+        tmp_path):
+    """"A mid-to-mid replay hands back a median 14% of mid" had nothing behind it.
+
+    It was the justification for the single most important property of this
+    module -- filling at the ask and the bid rather than the mid -- and it
+    appeared only in a docstring, with no measurement anywhere on disk and no
+    way for a reader to check it. A figure quoted to justify a design decision
+    has to be computed by the code that makes the decision.
+
+    It is now ``BreakEvenFloor.affordable_spread_p50``, measured over the
+    affordable two-sided book, printed by ``describe()`` on every run, and
+    reported beside the narrower number for the universe the replay actually
+    ranks. On the three cached sessions: 16.1%, 18.2% and 20.6% of mid over
+    461,009 / 461,686 / 449,151 affordable contract-minutes, against 3.0%, 3.1%
+    and 3.1% over the eligible ones.
+    """
+    # Three affordable contract-minutes at 2%, 10% and 20% of mid. Only the
+    # first clears the 5% spread cap, so the two medians must differ.
+    floor = measure_break_even_floor(
+        _session(tmp_path, [_row(0, 1, 0.98, 1.00),      # 2.0% of 0.99
+                            _row(0, 2, 0.95, 1.05),      # 10.0% of 1.00
+                            _row(0, 3, 0.90, 1.10)]),    # 20.0% of 1.00
+        config=CFG)
+    assert floor.affordable_contract_minutes == 3
+    assert floor.affordable_spread_p50 == pytest.approx(0.10)
+    assert floor.eligible_contract_minutes == 1
+    assert floor.eligible_spread_p50 == pytest.approx(0.02 / 0.99, rel=1e-6)
+    assert floor.affordable_spread_p50 > floor.eligible_spread_p50
+
+    # And a reader sees the measurement, not a recalled number.
+    text = floor.describe()
+    assert "10.0% of mid" in text
+    assert "3 affordable contract-minutes" in text
+    # The module docstring may not state the figure; it must cite the thing
+    # that computes it. The old sentence asserted "which on the affordable TSLA
+    # book is a median 14% of mid" as a fact of the world.
+    doc = Path(replay_mod.__file__).read_text().split('"""', 2)[1]
+    assert "is a median 14% of mid" not in doc, (
+        "the unmeasured figure is back as a claim")
+    assert "affordable_spread_p50" in doc, (
+        "the docstring quotes a spread figure without naming what measures it")
+    assert "**Measured**" in doc
+
+
+def test_the_run_prints_its_unfilled_exits_and_its_anomalies(tmp_path, capsys):
+    """"0 unfilled exits" and "0 anomalies" were in the report and not the output.
+
+    Both were true, and neither was printed by scripts/replay_exit_edge.py, so
+    the only way to learn either was to instrument the code. A gate that is
+    applied and never fires and a gate that is not applied at all look identical
+    in a result that does not print its counts -- and zero is a result, while an
+    absent line is not.
+    """
+    import importlib.util
+    script = Path(replay_mod.__file__).parents[3] / "scripts" / "replay_exit_edge.py"
+    spec = importlib.util.spec_from_file_location("replay_exit_edge", script)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    _session(tmp_path, [_row(0, 1, 0.98, 1.00), _row(1, 1, 0.99, 1.01),
+                        _row(2, 1, 1.60, 1.64), _row(3, 1, 1.55, 1.59)])
+    _ohlcv(tmp_path, [(dt.datetime(2026, 9, 11, 13, 30, tzinfo=dt.UTC),
+                       100.0, 102.0, 99.0, 101.0)])
+    code = mod.main(["--cache", str(tmp_path),
+                     "--prove-pipeline-with-fixture-identity"])
+    assert code == 3, "a fixture-identity run must never exit zero"
+    out = capsys.readouterr().out
+
+    assert "0 exit minute(s) with no bid to sell into" in out
+    assert "0 anomalies" in out
+    assert "unfilled exit minutes" in out          # the per-session line too
+    assert "no live risk rule refused a candidate" in out or "risk refusals" in out
+    # The universe is unfiltered on open interest, and the header says so.
+    assert "UNFILTERED on open interest" in out
+    # And the divergence banner counts the gates rather than asserting a number.
+    assert f"{len(RULES_APPLIED)} live rules ARE applied in full" in out
+    assert f"{len(RULES_PARTIALLY_APPLIED)} in part" in out
+    assert f"{len(RULES_NOT_APPLIED)} not at all" in out
+    assert "mid-to-mid giveback: median bid-ask" in out
+    # And what kind of day it was, before any result measured on it.
+    assert "WHAT KIND OF DAYS THESE WERE" in out
+    assert "intraday range 3.00% of the open" in out
+
+
+def test_how_quiet_the_sample_days_were_is_measured_not_recalled(tmp_path):
+    """"A quiet fortnight" is an impression until something computes it.
+
+    The three cached sessions are the quietest quartile of the 501 that end
+    them -- 1.94%, 2.32% and 2.83% of the open, at the 6th, 14th and 24th
+    percentile against a median of 3.73%, all three finishing within 0.6% of
+    their open. That is the single largest qualification on every number this
+    module produces, so it is measured by code and printed with the run, the
+    same standard the mid-to-mid giveback is now held to.
+    """
+    day = dt.datetime(2026, 9, 11, 13, 30, tzinfo=dt.UTC)     # 09:30 ET
+    calm = measure_session_calm(
+        [dt.date(2026, 9, 11)],
+        _ohlcv(tmp_path, [(day, 100.0, 102.0, 99.0, 101.0),
+                          (day + dt.timedelta(minutes=1), 101.0, 103.0,
+                           100.0, 101.5)]).parent,
+        window=1)[dt.date(2026, 9, 11)]
+    # High 103, low 99, open 100 -> 4% of the open; open to close +1.5%.
+    assert calm.intraday_range == pytest.approx(0.04)
+    assert calm.open_to_close == pytest.approx(0.015)
+    assert calm.percentile == pytest.approx(0.0)              # the only session
+    assert "intraday range 4.00% of the open" in calm.describe()
+
+
+def test_a_pre_market_print_never_widens_a_session_that_is_ranked_on_its_own_hours(
+        tmp_path):
+    """These files start at 08:00 UTC, four hours before the regular open.
+
+    Ranking a day's range against 501 others means every one of them has to be
+    measured over the same window, and the window is the exchange calendar's --
+    which knows that 2026 has two 13:00 closes and that July 3 2026 is a full
+    closure, and a hard-coded 09:30-16:00 does not.
+    """
+    pre = dt.datetime(2026, 9, 11, 12, 0, tzinfo=dt.UTC)      # 08:00 ET
+    day = dt.datetime(2026, 9, 11, 13, 30, tzinfo=dt.UTC)     # 09:30 ET
+    calm = measure_session_calm(
+        [dt.date(2026, 9, 11)],
+        _ohlcv(tmp_path, [(pre, 100.0, 140.0, 60.0, 100.0),   # an 80% "range"
+                          (day, 100.0, 102.0, 99.0, 101.0)]).parent,
+        window=1)[dt.date(2026, 9, 11)]
+    assert calm.intraday_range == pytest.approx(0.03), (
+        "a pre-market print was counted into the regular-hours range")
+
+    # A date with nothing on this disk is not guessed at.
+    missing = measure_session_calm([dt.date(2026, 9, 14)], tmp_path,
+                                   window=1)[dt.date(2026, 9, 14)]
+    assert missing.intraday_range is None
+    assert missing.percentile is None
+    assert "NOT measured" in missing.describe()
+
+
+def test_a_session_is_never_ranked_against_days_that_came_after_it(tmp_path):
+    """A backtest may only read what had already resolved.
+
+    Ranking 2026-09-11 against a window that includes 09-15 and 09-16 would put
+    two days from the future into a qualification on 09-11's result, which is
+    the same leak the point-in-time rule exists to stop.
+    """
+    # Three consecutive TRADING days -- 09-13 is a Sunday, and the calendar
+    # drops it rather than this test pretending it is a session.
+    bars = [(dt.datetime(2026, 9, d, 13, 30, tzinfo=dt.UTC), 100.0, hi, lo, 100.0)
+            for d, (lo, hi) in zip((11, 14, 15),
+                                   [(99.0, 101.0), (90.0, 110.0), (95.0, 105.0)],
+                                   strict=True)]
+    got = measure_session_calm([d.date() for d, *_ in bars],
+                               _ohlcv(tmp_path, bars).parent, window=2)
+    days = sorted(got)
+    # The first day has only itself behind it, so a 2-session window cannot
+    # be filled and no percentile is published.
+    assert got[days[0]].percentile is None
+    assert "not ranked" in got[days[0]].describe()
+    # The second is the wider of the two days up to and including itself.
+    assert got[days[1]].percentile == pytest.approx(50.0)
+    assert got[days[1]].window_to == days[1]
+    # The third is the narrower of days two and three -- and day one, which is
+    # narrower than both, is outside its two-session window.
+    assert got[days[2]].percentile == pytest.approx(0.0)
+    assert got[days[2]].window_from == days[1]
 
 
 # ------------------------------------------------------------- the statistics
@@ -826,11 +1043,17 @@ def test_with_no_theta_the_decay_guard_closes_everything_at_66_minutes(tmp_path)
     ``assumed_daily_decay`` is 118.8% a day and the budget is 20% of premium, so
     ``spent = 1.188 * held_hours / 6.5`` reaches it at 65.7 trading minutes --
     for every position, whatever the contract, because entry_price cancels.
-    Measured over the three cached sessions with fixture identity: THETA closed
-    61 of 104 round trips at a median 67-minute hold, so the 2.0h clock never
-    binds and the target/stop geometry is reached by only a quarter of the
-    sample. It is recorded here because a reader of the results has to be able
-    to tell this exit from one the market caused.
+    Re-measured over the three cached sessions with fixture identity AND the
+    live risk gates applied: 18 round trips, of which THETA closed 4 (22.2%),
+    every one of them at a 67-minute hold. stop closed 8 at a median 9 minutes
+    and target closed 6 at a median 13.5, so the target/stop geometry is reached
+    by 14 of 18 (77.8%) and the 2.0h clock never binds. The figure this test
+    used to quote -- "61 of 104, a median 67-minute hold" -- was measured before
+    R1-R18 ran, when nothing capped the day's trade count, the day's friction or
+    the account's cash; applying them cut the book by 83% and cut the long
+    holds hardest. Both numbers are honest about the same guard. It is recorded
+    here because a reader of the results has to be able to tell this exit from
+    one the market caused, and because 18 is well under the sample floor.
     """
     flat = [_row(i, 1, 0.98, 1.00) for i in range(80)]
     result = _run(tmp_path, flat)
@@ -846,16 +1069,22 @@ def test_with_no_theta_the_decay_guard_closes_everything_at_66_minutes(tmp_path)
 def test_every_divergence_from_the_live_path_is_stated_on_the_result(tmp_path):
     """Where the replay cannot mirror live it says so, rather than differing.
 
-    Seven of them, and the two that matter most are that the entry is unselected
-    and that these quotes are not the 900-second-old book the live bot decides
-    on.
+    Ten of them now, and the count is not written here as a literal: it is
+    ``len(_GATE_NOTES)`` plus the six divergences that are not about a rule, so
+    a gate note added without a divergence fails this instead of quietly
+    shortening the list. The two that matter most are that the entry is
+    unselected and that these quotes are not the 900-second-old book the live
+    bot decides on.
     """
     result = _run(tmp_path, [_row(0, 1, 0.98, 1.00), _row(1, 1, 0.99, 1.01)])
     assert result.divergences == DIVERGENCES
+    assert len(DIVERGENCES) == len(replay_mod._GATE_NOTES) + 6, (
+        "a gate note was added or removed without the divergence list moving "
+        "with it")
     joined = " ".join(DIVERGENCES)
     for expected in ("neutral by construction", "open-interest", "delta band",
                      "theta=None", "65.7 trading minutes", "900 seconds old",
-                     "T+1"):
+                     "T+1", "data_end", "not the live account"):
         assert expected in joined, f"no divergence mentions {expected!r}"
     report = summarise(result.trades, sessions=(SESSION,), config=CFG)
     assert report.divergences == DIVERGENCES
@@ -891,8 +1120,8 @@ def test_the_replay_is_actually_called_by_something(tmp_path):
     called = {node.func.id for node in ast.walk(ast.parse(script.read_text()))
               if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
     for name in ("replay_cached_sessions", "measure_break_even_floor",
-                 "load_resolver", "opra_sessions", "discover",
-                 "build_symbol_map"):
+                 "measure_session_calm", "load_resolver", "opra_sessions",
+                 "discover", "build_symbol_map"):
         assert name in called, f"scripts/replay_exit_edge.py never calls {name}"
     attr_called = {node.func.attr for node in ast.walk(ast.parse(script.read_text()))
                    if isinstance(node, ast.Call)

@@ -39,19 +39,40 @@ the bot takes.
 **Four properties that decide whether the answer means anything.**
 
 *Buy at the ask, sell at the bid.* A mid-to-mid replay manufactures exactly the
-margin under test: it hands back the full round-trip spread, which on the
-affordable TSLA book is a median 14% of mid and is the single largest cost this
-strategy has. Every entry here is filled at the ask and every exit at the bid.
+margin under test: it hands back the full round-trip spread, and that spread is
+the single largest cost this strategy has. **Measured**, over the affordable
+two-sided book on each cached session -- 461,009, 461,686 and 449,151
+contract-minutes -- the median bid-ask is 16.1%, 18.2% and 20.6% of mid. Over
+the narrower universe this replay actually ranks, after ``max_spread_fraction``
+removes the wide end, it is 3.0%, 3.1% and 3.1%. An earlier draft of this
+docstring said "a median 14% of mid" and had nothing on disk behind it;
+:attr:`BreakEvenFloor.affordable_spread_p50` is now computed with the break-even
+table and printed beside it. Every entry here is filled at the ask and every
+exit at the bid.
 
 *Signal on a minute's close, fill on the next minute.* A decision taken on the
 BBO at 10:57:00 is filled on the BBO at 10:58:00. Same-bar fills are the most
 common way a backtest invents an edge, and they would be especially flattering
 here because the exits are triggered by the very prices they would fill at.
 
-*Hard constraints before ranking, never after.* Affordability, the premium
-floor, the spread cap and the tenor floor are applied to the universe **first**
-and the survivors are ranked. Filtering after ranking put contracts the account
-could never afford at the top of every live list for a full session.
+*Hard constraints before ranking, never after.* Affordability, displayed size,
+the premium floor, the spread cap and the tenor ceiling are applied to the
+universe **first** and the survivors are ranked. Filtering after ranking put
+contracts the account could never afford at the top of every live list for a
+full session. The tenor *floor* is not among them and is not this module's to
+apply: "never buy an option expiring today" is R18's, and R18 runs on every
+ranked candidate with the rest of the risk engine. It used to be a
+``tenor_floor: int = 1`` literal here, which is a copy of a rule.
+
+*The live risk engine gates every candidate, against an account recomputed for
+that candidate.* Fourteen of the eighteen live rules run in full, through
+:func:`tbot.risk.rules.evaluate` itself with the live rule functions; the four
+that cannot are declared in one ledger and disclosed in :data:`DIVERGENCES`.
+A single account snapshot per minute let five $250 positions open against a
+$1,000 float with no cash check between them, so :class:`_ReplayBook` carries
+what the minute has already committed. Applying the gates cut the book on these
+three sessions from 104 round trips to 18 -- R16's daily trade count and daily
+budget do most of it, then R2's 25% position cap, then R7's friction budget.
 
 *Nothing is invented where the recording is silent.* A contract with no
 two-sided market in a minute has no mid, so it is not tradeable that minute and,
@@ -77,12 +98,34 @@ hidden.
   measured to act on a book fifteen minutes old, which is a handicap this replay
   simply does not carry. Every number here is therefore optimistic relative to
   live by whatever that handicap is worth.
-* *Three sessions is a small, correlated sample.* 2026-09-11, 09-15 and 09-16
-  are three draws from one fortnight of one underlying. Trades inside one
-  session share its regime almost completely, so the effective sample is much
-  nearer three than the trade count.
+* *Three sessions is a small, correlated sample, and a QUIET one.* 2026-09-11,
+  09-15 and 09-16 are three draws from one fortnight of one underlying. Trades
+  inside one session share its regime almost completely, so the effective
+  sample is much nearer three than the trade count. Worse, measured by
+  :func:`measure_session_calm` against the 501 sessions each one ends --
+  regular hours from the exchange calendar, not a hard-coded 09:30-16:00 --
+  all three sit in the **quietest quartile**: intraday ranges of 1.94%, 2.32%
+  and 2.83% of the open, at the 6th, 14th and 24th percentile against a median
+  of 3.73%, and all three finished within 0.6% of where they opened (+0.33%,
+  -0.58%, +0.08%). They prove the pipeline. They do not test the ladder against
+  a day that moved.
 * *Contract identity is not on this disk.* See :mod:`tbot.research.opra_symbols`.
   Without it :func:`summarise` publishes no statistic at all.
+* *The absent theta bounds what can be reached even with identity.* With no
+  greeks, the decay guard's charge does not depend on the contract:
+  ``spent = 1.188 * held_hours / 6.5`` hits the 20% budget at 65.7 trading
+  minutes for every position alike. On the current run it closed 4 of 18 round
+  trips, every one at a 67-minute hold, while the target/stop geometry was
+  reached by 14. Before the risk gates ran it closed 61 of 104. Either way it is
+  a guard firing on a number this recording does not carry, not on the market.
+
+**So: the exit edge is NOT proven, and this work cannot prove it today.** The
+three sessions produce 18 round trips against a sample floor of 30, under an
+identity nobody bought, on the quietest quartile of the year. What is proven is
+the pipeline: the live exit function, the live risk rules and the live fee
+schedule, driven minute by minute over real recorded quotes, buying at the ask
+and selling at the bid, with every place it differs from live written down.
+Refusing to conclude is the correct reading and :func:`summarise` enforces it.
 """
 
 from __future__ import annotations
@@ -98,7 +141,7 @@ from tbot.broker.fees import schedule_for
 from tbot.compute.timeto import market_date
 from tbot.config import load_config
 from tbot.data.chain import OptionQuote
-from tbot.market_calendar import can_submit_order
+from tbot.market_calendar import ET, can_submit_order, session_for
 from tbot.research.metrics import MIN_SAMPLE, TradeResult, wilson_interval
 from tbot.research.opra_cache import (
     CachedSlice,
@@ -140,9 +183,11 @@ __all__ = [
     "ReplayConfig",
     "ReplaySummary",
     "ReplayTrade",
+    "SessionCalm",
     "SessionReplay",
     "load_underlying_closes",
     "measure_break_even_floor",
+    "measure_session_calm",
     "replay_cached_sessions",
     "replay_session",
     "summarise",
@@ -1452,3 +1497,115 @@ def measure_break_even_floor(session: CachedSlice, *,
         affordable_contract_minutes=len(affordable_spreads),
         affordable_spread_p50=_nearest_rank(affordable_spreads, 0.50),
         eligible_spread_p50=_nearest_rank(eligible_spreads, 0.50))
+
+
+# ------------------------------------------- how quiet the sample days were
+@dataclass(frozen=True, slots=True)
+class SessionCalm:
+    """One replayed session's own volatility, ranked against its recent history.
+
+    A result measured on three days says nothing until you know what kind of
+    days they were. This is that qualification, measured from the ohlcv-1m
+    underlying slices already on disk rather than recalled: the regular-hours
+    high-low range as a fraction of the open, and where that sits among the
+    last ``window`` sessions the recording can see.
+
+    ``percentile`` is the share of the comparison window with a **strictly
+    smaller** range, in percent. 6 means five of every hundred recent sessions
+    were quieter and ninety-four were busier.
+    """
+
+    session_date: dt.date
+    intraday_range: float | None
+    open_to_close: float | None
+    percentile: float | None
+    window: int
+    window_from: dt.date | None = None
+    window_to: dt.date | None = None
+
+    def describe(self) -> str:
+        if self.intraday_range is None:
+            return (f"{self.session_date}: no regular-hours underlying bars on "
+                    f"this disk; how quiet the day was is NOT measured")
+        rank = ("not ranked: fewer comparison sessions than asked for"
+                if self.percentile is None
+                else (f"{self.percentile:.0f}th percentile of {self.window} "
+                      f"sessions {self.window_from}..{self.window_to}"))
+        return (f"{self.session_date}: intraday range "
+                f"{self.intraday_range:.2%} of the open, open-to-close "
+                f"{self.open_to_close:+.2%} -- {rank}")
+
+
+def measure_session_calm(dates: Iterable[dt.date],
+                         directory: Path | str | None = None,
+                         *, window: int = 501,
+                         ) -> dict[dt.date, SessionCalm]:
+    """Rank each replayed session's range against the recent underlying history.
+
+    **Regular hours come from the exchange calendar**, session by session, not
+    from a hard-coded 09:30-16:00. These files start at 08:00 UTC -- four hours
+    before the open -- so a pre-market print would widen a day's range against
+    a window measured only in the session, and 2026 has two 13:00 closes whose
+    ranges would otherwise be compared against full days on the same footing.
+
+    Returns one :class:`SessionCalm` per requested date. A date with no
+    regular-hours bars on this disk gets ``None`` for every figure rather than a
+    guess: this is a qualification on a result, and a qualification invented is
+    worse than one absent.
+    """
+    wanted = set(dates)
+    if not wanted:
+        return {}
+    days: dict[dt.date, dict] = {}
+    bounds: dict[dt.date, object] = {}
+    for sl in underlying_slices(directory):
+        for bar in iter_underlying_bars(sl.path):
+            if bar.high is None or bar.low is None or bar.close is None:
+                continue
+            at = bar.minute_open
+            day = market_date(at)
+            if day not in bounds:
+                bounds[day] = session_for(day)
+            session = bounds[day]
+            # Half-open [open, close), the same window can_submit_order uses.
+            if session is None or not session.contains(at.astimezone(ET)):
+                continue
+            d = days.get(day)
+            if d is None:
+                days[day] = {"hi": bar.high, "lo": bar.low, "open": bar.open,
+                             "close": bar.close, "first": at, "last": at}
+                continue
+            d["hi"] = max(d["hi"], bar.high)
+            d["lo"] = min(d["lo"], bar.low)
+            if at < d["first"]:
+                d["first"], d["open"] = at, bar.open
+            if at > d["last"]:
+                d["last"], d["close"] = at, bar.close
+
+    ranked = sorted(d for d, v in days.items()
+                    if v["open"] is not None and v["open"] > 0)
+    ranges = {d: (days[d]["hi"] - days[d]["lo"]) / days[d]["open"]
+              for d in ranked}
+    out: dict[dt.date, SessionCalm] = {}
+    for day in sorted(wanted):
+        if day not in ranges:
+            out[day] = SessionCalm(session_date=day, intraday_range=None,
+                                   open_to_close=None, percentile=None,
+                                   window=window)
+            continue
+        # The window ends at the session being ranked, never after it: ranking
+        # a day against days that came later would be the same leak the
+        # point-in-time rule exists to stop.
+        history = [d for d in ranked if d <= day][-window:]
+        v = days[day]
+        pct = None
+        if len(history) >= window:
+            below = sum(1 for d in history if ranges[d] < ranges[day])
+            pct = 100.0 * below / len(history)
+        out[day] = SessionCalm(
+            session_date=day, intraday_range=ranges[day],
+            open_to_close=(v["close"] - v["open"]) / v["open"],
+            percentile=pct, window=window,
+            window_from=history[0] if history else None,
+            window_to=history[-1] if history else None)
+    return out

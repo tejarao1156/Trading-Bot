@@ -38,6 +38,7 @@ from tbot.research.intraday_exit_replay import (
     RULES_PARTIALLY_APPLIED,
     ReplayConfig,
     measure_break_even_floor,
+    measure_session_calm,
     replay_cached_sessions,
 )
 from tbot.research.opra_cache import (
@@ -104,6 +105,15 @@ def main(argv: list[str] | None = None) -> int:
     cfg = ReplayConfig.from_live_config()
     print(f"\nhard constraints, read from the live config (profile "
           f"'{cfg.profile}'): {cfg.as_dict()}")
+
+    # What kind of days these were, before any number measured on them. A
+    # result from three sessions means nothing until a reader knows where
+    # those three sat, and "quiet" is a measurement, not an impression.
+    print("\n" + "=" * 78)
+    print("WHAT KIND OF DAYS THESE WERE  (the sample, before any result)")
+    print("=" * 78)
+    for _day, calm in measure_session_calm(sessions.keys(), cache).items():
+        print(f"  {calm.describe()}")
 
     print("\n" + "=" * 78)
     print("BREAK-EVEN FLOOR  (needs prices only -- no contract identity)")
