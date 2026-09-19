@@ -11,8 +11,26 @@ PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
 
 -- ---------------------------------------------------------------- sessions
+-- WHAT THE EXCHANGE DID. NOT WHAT THE BOT DID.
+--
+-- Every row here is copied from the NYSE calendar by
+-- `tbot.storage.sessions.record_exchange_session`, and it says one thing: the
+-- exchange opened at `open_ts`, closed at `close_ts`, and that session held
+-- `expected_bars` five-minute bars. It is true for 1927 and it will be true
+-- for a date next year. It carries NO claim that this bot was running, polled
+-- anything, saw a quote, or placed an order on that date.
+--
+-- The distinction is written here because the next reader will assume
+-- otherwise, and the assumption is dangerous in one specific direction:
+-- joining this table to anything to conclude "the bot traded on 247 days"
+-- would count days the process was not even installed. What the bot observed
+-- lives in `chain_summary`, `order_events` and `fill`, each of which is
+-- written only when it happened.
+--
+-- `trading_date` is the EASTERN date, never the UTC one. At 21:34 Eastern the
+-- UTC date is already tomorrow.
 CREATE TABLE IF NOT EXISTS market_session (
-    trading_date   TEXT PRIMARY KEY,          -- YYYY-MM-DD
+    trading_date   TEXT PRIMARY KEY,          -- YYYY-MM-DD, Eastern
     open_ts        TEXT NOT NULL,             -- ISO8601 UTC
     close_ts       TEXT NOT NULL,
     is_early_close INTEGER NOT NULL DEFAULT 0,
@@ -308,6 +326,22 @@ CREATE TABLE IF NOT EXISTS source_reliability (
 );
 
 -- ------------------------------------------------------------- operations
+-- The CURRENT health of each source, one row per source, written by
+-- `tbot.storage.health_log.record_source_health` only when the status changes.
+-- `updated_at` is therefore when this state BEGAN, not when the loop last ran:
+-- a row reading `dead` at 14:03 means dead since 14:03.
+--
+-- `unknown` is never written. A source nothing has asked is not a source that
+-- failed -- five feeds are disabled for robots.txt reasons and will never be
+-- polled -- and recording the absence of evidence as a health state would fill
+-- this table with restarts instead of outages.
+--
+-- `error_count_1h` DOES NOT MEASURE AN HOUR. `SourceHealth.errors_1h`, the only
+-- counter that exists to fill it, is incremented on every failure and reset by
+-- nothing, so it counts errors since the process started asking. The column
+-- name is the schema's and is left alone -- renaming a declared column is not a
+-- display-only change -- but the writer states the discrepancy rather than
+-- letting a lifetime count be read as an hourly rate.
 CREATE TABLE IF NOT EXISTS source_health (
     source        TEXT PRIMARY KEY,
     last_success  TEXT,
@@ -318,6 +352,39 @@ CREATE TABLE IF NOT EXISTS source_health (
     detail        TEXT,
     updated_at    TEXT NOT NULL
 );
+
+-- Every CHANGE of a source's health, appended.
+--
+-- `source_health` above is keyed on the source, so it holds exactly one row
+-- per source and a recovered outage overwrites itself out of existence. That
+-- is the whole defect: the ladder computed health for 24 sources every cycle
+-- and persisted none of it, so after the fact nobody could say whether a feed
+-- had been down, for how long, or what it said while it was. The current-state
+-- table answers "is it down now"; this one answers "was it down then", and
+-- only the second survives the recovery.
+--
+-- Appended on change, not on cycle. Measured on the live ledger: ~1,300 cycles
+-- a day against 24 registered sources is ~31,200 writes a day to say the same
+-- 24 things, every one of them taking the same `write_lock()` the trading
+-- loop's own ledger writes take. A status change is a few tens of rows a day.
+--
+-- Idempotent on (source, at): `at` is the cycle's own timestamp, so a retried
+-- cycle rewrites the same key. The stronger guarantee is upstream -- the write
+-- happens only when the stored status differs from the observed one, so a
+-- repeat with nothing changed writes nothing at all.
+CREATE TABLE IF NOT EXISTS source_health_event (
+    source        TEXT NOT NULL,
+    at            TEXT NOT NULL,              -- ISO8601 UTC, when observed
+    status        TEXT NOT NULL,              -- healthy | degraded | dead
+    previous      TEXT,                       -- NULL on the first observation
+    last_success  TEXT,
+    last_failure  TEXT,
+    error_count   INTEGER NOT NULL DEFAULT 0, -- since the process started asking
+    staleness_s   INTEGER,                    -- NULL when no content was ever seen
+    detail        TEXT,
+    PRIMARY KEY (source, at)
+);
+CREATE INDEX IF NOT EXISTS ix_source_health_event_at ON source_health_event(at);
 
 CREATE TABLE IF NOT EXISTS capability_event (
     event_id    INTEGER PRIMARY KEY AUTOINCREMENT,

@@ -135,10 +135,12 @@ from tbot.storage import news_store, signal_reading
 from tbot.storage.config_sync import apply_overlay
 from tbot.storage.config_table import ConfigTable
 from tbot.storage.db import connect, migrate, utcnow_iso
+from tbot.storage.health_log import outages, record_source_health
 from tbot.storage.history import record_snapshot
 from tbot.storage.option_book import OptionBookRecorder
 from tbot.storage.option_book import inventory as option_book_inventory
 from tbot.storage.postgres import PostgresMirror, load_dotenv, to_postgres_schema
+from tbot.storage.sessions import record_exchange_session, recorded_session
 from tbot.storage.trades import (
     load_fills,
     order_key_for,
@@ -318,6 +320,17 @@ class Application:
     a few hundred upserts that record nothing, so the repeat is refused on
     identity, exactly as ``_last_lab_snapshot`` refuses a repeated chain.
     """
+    _last_session_date: object | None = None
+    """The Eastern trading date whose exchange session is already recorded.
+
+    The row is a statement about the NYSE calendar and the calendar does not
+    change during a session, so re-deriving and re-writing it 1,300 times a day
+    would take the trading loop's own write lock to say a thing that was
+    already true at 09:30. Held here so the write is attempted once a date, and
+    set only on success, so a transient failure is retried on the next cycle
+    rather than skipped for the day.
+    """
+
     _last_lab_snapshot: object | None = None
     """The chain the lab has already traded.
 
@@ -501,6 +514,16 @@ class Application:
             self._record_history(result)
         except Exception:
             log.exception("history write failed; cycle unaffected")
+
+        # The exchange's own day, and every change in source health. Two tables
+        # that have been in the schema since the first commit with a writer for
+        # neither: 0 rows each on the live ledger, measured 2026-09-19. Both are
+        # display-only and neither is on the decision path, so they run after
+        # the tick and are guarded like everything else that is not trading.
+        try:
+            self._record_observability(at)
+        except Exception:
+            log.exception("observability write failed; cycle unaffected")
 
         # What was considered and what stopped it. On a session with no fills
         # this is the only evidence the run produces.
@@ -834,6 +857,47 @@ class Application:
         if self.conn is None:
             return
         self._mirror_ledger()
+
+    def _record_observability(self, now: dt.datetime) -> None:
+        """Write the two tables that had a schema and no writer.
+
+        Measured on the operator's live ledger on 2026-09-19: `market_session`
+        0 rows, `source_health` 0 rows, against 6,058 in `chain_summary`, which
+        has a writer. Both had been declared since the first commit. This is
+        the "built, tested and never called" rule applied to storage, and the
+        call path is the point of it -- a writer reached from nowhere is the
+        same defect as the empty table it was meant to fill.
+
+        **Both are DISPLAY-ONLY.** Nothing written here is read by the engine,
+        the risk rules, the proposer or the exits, and
+        `test_nothing_in_the_trading_path_reads_the_observability_tables` fails
+        the build if that ever changes. They are written after the cycle has
+        decided, for the same reason learning and the lab are: a failure to
+        record must not be able to stop a trade, and a failure to trade must
+        not stop the record.
+
+        Never raises. Each half is guarded on its own, so a calendar that
+        cannot be read does not also cost the health transitions.
+        """
+        if self.conn is None:
+            return
+        # What the EXCHANGE did today -- never what this bot did. The date is
+        # Eastern: at 21:34 Eastern the UTC date is already tomorrow, and a
+        # session filed under tomorrow is a session no study of today finds.
+        try:
+            day = market_date(now)
+            if day != self._last_session_date and record_exchange_session(
+                    self.conn, day):
+                self._last_session_date = day
+        except Exception:
+            log.exception("exchange session not recorded; cycle unaffected")
+        # Every change in a source's health, so an outage is still reviewable
+        # after it has recovered. Writes nothing on a cycle where nothing
+        # changed, which is almost all of them.
+        try:
+            record_source_health(self.conn, self.registry, now)
+        except Exception:
+            log.exception("source health not recorded; cycle unaffected")
 
     def _record_signal_readings(self, result: CycleResult | None,
                                 snap) -> None:
@@ -4042,11 +4106,44 @@ def _print_status(app: Application) -> None:
               f"{' (early close)' if session.is_early_close else ''}")
     else:
         print("  session today     market closed")
+    # The recorded row beside the live calendar, so the writer's output is
+    # visible without opening a Python session. The wording is deliberate: this
+    # says the EXCHANGE's day is on file, and says nothing about whether the
+    # bot was running -- `market_session` is not evidence of that and the next
+    # reader will assume it is unless told here too.
+    try:
+        stored = (recorded_session(app.conn, now.astimezone(ET).date())
+                  if app.conn is not None else None)
+        if stored is not None:
+            print(f"  exchange on file  {stored.describe()} "
+                  f"-- the exchange's day, not the bot's")
+        elif session:
+            print("  exchange on file  not yet recorded for today")
+    except Exception as exc:                          # pragma: no cover - guard
+        print(f"  exchange on file  could not be read: {type(exc).__name__}")
     print("\nSources")
     for spec in NEWS_SOURCES + CHAIN_SOURCES:
         state = "enabled " if spec.enabled else "disabled"
         note = f"  {spec.note}" if spec.note else ""
         print(f"  {state} {spec.name:<16}{note}")
+    # What health actually did, from the store rather than from this process's
+    # memory, which is empty in a `--status` run that has not polled anything.
+    # Before this, an outage left no trace once it recovered.
+    try:
+        events = outages(app.conn, limit=10) if app.conn is not None else []
+        if events:
+            print("\nSource health, most recent change first")
+            for e in events:
+                since = (f", last worked {e['last_success']:%Y-%m-%d %H:%M}Z"
+                         if e["last_success"] else ", never seen working")
+                why = f" -- {e['detail']}" if e["detail"] else ""
+                print(f"  {e['at']:%Y-%m-%d %H:%M}Z  {e['source']:<16}"
+                      f"{e['previous'] or 'first observation'} -> "
+                      f"{e['status']}{since}{why}")
+        else:
+            print("\nSource health     no change recorded yet")
+    except Exception as exc:                          # pragma: no cover - guard
+        print(f"\nSource health     could not be read: {type(exc).__name__}")
 
 
 if __name__ == "__main__":  # pragma: no cover
