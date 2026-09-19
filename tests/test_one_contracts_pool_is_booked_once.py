@@ -249,7 +249,15 @@ def test_the_repair_survives_a_restart(tmp_path, ledger):
     nets = sorted(r.outcome.realised_pnl - r.outcome.fees
                   for r in back.reflections.resolved)
     assert nets == pytest.approx([78.90, 80.90, 92.90], abs=0.01)
-    assert all(e["pool_lots"] == 1 for e in back._entry.values())
+    # Named, not `all(...)` over every entry. `all()` was true whether the
+    # repair stamped only the rows it reconciled or every row it could join,
+    # including lots still inside their holding window -- so it locked the
+    # over-broad stamp in rather than pinning the behaviour that is correct.
+    # See `test_the_repair_does_not_clobber_a_pending_lots_pool_count`.
+    assert [back._entry[_did(p)]["pool_lots"] for p in LOTS] == [1, 1, 1]
+    assert not back.reflections.pending, (
+        "this fixture must hold no pending lot; the pending case is pinned in "
+        "test_the_repair_does_not_clobber_a_pending_lots_pool_count")
 
 
 def test_the_repair_says_so_when_the_ledger_cannot_be_read():

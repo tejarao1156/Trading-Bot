@@ -681,7 +681,20 @@ class LearningLoop:
         which is also *more* exact than an equal split: the three lots of
         ``TSLA260928C00390000`` are +$74.92, +$88.92 and +$76.92, not $80.25
         three times. They sum to the same $240.75 either way, and only one of
-        the two is what happened.
+        the two is what happened -- the equal split is wrong by up to **$8.67 a
+        lot**, and every one of those five figures is measured on the live
+        ledger, read-only 2026-09-19, on the one $240.75 base. (An earlier
+        write-up of this quoted "$80.17 a lot, wrong by up to $12.73". That was
+        an equal split of the TEST FIXTURE'S net, $240.50/3, compared against
+        per-lot figures taken from the LIVE ledger's $253.00 gross pool: two
+        bases, so the difference it reported was not a difference in anything.
+        The conclusion it drew is unaffected; the arithmetic is corrected here
+        because a number nobody can reproduce is not evidence.)
+
+        **A row whose lesson has not settled is never stamped.** See the guard
+        in the ``apply`` branch: a round trip can be closed in the ledger while
+        its reflection is still inside the holding window, and marking that lot
+        reconciled would hand it the contract's whole pool at settle.
 
         Read-only unless ``apply`` is true, and a row that cannot be joined is
         left exactly as it is and reported. Returns the report either way, so a
@@ -724,7 +737,37 @@ class LearningLoop:
         if apply:
             for i, refl in replacements.items():
                 self.reflections.resolved[i] = refl
+            # **Only rows this pass actually reconciled.** A decision can be
+            # closed in the LEDGER while its reflection is still PENDING: the
+            # live 2026-09-18 shape bought three lots of TSLA260928C00390000 at
+            # 14:16/14:17/14:18 and sold them at 15:16/15:17/15:18, so from
+            # 15:18 until the sixty-minute horizon expires every round trip is
+            # in `net_by` and every lesson is still in `reflections.pending`.
+            #
+            # Stamping `pool_lots = 1` on those pending rows would hand each lot
+            # the contract's WHOLE realised pool when it finally settles --
+            # `_pool_shares` reads the stamp and divides by 1 -- which is the
+            # exact defect this repair exists to remove, reinstated by the
+            # repair itself and in the loosening direction. MEASURED on that
+            # fixture: `changed: 0, already_correct: 0` (the pass looks like a
+            # no-op) and the three lessons then book $759.00 against a $253.00
+            # pool.
+            #
+            # "Stop the bot first" does not help: `save` persists
+            # `reflections.pending` and `load` restores it, so a clobbered
+            # denominator survives the restart and fires on the first settle
+            # after it.
+            #
+            # The stamp is not needed on a pending row at all. `_pool_shares`
+            # runs only over resolvable PENDING decisions, and a resolved
+            # reflection is terminal -- it is never re-graded, so its
+            # denominator is never read again. Only the resolved rows this pass
+            # joined are marked, and the mark is a record of what was
+            # reconciled rather than an instruction to a future divide.
+            reconciled = {r.decision_id for r in self.reflections.resolved}
             for did, trip in net_by.items():
+                if did in self.reflections.pending or did not in reconciled:
+                    continue
                 entry = self._entry.get(did)
                 if entry is not None:
                     # Recorded so the next reader can see this row has been
