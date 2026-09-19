@@ -18,6 +18,9 @@ import tbot.risk.exits as live_exits
 from tbot.broker.fees import schedule_for
 from tbot.research.intraday_exit_replay import (
     DIVERGENCES,
+    RULES_APPLIED,
+    RULES_NOT_APPLIED,
+    RULES_PARTIALLY_APPLIED,
     ReplayConfig,
     ReplayTrade,
     measure_break_even_floor,
@@ -26,8 +29,15 @@ from tbot.research.intraday_exit_replay import (
     summarise,
 )
 from tbot.research.metrics import MIN_SAMPLE
-from tbot.research.opra_cache import CBBO_HEADER, PRICE_NULL, TS_NULL, discover
-from tbot.research.opra_symbols import FixtureResolver
+from tbot.research.opra_cache import (
+    CBBO_HEADER,
+    PRICE_NULL,
+    TS_NULL,
+    MinuteQuote,
+    discover,
+)
+from tbot.research.opra_symbols import ContractIdentity, FixtureResolver
+from tbot.risk.rules import RULES, passes_liquidity
 
 # 2026-09-11 is a Friday and a full session: 13:30-20:00 UTC, 09:30-16:00 ET.
 SESSION = dt.date(2026, 9, 11)
@@ -210,6 +220,250 @@ def test_an_exit_with_no_bid_to_sell_into_is_not_booked_as_a_fill(tmp_path):
     assert result.unfilled_exit_minutes == 1
     assert trade.exit_bid == pytest.approx(0.90)
     assert trade.closed_at == dt.datetime(2026, 9, 11, 13, 35, tzinfo=dt.UTC)
+
+
+# --------------------------------- the live gates, and what is honestly absent
+def test_the_absent_open_interest_is_never_a_value_that_passes_the_live_floor(
+        tmp_path):
+    """cbbo-1m publishes no open interest, and the replay used to invent one.
+
+    The invented value was ``float(cfg.min_open_interest)`` -- the single number
+    in the whole range that is guaranteed to clear ``open_interest >=
+    min_open_interest``. Missing data became invented data, in the optimistic
+    direction, fed straight into a live predicate, and every contract then read
+    downstream as one whose open interest had been checked and found sufficient.
+
+    What is correct is to remove the term, not to meet it: the quote carries the
+    absent-data zero ``OptionQuote`` already uses for a source that publishes
+    none, it travels with ``open_interest_known=False``, and the floor is
+    dropped on the *config* side where "this check did not run" is what it
+    means. The consequence -- the universe is UNFILTERED on open interest and is
+    wider than the live bot's -- is stated on every result rather than hidden.
+    """
+    at = dt.datetime(2026, 9, 11, 14, tzinfo=dt.UTC)
+    minute = MinuteQuote(instrument_id=1, minute_close=at, bid=0.98, ask=1.00,
+                         bid_size=50, ask_size=50)
+    quote = replay_mod._recorded_quote(
+        minute,
+        ContractIdentity.from_symbol(1, SYMBOL, provenance="fixture"))
+
+    # Absent, and absent in the direction that FAILS the live floor.
+    assert quote.open_interest == 0.0
+    assert quote.open_interest_known is False
+    assert quote.open_interest < CFG.min_open_interest
+    assert not passes_liquidity(quote, {"min_premium": CFG.min_premium,
+                                        "max_spread_fraction": CFG.max_spread_fraction,
+                                        "min_open_interest": CFG.min_open_interest}), (
+        "the absent open interest must not clear the live floor")
+
+    # And the universe is still built, because the floor was removed rather
+    # than met. A replay that refused every contract would have measured
+    # nothing at all.
+    assert replay_mod._price_eligible(minute, CFG)
+
+    # The exact mistake, pinned structurally: no `open_interest=` keyword
+    # anywhere in this module may be fed from `min_open_interest`.
+    tree = ast.parse(Path(replay_mod.__file__).read_text())
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        for kw in node.keywords:
+            if kw.arg != "open_interest":
+                continue
+            names = {n.id for n in ast.walk(kw.value) if isinstance(n, ast.Name)}
+            attrs = {n.attr for n in ast.walk(kw.value) if isinstance(n, ast.Attribute)}
+            assert "min_open_interest" not in (names | attrs), (
+                "open_interest is being synthesised from the floor it is "
+                "tested against, which is the one value guaranteed to pass")
+
+    # And a reader is told the check did not run, rather than left to believe
+    # it passed.
+    oi = [d for d in DIVERGENCES if "open interest" in d]
+    assert len(oi) == 1, DIVERGENCES
+    assert "UNFILTERED" in oi[0]
+    assert "NOT applied" in oi[0]
+
+
+def test_the_divergence_list_cannot_drift_out_of_sync_with_the_gates_that_run():
+    """DIVERGENCES said seven while the code applied four.
+
+    It claimed to list "every place this replay knowingly differs from the live
+    path" and named seven, while the replay applied R3's premium and spread
+    terms, R13 through ``can_submit_order``, a hand-copied R18 tenor floor and
+    an affordability cap -- and never called ``tbot.risk.rules.evaluate`` at
+    all. R1, R2, R5, R6, R7, R9, R11, R14, R15, R16 and R17 were absent and
+    none of the eleven was disclosed.
+
+    A hand-written list beside the code is the drift. This one is built from a
+    declared ledger of every rule in ``tbot.risk.rules.RULES``, and this test is
+    what fails the build when a nineteenth rule is added and nobody decides
+    which side of the line it falls on.
+    """
+    declared = set(RULES_APPLIED) | {g.rule for g in replay_mod._GATE_NOTES}
+    live = {f.__name__ for f in RULES}
+    assert declared == live, (
+        f"undeclared: {sorted(live - declared)}; "
+        f"declared but not a live rule: {sorted(declared - live)}")
+
+    # Applied, partially applied and not applied are three disjoint sets.
+    partial = {g.rule for g in replay_mod._GATE_NOTES if g.kind == "partial"}
+    skipped = {g.rule for g in replay_mod._GATE_NOTES if g.kind == "skipped"}
+    assert set(RULES_APPLIED) & (partial | skipped) == set()
+    assert partial & skipped == set()
+
+    # The rules handed to `evaluate` are the LIVE functions, not copies, and in
+    # the live order.
+    assert all(f in RULES for f in replay_mod._RULES_RUN)
+    assert list(replay_mod._RULES_RUN) == [
+        f for f in RULES if f in replay_mod._RULES_RUN], "the live order is lost"
+    run = {f.__name__ for f in replay_mod._RULES_RUN}
+    assert run == set(RULES_APPLIED) | {g.rule for g in replay_mod._GATE_NOTES if g.run}
+
+    # Every rule that is not applied in full is named in the divergence list,
+    # by its reason code, with a reason.
+    joined = " ".join(DIVERGENCES)
+    for code, note in {**RULES_PARTIALLY_APPLIED, **RULES_NOT_APPLIED}.items():
+        assert note in joined, f"{code} is not disclosed in DIVERGENCES"
+        assert note.startswith(code), note
+        assert "NOT applied" in note or "can never refuse" in note, note
+    # And nothing claims to be applied and disclosed as absent at the same time.
+    for code in RULES_PARTIALLY_APPLIED.keys() | RULES_NOT_APPLIED.keys():
+        assert code not in {n.upper()[:3] for n in RULES_APPLIED}
+
+
+def test_the_live_risk_rules_refuse_candidates_rather_than_being_skipped(tmp_path):
+    """R7 is the gate CLAUDE.md calls "cost gates everything", and it was absent.
+
+    So were R1, R2, R5, R6, R9, R11, R14, R15, R16 and R17. This is the
+    behavioural half of the ledger test above: the rules are not merely declared
+    as applied, they are reached, they refuse, and the refusal is counted on the
+    result under its own reason code.
+
+    A $250 contract against a $1,000 float is exactly 25% of capital, which R2
+    allows -- and a second one on the same minute is not, once the first is
+    carried. Absent that, four positions each inside the 25% cap committed 88%
+    of the account.
+    """
+    cfg = ReplayConfig.from_live_config(
+        {"capital": 1000.0, "max_cost_per_contract": 250.0, "min_premium": 0.5,
+         "max_spread_fraction": 0.05, "min_open_interest": 200,
+         "max_concurrent_positions": 5, "max_dte": 45, "cycle_seconds": 60,
+         "max_position_fraction": 0.25, "profile": "test"})
+    rows = []
+    for minute in range(4):
+        for iid in range(1, 6):
+            rows.append(_row(minute, iid, 2.48, 2.50))     # $250 each
+    result = _run(tmp_path, rows, config=cfg, symbols={
+        1: SYMBOL, 2: PUT, 3: "TSLA260918C00380000",
+        4: "TSLA260918P00330000", 5: "TSLA260918C00390000"})
+
+    assert result.risk_refusals, "no live rule refused anything; none ran"
+    # The whole float cannot be committed in one minute.
+    by_minute: dict = {}
+    for t in result.trades:
+        by_minute.setdefault(t.opened_at, []).append(t)
+    for minute, opened in by_minute.items():
+        debit = sum(t.entry_ask * 100.0 * t.contracts for t in opened)
+        assert debit <= cfg.capital, (
+            f"{len(opened)} positions costing ${debit:,.0f} opened on {minute} "
+            f"against a ${cfg.capital:,.0f} float")
+
+
+def test_account_state_is_recomputed_for_every_candidate_not_once_per_minute(
+        tmp_path):
+    """A single snapshot per tick let six orders through on a budget for fewer.
+
+    Live gets this for free: it fills before it looks at the next candidate. A
+    replay that decides a whole minute at once has to carry what this minute has
+    already committed, and not carrying it is how five $250 positions open
+    against a $1,000 float with no cash check between them.
+    """
+    cfg = ReplayConfig.from_live_config(
+        {"capital": 1000.0, "max_cost_per_contract": 250.0, "min_premium": 0.5,
+         "max_spread_fraction": 0.05, "min_open_interest": 200,
+         "max_concurrent_positions": 5, "max_dte": 45, "cycle_seconds": 60,
+         "profile": "test"})
+    book = replay_mod._ReplayBook.opened(cfg)
+    at = dt.datetime(2026, 9, 11, 14, tzinfo=dt.UTC)
+
+    clean = book.account_state(at, {})
+    assert clean.cash == pytest.approx(1000.0)
+    assert clean.open_positions == 0
+
+    # Three candidates already decided this minute, none of them filled yet.
+    committed = {SYMBOL: 250.0, PUT: 250.0, "TSLA260918C00380000": 250.0}
+    provisional = book.account_state(at, {}, committed=committed)
+    assert provisional.cash == pytest.approx(250.0), (
+        "the account state does not carry what this minute already committed")
+    assert provisional.buying_power == pytest.approx(250.0)
+    assert provisional.open_positions == 3
+    assert provisional.trades_today == 3
+    assert provisional.spent_today == pytest.approx(750.0)
+
+    # A fourth and a fifth cannot both fit, and buying power never goes negative.
+    committed["TSLA260918P00330000"] = 250.0
+    fourth = book.account_state(at, {}, committed=committed)
+    assert fourth.cash == pytest.approx(0.0)
+    committed["TSLA260918C00390000"] = 250.0
+    fifth = book.account_state(at, {}, committed=committed)
+    assert fifth.cash == pytest.approx(-250.0)
+    assert fifth.buying_power == 0.0, "buying power is clamped, as live clamps it"
+
+
+def test_the_break_even_table_and_the_replay_rank_on_the_same_predicate(tmp_path):
+    """Two copies of a predicate drift, and these two already had.
+
+    ``measure_break_even_floor`` re-implemented R3's premium and spread tests
+    inline and omitted the displayed-size checks ``_eligible`` applies beside
+    them, so a contract-minute quoting a bid and an ask with ZERO SIZE ON BOTH
+    SIDES was counted into a table whose parenthetical called the universe
+    two-sided and sized. On the three cached sessions the two universes turn out
+    identical to the row, so no published figure moved; the description not
+    matching the code is the defect.
+    """
+    floor = measure_break_even_floor(
+        _session(tmp_path, [_row(0, 1, 0.98, 1.00, bsz=0, asz=0),
+                            _row(1, 1, 0.98, 1.00, bsz=0, asz=0)]),
+        config=CFG)
+    assert floor.eligible_contract_minutes == 0, (
+        "a quote with no displayed size on either side is not a sized universe")
+    assert floor.p50 is None
+
+    # One side sized is still not both sides sized.
+    half = measure_break_even_floor(
+        _session(tmp_path, [_row(0, 1, 0.98, 1.00, bsz=0, asz=50)],
+                 name="half.bin"),
+        config=CFG)
+    assert half.eligible_contract_minutes == 0
+
+    # And the table's universe is the replay's, function for function.
+    src = Path(replay_mod.__file__).read_text()
+    body = src[src.index("def measure_break_even_floor"):]
+    assert "_price_eligible(q, cfg)" in body
+    assert "min_premium" not in body.split("return BreakEvenFloor")[0].replace(
+        "cfg.min_premium", ""), "the premium test has been re-implemented inline"
+
+
+def test_the_tenor_floor_is_r18s_rather_than_a_literal_copy_of_it(tmp_path):
+    """``tenor_floor: int = 1`` was a hand-copied rule, and R18 is the rule.
+
+    A copy reads correct on both sides right up to the day one of them moves.
+    R18 refuses the 0DTE buy itself, so there is nothing left to copy -- and the
+    copy is gone from ``ReplayConfig``.
+    """
+    assert not hasattr(ReplayConfig, "tenor_floor")
+    assert "tenor_floor" not in ReplayConfig.__dataclass_fields__
+    assert "r18_no_zero_dte_premium" in RULES_APPLIED
+    assert any(f.__name__ == "r18_no_zero_dte_premium"
+               for f in replay_mod._RULES_RUN)
+
+    # A contract expiring on the session date is refused, and it is R18 that
+    # refuses it -- not a number this module chose.
+    same_day = "TSLA260911C00370000"                 # expires 2026-09-11
+    rows = [_row(m, 1, 0.98, 1.00) for m in range(4)]
+    result = _run(tmp_path, rows, symbols={1: same_day})
+    assert result.trades == []
+    assert result.risk_refusals.get("R18", 0) > 0, result.risk_refusals
 
 
 # ------------------------------------------------------- what may be bought

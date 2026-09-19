@@ -4,14 +4,29 @@
 *shape* of its exits: winners are let run to a target and losers are cut by a
 ratcheting stop, so the average win is several times the average loss and a win
 rate well under half still clears break-even. Whether that shape is real or a
-lucky run of eleven round trips is the question, and the live route to an answer
-is months away.
+lucky run of **thirteen** round trips is the question, and the live route to an
+answer is months away.
+
+Thirteen, and the count is :func:`tbot.storage.roundtrips.load_round_trips`'s,
+not a fresh pairing written for this module. An earlier draft of this docstring
+said eleven, from an ad-hoc FIFO that matched on the *order* rather than on the
+lot: contract 38 was bought three times (1.52, 1.55, 1.59) and sold three times
+(2.27, 2.44, 2.36) inside one session, and collapsing those six fills into one
+round trip turned three wins into one, reported 11 trips and 2 wins (18.2%) at
+an average win of $174.83 -- which is exactly twice the true $87.42 -- against
+the ledger's own 13 trips, 4 wins (30.8%), average win $87.42, average loss
+-$27.30, total +$103.95. The total P&L agreed, which is precisely why the error
+survived a look: the fills were right and the pairing was not. The repository
+already had the correct pairing and a test for it
+(``test_two_lots_of_one_contract_are_two_round_trips``); the mistake was writing
+a second one. ``test_three_buys_and_three_sells_in_one_session_are_three_round_trips``
+now pins the three-lot case the two-lot test did not reach.
 
 **Why the existing backtest cannot answer it.**
 :mod:`tbot.research.option_backtest` runs on *daily* bars and *modelled* option
-prices. Every live exit so far fired intraday -- 1, 1, 5, 9, 18, 22, 25, 41, 67,
-121 and 121 minutes -- and a daily bar cannot see a stop move at 10:57. A
-modelled price cannot test an exit whose whole subject is the spread it is
+prices. Every live exit so far fired intraday -- 1, 1, 5, 9, 18, 22, 25, 33, 39,
+39, 67, 121 and 121 minutes -- and a daily bar cannot see a stop move at 10:57.
+A modelled price cannot test an exit whose whole subject is the spread it is
 realised across.
 
 **What this module does instead.** It streams the recorded OPRA consolidated BBO
@@ -78,9 +93,11 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from tbot.broker.base import Fill
 from tbot.broker.fees import schedule_for
 from tbot.compute.timeto import market_date
 from tbot.config import load_config
+from tbot.data.chain import OptionQuote
 from tbot.market_calendar import can_submit_order
 from tbot.research.metrics import MIN_SAMPLE, TradeResult, wilson_interval
 from tbot.research.opra_cache import (
@@ -100,11 +117,24 @@ from tbot.risk.exits import (
     should_exit,
     too_late_to_open,
 )
-from tbot.risk.rules import passes_liquidity
+from tbot.risk.order import AccountState, Leg, OrderIntent, OrderType, Side
+from tbot.risk.portfolio import Portfolio
+from tbot.risk.rules import (
+    RULES,
+    RiskDecision,
+    RuleContext,
+    evaluate,
+    passes_liquidity,
+)
 
 log = logging.getLogger(__name__)
 
 __all__ = [
+    "DATA_END",
+    "DIVERGENCES",
+    "RULES_APPLIED",
+    "RULES_NOT_APPLIED",
+    "RULES_PARTIALLY_APPLIED",
     "BreakEvenFloor",
     "MarginReport",
     "ReplayConfig",
@@ -119,6 +149,14 @@ __all__ = [
 ]
 
 MINUTE = dt.timedelta(minutes=1)
+
+DATA_END = "data_end"
+"""The exit reason for a position the *recording* closed, not the exit ladder.
+
+Named once because two places have to agree about it: the flatten that writes
+it and :func:`summarise`, which excludes it from every statistic. A string
+literal in both is how they stop agreeing.
+"""
 
 
 # ------------------------------------------------------------------ config
@@ -138,15 +176,61 @@ class ReplayConfig:
     min_open_interest: int
     max_concurrent_positions: int
     max_dte: int
-    tenor_floor: int = 1                 # R18: never buy an option expiring today
     contracts_per_trade: int = 1
     entry_stride_minutes: int = 1
     profile: str = "unknown"
+    live: Mapping[str, object] = field(default_factory=lambda: dict(load_config()))
+    """The whole live configuration, for the live rules to read.
+
+    :func:`tbot.risk.rules.evaluate` reads eighteen keys this dataclass does not
+    name -- ``max_position_fraction``, ``daily_friction_budget_fraction``,
+    ``daily_trading_budget``, ``target_friction_multiple`` and the rest -- and
+    copying them into fields here would be the drift ``from_live_config``
+    exists to prevent. :meth:`rule_config` is what the rules are handed.
+
+    There used to be a ``tenor_floor: int = 1`` field here, described as "R18:
+    never buy an option expiring today". It was a hand-copied literal of a rule
+    that is now *run*: R18 refuses the 0DTE buy itself, and R11 refuses a 0DTE
+    open after the cutoff, so there is nothing left to copy.
+    """
+
+    @property
+    def capital(self) -> float:
+        """The mandate the replay's book is sized against. Read, never chosen."""
+        return float(self.live["capital"])
+
+    @property
+    def account_type(self) -> str:
+        return str(self.live.get("account_type", "margin"))
+
+    def rule_config(self) -> dict[str, object]:
+        """The dict :class:`tbot.risk.rules.RuleContext` is built with.
+
+        The live configuration, with the hard constraints this replay declares
+        laid over it. Laid over rather than merged blindly so that a run
+        configured with ``max_concurrent_positions=1`` is governed by 1 in R15
+        as well as in the replay's own book -- two overlap limits disagreeing
+        inside one run is exactly the class of drift this module keeps testing
+        for elsewhere.
+        """
+        return {**dict(self.live),
+                "min_premium": self.min_premium,
+                "max_spread_fraction": self.max_spread_fraction,
+                "min_open_interest": self.min_open_interest,
+                "max_cost_per_contract": self.max_cost_per_contract,
+                "max_concurrent_positions": self.max_concurrent_positions}
 
     @classmethod
     def from_live_config(cls, config: Mapping[str, object] | None = None
                          ) -> ReplayConfig:
-        cfg = dict(load_config() if config is None else config)
+        # Laid over the live configuration rather than replacing it. An
+        # explicit mapping here names the handful of keys a caller wants to
+        # vary; the eighteen keys `evaluate` reads that it does not name still
+        # have to come from somewhere, and the only honest somewhere is the
+        # configuration the bot actually runs on.
+        cfg = dict(load_config())
+        if config is not None:
+            cfg.update(config)
         cycle_s = float(cfg.get("cycle_seconds", 60) or 60)
         return cls(
             max_cost_per_contract=float(cfg["max_cost_per_contract"]),
@@ -161,17 +245,18 @@ class ReplayConfig:
             max_dte=int(cfg.get("max_dte", 45)),
             entry_stride_minutes=max(1, round(cycle_s / 60.0)),
             profile=str(cfg.get("profile", "unknown")),
+            live=cfg,
         )
 
     def as_dict(self) -> dict[str, object]:
         return {
+            "capital": self.capital,
             "max_cost_per_contract": self.max_cost_per_contract,
             "min_premium": self.min_premium,
             "max_spread_fraction": self.max_spread_fraction,
             "min_open_interest": self.min_open_interest,
             "max_concurrent_positions": self.max_concurrent_positions,
             "max_dte": self.max_dte,
-            "tenor_floor": self.tenor_floor,
             "contracts_per_trade": self.contracts_per_trade,
             "entry_stride_minutes": self.entry_stride_minutes,
             "profile": self.profile,
@@ -245,6 +330,13 @@ class SessionReplay:
     resolved_contracts: int = 0
     unresolved_contracts: int = 0
     entry_candidates: int = 0
+    risk_refusals: dict[str, int] = field(default_factory=dict)
+    """How many candidate-minutes each live rule refused, by reason code.
+
+    Printed with every run. A gate that is applied and never fires and a gate
+    that is not applied at all look identical in a result that does not count
+    refusals, and the second is the thing this module was reviewed for.
+    """
     trades: list[ReplayTrade] = field(default_factory=list)
     unclosed: int = 0
     unfilled_exit_minutes: int = 0
@@ -257,7 +349,16 @@ class SessionReplay:
         return (f"{self.session_date} {self.source}: {self.minutes_seen} minutes, "
                 f"{self.resolved_contracts}/{self.contracts_seen} contracts "
                 f"identified, {len(self.trades)} round trips, "
-                f"{self.unclosed} never closed")
+                f"{self.unclosed} never closed, "
+                f"{self.unfilled_exit_minutes} unfilled exit minutes, "
+                f"{len(self.anomalies)} anomalies")
+
+    def refusals_line(self) -> str:
+        """The live gates that actually fired, in order of how often."""
+        if not self.risk_refusals:
+            return "no live risk rule refused a candidate"
+        ranked = sorted(self.risk_refusals.items(), key=lambda kv: (-kv[1], kv[0]))
+        return "risk refusals: " + ", ".join(f"{k} {v:,}" for k, v in ranked)
 
 
 @dataclass(slots=True)
@@ -282,71 +383,239 @@ class _OpenPosition:
     opened_at: dt.datetime
 
 
+# ------------------------------------------- what a recorded minute can supply
+_OI_FLOOR_NOT_APPLIED = 0
+"""R3's open-interest floor, removed rather than met.
+
+The predicate below is the live one and it reads three terms. cbbo-1m carries
+two of them. The floor is taken out here, on the *config* side, where "this
+check did not run" is what it means -- and never on the data side, where an
+open interest chosen to clear the live floor would read, to anything that came
+later, as a contract whose open interest had been checked and found sufficient.
+
+That was the earlier mistake and it is worth naming: ``open_interest`` was set
+to exactly ``min_open_interest``, the single value guaranteed to pass, which is
+missing data becoming invented data in the optimistic direction and fed
+straight into a live predicate. What replaces it is an absent-data zero that
+*fails* the live floor by construction, and a floor of zero that says the test
+was skipped. The consequence -- the universe is UNFILTERED on open interest and
+is therefore wider than the live bot's -- is stated in :data:`_NO_OPEN_INTEREST`
+and printed with every result.
+``test_the_absent_open_interest_is_never_a_value_that_passes_the_live_floor``
+pins it.
+"""
+
+_NO_OI_RECORDED = 0.0
+"""What this recording knows about open interest: nothing.
+
+The same absent-data zero :class:`tbot.data.chain.OptionQuote` writes when a
+source publishes no open interest, and it travels with
+``open_interest_known=False`` for the same reason. It is below every
+``min_open_interest`` this project has configured, so it can never be mistaken
+for a measured figure that passed.
+"""
+
+_ABSENT = float("nan")
+"""Every greek, the implied volatility, the volume and the last trade.
+
+NaN rather than 0.0, and that is the load-bearing choice. ``0.0`` is a number a
+rule can compare and pass -- a delta of 0.0 sails through anything written as
+``d <= hi`` -- whereas every comparison against NaN is False, so a rule that
+reads one of these **refuses** instead of quietly accepting. R4 is not run here
+(see :data:`_NO_DELTA_BAND`); if it ever were, it would reject rather than admit
+on a fabricated greek, which is the direction an absent input must fail in.
+"""
+
+
 @dataclass(frozen=True, slots=True)
-class _Shim:
-    """The two fields :func:`passes_liquidity` reads off a quote, plus the one
-    this recording cannot supply.
+class _LiquidityView:
+    """The three attributes :func:`passes_liquidity` reads, off a recorded minute.
 
-    ``open_interest`` is set to the configured floor, and that substitution is
-    the single place this module neutralises a live check it cannot evaluate.
-    It is done here, in one named object, rather than by copying the premium and
-    spread tests out of ``passes_liquidity`` -- two copies of the liquidity
-    predicate is the drift ``passes_liquidity`` exists to prevent, and it has
+    One object, used by both the replay's own universe and
+    :func:`measure_break_even_floor`, because two copies of the liquidity
+    predicate is the drift ``passes_liquidity`` exists to prevent -- it has
     already caused a proposer to rank contracts R3 then rejected every cycle.
-
-    The substitution is never silent: :data:`_NO_OPEN_INTEREST` is added to
-    every :attr:`SessionReplay.divergences` and says what it widens.
+    The break-even table used to re-implement the premium and spread tests
+    inline and omit the displayed-size checks beside them; it now goes through
+    :func:`_price_eligible` like everything else.
     """
 
     mid: float
     spread_fraction: float
-    open_interest: float
+    open_interest: float = _NO_OI_RECORDED
+
+
+# ------------------------------------------------ which live gates actually run
+@dataclass(frozen=True, slots=True)
+class _GateNote:
+    """One live rule this replay does not apply in full, and why.
+
+    ``run`` says whether the rule function is executed at all. A rule that is
+    executed but can never refuse -- because the input it tests is absent and
+    the rule's own documented degraded path is to pass -- is as much a
+    divergence as one that is skipped, and is recorded as one.
+    """
+
+    rule: str            # the rule function's name in tbot.risk.rules
+    code: str            # the reason code it reports under
+    run: bool
+    kind: str            # "partial" (some of it binds) | "skipped" (none of it)
+    note: str
 
 
 _NO_OPEN_INTEREST = (
-    "R3's open-interest floor is NOT applied: cbbo-1m publishes no open "
-    "interest. The replay's universe is therefore wider than the live bot's and "
-    "admits contracts R3 would refuse.")
+    "R3 is applied on premium and spread only. Its open-interest floor of "
+    "{min_oi} is NOT applied, because cbbo-1m publishes no open interest: the "
+    "universe here is UNFILTERED on open interest and admits contracts the "
+    "live R3 would refuse. Nothing is substituted for the missing figure -- the "
+    "floor is removed, so a reader knows the check did not run rather than "
+    "believing it passed.")
+_NO_DELTA_BAND = (
+    "R4's delta band (0.08-0.65) is NOT applied: cbbo-1m publishes no greeks "
+    "and computing one would be a modelled number inside a recorded snapshot. "
+    "This is the one live rule that is skipped outright.")
+_NO_EVENT_KINK = (
+    "R10 is run and can never refuse: it needs a front-month against baseline "
+    "implied-volatility term structure, which this recording does not carry, so "
+    "RuleContext.front_iv and baseline_iv are None and the rule takes its own "
+    "documented 'no volatility term structure available' pass on every "
+    "candidate. The event-premium kink filter is therefore absent.")
+_VACUOUS_FRESHNESS = (
+    "R9 is run and can never refuse: these quotes are the recording's own "
+    "minute, so quote_age_s and underlying_age_s are both 0 and the staleness "
+    "bounds (1200s chain, 120s relative lag) cannot bind. See the stale-book "
+    "divergence below for what that is worth.")
+
+_GATE_NOTES: tuple[_GateNote, ...] = (
+    # R3's premium and spread terms are applied to the whole universe before
+    # anything is ranked, by `_price_eligible`; only its open-interest floor
+    # is absent. The rule function itself is not run, because running it on an
+    # absent open interest would refuse every contract on this disk -- a halt,
+    # not a measurement.
+    _GateNote("r3_liquidity_gate", "R3", False, "partial", _NO_OPEN_INTEREST),
+    _GateNote("r4_single_leg_delta", "R4", False, "skipped", _NO_DELTA_BAND),
+    _GateNote("r9_quote_freshness", "R9", True, "partial", _VACUOUS_FRESHNESS),
+    _GateNote("r10_event_guard", "R10", True, "partial", _NO_EVENT_KINK),
+)
+
+RULES_APPLIED: tuple[str, ...] = (
+    "r1_capital_floor",
+    "r2_max_position",
+    "r5_spread_width",
+    "r6_profit_target",
+    "r7_friction_budget",
+    "r8_limit_orders_only",
+    "r11_expiry_discipline",
+    "r12_defined_risk_only",
+    "r13_session_gate",
+    "r14_buying_power",
+    "r15_concurrent_exposure",
+    "r16_operator_limits",
+    "r17_no_premium_across_earnings",
+    "r18_no_zero_dte_premium",
+)
+"""The live rules run in full on every entry candidate, before anything is taken.
+
+Named explicitly rather than derived as "everything not excluded", so that a
+nineteenth rule added to :data:`tbot.risk.rules.RULES` fails
+``test_the_divergence_list_cannot_drift_out_of_sync_with_the_gates_that_run``
+instead of being silently applied -- or silently skipped -- by this replay.
+"""
+
+_SHIPPED_MIN_OI = 200
+"""The ``min_open_interest`` this project ships, for the module-level texts only.
+
+A run's own figure comes from its own configuration through
+:func:`_divergences`. This constant exists because the two dictionaries below
+and :data:`DIVERGENCES` are read without a run in hand -- by the script's
+header, by a reader, and by
+``test_the_divergence_list_cannot_drift_out_of_sync_with_the_gates_that_run``
+-- and a note still carrying an unrendered ``{min_oi}`` would be printed to a
+human exactly like that.
+"""
+
+RULES_PARTIALLY_APPLIED: dict[str, str] = {
+    g.code: g.note.format(min_oi=_SHIPPED_MIN_OI)
+    for g in _GATE_NOTES if g.kind == "partial"}
+"""Live rules that bind here only in part, by reason code, and what is missing."""
+
+RULES_NOT_APPLIED: dict[str, str] = {
+    g.code: g.note.format(min_oi=_SHIPPED_MIN_OI)
+    for g in _GATE_NOTES if g.kind == "skipped"}
+"""Live rules this recording cannot evaluate at all, by reason code, and why."""
+
+_RULE_NAMES_RUN: frozenset[str] = frozenset(RULES_APPLIED) | {
+    g.rule for g in _GATE_NOTES if g.run}
+_RULES_RUN = tuple(f for f in RULES if f.__name__ in _RULE_NAMES_RUN)
+"""The rule functions :func:`tbot.risk.rules.evaluate` is handed, in live order.
+
+Filtered out of the live ``RULES`` list by name, so each one is the live
+function and not a copy, and so the order the live engine runs them in is the
+order they run in here.
+"""
+
+
+# ------------------------------------------------- the rest of the divergences
 _NO_THESIS = (
     "Entry is neutral by construction. The live ranker scores a news/chart/desk "
     "thesis that does not exist in a quote file, so every contract clearing the "
     "hard constraints is a candidate, ranked by cheapest friction. This measures "
     "the exit ladder on an UNSELECTED entry, not the live system.")
-_NO_DELTA_BAND = (
-    "R4's delta band (0.08-0.65) is NOT applied: cbbo-1m publishes no greeks "
-    "and computing one would be a modelled number inside a recorded snapshot.")
 _NO_THETA = (
     "theta=None is passed to should_exit on every position, because cbbo-1m "
     "publishes none. The live rules then charge assumed_daily_decay (118.8%/day, "
     "the measured worst case), and that charge does not depend on the contract "
     "at all: spent = 1.188 * held_hours / 6.5 reaches the 20% budget at 65.7 "
-    "trading minutes for EVERY position. Measured over the three cached "
-    "sessions with fixture identity, THETA closed 61 of 104 round trips and the "
-    "median hold was 67 minutes, so the 2.0h clock and the 4.0h ceiling could "
-    "not bind and the target/stop geometry was reached by only 27 of 104. "
-    "Answering the geometry question needs a theta, which needs identity.")
+    "trading minutes for EVERY position. Answering the geometry question needs "
+    "a theta, which needs identity.")
 _NO_STALE_BOOK = (
     "These are real-time consolidated quotes. The live exit path decides on a "
     "book measured at 900 seconds old, a handicap this replay does not carry, so "
     "every result here is optimistic relative to live by whatever that is worth.")
-_NO_EVENT_KINK = (
-    "The event-premium kink filter and R10's earnings guard are NOT applied: "
-    "both need an implied-volatility term structure this recording does not "
-    "carry.")
 _FILL_FLOOR = (
     "A decision on minute T is filled on minute T+1, so the shortest possible "
-    "round trip here is two minutes. Live has produced round trips of 0.9 "
+    "round trip here is two minutes -- including the end-of-recording flatten, "
+    "which refuses to sell a position on the same minute its buy filled and "
+    "reports it as never closed instead. Live has produced round trips of 0.9 "
     "minutes, so this replay is marginally more conservative than live on hold "
     "length, never less.")
+_SIMULATED_BOOK = (
+    "The account the live rules are evaluated against is this replay's own "
+    "book, seeded at the configured capital and moved only by the fills below. "
+    "It is not the live account: it carries no position opened on an earlier "
+    "day, no reserve swept before the recording starts and no fee the venue "
+    "charged outside it. R2, R7, R14, R15 and R16 all size against that book, "
+    "so their thresholds are the live ones applied to a clean float.")
+_DATA_END_NOT_A_DECISION = (
+    "A position still open when the recording stops is closed at the last "
+    "minute and labelled 'data_end'. That is the recording running out, not a "
+    "decision the exit ladder made, so summarise() excludes every data_end "
+    "round trip from the win rate, the break-even and the margin, and reports "
+    "their count and dollars separately.")
 
-DIVERGENCES: tuple[str, ...] = (
-    _NO_THESIS, _NO_OPEN_INTEREST, _NO_DELTA_BAND, _NO_THETA, _NO_EVENT_KINK,
-    _NO_STALE_BOOK, _FILL_FLOOR,
-)
-"""Every place this replay knowingly differs from the live path.
 
-Carried on every :class:`SessionReplay` and printed with every result. A replay
-that quietly differed would be answering a question nobody asked.
+def _divergences(cfg: ReplayConfig) -> tuple[str, ...]:
+    """Every place this replay knowingly differs from the live path.
+
+    Built from the gate ledger above rather than hand-written beside it, so the
+    list cannot say seven while the code applies four. Carried on every
+    :class:`SessionReplay` and printed with every result.
+    """
+    gates = tuple(g.note.format(min_oi=cfg.min_open_interest) for g in _GATE_NOTES)
+    return (_NO_THESIS, *gates, _NO_THETA, _NO_STALE_BOOK, _FILL_FLOOR,
+            _SIMULATED_BOOK, _DATA_END_NOT_A_DECISION)
+
+
+DIVERGENCES: tuple[str, ...] = _divergences(
+    ReplayConfig(max_cost_per_contract=0.0, min_premium=0.0,
+                 max_spread_fraction=0.0, min_open_interest=_SHIPPED_MIN_OI,
+                 max_concurrent_positions=0, max_dte=0, live={"capital": 0.0}))
+"""The divergence list at the shipped ``min_open_interest`` of 200.
+
+The live text is :func:`_divergences`, which reads the run's own configuration.
+This module-level tuple exists because the divergences are part of what the
+module *states*, and a reader (and a test) needs somewhere to read them that
+does not require constructing a run first.
 """
 
 
@@ -377,14 +646,23 @@ def load_underlying_closes(dates: Iterable[dt.date],
     return out
 
 
-def _eligible(quote: MinuteQuote, identity: ContractIdentity, *,
-              now: dt.datetime, cfg: ReplayConfig) -> bool:
-    """Every hard constraint, applied **before** anything is ranked."""
-    mid, frac = quote.mid, quote.spread_fraction
-    if mid is None or frac is None or quote.ask is None:
+def _price_eligible(quote: MinuteQuote, cfg: ReplayConfig) -> bool:
+    """The hard price constraints, applied **before** anything is ranked.
+
+    Affordability, displayed size, and R3's premium and spread terms through
+    the live :func:`passes_liquidity`. Everything here is answerable from a
+    recorded minute alone, which is why :func:`measure_break_even_floor` -- which
+    has no contract identity at all -- can share it.
+
+    Filtering after ranking put contracts the account could never afford at the
+    top of every live list for a full session, which is why affordability is
+    first and not last.
+    """
+    mid, frac, ask = quote.mid, quote.spread_fraction, quote.ask
+    if mid is None or frac is None or ask is None:
         return False
     # Affordability first: rank only what the account could buy.
-    if quote.ask * 100.0 * cfg.contracts_per_trade > cfg.max_cost_per_contract:
+    if ask * 100.0 * cfg.contracts_per_trade > cfg.max_cost_per_contract:
         return False
     # The displayed size has to cover the order. Absent size is not zero and is
     # not permission either: a side with no published size is not sized for.
@@ -392,20 +670,198 @@ def _eligible(quote: MinuteQuote, identity: ContractIdentity, *,
         return False
     if quote.bid_size is None or quote.bid_size < cfg.contracts_per_trade:
         return False
-    # The live predicate, on the two terms this recording can supply.
-    if not passes_liquidity(
-            _Shim(mid=mid, spread_fraction=frac,
-                  open_interest=float(cfg.min_open_interest)),
-            {"min_premium": cfg.min_premium,
-             "max_spread_fraction": cfg.max_spread_fraction,
-             "min_open_interest": cfg.min_open_interest}):
+    # The live predicate, on the two terms this recording can supply. The
+    # open-interest floor is removed rather than met -- see
+    # `_OI_FLOOR_NOT_APPLIED`.
+    return passes_liquidity(
+        _LiquidityView(mid=mid, spread_fraction=frac),
+        {"min_premium": cfg.min_premium,
+         "max_spread_fraction": cfg.max_spread_fraction,
+         "min_open_interest": _OI_FLOOR_NOT_APPLIED})
+
+
+def _eligible(quote: MinuteQuote, identity: ContractIdentity, *,
+              now: dt.datetime, cfg: ReplayConfig) -> bool:
+    """:func:`_price_eligible` plus the tenor window this replay declares.
+
+    The *floor* of that window is not here: "never buy an option expiring
+    today" is R18's, and R18 is run on every candidate by
+    :func:`_risk_verdict`. It used to be a ``tenor_floor: int = 1`` literal on
+    :class:`ReplayConfig`, which is a hand-copied rule -- the kind that reads
+    correct on both sides right up to the day one of them moves.
+
+    ``max_dte`` has no rule of its own: it is the configured ceiling on how far
+    out the proposer will look, so it is applied here with the rest of the
+    universe filter.
+    """
+    if not _price_eligible(quote, cfg):
         return False
-    dte = (identity.expiry - market_date(now)).days
-    return cfg.tenor_floor <= dte <= cfg.max_dte
+    return (identity.expiry - market_date(now)).days <= cfg.max_dte
 
 
-def _fees(trade_date: dt.date, contracts: int, exit_price: float) -> float:
-    """Round-trip fees from the live schedule, not a constant.
+def _recorded_quote(quote: MinuteQuote, identity: ContractIdentity) -> OptionQuote:
+    """A recorded minute as the quote object the live rules read.
+
+    Prices and displayed sizes are the recording's. Everything cbbo-1m does not
+    publish is :data:`_ABSENT` -- NaN, so any rule that reads one refuses rather
+    than passes -- except open interest, which is the absent-data zero
+    :data:`_NO_OI_RECORDED` carrying ``open_interest_known=False`` beside it, the
+    same shape ``OptionQuote`` already uses for a source that publishes none.
+    Nothing here is chosen to clear a threshold.
+    """
+    return OptionQuote(
+        occ_symbol=identity.occ_symbol, root=identity.root,
+        expiry=identity.expiry, right=identity.right, strike=identity.strike,
+        bid=quote.bid if quote.bid is not None else _ABSENT,
+        ask=quote.ask if quote.ask is not None else _ABSENT,
+        bid_size=quote.bid_size, ask_size=quote.ask_size,
+        last=quote.last_trade_price if quote.last_trade_price is not None
+        else _ABSENT,
+        volume=_ABSENT, open_interest=_NO_OI_RECORDED, iv=_ABSENT,
+        delta=_ABSENT, gamma=_ABSENT, theta=_ABSENT, vega=_ABSENT,
+        volume_known=False, open_interest_known=False, vega_known=False,
+        last_trade_at=quote.last_trade_at)
+
+
+def _intent(oq: OptionQuote, *, now: dt.datetime, cfg: ReplayConfig,
+            rules: ExitRules) -> OrderIntent:
+    """The order this replay would submit, in the shape the risk engine gates.
+
+    The limit is the ask, because that is where the replay fills; a limit
+    anywhere else would be gating an order it does not then execute. The profit
+    target is the exit ladder's own -- ``target_fraction`` of the premium paid,
+    per contract -- rather than a number invented for R6, so R6 tests the
+    geometry the exits will actually pursue.
+
+    ``quote_age_s`` and ``underlying_age_s`` are 0.0 and that is the truth here:
+    this *is* the recording's own minute. It is also the reason R9 can never
+    refuse -- see :data:`_VACUOUS_FRESHNESS` and :data:`_NO_STALE_BOOK`.
+    """
+    return OrderIntent(
+        legs=[Leg(quote=oq, side=Side.BUY)],
+        quantity=cfg.contracts_per_trade,
+        limit_price=oq.ask,
+        order_type=OrderType.LIMIT,
+        submitted_at=now,
+        profit_target=rules.target_fraction * oq.ask * 100.0,
+        horizon="intraday",
+        quote_age_s=0.0,
+        underlying_age_s=0.0,
+    )
+
+
+@dataclass(slots=True)
+class _ReplayBook:
+    """The account the live rules are evaluated against, moved only by fills.
+
+    A thin holder over the live :class:`tbot.risk.portfolio.Portfolio`, which is
+    what computes cash, equity, the reserve ratchet and the day's friction. A
+    second implementation of any of that would be a second answer to "what does
+    this account hold", and the two would agree until they did not.
+
+    What this class adds is the two per-day counters R16 reads that the book
+    cannot derive -- the day's premium spend and the day's entry count -- and
+    the *provisional* arithmetic that makes account state per-candidate rather
+    than per-cycle. A single snapshot taken once a tick let six orders through
+    on a budget with room for fewer; here every candidate is evaluated against
+    a book that already carries what this cycle has committed.
+    """
+
+    cfg: ReplayConfig
+    portfolio: Portfolio
+    spend_by_day: dict[dt.date, float] = field(default_factory=dict)
+    entries_by_day: dict[dt.date, int] = field(default_factory=dict)
+    _n: int = 0
+
+    @classmethod
+    def opened(cls, cfg: ReplayConfig) -> _ReplayBook:
+        return cls(cfg=cfg, portfolio=Portfolio(starting_cash=cfg.capital,
+                                                float_amount=cfg.capital))
+
+    def fill(self, *, symbol: str, qty: int, price: float, fees: float,
+             at: dt.datetime, spread: float | None) -> None:
+        """Book one fill through the live portfolio.
+
+        ``spread_at_fill`` is the quote's full bid-ask; the portfolio charges
+        half of it per fill, so a round trip costs one whole spread against R7's
+        budget -- which is how the live book counts it.
+        """
+        self._n += 1
+        self.portfolio.apply_fill(
+            Fill(occ_symbol=symbol, quantity=qty, price=price, fees=fees,
+                 filled_at=at, spread_at_fill=spread, venue="replay"),
+            fill_key=f"replay-{self._n}")
+        if qty > 0:
+            day = market_date(at)
+            self.spend_by_day[day] = (self.spend_by_day.get(day, 0.0)
+                                      + price * 100.0 * qty)
+            self.entries_by_day[day] = self.entries_by_day.get(day, 0) + 1
+
+    def account_state(self, now: dt.datetime, marks: Mapping[str, float], *,
+                      committed: Mapping[str, float] | None = None,
+                      ) -> AccountState:
+        """The account as the live rules must see it, for **this** candidate.
+
+        Mirrors :meth:`tbot.engine.Engine._account_state` field for field: float
+        cash and float equity (never the book's own, or a swept profit would
+        grow the float by what the sweep removed), buying power clamped at zero,
+        maintenance excess signed.
+
+        ``committed`` is what this cycle has already decided to buy and not yet
+        filled, keyed by symbol and valued at its debit. Live gets this for free
+        because it fills before it considers the next candidate; a replay that
+        decides a whole minute at once has to carry it explicitly, and not
+        carrying it is how five $250 positions open against a $1,000 float with
+        no cash check.
+        """
+        day = market_date(now)
+        committed = committed or {}
+        book = self.portfolio.book
+        pending = sum(committed.values())
+        cash = self.portfolio.float_cash - pending
+        equity = self.portfolio.float_equity(marks)
+        held_at_market = sum(
+            (p.avg_cost if marks.get(p.occ_symbol) is None
+             else marks[p.occ_symbol]) * 100.0 * p.quantity
+            for p in self.portfolio.open_positions) + pending
+        spent = self.spend_by_day.get(day, 0.0) + pending
+        # A provisional entry has not crossed the spread yet, but it is about to
+        # and R7's budget is the question "can the day afford this churn". Half
+        # the spread is what the buy fill will charge; the sell charges the
+        # other half when it happens.
+        return AccountState(
+            equity=equity,
+            cash=cash,
+            buying_power=max(cash, 0.0),
+            account_type=self.cfg.account_type,
+            friction_spent_today=book.friction_spent(day),
+            open_positions=len(self.portfolio.open_positions) + len(committed),
+            maintenance_excess=equity - held_at_market,
+            trades_today=self.entries_by_day.get(day, 0) + len(committed),
+            spent_today=spent,
+        )
+
+
+def _risk_verdict(intent: OrderIntent, ctx: RuleContext) -> RiskDecision:
+    """Every live rule this recording can evaluate, in the live order.
+
+    :func:`tbot.risk.rules.evaluate` itself, handed the live rule functions --
+    not a re-implementation, and not a subset chosen per call. Which rules are
+    in :data:`_RULES_RUN` and which are not is declared once, at module level,
+    and guarded by
+    ``test_the_divergence_list_cannot_drift_out_of_sync_with_the_gates_that_run``.
+    """
+    return evaluate(intent, ctx, rules=_RULES_RUN)
+
+
+def _fees(trade_date: dt.date, contracts: int, exit_price: float
+          ) -> tuple[float, float]:
+    """``(buy, sell)`` fees from the live schedule, not a constant.
+
+    Two halves rather than one total, because the account book is charged at
+    each fill as it happens and the round trip's figure is their sum. One total
+    charged twice -- once at the entry and once again inside the exit -- would
+    overstate the bill by a buy side, and the buy side is the larger half.
 
     The buy side is $0.0575 a contract on every schedule in force since April
     2026 -- $0.025 OCC plus $0.0125 ORF plus the $0.0200 the one measured
@@ -414,8 +870,8 @@ def _fees(trade_date: dt.date, contracts: int, exit_price: float) -> float:
     ``test_fees_are_the_measured_rate_not_the_old_one`` pins it.
     """
     sched = schedule_for(trade_date)
-    return (sched.buy_fees(contracts)
-            + sched.sell_fees(contracts, exit_price * 100.0 * contracts))
+    return (sched.buy_fees(contracts),
+            sched.sell_fees(contracts, exit_price * 100.0 * contracts))
 
 
 # ------------------------------------------------------------------ the loop
@@ -427,21 +883,29 @@ def replay_session(
     rules: ExitRules | None = None,
     spot_closes: Mapping[dt.datetime, float] | None = None,
 ) -> SessionReplay:
-    """Replay one recorded session through the live exit ladder.
+    """Replay one recorded session through the live exit ladder and risk engine.
 
     The cycle is, in this order and for the reason the engine runs it this way:
     fill what was decided last minute, then take this minute's exit decisions,
     then take this minute's entry decisions. Exits before entries, so a position
     opened inside the flatten window is never opened at all.
+
+    Entry is two stages, like live. The hard price constraints cut the universe
+    first (:func:`_price_eligible`), the survivors are ranked by cheapest
+    friction, and then the ranked list is walked and each candidate is put to
+    :func:`tbot.risk.rules.evaluate` against an account state recomputed for
+    *that* candidate. A single snapshot per tick let six orders through on a
+    budget with room for fewer.
     """
     cfg = config or ReplayConfig.from_live_config()
     r = rules or ExitRules()
     result = SessionReplay(session_date=session.session_date,
                            source=session.path.name,
-                           divergences=DIVERGENCES,
+                           divergences=_divergences(cfg),
                            identity_provenance=resolver.provenance)
     trail = SpotTrail()
     closes = spot_closes or {}
+    account = _ReplayBook.opened(cfg)
 
     book: dict[int, _OpenPosition] = {}
     pending_entry: list[tuple[int, ContractIdentity]] = []
@@ -450,6 +914,48 @@ def replay_session(
     unresolved: set[int] = set()
     last_minute: dt.datetime | None = None
     last_quotes: dict[int, MinuteQuote] = {}
+
+    def marks_now(by_id: Mapping[int, MinuteQuote]) -> dict[str, float]:
+        """Every open position at the mid it can be seen at this minute.
+
+        A position with no two-sided market gets no mark, and the live
+        ``Portfolio.equity`` then carries it at cost and reports it through
+        ``unpriceable``. That is the live behaviour; inventing a mark for it
+        would move every gate that sizes against equity.
+        """
+        out: dict[str, float] = {}
+        for iid, pos in book.items():
+            q = by_id.get(iid)
+            if q is not None and q.mid is not None:
+                out[pos.identity.occ_symbol] = q.mid
+        return out
+
+    def book_trade(pos: _OpenPosition, iid: int, quote: MinuteQuote,
+                   minute: dt.datetime, reason: str, detail: str) -> None:
+        """Sell one position at the bid, and record the round trip.
+
+        The fill floor is enforced here rather than trusted: a sell on the same
+        minute as its buy would price an entry and an exit out of one quote,
+        which is the same-bar fill this whole module is arranged to prevent.
+        """
+        if minute <= pos.opened_at:
+            result.anomalies.append(
+                f"{pos.identity.occ_symbol} would close at {minute.isoformat()} "
+                f"on the minute it opened; refused (see _FILL_FLOOR)")
+            return
+        buy_fees, sell_fees = _fees(market_date(minute), pos.contracts, quote.bid)
+        account.fill(symbol=pos.identity.occ_symbol, qty=-pos.contracts,
+                     price=quote.bid, fees=sell_fees, at=minute,
+                     spread=(quote.spread or 0.0))
+        result.trades.append(ReplayTrade(
+            occ_symbol=pos.identity.occ_symbol, instrument_id=iid,
+            contracts=pos.contracts, opened_at=pos.opened_at,
+            closed_at=minute, entry_ask=pos.entry_ask,
+            entry_mid=pos.entry_mid, exit_bid=quote.bid, exit_mid=quote.mid,
+            exit_reason=reason, exit_detail=detail,
+            fees=buy_fees + sell_fees,
+            identity_provenance=pos.identity.provenance))
+        result.exit_reasons[reason] = result.exit_reasons.get(reason, 0) + 1
 
     for minute, quotes in iter_minutes(session.path):
         if last_minute is not None and minute <= last_minute:
@@ -474,22 +980,18 @@ def replay_session(
                 pending_exit.pop(iid, None)
                 continue
             if quote is None or quote.bid is None or quote.mid is None:
-                # Live records this as "no quote to sell against" and tries
-                # again next cycle. It does not book a fill that did not happen.
+                # No quote to sell into, so no fill -- and the decision is NOT
+                # carried. Step 2 below re-runs should_exit on this position
+                # this same minute, exactly as the live loop does: live can and
+                # does return HOLD on the next cycle and cancel a working exit,
+                # and a replay that kept the stale reason would sell minutes
+                # later for something the live rules had already withdrawn.
                 result.unfilled_exit_minutes += 1
+                pending_exit.pop(iid, None)
                 continue
             pending_exit.pop(iid, None)
             book.pop(iid, None)
-            fees = _fees(market_date(minute), pos.contracts, quote.bid)
-            trade = ReplayTrade(
-                occ_symbol=pos.identity.occ_symbol, instrument_id=iid,
-                contracts=pos.contracts, opened_at=pos.opened_at,
-                closed_at=minute, entry_ask=pos.entry_ask,
-                entry_mid=pos.entry_mid, exit_bid=quote.bid,
-                exit_mid=quote.mid, exit_reason=reason, exit_detail=detail,
-                fees=fees, identity_provenance=pos.identity.provenance)
-            result.trades.append(trade)
-            result.exit_reasons[reason] = result.exit_reasons.get(reason, 0) + 1
+            book_trade(pos, iid, quote, minute, reason, detail)
 
         for iid, identity in pending_entry:
             quote = by_id.get(iid)
@@ -499,6 +1001,11 @@ def replay_session(
                 continue                         # no longer affordable at the fill
             if len(book) >= cfg.max_concurrent_positions or iid in book:
                 continue
+            buy_fees, _sell = _fees(market_date(minute), cfg.contracts_per_trade,
+                                    quote.ask)
+            account.fill(symbol=identity.occ_symbol, qty=cfg.contracts_per_trade,
+                         price=quote.ask, fees=buy_fees, at=minute,
+                         spread=(quote.spread or 0.0))
             book[iid] = _OpenPosition(
                 identity=identity, contracts=cfg.contracts_per_trade,
                 entry_ask=quote.ask, entry_mid=quote.mid, opened_at=minute)
@@ -507,10 +1014,12 @@ def replay_session(
         # 2. Exit decisions, on positions that were already open when this
         #    minute began. A position filled *this* minute is not managed until
         #    the next one, which is what the live loop does and what keeps the
-        #    trigger off the bar it filled on.
+        #    trigger off the bar it filled on. Every open position is re-decided
+        #    every minute -- there is no "already decided" short circuit --
+        #    because that is what live does.
         trend = trail.trend(minute)
         for iid, pos in list(book.items()):
-            if pos.opened_at >= minute or iid in pending_exit:
+            if pos.opened_at >= minute:
                 continue
             quote = by_id.get(iid)
             mark = quote.mid if quote is not None else None
@@ -528,13 +1037,18 @@ def replay_session(
             )
             if decision.should_close:
                 pending_exit[iid] = (str(decision.reason), decision.detail)
+            else:
+                # Live re-runs should_exit every cycle and a HOLD withdraws a
+                # working exit. So does this.
+                pending_exit.pop(iid, None)
 
-        # 3. Entry decisions. Hard constraints first, then ranking.
+        # 3. Entry decisions. Hard constraints, then ranking, then the live
+        #    risk engine with the account recomputed for every candidate.
         allowed, _ = can_submit_order(minute)
         stride_ok = result.minutes_seen % cfg.entry_stride_minutes == 0
         room = cfg.max_concurrent_positions - len(book) - len(pending_entry)
         if allowed and stride_ok and room > 0 and not too_late_to_open(minute, r):
-            eligible: list[tuple[float, int, ContractIdentity]] = []
+            eligible: list[tuple[float, int, ContractIdentity, MinuteQuote]] = []
             for quote in quotes:
                 iid = quote.instrument_id
                 seen.add(iid)
@@ -546,13 +1060,34 @@ def replay_session(
                     continue
                 if not _eligible(quote, identity, now=minute, cfg=cfg):
                     continue
-                eligible.append((quote.spread_fraction, iid, identity))
+                eligible.append((quote.spread_fraction, iid, identity, quote))
             result.entry_candidates += len(eligible)
             # Cheapest friction first, which is the one ordering the live
             # ranker and this one agree on. Ties break on the id so a run is
             # reproducible.
             eligible.sort(key=lambda e: (e[0], e[1]))
-            pending_entry = [(iid, ident) for _, iid, ident in eligible[:room]]
+            marks = marks_now(by_id)
+            committed: dict[str, float] = {}
+            taken: list[tuple[int, ContractIdentity]] = []
+            for _frac, iid, identity, quote in eligible:
+                if len(taken) >= room:
+                    break
+                oq = _recorded_quote(quote, identity)
+                verdict = _risk_verdict(
+                    _intent(oq, now=minute, cfg=cfg, rules=r),
+                    RuleContext(account=account.account_state(
+                                    minute, marks, committed=committed),
+                                config=cfg.rule_config(), now=minute,
+                                asof=market_date(minute)))
+                if not verdict.allowed:
+                    for code in verdict.reason_codes:
+                        result.risk_refusals[code] = (
+                            result.risk_refusals.get(code, 0) + 1)
+                    continue
+                committed[identity.occ_symbol] = (
+                    quote.ask * 100.0 * cfg.contracts_per_trade)
+                taken.append((iid, identity))
+            pending_entry = taken
         else:
             for quote in quotes:
                 seen.add(quote.instrument_id)
@@ -565,22 +1100,20 @@ def replay_session(
     #    Anything still open is a position this replay could not close, and it
     #    is counted rather than marked at an invented price: booking a P&L for
     #    a sale that never happened is the one thing a replay must not do.
+    #
+    #    A position whose BUY filled on the last recorded minute is NOT closed
+    #    here. Selling it would take its entry ask and its exit bid out of the
+    #    same quote and report a zero-minute round trip, which contradicts the
+    #    fill floor this module prints with every result. It is reported as
+    #    never closed, which is what it is.
     for iid, pos in book.items():
         quote = last_quotes.get(iid)
-        if quote is not None and quote.bid is not None and quote.mid is not None:
-            fees = _fees(market_date(last_minute or pos.opened_at), pos.contracts,
-                         quote.bid)
-            result.trades.append(ReplayTrade(
-                occ_symbol=pos.identity.occ_symbol, instrument_id=iid,
-                contracts=pos.contracts, opened_at=pos.opened_at,
-                closed_at=last_minute or pos.opened_at, entry_ask=pos.entry_ask,
-                entry_mid=pos.entry_mid, exit_bid=quote.bid, exit_mid=quote.mid,
-                exit_reason="data_end", exit_detail="forced at the last recorded "
-                                                    "minute; the live bot flattens",
-                fees=fees, identity_provenance=pos.identity.provenance))
-            result.exit_reasons["data_end"] = result.exit_reasons.get("data_end", 0) + 1
-        else:
+        if (last_minute is None or pos.opened_at >= last_minute
+                or quote is None or quote.bid is None or quote.mid is None):
             result.unclosed += 1
+            continue
+        book_trade(pos, iid, quote, last_minute, DATA_END,
+                   "forced at the last recorded minute; the live bot flattens")
 
     result.contracts_seen = len(seen)
     result.unresolved_contracts = len(unresolved)
@@ -641,6 +1174,9 @@ class MarginReport:
     """
 
     n_trades: int
+    """Round trips the **exit ladder** closed. The denominator of every figure
+    below."""
+
     wins: int
     losses: int
     total_pnl: float
@@ -654,6 +1190,18 @@ class MarginReport:
     divergences: tuple[str, ...] = DIVERGENCES
     config: dict[str, object] = field(default_factory=dict)
     exit_reasons: dict[str, int] = field(default_factory=dict)
+
+    data_end_trades: int = 0
+    """Positions the *recording* closed, by running out, not the exit ladder.
+
+    Excluded from ``n_trades`` and from every statistic, and reported here
+    instead. "The file ended" is not a decision the ladder made, so counting one
+    as a win or a loss measures the length of a download. They are still shown,
+    because a run that silently dropped them would be hiding trades it took.
+    """
+
+    data_end_pnl: float = 0.0
+    """What those forced closes came to, kept apart from ``total_pnl``."""
 
     win_rate: float | None = None
     win_rate_wilson_low: float | None = None
@@ -669,6 +1217,10 @@ class MarginReport:
                 f"pnl=${self.total_pnl:,.2f} "
                 f"prices={self.price_provenance} identity={self.identity_provenance} "
                 f"sessions={len(self.sessions)}")
+        if self.data_end_trades:
+            head += (f"\n{self.data_end_trades} data_end close(s) "
+                     f"(${self.data_end_pnl:,.2f}) EXCLUDED: the recording ran "
+                     f"out, which is not a decision the exit ladder made")
         if not self.published:
             return f"{head}\nNO FINDING: {self.reason}"
         return (
@@ -697,9 +1249,15 @@ def summarise(trades: list[ReplayTrade], *,
     a rule about point estimates.
     """
     cfg = config or ReplayConfig.from_live_config()
-    wins = [t for t in trades if t.is_win]
-    losses = [t for t in trades if not t.is_win]
-    n = len(trades)
+    # "The recording ran out" is not an exit-ladder decision, so a data_end
+    # close is not a win and not a loss. It is reported, in its own two fields,
+    # and it is excluded from the win rate, the break-even and the margin --
+    # otherwise the statistic partly measures how long the download was.
+    ladder = [t for t in trades if t.exit_reason != DATA_END]
+    forced = [t for t in trades if t.exit_reason == DATA_END]
+    wins = [t for t in ladder if t.is_win]
+    losses = [t for t in ladder if not t.is_win]
+    n = len(ladder)
     identity_tiers = {t.identity_provenance for t in trades}
     price_tiers = {t.price_provenance for t in trades}
     # Never blended: a mixed set is reported at its weakest tier.
@@ -715,11 +1273,14 @@ def summarise(trades: list[ReplayTrade], *,
 
     base = MarginReport(
         n_trades=n, wins=len(wins), losses=len(losses),
-        total_pnl=sum(t.pnl for t in trades),
-        total_friction=sum(t.friction for t in trades),
-        total_fees=sum(t.fees for t in trades),
+        total_pnl=sum(t.pnl for t in ladder),
+        total_friction=sum(t.friction for t in ladder),
+        total_fees=sum(t.fees for t in ladder),
         sessions=sessions, identity_provenance=identity, price_provenance=price,
-        published=False, reason="", config=cfg.as_dict(), exit_reasons=reasons)
+        published=False, reason="", config=cfg.as_dict(), exit_reasons=reasons,
+        divergences=_divergences(cfg),
+        data_end_trades=len(forced),
+        data_end_pnl=sum(t.pnl for t in forced))
 
     if identity != "vendor_map":
         return replace(base, reason=(
@@ -776,16 +1337,59 @@ class BreakEvenFloor:
     p50: float | None
     p90: float | None
     worst: float | None
+    affordable_contract_minutes: int = 0
+    """Two-sided, sized, affordable contract-minutes, **before** the spread cap.
+
+    The denominator for the giveback below. It is a wider set than the eligible
+    one on purpose: the question "what does a mid-to-mid replay hand back" is
+    about the book an unfiltered replay would trade, not about the contracts
+    that survive ``max_spread_fraction``.
+    """
+
+    affordable_spread_p50: float | None = None
+    """Median bid-ask as a fraction of mid over that affordable book.
+
+    **This is the measurement behind the mid-to-mid claim.** A replay that
+    filled both ends at the mid would hand back one whole bid-ask per round
+    trip, so this fraction is exactly what it would give itself. It is measured
+    and printed rather than recalled: the figure quoted in this module's
+    docstring before the review -- "a median 14% of mid" -- appeared in prose
+    with nothing on disk behind it.
+    """
+
+    eligible_spread_p50: float | None = None
+    """The same median over the universe this replay actually ranks.
+
+    Much tighter than the affordable book, because ``max_spread_fraction``
+    removes the wide end. Both are reported: the first says what an unfiltered
+    mid-to-mid replay would manufacture, the second what this one would.
+    """
 
     def describe(self) -> str:
         if self.p50 is None:
             return (f"{self.session_date}: no contract-minute cleared the hard "
                     f"constraints")
+        give = ""
+        if self.affordable_spread_p50 is not None:
+            give = (f"; mid-to-mid giveback: median bid-ask "
+                    f"{self.affordable_spread_p50:.1%} of mid over "
+                    f"{self.affordable_contract_minutes:,} affordable "
+                    f"contract-minutes, {self.eligible_spread_p50:.1%} over the "
+                    f"eligible ones")
         return (f"{self.session_date}: {self.eligible_contract_minutes:,} of "
                 f"{self.contract_minutes:,} contract-minutes eligible "
                 f"({self.distinct_eligible_contracts} contracts); designed "
                 f"break-even p10 {self.p10:.1%} p50 {self.p50:.1%} "
-                f"p90 {self.p90:.1%} worst {self.worst:.1%}")
+                f"p90 {self.p90:.1%} worst {self.worst:.1%}{give}")
+
+
+def _nearest_rank(values: list[float], p: float) -> float | None:
+    """Percentile by nearest rank, the convention every measured table here uses.
+
+    ``values`` must already be sorted.
+    """
+    n = len(values)
+    return values[min(n - 1, max(0, round(p * n) - 1))] if n else None
 
 
 def measure_break_even_floor(session: CachedSlice, *,
@@ -793,11 +1397,19 @@ def measure_break_even_floor(session: CachedSlice, *,
                              ) -> BreakEvenFloor:
     """Measure ``0.5 + c/P`` over every price-eligible contract-minute.
 
-    Percentiles by nearest rank, which is the convention every other measured
-    table in this repository uses.
+    Eligible means :func:`_price_eligible` -- the *same* predicate the replay
+    ranks on, not a second copy of the premium and spread tests. The second
+    copy is what this function used to hold, and it had already drifted: it
+    omitted the displayed-size checks, so a contract-minute quoting a bid and an
+    ask with **zero size on both sides** was counted into a table describing a
+    two-sided, sized universe. On the three cached sessions the two universes
+    turn out identical to the row, so no published figure moves; the parenthetical
+    describing them did not match the code, which is the defect.
     """
     cfg = config or ReplayConfig.from_live_config()
     values: list[float] = []
+    eligible_spreads: list[float] = []
+    affordable_spreads: list[float] = []
     contracts: set[int] = set()
     minutes = 0
     rows = 0
@@ -810,10 +1422,15 @@ def measure_break_even_floor(session: CachedSlice, *,
             mid, frac, ask = q.mid, q.spread_fraction, q.ask
             if mid is None or frac is None or ask is None:
                 continue
-            if ask * 100.0 * cfg.contracts_per_trade > cfg.max_cost_per_contract:
+            # The affordable book: what an unfiltered replay would have to
+            # trade, and therefore what a mid-to-mid fill would hand back.
+            if (ask * 100.0 * n_contracts <= cfg.max_cost_per_contract
+                    and q.ask_size is not None and q.ask_size >= n_contracts
+                    and q.bid_size is not None and q.bid_size >= n_contracts):
+                affordable_spreads.append(frac)
+            if not _price_eligible(q, cfg):
                 continue
-            if mid < cfg.min_premium or frac > cfg.max_spread_fraction:
-                continue
+            eligible_spreads.append(frac)
             premium = ask * 100.0 * n_contracts
             friction = (q.spread or 0.0) * 100.0 * n_contracts
             fees = (sched.buy_fees(n_contracts)
@@ -821,14 +1438,17 @@ def measure_break_even_floor(session: CachedSlice, *,
             values.append(0.5 + (friction + fees) / premium)
             contracts.add(q.instrument_id)
     values.sort()
-    n = len(values)
-
-    def at(p: float) -> float | None:
-        return values[min(n - 1, max(0, round(p * n) - 1))] if n else None
+    eligible_spreads.sort()
+    affordable_spreads.sort()
 
     return BreakEvenFloor(
         session_date=session.session_date, source=session.path.name,
         minutes=minutes, contract_minutes=rows,
-        eligible_contract_minutes=n, distinct_eligible_contracts=len(contracts),
-        p10=at(0.10), p50=at(0.50), p90=at(0.90),
-        worst=values[-1] if values else None)
+        eligible_contract_minutes=len(values),
+        distinct_eligible_contracts=len(contracts),
+        p10=_nearest_rank(values, 0.10), p50=_nearest_rank(values, 0.50),
+        p90=_nearest_rank(values, 0.90),
+        worst=values[-1] if values else None,
+        affordable_contract_minutes=len(affordable_spreads),
+        affordable_spread_p50=_nearest_rank(affordable_spreads, 0.50),
+        eligible_spread_p50=_nearest_rank(eligible_spreads, 0.50))

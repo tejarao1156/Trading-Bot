@@ -122,6 +122,16 @@ class ContractIdentity:
     strike: float
     provenance: str             # "vendor_map" | "fixture"
 
+    @property
+    def root(self) -> str:
+        """The underlying root, parsed back out rather than stored twice.
+
+        ``OptionQuote.root`` needs it -- ``is_standard`` reads it to refuse a
+        non-100 deliverable -- and a second stored copy is a second answer to
+        "what is this contract" that could disagree with the symbol beside it.
+        """
+        return parse_occ_symbol(self.occ_symbol)[0]
+
     @classmethod
     def from_symbol(cls, instrument_id: int, symbol: str, *,
                     provenance: str) -> ContractIdentity:

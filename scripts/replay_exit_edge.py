@@ -33,6 +33,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from tbot.research.intraday_exit_replay import (
+    RULES_APPLIED,
+    RULES_NOT_APPLIED,
+    RULES_PARTIALLY_APPLIED,
     ReplayConfig,
     measure_break_even_floor,
     replay_cached_sessions,
@@ -107,7 +110,11 @@ def main(argv: list[str] | None = None) -> int:
     print("=" * 78)
     print("A win pays 0.5P - c and a loss costs 0.5P + c, so the exit ladder's")
     print("own geometry needs a win rate of 0.5 + c/P. Measured over every")
-    print("contract-minute that clears the hard constraints:")
+    print("contract-minute that clears the hard constraints -- two-sided, sized")
+    print("on both sides, affordable, and inside the premium and spread limits,")
+    print("which is the same predicate the replay below ranks on. The universe is")
+    print("UNFILTERED on open interest: cbbo-1m publishes none, so R3's floor of")
+    print(f"{cfg.min_open_interest} did not run and nothing was substituted for it.")
     for _day, sl in sessions.items():
         print(f"  {measure_break_even_floor(sl, config=cfg).describe()}")
 
@@ -148,11 +155,25 @@ def main(argv: list[str] | None = None) -> int:
         print("!" * 78)
 
     summary = replay_cached_sessions(resolver, directory=cache, config=cfg)
+    total_unfilled = total_anomalies = 0
     for session in summary.sessions:
         print(f"  {session.describe()}")
+        print(f"    {session.refusals_line()}")
+        total_unfilled += session.unfilled_exit_minutes
+        total_anomalies += len(session.anomalies)
         for anomaly in session.anomalies:
             print(f"    anomaly: {anomaly}")
-    print("\nwhere this replay knowingly differs from the live path:")
+    # Printed, not left to be discovered by instrumenting the code. An exit that
+    # could not fill and a minute the recording contradicted itself on are both
+    # things a reader has to be able to see the count of; "zero" is a result and
+    # an absent line is not.
+    print(f"\nacross all sessions: {total_unfilled} exit minute(s) with no bid "
+          f"to sell into, {total_anomalies} anomal{'y' if total_anomalies == 1 else 'ies'}")
+    print("\nwhere this replay knowingly differs from the live path "
+          f"({len(summary.sessions[0].divergences) if summary.sessions else 0} "
+          f"places; {len(RULES_APPLIED)} live rules ARE applied in full, "
+          f"{len(RULES_PARTIALLY_APPLIED)} in part, "
+          f"{len(RULES_NOT_APPLIED)} not at all):")
     for line in summary.sessions[0].divergences if summary.sessions else ():
         print(f"  - {line}")
     print()
