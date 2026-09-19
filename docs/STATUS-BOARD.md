@@ -151,6 +151,58 @@ built, and the second is closed to everyone on earth.
 
 # 🔴 THE REDS
 
+## 🚨 NEW — two news feeds look dead because it is a WEEKEND, and that can halve Monday's size
+
+**Found 2026-09-19 19:12 ET. This one is timed badly and should be fixed before
+Monday's open.**
+
+`globe_newswire` and `marketwatch` both show **dead** on the health panel. They
+are not dead:
+
+| feed | HTTP | items returned | newest item | our threshold |
+|---|---|---|---|---|
+| `globe_newswire` | **200** | 20 | Sat 07:13 ET | 1 h |
+| `marketwatch` | **200** | 10 | Sat 14:57 ET | 24 min |
+
+The staleness figures are **correct** — the content really is 12 h and 4.25 h
+old. But it is **Saturday evening**: press releases do not go out at weekends,
+and a top-stories feed slows down. Their `expected_gap_s` values (3,600 s and
+1,440 s) are **weekday cadences**, and the health check has no idea the market
+is shut.
+
+**Why it costs money rather than just looking untidy.** Tracing it through:
+
+    L3_REDUCED = "a non-critical source down: trade, SMALLER, lower ceiling"
+    app.py:3686  "DEGRADED is what pins the ladder to L3 and half size."
+    app.py:1458  "The capability level caps news confidence: at L3 the
+                  ceiling is 0.75"
+
+So a feed that is merely *quiet over a weekend* can pin the ladder to **L3 and
+halve every position** at Monday's open, for no real reason. The 0.75 news
+ceiling does not bind today (the best story ever recorded is 0.334) — **the
+half size does.**
+
+**This is the repo's own documented failure mode**, from CLAUDE.md:
+
+> *"Cadence thresholds come from the 90th percentile, not the median. Using the
+> median marked a healthy feed dead during a normal quiet spell."*
+
+A weekend is a normal quiet spell.
+
+**The fix, and why not tonight.** `sparse=True` already exists for legitimately
+quiet feeds and is exactly right for `sec_edgar` — but it is the wrong tool
+here, because these feeds are *not* sparse on a weekday: `marketwatch` publishes
+every 24 minutes. The correct fix is to make the staleness check
+**session-aware**, so non-trading hours are not counted against a feed's
+cadence — the exchange calendar is already in the repo (`sessions.session_for`).
+
+Deliberately **not** done tonight: it touches `ops/health.py`, which `app.py`
+imports, and four branches are mid-merge. Adding a fifth concurrent edit to a
+shared file is how a clean merge becomes a bad night. **Scheduled before Monday
+09:30 ET**, which is the only moment it can actually bite.
+
+
+
 ## ⛔ Before buying real-time: it will **not** make this bot trade
 
 **Asked directly, measured live from `/api/blockers`, and the arithmetic
