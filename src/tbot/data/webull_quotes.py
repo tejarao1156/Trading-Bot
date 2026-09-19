@@ -1,10 +1,27 @@
 """Webull option quotes -- read-only, and structurally incapable of trading.
 
-**Why this file exists.** No free chain this bot reads publishes quote sizes, so
-every one of its thirteen round trips is a one-lot and position sizing has never
-been exercised. None of them publishes a real quote timestamp either, so R9's
-freshness gate has fired zero times in 1,512 cycles because it has nothing true
-to read. Webull answers both, on the free tier, before any subscription.
+**Why this file exists.** No free chain this bot reads publishes quote sizes or
+a real quote timestamp. Webull publishes both, on the free tier, before any
+subscription.
+
+**Two corrections to the case originally made for this file**, kept because the
+first version of this docstring made both mistakes:
+
+*It is NOT why every round trip is a one-lot.* `quantity = 1` is hardcoded in
+the live decision path (`compute/decision.py:722`) and deliberately so -- "Size
+comes from the threshold being cleared, not from how far above it the score
+sits". Quote sizes replace the simulator's `assumed_size_when_unknown` in FILL
+modelling, so they make a modelled fill honest; they will not produce a two-lot
+until that line changes.
+
+*It does NOT make the chain fresher.* The free tier reports
+`delay_minutes: 15` -- 900 seconds, the same delay `nasdaq_chain` already
+assumes. What it adds is that the number is MEASURED rather than asserted:
+across 5,930 chain snapshots on the live store, `age_is_measured` is 0 on every
+single one, and Nasdaq's `data_age_s` is the literal constant 900.0 on all 5,190
+of its rows. R9's freshness gate has fired zero times in 1,512 cycles because it
+has never had a true number to read. That is the gain -- a real stamp, not a
+newer price.
 
 Measured against ``api.sandbox.webull.com`` on 2026-09-18 with the operator's
 existing credentials -- one contract, HTTP 200::

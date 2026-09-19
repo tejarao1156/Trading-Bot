@@ -206,15 +206,37 @@ One request per cycle. Not 111. And it lands exactly where it pays: the
 contracts under consideration are the ones whose spread, size and freshness
 decide whether a trade clears.
 
-**Why the sizes matter more than the delay.** Every one of the book's thirteen
-round trips is a one-lot, because no free chain publishes sizes and the
-simulator caps fills at displayed size. Position sizing has never once been
-exercised. `bid_size`/`ask_size` end that — on the **free** tier, before any
-subscription.
+**CORRECTION — two claims in this PRD's first version were wrong**, found by an
+adversarial survey of the integration and verified against source and the live
+store. Both overstated the benefit, so they are corrected rather than quietly
+dropped.
 
-**Why `quote_time` matters.** R9's freshness gate has fired **0 times in 1,512
-cycles**, because staleness is assumed rather than measured. A real vendor
-timestamp is the first true thing it could read.
+*"Sizes end one-lot-only trading."* **False.** `quantity = 1` is hardcoded in
+the live decision path at `compute/decision.py:722`, deliberately: *"One
+contract. Size comes from the threshold being cleared, not from how far above it
+the score sits: a 92% score is not four times better than a 78% one, and
+treating it that way is how positions get large."* `sized_for_level` then floors
+at 1. Quote sizes replace the simulator's `assumed_size_when_unknown` in FILL
+modelling — they make a modelled fill honest, and will not produce a two-lot
+until that line changes. One-lot trading is a design decision, not a data gap.
+
+*"Webull is fresher."* **Not on the free tier.** It reports `delay_minutes: 15`
+— 900 seconds — which is exactly what `nasdaq_chain` already assumes. The gain
+is that it is MEASURED:
+
+    chain snapshots on the live store          5,930
+    carrying a measured age                        0
+    nasdaq_chain data_age_s                900.0 .. 900.0   (the constant)
+    cboe_delayed data_age_s                807 .. 75,564
+
+R9's freshness gate has fired **0 times in 1,512 cycles** because it has never
+had a true number to read. A real vendor stamp is the first one it could — and
+`age_is_measured` has been `0` on every snapshot this bot has ever taken.
+
+So the free tier's honest value is **a measured stamp and honest fill
+modelling**, not bigger positions and not fresher prices. Zero delay is the only
+thing the subscription adds, and §1.6 records that it may not reach this
+account at all.
 
 ---
 
