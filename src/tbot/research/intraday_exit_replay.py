@@ -524,9 +524,9 @@ _NO_OPEN_INTEREST = (
     "floor is removed, so a reader knows the check did not run rather than "
     "believing it passed.")
 _NO_DELTA_BAND = (
-    "R4's delta band (0.08-0.65) is NOT applied: cbbo-1m publishes no greeks "
-    "and computing one would be a modelled number inside a recorded snapshot. "
-    "This is the one live rule that is skipped outright.")
+    "R4's delta band ({delta_lo}-{delta_hi}) is NOT applied: cbbo-1m publishes "
+    "no greeks and computing one would be a modelled number inside a recorded "
+    "snapshot. This is the one live rule that is skipped outright.")
 _NO_EVENT_KINK = (
     "R10 is run and can never refuse: it needs a front-month against baseline "
     "implied-volatility term structure, which this recording does not carry, so "
@@ -536,8 +536,8 @@ _NO_EVENT_KINK = (
 _VACUOUS_FRESHNESS = (
     "R9 is run and can never refuse: these quotes are the recording's own "
     "minute, so quote_age_s and underlying_age_s are both 0 and the staleness "
-    "bounds (1200s chain, 120s relative lag) cannot bind. See the stale-book "
-    "divergence below for what that is worth.")
+    "bounds ({chain_s}s chain, {lag_s}s relative lag) cannot bind. See the "
+    "stale-book divergence below for what that is worth.")
 
 _GATE_NOTES: tuple[_GateNote, ...] = (
     # R3's premium and spread terms are applied to the whole universe before
@@ -575,7 +575,18 @@ nineteenth rule added to :data:`tbot.risk.rules.RULES` fails
 instead of being silently applied -- or silently skipped -- by this replay.
 """
 
-_SHIPPED_MIN_OI = 200
+_SHIPPED = {"min_oi": 200, "delta_lo": 0.08, "delta_hi": 0.65,
+            "chain_s": 1200, "lag_s": 120}
+"""The shipped thresholds, for the module-level texts only.
+
+Every one of these is read from the run's own configuration by
+:func:`_divergences`; this mapping exists only so the dictionaries below and
+:data:`DIVERGENCES` can be read without a run in hand. It is checked against
+the live configuration by
+``test_the_divergence_notes_quote_thresholds_they_read_rather_than_retype``.
+"""
+
+_SHIPPED_MIN_OI = _SHIPPED["min_oi"]
 """The ``min_open_interest`` this project ships, for the module-level texts only.
 
 A run's own figure comes from its own configuration through
@@ -588,12 +599,12 @@ human exactly like that.
 """
 
 RULES_PARTIALLY_APPLIED: dict[str, str] = {
-    g.code: g.note.format(min_oi=_SHIPPED_MIN_OI)
+    g.code: g.note.format(**_SHIPPED)
     for g in _GATE_NOTES if g.kind == "partial"}
 """Live rules that bind here only in part, by reason code, and what is missing."""
 
 RULES_NOT_APPLIED: dict[str, str] = {
-    g.code: g.note.format(min_oi=_SHIPPED_MIN_OI)
+    g.code: g.note.format(**_SHIPPED)
     for g in _GATE_NOTES if g.kind == "skipped"}
 """Live rules this recording cannot evaluate at all, by reason code, and why."""
 
@@ -656,22 +667,44 @@ def _divergences(cfg: ReplayConfig) -> tuple[str, ...]:
     Built from the gate ledger above rather than hand-written beside it, so the
     list cannot say seven while the code applies four. Carried on every
     :class:`SessionReplay` and printed with every result.
+
+    Every threshold a note quotes is READ from the run's configuration, never
+    typed into the sentence. R4's own docstring records what happens otherwise:
+    it described the band as "0.40 and 0.65" for months after the configuration
+    had been widened to 0.08, so a reader checking the rule was told the wrong
+    thing by the rule itself. A divergence note is read by exactly the person
+    who cannot check it against the code.
     """
-    gates = tuple(g.note.format(min_oi=cfg.min_open_interest) for g in _GATE_NOTES)
+    live = cfg.rule_config()
+    gates = tuple(g.note.format(
+        min_oi=cfg.min_open_interest,
+        delta_lo=live.get("single_leg_delta_min", "?"),
+        delta_hi=live.get("single_leg_delta_max", "?"),
+        chain_s=live.get("max_chain_staleness_s", "?"),
+        lag_s=live.get("max_underlying_staleness_s", "?"),
+    ) for g in _GATE_NOTES)
     return (_NO_THESIS, *gates, _NO_THETA, _NO_STALE_BOOK, _FILL_FLOOR,
             _SIMULATED_BOOK, _DATA_END_NOT_A_DECISION)
 
 
 DIVERGENCES: tuple[str, ...] = _divergences(
     ReplayConfig(max_cost_per_contract=0.0, min_premium=0.0,
-                 max_spread_fraction=0.0, min_open_interest=_SHIPPED_MIN_OI,
-                 max_concurrent_positions=0, max_dte=0, live={"capital": 0.0}))
-"""The divergence list at the shipped ``min_open_interest`` of 200.
+                 max_spread_fraction=0.0, min_open_interest=_SHIPPED["min_oi"],
+                 max_concurrent_positions=0, max_dte=0,
+                 live={"capital": 0.0,
+                       "single_leg_delta_min": _SHIPPED["delta_lo"],
+                       "single_leg_delta_max": _SHIPPED["delta_hi"],
+                       "max_chain_staleness_s": _SHIPPED["chain_s"],
+                       "max_underlying_staleness_s": _SHIPPED["lag_s"]}))
+"""The divergence list at the shipped thresholds.
 
 The live text is :func:`_divergences`, which reads the run's own configuration.
 This module-level tuple exists because the divergences are part of what the
 module *states*, and a reader (and a test) needs somewhere to read them that
-does not require constructing a run first.
+does not require constructing a run first. It goes through the same function on
+the same path -- :data:`_SHIPPED` is fed in as a configuration rather than
+formatted in separately, so this tuple cannot be rendered by a second code
+path that drifts from the one a run uses.
 """
 
 

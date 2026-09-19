@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import datetime as dt
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -16,6 +17,7 @@ import pytest
 import tbot.research.intraday_exit_replay as replay_mod
 import tbot.risk.exits as live_exits
 from tbot.broker.fees import schedule_for
+from tbot.config import load_config
 from tbot.research.intraday_exit_replay import (
     DATA_END,
     DIVERGENCES,
@@ -348,6 +350,45 @@ def test_the_divergence_list_cannot_drift_out_of_sync_with_the_gates_that_run():
     # And nothing claims to be applied and disclosed as absent at the same time.
     for code in RULES_PARTIALLY_APPLIED.keys() | RULES_NOT_APPLIED.keys():
         assert code not in {n.upper()[:3] for n in RULES_APPLIED}
+
+
+def test_the_divergence_notes_quote_thresholds_they_read_rather_than_retype():
+    """R4's own docstring is the precedent, and it is the worst kind of drift.
+
+    It described the band as "0.40 and 0.65" for months after the configuration
+    had been widened to 0.08, so a reader checking the rule was told the wrong
+    thing by the rule itself. A divergence note is read by exactly the person
+    who cannot check it against the code, so every threshold one quotes is
+    formatted in from the run's configuration -- and the module-level texts,
+    which have no run, are rendered through the SAME function with _SHIPPED fed
+    in as a configuration rather than formatted separately.
+
+    This test is what keeps _SHIPPED honest against the file the bot runs on.
+    """
+    live = load_config()
+    from_config = {
+        "min_oi": live["min_open_interest"],
+        "delta_lo": live["single_leg_delta_min"],
+        "delta_hi": live["single_leg_delta_max"],
+        "chain_s": live["max_chain_staleness_s"],
+        "lag_s": live["max_underlying_staleness_s"],
+    }
+    assert from_config == replay_mod._SHIPPED, (
+        "the shipped thresholds in the divergence texts no longer match config")
+
+    # Nothing is left unrendered, and nothing rendered as a missing key.
+    for note in (*DIVERGENCES, *RULES_PARTIALLY_APPLIED.values(),
+                 *RULES_NOT_APPLIED.values()):
+        assert "{" not in note and "}" not in note, note
+        assert "(?-?)" not in note and "?s" not in note, note
+
+    # And a run's own figures reach its own notes: a replay configured with a
+    # different floor says that floor, not the shipped one.
+    other = replace(CFG, min_open_interest=7)
+    assert "floor of 7 is NOT applied" in " ".join(
+        replay_mod._divergences(other))
+    assert f"floor of {live['min_open_interest']} is NOT applied" in " ".join(
+        DIVERGENCES)
 
 
 def test_the_live_risk_rules_refuse_candidates_rather_than_being_skipped(tmp_path):
