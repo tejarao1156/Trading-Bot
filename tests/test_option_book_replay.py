@@ -8,8 +8,10 @@ decoration and worse than none.
 from __future__ import annotations
 
 import ast
+import collections
 import datetime as dt
 import re
+import socket
 import sqlite3
 from pathlib import Path
 
@@ -695,9 +697,18 @@ def test_the_ledger_is_opened_read_only(monkeypatch, tmp_path):
     assert seen and all("mode=ro" in uri for uri in seen), seen
 
 
-def test_the_replay_can_reach_no_vendor_and_no_network():
-    """Every byte it reads is already on this disk, written by the bot. There is
-    nothing here to arm, so ``TBOT_ALLOW_DATABENTO`` is never consulted."""
+def test_the_replay_names_no_vendor_and_no_http_client_in_its_own_source():
+    """What an AST check of ONE file's DIRECT imports can actually prove.
+
+    This used to be called ``test_the_replay_can_reach_no_vendor_and_no_network``
+    and it does not show that. ``httpx`` **is** in this module's transitive
+    import graph, so a name that promised "no network" was promising more than
+    the assertion underneath it. That reachability is asserted here rather than
+    written down -- the chain is walked, so a future refactor that removes it
+    fails this test instead of leaving a stale sentence -- and the claim the
+    old name made is checked by the test below, which blocks sockets and runs
+    the whole study.
+    """
     source = Path(obr.__file__).read_text()
     tree = ast.parse(source)
     imported: set[str] = set()
@@ -711,6 +722,96 @@ def test_the_replay_can_reach_no_vendor_and_no_network():
     assert not any("databento" in name for name in imported)
     assert "TBOT_ALLOW_DATABENTO" not in source
     assert "billable()" not in source
+
+    # And what this cannot prove, said out loud: httpx is reachable from here
+    # in a handful of hops. Walked, not asserted from memory -- the chain is
+    # not the one a reading of the imports suggests.
+    chain = _shortest_import_chain("tbot.research.option_book_replay", "httpx")
+    assert chain is not None, (
+        "httpx is no longer transitively reachable; delete this assertion and "
+        "the paragraph above it rather than leaving a stale caveat")
+    assert chain[0] == "tbot.research.option_book_replay"
+    assert chain[-1] == "httpx"
+    assert len(chain) > 2, "a DIRECT import would have been caught above"
+
+
+def _shortest_import_chain(start: str, target: str) -> list[str] | None:
+    """The shortest static import path from ``start`` to ``target``, or None.
+
+    Static, from the source tree: it answers "can this module pull that one in
+    at import time", which is the question a direct-import check leaves open.
+    """
+    root = Path(obr.__file__).resolve().parents[2]   # the src/ tree
+
+    def imports_of(module: str) -> list[str]:
+        base = root / module.replace(".", "/")
+        path = base.with_suffix(".py")
+        if not path.exists():
+            path = base / "__init__.py"
+        if not path.exists():
+            return []
+        found: list[str] = []
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.Import):
+                found += [a.name for a in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                found.append(node.module)
+        return found
+
+    came_from: dict[str, str | None] = {start: None}
+    queue = collections.deque([start])
+    while queue:
+        module = queue.popleft()
+        for name in imports_of(module):
+            if name in came_from:
+                continue
+            came_from[name] = module
+            if name == target:
+                chain, step = [], target
+                while step is not None:
+                    chain.append(step)
+                    step = came_from[step]
+                return list(reversed(chain))
+            if name.startswith("tbot."):
+                queue.append(name)
+    return None
+
+
+def test_the_replay_opens_no_socket_even_though_httpx_is_in_its_import_graph(
+        monkeypatch, tmp_path):
+    """The claim the old name made, checked the only way it can be.
+
+    An import-graph test cannot show this: ``httpx`` is genuinely reachable
+    from this module (see the test above for the chain). What matters is that
+    no byte leaves the machine, so every socket constructor is replaced with
+    one that raises and the whole study is run -- the parquet read, the
+    round-trip pairing, the ladder, the summariser and the full report.
+    """
+    class NoNetwork(socket.socket):
+        def __init__(self, *a, **kw):                      # pragma: no cover
+            raise AssertionError(
+                "the recorded-book replay opened a socket; every byte it "
+                "reads is supposed to already be on this disk")
+
+    def refuse(*a, **kw):                                  # pragma: no cover
+        raise AssertionError("the recorded-book replay tried to connect out")
+
+    monkeypatch.setattr(socket, "socket", NoNetwork)
+    monkeypatch.setattr(socket, "create_connection", refuse)
+    monkeypatch.setattr(socket, "getaddrinfo", refuse)
+
+    ledger = tmp_path / "ledger.sqlite3"
+    sqlite3.connect(ledger).close()
+    _write(tmp_path, _walk([(0, 0.98, 1.00), (1, 0.99, 1.01),
+                            (2, 0.45, 0.49), (3, 0.50, 0.54)]))
+    monkeypatch.setattr(obr, "load_round_trips",
+                        lambda conn: ([_trip(entry=1.00, exit_price=0.50,
+                                             opened_min=0, closed_min=1)], []))
+    trips, orphans = obr.load_ledger_round_trips(ledger)
+    study = build_study(trips, parquet_dir=tmp_path, orphan_fills=len(orphans),
+                        config=CFG)
+    assert len(study.ladder_closed) == 1
+    assert study.describe()          # every block, rendered, with no socket
 
 
 # ------------------------------------------------------------- housekeeping
@@ -739,6 +840,134 @@ def test_a_gap_longer_than_three_cycles_is_flagged_degraded(tmp_path):
     calm = replay_round_trip(_trip(entry=1.00, opened_min=0, closed_min=5),
                              _snapshots(tmp_path, tight), degraded_gap_s=180.0)
     assert calm.degraded is False
+
+
+def test_the_freshness_advantage_is_measured_and_never_only_disclosed(tmp_path):
+    """The biggest asymmetry in the design was disclosed in words and never sized.
+
+    Live read each quote ~900 s after it was true and corrected it with
+    freshmark before the exit rules ran; this replay decides at the instant the
+    quote was true. Two divergence notes and the module docstring said so, and
+    a reader still had no way to weigh it against a +$4.64-a-trip paired
+    difference -- which, measured, is half the median per-decision advantage.
+
+    The measurement reads both stamps off the rows: what live held at quote
+    time ``t`` is the latest row whose CAPTURE stamp is at or before ``t``.
+    """
+    # 25 minutes at a 60 s cadence, with the bid stepping up at minute 20. Rows
+    # are captured DELAY=900 s (15 minutes) after they were true, so at quote
+    # minute m live still held the row that was true at minute m - 15.
+    walk = [(m, 1.20 if m >= 20 else 1.00, (1.22 if m >= 20 else 1.02))
+            for m in range(25)]
+    trip = replay_round_trip(_trip(entry=1.00, opened_min=0, closed_min=24),
+                             _snapshots(tmp_path, _walk(walk)))
+    moves = trip.staleness_bid_moves
+    assert moves, "an advantage that is not measured is not declared"
+    # Only minutes 15..24 have a predecessor live could have been holding.
+    assert len(moves) == 10
+    assert sorted({round(m, 6) for m in moves}) == [0.0, 0.2], (
+        "minutes 15-19 see the same bid live saw; 20-24 see the step live "
+        "had not been shown yet")
+
+    _write(tmp_path, _walk(walk))
+    study = build_study([_trip(entry=1.00, opened_min=0, closed_min=24)],
+                        parquet_dir=tmp_path, config=CFG)
+    text = study.freshness_handicap()
+    assert "NOT reproduced" in text
+    assert "n=10 decisions" in text
+    assert "$20.00" in text                    # 0.20 x 100, a contract
+    assert "UPPER BOUND" in text
+    assert text in study.describe(), "measured and then never printed is worse"
+
+    # And a run that can pair nothing says UNMEASURED, never zero.
+    short = replay_round_trip(
+        _trip(entry=1.00, opened_min=0, closed_min=3),
+        _snapshots(tmp_path, _walk([(m, 1.00, 1.02) for m in range(4)])))
+    assert short.staleness_bid_moves == ()
+    lonely = obr.RecordedExitStudy(
+        trips=(short,), book_dates=(SESSION,),
+        ladder_report=intraday.summarise([], config=CFG),
+        ladder_stats=None, ladder_stats_reason="none", actual_by_venue=())
+    assert "UNMEASURED" in lonely.freshness_handicap()
+    assert "not zero" in lonely.freshness_handicap()
+
+
+def test_an_uncapped_fill_at_the_printed_bid_is_stated_not_left_silent(tmp_path):
+    """Absent data gets a conservative assumption THAT IS STATED. This one is not
+    conservative, so saying it out loud is the whole of the obligation.
+
+    1,083 of 1,233 snapshots on a traded contract-day carry no displayed size,
+    so capping is impossible -- but the assumption actually applied is the
+    optimistic one, the whole lot at the printed bid, and it was in no
+    divergence note. Only the raw ``sizes_known`` count was printed per trip,
+    which reports the input and not the assumption taken from it.
+    """
+    rows = _walk([(0, 0.98, 1.00), (1, 0.99, 1.01), (2, 0.45, 0.49),
+                  (3, 0.50, 0.54)])
+    _write(tmp_path, rows)
+    study = build_study([_trip(entry=1.00, exit_price=0.50, opened_min=0,
+                               closed_min=1)],
+                        parquet_dir=tmp_path, config=CFG)
+    text = study.fill_assumption()
+    assert "OPTIMISTIC" in text
+    assert "whole lot at the printed bid" in text
+    assert "known on 0 of 1 fill(s)" in text
+    assert "NOT read as zero" in text
+    assert text in study.describe()
+    trip, = study.ladder_closed
+    assert trip.fill_bid_size is None
+    assert trip.fill_size_covers_quantity is None, "unknown is not yes"
+    assert any("OPTIMISTIC" in d for d in obr.DIVERGENCES)
+
+    # Where the size IS printed and is short of the lot, the run says so by
+    # name rather than filling the lot in silence.
+    sized = _write(tmp_path / "sized", _walk(
+        [(0, 0.98, 1.00), (1, 0.99, 1.01), (2, 0.45, 0.49)]
+        ) + _walk([(3, 0.50, 0.54)], bid_size=1.0, ask_size=1.0))
+    short = build_study([_trip(entry=1.00, exit_price=0.50, opened_min=0,
+                               closed_min=1, quantity=4)],
+                        parquet_dir=sized, config=CFG)
+    fill, = short.ladder_closed
+    assert fill.fill_bid_size == pytest.approx(1.0)
+    assert fill.fill_size_covers_quantity is False
+    assert "took more than the displayed size" in short.fill_assumption()
+    assert "wanted 4 against 1" in short.fill_assumption()
+
+
+def test_a_win_rate_is_never_published_off_a_blended_price_tier():
+    """summarise gated identity and the sample floor, and not the price tier.
+
+    Every one of this study's real windows is 'mixed_sources' -- a window whose
+    observations came from two providers -- so at n>=30 a wholly mixed sample
+    would have come back published=True. The tier travelled onto the report, so
+    nothing was hidden; but nothing hidden is not the same as nothing published,
+    and the hole became reachable the day 'bot_ledger' joined
+    PUBLISHABLE_IDENTITY.
+    """
+    def trades(tier: str) -> list[intraday.ReplayTrade]:
+        return [intraday.ReplayTrade(
+            occ_symbol=OCC, instrument_id=None, contracts=1,
+            opened_at=OPEN, closed_at=OPEN + dt.timedelta(minutes=5),
+            entry_ask=1.00, entry_mid=1.00,
+            exit_bid=1.20 if i % 2 else 0.80,
+            exit_mid=1.20 if i % 2 else 0.80,
+            exit_reason="target" if i % 2 else "stop", exit_detail="",
+            fees=0.115, identity_provenance=obr.IDENTITY,
+            price_provenance=tier) for i in range(MIN_SAMPLE + 4)]
+
+    blended = intraday.summarise(trades(MIXED_SOURCES), config=CFG)
+    assert blended.n_trades >= MIN_SAMPLE
+    assert blended.published is False
+    assert "price tier is 'mixed_sources'" in blended.reason
+    assert blended.price_provenance == MIXED_SOURCES
+
+    # The same sample on one source publishes, so the gate is the tier and not
+    # an accident of the fixture.
+    single = intraday.summarise(trades(RECORDED_DELAYED), config=CFG)
+    assert single.published is True
+    assert MIXED_SOURCES not in intraday.PUBLISHABLE_PRICE
+    assert "modelled" not in intraday.PUBLISHABLE_PRICE
+    assert RECORDED_DELAYED in intraday.PUBLISHABLE_PRICE
 
 
 def test_a_degraded_window_is_never_argued_away_with_a_count_nobody_computed(

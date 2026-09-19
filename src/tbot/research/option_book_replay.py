@@ -191,6 +191,7 @@ no billable endpoint.
 
 from __future__ import annotations
 
+import bisect
 import datetime as dt
 import logging
 import sqlite3
@@ -761,6 +762,27 @@ class TripReplay:
     max_gap_s: float | None = None
     median_gap_s: float | None = None
     degraded: bool = False
+    staleness_bid_moves: tuple[float, ...] = ()
+    """How much fresher this replay's tape is than the one live read, in dollars.
+
+    One entry per observation the ladder was handed: ``|bid(now) - bid(what
+    live had in hand at this instant)|``, where "what live had in hand" is the
+    latest row whose **capture** stamp is at or before this observation's quote
+    time. Both stamps come off the row, so nothing here assumes a flat 900 s.
+
+    This is the size of the single largest structural asymmetry in the design,
+    and it used to be disclosed in words and never measured. It is an upper
+    bound on the per-decision advantage rather than the realised one: the
+    ladder profits from the difference only when an exit rule reads it.
+    """
+
+    fill_bid_size: float | None = None
+    """Displayed bid size at the observation the ladder filled on, or ``None``.
+
+    ``None`` on the 1,083-of-1,233 snapshots that carry no size at all. Kept so
+    the optimistic assumption this replay makes -- the whole lot fills at the
+    printed bid -- is reported per trip rather than left silent.
+    """
 
     # ---- diagnostics the ladder was never shown ----
     book_ask_at_entry: float | None = None
@@ -771,6 +793,17 @@ class TripReplay:
     @property
     def ladder_closed(self) -> bool:
         return self.ladder_exit_bid is not None and not self.ladder_is_data_end
+
+    @property
+    def fill_size_covers_quantity(self) -> bool | None:
+        """Did the displayed bid cover the lot? ``None`` where nobody said.
+
+        Unknown is not yes. A ``None`` here is the 1,083-of-1,233 case and it
+        is what makes the fill assumption optimistic rather than checked.
+        """
+        if self.fill_bid_size is None:
+            return None
+        return self.fill_bid_size >= float(self.quantity)
 
     @property
     def entry_vs_book_ask(self) -> float | None:
@@ -853,6 +886,20 @@ class TripReplay:
         return f"{head}\n{bot}\n{ladder}\n{check}\n{prov}"
 
 
+def _pct(values: Sequence[float], p: float) -> float | None:
+    """The ``p``-quantile by nearest rank. ``None`` on an empty sample.
+
+    Nearest rank rather than an interpolation: an interpolated quantile of
+    twenty observations is a number no observation took, and every figure this
+    module publishes is one the tape actually printed.
+    """
+    if not values:
+        return None
+    ordered = sorted(values)
+    index = min(int(p * (len(ordered) - 1) + 0.5), len(ordered) - 1)
+    return ordered[index]
+
+
 def _money(value: float | None) -> str:
     return "unknown" if value is None else f"{value:+.2f}"
 
@@ -885,6 +932,15 @@ def replay_round_trip(trip: RoundTrip,
     trail = SpotTrail()
     seed_from = trip.opened_at - dt.timedelta(minutes=SpotTrail.WINDOW_MIN * 2)
 
+    # What live had in hand, indexed by CAPTURE stamp: live standing at wall
+    # clock T could read only quotes already captured, so the freshest thing it
+    # held was the latest row with taken_at <= T. Built once, from the rows'
+    # own stamps, so nothing here assumes a flat 900 s.
+    live_view = sorted((o.quote.taken_at, o.quote.bid)
+                       for o in placed.observations)
+    live_times = [t for t, _bid in live_view]
+    staleness: list[float] = []
+
     read = 0
     sources: list[str] = []
     greeks: list[str] = []
@@ -894,6 +950,7 @@ def replay_round_trip(trip: RoundTrip,
     exit_at: dt.datetime | None = None
     exit_bid: float | None = None
     exit_mid: float | None = None
+    fill_bid_size: float | None = None
     reason: str | None = None
     detail: str | None = None
     decided_at: dt.datetime | None = None
@@ -945,11 +1002,17 @@ def replay_round_trip(trip: RoundTrip,
             delays.append(float(quote.assumed_delay_s))
         if quote.mid is not None and quote.bid is not None:
             last_two_sided = (at, quote.bid, quote.mid)
+        if quote.bid is not None:
+            # The handicap live carried and this replay does not, in dollars.
+            i = bisect.bisect_right(live_times, at) - 1
+            if i >= 0 and live_view[i][1] is not None:
+                staleness.append(abs(quote.bid - live_view[i][1]))
 
         step = ladder.observe(at, quote, trend=trail.trend(at),
                               theta=quote.theta)
         if step.filled:
             exit_at, exit_bid, exit_mid = at, quote.bid, quote.mid
+            fill_bid_size = quote.bid_size
             reason, detail = step.reason, step.detail
             decided_at, pending_since = pending_since, None
         elif step.decided:
@@ -1017,6 +1080,8 @@ def replay_round_trip(trip: RoundTrip,
         max_gap_s=max_gap,
         median_gap_s=(gaps[len(gaps) // 2] if gaps else None),
         degraded=bool(max_gap is not None and max_gap > degraded_gap_s),
+        staleness_bid_moves=tuple(staleness),
+        fill_bid_size=(fill_bid_size if not forced else None),
         book_ask_at_entry=entry_view.ask if entry_view else None,
         book_mid_at_entry=entry_view.mid if entry_view else None,
         book_bid_at_actual_exit=exit_view[1] if exit_view else None,
@@ -1053,11 +1118,35 @@ DIVERGENCES: tuple[str, ...] = (
     "(age_is_measured is false on every row), corroborated out of sample "
     "against the account's 22 real fills: median |error| $0.02 aligned, "
     "against $0.39 at capture time.",
-    "This does NOT reproduce the fifteen-minute decision handicap live carried. "
-    "Live saw each quote ~900s after it was true and corrected it with "
-    "tbot.compute.freshmark before the exit rules read it. Here the ladder "
-    "decides at the instant the quote was true, so it is measured against a "
-    "correctly-clocked tape and not against the degraded view live had.",
+    "This does NOT reproduce the fifteen-minute decision handicap live carried, "
+    "and it is the LARGEST structural asymmetry in the design. Live saw each "
+    "quote ~900s after it was true and corrected it with tbot.compute.freshmark "
+    "before the exit rules read it; here the ladder decides at the instant the "
+    "quote was true. Measured rather than merely disclosed -- "
+    "RecordedExitStudy.freshness_handicap() prints it every run as "
+    "|bid now - bid live had in hand at that instant|, both stamps read off the "
+    "rows. Measured 2026-09-19 over 587 decisions: median $10.00 a contract, "
+    "p90 $37.00, max $82.00. That is an upper bound on the per-decision "
+    "advantage and not the realised one, but the median alone is twice the "
+    "+$4.64-a-trip paired difference this study reports, so the asymmetry is "
+    "larger than the effect.",
+    "Displayed size NEVER constrains a fill here, and the assumption applied is "
+    "the OPTIMISTIC one: the whole lot fills at the printed bid. It is not "
+    "conservative and it is stated rather than left silent -- 1,083 of the "
+    "1,233 snapshots on a traded contract-day carry no size at all, so there is "
+    "nothing to cap against, and reading the absent size as zero would make "
+    "every fill impossible instead. RecordedExitStudy.fill_assumption() reports "
+    "how many fills had a known size and whether it covered the lot; measured "
+    "2026-09-19 it was known on 0 of 11. Exposure is one contract on every "
+    "replayed lot.",
+    "ReplayTrade.friction on this study's rows counts the EXIT half-spread "
+    "alone, so the reported friction is about half the real round-trip cost. "
+    "to_replay_trade() sets entry_ask and entry_mid both to the account's own "
+    "fill: the entry spread was really paid and is inside that price, the "
+    "ledger cannot decompose it back out, and inventing the decomposition from "
+    "another source's mid would be a blend of tiers. The P&L is unaffected -- "
+    "it is computed from the fill and the exit bid -- but any friction figure "
+    "read off this report is an exit-side one.",
     "The entry is the account's OWN fill on both arms: the contract, the "
     "instant and the price all come from the ledger. So this measures the exit "
     "ladder and nothing else -- it says nothing about whether the bot picks "
@@ -1096,7 +1185,23 @@ DIVERGENCES: tuple[str, ...] = (
     "ledger's fills and the recorded book.",
     "Every covered trip is from 2026-09-17 or 2026-09-18. Trips inside one "
     "session share its regime almost completely, so the effective sample is "
-    "nearer two than eleven.",
+    "nearer two sessions than eleven trips.",
+    "summarise()'s identity gate was WIDENED for this study: "
+    "PUBLISHABLE_IDENTITY went from {'vendor_map'} to {'bot_ledger', "
+    "'vendor_map'}, by the author who needed it to pass. The justification is "
+    "that 'bot_ledger' is the OCC symbol the account's own fill record and its "
+    "own recorded book agree on, which is a stronger identity than a vendor's "
+    "instrument map and not a weaker one. 'fixture' stays permanently out and "
+    "is guarded by test. Stated here because a loosened guard on the one "
+    "function whose job is refusing should never be something a reader has to "
+    "find in a diff.",
+    "summarise() gates on identity tier and on the sample floor but NOT on "
+    "price tier, and every one of this study's real windows is "
+    "'mixed_sources'. At n>=30 a wholly mixed_sources sample would come back "
+    "published=True. Nothing is hidden -- the tier travels onto the report and "
+    "onto every trip -- and this is pre-existing summarise behaviour, but it "
+    "is newly reachable now that 'bot_ledger' is publishable, so it is "
+    "declared rather than discovered later.",
 )
 """Every place this study knowingly differs from what the live path did.
 
@@ -1309,6 +1414,82 @@ class RecordedExitStudy:
         """True whenever the closed sample is below the floor. It always is."""
         return len(self.ladder_closed) < self.min_sample
 
+    def freshness_handicap(self) -> str:
+        """How much fresher this tape is than the one live read. In dollars.
+
+        **The largest structural asymmetry in this design, measured rather than
+        disclosed.** Live saw each quote about 900 s after it was true and
+        corrected it with :mod:`tbot.compute.freshmark` before the exit rules
+        ran; this replay places every decision at the instant its quote was
+        true. That was stated in two divergence notes and in the module
+        docstring and was never given a size, which left the reader unable to
+        weigh it against a +$4.64-a-trip paired difference.
+
+        It is an **upper bound** on the per-decision advantage, not the
+        realised one: the ladder banks the difference only where an exit rule
+        reads it. Stated as a bound deliberately -- the conservative direction
+        for a figure that makes this study's own result look smaller.
+        """
+        moves = [m for t in self.covered for m in t.staleness_bid_moves]
+        if not moves:
+            return ("freshness handicap: no observation could be paired with "
+                    "what live held at the same instant, so the advantage is "
+                    "UNMEASURED on this run -- not zero")
+        median, p90, worst = _pct(moves, 0.5), _pct(moves, 0.9), max(moves)
+        paired = self.paired
+        note = ""
+        if paired is not None and paired.mean != 0:
+            note = (f"\n  for scale, the paired difference this study reports "
+                    f"is ${paired.mean:+,.2f} a trip, against a median "
+                    f"per-decision information advantage of "
+                    f"${(median or 0.0) * 100.0:,.2f} a contract")
+        return (
+            f"freshness handicap NOT reproduced, and here is its size "
+            f"(n={len(moves)} decisions):\n"
+            f"  |bid now - bid live had in hand| median "
+            f"${(median or 0.0) * 100.0:,.2f} a contract, p90 "
+            f"${(p90 or 0.0) * 100.0:,.2f}, max ${worst * 100.0:,.2f}\n"
+            f"  this is an UPPER BOUND on the advantage per decision, not the "
+            f"realised one: the ladder banks it only where an exit rule reads "
+            f"it{note}")
+
+    def fill_assumption(self) -> str:
+        """What this replay assumes about size, stated because it is optimistic.
+
+        Absent data gets a conservative assumption *that is stated*. The
+        assumption here is not conservative -- the whole lot fills at the
+        printed bid, uncapped -- because 1,083 of 1,233 snapshots carry no size
+        at all and there is nothing to cap against. Saying so is the part that
+        was missing; reading the absent size as zero would make every fill
+        impossible, which is the mistake at the other end.
+        """
+        closed = self.ladder_closed
+        known = [t for t in closed if t.fill_bid_size is not None]
+        short = [t for t in known if t.fill_size_covers_quantity is False]
+        lots = sorted({t.quantity for t in closed})
+        lines = [
+            "FILL ASSUMPTION, stated because it is the OPTIMISTIC one:",
+            "  every ladder exit fills its whole lot at the printed bid. "
+            "Displayed size never constrains a fill here, because the "
+            "recorder's dominant source publishes none",
+            f"  the displayed bid size was known on {len(known)} of "
+            f"{len(closed)} fill(s); on the rest it is None and is NOT read "
+            f"as zero",
+        ]
+        if short:
+            lines.append(
+                f"  {len(short)} fill(s) took more than the displayed size: "
+                + ", ".join(f"{t.occ_symbol} wanted {t.quantity} against "
+                            f"{t.fill_bid_size:g}" for t in short))
+        elif known:
+            lines.append("  where it was known it covered the lot on every "
+                         "one of them")
+        lines.append(
+            f"  exposure: every replayed lot is "
+            f"{'/'.join(str(q) for q in lots) or 'no'} contract(s), so a size "
+            f"cap could only bind on a displayed bid smaller than that")
+        return "\n".join(lines)
+
     def degradation(self) -> str:
         """What the recording gaps are worth, and the total without them.
 
@@ -1493,8 +1674,9 @@ class RecordedExitStudy:
         ])
 
     def describe(self) -> str:
-        blocks = [self.header(), "", self.clock_check(), "", self.money(), "",
-                  self.verdict(), "", "PER TRIP", ""]
+        blocks = [self.header(), "", self.clock_check(), "",
+                  self.freshness_handicap(), "", self.fill_assumption(), "",
+                  self.money(), "", self.verdict(), "", "PER TRIP", ""]
         blocks.extend(t.describe() for t in self.trips)
         blocks.extend(["", "DIVERGENCES FROM THE LIVE PATH"])
         blocks.extend(f"* {d}" for d in self.divergences)

@@ -184,6 +184,7 @@ __all__ = [
     "DIVERGENCES",
     "IDENTITY_TIERS",
     "PUBLISHABLE_IDENTITY",
+    "PUBLISHABLE_PRICE",
     "RULES_APPLIED",
     "RULES_NOT_APPLIED",
     "RULES_PARTIALLY_APPLIED",
@@ -1480,6 +1481,41 @@ PUBLISHABLE_IDENTITY: frozenset[str] = frozenset({"bot_ledger", "vendor_map"})
 fixture identity and its last line is "NO FINDING: contract identity is
 'fixture', not 'vendor_map'"; that refusal is the feature, and widening this set
 to make a run print numbers would be deleting it.
+
+**This set was widened, and by the author who needed it to pass.** It held
+``{'vendor_map'}`` until :mod:`tbot.research.option_book_replay` arrived, and
+that is exactly the shape of change a reader should be suspicious of, so the
+argument is written down rather than left in a diff: ``bot_ledger`` is the OCC
+symbol the account's *own fill record* and its *own recorded book* agree on,
+which is a stronger claim about what was traded than a vendor's definitions
+file, not a weaker one. It is a widening towards the account's ground truth and
+away from nothing. ``fixture`` did not move, and
+``test_a_contract_identity_from_the_account_is_not_a_fixture_identity`` fails
+the build if it ever does.
+"""
+
+PUBLISHABLE_PRICE: frozenset[str] = frozenset({"recorded", "recorded_delayed"})
+"""Price tiers a win rate may be published off. The gate that was missing.
+
+:func:`summarise` gated on identity tier and on the sample floor and **not** on
+price tier, so a sample every one of whose windows was ``mixed_sources`` would
+have come back ``published=True`` the moment it reached thirty trips. Nothing
+was hidden -- the tier travels onto the report -- but "nothing is hidden" is
+not the same as "nothing is published", and the hole became reachable the day
+``bot_ledger`` joined :data:`PUBLISHABLE_IDENTITY`.
+
+Out, deliberately:
+
+* ``modelled`` -- a price nobody quoted. A win rate off modelled prices is a
+  win rate off this project's own arithmetic.
+* any tier not in :data:`_PRICE_TIERS`, which includes ``mixed_sources``: a
+  window whose observations came from two providers. Each *snapshot* is one
+  source and that is checked, but a statistic spanning two providers' books is
+  the tier blend this repository has a rule against, and a tier nobody ranked
+  is a tier nobody has justified a rank for.
+
+``recorded_delayed`` is in: a real printed quote at a stamp behind the market is
+still a price a venue published.
 """
 
 _PRICE_TIERS: tuple[str, ...] = ("modelled", "recorded_delayed", "recorded")
@@ -1649,6 +1685,12 @@ def summarise(trades: list[ReplayTrade], *,
             f"{sorted(PUBLISHABLE_IDENTITY)}. No statistic is published off an "
             f"identity nobody bought. See "
             f"tbot.research.opra_symbols.OPERATOR_REQUEST."))
+    if price not in PUBLISHABLE_PRICE:
+        return replace(base, reason=(
+            f"price tier is '{price}', not one of {sorted(PUBLISHABLE_PRICE)}. "
+            f"A tier nobody ranked is a tier nobody justified a rank for, and "
+            f"a statistic spanning two providers' books is a blend. See "
+            f"tbot.research.intraday_exit_replay.PUBLISHABLE_PRICE."))
     if n < min_sample:
         return replace(base, reason=(
             f"{n} round trips is below the sample floor of {min_sample}"))
