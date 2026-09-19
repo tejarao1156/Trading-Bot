@@ -23,6 +23,7 @@ __all__ = [
     "SCHEMA_VERSION",
     "chain_snapshot_key",
     "connect",
+    "cycle_bucket",
     "cycle_seconds",
     "declare_cycle_seconds",
     "has_column",
@@ -264,11 +265,20 @@ def chain_snapshot_key(source: str, snapshot_ts: dt.datetime, *,
     ts = snapshot_ts.astimezone(dt.UTC)
     if source_stamped:
         return f"{source}@{ts.isoformat()}"
-    return f"{source}~{_cycle_bucket(ts, cycle_s).isoformat()}"
+    return f"{source}~{cycle_bucket(ts, cycle_s).isoformat()}"
 
 
-def _cycle_bucket(ts: dt.datetime, cycle_s: float | None = None) -> dt.datetime:
-    """The start of the cycle `ts` fell in, in UTC."""
+def cycle_bucket(ts: dt.datetime, cycle_s: float | None = None) -> dt.datetime:
+    """The start of the cycle `ts` fell in, in UTC.
+
+    Public because it is the natural key of anything written once a cycle off
+    the wall clock, not only of a chain snapshot. `now()` is not a
+    deterministic key: a retry, or a restart part way through a cycle, produces
+    a new microsecond and therefore a second row for one observation. The
+    bucket is the coarsest thing a restart still reproduces and the finest
+    thing that still tells two cycles apart, which is the whole argument in
+    `chain_snapshot_key` above.
+    """
     width = int(cycle_seconds() if cycle_s is None else cycle_s)
     if width < 1:
         width = 1
@@ -537,7 +547,7 @@ def _legacy_chain_keys(conn: sqlite3.Connection
             # they were ingested in; those buckets differ by construction,
             # because consecutive clusters are more than one cycle apart.
             key = candidate if i == len(clusters) - 1 else (
-                f"{candidate}#{_cycle_bucket(dt.datetime.fromisoformat(cluster[0]['recorded_at']), width).isoformat()}")
+                f"{candidate}#{cycle_bucket(dt.datetime.fromisoformat(cluster[0]['recorded_at']), width).isoformat()}")
             last = cluster[-1]
             survivor[last["snapshot_ts"]] = (last["rid"], key)
             collapsed += len(cluster) - 1

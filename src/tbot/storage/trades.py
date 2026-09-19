@@ -52,6 +52,7 @@ from tbot.storage.db import (
 log = logging.getLogger(__name__)
 
 __all__ = [
+    "account_curve",
     "load_fills",
     "order_key_for",
     "rebuild_portfolio",
@@ -339,6 +340,51 @@ def record_account_snapshot(conn: sqlite3.Connection, *, as_of: dt.datetime,
     except sqlite3.Error as exc:
         log.warning("account snapshot not recorded: %s", exc)
         return False
+
+
+def account_curve(conn: sqlite3.Connection) -> tuple[int, dict | None, dict | None]:
+    """Every recorded account reading, as ``(count, first, last)``.
+
+    The reader half of :func:`record_account_snapshot`. A writer whose output
+    can only be seen by opening a Python session is most of the way to a writer
+    nobody reads -- the defect this table spent the whole project in -- so
+    ``tbot --status`` prints the last reading and the span, and this is what it
+    reads.
+
+    **The ordering is done in Python, on purpose.** ``as_of`` is an ISO
+    timestamp stored as TEXT, and this repository has been bitten three times
+    by comparing those as text in SQL: ``'T'`` is 0x54 and ``' '`` is 0x20, so
+    a floor written one way never matches a row written the other. It happens
+    that every row here is written by one writer in one format, so an
+    ``ORDER BY`` would in fact be chronological today -- and that is exactly
+    the reasoning that was wrong the previous three times. Parsing the value
+    costs nothing on a table this size and cannot be wrong.
+
+    Never raises. A status print must never be the thing that fails.
+    """
+    try:
+        rows = [dict(r) for r in conn.execute(
+            "SELECT as_of, cash, equity, buying_power, realized_pnl, "
+            "unrealized_pnl, friction_spent_today FROM account_snapshot")]
+    except sqlite3.Error as exc:
+        log.warning("could not read the account curve: %s", exc)
+        return 0, None, None
+    if not rows:
+        return 0, None, None
+    parsed = []
+    for row in rows:
+        try:
+            parsed.append((dt.datetime.fromisoformat(row["as_of"]), row))
+        except (TypeError, ValueError):
+            # A row whose stamp cannot be read is reported as unorderable
+            # rather than sorted to one end, where it would silently become
+            # the "latest" reading.
+            log.warning("account snapshot with an unreadable as_of: %r",
+                        row.get("as_of"))
+    if not parsed:
+        return len(rows), None, None
+    parsed.sort(key=lambda pair: pair[0])
+    return len(rows), parsed[0][1], parsed[-1][1]
 
 
 def load_fills(conn: sqlite3.Connection) -> list[tuple[str, str, Fill]]:
