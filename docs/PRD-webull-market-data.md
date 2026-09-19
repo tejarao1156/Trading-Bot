@@ -117,6 +117,54 @@ probe **cannot distinguish a 15-minute delay from real time**. The 15 → 0 test
 must be run during market hours. Anyone reporting otherwise from an evening
 probe is reading a closing auction.
 
+### 1.6 There is no way to ask what this account is entitled to
+
+    /app/subscriptions/list      HTTP 404
+
+Verified twice on 2026-09-18, the second time with the SDK's own
+`GetAppSubscriptions()` constructed correctly, so the 404 is the endpoint and
+not the call. **The only entitlement test is to enable the subscription and read
+`delay_minutes`**, which both the snapshot and the bars endpoint declare on every
+response.
+
+**The risk to weigh before paying, stated plainly.** The credentials point at
+`api.sandbox.webull.com`. A sandbox is a simulated environment and it reports
+`delay_minutes: 15` on everything. It is entirely possible that it reports 15
+regardless of what is bought, in which case the subscription buys nothing for
+this bot and there is no way to find out except by paying.
+
+Two questions for Webull support, which cost nothing and settle it:
+
+1. Does **OpenAPI** market data honour the consumer OPRA Real-Time subscription,
+   or does API access carry its own entitlement?
+2. Does it apply to `api.sandbox.webull.com`, or only to production?
+
+If either answer is "no", the $2.99 buys nothing here.
+
+### 1.7 One-minute option bars work, free, today
+
+`get_option_history_bars` returns HTTP 200 on the free tier, batched, up to
+1,200 bars per request:
+
+    TSLA260921C00370000
+      19:59:00Z  o 1.50  c 1.42  h 1.52  l 1.39  vol 371
+      19:58:00Z  o 1.48  c 1.53  h 1.56  l 1.45  vol 144
+      19:57:00Z  o 1.53  c 1.47  h 1.60  l 1.47  vol 340
+
+`REQUIREMENTS.md` lists E4, "every-1-minute option data", as **BLOCKED on E3**.
+It is not blocked. It is available now, at no cost, delayed fifteen minutes --
+and a fifteen-minute delay is irrelevant to the thing E4 was wanted for, which
+is measurement and backtesting rather than execution. Supported timespans are
+`M1, M5, M15, M30, M60, M120, M240, D, W, M, Y` (lowercase is refused with a
+417).
+
+**Operational note.** The SDK logs the entire signed request, headers included,
+whenever a call errors -- which puts `x-app-key` in the output. It did so once
+here before this was noticed. Silence `webull`, `webull.core` and
+`webull.core.client` before any probe, as `broker/webull.py` already does in
+`_silence_sdk_logging`, and treat any key that reached a log as needing
+rotation.
+
 ---
 
 ## 2. What is replaced, what is supplemented, what is untouched
