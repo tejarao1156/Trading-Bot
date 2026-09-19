@@ -122,11 +122,15 @@ book read from a venue the operator did not configure is a provenance lie.
 **This does not make the source usable**, and nothing here should be read as
 claiming it does. Two independent blockers were measured; this removes the
 second. The first is the credential: ``api.webull.com`` and
-``api.sandbox.webull.com`` both answer
+``api.sandbox.webull.com`` both answered
 ``{"error_code":"UNAUTHORIZED","http_status":401}`` to the ``WEBULL_DATA_*``
-pair, which is 21 and 24 characters against the working trading pair's 35 and
-32. Fixing the typo turns "cannot resolve" into "401". That is a better error,
-not a working source.
+pair -- measured 2026-09-19 by the session that filed
+``docs/PRD-databento-realtime-and-today.md``, and NOT re-run since, because
+re-running it means asking a venue. What was re-measured here is the shape of
+the pair: ``WEBULL_DATA_APP_KEY`` is 21 characters and
+``WEBULL_DATA_APP_SECRET`` 24, against the working TRADING pair's 35 and 32.
+Fixing the typo turns "cannot resolve" into "401". That is a better error, not
+a working source.
 """
 
 from __future__ import annotations
