@@ -229,7 +229,24 @@ def test_the_cross_check_never_reached_a_partner_the_same_cycle_had_asked(fetche
     router = ChainRouter(fetchers=[
         ("cboe_delayed", lambda now: fetch_chain(fetcher, CBOE, asof=ASOF, now=now)),
         ("partner_chain", lambda now: partner),
-    ])
+    ], max_age_s=1800.0)
+    # The ceiling is raised for THIS fixture only, and it is not a weakening.
+    #
+    # `_cross_check` refuses a partner past `max_age_s`, deliberately: comparing
+    # a day-old book against a fresh one measures the hours between them, not
+    # the two sources, and that error is carried forward for ten minutes. That
+    # gate is correct and has its own tests.
+    #
+    # This fixture's recorded Cboe body is 1,609s old by construction -- it is a
+    # captured 2026-09-03 chain, chosen so the other source reliably wins and
+    # becomes the cross-check target. The real case this test is about has both
+    # sources inside the ceiling: measured live, nasdaq_chain 900s against
+    # cboe_delayed 1,150s, answering in the same cycle.
+    #
+    # So the ceiling is set above the fixture's own age to keep the subject
+    # under test the FETCH-LAYER REPLAY -- whether a not-due source hands back
+    # its last body -- rather than the staleness ceiling, which is a different
+    # fix with its own coverage.
     selection = router.fetch(T0)
 
     assert selection.chosen == "partner_chain", (
@@ -266,7 +283,24 @@ def test_the_missing_cross_check_cost_three_points_of_every_rating(fetcher):
     router = ChainRouter(fetchers=[
         ("cboe_delayed", lambda now: fetch_chain(fetcher, CBOE, asof=ASOF, now=now)),
         ("partner_chain", lambda now: partner),
-    ])
+    ], max_age_s=1800.0)
+    # The ceiling is raised for THIS fixture only, and it is not a weakening.
+    #
+    # `_cross_check` refuses a partner past `max_age_s`, deliberately: comparing
+    # a day-old book against a fresh one measures the hours between them, not
+    # the two sources, and that error is carried forward for ten minutes. That
+    # gate is correct and has its own tests.
+    #
+    # This fixture's recorded Cboe body is 1,609s old by construction -- it is a
+    # captured 2026-09-03 chain, chosen so the other source reliably wins and
+    # becomes the cross-check target. The real case this test is about has both
+    # sources inside the ceiling: measured live, nasdaq_chain 900s against
+    # cboe_delayed 1,150s, answering in the same cycle.
+    #
+    # So the ceiling is set above the fixture's own age to keep the subject
+    # under test the FETCH-LAYER REPLAY -- whether a not-due source hands back
+    # its last body -- rather than the staleness ceiling, which is a different
+    # fix with its own coverage.
     selection = router.fetch(T0)
     assert selection.snapshot is not None and selection.agreement is not None
 
