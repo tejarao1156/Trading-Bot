@@ -21,10 +21,25 @@ for** · ⏱️ **only time fixes it** · 🚫 **cannot be fixed by anyone**
 > only after the pipeline is proven, and only by hand — spending is gated behind
 > `TBOT_ALLOW_DATABENTO`, which the build does not have.
 >
-> **Verified before starting:** the cost estimate was wrong by 85% and is
-> corrected ($0.314/day, not $0.218); the spend guard refuses before sending;
-> and `should_exit` is a pure function so the replay drives the real exits
-> rather than a copy.
+> **Verified before starting, from the live spend ledger:** 6 requests, **$1.96
+> settled**, **$98.04 remaining**. What is on disk is **three FULL sessions** of
+> OPRA `cbbo-1m` — 2026-09-11, 09-15, 09-16 — 5.7M quote rows over **4,982
+> distinct contracts**, more than double the 2,212 the live chain sees. Measured
+> cost of a full trading day: **$0.2865**. The spend guard refuses before
+> sending, and `should_exit` is a pure function, so the replay drives the real
+> exits rather than a copy.
+>
+> **Two things found while checking, both worth knowing:**
+>
+> 1. **The guard's budget is set to $100, but the free credit is $125.** It is
+>    deliberately stopping **$25 short**. Not a bug — a conservative default —
+>    but it is your money and one config value.
+> 2. **The cached quotes identify contracts only by integer `instrument_id`.**
+>    There is no strike, expiry or symbol column: the original pulls did not ask
+>    for one. So the replay can read every quote but cannot yet say *which
+>    contract* it is reading. Group A builds the seam and **refuses rather than
+>    guessing**; resolving it needs one small vendor request, which is an
+>    operator action and is listed below.
 
 # 🔴 THE REDS
 
