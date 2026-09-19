@@ -13,8 +13,8 @@ for** · ⏱️ **only time fixes it** · 🚫 **cannot be fixed by anyone**
 >
 > | group | what | status |
 > |---|---|---|
-> | **A** | Databento loader → **intraday exit replay driving the LIVE exit code** → margin with its error bar | 🔵 building |
-> | **B** | Webull free tier: real `quote_time` (measured staleness) + greeks 69% → 100% | 🔵 building |
+> | **A** | Databento loader → **intraday exit replay driving the LIVE exit code** → margin with its error bar | 🔵 built, **fixes stalled**, not merged |
+> | **B** | Webull free tier: real `quote_time` (measured staleness) + greeks 69% → 100% | 🟢 **MERGED AND LIVE** |
 >
 > Built against **three real OPRA trading days already on disk** (801 MB, paid
 > for) so development costs **$0**. The paid three-month pull ($19.80) happens
@@ -273,6 +273,29 @@ it measures are a full day old. A Webull key does not change this.
 | 🟢 | Restart safety | idempotent replay, blue-green boot verified |
 | 🟢 | Webull quote agreement | **$0.000** median over 18 contracts |
 | 🟢 | Enable/disable switch | `TBOT_WEBULL_QUOTES`, verified across **6** combinations |
+
+## Merged 2026-09-19 — Group B, measured staleness
+
+| | what | before → after |
+|---|---|---|
+| 🟢 | **Staleness** | asserted 900.0 constant → **measured per contract**, worse-of |
+| 🟢 | **R9 freshness gate** | read the constant → reads `quote_age_for(quote)` |
+| 🟢 | Greek gap | open interest filled from the free tier, per-field provenance |
+
+Four defects were caught before merge, each proven by **reinstating the bug and
+watching the named test fail**:
+
+1. the worse-of rule was conditional on an unrelated fill — **permanently inert
+   on Cboe**, the source that often wins the router
+2. a half-published size was overwritten, breaking the one invariant the module
+   exists for
+3. R9 still read the 900.0 constant, so the stated gain **was not delivered**
+4. the stamp was borrowed from a vendor quoting a **different market**, which
+   could let a supplementary source stop trading
+
+Merged `f77c803`. Ruff clean, suite exit 0, restarted and verified live:
+equity **$1,103.9507 unchanged to the cent**, heartbeat 2.1s, overlay **disarmed
+as shipped**. It does **not** make option data real-time and is not sold as that.
 
 ## Fixed this weekend
 
