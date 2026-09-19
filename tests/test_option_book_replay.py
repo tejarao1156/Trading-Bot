@@ -1023,6 +1023,43 @@ def test_the_freshness_advantage_is_measured_and_never_only_disclosed(tmp_path):
     assert "not zero" in lonely.freshness_handicap()
 
 
+def test_a_one_sided_quote_sharing_a_capture_stamp_does_not_crash_the_sort(
+        tmp_path):
+    """The freshness measurement sorted (taken_at, bid) tuples. bid can be None.
+
+    A tie on the capture stamp sends the tuple comparison to the second element,
+    and a one-sided quote's bid is ``None``: "TypeError: '<' not supported
+    between instances of 'float' and 'NoneType'", raised from inside
+    replay_round_trip -- which in the live loop would be a stage that records a
+    failure and continues, so the whole study would have come back with no
+    freshness measurement and nothing obviously wrong.
+
+    Ties are reachable because ``taken_at`` is not the clock the observations
+    are ordered on: two rows with different ``data_age_s`` can be captured in
+    the same instant and still be true at different ones, and this disk carries
+    302 distinct ``data_age_s`` values.
+    """
+    rows = [
+        _row(true_at=OPEN, bid=1.00, ask=1.02, age_s=DELAY, key="a"),
+        # Captured at the same instant as "a", true ten seconds earlier, and
+        # one-sided -- so it survives the strictly-advancing filter and lands
+        # on "a"'s capture stamp with a None where the tiebreak looks.
+        _row(true_at=OPEN - dt.timedelta(seconds=10), bid=None, ask=1.02,
+             age_s=DELAY + 10.0, key="b"),
+        *_walk([(1, 0.99, 1.01), (2, 0.45, 0.49), (3, 0.50, 0.54)]),
+    ]
+    result = replay_round_trip(_trip(entry=1.00, exit_price=0.50,
+                                     opened_min=0, closed_min=1),
+                               _snapshots(tmp_path, rows))
+    assert result.ladder_closed is True
+    assert result.ladder_reason == "stop"
+    # Both rows were placed; the tie is real and was ordered on the stamp alone.
+    stamps = [q.quote.taken_at for q in
+              observations_for(_snapshots(tmp_path, rows), OCC).observations]
+    assert len(stamps) != len(set(stamps)), (
+        "this fixture is only a regression test while the tie exists")
+
+
 def test_an_uncapped_fill_at_the_printed_bid_is_stated_not_left_silent(tmp_path):
     """Absent data gets a conservative assumption THAT IS STATED. This one is not
     conservative, so saying it out loud is the whole of the obligation.

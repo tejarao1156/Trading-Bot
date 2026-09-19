@@ -993,8 +993,12 @@ def replay_round_trip(trip: RoundTrip,
     # clock T could read only quotes already captured, so the freshest thing it
     # held was the latest row with taken_at <= T. Built once, from the rows'
     # own stamps, so nothing here assumes a flat 900 s.
-    live_view = sorted((o.quote.taken_at, o.quote.bid)
-                       for o in placed.observations)
+    # key= on the stamp alone: a one-sided quote's bid is None, and two rows
+    # sharing a capture stamp would otherwise make the tuple comparison fall
+    # through to comparing None with a float and raise.
+    live_view = sorted(((o.quote.taken_at, o.quote.bid)
+                        for o in placed.observations),
+                       key=lambda pair: pair[0])
     live_times = [t for t, _bid in live_view]
     staleness: list[float] = []
 
