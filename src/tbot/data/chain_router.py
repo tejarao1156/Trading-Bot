@@ -360,6 +360,14 @@ class ChainRouter:
 
     Zero or less disables the ceiling, following ``deadline_s``. Nothing sets
     that; it exists so a test can isolate the old behaviour.
+
+    **This changes what may be TRADED, not only what is preferred**, and the
+    distinction was got wrong once already. On the 65 breach cycles the ceiling
+    swaps a 75,564-second book -- which R9's freshness gate refuses -- for a
+    900-second one, which R9 passes. Entries that were previously impossible
+    become possible. That is the intended direction, because the 900s book is
+    the honest one, but it is a trading-path change and must not be described as
+    cosmetic.
     """
 
     count_tradeable: Callable[[ChainSnapshot], int] | None = None
@@ -526,7 +534,15 @@ class ChainRouter:
         age, snap, name, score = stalest_fallback
         self.last = ChainSelection(
             snap, name, score, attempts, below_bar=True, beyond_ceiling=True,
-            agreement=self._reported_agreement(now),
+            # `None`, not the carried-forward measurement. The comment above
+            # says no cross-check is run here; passing the previous one anyway
+            # contradicted it, and let a 21-hour book inherit
+            # `sources_agreeing = 2` and a near-zero cross-source error from a
+            # comparison made against a book that no longer exists. A panel
+            # reporting two sources agreeing about a day-old chain is the
+            # "dashboard that looks fine while the feed is dead", in the branch
+            # that exists precisely because the feed is dead.
+            agreement=None,
             age_s=age, ceiling_s=self.max_age_s)
         return self.last
 

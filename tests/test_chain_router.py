@@ -516,3 +516,37 @@ def test_a_book_past_the_ceiling_cannot_be_the_cross_check_partner(snap):
         "a 21-hour-old partner measures the time gap, not the sources"
     )
     assert sel.sources_agreeing == 1, "unknown is not agreement"
+
+
+def test_a_book_past_the_ceiling_does_not_inherit_two_sources_agreeing(snap):
+    """The beyond-ceiling branch says in its own comment that no cross-check is
+    run -- "comparing a day-old book against a live one measures the day, not
+    the sources" -- and then passed the previous measurement anyway.
+
+    So a 21-hour book inherited `sources_agreeing = 2` and a near-zero
+    cross-source error from a comparison made against a book that no longer
+    exists. A panel reporting two sources agreeing about a day-old chain is the
+    "dashboard that looks fine while the feed is dead", in the branch that
+    exists precisely because the feed is dead.
+    """
+    import datetime as dt
+
+    from tbot.data.chain_router import Agreement
+
+    now = dt.datetime(2026, 9, 18, 14, 0, tzinfo=dt.UTC)
+    # The measured 21-hour selection: stamped a day before it is read.
+    stale = dataclasses.replace(
+        snap, snapshot_ts=now - dt.timedelta(seconds=75_564), ingest_ts=now,
+        publisher_stamped=True, assumed_delay_s=0.0)
+
+    router = ChainRouter(fetchers=[("only", lambda _n: stale)], max_age_s=1200.0)
+    # A cross-check from an earlier, fresher cycle.
+    router.agreement = Agreement(error=0.0001, compared=1800, against="other",
+                                 at=now - dt.timedelta(seconds=30))
+
+    sel = router.fetch(now)
+    assert sel.beyond_ceiling is True, "the fixture no longer exercises the branch"
+    assert sel.agreement is None, (
+        "a book past the ceiling inherited a cross-check made against a "
+        "different book")
+    assert sel.sources_agreeing == 1
