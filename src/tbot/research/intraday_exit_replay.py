@@ -399,11 +399,19 @@ class SessionReplay:
                 f"{len(self.anomalies)} anomalies")
 
     def refusals_line(self) -> str:
-        """The live gates that actually fired, in order of how often."""
+        """The live gates that actually fired, in order of how often.
+
+        These are candidate-minutes refused **by each rule**, and they sum to
+        more than ``entry_candidates`` on purpose: ``evaluate`` runs every rule
+        even after one fails, so a candidate refused by R16 and R2 at once is
+        counted under both. A rejection log that named only the first problem is
+        the thing the live engine deliberately does not do.
+        """
         if not self.risk_refusals:
             return "no live risk rule refused a candidate"
         ranked = sorted(self.risk_refusals.items(), key=lambda kv: (-kv[1], kv[0]))
-        return "risk refusals: " + ", ".join(f"{k} {v:,}" for k, v in ranked)
+        return ("risk refusals (candidate-minutes per rule; one candidate can "
+                "fail several): " + ", ".join(f"{k} {v:,}" for k, v in ranked))
 
 
 @dataclass(slots=True)
@@ -633,10 +641,13 @@ _SIMULATED_BOOK = (
     "so their thresholds are the live ones applied to a clean float.")
 _DATA_END_NOT_A_DECISION = (
     "A position still open when the recording stops is closed at the last "
-    "minute and labelled 'data_end'. That is the recording running out, not a "
-    "decision the exit ladder made, so summarise() excludes every data_end "
-    "round trip from the win rate, the break-even and the margin, and reports "
-    "their count and dollars separately.")
+    "minute it has a two-sided market on and labelled 'data_end' -- unless that "
+    "is the minute its own buy filled, which is reported as never closed "
+    "instead; see the T+1 divergence above. 'data_end' is the recording running "
+    "out, not a decision the exit ladder made, so summarise() excludes every "
+    "data_end round trip from the win rate, the break-even and the margin, and "
+    "reports their count and dollars separately. Zero of them occurred on the "
+    "three cached sessions.")
 
 
 def _divergences(cfg: ReplayConfig) -> tuple[str, ...]:
