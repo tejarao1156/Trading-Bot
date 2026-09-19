@@ -25,6 +25,53 @@ being read wrong.
 
 ---
 
+## 0b. Verified before building — and one figure was wrong
+
+Three assumptions this plan rests on, checked against the live system rather
+than asserted. **The check paid for itself: one was wrong by 85%.**
+
+### ❌ The cost. My estimate was $0.218 per trading day. It is ~$0.32.
+
+Priced through Databento's own free `metadata.get_cost`:
+
+    1 week      $1.14     affordable
+    1 month     $6.30     affordable
+    3 months   $19.80     affordable
+    1 YEAR     $81.64     REFUSED — would pass the ceiling
+
+$0.218/day came from four small pulls and did not hold at scale. The real figure
+is **$19.80 / 63 trading days ≈ $0.314**, and a year prices at $81.64.
+
+**So $98.04 does NOT buy 448 trading days.** After the guard's 1.25× safety
+margin the affordable raw spend is ~$78.43, which buys **~240 trading days** —
+about one year, not 1.8. The PRD claimed 448. That was wrong and is corrected
+here rather than quietly adjusted.
+
+**Revised scope: start with three months, $19.80.** That is ~63 trading days,
+roughly **145 round trips against the 16 real ones — 9× the sample** — and it
+leaves $78 of budget for a second pull if the first says something interesting.
+Buying a year up front spends four times as much to answer the same question.
+
+### ✅ The spend guard blocks BEFORE the request
+
+The one-year refusal above was not a calculation I did; it is the guard
+refusing. $81.64 × 1.25 exceeds the $98.04 remaining, so it declined without
+sending anything. Reserve-then-settle works, and it was verified for free.
+
+### ✅ The live exit code can be driven by a replay
+
+`risk/exits.should_exit` is a **pure function**:
+
+    should_exit(*, now, entry_price, mark, opened_at, expiry,
+                theta=None, sellable=None, rules=None,
+                occ_symbol='', trend=None) -> ExitDecision
+
+No engine, no portfolio, no broker. A replay can call the real thing with real
+quotes, which is what A2 requires — *"the replay must drive the LIVE exit code,
+not a copy"* is achievable rather than aspirational.
+
+---
+
 ## 1. The finding that reorders the work
 
 The bot's only earner is the **exit shape**: winners +$87.42, losers cut at
@@ -48,10 +95,10 @@ Two reasons it cannot test the exits:
    **intraday** — 22, 25, 33, 39, 67 minutes. A daily-bar replay cannot see a
    ratcheting stop move, a target hit at 10:57, or a `session_end` flatten.
 
-**Databento closes both gaps with money already spent.** $98.04 remaining at a
-**measured** $0.218 per trading day of `TSLA.OPT cbbo-1m` buys **~448 trading
-days** — roughly 1.8 years of real 1-minute option quotes, or **~750 round trips
-against the 16 real ones.**
+**Databento closes both gaps with money already spent.** Priced through the free
+cost endpoint: **three months is $19.80** — ~63 trading days, roughly **145 round
+trips against the 16 real ones, 9× the sample** — and it leaves $78 of the
+budget. See §0b for why this is three months and not a year.
 
 ---
 
@@ -63,11 +110,12 @@ against the 16 real ones.**
 |---|---|---|---|
 | A1 | **A Databento → bar loader** for `TSLA.OPT cbbo-1m`, under the existing spend guard. Reserve-then-settle, "unknown is not zero", hard stop at the ceiling | `data/`, new module | 4 |
 | A2 | **An intraday exit replay** that runs the REAL exit rules — ratcheting stop, target, theta, time, session-end flatten — over 1-minute real quotes | `research/`, new module | 6 |
-| A3 | **Report the margin with its error bar**, not a point estimate: win rate, avg win, avg loss, break-even, margin, and the standard error on ~750 trades | `research/` | 2 |
+| A3 | **Report the margin with its error bar**, not a point estimate: win rate, avg win, avg loss, break-even, margin, and the standard error over ~145 trades | `research/` | 2 |
 
 **A2 must call the live exit code, not a copy.** A re-implementation would test
 the re-implementation. `risk/exits.py` is the source of truth and the replay
-drives it.
+drives it — verified achievable in §0b: `should_exit` is a pure function needing
+no engine, portfolio or broker.
 
 ### 🅱 Measured staleness and full greeks — free tier, already paid
 
@@ -152,7 +200,7 @@ in parallel and merge one at a time with a full regression between.
 
 ## 5. Success criteria
 
-* The exit margin is reported over **hundreds** of round trips with a standard
+* The exit margin is reported over **at least 100** round trips with a standard
   error, from **real** option quotes, with `provenance` on every row
 * Databento spend stays under the ceiling, with the actual cost recorded
 * `age_is_measured` is True for the contracts under consideration — the first
