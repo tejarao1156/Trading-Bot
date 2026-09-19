@@ -13,8 +13,23 @@ for** · ⏱️ **only time fixes it** · 🚫 **cannot be fixed by anyone**
 >
 > | group | what | status |
 > |---|---|---|
-> | **A** | Databento loader → **intraday exit replay driving the LIVE exit code** → margin with its error bar | 🔵 built, **fixes stalled**, not merged |
-> | **B** | Webull free tier: real `quote_time` (measured staleness) + greeks 69% → 100% | 🟢 **MERGED AND LIVE** |
+> | group | what | status |
+> |---|---|---|
+> | **G1** | **T1–T4 — the money truth.** The readiness gate, the calibrator and the lesson pool all read a contract's *cumulative* P&L as a round trip's | 🔵 building |
+> | **G2** | **T6–T12 — honest greeks and the unwired components.** `bs_vega`, the fabricated $0.00 vega attribution, band-scored coverage, `oi_asof` provenance, a snapshot writer with no caller | 🔵 building |
+> | **G3** | **T11, T13 — plumbing.** An unresolvable endpoint, and a reservation margin duplicated as a literal | 🔵 building |
+> | **A** | Databento loader → intraday exit replay → margin with its error bar | 🔵 fixes verifying |
+> | **B** | Webull free tier: measured `quote_time` + the greek gap | 🟢 **MERGED AND LIVE** |
+>
+> Built from the PRD at `docs/PRD-databento-realtime-and-today.md`, three
+> **file-disjoint** groups in parallel, each going through build → adversarial
+> review → fix → independent verify. `app.py` belongs to exactly one group so
+> two agents can never fight over it. Merged one at a time with a full
+> regression between, then an end-to-end pass and a safe restart.
+>
+> **T5 — replaying the exits on the bot's own recorded book, for $0 — is held
+> until A merges**, so it reuses that replay engine rather than building a
+> second one.
 >
 > Built against **three real OPRA trading days already on disk** (801 MB, paid
 > for) so development costs **$0**. The paid three-month pull ($19.80) happens
