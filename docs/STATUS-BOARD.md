@@ -27,6 +27,15 @@ Measured 2026-09-18 against the running system. 🟢 = real-time and healthy ·
 > route that clears the bar is a Tesla 8-K through `sec_edgar`, which scores
 > ~0.90 because tier-1 short-circuits corroboration.
 
+<!--LIVE:START-->
+## ⏳ LIVE BUILD STATUS
+
+*(auto-updated every ~90s — reload the file to refresh)*
+
+    waiting for the first poll...
+
+<!--LIVE:END-->
+
 ---
 
 ## 📊 MARKET DATA
@@ -36,10 +45,10 @@ Measured 2026-09-18 against the running system. 🟢 = real-time and healthy ·
 | 🟢 | **TSLA stock price** | **4.87s** (pyth) | — | — | — |
 | 🟢 | TSLA price, 2nd vote | agrees to **$0.01** | — | — | — |
 | 🔴 | **Option bid/ask** | **15 min** | **🚫 Cannot be fixed free.** OPRA licenses real-time options; every free feed is delayed by rule. Only route is an OPRA entitlement on **production** Webull keys | 🔑 | — |
-| 🔴 | **Chain age is ASSUMED** | constant `900.0` | **🛠️ Fixable now, free.** Webull publishes a real `quote_time`. Adapter is already built — wire it to the candidate list | 🛠️ | ~1 day |
-| 🔴 | Backup chain (cboe) | **13 min – 21 h** | 🛠️ Tighten the staleness gate so a 21-hour snapshot can never be selected. The router already scores by quality; it just has no hard ceiling | 🛠️ | ~2 h |
+| 🔵 | **Chain age is ASSUMED** | constant `900.0` | **🛠️ Fixable now, free.** Webull publishes a real `quote_time`. Adapter is already built — wire it to the candidate list | 🛠️ | ~1 day |
+| 🔵 | Backup chain (cboe) | **13 min – 21 h** | 🛠️ Tighten the staleness gate so a 21-hour snapshot can never be selected. The router already scores by quality; it just has no hard ceiling | 🛠️ | ~2 h |
 | 🔴 | yahoo_chain | disabled, **no timestamp** | **🚫 Leave disabled.** It publishes no timestamp at all, so it is strictly worse than what we run. Not a gap — a correct decision | — | — |
-| 🔴 | **Greeks** | 15 min, **69% coverage** | **🛠️ Fixable now, free.** Webull returns full greeks on every contract it answers for. Fill the 31% gap from it | 🛠️ | ~1 day |
+| 🔵 | **Greeks** | 15 min, **69% coverage** | **🛠️ Fixable now, free.** Webull returns full greeks on every contract it answers for. Fill the 31% gap from it | 🛠️ | ~1 day |
 | 🔴 | **Open interest** | **T-1, a full day** | **🚫 Cannot be fixed.** The OCC publishes once daily pre-open, for the whole market. Every participant has this. Mitigate by weighting intraday **volume** instead | 🛠️ partial | ~1 day |
 | 🔴 | GEX / gamma | live spot × **T-1** OI | 🛠️ Same as above — it inherits the T-1 problem. Label it as T-1 on the panel (already done) and add a volume-based proxy | 🛠️ | ~1 day |
 | 🔴 | Databento | 194 min behind | **🚫 Not a bug.** It is a *historical* product. Correct use is backtesting, not live. $1.96 of $100 spent | — | — |
@@ -68,8 +77,8 @@ Measured 2026-09-18 against the running system. 🟢 = real-time and healthy ·
 
 | | factor | value | needed | 🔧 how to fix it | effort |
 |---|---|---|---|---|---|
-| 🔴 | **News** | **15%** | **64%** | **🛠️ THE fix.** Capped by corroboration — no story has two *independent* outlets. Your 19 feeds heavily overlap (bing_news alone is 5,375 of ~8,000 items). Add genuinely distinct publishers: Reuters, AP, Bloomberg, Dow Jones | ~2 days |
-| 🔴 | **Data quality** | **63%** | 100% | 🛠️ Rises automatically once `quote_time` gives a **measured** age instead of an assumed one, and once a second source is cross-checking | ~1 day |
+| 🔵 | **News** | **15%** | **64%** | **Adding outlets CANCELLED** — measured: high-reliability feeds carry **0** Tesla items, and the best non-tier-1 cluster ever recorded reaches 0.428 against 0.637. **G1 is building** the proof that the one route which does work — a Tesla 8-K, scoring ~0.90 because tier-1 short-circuits corroboration — actually fires | ~6 h |
+| 🔵 | **Data quality** | **63%** | 100% | 🛠️ Rises automatically once `quote_time` gives a **measured** age instead of an assumed one, and once a second source is cross-checking | ~1 day |
 | 🟢 | Flow | 95% | — | — | — |
 | 🟢 | Chart | 105% | — | — | — |
 | | **RESULT** | **9.4%** | **40%** | | |
@@ -90,10 +99,10 @@ Measured 2026-09-18 against the running system. 🟢 = real-time and healthy ·
 | 🟢 | Restart safety | idempotent, verified | — | — | — |
 | 🟡 | Learning | **4 of 30** | **🚫 Only time fixes this.** ~4 independent observations/day → ~10 sessions per signal. Cannot be rushed without inventing evidence | — | weeks |
 | 🟢 | **Ingest budget** | **FIXED** `fd23851` | The chain was **unbounded** — median 27.2s, p90 72.6s, **max 139.5s** — because the router tried every source in sequence with no total budget. Now capped at 12s, inside the 15s ingest budget, so news is polled again | ✅ | done |
-| 🔴 | **Fee model** | 33% light | 🛠️ Read the venue's own fee field per fill; fall back to the measured $1.45/24 constant. Closes the last $0.48 between your two screens | 🛠️ | ~3 h |
-| 🔴 | Cancelled orders | **26 unrecorded** | 🛠️ Record every order's terminal state, not just fills. The `order` table already exists. Then measure what repricing costs | 🛠️ | ~4 h |
+| 🔵 | **Fee model** | 33% light | 🛠️ Read the venue's own fee field per fill; fall back to the measured $1.45/24 constant. Closes the last $0.48 between your two screens | 🛠️ | ~3 h |
+| 🔵 | Cancelled orders | **26 unrecorded** | 🛠️ Record every order's terminal state, not just fills. The `order` table already exists. Then measure what repricing costs | 🛠️ | ~4 h |
 | 🟢 | Weekend backoff | **FIXED** `67b84b2` | The book is frozen when shut — eight consecutive snapshots carried the identical `spot 364.37`. Now refetched every 15 min instead of 60s: **~73,000 → ~4,900** requests a weekend. News deliberately **not** backed off. Verified live: 1 fetch in 3 min | ✅ | done |
-| 🔴 | Empty tables | `source_health`, `market_session` | 🛠️ `market_session` can be filled from the exchange calendar today. `source_health` needs a writer | 🛠️ | ~3 h |
+| 🔵 | Empty tables | `source_health`, `market_session` | 🛠️ `market_session` can be filled from the exchange calendar today. `source_health` needs a writer | 🛠️ | ~3 h |
 
 ---
 
@@ -104,7 +113,7 @@ Measured 2026-09-18 against the running system. 🟢 = real-time and healthy ·
 | 🟢 | Webull realised | **+$169.03**, 12 trades | — |
 | 🟡 | Simulator (paper) | −$65.08, 1 trade | Carried separately by design — never blended again |
 | 🟢 | Equity | **$1,103.95**, flat | — |
-| 🔴 | vs Webull statement | **$0.48 apart** | 🛠️ The fee model — see System Health |
+| 🔵 | vs Webull statement | **$0.48 apart** | 🛠️ The fee model — see System Health |
 | 🔴 | Significance | **0.51σ from zero** | **🚫 Only more trades fix this.** 13 against a floor of 30 |
 
 ---
