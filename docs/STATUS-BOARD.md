@@ -6,8 +6,26 @@ Measured 2026-09-18 against the running system. 🟢 = real-time and healthy ·
 **Status:** 🟢 done · 🔵 **approved, implementing now** · 🟡 degraded · 🔴 broken
 **Fix column:** 🛠️ I can fix in code · 🔑 needs you · 🚫 cannot be fixed
 
-> 🔵 **Nothing is blue yet.** A PRD is being validated; once you approve it the
-> items move to 🔵 while I build them, then 🟢 when they are live and verified.
+> 🔵 **APPROVED 2026-09-19 — five groups building in parallel.**
+>
+> | group | items | status |
+> |---|---|---|
+> | **G1** news visibility | prove the 8-K route · instrument the path · blockers ceiling | 🔵 building |
+> | **G2** money | fee model 33% light · 26 cancelled orders | 🔵 building |
+> | **G3** chain hygiene | 21-hour staleness ceiling · the config key that lies | 🔵 building |
+> | **G4** observability | `market_session` writer · `source_health` writer | 🔵 building |
+> | **G5** data quality | greeks 69%→100% · restore cross-source agreement | 🔵 building |
+>
+> Grouped by **file-disjointness**: items inside a group share files and are one
+> unit; groups touch no common file and run in parallel. Each is built and fully
+> tested in an isolated worktree, merged one at a time with a full regression
+> between, then one end-to-end integration pass over everything.
+>
+> **Cancelled by the validation sweep:** adding Reuters/AP/Bloomberg (~6 h). The
+> high-reliability feeds carry **zero** Tesla items, and the best non-tier-1
+> cluster in the whole corpus reaches 0.428 against the 0.637 it needs. The one
+> route that clears the bar is a Tesla 8-K through `sec_edgar`, which scores
+> ~0.90 because tier-1 short-circuits corroboration.
 
 ---
 
