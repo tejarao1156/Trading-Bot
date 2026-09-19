@@ -36,6 +36,7 @@ from dataclasses import replace
 
 from tbot.broker.base import Broker, BrokerError, Fill, OrderStatus, PlacedOrder
 from tbot.broker.fees import round_trip_fees, schedule_for
+from tbot.compute.timeto import market_date
 from tbot.risk.order import OrderIntent, Side
 
 __all__ = ["SimulatedBroker"]
@@ -97,6 +98,7 @@ class SimulatedBroker(Broker):
         partial_fill_ratio: float | None = None,
         assumed_size_when_unknown: int = 1,
         commission_per_contract: float | None = None,
+        venue_fee_per_contract: float | None = None,
         clock: dt.datetime | None = None,
         corrected_marks: object = None,
     ):
@@ -122,6 +124,14 @@ class SimulatedBroker(Broker):
         # ``None`` means this venue charges whatever config says. A number
         # prices one venue under its own agreement without moving the default.
         self.commission_per_contract = commission_per_contract
+        # ``None`` means the venue charge measured on the one live account, not
+        # nothing -- see `fees.MEASURED_VENUE_FEE_PER_CONTRACT`. The paper venue
+        # debits nobody, but this simulator does not exist to model the paper
+        # venue's costs: it exists so a paper result does not flatter a real
+        # account, and the real account was charged a third more than these
+        # schedules knew about. `0.0` is available to a caller who has measured
+        # a venue that genuinely takes nothing, and says so.
+        self.venue_fee_per_contract = venue_fee_per_contract
         self._clock = clock
         self._orders: dict[str, PlacedOrder] = {}
         self._by_key: dict[str, str] = {}
@@ -278,7 +288,14 @@ class SimulatedBroker(Broker):
         if self.partial_fill_ratio is not None and qty > 1:
             qty = max(1, int(qty * self.partial_fill_ratio))
 
-        sched = schedule_for(ts.date(), commission=self.commission_per_contract)
+        # `market_date`, never `ts.date()`. `ts` is UTC-aware and the UTC date
+        # is already tomorrow from 20:00 Eastern, so an evening fill was priced
+        # on the next session's schedule -- on 31 December that is next year's
+        # FINRA rate, a day early, on a fill that moved money this year. The
+        # market's date is Eastern, and a naive stamp raises rather than being
+        # guessed at.
+        sched = schedule_for(market_date(ts), commission=self.commission_per_contract,
+                             venue_fee=self.venue_fee_per_contract)
         fills = []
         for px, leg in zip(prices, intent.legs, strict=True):
             n = qty * leg.ratio

@@ -310,6 +310,35 @@ def test_the_venues_own_fee_estimate_does_not_replace_the_fee_schedule():
     assert order.fills[0].fees == pytest.approx(expected)
 
 
+def test_a_webull_fill_carries_the_measured_venue_charge_not_only_the_schedule():
+    """Regression, measured against the operator's statement.
+
+    Twenty-four fills here were billed $1.45 by the venue and $0.9699 by
+    ``broker.fees`` -- a third light, every cent of it flattering. The venue
+    publishes no per-fill fee on any endpoint this adapter reads, so the
+    difference is inferred from one account-level total and charged per
+    contract; ``FeeBasis`` is what stops that ever reading as a figure somebody
+    was told.
+
+    Asserted end to end rather than on the schedule alone, because a fee nobody
+    subtracts from cash is not a cost: this walks the adapter's own fill into
+    ``Portfolio``, which is what the risk rules then size against.
+    """
+    from tbot.broker.fees import MEASURED_VENUE_FEE_PER_CONTRACT, schedule_for
+
+    venue = FakeVenue(details=[detail("FILLED", filled=1, price=1.41)])
+    order = broker(venue).submit(intent(), "entry|k")
+
+    schedule_only = schedule_for(dt.date(2026, 9, 3), venue_fee=0.0).buy_fees(1)
+    assert order.fills[0].fees - schedule_only == pytest.approx(
+        MEASURED_VENUE_FEE_PER_CONTRACT)
+
+    book = Portfolio(starting_cash=1000.0)
+    book.apply_order(order)
+    assert book.cash == pytest.approx(1000.0 - 141.0 - order.fills[0].fees), \
+        "the venue's charge has to leave cash, or it is not a cost"
+
+
 def test_a_fill_carries_the_repriced_estimate_so_divergence_is_measured():
     venue = FakeVenue(details=[detail("FILLED", filled=1, price=1.41)])
     order = broker(venue).submit(

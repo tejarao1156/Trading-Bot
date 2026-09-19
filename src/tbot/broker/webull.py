@@ -667,6 +667,7 @@ class WebullBroker(Broker):
         cancel_reserve_s: float = CANCEL_RESERVE_S,
         poll_interval_s: float = POLL_INTERVAL_S,
         commission_per_contract: float | None = None,
+        venue_fee_per_contract: float | None = None,
         protective_orders_enabled: bool = False,
         orders: Any = None,
         clock: Callable[[], dt.datetime] | None = None,
@@ -688,6 +689,15 @@ class WebullBroker(Broker):
         self._cancel_reserve_s = float(cancel_reserve_s)
         self._poll_interval_s = float(poll_interval_s)
         self.commission_per_contract = commission_per_contract
+        self.venue_fee_per_contract = venue_fee_per_contract
+        """What this venue takes per contract beyond the published schedule.
+
+        ``None`` is the measured figure, not nothing -- see
+        ``fees.MEASURED_VENUE_FEE_PER_CONTRACT``, which was inferred from this
+        account's own statement. The parameter exists so a second Webull
+        account under a different agreement can be priced without moving the
+        default, exactly as ``commission_per_contract`` already is.
+        """
         self._protective_enabled = bool(protective_orders_enabled)
         """Is the standing sell armed on this adapter? Defaulted **off**.
 
@@ -1314,6 +1324,21 @@ class WebullBroker(Broker):
         schedule, and mixing a venue's figure into it would make one trade's cost
         incomparable with every other.
 
+        **No response read here carries a per-fill fee**, so nothing is being
+        discarded. Checked rather than assumed: the SDK (3.0.0) does not contain
+        the string "fee" in any of its 297 modules; the three order endpoints
+        this adapter reads -- ``list_order_open``, ``list_order_history``,
+        ``get_order_detail`` -- have never returned one; ``list_order_executions``
+        is HTTP 404 on a US account. The only fee this venue was ever seen to
+        publish is ``estimated_transaction_fee`` on ``preview_order``, an
+        estimate for an order that has not happened, on an endpoint this adapter
+        never calls. What the schedule adds instead is
+        ``MEASURED_VENUE_FEE_PER_CONTRACT``, **inferred** from one account-level
+        total across 24 fills and never read per fill -- which is why the
+        schedule carries a ``FeeBasis`` saying so. The day a row does publish a
+        fee, read it here and stamp a third basis; do not quietly swap it in
+        under the one that says "inferred".
+
         ``repriced_estimate`` is carried through so simulator-versus-venue
         divergence is measured from the first live fill rather than discovered
         at graduation.
@@ -1330,7 +1355,8 @@ class WebullBroker(Broker):
             return []
         filled_at = self._filled_at(row, ts)
         sched = schedule_for(market_date(filled_at),
-                             commission=self.commission_per_contract)
+                             commission=self.commission_per_contract,
+                             venue_fee=self.venue_fee_per_contract)
         repriced = intent.meta.get("repriced", {}) if intent.meta else {}
         fills: list[Fill] = []
         for leg in intent.legs:
