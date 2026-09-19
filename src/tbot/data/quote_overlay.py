@@ -1,18 +1,47 @@
 """Filling a chain's gaps from a second source, without blending the two.
 
-**What this is for.** The chosen chain source leaves holes. Measured on the
-live Nasdaq book of 2026-09-09, 36.8% of quoted rows carry ``--`` for volume
-and 28.9% for open interest; Nasdaq publishes no displayed sizes at all, and no
+**What this is for.** The chosen chain source leaves holes. Re-measured on a
+live Nasdaq book of 2026-09-19, 38.9% of 2,293 two-sided quoted rows carry
+``--`` for volume and 24.6% for open interest; the figure quoted through the
+rest of this tree, 36.8% and 28.9%, is from a 2026-09-09 capture that is no
+longer on disk. Both are whole-book rates and the rate moves day to day, so
+neither is a constant. Nasdaq publishes no displayed sizes at all, and no
 implied volatility, so its greeks are solved here and the solve fails on the
 rows a mid cannot price. The consequence reaches the trade score directly:
 ``usable_for_gex`` requires ``gamma > 0`` **and** ``open_interest > 0``, so an
 unpublished open interest removes a row from greek coverage, and greek coverage
 is a quarter of ``assess_data``.
 
+Two populations, and any figure has to say which: the whole-book rate above,
+and the delta-banded, ``max_dte``-capped subset ``storage/option_book`` keeps,
+where the same rates are 3.8% and 4.1% over its 1,499,557 recorded Nasdaq rows.
+Dashes concentrate in the far strikes the band excludes. Neither rate predicts
+what the overlay fills, because the asked sample is not drawn at random from
+either: ``measured_quote_candidates`` interleaves a group that is *by
+definition* rows with an unpublished open interest, so the nine fills out of
+twenty measured below are a property of that selection, not a sample rate.
+
 Separately, and more importantly, no free chain in this tree stamps a quote.
-``age_is_measured`` is 0 on all 6,069 chain snapshots this bot has ever taken
-and ``nasdaq_chain``'s ``data_age_s`` is the literal constant 900.0 on all
-5,329 of its rows -- an assumption the system then reads back as a measurement.
+Queried read-only on 2026-09-19: ``age_is_measured`` is 0 on all 6,080 rows of
+the live ``chain_summary`` and ``nasdaq_chain``'s ``data_age_s`` is exactly 900
+on all 5,339 of its own -- an assumption the system then reads back as a
+measurement. See :attr:`tbot.compute.confidence.DataAccuracy.
+staleness_is_measured` for the scope of that claim and the one archived era
+where the flag was set, which was a bug rather than a measurement.
+
+**The greek-set fill branch below has no live traffic**, and saying so is part
+of reporting what was measured. It fires on ``quote.iv <= 0``, and on both
+books measured on 2026-09-19 -- the live Nasdaq chain of 2,293 contracts and
+the captured Cboe book of 4,720 -- **zero** of the 20 asked contracts met it:
+391 Nasdaq rows and 450 Cboe rows carry ``iv <= 0``, and not one of them clears
+``max_dte``, ``min_premium``, the affordable cap and ``max_spread_fraction``,
+so none can enter the asked sample. Every measured gain -- greek coverage
+0.732 to 0.736 and nine more R3-liquid contracts -- came from open interest.
+The branch is kept because a solve failing on an *in-band* row is reachable by
+construction (``usable_for_repricing`` already refuses a zero implied
+volatility) and a partial greek set is the mistake it exists to refuse, but it
+is a guard, not a feature, and ``scripts/measure_quote_overlay_effect.py``
+prints its reach on every run so that stays honest.
 
 **What it is not.** It is not a second chain. "Never mix sources inside one
 snapshot" stands: every price in the book still comes from one provider, and
@@ -37,12 +66,38 @@ Carrying a second vendor's size onto a bid the two vendors do not agree about
 invents depth at a level nobody quoted, and the simulator caps fills at
 displayed size.
 
-**The stamp is scoped to what it dates.** :attr:`OptionQuote.quoted_at` dates
-the overlaid fields, listed in :attr:`OptionQuote.field_sources` -- not ``bid``
-and ``ask``, which remain as old as the snapshot says. This repository has made
-the other mistake once already: Cboe's file header is honest about when the
-*file* was written and was read as when the *prices* were true, which
-understated the age by exactly 900 seconds on every cycle.
+**The stamp is a measurement, and it is kept whether or not anything was
+filled.** :attr:`OptionQuote.quoted_at` is the second venue's own statement
+about when its numbers for this contract were true. It is attached to every row
+the vendor answered about, *independently of whether that row had a gap*,
+because the completeness of a row has nothing whatever to do with its age.
+
+An earlier draft of this module attached the stamp inside the fill branch, so a
+measurement survived only when the vendor *also* happened to fill a greek, an
+open interest or a size. Two consequences, both measured: on a complete row a
+vendor answer stamped 23,400 seconds old was dropped in favour of the assumed
+900 -- the discard always in the optimistic direction, with no note and nothing
+on the panel -- and on the captured Cboe book of 4,720 contracts, which
+publishes everything, *nothing was ever stamped at any age*, so on the source
+that often wins the router the feature was permanently inert and could never
+report a book older than assumed. That is the Cboe header-stamp mistake in a
+new costume, and
+``test_a_measurement_is_not_discarded_because_the_row_had_no_gap`` fails the
+build if it comes back.
+
+**What the stamp may and may not move.** It never refreshes ``bid`` and
+``ask``. Those came from the chosen source and are exactly as old as that
+source says, and no second venue's clock can make them younger.
+:func:`tbot.compute.confidence.assess_data` therefore reads it in **one
+direction only**: it may raise the age the score is computed at, never lower
+it. Twenty stamped rows saying "older than you assumed" is information about
+data this system is about to price from; the same twenty saying "fresher" is
+not a statement about the two thousand rows nobody stamped. That asymmetry is
+the whole of it, and it is what makes a stamp this module cannot corroborate
+cost caution rather than buy confidence. This repository has made the opposite
+mistake once already: Cboe's file header is honest about when the *file* was
+written and was read as when the *prices* were true, which understated the age
+by exactly 900 seconds on every cycle.
 
 **Pure.** No network, no clock, no configuration. The caller fetches, this
 decides, so the decision can be tested against a captured row rather than
@@ -272,28 +327,55 @@ def apply_overlay(snap: ChainSnapshot, overlays: dict[str, Any], *,
             sources.append(("open_interest", ov.source))
             ois += 1
 
-        # ---- sizes, and only at a price level both sources quote ----------
+        # ---- sizes, each side on its own, at a level both sources quote ---
+        # Per side, because `sizes_known` is "bid_size is not None AND
+        # ask_size is not None": a row where the chosen source published ONE
+        # side reads as not-known, and gating the whole branch on it wrote
+        # BOTH sides from the vendor -- a published `bid_size=55.0` replaced by
+        # the vendor's 1.0, with `source_of("bid_size")` then claiming the
+        # vendor had supplied a number the book itself had answered. "Fill,
+        # never overwrite" is this module's entire justification.
         bs, as_ = _finite(ov.bid_size), _finite(ov.ask_size)
-        if not quote.sizes_known and bs is not None and as_ is not None:
+        wants_bid = quote.bid_size is None and bs is not None
+        wants_ask = quote.ask_size is None and as_ is not None
+        if wants_bid or wants_ask:
             if _same_market(quote, ov):
-                taken["bid_size"] = bs
-                taken["ask_size"] = as_
-                sources.extend((("bid_size", ov.source), ("ask_size", ov.source)))
-                sizes += 1
+                took_a_side = False
+                # A size is depth resting AT a price. A bid of 0.00 is nobody
+                # bidding, and two sources agreeing that nobody is bidding is
+                # not a level to hang depth on; the simulator caps fills at
+                # displayed size and would read the transferred figure as a
+                # market that exists.
+                if wants_bid and quote.bid > 0:
+                    taken["bid_size"] = bs
+                    sources.append(("bid_size", ov.source))
+                    took_a_side = True
+                if wants_ask and quote.ask > 0:
+                    taken["ask_size"] = as_
+                    sources.append(("ask_size", ov.source))
+                    took_a_side = True
+                if took_a_side:
+                    sizes += 1
             else:
                 mismatch += 1
 
-        if not taken:
-            quotes.append(quote)
-            continue
-
-        # ---- the stamp, attached only to something it dates ----------------
-        if ov.quoted_at is not None:
+        # ---- the stamp, which is a measurement and is kept as one ----------
+        # OUTSIDE the `if not taken` guard, deliberately and at the cost of a
+        # regression test to say so. Whether this row had a gap is a fact about
+        # the chosen source's completeness; how old the vendor says its numbers
+        # are is a fact about time. Letting the first decide whether the second
+        # is recorded threw away the worse measurement on exactly the rows that
+        # needed it least -- see the module docstring.
+        if ov.quoted_at is not None and ov.quoted_at != quote.quoted_at:
             taken["quoted_at"] = ov.quoted_at
             sources.append(("quoted_at", ov.source))
             stamped += 1
             age = max(0.0, (snap.ingest_ts - ov.quoted_at).total_seconds())
             oldest = age if oldest is None else max(oldest, age)
+
+        if not taken:
+            quotes.append(quote)
+            continue
 
         merged = tuple(sorted(set(quote.field_sources) | set(sources)))
         quotes.append(replace(quote, field_sources=merged, **taken))

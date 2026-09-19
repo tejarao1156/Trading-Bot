@@ -210,13 +210,22 @@ class OptionQuote:
     publishes: a **measured** staleness for one contract, rather than the
     hard-coded 900 seconds `ChainSnapshot.assumed_delay_s` stands in with.
 
-    Scoped to the overlaid fields on purpose, and that scope is the whole
-    honesty of it. It dates the numbers listed in :attr:`field_sources`, not
-    ``bid`` and ``ask``, which still came from the snapshot's own source and
-    are still as old as that source says. Reading one as the other is the Cboe
-    header-stamp mistake in a new costume: "the header stamp is honest about
-    when the *file* was written. It says nothing about when the *prices* were
-    true."
+    What it may move, and what it may not. It never refreshes ``bid`` and
+    ``ask``: those came from the snapshot's own source and are exactly as old
+    as that source says, and no second venue's clock can make them younger.
+    :func:`tbot.compute.confidence.assess_data` reads it in **one direction
+    only** -- it may raise the age the data score is computed at, never lower
+    it -- and :meth:`ChainSnapshot.quote_age_for` applies the same rule to the
+    one number ``r9_quote_freshness`` gates on. Reading it in the other
+    direction would be the Cboe header-stamp mistake in a new costume: "the
+    header stamp is honest about when the *file* was written. It says nothing
+    about when the *prices* were true."
+
+    Attached to every row a second source answered about, whether or not that
+    row had a gap to fill. A row's completeness is a fact about the chosen
+    source; how old the second source says its numbers are is a fact about
+    time, and letting the first gate the second discarded the worse
+    measurement on precisely the rows that had nothing else wrong with them.
 
     Timezone-aware or absent. A naive stamp is an error rather than a
     default-to-UTC, and :class:`tbot.data.quote_overlay.Overlay` refuses one at
@@ -259,13 +268,33 @@ class OptionQuote:
         return tuple(name for name, _ in self.field_sources)
 
     @property
-    def age_is_measured(self) -> bool:
-        """Whether a venue stamped the overlaid fields on this contract.
+    def has_vendor_stamp(self) -> bool:
+        """Whether a second source stamped its answer for this contract.
 
-        Per contract, deliberately. ``ChainSnapshot.age_is_measured`` answers
-        the same question about the whole book and must keep answering it
-        about the whole book: a stamp covering twenty contracts is not a
-        statement about two thousand.
+        **Not** named ``age_is_measured``, and that is deliberate. Three
+        different things in this tree could reasonably carry that name and two
+        of them were served to the dashboard under the same JSON key on
+        different endpoints:
+
+        =============================================  =======================
+        ``ChainSnapshot.age_is_measured``              the *publisher* stamped
+                                                       the whole book, so
+                                                       ``data_age_s`` is a
+                                                       subtraction rather than
+                                                       an assumed delay
+        ``OptionQuote.has_vendor_stamp`` (this)        a *second* source
+                                                       stamped *this contract*
+        ``DataAccuracy.staleness_is_measured``         the age
+                                                       ``assess_data`` scored
+                                                       at came from a
+                                                       measurement rather than
+                                                       the assumption
+        =============================================  =======================
+
+        They answer different questions and can disagree in every combination:
+        a book with ``age_is_measured`` False can hold twenty rows with
+        ``has_vendor_stamp`` True and still score at the assumed age, because a
+        measurement that came back *better* than the assumption does not bind.
         """
         return self.quoted_at is not None
 
@@ -630,6 +659,39 @@ class ChainSnapshot:
         ages = [q.measured_age_s(self.ingest_ts) for q in self.quotes
                 if q.quoted_at is not None]
         return max(ages) if ages else None
+
+    def quote_age_for(self, *quotes: OptionQuote) -> float:
+        """The age a **per-order** risk gate should read for these contracts.
+
+        ``data_age_s`` is what the source declares about the *book*: on the
+        live store it is exactly 900 on all 5,339 ``nasdaq_chain`` rows, with
+        ``age_is_measured`` 0 on all 6,080 of its snapshots (queried read-only
+        2026-09-19T19:35Z; the census and its scope are written out in full at
+        :attr:`tbot.compute.confidence.DataAccuracy.staleness_is_measured`).
+        ``r9_quote_freshness`` gates on exactly
+        that number, so the gate has never in its life had a measurement to
+        read -- it has been comparing one constant against another.
+
+        This is the number it should read instead, and it is a **worse-of**,
+        for the same reason :attr:`measured_age_s` is the oldest rather than
+        the median. A second venue stamping *this contract* 40 minutes old is
+        evidence about the very row an order is about to be written against; a
+        second venue stamping it 60 seconds old says nothing about the book's
+        own bid and ask, which came from somewhere else and are still as old as
+        that source says. So the measurement may raise the age and may never
+        lower it.
+
+        Per contract rather than per book, deliberately: the overlay stamps the
+        exact contracts under consideration, and the whole point of a hard gate
+        is that it asks about the thing being bought. Falls straight back to
+        ``data_age_s`` for every row nobody stamped, which today is all of them.
+        """
+        age = self.data_age_s
+        for q in quotes:
+            measured = q.measured_age_s(self.ingest_ts)
+            if measured is not None and measured > age:
+                age = measured
+        return age
 
     @property
     def overlaid_contracts(self) -> int:

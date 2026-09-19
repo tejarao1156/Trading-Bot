@@ -285,7 +285,10 @@ def _best_intent(reading, *, tag: str, rows: list, view: MarketView,
             limit_price=el.price,
             submitted_at=now,
             profit_target=friction * config["target_friction_multiple"],
-            quote_age_s=snapshot.data_age_s,
+            # Worse of the book's declared age and any venue stamp on
+            # THIS contract, so `r9_quote_freshness` gates on a measured
+            # number where one exists. See `ChainSnapshot.quote_age_for`.
+            quote_age_s=snapshot.quote_age_for(quote),
             # `underlying_age_s` is `snapshot.data_age_s` by construction --
             # see `tbot.app.underlying_age_s`, whose own body reads it and
             # nothing else -- read directly here so this module needs

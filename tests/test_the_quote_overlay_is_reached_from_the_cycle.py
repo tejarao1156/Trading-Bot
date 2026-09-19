@@ -124,7 +124,7 @@ def test_the_overlay_is_asked_on_the_chain_fetch_the_engine_actually_calls():
     gap = filled["TSLA260911C00395000"]
     assert gap.source_of("delta") == "webull_quotes"
     assert gap.open_interest == 9000.0 and gap.open_interest_known
-    assert gap.age_is_measured, "no contract carried a measured age"
+    assert gap.has_vendor_stamp, "no contract carried a measured age"
 
 
 def test_the_overlaid_book_is_what_the_rest_of_the_cycle_prices_from(wired):

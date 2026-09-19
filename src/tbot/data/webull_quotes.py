@@ -16,12 +16,28 @@ until that line changes.
 
 *It does NOT make the chain fresher.* The free tier reports
 `delay_minutes: 15` -- 900 seconds, the same delay `nasdaq_chain` already
-assumes. What it adds is that the number is MEASURED rather than asserted:
-across 5,930 chain snapshots on the live store, `age_is_measured` is 0 on every
-single one, and Nasdaq's `data_age_s` is the literal constant 900.0 on all 5,190
-of its rows. R9's freshness gate has fired zero times in 1,512 cycles because it
-has never had a true number to read. That is the gain -- a real stamp, not a
-newer price.
+assumes, and OPRA licenses real-time, so nothing here is real-time and nothing
+here may be described that way. What it adds is that the number is MEASURED
+rather than asserted: queried read-only 2026-09-19T19:35Z, `age_is_measured` is
+0 on all 6,080 rows of the live `chain_summary` and Nasdaq's `data_age_s` is
+exactly 900 on all 5,339 of its own. R9's freshness gate has never fired: 0 of
+the 5,025 rejections in that store carry `R9`, across 2,202 distinct cycle
+stamps. It could not, because it was comparing one constant against another.
+
+That is the gain -- a real stamp, not a newer price -- **and it now reaches the
+gate**, which it did not in the first draft of this feature. Every `OrderIntent`
+in the tree sets `quote_age_s` from `ChainSnapshot.quote_age_for(quote)`, the
+worse of the book's declared age and any venue stamp on *that contract*, rather
+than from `snapshot.data_age_s`. Measured on 2026-09-19 with a modelled perfect
+vendor: of the 20 contracts asked about, R9 refuses 0 at a stamp of 900s or
+1,200s and all 20 at 1,800s and beyond, on both the live Nasdaq book and the
+captured Cboe one.
+
+It changes nothing today. The venue ships disarmed, so nothing carries a stamp
+-- all 174 files in the option-book store are 39 columns and not one has a
+`quoted_at` -- and `quote_age_for` returns `data_age_s` unchanged for an
+unstamped row. The wiring is what makes the gate able to bite once a stamp
+exists, not a change in what it currently refuses.
 
 Measured against ``api.sandbox.webull.com`` on 2026-09-18 with the operator's
 existing credentials -- one contract, HTTP 200::

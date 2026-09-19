@@ -263,8 +263,9 @@ SCHEMA = pa.schema([
     # history stays readable rather than needing a migration.
     #
     # When the venue says this contract's overlaid fields were true. The one
-    # thing no free chain in this tree publishes: `age_is_measured` is 0 on all
-    # 6,069 chain snapshots this bot has ever taken.
+    # thing no free chain in this tree publishes: `age_is_measured` is 0 on
+    # every row of the live `chain_summary` (6,080 of them, queried read-only
+    # 2026-09-19T19:35Z).
     ("quoted_at", pa.timestamp("us", tz="UTC")),
     # That stamp as an age, against the snapshot's own ingest time, so a reader
     # need not carry two clocks to compare it with `data_age_s` beside it.
@@ -396,9 +397,11 @@ def band_rows(snap: ChainSnapshot, asof: dt.date, *,
             "solved_rate_source": rate_source,
             # Per row, not per snapshot: `age` and `measured` above are the
             # book's, and these are this contract's. They differ precisely when
-            # a second source stamped the contracts under consideration, which
-            # is the first time in 6,069 snapshots that any row of this record
-            # carries a staleness somebody measured.
+            # a second source stamped the contracts under consideration,
+            # which would be the first row of this record ever to carry a
+            # staleness somebody measured. Not yet: all 174 files on disk are
+            # 39 columns and NONE carries `quoted_at` at all (2026-09-19), the
+            # venue being disarmed.
             "quoted_at": q.quoted_at,
             "quote_age_s": q.measured_age_s(snap.ingest_ts),
             "field_sources": (";".join(f"{f}={s}" for f, s in q.field_sources)
@@ -772,7 +775,9 @@ def load_option_book(root: str | Path,
                 # assertion: it is what makes a column added later readable
                 # from a file written before it existed. Without it, pyarrow
                 # raises `ArrowInvalid: No match for FieldRef.Name(quoted_at)`
-                # on every one of the 2,945 snapshots already on disk, the
+                # on every snapshot already on disk -- all 174 files are 39
+                # columns and not one carries `quoted_at`, over 2,955 snapshots
+                # and 1,695,664 rows as of 2026-09-19T19:35Z -- the
                 # `except` below swallows it as "unreadable file", and a caller
                 # that asked for the new column gets an empty history with a
                 # warning rather than an error. Verified against the live store:

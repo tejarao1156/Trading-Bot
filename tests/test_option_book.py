@@ -744,9 +744,14 @@ def test_a_column_added_later_does_not_make_every_older_file_unreadable(
     FieldRef.Name(quoted_at)``; the skip swallows it, and a caller asking for
     the new column gets an empty frame and a warning instead of an error.
 
-    Measured on the live store: 2,945 snapshots and 1,690,328 rows were written
-    with 39 columns, and this reader now has 42. Passing ``schema=SCHEMA`` is
-    what makes the older 39 read back as 42 with the three new ones null.
+    Measured on the live store, read-only on 2026-09-19T19:35Z: **every one**
+    of its 174 files is 39 columns and none carries ``quoted_at`` -- 2,955
+    snapshots and 1,695,664 rows -- while this reader now has 42. Those totals
+    grow every cycle and an earlier draft quoted two of them (2,945 and 2,947)
+    that disagreed for no better reason than being counted minutes apart; the
+    claim that has to hold is the "every one", not the count. Passing
+    ``schema=SCHEMA`` is what makes the older 39 read back as 42 with the three
+    new ones null.
 
     Simulated here by writing a file with the columns removed, because the
     suite has no 39-column fixture and will need this guard again the next time

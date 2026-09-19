@@ -1673,8 +1673,9 @@ def measured_quote_candidates(
        under consideration" the measured age is for: a freshness claim about
        rows nobody is pricing is a claim about nothing.
     3. **Contracts blocked *only* by something the source did not publish.**
-       Nasdaq writes ``--`` for open interest on 28.9% of quoted rows, and
-       ``open_interest >= min_open_interest`` then rejects them on a zero that
+       Nasdaq writes ``--`` for open interest on roughly a quarter of quoted
+       rows -- 24.6% of 2,293 measured 2026-09-19, 28.9% on the 2026-09-09
+       capture -- and ``open_interest >= min_open_interest`` rejects them on a zero that
        is ours rather than the vendor's. Unknown is not zero, so the honest
        move is to ask rather than to refuse -- and asking is exactly what fills
        the greek gap, since ``usable_for_gex`` needs a non-zero open interest.
@@ -2004,7 +2005,22 @@ def _opening_drive_intents(
         limit_price=limit,
         submitted_at=now,
         profit_target=friction * config["target_friction_multiple"],
-        quote_age_s=snapshot.data_age_s,
+        # The gate reads the contract it is gating, not the book's
+        # declared constant. `quote_age_for` falls back to `data_age_s`
+        # for every unstamped row and can only ever return a LARGER
+        # number.
+        #
+        # R9 has two halves and only one of them can move. The absolute
+        # check, `quote_age_s > max_chain_staleness_s`, tightens. The
+        # relative check is `underlying_age_s - quote_age_s > 120`, and
+        # `underlying_age_s` below is `snapshot.data_age_s` -- read the
+        # body of `underlying_age_s`, it returns that and nothing else --
+        # so that difference is exactly 0 today and can only go negative
+        # as the measured age rises. A negative lag cannot exceed a
+        # positive limit, so no refusal can turn into a pass.
+        # `test_the_measured_age_cannot_loosen_r9s_relative_lag_half`
+        # fails the build if either of those stops being true.
+        quote_age_s=snapshot.quote_age_for(quote),
         underlying_age_s=underlying_age_s(snapshot, state, result.at),
         meta={"strategy": OPENING_DRIVE,
               # Whether arithmetic moved this limit, recorded at the moment it
@@ -2814,7 +2830,10 @@ def _make_proposer(config: dict, state: DashboardState,
                 limit_price=limit,
                 submitted_at=now,
                 profit_target=friction * config["target_friction_multiple"],
-                quote_age_s=snapshot.data_age_s,
+                # See `_opening_drive_intents`: the per-contract measured
+                # age when a venue supplied one, the book's declared age
+                # otherwise. Worse-of, so R9 only ever tightens.
+                quote_age_s=snapshot.quote_age_for(quote),
                 underlying_age_s=underlying_age_s(snapshot, state, result.at),
                 meta={"repriced": {quote.occ_symbol: rp.theo},
                       # Whether arithmetic moved this limit, recorded where the

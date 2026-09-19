@@ -2496,12 +2496,17 @@ async function refresh(){
     const a=cf.data_accuracy;
     if(a){
       chip($("c-acc"),"data "+a.label,a.score>=.85?"live":a.score>=.6?"warn":"dead");
-      // The age, and whether anybody measured it. `age_is_measured` is 0 on
-      // all 6,069 chain snapshots this bot has ever taken and the page drew
-      // the assumed 900s as though it were a reading. A measurement over a
-      // sample of contracts says how many, because twenty stamped rows and
-      // four hundred are not the same evidence.
-      const measured=a.age_is_measured?"measured":"assumed";
+      // The age, and whether anybody measured it. The book-level flag is 0 on
+      // all 6,080 rows of the live chain_summary (queried read-only
+      // 2026-09-19T19:35Z) and the page drew the assumed 900s as though it
+      // were a reading. A
+      // measurement over a sample of contracts says how many, because twenty
+      // stamped rows and four hundred are not the same evidence.
+      //
+      // `staleness_is_measured`, not `age_is_measured`: /api/market serves
+      // that key for a DIFFERENT question (did the publisher stamp the book),
+      // and `chainChip` above reads it. One name, two meanings, two endpoints.
+      const measured=a.staleness_is_measured?"measured":"assumed";
       const stampedBy=a.measured_age_contracts>0
         ?` <span class="muted">(${a.measured_age_contracts} stamped: ${ago(a.measured_age_s)})</span>`:"";
       const rows=[["Score",`${(a.score*100).toFixed(0)}% (${esc(a.label)})`],

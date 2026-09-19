@@ -150,6 +150,82 @@ def _best_case_overlay(snap: ChainSnapshot, symbols: list[str],
     return out
 
 
+def _r9_refusals(snap: ChainSnapshot, symbols: list[str], config: dict) -> int:
+    """How many of the asked contracts ``r9_quote_freshness`` would refuse.
+
+    The rule itself, evaluated on a real intent, rather than a comparison this
+    script writes out by hand: the whole complaint this answers is that a
+    number was claimed to reach a gate it did not reach.
+
+    ``underlying_age_s`` is ``snapshot.data_age_s`` at both live construction
+    sites -- ``tbot.app.underlying_age_s`` returns exactly that and nothing
+    else -- so it is passed as that here too. It matters for the rule's *other*
+    half: ``lag = underlying_age_s - quote_age_s`` is 0 before the overlay and
+    can only go NEGATIVE as the measured age rises, so a negative lag against a
+    positive ``max_underlying_staleness_s`` can never flip a refusal into a
+    pass. Only the absolute check can move, and only toward refusing.
+    """
+    from tbot.risk.order import Leg, OrderIntent, Side
+    from tbot.risk.rules import RuleContext, r9_quote_freshness
+
+    wanted = set(symbols)
+    ctx = RuleContext(account=None, config=config, now=snap.ingest_ts,
+                      asof=market_date(snap.snapshot_ts))
+    n = 0
+    for q in snap.quotes:
+        if q.occ_symbol not in wanted:
+            continue
+        intent = OrderIntent(
+            legs=[Leg(quote=q, side=Side.BUY)], quantity=1,
+            limit_price=max(q.mid or 0.01, 0.01), submitted_at=snap.ingest_ts,
+            profit_target=1000.0,
+            quote_age_s=snap.quote_age_for(q),
+            underlying_age_s=snap.data_age_s)
+        if not r9_quote_freshness(intent, ctx).passed:
+            n += 1
+    return n
+
+
+def _report_greek_branch_reach(snap: ChainSnapshot, symbols: list[str],
+                               config: dict, asof: dt.date, cap: float) -> None:
+    """Whether the greek-set fill branch has any traffic on this book.
+
+    ``apply_overlay`` fills a greek set only where ``quote.iv <= 0``, which is
+    the condition ``nasdaq_chain._build`` leaves behind when its solve fails.
+    A row like that reaches the branch only if it is also in the asked sample,
+    and the asked sample is chosen by ``measured_quote_candidates``, which
+    requires a mid, a dte inside ``max_dte``, a premium above ``min_premium``,
+    a cost under the affordable cap and a spread inside ``max_spread_fraction``.
+
+    Printed rather than assumed. On both books measured on 2026-09-19 the
+    answer is zero, and a guarded branch with no live traffic should say so on
+    every run rather than be discovered by a reviewer.
+    """
+    wanted = set(symbols)
+    asked_no_iv = sum(1 for q in snap.quotes
+                      if q.occ_symbol in wanted and q.iv <= 0)
+    max_dte = int(config.get("max_dte", 45))
+    min_premium = float(config.get("min_premium", 0.0))
+    max_spread = float(config.get("max_spread_fraction", 1.0))
+    eligible = 0
+    for q in snap.quotes:
+        if q.iv > 0:
+            continue
+        mid = q.mid
+        frac = q.spread_fraction
+        if (mid is not None and mid > 0 and 0 <= q.dte(asof) <= max_dte
+                and mid >= min_premium and mid * 100.0 <= cap
+                and frac is not None and frac <= max_spread):
+            eligible += 1
+    total_no_iv = sum(1 for q in snap.quotes if q.iv <= 0)
+    print(f"  greek-set branch reach: {total_no_iv} rows have iv<=0, "
+          f"{eligible} of those clear dte/premium/cap/spread, "
+          f"{asked_no_iv} are in the {len(symbols)} asked")
+    if asked_no_iv == 0:
+        print("    -> the greek-set fill branch fires ZERO times on this "
+              "book; every gain below is open interest")
+
+
 def report(name: str, snap: ChainSnapshot, config: dict) -> None:
     asof = market_date(snap.snapshot_ts)
     before = assess_data(snap)
@@ -170,6 +246,20 @@ def report(name: str, snap: ChainSnapshot, config: dict) -> None:
     print(f"  candidates asked about: {len(symbols)} of {len(snap.quotes)} "
           f"({len(symbols) / max(len(snap.quotes), 1):.2%} of the book)")
 
+    # The dash rate, re-measured rather than recalled. "36.8% of quoted rows
+    # for volume and 28.9% for open interest" is quoted in eight places in this
+    # tree from a 2026-09-09 capture that is no longer on disk, and it is the
+    # opening justification of `data/quote_overlay.py`. Two populations that
+    # get confused: the WHOLE book, printed here, and the in-band subset the
+    # option-book recorder keeps, which is a different and much lower number.
+    quoted = [q for q in snap.quotes if q.bid > 0 and q.ask > 0]
+    if quoted:
+        vol_dash = sum(1 for q in quoted if not q.volume_known)
+        oi_dash = sum(1 for q in quoted if not q.open_interest_known)
+        print(f"  unpublished on {len(quoted)} two-sided quoted rows: "
+              f"volume '--' {vol_dash} ({vol_dash / len(quoted):.1%}), "
+              f"open interest '--' {oi_dash} ({oi_dash / len(quoted):.1%})")
+
     # WHY the book is short of greeks, because "31% carry none" is one number
     # covering two different problems with different fixes. `usable_for_gex`
     # needs gamma > 0 AND open interest > 0.
@@ -184,6 +274,14 @@ def report(name: str, snap: ChainSnapshot, config: dict) -> None:
     print("    (a genuine zero is not a gap -- it is a contract with no "
           "exposure, and no vendor can fill it)")
 
+    # Whether the greek-set branch of `apply_overlay` has any live traffic at
+    # all. It fires on `quote.iv <= 0`, so a no-gamma row only reaches it if it
+    # ALSO clears mid/dte/premium/cap/spread and gets into the asked sample.
+    # Printed on every run rather than asserted once, because "a component
+    # built, tested and never called is not a feature" is checkable and this is
+    # how it stays checked.
+    _report_greek_branch_reach(snap, symbols, config, asof, cap)
+
     if not symbols:
         print("  nothing clears the hard constraints on this book; "
               "no request would be made and nothing changes")
@@ -191,16 +289,23 @@ def report(name: str, snap: ChainSnapshot, config: dict) -> None:
 
     print()
     print(f"  {'stamp age':>10}  {'data':>6}  {'delta':>7}  {'trade x':>8}  "
-          f"{'greeks':>7}  {'measured?':>9}")
+          f"{'greeks':>7}  {'measured?':>9}  {'R9 blocks':>9}")
     for age in STAMP_AGES_S:
         out, rep = apply_overlay(snap, _best_case_overlay(snap, symbols, age),
                                  asked=symbols)
         after = assess_data(out)
         delta = after.score - before.score
         ratio = after.score / before.score if before.score else float("nan")
+        # The HARD gate, not the soft score. `quote_age_s` on every OrderIntent
+        # in the tree is `snapshot.quote_age_for(quote)`, and R9 refuses above
+        # `max_chain_staleness_s`. Counted over the asked contracts, because
+        # those are the only rows whose age can have moved.
+        blocked = _r9_refusals(out, symbols, config)
+        was_blocked = _r9_refusals(snap, symbols, config)
         print(f"  {age:>9.0f}s  {after.score:>6.3f}  {delta:>+7.3f}  "
               f"{ratio:>7.3f}x  {after.greek_coverage:>7.3f}  "
-              f"{after.age_is_measured!s:>9}")
+              f"{after.staleness_is_measured!s:>9}  "
+              f"{was_blocked:>4} -> {blocked:<4}")
         if age == 900.0:
             print(f"      {rep.describe()}")
             # The effect nobody asked for, and the one that changes WHICH
@@ -209,11 +314,23 @@ def report(name: str, snap: ChainSnapshot, config: dict) -> None:
             # unpublished figure becomes a conservative zero that fails it.
             # Filling that figure can only ever ADMIT contracts, never refuse
             # them, so it is a loosening and has to be counted as one.
+            #
+            # BEST CASE, and the number below is a consequence of the model's
+            # own choice and NOT an upper bound on a plausible vendor answer.
+            # `_best_case_overlay` writes `open_interest=500.0` where the book
+            # published none, and `min_open_interest` is read out below: every
+            # row whose only failure was the unpublished figure is admitted by
+            # construction. A vendor answering 150 would admit none of them.
+            # Quote this as "what filling every unpublished open interest with
+            # a figure above the gate would admit", never as a measured
+            # loosening.
             was = sum(1 for q in snap.quotes if passes_liquidity(q, config))
             now_ = sum(1 for q in out.quotes if passes_liquidity(q, config))
             print(f"      R3-liquid contracts in the whole book: {was} -> "
-                  f"{now_} ({now_ - was:+d}); filling an unpublished open "
-                  f"interest can only admit, never refuse")
+                  f"{now_} ({now_ - was:+d}) -- BEST CASE: the model answers "
+                  f"open interest 500 against min_open_interest "
+                  f"{config['min_open_interest']:.0f}, so every row blocked "
+                  f"only by an unpublished figure is admitted by construction")
 
     # The greek half on its own, because the PRD's "+0.078" assumes the WHOLE
     # book reaches 100% coverage and the venue answers twenty symbols a
@@ -245,6 +362,18 @@ def report(name: str, snap: ChainSnapshot, config: dict) -> None:
         print()
         print(f"  the {len(observed)} trade scores this bot has actually "
               f"recorded run {lo:.4f} to {hi:.4f}, median {mid:.4f}")
+        # ESTIMATE, and the label is not modesty. The scores are real and
+        # recorded; the multiplier is computed from TODAY's book, whose greek
+        # coverage and two-sided share are not those of the books that produced
+        # them. What is sound is the FORM: `score_contract` closes the product
+        # as `conviction * flow * precedent * regime * gamma * data`
+        # (compute/decision.py), so the data term is a straight multiplier and
+        # the `min(1.0, ...)` clamp does not bind at these levels. What is an
+        # assumption is that the ratio transfers. Never quote the rows below as
+        # a measurement of what the bot did.
+        print("    PROJECTION: today's ratio applied to those past scores. "
+              "The scores are recorded; the ratio is from this book, not "
+              "theirs.")
         print(f"    at a 900s stamp  -> {lo * up:.4f} to {hi * up:.4f}, "
               f"median {mid * up:.4f}")
         print(f"    at a 3600s stamp -> {lo * down:.4f} to {hi * down:.4f}, "
@@ -260,8 +389,9 @@ def report(name: str, snap: ChainSnapshot, config: dict) -> None:
         n0 = sum(1 for c in observed if c >= bar)
         n1 = sum(1 for c in observed if c * up >= bar)
         n2 = sum(1 for c in observed if c * down >= bar)
-        print(f"    clearing the {bar:.2f} act threshold: {n0} before, "
-              f"{n1} at a 900s stamp, {n2} at a 3600s stamp")
+        print(f"    clearing the {bar:.2f} act threshold: {n0} measured, "
+              f"{n1} projected at a 900s stamp, {n2} projected at a 3600s "
+              f"stamp")
 
 
 def _observed_confidences() -> list[float]:

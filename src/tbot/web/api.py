@@ -2788,9 +2788,10 @@ def _age_at_least_s(snap, now: dt.datetime) -> float | None:
 
     `data_age_s` is `ASSUMED_DELAY_S` on every source that publishes no
     timestamp -- a hardcoded 900.0, stamped unconditionally. Measured on the
-    live store: `age_is_measured` is 0 on all 6,015 chain snapshots this bot has
-    ever taken, and `nasdaq_chain.data_age_s` is the literal constant 900 on all
-    5,275 of its rows.
+    live store: `age_is_measured` is 0 on all 6,080 rows of `chain_summary` and
+    `nasdaq_chain.data_age_s` is exactly 900 on all 5,339 of its own, queried
+    read-only 2026-09-19T19:35Z. "All of the live store", not "ever taken": see
+    `DataAccuracy.staleness_is_measured` for what the archive holds.
 
     Inside the session that assumption is reasonable. Outside it, it is a
     falsehood in the dangerous direction. At 22:21 ET on 2026-09-18 the header
@@ -4569,11 +4570,18 @@ def create_app(state: DashboardState) -> FastAPI:
                 {"score": accuracy.score, "label": accuracy.label,
                  "staleness_s": accuracy.staleness_s,
                  # Whether that staleness was measured or assumed. It has been
-                 # assumed on all 6,069 chain snapshots this bot has ever
-                 # taken, while the page printed it as a fact. "Stale data is
-                 # always visibly stale" cuts both ways: a number nobody
-                 # measured must not be drawn as one somebody did.
-                 "age_is_measured": accuracy.age_is_measured,
+                 # assumed on all 6,080 rows of the live `chain_summary`
+                 # (queried read-only 2026-09-19T19:35Z), while the page printed
+                 # it as a fact. "Stale data is always visibly stale" cuts both ways:
+                 # a number nobody measured must not be drawn as one somebody
+                 # did.
+                 #
+                 # `staleness_is_measured`, NOT `age_is_measured`: /api/market
+                 # already serves `age_is_measured` and it means something
+                 # else there -- whether the PUBLISHER stamped the book. Two
+                 # endpoints serving one key for two questions is how a reader
+                 # ends up answering the wrong one.
+                 "staleness_is_measured": accuracy.staleness_is_measured,
                  "measured_age_s": accuracy.measured_age_s,
                  "measured_age_contracts": accuracy.measured_age_contracts,
                  "greeks_from_overlay": accuracy.greeks_from_overlay,
