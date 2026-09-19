@@ -1,0 +1,168 @@
+#!/usr/bin/env python
+"""Is the exit edge real? Replay the live exit ladder on recorded OPRA quotes.
+
+Read-only, offline, and **free**. It reads the Databento downloads already in
+``~/.trading-bot/databento_cache`` and constructs no vendor client: nothing in
+:mod:`tbot.research.opra_cache` or :mod:`tbot.research.intraday_exit_replay`
+can reach a billable endpoint, and ``TBOT_ALLOW_DATABENTO`` is never consulted
+because there is nothing here to arm.
+
+    python scripts/replay_exit_edge.py                 # full report
+    python scripts/replay_exit_edge.py --floor-only    # the identity-free part
+    python scripts/replay_exit_edge.py --cache DIR
+
+**Two halves, because only one of them can be answered today.**
+
+*The break-even floor* needs prices and nothing else, so it runs now. It says
+what win rate the exit ladder's own geometry requires against the friction these
+sessions actually printed -- ``0.5 + c/P`` -- and any exit edge has to beat it.
+
+*The replay itself* needs to know which contract each ``instrument_id`` is, and
+that is not on this disk. It refuses, and prints the exact request the operator
+would have to make. It does not guess a strike from a price, infer an expiry, or
+run on unidentified contracts.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from tbot.research.intraday_exit_replay import (
+    ReplayConfig,
+    measure_break_even_floor,
+    replay_cached_sessions,
+)
+from tbot.research.opra_cache import (
+    cache_dir,
+    discover,
+    iter_minutes,
+    opra_sessions,
+)
+from tbot.research.opra_symbols import (
+    SYMBOL_MAP_FILENAME,
+    FixtureResolver,
+    SymbolMapMissing,
+    build_symbol_map,
+    load_resolver,
+)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--cache", default=None,
+                    help="cache directory (default: ~/.trading-bot/databento_cache)")
+    ap.add_argument("--floor-only", action="store_true",
+                    help="only the identity-free break-even measurement")
+    ap.add_argument("--prove-pipeline-with-fixture-identity", action="store_true",
+                    dest="prove",
+                    help=("run the whole replay over the real recorded sessions "
+                          "with MADE-UP contract identity, to exercise the code "
+                          "path end to end. Produces NO finding and always exits "
+                          "non-zero"))
+    ap.add_argument("--build-map", metavar="DEFINITIONS_CSV", default=None,
+                    help=("build symbol_map.json from a Databento `definition` "
+                          "CSV and exit; this is step 3 of the operator request "
+                          "printed when no map exists, and it spends nothing"))
+    args = ap.parse_args(argv)
+    cache = args.cache
+
+    if args.build_map:
+        out = (Path(cache) if cache else cache_dir()) / SYMBOL_MAP_FILENAME
+        mapping = build_symbol_map(args.build_map, out=out)
+        print(f"wrote {len(mapping):,} instrument ids to {out}")
+        return 0
+
+    slices = discover(cache)
+    if not slices:
+        print("no cached Databento slices found; nothing to replay",
+              file=sys.stderr)
+        return 1
+
+    print("=" * 78)
+    print("CACHED SLICES  (already paid for; this script spends nothing)")
+    print("=" * 78)
+    for sl in slices:
+        print(f"  {sl.describe()}")
+
+    sessions = opra_sessions(cache)
+    print(f"\n{len(sessions)} OPRA session(s) will be used, one slice each: "
+          f"{', '.join(str(d) for d in sessions)}")
+    dropped = [s for s in slices
+               if s.schema == "cbbo-1m" and s not in sessions.values()]
+    for sl in dropped:
+        print(f"  NOT used (a subset of a wider slice for the same session, "
+              f"counting it twice would double-weight those minutes): {sl.path.name}")
+
+    cfg = ReplayConfig.from_live_config()
+    print(f"\nhard constraints, read from the live config (profile "
+          f"'{cfg.profile}'): {cfg.as_dict()}")
+
+    print("\n" + "=" * 78)
+    print("BREAK-EVEN FLOOR  (needs prices only -- no contract identity)")
+    print("=" * 78)
+    print("A win pays 0.5P - c and a loss costs 0.5P + c, so the exit ladder's")
+    print("own geometry needs a win rate of 0.5 + c/P. Measured over every")
+    print("contract-minute that clears the hard constraints:")
+    for _day, sl in sessions.items():
+        print(f"  {measure_break_even_floor(sl, config=cfg).describe()}")
+
+    if args.floor_only:
+        return 0
+
+    print("\n" + "=" * 78)
+    print("INTRADAY EXIT REPLAY")
+    print("=" * 78)
+    fixture = False
+    try:
+        resolver = load_resolver(cache)
+    except SymbolMapMissing as exc:
+        if not args.prove:
+            print("REFUSED -- no contract identity, and this replay will not "
+                  "invent one.\n")
+            print(exc)
+            return 2
+        # The harness path. It exists because "run the code against live data
+        # before believing it works" is this repository's own practice and five
+        # real bugs here were invisible to review, and because the only live
+        # data available is quotes with no identity attached. What comes out is
+        # a proof that the pipeline runs, and nothing else: every row carries
+        # provenance="fixture" and `summarise` publishes no statistic off it.
+        fixture = True
+        expiry = max(sessions) + dt.timedelta(days=7)
+        ids: set[int] = set()
+        for sl in sessions.values():
+            for _minute, quotes in iter_minutes(sl.path):
+                ids.update(q.instrument_id for q in quotes)
+                break                      # the first minute names the whole book
+        resolver = FixtureResolver.arbitrary(ids, expiry)
+        print("!" * 78)
+        print("PIPELINE PROOF ONLY -- CONTRACT IDENTITY IS MADE UP.")
+        print("The quotes below are real and recorded; which contract each one")
+        print("is, is not. Nothing here is a measurement of anything, and the")
+        print("report at the end refuses to publish a margin for that reason.")
+        print("!" * 78)
+
+    summary = replay_cached_sessions(resolver, directory=cache, config=cfg)
+    for session in summary.sessions:
+        print(f"  {session.describe()}")
+        for anomaly in session.anomalies:
+            print(f"    anomaly: {anomaly}")
+    print("\nwhere this replay knowingly differs from the live path:")
+    for line in summary.sessions[0].divergences if summary.sessions else ():
+        print(f"  - {line}")
+    print()
+    if summary.report is not None:
+        print(summary.report.summary())
+        print(f"exit reasons: {summary.report.exit_reasons}")
+    # Non-zero on the harness path so a fixture run can never be mistaken for a
+    # successful measurement by anything that reads an exit code.
+    return 3 if fixture else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
