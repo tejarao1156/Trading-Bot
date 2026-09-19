@@ -65,7 +65,54 @@ The last row is **Saturday** — open interest did not move at all, which is
 exactly what T-1 data should look like on a non-trading day, and is a check on
 the method.
 
-*A full measurement of whether this moves **GEX** (which is OI-weighted, so
+### Does 15 minutes change the VALUE? **Yes — and by more than a whole trade.**
+
+Computed from the live spot and the repo's measured 44.5% at-the-money implied
+volatility. **A one-sigma TSLA move over 15 minutes is $2.00** — which
+independently reproduces the $2.05 in `compute/repricer.py`'s docstring, so the
+repo's own figure checks out.
+
+An option's price error is `delta × that move × 100`:
+
+| delta | error on a 1σ move (≈32% of the time) | error on a **median** move |
+|---|---|---|
+| 0.10 | $20.03 | $13.51 |
+| **0.26** — a typical buy | **$52.09** | **$35.13** |
+| 0.50 — at the money | $100.17 | $67.56 |
+| 0.65 | $130.22 | $87.83 |
+
+Against the measured bid-ask cost of **$15–46 per round trip** (~$30 typical):
+
+* a typical 0.26-delta contract: median error **1.2× the spread**, 1σ error **1.7×**
+* at the money: median error **2.2× the spread**, 1σ error **3.3×**
+
+**And here is the number that settles it.** Measured across our 13 real round
+trips, the average **loss** is **−$27.30** and the average **win** is **+$87.42**.
+
+* a median 15-minute error on a 0.26-delta contract is **$35 — 129% of an
+  average losing trade**
+* at the money it is **$68 — 247%**
+
+**So the staleness error is larger than the entire average loss.** Every exit
+fires on that mark: the ratcheting stop and the profit target both trigger off
+it, and live exits fired at 22, 25, 33, 39 and 67 minutes. A 15-minute-stale
+price inside a 22-minute hold is most of the trade.
+
+### But note which staleness this is
+
+This is about **QUOTES**, not open interest. They are different numbers doing
+different jobs:
+
+| | how stale | what it feeds | does it change value? |
+|---|---|---|---|
+| **Quotes (bid/ask)** | **15 min** | the mark → **every exit**, and the entry limit | **YES — $35–68/contract, more than an average loss** |
+| **Open interest** | **a day** | GEX → the `flow` factor, and R3's floor of 200 | **No, not directly** — it never touches the price paid or the exit taken |
+
+Open interest being a day old is a **ranking and sizing** question, not a
+pricing one. It cannot cost you money on a fill. The 15-minute quote delay can,
+and does.
+
+*A full measurement of whether a day-old open interest moves **GEX** (which is OI-weighted, so
 per-contract drift is not the answer) and whether a 15-minute-old quote changes
 any **decision** is in `docs/ANSWER-does-staleness-matter.md`.*
 
