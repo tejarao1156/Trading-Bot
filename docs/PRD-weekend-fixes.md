@@ -64,43 +64,63 @@ What the data fixes DO buy is real: they lower the bar news must clear.
     news needed, data at 0.630   →  64%
     news needed, data at 0.738   →  54%
 
-### 1.3 News CAN clear the bar — and the route runs through filings
+### 1.3 News CAN clear the bar — and there is exactly one route
 
-Measured on today's 2,195 relevant items:
+> **REVISED after the validation sweep.** The first version of this section
+> proposed adding Reuters/AP/Bloomberg as the highest-value work. **That was
+> wrong**, and the measurement below is why. It is the fifth correction to my own
+> work this session and the most consequential: it removes the single most
+> expensive item from the weekend plan.
 
-    2,683 items → 2,195 TSLA-relevant → 106 clusters
-      76 of 106 clusters hold exactly one item
-     102 of 106 hold exactly one origin
-       2 of 106 have two or more independent publishers
+**What the scorer actually does.** `r` is `max(i.reliability)` over the cluster
+— the **delivering feed's** prior, not the publisher's. And tier-1 short-circuits
+corroboration entirely (`news.py`):
 
-    best multi-origin cluster today:  3 origins, c=0.57, but 8 hours old
-                                      0.50 × 0.57 × 0.37 = 0.105
+    if any(i.is_tier1 for i in cluster.items):
+        c = 1.0
 
-The arithmetic of what would clear:
+**The recorded history.** 473 clusters stored, **max confidence 0.3340, and not
+one has ever reached 0.40.** The news path has never cleared its floor.
 
-| | r × c × d | vs 40% |
-|---|---|---|
-| tier-1, 3 origins, fresh | 0.75 × 0.57 × 0.90 = 0.385 | short by 0.015 |
-| tier-1, 4 origins, fresh | 0.75 × 0.70 × 0.90 = **0.472** | clears |
-| **sec_edgar 8-K, 4 origins, fresh** | 1.00 × 0.70 × 0.90 = **0.630** | clears |
+**Why — and this is the finding.** The high-reliability feeds are generic wire
+firehoses that do not carry Tesla:
 
-And with both free data fixes applied (data 0.738), an 8-K corroborated by four
-outlets inside ninety minutes reaches:
+    source            items   Tesla-relevant
+    pr_newswire         157        0   (0.0%)   basement waterproofing, art prices
+    globe_newswire       53        0   (0.0%)
+    marketwatch          20        0   (0.0%)
+    cnbc                 44        1   (2.3%)
+    sec_edgar            40       40   (100%)
 
-    0.630 × 0.95 × 1.05 × 0.738 = 0.464   against the 0.40 bar   ✅
+Everything that reliably carries Tesla is low-reliability — `bing_news` 0.50,
+`electrek` 0.50, `notateslaapp` 0.50. Reclustering the whole live corpus and
+scoring every cluster at its own `first_seen` (D=1.0, the most generous instant
+it will ever have), **the best non-tier-1 cluster reaches 0.428** against the
+0.637 news needs at data 0.63.
 
-**That is the first realistic route to this bot ever trading on news**, and it
-exists only because `FILING_8K` became reachable tonight — filings now carry
-`r = 1.00` and a 90-minute half-life instead of being scored as ordinary
-headlines on a six-hour clock.
+**So adding general news outlets cannot work.** More 0.50–0.75 sources produce
+more clusters that cannot clear the bar. Dropped from the plan.
 
-**A correction made while writing this.** I hypothesised that 651 relevant items
-(30%) carrying no `origin_domain` were discarded corroboration and the cheapest
-win available. **They are not.** Every one unwraps to `msn.com`, itself an
-aggregator whose URL names no publisher, and `origin_from_url` returns `None`
-deliberately: *"unknown, not the aggregator, and not invented."* Recovering them
-means fetching 651 URLs a day to resolve publishers — cost and a terms-of-service
-question, for evidence the rule is right to refuse. **Dropped from this PRD.**
+**The one route that does work:**
+
+    a Tesla 8-K through sec_edgar
+      r = 1.00   (tier-1 prior)
+      c = 1.00   (tier-1 short-circuit — no second outlet needed at all)
+      d ≈ 0.90   (inside its 90-minute half-life)
+              →  confidence ≈ 0.90, against a 0.40 bar
+
+It clears **more than twice over**, and needs no corroboration, because the
+filing IS the primary source.
+
+**Why it has never fired:** Tesla files 8-Ks a median of **21 days apart**, and
+this bot has been running about two weeks. All 40 `sec_edgar` items in the store
+are historical archive pulls with D ≈ 0 — the decay function working correctly on
+old filings, not a defect.
+
+**What this means for the weekend.** The expensive news work is cancelled. What
+replaces it is cheap: prove the route end to end before it fires for real, and
+instrument the path so that when a filing lands we can see what happened. The
+bot is already configured to catch it.
 
 ---
 
@@ -109,17 +129,21 @@ question, for evidence the rule is right to refuse. **Dropped from this PRD.**
 Effort is my estimate. **TRADING-PATH** items are read by a risk rule, the
 proposer or an exit; **DISPLAY-ONLY** items cannot change what the bot buys.
 
-### A. News — the only thing that moves the bar
+### A. News — cut from ~12 h to ~6 h by the sweep
 
 | # | item | effort | path |
 |---|---|---|---|
-| **A1** | **Instrument the news path end to end** — log and serve, per cycle, the best cluster's `r`, `c`, `d`, its origin count, and *which term capped it*. Today the panel says "needs a second outlet" but nothing records how close any story got, so there is no record to improve against | 4 h | DISPLAY-ONLY |
-| **A2** | **Add independent outlets — robots.txt checked FIRST.** Candidates: Reuters, AP, Dow Jones, Bloomberg. **No host is added on the strength of a 200 response**: this repo has three recorded breaches added exactly that way. Each candidate gets its robots.txt read and recorded before a line of code | 6 h | TRADING-PATH |
-| **A3** | **Verify the 8-K route works** — synthesise a filing cluster with 4 origins through the real scorer and confirm it reaches 0.63. Pure test; proves §1.3 rather than asserting it | 2 h | DISPLAY-ONLY |
+| **A1** | **Prove the 8-K route end to end.** Synthesise a *fresh* `sec_edgar` filing through the real `cluster_items` + `score_cluster` + the desk, and assert it reaches ≥0.85 and produces a directional reading. This is the only route that can clear the bar and **it has never once executed** — it must not first run for real on a live filing | 3 h | DISPLAY-ONLY (test) |
+| **A2** | ~~Add independent outlets~~ **CANCELLED.** The sweep measured it: high-reliability feeds carry 0 Tesla items, and the best non-tier-1 cluster in the entire corpus reaches 0.428 against a 0.637 need. More general outlets cannot clear the bar | ~~6 h~~ | — |
+| **A3** | **Instrument the path** — record per cycle the best cluster's `r`, `c`, `d`, origin count and capping term, so that when a filing lands there is a record of what happened rather than an inference | 3 h | DISPLAY-ONLY |
+| **A4** | **`/api/blockers` says `reachable: true` against a ceiling this source list cannot produce.** It computes the ceiling assuming news can reach 1.0 — true *only* for a tier-1 item — so the panel tells you to "wait for a strong enough story" when what it should say is "wait for a filing". Publish the measured ceiling beside the theoretical one | 4 h | DISPLAY-ONLY |
 
-**A1 first, and it is not a placeholder.** There is currently no record of how
-close any story has come. Without it, A2 is unmeasurable — we would add feeds and
-have no way to say whether corroboration improved.
+**A4 is new, found by the sweep, and it is the same defect class as "a 200
+response is not health":** the panel whose entire job is naming the constraint
+is naming the wrong one. It says *"needs a second independent outlet"* because
+corroboration is locally the smallest term — but a second outlet on a
+0.50-reliability story still cannot clear the bar, and a tier-1 filing needs no
+second outlet at all.
 
 ### B. Data quality — lowers the news bar from 64% to 54%
 
@@ -205,9 +229,10 @@ have no way to say whether corroboration improved.
 
 | item | moves the trade score? | what it actually buys |
 |---|---|---|
-| A1 | no | the record needed to tell whether A2 worked |
-| A2 | **yes — the only one that can** | corroboration; the route in §1.3 |
-| A3 | no | proof the 8-K route is real |
+| **A1** | **no — but it protects the only route that can** | proof the 8-K path works before it fires for real |
+| A2 | cancelled | — |
+| A3 | no | a record of what happened when a filing lands |
+| A4 | no | the blockers panel stops naming the wrong constraint |
 | B1 | +0.012 | lowers the news bar 64% → ~57% |
 | B2 | +0.005 | lowers it further; restores a broken cross-check |
 | C1 | no | honest costs; the last $0.48 |
@@ -216,23 +241,29 @@ have no way to say whether corroboration improved.
 | C4 | no | removes a config key that lies |
 | D1, D2 | no | outages become reviewable |
 
-**Only A2 can make the bot trade.** Everything else is correctness, honesty and
-lowering the bar A2 must clear. That is worth saying plainly so the weekend is
-not spent on the easy items and called progress.
+**Nothing on this list makes the bot trade.** The one thing that can is a Tesla
+8-K, and the bot is already configured to catch it — A1 exists to prove that
+before it happens rather than after. Everything else is correctness and honesty.
+Saying so plainly is the point of this section: a weekend spent on the easy
+items is not progress toward trading, and should not be reported as such.
 
 ---
 
 ## 6. Order, and the stop line
 
-    Sat  A1  instrument the news path          4 h   DISPLAY-ONLY
-         C4  the lying config key              1 h   TRADING-PATH
-         C3  staleness ceiling                 2 h   TRADING-PATH
-         C1  fee model                         3 h   TRADING-PATH
-    Sun  A2  robots.txt checks, then outlets   6 h   TRADING-PATH
-         B1  greeks from Webull                8 h   TRADING-PATH
-         A3  prove the 8-K route               2 h   DISPLAY-ONLY
-    Mon  C2  cancelled orders                  4 h   DISPLAY-ONLY
-    (am) D1/D2 writers                         5 h   DISPLAY-ONLY
+    Sat  A1  prove the 8-K route              3 h   DISPLAY-ONLY (test)
+         C4  the lying config key             1 h   TRADING-PATH
+         C3  staleness ceiling                2 h   TRADING-PATH
+         C1  fee model                        3 h   TRADING-PATH
+    Sun  A4  blockers names the right thing   4 h   DISPLAY-ONLY
+         B1  greeks from Webull               8 h   TRADING-PATH
+         A3  instrument the news path         3 h   DISPLAY-ONLY
+    Mon  C2  cancelled orders                 4 h   DISPLAY-ONLY
+    (am) D1/D2 writers                        5 h   DISPLAY-ONLY
+         B2  cross-source agreement           4 h   TRADING-PATH  (only if
+                                                    Sunday's stop line allows)
+
+    A2 cancelled by the sweep: ~6 h returned to the budget.
 
 **STOP LINE: nothing TRADING-PATH ships after Sunday 20:00 ET.** That leaves a
 full night before Monday's open, with the service restarted and at least one
@@ -261,9 +292,27 @@ same procedure as the fourteen commits already landed today.
 
 ---
 
-## 8. Still outstanding
+## 8. The sweep reported, and it changed this document
 
-An adversarial validation sweep across these four dimensions is running and had
-not reported when this was written. Anything it contradicts will be corrected
-here rather than quietly dropped — three of my own claims have already needed
-that this session, and the fourth is in §1.3 above.
+13 agents across four dimensions, each finding attacked by two independent
+skeptics. Two of its findings materially changed the plan and both are folded in
+above rather than appended:
+
+* **§1.3 rewritten.** The sweep measured what I had asserted, and A2 — adding
+  Reuters/AP/Bloomberg, the most expensive item on the original plan — is
+  **cancelled**. High-reliability feeds carry zero Tesla items; the best
+  non-tier-1 cluster in the whole corpus reaches 0.428 against a 0.637 need.
+  Roughly six hours returned to the budget, and a wrong priority removed.
+* **A4 added.** `/api/blockers` publishes `reachable: true` from a ceiling that
+  assumes news can reach 1.0. Nobody had looked at that endpoint.
+
+One of the sweep's own claims was itself too strong and is not reproduced here:
+it argued the bar is *arithmetically* unreachable without tier-1. It is not —
+`pr_newswire` and `globe_newswire` are enabled at 0.85 and three such origins
+would clear it. They simply never carry Tesla. That is a **source-coverage**
+fact, not an impossibility, and the distinction matters because coverage can
+change while arithmetic cannot.
+
+That makes five corrections to my own work this session. They are listed rather
+than smoothed over because the pattern is the point: on this system the
+confident claim is the one to check.
