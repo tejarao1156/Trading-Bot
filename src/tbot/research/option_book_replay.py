@@ -35,9 +35,16 @@ about **fifteen minutes** behind the market, which is the whole reason
 :mod:`tbot.compute.freshmark` exists. Indexing the book by ``snapshot_ts`` and
 pricing exits off it -- which the first draft of this module did -- sells a
 position at the price it had fifteen minutes earlier while buying it at the
-price the account really paid. On this data that produced **+$244.67 against the
-bot's +$208.11**: a $37 "edge" that was entirely a clock error, in the one
-direction that flatters the strategy.
+price the account really paid.
+
+**What that cost, stated exactly rather than as a slogan.** The first draft sold
+TSLA260921C00375000 into a $1.48 bid at an instant the market for it was $0.76,
+and over the eleven covered trips it reported a ladder-minus-bot difference of
+**+$37.00** where the correctly clocked replay reports **+$51.00**. The
+direction of that gap is not the point and neither figure is significant. The
+point is that the fills were taken at prices that did not exist when they were
+taken, so the run had measured the shape of a lag rather than the shape of an
+exit -- and on a different sample the same defect lands the other way.
 
 **Measured, not assumed.** Every observation here is placed at
 ``snapshot_ts - data_age_s`` -- the row's *own* stated age -- and that placement
@@ -58,14 +65,38 @@ median **+$0.01 above** the aligned ask on entry and **-$0.01 below** the
 aligned bid on exit -- both in the direction crossing a spread puts them, which
 is the shape a correct alignment must have.
 
-``data_age_s`` is an **assumption**: ``age_is_measured`` is false on all
-1,701,527 rows and ``publisher_stamped`` is false on all of them, so no vendor
-stamped these quotes. The table above is what makes the assumption usable -- it
-is checked against fills the book never saw, rather than believed.
+``data_age_s`` is an **assumption**: ``age_is_measured`` is false on every row
+and ``publisher_stamped`` is false on every row, so no vendor stamped these
+quotes. The table above is what makes the assumption usable -- it is checked
+against fills the book never saw, rather than believed.
 
 On that clock the book is a clean tape: **384-388 observations per traded
 contract inside regular hours**, median gap **60.1 s**, p90 103-112 s, max
 184-191 s, and **zero** non-advancing stamps.
+
+What is on disk, measured 2026-09-19
+------------------------------------
+
+**157 files, 1,702,060 rows**, in ``date=YYYY-MM-DD`` partitions for 2026-09-16
+through 09-19 (Eastern). The recorder is still running, so a later count is
+larger; every figure in this docstring is stamped with when it was taken rather
+than written as though it were fixed. For each of the six contracts the account
+traded on 09-17 and 09-18 the book holds **1,138-1,233 snapshots per
+contract-day, 100% two-sided**, at a capture cadence whose median gap is 60.18 s.
+
+**151 of those 157 files are 39 columns and 6 are 42.** ``quoted_at``,
+``quote_age_s`` and ``field_sources`` were added hours ago, and
+``pq.read_table(path, schema=SCHEMA)`` fills them as NULL on a file written
+before they existed. They are read as ``None`` here and never as ``0.0``: a
+quote whose age nobody measured is not a quote that is zero seconds old. On this
+disk today every one of the three is null on every row, **including in the six
+wide files** -- so the webull overlay's provenance columns exist and are empty,
+and that is reported rather than assumed either way.
+
+Displayed sizes are absent on ``nasdaq_chain`` and present on ``cboe_delayed``:
+measured, 150 of the 1,233 snapshots on a traded contract-day carry a bid and
+ask size and the other 1,083 carry neither. Absent is ``None`` everywhere here.
+Reading it as zero once made every order in this project look unfillable.
 
 The five disciplines this measurement stands or falls on
 --------------------------------------------------------
@@ -126,6 +157,32 @@ What this is NOT, stated before any number it produces
 * **Two sessions is not a sample of sessions.** Every covered trip is from
   2026-09-17 or 2026-09-18, and trips inside one session share its regime almost
   completely, so the effective sample is nearer two than eleven.
+
+Upstream and downstream, named before this is called finished
+------------------------------------------------------------
+
+*The writer, and the cycle it runs on.* Two of them.
+:class:`tbot.storage.option_book.OptionBookRecorder` writes the parquet from
+``Application._record_history``, which runs after ``engine.tick`` has returned,
+once every ``cycle_seconds`` (60). The ledger's fills are written by the engine
+as they fill, and paired into round trips by
+:func:`tbot.storage.roundtrips.load_round_trips` -- the repository's one
+pairing, called rather than re-written here.
+
+*The reader, and where it is visible.* ``scripts/replay_recorded_book_exits.py``
+prints the whole study and returns a non-zero code while it is below its sample
+floor. ``test_the_recorded_book_replay_is_actually_called_by_something`` walks
+that script's AST, so deleting the call breaks the build rather than leaving a
+subsystem nobody reaches.
+
+*Across a restart.* Nothing. This module holds no state, caches nothing and
+writes nothing: every run recomputes from the disk as it stands. A restart
+changes only that the recorded book is larger than it was.
+
+*Which venue is asking.* Every :class:`TripReplay` carries ``actual_venue``,
+every :class:`VenueArm` is one venue and they are never summed, and
+:attr:`RecordedExitStudy.ladder_venues` names the tiers the ladder's own entries
+were filled at.
 
 It costs nothing and reaches nothing. Every byte is already on this disk,
 written by the bot; the ledger is opened **read-only**. No vendor, no network,
@@ -975,11 +1032,13 @@ def _uncovered(trip: RoundTrip, *, reason: str,
 DIVERGENCES: tuple[str, ...] = (
     "Every observation is placed at snapshot_ts - data_age_s, the instant the "
     "quote was TRUE, never at the capture stamp. Capture-time indexing prices "
-    "an exit fifteen minutes in the past against a real-time entry and "
-    "fabricated +$37 of edge in this module's first draft. data_age_s is an "
-    "ASSUMPTION (age_is_measured is false on all 1,701,527 rows), corroborated "
-    "out of sample against the account's 22 real fills: median |error| $0.02 "
-    "aligned, against $0.39 at capture time.",
+    "an exit fifteen minutes in the past against a real-time entry; this "
+    "module's first draft did that and filled at prices that did not exist "
+    "when they were taken, reporting the same eleven trips at +$37.00 against "
+    "the correctly clocked +$51.00. data_age_s is an ASSUMPTION "
+    "(age_is_measured is false on every row), corroborated out of sample "
+    "against the account's 22 real fills: median |error| $0.02 aligned, "
+    "against $0.39 at capture time.",
     "This does NOT reproduce the fifteen-minute decision handicap live carried. "
     "Live saw each quote ~900s after it was true and corrected it with "
     "tbot.compute.freshmark before the exit rules read it. Here the ladder "

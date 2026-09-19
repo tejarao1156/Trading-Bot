@@ -130,13 +130,14 @@ def _snapshots(tmp_path: Path, rows: list[dict]) -> list:
 # ------------------------------------------------------------------ the clock
 def test_a_recorded_quote_is_placed_when_it_was_true_not_when_it_was_captured(
         tmp_path):
-    """The $37 of edge this module's first draft invented out of a clock.
+    """The clock error this module's first draft shipped, and then measured.
 
     ``snapshot_ts`` is when the cycle captured the row; the quote inside it came
     off a feed about 900 seconds behind. Indexing on the capture stamp sells a
     position at the price it had fifteen minutes earlier, against an entry at
-    the price the account really paid -- and on the real data that produced
-    +$244.67 against the bot's +$208.11.
+    the price the account really paid. On the real data that sold one contract
+    into a $1.48 bid at an instant its market was $0.76, and reported the eleven
+    covered trips at +$37.00 against the correctly clocked +$51.00.
 
     Here the contract falls from $2.00 to $1.00 over the replay window. Placed
     correctly, the position is sold near $1.00; placed at the capture stamp,
@@ -258,7 +259,7 @@ def test_an_absent_displayed_size_is_never_read_as_zero(tmp_path):
 
 def test_a_null_quote_age_on_a_thirty_nine_column_file_is_never_read_as_zero(
         tmp_path):
-    """151 of the 155 files on disk predate ``quote_age_s``.
+    """151 of the 157 files on disk predate ``quote_age_s``.
 
     ``pq.read_table(path, schema=SCHEMA)`` fills the three newer columns as
     NULL, and a quote whose age nobody measured is not a quote that is zero
