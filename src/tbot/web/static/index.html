@@ -2779,9 +2779,20 @@ async function refresh(){
           : esc(String(v.verdict||""));
         // Why it is unknown, where the dash is. A dash with no reason beside
         // it reads as a rendering fault rather than as a finding.
+        // `stale_precorrection`: this row was restored from disk, was written
+        // before a path's net was measured from the fill ledger, and its
+        // figure was the CONTRACT'S cumulative pool -- the live file carried
+        // `mean_reversion: 710.17` against the ledger's $228.67. Withdrawn on
+        // load, and the reason has to reach the page or the dash reads as a
+        // rendering fault. `net_discredited` is deliberately NOT drawn: it is
+        // on the record so the disagreement between two stores is not deleted,
+        // not so anyone can quote it.
         const why={no_ledger:"no ledger joined",
                    partly_unledgered:"only part of this path is in the ledger",
-                   costs_unmeasured:"a cost on this path was never measured"
+                   costs_unmeasured:"a cost on this path was never measured",
+                   stale_precorrection:"withdrawn \u2014 saved before a path's "
+                     +"net was measured from the ledger, so the figure was the "
+                     +"contract's whole run, not this path's"
                   }[v.net_source]||"";
         return `<tr><td>${esc(k)}</td><td>${wins}/${n}</td>`
           +`<td class="${netCls}" title="${esc(why)}">${money(net)}`

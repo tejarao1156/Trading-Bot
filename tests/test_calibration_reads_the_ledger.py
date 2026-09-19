@@ -26,7 +26,6 @@ opposite claims, and `earned_confidence` already refuses to act on `None`.
 Every test here is named after the specific way that goes wrong.
 """
 import datetime as dt
-from pathlib import Path
 
 import pytest
 
@@ -205,21 +204,10 @@ def test_the_loop_reads_the_ledger_it_was_handed_and_never_opens_its_own(
     assert path["net_after_costs"] == pytest.approx(78.90, abs=0.01)
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "NOT WIRED. `Service._learn` calls `loop.recalibrate(...)` without a "
-    "ledger and `build()` constructs `LearningLoop(path=...)` without "
-    "`conn=conn`, so in production every path's net reads `None` -- correct "
-    "and conservative, but unknown rather than measured. The one-line fix is "
-    "`conn=conn` on the LearningLoop construction in src/tbot/app.py, beside "
-    "the existing `dashboard.conn = conn`. src/tbot/app.py is owned by another "
-    "group this round and was deliberately not touched. Delete this marker the "
-    "moment the wiring lands."))
-def test_the_calibrator_is_handed_the_trade_ledger_in_the_app():
-    """A component that is built, tested and never called is not a feature."""
-    src = Path(__file__).resolve().parents[1] / "src" / "tbot" / "app.py"
-    body = src.read_text()
-    assert "LearningLoop(" in body
-    start = body.index("LearningLoop(")
-    assert "conn=conn" in body[start:start + 200], (
-        "the learning loop is built without the ledger, so `recalibrate` can "
-        "never measure a path's net")
+# The production-wiring tripwire moved, and widened, to
+# `test_a_restored_calibration_does_not_republish_its_precorrection_net`:
+# `test_the_calibrator_is_handed_the_trade_ledger_at_both_sites`. This one
+# checked only `build()`, and wiring `build()` without `_learn` is a
+# half-delivery that looks finished -- `build()` decides what the loop can read
+# after a RESTART, `_learn` decides what it reads on the cycle that resolves a
+# lesson. One strict xfail for the pair, not two that can pass separately.

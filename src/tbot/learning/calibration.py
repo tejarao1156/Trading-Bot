@@ -196,13 +196,77 @@ class Calibration:
             band_floors=raw.get("band_floors", {}),
             source_weights=raw.get("source_weights", {}),
             class_direction=raw.get("class_direction", {}),
-            path_performance=raw.get("path_performance", {}),
+            path_performance={
+                k: _restate_stale_path(v)
+                for k, v in (raw.get("path_performance") or {}).items()},
             model_error_abs=raw.get("model_error_abs"),
             adjustments=[Adjustment(**a) for a in raw.get("adjustments", [])],
             updated_at=raw.get("updated_at"),
             observations=int(raw.get("observations", 0)),
             refused_sources=raw.get("refused_sources", {}),
         )
+
+
+MEASURED_NET_SOURCES = frozenset({
+    "ledger", "no_ledger", "partly_unledgered", "costs_unmeasured",
+})
+"""Every value :func:`calibrate` can write into a path's ``net_source``.
+
+A persisted row carrying none of them was written before a path's net was
+measured from the fill ledger, so its ``net_after_costs`` is the sum of
+``outcome.realised_pnl``, which is the CONTRACT'S cumulative pool.
+"""
+
+STALE_PRECORRECTION = "stale_precorrection"
+"""What a restored pre-ledger path row reports instead of a number."""
+
+
+def _restate_stale_path(entry: dict) -> dict:
+    """Refuse to republish a net that was computed before the ledger join.
+
+    A ``Calibration`` is persisted inside ``lessons.json`` and restored
+    verbatim by ``LearningLoop.load``, which runs in ``build()`` before
+    anything settles. So correcting :func:`calibrate` was not enough: the row
+    the corrected code would never write again is read straight back off disk
+    and served until the next lesson resolves -- and in an ordinary session
+    nothing resolves for the length of the holding window.
+
+    MEASURED on the live store, read-only 2026-09-19. ``~/.trading-bot/
+    lessons.json`` (written 2026-09-18T18:52:46Z) carries
+    ``mean_reversion {n: 4, wins: 3, net_after_costs: 710.17}`` and **no**
+    ``net_source`` key, against the ledger's four matching FIFO round trips at
+    **$228.67**. Loading it into a `LearningLoop` restored all sixteen lessons
+    and republished the 710.17 unchanged. ``/api/learning`` serves
+    ``path_performance`` straight from that object, and the page's explanation
+    is keyed off ``net_source`` -- absent, so no caveat was drawn -- while the
+    colour class keyed off the number's sign, so the figure T2 exists to kill
+    was rendered as a confident green $710.17.
+
+    Unknown is not zero and it is certainly not 3.1x. The number is withdrawn,
+    the reason travels with the row, and the discredited figure is kept under a
+    name nothing renders so the contradiction between the two stores stays on
+    the record rather than being quietly deleted.
+
+    A ``positive`` verdict is demoted with it: ``calibrate`` requires
+    ``net > 0`` before a path may act, so a verdict resting on a withdrawn net
+    is a verdict resting on nothing. ``insufficient`` is left alone -- it is a
+    statement about sample size, which the ledger has no bearing on.
+    """
+    if not isinstance(entry, dict):
+        return entry
+    out = dict(entry)
+    if out.get("net_source") in MEASURED_NET_SOURCES:
+        return out
+    net = out.get("net_after_costs")
+    if net is not None:
+        # Kept, not deleted: two stores disagree, and the disagreement is the
+        # finding. Nothing reads this key -- see the reader in index.html.
+        out.setdefault("net_discredited", net)
+    out["net_after_costs"] = None
+    out["net_source"] = STALE_PRECORRECTION
+    if out.get("verdict") == "positive":
+        out["verdict"] = "unproven"
+    return out
 
 
 def _hit_rate(rows: list[Reflection]) -> float:
