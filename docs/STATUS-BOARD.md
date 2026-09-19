@@ -1,130 +1,123 @@
-# 🟢🔴 Status board — what is live, what is not
+# 🟢🔴 Status board — what is live, what is not, and how to fix it
 
 Measured 2026-09-18 against the running system. 🟢 = real-time and healthy ·
 🟡 = works but degraded · 🔴 = not real-time, or broken
+
+**Fix column legend:** 🛠️ I can fix in code · 🔑 needs you · 🚫 cannot be fixed
 
 ---
 
 ## 📊 MARKET DATA
 
-| | what | actual freshness | source |
-|---|---|---|---|
-| 🟢 | **TSLA stock price** | **4.87s** (p50) | pyth |
-| 🟢 | **TSLA stock price (2nd vote)** | sub-second, agrees to **$0.01** | stockanalysis |
-| 🔴 | **Option chain — bid/ask** | **15 min**, and *assumed* not measured | nasdaq_chain |
-| 🔴 | Option chain — backup | **13 min – 21 hours** | cboe_delayed |
-| 🔴 | Option chain — yahoo | **disabled**, publishes no timestamp at all | yahoo_chain |
-| 🔴 | **Greeks** | 15 min · only **69% coverage** | from the chain |
-| 🔴 | **Open interest** | **T-1 — a full day old** | OCC, once daily |
-| 🔴 | **GEX / gamma** | live spot × **yesterday's** positions | derived |
-| 🔴 | Databento | **194 min behind** — historical product | Databento |
-| 🔴 | marketdata.app | **unusable** — `feed=live` returns 402 | — |
-
-> **Across all 6,015 chain snapshots ever taken, `age_is_measured` = 0.**
-> Nasdaq stamps a constant `900.0` whether the data is 2 minutes or 6 hours old.
+| | what | actual | 🔧 how to fix it | who | effort |
+|---|---|---|---|---|---|
+| 🟢 | **TSLA stock price** | **4.87s** (pyth) | — | — | — |
+| 🟢 | TSLA price, 2nd vote | agrees to **$0.01** | — | — | — |
+| 🔴 | **Option bid/ask** | **15 min** | **🚫 Cannot be fixed free.** OPRA licenses real-time options; every free feed is delayed by rule. Only route is an OPRA entitlement on **production** Webull keys | 🔑 | — |
+| 🔴 | **Chain age is ASSUMED** | constant `900.0` | **🛠️ Fixable now, free.** Webull publishes a real `quote_time`. Adapter is already built — wire it to the candidate list | 🛠️ | ~1 day |
+| 🔴 | Backup chain (cboe) | **13 min – 21 h** | 🛠️ Tighten the staleness gate so a 21-hour snapshot can never be selected. The router already scores by quality; it just has no hard ceiling | 🛠️ | ~2 h |
+| 🔴 | yahoo_chain | disabled, **no timestamp** | **🚫 Leave disabled.** It publishes no timestamp at all, so it is strictly worse than what we run. Not a gap — a correct decision | — | — |
+| 🔴 | **Greeks** | 15 min, **69% coverage** | **🛠️ Fixable now, free.** Webull returns full greeks on every contract it answers for. Fill the 31% gap from it | 🛠️ | ~1 day |
+| 🔴 | **Open interest** | **T-1, a full day** | **🚫 Cannot be fixed.** The OCC publishes once daily pre-open, for the whole market. Every participant has this. Mitigate by weighting intraday **volume** instead | 🛠️ partial | ~1 day |
+| 🔴 | GEX / gamma | live spot × **T-1** OI | 🛠️ Same as above — it inherits the T-1 problem. Label it as T-1 on the panel (already done) and add a volume-based proxy | 🛠️ | ~1 day |
+| 🔴 | Databento | 194 min behind | **🚫 Not a bug.** It is a *historical* product. Correct use is backtesting, not live. $1.96 of $100 spent | — | — |
+| 🔴 | marketdata.app | `feed=live` → 402 | 🔑 Needs a paid plan, **or drop it**. Recommend dropping: Webull covers the same ground free | 🔑 | — |
 
 ---
 
 ## 🔌 WEBULL
 
-| | what | status |
-|---|---|---|
-| 🟢 | **Trading (orders)** | **working** — 24 real fills, reconciled to **$0.00** |
-| 🟢 | **Quote data agrees with our chain** | median difference **$0.000** over 18 contracts |
-| 🟢 | **`quote_time`** | the **only** source that says when prices were true |
-| 🟢 | **`bid_size` / `ask_size`** | present on **18 of 18** — nothing else publishes these |
-| 🟢 | **1-minute option bars** | **works, free** (listed as BLOCKED in requirements — it isn't) |
-| 🔴 | **Real-time options** | **`delay_minutes: 15`** — entitlement has NOT arrived |
-| 🔴 | **Production REST** | **HTTP 401** — sandbox keys rejected |
-| 🔴 | **MQTT streaming** | **`rc 104, Invalid AppKey`** — needs production keys |
-| 🔴 | Entitlement check | **`/app/subscriptions/list` → 404** — impossible to query |
-| 🔴 | Can it replace the chain? | **No** — 20 symbols/request vs 2,212 contracts = 111 calls/cycle |
+| | what | status | 🔧 how to fix it | who | effort |
+|---|---|---|---|---|---|
+| 🟢 | **Trading (orders)** | 24 fills, **$0.00** divergence | — | — | — |
+| 🟢 | Quotes agree with our chain | **$0.000** median over 18 | — | — | — |
+| 🟢 | `quote_time` | the only source with one | 🛠️ **Use it** — see "Chain age is ASSUMED" above | 🛠️ | ~1 day |
+| 🟢 | `bid_size`/`ask_size` | **18 of 18** | 🛠️ Feed into the simulator's fill model (replaces `assumed_size_when_unknown`) | 🛠️ | ~4 h |
+| 🟢 | 1-min option bars | **works, free** | 🛠️ Unblocks E4. Use for measurement and backtesting | 🛠️ | ~1 day |
+| 🔴 | **Real-time options** | `delay_minutes: 15` | **🔑 Confirm your subscription is OPRA *options*, not equity Premium.** Then re-check in market hours | 🔑 | — |
+| 🔴 | **Production REST** | **HTTP 401** | **🔑 Get production API credentials** from Webull's developer portal (separate from the app account) | 🔑 | — |
+| 🔴 | **MQTT streaming** | `rc 104 Invalid AppKey` | 🔑 Same production credentials. **This is the only path that could replace the chain** — no symbol cap, push-based | 🔑 then 🛠️ | ~3 days after keys |
+| 🔴 | Entitlement check | `/app/subscriptions/list` **404** | **🚫 No endpoint exists.** Only test is reading `delay_minutes`. Ask support: *does OpenAPI honour the OPRA subscription, and does it reach sandbox?* | 🔑 | 1 email |
+| 🔴 | Replace the chain via REST | 20/request vs 2,212 | **🚫 Impossible via REST** — 111 calls/cycle, 25.6s of a 60s budget. Use MQTT instead | — | — |
 
 ---
 
-## 🚦 WHY IT IS NOT TRADING
+## 🚦 WHY IT IS NOT TRADING — *the section that matters*
 
-| | factor | value | needed |
-|---|---|---|---|
-| 🔴 | **News** | **15%** — capped by corroboration | **64%** |
-| 🔴 | **Data quality** | **63%** — takes 37% off every score | 100% |
-| 🟢 | Flow | 95% | — |
-| 🟢 | Chart | 105% | — |
-| | **RESULT** | **9.4%** | **40% bar** |
+| | factor | value | needed | 🔧 how to fix it | effort |
+|---|---|---|---|---|---|
+| 🔴 | **News** | **15%** | **64%** | **🛠️ THE fix.** Capped by corroboration — no story has two *independent* outlets. Your 19 feeds heavily overlap (bing_news alone is 5,375 of ~8,000 items). Add genuinely distinct publishers: Reuters, AP, Bloomberg, Dow Jones | ~2 days |
+| 🔴 | **Data quality** | **63%** | 100% | 🛠️ Rises automatically once `quote_time` gives a **measured** age instead of an assumed one, and once a second source is cross-checking | ~1 day |
+| 🟢 | Flow | 95% | — | — | — |
+| 🟢 | Chart | 105% | — | — | — |
+| | **RESULT** | **9.4%** | **40%** | | |
 
 > ⚠️ **Even with PERFECT real-time data the score is 15% against a 40% bar.**
-> Real-time data does **not** unblock trading. **News corroboration does.**
+> **Real-time data does not unblock trading. News corroboration does.**
+> That is why row 1 of this table is the highest-value work in the whole document.
 
 ---
 
 ## ⚙️ SYSTEM HEALTH
 
-| | what | status |
-|---|---|---|
-| 🟢 | Service | **live**, 0 failures, 0 recoveries |
-| 🟢 | Book / ledger | **13 trades, $0.00 divergence** from the venue |
-| 🟢 | Exits | winners **+$87**, losers cut at **−$27** by the ratcheting stop |
-| 🟢 | Restart safety | replay idempotent · R16 tightens · blue-green boot clean |
-| 🟡 | Learning | **4 of 30** observations · nothing acts yet |
-| 🔴 | **Ingest budget** | **666 × INGEST_SLOW** — chain 15.4s vs 15s, **news skipped** |
-| 🔴 | **Fee model** | **33% light** — $0.97 charged vs $1.45 paid |
-| 🔴 | **Cancelled orders** | **26 recorded nowhere** — repricing cost invisible |
-| 🔴 | Closed-market backoff | none — **~88,000 requests** over a weekend for nothing |
-| 🔴 | `source_health` / `market_session` | **empty tables**, never written |
+| | what | status | 🔧 how to fix it | who | effort |
+|---|---|---|---|---|---|
+| 🟢 | Service | live, 0 failures | — | — | — |
+| 🟢 | Book / ledger | **$0.00** divergence | — | — | — |
+| 🟢 | Exits | +$87 win / −$27 loss | — | — | — |
+| 🟢 | Restart safety | idempotent, verified | — | — | — |
+| 🟡 | Learning | **4 of 30** | **🚫 Only time fixes this.** ~4 independent observations/day → ~10 sessions per signal. Cannot be rushed without inventing evidence | — | weeks |
+| 🔴 | **Ingest budget** | **666 × INGEST_SLOW** | **🛠️ Fixable now, free, high value.** Chain takes 15.4s against a 15s budget, and when it blows, **news is skipped** — starving the factor above. Fetch the chain concurrently, or raise the budget | 🛠️ | ~4 h |
+| 🔴 | **Fee model** | 33% light | 🛠️ Read the venue's own fee field per fill; fall back to the measured $1.45/24 constant. Closes the last $0.48 between your two screens | 🛠️ | ~3 h |
+| 🔴 | Cancelled orders | **26 unrecorded** | 🛠️ Record every order's terminal state, not just fills. The `order` table already exists. Then measure what repricing costs | 🛠️ | ~4 h |
+| 🔴 | Weekend backoff | ~88,000 requests | 🛠️ Back off the *expensive fetches* when the market is closed, keep the 60s cycle so grading and the heartbeat stay on time | 🛠️ | ~3 h |
+| 🔴 | Empty tables | `source_health`, `market_session` | 🛠️ `market_session` can be filled from the exchange calendar today. `source_health` needs a writer | 🛠️ | ~3 h |
 
 ---
 
 ## 💰 MONEY
 
-| | | |
-|---|---|---|
-| 🟢 | Webull realised | **+$169.03** — 12 trades |
-| 🟡 | Simulator (paper, pre-venue) | −$65.08 — 1 trade, carried separately |
-| 🟢 | Equity | **$1,103.95** · book flat · 0 open |
-| 🔴 | vs Webull statement | **$0.48 apart** — the fee model (see above) |
-| 🔴 | **Statistical significance** | **+$8.00 ± $16.6/trade = 0.51σ from zero** |
-
-> ⚠️ **13 trades against a floor of 30.** One winning day of four.
-> The record proves the plumbing works. It proves nothing about strategy.
+| | what | value | 🔧 how to fix it |
+|---|---|---|---|
+| 🟢 | Webull realised | **+$169.03**, 12 trades | — |
+| 🟡 | Simulator (paper) | −$65.08, 1 trade | Carried separately by design — never blended again |
+| 🟢 | Equity | **$1,103.95**, flat | — |
+| 🔴 | vs Webull statement | **$0.48 apart** | 🛠️ The fee model — see System Health |
+| 🔴 | Significance | **0.51σ from zero** | **🚫 Only more trades fix this.** 13 against a floor of 30 |
 
 ---
 
-## ✅ FIXED TODAY (14 commits)
+## 🎯 DO THIS NEXT — ranked by value per hour
 
-| | |
-|---|---|
-| 🟢 | Closed trades showed **8 of 13** → now all 13 |
-| 🟢 | A 5-min claim was graded against a **day-old price** after any outage |
-| 🟢 | **One $241 trade counted three times** in the number that gates a strategy |
-| 🟢 | P&L blended simulator with venue → now split per venue |
-| 🟢 | News cluster class set by arrival order; `FILING_8K` unreachable |
-| 🟢 | Header said **"15m old"** about a **6.5-hour-old** price → now `≥6.5h` |
-| 🟢 | 127 restarts in the log, none datable → now dated |
-
----
-
-## 🎯 NEXT — in order of value
-
-| | action | owner |
-|---|---|---|
-| 1️⃣ | **News corroboration** — the only thing that unblocks trading | me |
-| 2️⃣ | **Ingest budget** — free, and it is starving the news | me |
-| 3️⃣ | **Fee model** — closes the last gap between the two screens | me |
-| 4️⃣ | Run `compare_webull_chain.py` **in market hours** Monday | me |
-| 🔑 | Confirm subscription is **OPRA options**, not equity Premium | **you** |
-| 🔑 | Ask Webull: does OpenAPI honour it? does it reach sandbox? | **you** |
-| 🔑 | **Production API credentials** if pursuing real-time | **you** |
+| # | action | who | effort | why it is here |
+|---|---|---|---|---|
+| **1** | **Add independent news outlets** | 🛠️ | ~2 d | **The only thing that unblocks trading.** Nothing else moves the 40% bar |
+| **2** | **Fix the ingest budget** | 🛠️ | ~4 h | Free, and it is *actively starving* #1 by skipping news |
+| **3** | Ask Webull the two questions | 🔑 | 1 email | Decides whether any more money is worth spending |
+| **4** | Wire Webull `quote_time` + greeks | 🛠️ | ~1 d | Measured age instead of assumed; fills the 31% greek gap |
+| **5** | Fee model | 🛠️ | ~3 h | Closes the last gap between your two screens |
+| **6** | Record cancelled orders | 🛠️ | ~4 h | The repricing cost is currently invisible and may exceed the fee gap |
+| **7** | Weekend backoff | 🛠️ | ~3 h | 88,000 pointless requests; also a robots.txt exposure |
+| **8** | Production Webull keys | 🔑 | — | Only route to real-time options **and** to MQTT replacing the chain |
 
 ---
 
 ### 🔴 The single biggest red
 
-**Real-time options data requires a licensed OPRA entitlement on production
-credentials.** Sandbox keys are rejected by both production REST (401) and the
-stream (Invalid AppKey), and no endpoint exists to check an entitlement.
+**Real-time options needs a licensed OPRA entitlement on production credentials.**
+Sandbox keys are rejected by production REST (401) and the stream (Invalid
+AppKey), and no endpoint exists to check an entitlement.
+**Fix: production API credentials + confirmed OPRA options entitlement. Yours.**
+
+### 🟡 The most misleading red
+
+**"Not real-time" is the wrong thing to chase.** With a perfect feed the best
+contract scores **15% against a 40% bar**. The binding constraint is news
+corroboration at 15%, needing 64%.
+**Fix: more independent news outlets. Mine, ~2 days.**
 
 ### 🟢 The single biggest green
 
 **The exits work.** 31% win rate against a 23.8% break-even — a **+7 point
-margin** — produced by a ratcheting stop that cuts losers at −28% while letting
-winners run to +64%. That is machinery, and it repeats.
+margin** — from a ratcheting stop that cuts losers at −28% while letting winners
+run to +64%. **Do not touch this.**
