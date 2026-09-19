@@ -1804,7 +1804,7 @@ class RecordedExitStudy:
         lines.append(kept.describe(
             min_sample=self.min_sample,
             title="PAIRED DIFFERENCE excluding DEGRADED windows "
-                  "(CLAUDE.md rule 5)").replace("\n", "\n"))
+                  "(CLAUDE.md rule 5)"))
         return "\n".join(lines)
 
     def header(self) -> str:
@@ -1855,7 +1855,8 @@ class RecordedExitStudy:
             f"  exit:  account fill - aligned bid, n={len(ext)}, median "
             f"{ext[len(ext) // 2]:+.2f}, worst {max(abs(x) for x in ext):.2f}\n"
             f"  a median in cents is what a correct placement looks like; "
-            f"capture-time placement measures $0.39")
+            f"capture-time placement measures $0.39 -- recompute both, and "
+            f"the lag that minimises the error, with --alignment")
 
     def money(self) -> str:
         """What each arm came to, in dollars, over the trips both could price."""
