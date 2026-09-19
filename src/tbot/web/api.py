@@ -44,7 +44,13 @@ from tbot.data.events import (
     is_in_event_window,
     upcoming_events,
 )
-from tbot.data.news import NewsCluster, score_cluster
+from tbot.data.news import (
+    DEFAULT_HALF_LIFE_S,
+    HALF_LIFE_S,
+    TIER1,
+    NewsCluster,
+    score_cluster,
+)
 from tbot.engine import CycleResult
 from tbot.market_calendar import ET, session_for
 from tbot.ops import instance_lock
@@ -1336,6 +1342,163 @@ def _threshold_in_force(state: DashboardState) -> float:
         except (TypeError, ValueError):
             return ACT_THRESHOLD
     return ACT_THRESHOLD
+
+
+def _news_instrumentation(
+    cluster: NewsCluster | None,
+    score: Any,
+    capping: Mapping[str, Any] | None,
+    now: dt.datetime,
+    *,
+    cluster_count: int,
+) -> dict[str, Any]:
+    """How close the best story of this cycle got, and what stopped it.
+
+    **The defect this exists for.** The bot scored ~300 clusters a cycle and
+    published one rounded number for the best of them. Nothing said what R, C
+    and D were, how many independent origins were behind it, which clock it was
+    decaying on, or which of the three terms was the one holding it down. So
+    after a fortnight in which no story ever cleared the bar there was no
+    record of *how* it failed -- and a term with no record is a term nobody can
+    improve. "Report what was measured" is the whole of this function.
+
+    It measures nothing itself: every number arrives already scored by
+    ``score_cluster``, and the capping term is the one ``/api/news_to_trade``
+    publishes, from the same helper. A second implementation of a decision is a
+    second decision.
+
+    Absent everything is ``available: False`` with a stated reason, never a row
+    of zeroes: "no story scored 0%" and "no story was scored" are different
+    facts and only one of them is about the news.
+    """
+    if cluster is None or score is None:
+        return {
+            "available": False,
+            "cluster_count": cluster_count,
+            "note": ("no Tesla-relevant cluster to score this cycle"
+                     if not cluster_count else
+                     "clusters were built but none could be scored"),
+        }
+    first = cluster.first_seen
+    half_life = HALF_LIFE_S.get(cluster.event_class, DEFAULT_HALF_LIFE_S)
+    items = list(cluster.items)
+    return {
+        "available": True,
+        "cluster_count": cluster_count,
+        "cluster_id": cluster.cluster_id,
+        "headline": items[0].title if items else "",
+        "event_class": str(cluster.event_class),
+        "confidence": round(float(score.confidence), 4),
+        "components": {k: round(float(v), 4)
+                       for k, v in score.components.items()},
+        "origin_count": len(cluster.origins),
+        "origins": sorted(cluster.origins),
+        "item_count": len(items),
+        # The one route that reaches corroboration 1.0 from a single origin.
+        # Published rather than inferred from the origin count, because the
+        # origin count is exactly what got this wrong before.
+        "is_tier1": any(i.is_tier1 for i in items),
+        "age_s": (round((now - first).total_seconds(), 1)
+                  if first is not None else None),
+        "half_life_s": half_life,
+        "capping": capping,
+        "capped_by": score.capped_by,
+        "note": ("R x C x D as `score_cluster` computed it this cycle; the "
+                 "smallest term is what is holding the story down"),
+    }
+
+
+def _recorded_news_ceiling(state: DashboardState) -> dict[str, Any]:
+    """The best news confidence this source list has ever actually produced.
+
+    **The defect this exists for.** ``/api/blockers`` published
+    ``ceiling_with_perfect_news = 1.0 x flow x chart x data`` and called the
+    cycle reachable whenever that cleared the bar. The 1.0 is the *arithmetic*
+    maximum of ``R x C x D``, and it is attainable only by a tier-one item,
+    whose corroboration short-circuits to 1.0 from a single origin. With the
+    live terms the theoretical ceiling came to 0.628 against a 0.40 bar, so the
+    panel reported ``reachable: true`` and "waiting for a strong enough story"
+    on every cycle of a fortnight in which **no story ever got close**: 473
+    clusters recorded, best confidence 0.3340, zero above 0.40. The panel whose
+    entire job is naming the constraint was naming the story when the
+    constraint was the source list.
+
+    So this reads what the source list has *demonstrated*, from the ledger
+    ``news_store.record_cycle`` has been writing every cycle -- peak confidence
+    per cluster, which is deliberately the value a trigger would have fired on
+    rather than the decayed latest one. Provenance travels with it: the number
+    arrives with its sample count and the name of the table it came from, and
+    it is never blended with the theoretical ceiling beside it.
+
+    **Below the sample floor it is reported as insufficient, never as a
+    finding**, and an unreadable or absent ledger is ``available: False`` --
+    not a zero. Unknown is not zero, and "no measurement" must never harden
+    into "the ceiling is nothing".
+
+    Read-only, like everything here, and it never raises: one SELECT under the
+    shared write lock, and a ledger that cannot be read says so.
+
+    **Upstream and downstream, named rather than assumed.** The input is
+    written by ``Application._record_news`` -> ``news_store.record_cycle``,
+    once per 60-second cycle, after ``engine.tick`` has returned; it is gated
+    on ``news_persistence_enabled``, and with persistence off the table stays
+    empty, which reads here as *nothing recorded* and never as *nothing
+    scores*. The connection is the loop's own, handed to the dashboard at
+    ``app.py``'s ``dashboard.conn = conn``. The output is consumed by
+    ``reachLine`` in ``web/static/index.html``, visible in the "Why it is not
+    trading" section on the page's five-second poll. Across a restart the
+    measured ceiling survives, because local disk is the primary store and the
+    ledger keeps each cluster's **peak** confidence rather than its latest --
+    the value a trigger would have fired on. Nothing here is per-venue.
+    """
+    import sqlite3
+
+    out: dict[str, Any] = {
+        "available": False,
+        "best_confidence": None,
+        "sample": None,
+        "sample_floor": MIN_SAMPLE,
+        "sufficient": False,
+        "source": "news_cluster ledger, peak confidence per cluster",
+        "note": ("no news ledger attached, so what this source list has "
+                 "actually produced cannot be read"),
+    }
+    conn = getattr(state, "conn", None)
+    if conn is None:
+        return out
+    try:
+        with write_lock():
+            row = conn.execute(
+                "SELECT max(confidence), count(*) FROM news_cluster "
+                "WHERE confidence IS NOT NULL"
+            ).fetchone()
+        # Indexed rather than named: the loop's connection sets a row factory
+        # and a test's need not, and a panel must not depend on which.
+        best = row[0] if row is not None else None
+        sample = int(row[1]) if row is not None else 0
+    except (sqlite3.Error, IndexError, ValueError, TypeError, KeyError) as exc:
+        log.warning("recorded news ceiling not readable: %s", exc)
+        return {**out, "note": f"the news ledger could not be read: {exc}"}
+
+    if sample <= 0 or best is None:
+        return {**out, "available": True, "sample": sample,
+                "note": ("the news ledger is empty; nothing has been recorded "
+                         "yet, which is not the same as nothing scoring")}
+    sufficient = sample >= MIN_SAMPLE
+    return {
+        "available": True,
+        "best_confidence": round(float(best), 4),
+        "sample": sample,
+        "sample_floor": MIN_SAMPLE,
+        "sufficient": sufficient,
+        "source": "news_cluster ledger, peak confidence per cluster",
+        "note": (
+            f"best of {sample} recorded clusters, each at the peak confidence "
+            f"it ever reached"
+            if sufficient else
+            f"{sample} recorded cluster(s), below the {MIN_SAMPLE}-observation "
+            f"floor: reported as insufficient rather than as a finding"),
+    }
 
 
 # ------------------------------------------------ news -> trade, per story
@@ -4026,12 +4189,21 @@ def create_app(state: DashboardState) -> FastAPI:
         best_news = 0.0
         best_headline = ""
         best_sources = 0
+        # Tracked beside the three above rather than folded into them, so the
+        # instrumentation exists even on a cycle where every cluster scores
+        # 0.0. "The best story rated 0%" is a measurement; leaving the panel
+        # blank there is how a fortnight went by with no record of how close
+        # anything got.
+        best_cluster: NewsCluster | None = None
+        best_score = None
         for cluster in view.clusters:
             sc = score_cluster(cluster, now, ceiling=1.0)
             if sc.confidence > best_news:
                 best_news = sc.confidence
                 best_headline = cluster.items[0].title if cluster.items else ""
                 best_sources = len(cluster.origins)
+            if best_score is None or sc.confidence > best_score.confidence:
+                best_cluster, best_score = cluster, sc
 
         regime_factor = 1.0
         regime_why = "no chart read"
@@ -4048,14 +4220,36 @@ def create_app(state: DashboardState) -> FastAPI:
         assumed_flow = 0.5 if flow_factor is None else flow_factor
         product = best_news * assumed_flow * regime_factor * data_factor
         ceiling = 1.0 * assumed_flow * regime_factor * data_factor
+        threshold = _threshold_in_force(state)
+
+        # Which of R, C and D is actually holding the best story down, read off
+        # the published components by the same helper `/api/news_to_trade`
+        # uses, so the two panels cannot word one constraint two ways.
+        #
+        # It replaces `"needs a second independent outlet" if best_sources < 2`,
+        # which was wrong in both directions. A tier-one filing reaches
+        # corroboration 1.0 from ONE origin -- the only route in this scorer
+        # that clears the bar at all -- and was told to go and find a second
+        # outlet. A two-origin story decaying past its half-life was told
+        # nothing was missing. The origin count says nothing about which term
+        # is smallest; the components say exactly.
+        capping = _capping_term(best_score.components if best_score else None)
+        news_detail = _news_instrumentation(
+            best_cluster, best_score, capping, now,
+            cluster_count=len(view.clusters))
 
         factors = [
             {"name": "news", "value": round(best_news, 3),
              "why": (f"best of {len(view.clusters)} clusters, {best_sources} "
                      f"source(s): {best_headline[:60]}"
                      if best_headline else "no Tesla-relevant clusters"),
-             "fix": ("needs a second independent outlet on one story"
-                     if best_sources < 2 else "")},
+             # Nothing to fix about a story that already clears the bar in
+             # force. A fresh tier-one filing scores ~0.93 with R and C both
+             # pinned at 1.0, so recency is arithmetically its smallest term
+             # and naming it would print "the story is decaying" beside the
+             # one story in this scorer that is ready to trade.
+             "fix": ("" if best_news >= threshold
+                     else (capping or {}).get("fix", ""))},
             {"name": "flow",
              "value": round(flow_factor, 3) if flow_factor is not None else None,
              "why": flow_why,
@@ -4076,22 +4270,73 @@ def create_app(state: DashboardState) -> FastAPI:
         measured = [f for f in factors if f["value"] is not None]
         binding = min(measured, key=lambda f: f["value"]) if measured else None
         binding_name = binding["name"] if binding else "unmeasured"
+
+        # Two ceilings, never blended, each carrying where it came from. The
+        # first is arithmetic: what the product would be if news reached its
+        # maximum of 1.0. The second is evidence: the best any story has
+        # actually reached on this source list, from the news ledger.
+        recorded = dict(_recorded_news_ceiling(state))
+        best_recorded_news: float | None = None
+        if recorded["sufficient"] and recorded["best_confidence"] is not None:
+            # The live cycle counts too. The record must never claim the source
+            # list cannot exceed a number this very cycle has exceeded -- the
+            # ledger is written after the tick, so it lags by one.
+            best_recorded_news = max(
+                float(recorded["best_confidence"]), float(best_news))
+        ceiling_recorded = (
+            None if best_recorded_news is None
+            else best_recorded_news * assumed_flow * regime_factor * data_factor)
+        # The number the ceiling was actually built from, published beside the
+        # ledger's own so the two can never be confused: quoting the stored
+        # 0.3340 while the ceiling was computed from a live 0.93 would be a
+        # sentence about a different measurement than the one on the bar.
+        recorded["best_including_this_cycle"] = best_recorded_news
+
+        theoretically_reachable = ceiling >= threshold
+        # Below the sample floor, or with no ledger, this is None: unknown, and
+        # unknown is not a refusal any more than it is a zero. Reachability
+        # then falls back to the arithmetic ceiling and says so.
+        measurably_reachable = (
+            None if ceiling_recorded is None else ceiling_recorded >= threshold)
+        reachable = (theoretically_reachable if measurably_reachable is None
+                     else theoretically_reachable and measurably_reachable)
+
+        if measurably_reachable is False:
+            verdict = (
+                f"NOT reachable on this source list: the best confidence any "
+                f"story has ever reached here, this cycle included, is "
+                f"{float(best_recorded_news):.0%} over "
+                f"{recorded['sample']} recorded clusters, which arrives at "
+                f"{ceiling_recorded:.0%} against a {threshold:.0%} bar. "
+                f"Perfect news would give {ceiling:.0%}, but no source on the "
+                f"list has produced it: the constraint is the SOURCE LIST, not "
+                f"the story. Only a tier-one item "
+                f"({', '.join(sorted(TIER1))}) reaches corroboration 1.0 from "
+                f"a single origin."
+            )
+        elif not theoretically_reachable:
+            verdict = (
+                f"NOT reachable: even perfect news gives {ceiling:.0%}. "
+                f"The {binding_name} factor is the constraint.")
+        else:
+            verdict = "reachable: waiting for a strong enough story"
         return {
             "market_open": bool(last.market_open) if last else False,
             "run_state": state.run_state,
             "level": str(last.level) if last else None,
-            "threshold": _threshold_in_force(state),
+            "threshold": threshold,
             "current_best": round(product, 3),
             "ceiling_with_perfect_news": round(ceiling, 3),
-            "reachable": ceiling >= _threshold_in_force(state),
+            "ceiling_with_best_recorded_news": (
+                None if ceiling_recorded is None else round(ceiling_recorded, 3)),
+            "news_ceiling_measured": recorded,
+            "news_detail": news_detail,
+            "reachable": reachable,
+            "reachable_in_theory": theoretically_reachable,
+            "reachable_on_the_record": measurably_reachable,
             "factors": factors,
             "binding_factor": binding_name,
-            "verdict": (
-                "reachable: waiting for a strong enough story"
-                if ceiling >= _threshold_in_force(state) else
-                f"NOT reachable: even perfect news gives {ceiling:.0%}. "
-                f"The {binding_name} factor is the constraint."
-            ),
+            "verdict": verdict,
             "chain_attempts": [
                 a.describe() for a in
                 (state.chain_router.last.attempts

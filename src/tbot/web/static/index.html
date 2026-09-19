@@ -613,6 +613,72 @@ function renderWatchlist(w){
 // must never share a rendering.
 function factorPct(v){return v==null?null:Math.round(v*100)}
 
+// How close the best story of this cycle got, and which term stopped it.
+//
+// The news factor used to reach the page as one rounded percentage. R, C and D
+// were computed every cycle for ~300 clusters and shown for none of them, so
+// after a fortnight in which nothing ever cleared the bar there was no record
+// of HOW it failed -- and a term nobody can see is a term nobody can improve.
+// Every number here arrives already measured from /api/blockers; nothing is
+// re-scored, and an absent reading says so rather than drawing zeroes.
+function newsPathLine(bl){
+  const d=bl&&bl.news_detail;
+  const M='<div class="muted" style="font-size:10px;margin-left:81px">';
+  if(!d||!d.available) return M+esc((d&&d.note)||"no story scored this cycle")+"</div>";
+  const c=d.components||{}, pc=v=>v==null?"n/a":Math.round(v*100)+"%";
+  const cap=d.capping;
+  const hl=d.half_life_s==null?null:Math.round(d.half_life_s/60);
+  return M
+    +`R ${pc(c.R)} × C ${pc(c.C)} × D ${pc(c.D)} = ${pc(d.confidence)}`
+    +` · ${d.origin_count} origin(s)${d.is_tier1?" · tier-1":""}`
+    +` · ${ago(d.age_s)} old${hl==null?"":` on a ${hl}m half-life`}`
+    +(cap?` · capped by ${esc(cap.label)} at ${pc(cap.value)}`:"")
+    +"</div>";
+}
+
+// Reachability, with the ceiling that was MEASURED beside the one that is
+// merely arithmetic.
+//
+// /api/blockers used to publish `1.0 × flow × chart × data` and call that
+// reachable. The 1.0 is attainable only by a tier-one item, so the panel said
+// "waiting for a strong enough story" through a fortnight in which 473
+// clusters were recorded, the best rated 0.3340, and zero ever reached the
+// bar. Two ceilings, never blended, each carrying its own provenance: below
+// the sample floor the measured one is absent and is printed as absent, never
+// as a zero and never as a refusal.
+function reachLine(bl){
+  const th=factorPct(bl.threshold)??75, best=factorPct(bl.current_best);
+  const m=bl.news_ceiling_measured||{};
+  const measured=factorPct(bl.ceiling_with_best_recorded_news);
+  const perfect=factorPct(bl.ceiling_with_perfect_news);
+  let s;
+  if(bl.reachable===false&&bl.reachable_on_the_record===false&&measured!=null){
+    // `best_including_this_cycle` rather than `best_confidence`: the ceiling
+    // is built from the larger of the ledger and the cycle in hand, and
+    // quoting the other one would describe a different measurement.
+    const bestEver=factorPct(m.best_including_this_cycle??m.best_confidence);
+    s=`Nothing on this source list has ever reached ${th}%. `
+      +`The best story ever recorded rates ${bestEver}% `
+      +`across ${m.sample} clusters, which arrives at ${measured}% of the `
+      +`${th}% needed. Perfect news would give ${perfect}%, and no source on `
+      +`the list has produced it — the constraint is the source list, not the story.`;
+  }else if(bl.reachable===false){
+    s=`Nothing can reach ${th}% right now. Weakest factor caps it.`;
+  }else if(best==null){
+    s=`Nothing measurable to score yet.`;
+  }else{
+    s=`Best contract sits at ${best}%. It trades at ${th}%.`;
+    if(measured!=null) s+=` Best ever recorded arrives at ${measured}% (n=${m.sample}).`;
+    else if(m.sample!=null) s+=` Only ${m.sample} cluster(s) recorded, below the `
+      +`${m.sample_floor}-observation floor, so no measured ceiling is claimed.`;
+    else if(m.note) s+=` No measured ceiling: ${esc(m.note)}.`;
+  }
+  const unmeasured=(bl.factors||[]).filter(x=>x.value==null).map(x=>x.name);
+  if(unmeasured.length) s+=` The ${unmeasured.map(esc).join(" and ")} factor could `
+    +`not be measured this cycle, so it is not the named constraint.`;
+  return s;
+}
+
 function renderBlockers(bl){
   const el=$("blockers"); if(!el) return;
   if(!bl){el.innerHTML='<div class="muted">no reading yet</div>';return}
@@ -644,22 +710,15 @@ function renderBlockers(bl){
         <div class="bar" style="flex:1"><i style="width:${Math.min(pct,100)}%;${weak?'background:#ff9d3d':''}"></i></div>
         <span style="width:74px;text-align:right;font-size:11px">${pct}%</span></div>
       ${x.why?`<div class="muted" style="font-size:10px;margin-left:81px">${esc(x.why)}</div>`:""}
+      ${x.name==="news"?newsPathLine(bl):""}
       ${x.fix?`<div style="font-size:10px;margin-left:81px;color:#ff9d3d">${esc(x.fix)}</div>`:""}
     </div>`;
   }).join("");
   const best=factorPct(bl.current_best), th=factorPct(bl.threshold)??75;
   $("t-block").textContent = best==null ? "not measurable"
     : best>=th ? "clear to trade" : `${best}% of ${th}% needed`;
-  const unmeasured=(bl.factors||[]).filter(x=>x.value==null).map(x=>x.name);
   el.innerHTML = rows + `<div class="muted" style="margin-top:7px;font-size:10.5px">`
-    + (bl.reachable===false
-        ? `Nothing can reach ${th}% right now. Weakest factor caps it.`
-        : best==null ? `Nothing measurable to score yet.`
-        : `Best contract sits at ${best}%. It trades at ${th}%.`)
-    + (unmeasured.length
-        ? ` The ${unmeasured.map(esc).join(" and ")} factor could not be measured `
-          +`this cycle, so it is not the named constraint.` : "")
-    + `</div>`;
+    + reachLine(bl) + `</div>`;
 }
 
 // ---- Will this news make it buy?
