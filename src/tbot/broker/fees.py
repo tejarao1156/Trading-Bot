@@ -10,6 +10,14 @@ regulatory fees are a rounding error.** They are modelled anyway because they
 are knowable, and because a model that omits a known cost invites omitting an
 unknown one.
 
+The venue's own charge is the second thing here that is not published anywhere,
+and it was the third of the bill this module did not know about: measured
+against the operator's statement, 24 Webull fills were charged $1.45 while this
+module priced them at $0.9699. See :data:`MEASURED_VENUE_FEE_PER_CONTRACT` for
+the measurement and for the three things one account-level total cannot settle.
+It is inferred rather than read, and :class:`FeeBasis` travels with every
+schedule so an inferred fee can never be quoted as a read one.
+
 Broker commission is the exception to "rounding error" and lives here too. It is
 not a published rate, so it is a configured default rather than a row in
 ``SCHEDULES``: a $0.65-per-contract account pays $1.30 on a single-leg round
@@ -26,17 +34,86 @@ from __future__ import annotations
 
 import datetime as dt
 from dataclasses import dataclass, replace
+from enum import StrEnum
 
 from tbot.config import load_config
 
 __all__ = [
+    "MEASURED_VENUE_FEE_PER_CONTRACT",
     "SCHEDULES",
+    "FeeBasis",
     "FeeSchedule",
     "commission_per_contract",
     "round_trip_fees",
     "schedule_for",
     "set_commission_per_contract",
 ]
+
+
+class FeeBasis(StrEnum):
+    """Where the number a schedule charges came from.
+
+    Carried so an **inferred** fee can never be read back as a measured one.
+    The rates in ``SCHEDULES`` are published by a regulator or an exchange and
+    are the same for everybody; the venue's own per-contract charge is neither
+    published nor returned on any response this system reads, so it is inferred
+    from an account-level total and has to say so.
+
+    Two values, because two producers exist. A third -- the venue's own figure,
+    read per fill off the response that reported the fill -- is what to add on
+    the day a venue actually publishes one. It is deliberately **not** defined
+    here: an enum member with no producer is a claim that something can happen
+    which cannot, and the next reader would write a branch for it.
+    """
+
+    SCHEDULE_ONLY = "schedule_only"
+    """Regulator- and exchange-published rates only. The caller stated that this
+    venue adds nothing, and that statement is what the value records -- it is a
+    positive claim, never a default."""
+
+    VENUE_MEASURED = "venue_measured"
+    """The published rates plus a venue charge inferred from what an account was
+    actually debited. See :data:`MEASURED_VENUE_FEE_PER_CONTRACT`."""
+
+
+MEASURED_VENUE_FEE_PER_CONTRACT = 0.0200
+"""What the venue took per contract *on top of* every rate in ``SCHEDULES``.
+
+**Inferred, not read.** No response this system receives carries a per-fill fee.
+The Webull SDK (3.0.0, 297 modules) does not contain the string "fee" anywhere;
+``list_order_open``, ``list_order_history`` and ``get_order_detail`` are the only
+order endpoints the adapter reads and none has ever been observed to publish one;
+``list_order_executions`` is HTTP 404 on US accounts. The single fee figure this
+venue was ever seen to emit is ``estimated_transaction_fee`` on ``preview_order``
+-- an estimate, on an endpoint the adapter never calls, for an order that has not
+happened. So there is nothing being discarded: there is nothing to discard, and
+this constant exists because "unknown is not zero" cuts the other way too.
+
+**The measurement, 2026-09-15 to 2026-09-18.** Twenty-four Webull fills, one
+contract each, twelve buys and twelve sells. Their prices in this bot's own
+ledger sum to $1,306.00 bought and $1,476.00 sold -- $170.00 gross, which is
+exactly the gross on the operator's account statement. The statement nets
+$168.55. The venue therefore took **$1.45**; the schedule above charged
+**$0.9699**. Understated by $0.4801, a third of the true cost, and $0.4801 over
+24 contracts is $0.020005 each.
+
+**Three caveats, none of which the number can settle.**
+
+* It is inferred from **one account-level total**, not read per fill. Every fill
+  is charged the average; no fill was measured.
+* One contract per fill throughout, so *per contract* and *per fill* fit the
+  data identically. Per contract is charged, which is the pessimistic reading
+  and the shape every other rate here already has.
+* The book was balanced -- twelve buys, twelve sells -- so $0.02 on both sides
+  and $0.04 on sells alone give the same total. Both sides is charged, which
+  again costs more on an unbalanced book and is therefore the conservative one.
+
+**Undated, unlike every row in ``SCHEDULES``.** Those rows are dated because a
+regulator announced when its rate changed. Nobody announced this one: it was
+measured across four sessions in September 2026 and nothing is known about when
+it started or whether it moves. Giving it an ``effective_from`` would be a claim
+about history that was never measured.
+"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,14 +124,25 @@ class FeeSchedule:
     taf_per_contract_sell: float     # sells only
     sec_per_million_sell: float      # sells only, on premium notional
     commission_per_contract: float = 0.0
+    venue_fee_per_contract: float = 0.0
+    """Charged on both sides. See :data:`MEASURED_VENUE_FEE_PER_CONTRACT`."""
+    basis: FeeBasis = FeeBasis.SCHEDULE_ONLY
+    """Whether ``venue_fee_per_contract`` was stated as nothing or inferred.
+
+    The rows in ``SCHEDULES`` are declared with the default because a row holds
+    published rates and nothing else; :func:`schedule_for` is the only thing
+    that stamps a venue charge on, and it stamps the basis in the same breath.
+    """
 
     def buy_fees(self, contracts: int) -> float:
         return contracts * (self.occ_per_contract + self.orf_per_contract
-                            + self.commission_per_contract)
+                            + self.commission_per_contract
+                            + self.venue_fee_per_contract)
 
     def sell_fees(self, contracts: int, premium_notional: float) -> float:
         per_contract = (self.occ_per_contract + self.orf_per_contract
-                        + self.taf_per_contract_sell + self.commission_per_contract)
+                        + self.taf_per_contract_sell + self.commission_per_contract
+                        + self.venue_fee_per_contract)
         sec = self.sec_per_million_sell * premium_notional / 1_000_000.0
         return contracts * per_contract + sec
 
@@ -125,27 +213,51 @@ def commission_per_contract() -> float:
     return float(_commission_per_contract)
 
 
-def schedule_for(trade_date: dt.date, *, commission: float | None = None) -> FeeSchedule:
-    """The schedule in force on ``trade_date``, carrying the current commission.
+def schedule_for(trade_date: dt.date, *, commission: float | None = None,
+                 venue_fee: float | None = None) -> FeeSchedule:
+    """The schedule in force on ``trade_date``, with what a venue adds on top.
 
     The rows above hold only rates an exchange or a regulator published on a
     date, so the commission is stamped on here rather than stored in them. Pass
     ``commission`` to price one venue under its own agreement without disturbing
     the default every other caller sees.
+
+    ``venue_fee`` is the same idea for the charge a venue takes beyond the
+    published rates, and its **default is not zero**. ``None`` means the caller
+    said nothing about this venue, and silence is not evidence that a venue is
+    free: the one account ever measured paid $0.0200 a contract more than these
+    rows, a third of everything it was charged (see
+    :data:`MEASURED_VENUE_FEE_PER_CONTRACT`), so silence gets that figure and
+    :attr:`FeeBasis.VENUE_MEASURED` with it. A venue genuinely known to charge
+    nothing passes ``0.0`` and gets :attr:`FeeBasis.SCHEDULE_ONLY`, which is a
+    statement somebody made rather than an omission -- and that distinction is
+    the whole reason the basis is carried at all.
+
+    A negative venue fee is refused for the same reason a negative commission
+    is: a cost model that accepts a negative cost is one bad value away from
+    paying itself to trade.
     """
     applicable = [s for s in SCHEDULES if s.effective_from <= trade_date]
     if not applicable:
         raise ValueError(f"no fee schedule effective on {trade_date}")
     sched = max(applicable, key=lambda s: s.effective_from)
     charge = commission_per_contract() if commission is None else commission
-    return sched if charge == 0.0 else replace(sched, commission_per_contract=charge)
+    if venue_fee is None:
+        venue, basis = MEASURED_VENUE_FEE_PER_CONTRACT, FeeBasis.VENUE_MEASURED
+    else:
+        if venue_fee < 0.0:
+            raise ValueError(f"venue_fee must not be negative, got {venue_fee}")
+        venue = float(venue_fee)
+        basis = FeeBasis.SCHEDULE_ONLY if venue == 0.0 else FeeBasis.VENUE_MEASURED
+    return replace(sched, commission_per_contract=charge,
+                   venue_fee_per_contract=venue, basis=basis)
 
 
 def round_trip_fees(
     contracts: int, legs: int, premium_per_contract: float, trade_date: dt.date,
-    *, commission: float | None = None,
+    *, commission: float | None = None, venue_fee: float | None = None,
 ) -> float:
     """Total cost of opening and closing a position, commission included."""
-    sched = schedule_for(trade_date, commission=commission)
+    sched = schedule_for(trade_date, commission=commission, venue_fee=venue_fee)
     notional = premium_per_contract * 100.0 * contracts * legs
     return sched.buy_fees(contracts * legs) + sched.sell_fees(contracts * legs, notional)
