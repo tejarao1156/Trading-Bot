@@ -2004,10 +2004,11 @@ def _readiness_view(state: DashboardState) -> dict[str, Any]:
                 notes.append(
                     "judged on the recorded-fill tier alone ("
                     + ", ".join(f"{n} {k}" for k, n in sorted(other.items()))
-                    + " round trip(s) held apart and never added): tiers are "
-                    "never blended, so this figure and /api/pnl's all-time "
-                    "headline describe different populations and are not "
-                    "expected to match")
+                    + " round trip(s) held apart and never added): a venue "
+                    "that was its own counterparty is not evidence about live "
+                    "money. /api/pnl's all-time headline is the same tier, so "
+                    "the two are directly comparable; its `book_total` is the "
+                    "across-tier sum and is not")
             if unledgered:
                 notes.append(
                     f"{len(unledgered)} priced lesson(s) have no round trip in "
@@ -2026,22 +2027,37 @@ def _readiness_view(state: DashboardState) -> dict[str, Any]:
             # one provenance tier. When those two populations differ the two
             # figures differ, and a dashboard carrying two numbers that
             # disagree with no explanation is the failure this note closes.
+            # `/api/pnl`'s all-time headline is now the RECORDED tier of every
+            # round trip in the ledger, not a sum across tiers -- see
+            # `pnl_summary`. So the two panels reconcile exactly when every
+            # recorded trip in the ledger is vouched for by a usable, priced
+            # reflection. A trip held apart in another tier is no longer a
+            # reason they differ, because the headline does not contain it
+            # either.
             ledger_trips = len(join.by_decision) + len(join.unkeyed)
-            tier_held = sum(n for k, n in tier_counts.items() if k != RECORDED)
-            unvouched = len(join.by_decision) - len(trades) - tier_held
+            recorded_in_ledger = sum(
+                1 for t in (*join.by_decision.values(), *join.unkeyed)
+                if tier_of(t) == RECORDED)
+            unvouched = recorded_in_ledger - len(trades)
             if unvouched > 0:
                 notes.append(
-                    f"{unvouched} further round trip(s) are in the ledger and "
-                    f"not in this verdict because no usable, priced reflection "
-                    f"vouches for them -- an ungraded trade cannot be shown to "
-                    f"have been taken while the system was healthy")
-            reconciles = (not unledgered and not join.unkeyed
-                          and tier_held == 0 and unvouched == 0)
-            if not reconciles:
+                    f"{unvouched} further recorded round trip(s) are in the "
+                    f"ledger and not in this verdict because no usable, priced "
+                    f"reflection vouches for them -- an ungraded trade cannot "
+                    f"be shown to have been taken while the system was healthy")
+            reconciles = unvouched == 0
+            if reconciles:
+                notes.append(
+                    f"this verdict and /api/pnl's all-time headline describe "
+                    f"the same population: all {len(trades)} recorded round "
+                    f"trip(s) in this ledger, at one tier, and they are "
+                    f"expected to agree to the cent")
+            else:
                 notes.append(
                     f"this verdict covers {len(trades)} of the ledger's "
-                    f"{ledger_trips} round trip(s), so it is NOT expected to "
-                    f"equal /api/pnl's all-time net, which covers all of them")
+                    f"{recorded_in_ledger} recorded round trip(s) (and "
+                    f"{ledger_trips} in total), so it is NOT expected to equal "
+                    f"/api/pnl's all-time headline")
 
         undated = sum(1 for t in trades if t.opened is None)
         if undated:

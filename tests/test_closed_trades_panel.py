@@ -200,10 +200,28 @@ def test_realised_pnl_is_reported_per_venue_and_never_summed_across_them(ledger)
 
 
 def test_the_simulator_venue_name_matches_the_broker(ledger):
-    """`SIMULATED_VENUES` is spelled out in the API. If `SimulatedBroker.venue`
+    """`SIMULATED_VENUES` is spelled out once. If `SimulatedBroker.venue`
     were ever renamed, the split would silently start reporting the simulator
-    as a real venue -- which is the exact blending this exists to prevent."""
+    as a real venue -- which is the exact blending this exists to prevent.
+
+    **Equality as well as membership.** The set was widened from
+    ``{"simulator"}`` to five members so that the API and the calibrator could
+    not disagree about ``paper_sim``, and that widening made this guard five
+    times looser without anyone saying so: a rename to "sim", "lab",
+    "backtest" or "paper_sim" would still have passed it. MEASURED -- setting
+    ``SimulatedBroker.venue = "paper_sim"`` left the membership-only assertion
+    green. The widening is in the conservative direction for the panels; the
+    weakened pin was not, so the name is pinned outright and a rename has to be
+    a deliberate edit in both places.
+    """
     from tbot.broker.simulator import SimulatedBroker
+    from tbot.storage.roundtrips import SIMULATED_VENUES as CANONICAL
     from tbot.web.api import SIMULATED_VENUES
 
+    assert SimulatedBroker.venue == "simulator"
     assert SimulatedBroker.venue in SIMULATED_VENUES
+    # One definition, not a copy per panel.
+    assert SIMULATED_VENUES is CANONICAL
+    assert all(v == v.strip().lower() for v in SIMULATED_VENUES), (
+        "`tier_of` lower-cases before it compares, so an upper-case member "
+        "would never match a fill")

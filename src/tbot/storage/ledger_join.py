@@ -46,7 +46,16 @@ import logging
 import sqlite3
 from dataclasses import dataclass, field
 
-from tbot.storage.roundtrips import RoundTrip, load_round_trips
+from tbot.storage.roundtrips import (
+    MIXED,
+    RECORDED,
+    SIMULATED,
+    SIMULATED_VENUES,
+    UNKNOWN,
+    RoundTrip,
+    load_round_trips,
+    tier_of,
+)
 
 log = logging.getLogger(__name__)
 
@@ -61,48 +70,12 @@ __all__ = [
     "tier_of",
 ]
 
-SIMULATED_VENUES = frozenset({"simulator", "sim", "paper_sim", "backtest", "lab"})
-"""Venues that were their own counterparty, in one place.
-
-This set was spelled out twice -- ``web.api.SIMULATED_VENUES`` held
-``{"simulator"}`` and ``calibration.calibrate`` held all five as a local -- so
-the API and the calibrator could disagree about whether ``paper_sim`` was a
-real fill. One definition, and the wider of the two, because a venue wrongly
-called real is the failure that costs money and a venue wrongly called
-simulated only costs evidence.
-"""
-
-RECORDED = "recorded"
-"""Both halves filled at one real venue. The only tier live-money readiness may
-be judged on."""
-
-SIMULATED = "simulated"
-"""Both halves at a venue that was its own counterparty."""
-
-UNKNOWN = "unknown"
-"""The ledger row carried no venue -- written before the column existed.
-Unknown is not the favourable value, so this is its own tier and never folded
-into the recorded one."""
-
-MIXED = "mixed"
-"""Entered at one venue and exited at another. Naming one of the two would be a
-false statement about the other half of the trade."""
-
-
-def tier_of(trip: RoundTrip) -> str:
-    """Which provenance tier a round trip belongs to.
-
-    Both halves are asked, not just :attr:`RoundTrip.venue`: that property
-    already collapses a mismatch to ``"<entry>-><exit>"``, and a string match
-    against that label would be a second place the rule lives.
-    """
-    entry = (trip.entry_venue or "").strip().lower()
-    exit_ = (trip.exit_venue or "").strip().lower()
-    if not entry or not exit_:
-        return UNKNOWN
-    if entry != exit_:
-        return MIXED
-    return SIMULATED if entry in SIMULATED_VENUES else RECORDED
+# The five provenance names and `tier_of` now live in `storage.roundtrips`,
+# beside the type they describe, and are re-exported here so every import site
+# is unchanged. They moved because `pnl_summary` -- in `roundtrips` -- has to
+# tier its own windows, and this module already imports `RoundTrip` from there:
+# defining them here would have made the dependency circular, and a duplicate
+# definition is what `SIMULATED_VENUES` was created to end.
 
 
 @dataclass(frozen=True, slots=True)

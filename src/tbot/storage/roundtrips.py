@@ -39,6 +39,64 @@ from tbot.storage.db import has_column, write_lock
 
 log = logging.getLogger(__name__)
 
+# --------------------------------------------------------------- provenance
+# Which tier a round trip's money belongs to, defined beside the type it
+# describes. `storage.ledger_join` imports `RoundTrip` from here, so it cannot
+# be the home of a function every reader of a round trip needs -- and this
+# module's own `pnl_summary` is one of those readers.
+#
+# `ledger_join` re-exports all five names, so every existing import site is
+# unchanged.
+
+SIMULATED_VENUES = frozenset({"simulator", "sim", "paper_sim", "backtest", "lab"})
+"""Venues that were their own counterparty, in one place.
+
+This set was once spelled out twice -- `web.api` held ``{"simulator"}`` and
+`calibration.calibrate` held all five as a local -- so the API and the
+calibrator could disagree about whether ``paper_sim`` was a real fill. One
+definition, and the wider of the two, because a venue wrongly called real is
+the failure that costs money and a venue wrongly called simulated only costs
+evidence.
+
+`test_the_simulator_venue_name_matches_the_broker` pins it against
+`SimulatedBroker.venue` by EQUALITY as well as membership: membership alone was
+satisfied by four names the broker has never used, so a rename could have
+landed with the guard still green.
+"""
+
+RECORDED = "recorded"
+"""Both halves filled at one real venue. The only tier live-money readiness may
+be judged on, and the only one a venue statement can be checked against."""
+
+SIMULATED = "simulated"
+"""Both halves at a venue that was its own counterparty."""
+
+UNKNOWN = "unknown"
+"""The ledger row carried no venue -- written before the column existed.
+Unknown is not the favourable value, so this is its own tier and never folded
+into the recorded one."""
+
+MIXED = "mixed"
+"""Entered at one venue and exited at another. Naming one of the two would be a
+false statement about the other half of the trade."""
+
+
+def tier_of(trip: RoundTrip) -> str:
+    """Which provenance tier a round trip belongs to.
+
+    Both halves are asked, not just :attr:`RoundTrip.venue`: that property
+    already collapses a mismatch to ``"<entry>-><exit>"``, and a string match
+    against that label would be a second place the rule lives.
+    """
+    entry = (trip.entry_venue or "").strip().lower()
+    exit_ = (trip.exit_venue or "").strip().lower()
+    if not entry or not exit_:
+        return UNKNOWN
+    if entry != exit_:
+        return MIXED
+    return SIMULATED if entry in SIMULATED_VENUES else RECORDED
+
+
 __all__ = ["RoundTrip", "load_round_trips", "order_details", "pnl_summary"]
 
 
@@ -419,6 +477,26 @@ def load_round_trips(conn: sqlite3.Connection) -> tuple[list[RoundTrip], list[di
     return trips, orphans
 
 
+def _totals(rows: list[RoundTrip]) -> dict:
+    """The flat arithmetic for one set of round trips. One tier, or none."""
+    wins = [t for t in rows if t.won]
+    return {
+        "trades": len(rows),
+        "wins": len(wins),
+        "losses": len(rows) - len(wins),
+        "win_rate": round(len(wins) / len(rows), 4) if rows else None,
+        "gross": round(sum(t.gross for t in rows), 2),
+        "fees": round(sum(t.fees for t in rows), 4),
+        "net": round(sum(t.net for t in rows), 2),
+    }
+
+
+_NO_HEADLINE = {"trades": 0, "wins": None, "losses": None, "win_rate": None,
+                "gross": None, "fees": None, "net": None}
+"""Several tiers and no recorded one: there is no single-tier headline to give,
+and a sum across them is the thing this function exists to stop."""
+
+
 def pnl_summary(trips: list[RoundTrip], *, now: dt.datetime) -> dict:
     """Realised profit and loss today, this week, and over the whole record.
 
@@ -432,33 +510,76 @@ def pnl_summary(trips: list[RoundTrip], *, now: dt.datetime) -> dict:
     Open positions are deliberately absent. This is *realised* -- what the venue
     has actually paid -- and mixing it with marks would make the headline number
     move with a quote rather than with a decision.
+
+    **The headline is ONE provenance tier, never a sum across tiers.** It used
+    to be a straight sum of every round trip in the ledger, and MEASURED on the
+    live store 2026-09-19, read-only, that headline -- ``all_time {trades: 13,
+    net: 103.95}`` -- is one simulator round trip at **-$65.08** added to twelve
+    recorded round trips at **+$169.03**. A simulator is its own counterparty,
+    so its result is not evidence about whether a price was available; adding it
+    to a venue's record states something about live money that nobody observed,
+    and in this case it understated the venue by $65.08.
+
+    ``tier`` names which tier the flat keys describe: the recorded tier whenever
+    any recorded trip is in the window, otherwise the single tier present,
+    otherwise ``None`` with the flat money keys unknown rather than summed.
+    ``tiers`` carries every tier's own figures, and they are never added.
+
+    ``book_total`` is the across-tier sum, kept and NAMED. It is the paper
+    book's own arithmetic and it is what reconciles with ``/api/account``
+    equity -- the two stores agreeing to the cent is how the reflection log was
+    found to be the outlier in the first place. Dropping it would have replaced
+    one silent disagreement with another; it says how many tiers it spans so no
+    reader can take it for a venue's record.
     """
     today = now.astimezone(ET).date()
     monday = today - dt.timedelta(days=today.weekday())
 
     def window(since: dt.date | None) -> dict:
         rows = [t for t in trips if since is None or t.closed_on >= since]
-        wins = [t for t in rows if t.won]
-        return {
-            "trades": len(rows),
-            "wins": len(wins),
-            "losses": len(rows) - len(wins),
-            "win_rate": round(len(wins) / len(rows), 4) if rows else None,
-            "gross": round(sum(t.gross for t in rows), 2),
-            "fees": round(sum(t.fees for t in rows), 4),
-            "net": round(sum(t.net for t in rows), 2),
-        }
+        by_tier: dict[str, list[RoundTrip]] = {}
+        for t in rows:
+            by_tier.setdefault(tier_of(t), []).append(t)
+        if RECORDED in by_tier:
+            head = RECORDED
+        elif len(by_tier) == 1:
+            head = next(iter(by_tier))
+        else:
+            # Either nothing closed in this window, or several tiers and no
+            # recorded one. Both give no single-tier headline; neither gives a
+            # licence to add them together.
+            head = None
+        out = dict(_totals(by_tier[head]) if head else _NO_HEADLINE)
+        out["tier"] = head
+        out["tiers"] = [
+            {"tier": name,
+             "venues": sorted({t.venue or VENUE_UNKNOWN for t in rows_in}),
+             **_totals(rows_in)}
+            for name, rows_in in sorted(by_tier.items())
+        ]
+        out["held_apart"] = [name for name in sorted(by_tier) if name != head]
+        out["book_total"] = {**_totals(rows), "tiers": len(by_tier)}
+        return out
 
     by_day: dict[str, dict] = {}
     for trip in trips:
         day = by_day.setdefault(trip.closed_on.isoformat(),
                                 {"trades": 0, "wins": 0, "net": 0.0,
-                                 "fees": 0.0, "gross": 0.0})
+                                 "fees": 0.0, "gross": 0.0, "tiers": []})
         day["trades"] += 1
         day["wins"] += int(trip.won)
         day["net"] = round(day["net"] + trip.net, 2)
         day["gross"] = round(day["gross"] + trip.gross, 2)
         day["fees"] = round(day["fees"] + trip.fees, 4)
+        # A session's row is the book's own arithmetic for that day, so it says
+        # which tiers it spans. A day that names more than one is a day whose
+        # total is not a statement about any single venue.
+        tier = tier_of(trip)
+        if tier not in day["tiers"]:
+            day["tiers"].append(tier)
+    for day in by_day.values():
+        day["tiers"].sort()
+        day["tier"] = day["tiers"][0] if len(day["tiers"]) == 1 else None
 
     return {
         "asof": today.isoformat(),

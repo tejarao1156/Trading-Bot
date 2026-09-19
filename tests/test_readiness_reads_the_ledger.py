@@ -187,10 +187,12 @@ def test_an_impaired_reflection_still_excludes_its_round_trip(ledger):
 
     assert v["trades"] == 1, "a degraded or provisional grade re-entered the gate"
     assert v["unusable"] == 2
-    # And the panel says why it no longer matches /api/pnl.
+    # And the panel says why it no longer matches /api/pnl. Two of the three
+    # recorded round trips are in the ledger and vouched for by nothing.
     assert v["reconciles_with_pnl"] is False
     assert any("no usable, priced reflection" in n for n in v["notes"])
-    assert any("3 round trip" in n for n in v["notes"])
+    assert any("2 further recorded round trip" in n for n in v["notes"])
+    assert any("3 recorded round trip" in n for n in v["notes"])
 
 
 def test_an_unledgered_lesson_is_never_counted_at_a_number_nothing_can_check(
@@ -213,7 +215,15 @@ def test_an_unledgered_lesson_is_never_counted_at_a_number_nothing_can_check(
     assert v["trades"] == 3
     assert v["unledgered"] == [ghost]
     assert any(ghost in n for n in v["notes"]), "the id was not named"
-    assert v["reconciles_with_pnl"] is False
+    # The two panels still describe the same ROUND TRIPS -- all three recorded
+    # trips in this ledger, at one tier -- so they reconcile. The ghost is a
+    # lesson with no trip at all: it is a disagreement between two STORES, and
+    # it is reported as one rather than being folded into a claim about
+    # whether the two money panels match.
+    assert v["reconciles_with_pnl"] is True
+    trips, _ = load_round_trips(ledger)
+    summary = pnl_summary(trips, now=dt.datetime(2026, 9, 19, 20, tzinfo=dt.UTC))
+    assert v["net_after_costs"] == summary["all_time"]["net"]
 
 
 def test_a_simulator_round_trip_is_never_added_to_a_venue_headline(ledger):
@@ -249,8 +259,23 @@ def test_a_simulator_round_trip_is_never_added_to_a_venue_headline(ledger):
     assert v["net_after_costs"] == tiers["recorded"]["net"]
     assert v["net_after_costs"] != round(
         tiers["recorded"]["net"] + tiers["simulated"]["net"], 2)
-    assert v["reconciles_with_pnl"] is False
     assert any("never added" in n for n in v["notes"])
+
+    # `/api/pnl` holds the simulator apart too, so the two panels now describe
+    # ONE population and agree to the cent. Before T3 the gate judged the
+    # recorded tier while the headline summed both, and the dashboard carried
+    # two numbers that disagreed with no explanation.
+    trips, _ = load_round_trips(ledger)
+    summary = pnl_summary(trips, now=dt.datetime(2026, 9, 19, 20, tzinfo=dt.UTC))
+    assert summary["all_time"]["tier"] == "recorded"
+    assert summary["all_time"]["held_apart"] == ["simulated"]
+    assert v["net_after_costs"] == summary["all_time"]["net"]
+    assert v["trades"] == summary["all_time"]["trades"]
+    assert v["reconciles_with_pnl"] is True
+    # And the across-tier sum still exists, under a name that says what it is.
+    assert summary["all_time"]["book_total"]["net"] == round(
+        tiers["recorded"]["net"] + tiers["simulated"]["net"], 2)
+    assert summary["all_time"]["book_total"]["tiers"] == 2
 
 
 def test_a_round_trip_whose_halves_ran_at_two_venues_is_its_own_tier(ledger):

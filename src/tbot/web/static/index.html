@@ -1161,11 +1161,28 @@ function signed(v){
 }
 
 function renderPnl(d){
+  // ONE provenance tier per chip, and the tier is named on it. This used to
+  // draw `w.net` when `w` was a straight sum of every round trip in the
+  // ledger: on the live store the "all" chip read +$103.95, which is one
+  // simulator round trip at -$65.08 added to twelve recorded ones at
+  // +$169.03. A simulator is its own counterparty, so adding its result to a
+  // venue's states something about live money that nobody observed.
+  //
+  // `w.net` is now the headline TIER's net and `w.tier` says which. A window
+  // with several tiers and no recorded one has no single-tier headline at all
+  // -- `net` is null there, and null draws as a dash, never as a sum.
   const set=(id,label,w)=>{
     const el=$(id); if(!el) return;
-    if(!w||!w.trades){el.textContent=`${label} —`;el.className="chip";return}
-    el.textContent=`${label} ${signed(w.net)} · ${w.trades}t`;
+    if(!w||!w.trades||w.net==null){el.textContent=`${label} —`;el.className="chip";return}
+    const tier=w.tier?` ${w.tier}`:"";
+    el.textContent=`${label}${tier} ${signed(w.net)} · ${w.trades}t`;
     el.className="chip "+(w.net>0?"live":w.net<0?"dead":"");
+    const apart=(w.held_apart||[]);
+    el.title=apart.length
+      ? `${w.trades} ${w.tier} round trip(s). Held apart and never added: `
+        +apart.join(", ")+`. The book's own total across all `
+        +`${(w.book_total||{}).tiers} tier(s) is `+signed((w.book_total||{}).net)
+      : `${w.trades} ${w.tier} round trip(s); this window spans one tier`;
   };
   if(!d||!d.available){
     for(const id of ["c-pnl-day","c-pnl-week","c-pnl-all"]){
@@ -1191,13 +1208,29 @@ function renderPnl(d){
   }).join("");
   // Realised, and it says so. A headline that moved with a quote would read as
   // performance while nothing had happened.
-  const n=(d.all_time&&d.all_time.trades)||0;
+  const at=d.all_time||{};
+  const n=at.trades||0;
   $("daysnote").textContent=
     `Realised only -- open positions are not counted. Net is after fees. `
     +(n<d.sample_floor
       ? `${n} closed trade${n===1?"":"s"} against a floor of ${d.sample_floor}: `
         +`below that a win rate is a fact about ${n} trade${n===1?"":"s"}, not a finding.`
       : `${n} closed trades.`);
+  // The tiers, said out loud where the number is. Provenance travels with
+  // every result, and the reason the headline is not the book's own total has
+  // to be on the page or the two figures disagree in silence.
+  const apart=(at.held_apart||[]);
+  if(apart.length){
+    const rows=(at.tiers||[]).filter(t=>t.tier!==at.tier)
+      .map(t=>`${t.trades} ${t.tier} (${(t.venues||[]).join(", ")}) at `
+        +`${signed(t.net)}`).join("; ");
+    $("daysnote").textContent+=
+      ` The headline is the ${at.tier} tier alone -- tiers are never added. `
+      +`Held apart: ${rows}. The book's own total across all `
+      +`${(at.book_total||{}).tiers} tiers is ${signed((at.book_total||{}).net)}, `
+      +`which is what the account equity reconciles to and is not evidence `
+      +`about any one venue.`;
+  }
   if(d.unmatched_sells&&d.unmatched_sells.length){
     $("daysnote").textContent+=
       ` WARNING: ${d.unmatched_sells.length} sell(s) with no recorded buy -- `
