@@ -42,7 +42,7 @@ import datetime as dt
 import logging
 import sqlite3
 
-from tbot.market_calendar import expected_bar_count, session_for
+from tbot.market_calendar import ET, expected_bar_count, session_for
 from tbot.storage.db import utcnow_iso, write_lock
 
 log = logging.getLogger(__name__)
@@ -92,9 +92,22 @@ class ExchangeSession:
         return False
 
     def describe(self) -> str:
+        """The row in words, with the hours in the zone the label claims.
+
+        `open` and `close` come back from SQLite as they were stored, which is
+        UTC. Formatting them directly under an " ET" label printed
+        "13:30-20:00 ET" for a session that ran 09:30-16:00 -- a false label on
+        the one table whose entire purpose is to say what the exchange did.
+
+        This repository's first rule: "The market's date is Eastern, never UTC.
+        At 21:34 Eastern the UTC date is already tomorrow." The same applies to
+        its hours.
+        """
         early = " (early close)" if self.is_early_close else ""
+        opened = self.open.astimezone(ET) if self.open.tzinfo else self.open
+        closed = self.close.astimezone(ET) if self.close.tzinfo else self.close
         return (f"{self.trading_date}: the exchange traded "
-                f"{self.open:%H:%M}-{self.close:%H:%M} ET{early}, "
+                f"{opened:%H:%M}-{closed:%H:%M} ET{early}, "
                 f"{self.expected_bars} five-minute bars")
 
 

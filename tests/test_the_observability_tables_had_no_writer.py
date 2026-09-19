@@ -543,3 +543,53 @@ def test_nothing_in_the_trading_path_reads_the_observability_tables():
             if table in text:
                 offenders.append(f"{rel} reads {table}")
     assert offenders == [], offenders
+
+
+def test_the_recorded_session_is_printed_in_eastern_not_utc():
+    """`describe()` printed "13:30-20:00 ET" for a session that ran 09:30-16:00.
+
+    `open` and `close` come back from SQLite as they were stored — UTC — and
+    were formatted directly under an " ET" label. A false zone label, on the one
+    table whose entire purpose is saying what the exchange did.
+
+    The repository's first rule is about exactly this: *"The market's date is
+    Eastern, never UTC."* The same applies to its hours, and a substring check
+    on "the exchange traded" would not have caught it, which is why this asserts
+    the hours themselves.
+    """
+    import datetime as dt
+
+    from tbot.market_calendar import session_for
+    from tbot.storage.sessions import ExchangeSession
+
+    day = dt.date(2026, 9, 18)
+    real = session_for(day)
+    assert real is not None
+
+    # Stored the way the writer stores them and SQLite hands them back.
+    row = ExchangeSession(day, real.open.astimezone(dt.UTC),
+                          real.close.astimezone(dt.UTC), False, 78, "x")
+    said = row.describe()
+
+    assert f"{real.open:%H:%M}-{real.close:%H:%M} ET" in said, (
+        f"the row prints {said!r}; the exchange traded "
+        f"{real.open:%H:%M}-{real.close:%H:%M} ET")
+    assert "13:30-20:00" not in said, "the UTC hours are being labelled Eastern"
+
+
+def test_an_early_close_is_also_printed_in_eastern():
+    """2026-11-27 is a 13:00 ET early close. In UTC that is 18:00, and the bug
+    would print "18:00 ET" — plausible enough to pass a careless eye."""
+    import datetime as dt
+
+    from tbot.market_calendar import session_for
+    from tbot.storage.sessions import ExchangeSession
+
+    day = dt.date(2026, 11, 27)
+    real = session_for(day)
+    if real is None:                      # pragma: no cover - calendar guard
+        import pytest
+        pytest.skip("2026-11-27 is not a session in this calendar")
+    row = ExchangeSession(day, real.open.astimezone(dt.UTC),
+                          real.close.astimezone(dt.UTC), True, 42, "x")
+    assert f"{real.close:%H:%M} ET" in row.describe()

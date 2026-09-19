@@ -3428,8 +3428,15 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None) ->
             health = registry.sources.get(attempt.name)
             if health is None:
                 continue
-            if attempt.skipped:
-                # Neither a success nor a failure: nothing was asked. Recording
+            if attempt.skipped or attempt.replayed:
+                # Neither a success nor a failure: nothing was asked.
+                #
+                # `replayed` joins `skipped` here. A not-due source now hands
+                # back the body it last returned so the cross-check can reach a
+                # partner -- but that book arrives looking exactly like a fetched
+                # one, and recording it as a SUCCESS would give a host a healthy
+                # history for a request nobody sent. "A 200 response is not
+                # health", and a replay is not even a 200. Recording
                 # a failure here gave a healthy feed a failure history it never
                 # earned, and a dead *critical* source pins the capability
                 # ladder at L2_DEFENSIVE, which cannot open a position.

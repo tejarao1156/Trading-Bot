@@ -12,6 +12,7 @@ health panel rather than silently missing.
 from __future__ import annotations
 
 import concurrent.futures as cf
+import dataclasses
 import datetime as dt
 import email.utils
 import json
@@ -757,7 +758,12 @@ def fetch_chain(
         if result.body is None:
             raise SourceNotDue(spec.name)
         try:
-            return parse(result.body, ingest_ts=now, asof=asof)
+            # Marked, so the caller can tell a replay from an answer. Without it
+            # the snapshot is indistinguishable from a fetched one and the health
+            # loop records a SUCCESS for a request nobody sent -- exactly what
+            # the paragraph above says must not happen.
+            return dataclasses.replace(
+                parse(result.body, ingest_ts=now, asof=asof), replayed=True)
         except Exception:
             # Nothing was asked, so an unreadable held body is still not a
             # verdict on the source. Raising here would hand the router an

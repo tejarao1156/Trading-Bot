@@ -373,6 +373,18 @@ class ChainSnapshot:
     """
 
     underlying_realtime: bool | None = None
+    replayed: bool = False
+    """This book is a re-parse of the body the source LAST returned, because its
+    minimum interval had not elapsed and nothing was asked this cycle.
+
+    The prices are real and every staleness gate binds on it exactly as on a
+    fetched book -- `snapshot_ts` is the payload's own stamp, so its age grows
+    on each replay. What it must NOT do is earn the source a health record: a
+    host nobody asked has neither succeeded nor failed. This repository has
+    already paid for the mirror image, where a breaker that was skipping Cboe
+    still accrued two failures a cycle, and three failures make a critical
+    source DEAD.
+    """
     """Whether :attr:`underlying_last` is a live print or one as old as the book.
 
     Three states, and the third one is the point.

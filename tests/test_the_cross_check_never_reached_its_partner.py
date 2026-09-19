@@ -316,3 +316,52 @@ def test_the_missing_cross_check_cost_three_points_of_every_rating(fetcher):
     # And the comparison is a real one rather than a book against itself.
     error, compared = compare_snapshots(selection.snapshot, partner)
     assert compared > 1000 and error is not None
+
+
+def test_a_replayed_book_does_not_earn_the_source_a_health_record():
+    """The replay fix said it in words and the plumbing did not carry it.
+
+    `fetch_chain`'s not-due branch states plainly: *"Health is deliberately
+    untouched on this path: a skipped host must not acquire a history, success
+    or failure, for a request nobody sent."* But the replayed snapshot arrived
+    at the router indistinguishable from a fetched one, so `ChainAttempt.ok`
+    was True and `Application.get_chain` recorded a health SUCCESS — giving a
+    host a healthy history for a request nobody sent.
+
+    "A 200 response is not health", and a replay is not even a 200.
+    """
+    import dataclasses
+
+    from tbot.data.chain_router import ChainAttempt
+
+    assert "replayed" in {f.name for f in dataclasses.fields(ChainAttempt)}, (
+        "ChainAttempt cannot express that a body was replayed")
+
+
+def test_the_health_loop_treats_a_replay_like_a_skip():
+    """Checked structurally: the guard that skips health must name `replayed`
+    alongside `skipped`, or a replay silently becomes a success again."""
+    import ast
+    import pathlib
+
+    src = pathlib.Path("src/tbot/app.py").read_text()
+    tree = ast.parse(src)
+    guards = [ast.unparse(n.test) for n in ast.walk(tree)
+              if isinstance(n, ast.If) and "attempt.skipped" in ast.unparse(n.test)]
+    assert guards, "the health loop no longer skips un-asked sources at all"
+    assert any("replayed" in g for g in guards), (
+        f"the health guard is {guards}; a replayed book will be recorded as a "
+        "healthy answer")
+
+
+def test_a_replayed_snapshot_is_marked_at_the_fetch_layer():
+    """End of the chain: the mark has to start where the replay happens."""
+    import dataclasses
+
+    from tbot.data.chain import ChainSnapshot
+
+    field = {f.name: f for f in dataclasses.fields(ChainSnapshot)}.get("replayed")
+    assert field is not None, "a replayed book cannot be distinguished at all"
+    assert field.default is False, (
+        "the default must be False: a freshly fetched book is not a replay, and "
+        "defaulting the other way would silence health for every source")

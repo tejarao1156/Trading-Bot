@@ -63,6 +63,10 @@ class ChainAttempt:
     name: str
     ok: bool
     skipped: bool = False
+    replayed: bool = False
+    """The body was re-parsed from what this source last returned;
+    nothing was asked of it this cycle. Neither a success nor a
+    failure, so the health loop treats it like `skipped`."""
     """Whether the source was never asked, as opposed to asked and failing."""
 
     tradeable: int = 0
@@ -478,6 +482,7 @@ class ChainRouter:
                 tradeable=tradeable,
                 age_s=age, age_measured=snap.age_is_measured,
                 beyond_ceiling=not within_ceiling,
+                replayed=getattr(snap, "replayed", False),
                 volume_unknown=sum(1 for q in quotable if not q.volume_known),
                 open_interest_unknown=sum(
                     1 for q in quotable if not q.open_interest_known),
