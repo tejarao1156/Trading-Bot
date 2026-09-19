@@ -633,8 +633,22 @@ class LearningLoop:
 
         Falls back to :attr:`conn` on the loop, and with neither the calibrator
         reports each path's net as ``None`` -- never as the inflated figure and
-        never as zero. `earned_confidence` already refuses to act on ``None``,
-        so the honest answer is also the conservative one.
+        never as zero.
+
+        An earlier version of this paragraph said "`earned_confidence` already
+        refuses to act on ``None``". That was WRONG, and vacuously so:
+        `earned_confidence` never reads ``net_after_costs`` at all -- only
+        ``n`` and ``wins``. MEASURED, same record at n=40 wins=30: a net of
+        +$500, of ``None`` and of -$900 all return the identical
+        ``Earned(confidence=0.5981, adapted=True)``. See
+        `test_a_paths_net_is_not_what_earned_confidence_refuses_on`.
+
+        The real None-safety is in :func:`calibrate`'s own verdict branch --
+        ``"unproven" if net is None else "positive" if lo > 0.5 and net > 0
+        else "unproven"`` -- and the money gate on the acting path is
+        `earned_confidence`'s ``break_even`` argument, the per-contract hit
+        rate at which a trade stops losing money after costs. A ``None`` net
+        therefore loosens nothing, but not for the reason that was given.
         """
         if not self.reflections.resolved:
             return None

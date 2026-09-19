@@ -305,10 +305,20 @@ def calibrate(
 
     Without it a path's net is reported as ``None``, never as the inflated
     figure and never as zero: "this path made nothing" and "nobody could
-    establish what this path made" are opposite claims. ``earned_confidence``
-    already refuses to act on ``None``, so the conservative reading is also the
-    safe one. ``net_source`` on each entry says which of the three it is, so a
-    reader never has to infer it from the shape of the number.
+    establish what this path made" are opposite claims. ``net_source`` on each
+    entry says which of the three it is, so a reader never has to infer it from
+    the shape of the number.
+
+    **Where the ``None`` is actually made safe**, corrected. An earlier version
+    of this paragraph said "``earned_confidence`` already refuses to act on
+    ``None``". It does not, and cannot: it never reads ``net_after_costs`` --
+    only ``n`` and ``wins``. MEASURED, same record at n=40 wins=30: +$500,
+    ``None`` and -$900 all return the identical
+    ``Earned(confidence=0.5981, adapted=True)``. The refusal is the verdict
+    branch a few lines below this -- ``"unproven" if net is None`` -- and the
+    money gate on the acting path is ``earned_confidence``'s ``break_even``
+    argument, the per-contract hit rate at which a trade stops losing money
+    after costs. A ``None`` net loosens nothing; the stated reason was wrong.
     """
     usable = [r for r in reflections if r.usable_for_learning]
     cal = Calibration(

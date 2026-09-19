@@ -1947,6 +1947,7 @@ def _readiness_view(state: DashboardState) -> dict[str, Any]:
     tier_counts: dict[str, int] = {}
     money_source = "reflections"
     judged_tier: str | None = None
+    all_tier_curve: list = []
     ledger_trips = 0
     reconciles = False
 
@@ -1971,10 +1972,27 @@ def _readiness_view(state: DashboardState) -> dict[str, Any]:
 
             # Ordered by CLOSED_AT, because the equity curve `assess_readiness`
             # draws its drawdown from moves when the money moves, and money
-            # moves when a position closes. Handed to it in reflection order
-            # -- the order the settle loop happened to grade them in -- the
-            # same thirteen trips measure a 17.74% maximum drawdown instead of
-            # 18.95%: understated, and understated is the loosening direction.
+            # moves when a position closes.
+            #
+            # MEASURED on the live store, read-only 2026-09-19, and here is the
+            # exact recipe, because a review could not reproduce it from the
+            # earlier one-line version. "Reflection order" means the order the
+            # rows appear in `resolved[]` in ~/.trading-bot/lessons.json -- the
+            # order the settle loop happened to grade them in -- NOT the order
+            # `load_round_trips` returns. Joining those sixteen resolved rows
+            # to the ledger gives thirteen trips, and over the SAME thirteen:
+            #
+            #   reflection order (resolved[] as written) : 17.74%
+            #   sorted by opened_at                      : 17.74%
+            #   sorted by closed_at                      : 18.95%
+            #   `load_round_trips` order                 : 18.95%
+            #
+            # So ledger order happens to agree with closed_at on this store,
+            # which is why checking it looks like a no-op; reflection order
+            # does not. On the recorded tier alone -- the twelve this gate now
+            # judges -- it is 11.23% in reflection order against 12.44%
+            # ordered. Understated both times, and understated is the
+            # loosening direction.
             def _curve(trips_in: list) -> list[_T]:
                 return [_T(t.net, t.opened_on)
                         for t in sorted(trips_in, key=lambda t: t.closed_at)]
@@ -1999,6 +2017,10 @@ def _readiness_view(state: DashboardState) -> dict[str, Any]:
             # from a ledger replaced on 2026-09-14.
             judged_tier = RECORDED
             trades = _curve(by_tier.get(RECORDED, []))
+            # Kept so the panel can say which DIRECTION the split moved the
+            # headline. See the comparison after the verdict is computed.
+            all_tier_curve = _curve(
+                [t for rows_in in by_tier.values() for t in rows_in])
             other = {k: v for k, v in tier_counts.items() if k != RECORDED}
             if other:
                 notes.append(
@@ -2084,6 +2106,54 @@ def _readiness_view(state: DashboardState) -> dict[str, Any]:
         # The registry count still belongs to the lab, where a book genuinely
         # is one of N, and `LabBook.readiness` still passes it.
         v = assess_readiness(trades, n_trials=1, starting_capital=capital)
+
+        # **Which way the tier split moved the headline, said out loud.**
+        #
+        # Holding the simulator apart is required -- a venue that was its own
+        # counterparty is not evidence about live money -- but it must not be
+        # SOLD as a tightening, because on this data it is not. MEASURED
+        # read-only on the live store 2026-09-19, both populations ordered by
+        # `closed_at`:
+        #
+        #   all tiers (13) : 30.77% against a 25.30% breakeven  = +5.5 pt
+        #                    wilson 12.68%  net $103.95  drawdown 18.95%
+        #   recorded (12)  : 33.33% against a 19.50% breakeven  = +13.8 pt
+        #                    wilson 13.81%  net $169.03  drawdown 12.44%
+        #
+        # The recorded tier is the more favourable population on every one of
+        # those four headlines. `ready` is False either way, because the Wilson
+        # test fails in both -- which is the substantive point -- but a reader
+        # who is told only "tiers are never blended" would take the split for a
+        # tightening, and on this record it is not one.
+        #
+        # Its own try/except: a note that cannot be computed must not cost the
+        # verdict. A cycle never raises, and neither does this.
+        if len(tier_counts) > 1 and all_tier_curve:
+            try:
+                blended = assess_readiness(all_tier_curve, n_trials=1,
+                                           starting_capital=capital)
+                pts = [(v.win_rate, v.breakeven), (blended.win_rate,
+                                                   blended.breakeven)]
+                if all(a is not None and b is not None for a, b in pts):
+                    judged_pt = v.win_rate - v.breakeven
+                    blend_pt = blended.win_rate - blended.breakeven
+                    way = ("MORE favourable than" if judged_pt > blend_pt
+                           else "less favourable than" if judged_pt < blend_pt
+                           else "the same as")
+                    notes.append(
+                        f"direction of the tier split, stated rather than "
+                        f"assumed: judging the {judged_tier} tier alone gives "
+                        f"{v.win_rate:.1%} against a {v.breakeven:.1%} "
+                        f"breakeven ({judged_pt * 100:+.1f} pt), where all "
+                        f"{blended.trades} round trip(s) together give "
+                        f"{blended.win_rate:.1%} against {blended.breakeven:.1%} "
+                        f"({blend_pt * 100:+.1f} pt) -- so the split is {way} "
+                        f"the blend on point-estimate margin. Holding tiers "
+                        f"apart is required either way; it is not a tightening "
+                        f"and is not offered as one")
+            except Exception:          # a note is never worth the verdict
+                log.exception("could not compare the tier split against the "
+                              "blended population")
     except Exception as exc:                       # never break the panel
         # **Every field the verdict would have carried, at None.** This dict
         # used to omit them, and omission is not the same as unknown once

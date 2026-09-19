@@ -21,7 +21,12 @@ With the ledger supplied, the same store now reports
 `mean_reversion net_after_costs 228.67, net_source "ledger", ledgered 4`.
 Without one it reports `None` -- never the inflated figure, and never zero.
 "Nobody could establish what this path made" and "this path made nothing" are
-opposite claims, and `earned_confidence` already refuses to act on `None`.
+opposite claims.
+
+An earlier version of this docstring added "and `earned_confidence` already
+refuses to act on `None`". That is WRONG: `earned_confidence` never reads
+`net_after_costs`. The refusal lives in `calibrate`'s own verdict branch. See
+`test_a_paths_net_is_not_what_earned_confidence_refuses_on`.
 
 Every test here is named after the specific way that goes wrong.
 """

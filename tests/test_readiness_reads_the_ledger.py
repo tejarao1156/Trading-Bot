@@ -302,6 +302,22 @@ def test_the_equity_curve_is_ordered_by_when_the_money_moved(ledger):
     loop graded them, maximum drawdown reads **17.74%**; ordered by `closed_at`,
     which is when the account's equity actually changed, it reads **18.95%**.
     Understated, and understated is the loosening direction on a drawdown limit.
+
+    A review could not reproduce the 17.74%, so here is the exact recipe --
+    measured read-only on the live store 2026-09-19. "Reflection order" is the
+    order the rows appear in `resolved[]` in `~/.trading-bot/lessons.json`, NOT
+    the order `load_round_trips` returns. Join those sixteen resolved rows to
+    the ledger, keep the thirteen that join, and over that same set::
+
+        reflection order (resolved[] as written) : 17.74%
+        sorted by opened_at                      : 17.74%
+        sorted by closed_at                      : 18.95%
+        `load_round_trips` order                 : 18.95%
+
+    Ledger order happens to agree with `closed_at` on this store, which is why
+    checking it looks like a no-op. On the recorded tier alone -- the twelve
+    this gate now judges -- it is 11.23% in reflection order against 12.44%
+    ordered.
     """
     at = dt.datetime(2026, 9, 18, 14, 0, tzinfo=dt.UTC)
     # Two trips. The LOSS closes first; the reflections are graded the other way
