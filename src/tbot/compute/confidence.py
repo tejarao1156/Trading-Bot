@@ -200,13 +200,28 @@ class DataAccuracy:
     Two changes from what this field used to hold, both PRD T6, and the
     docstring is here because the name did not change and the meaning did.
 
-    **It is scored over the band, not the whole chain.** MEASURED on the live
-    2,293-contract book of 2026-09-19: whole-book gamma coverage 82.60%, but
-    inside the band the engine may actually buy it was 533 of 533, 100.00%.
-    Scoring the rows the risk engine forbids buying charged the data score for
-    gaps that could never reach a decision. The whole-book figure is still
-    reported, in :attr:`greek_coverage_book`, so nothing that wants the old
-    question has to recompute it.
+    **It is scored over the band, not the whole chain.** Measured on ONE live
+    2,293-contract book of 2026-09-19 -- the PRD's own reading, ``T6``, and a
+    single snapshot rather than a distribution: whole-book gamma coverage
+    82.60%, but inside the band the engine may actually buy it was 533 of 533,
+    100.00%. Scoring the rows the risk engine forbids buying charged the data
+    score for gaps that could never reach a decision. The whole-book figure is
+    still reported, in :attr:`greek_coverage_book`, so nothing that wants the
+    old question has to recompute it.
+
+    **One book is one book**, and the distribution is a separate artefact:
+    ``docs/measurements/t6_greek_term_over_the_recorded_book.json``, regenerated
+    read-only by ``scripts/measure_t6_greek_term.py`` over every snapshot in the
+    operator's store. Read it before quoting a figure from this paragraph. What
+    that replay can and cannot reach is itself split: the band term is EXACT
+    (the traded band is a strict subset of the recording band the option-book
+    parquet holds), and the pre-T6 whole-book term is NOT RECONSTRUCTIBLE AT
+    ALL -- the parquet never held the far-wing rows, and
+    ``chain_summary.contracts_usable`` is ``len(snap.quotable())``, not
+    ``usable_for_gex()``. An earlier revision of this file quoted a before/after
+    distribution over 2,963 snapshots that was this paragraph's 0.732 held
+    constant across all of them; it is retracted in that artefact, with the
+    reproduction that identifies it.
 
     **It is gamma alone.** It used to be ``usable_for_gex()``, which is
     ``gamma > 0 AND open_interest > 0`` -- so roughly a third of what was
@@ -219,7 +234,11 @@ class DataAccuracy:
     this repository solves itself, delta and gamma come from the *same*
     implied-volatility solve: a row whose solve failed carries ``delta = 0.0``
     and is therefore already outside the band's delta floor. So on the Nasdaq
-    feed this term is close to tautological and will read ~1.00 almost always.
+    feed this term is close to tautological and will read ~1.00 almost always
+    -- and that much IS a distribution rather than one book: band gamma
+    coverage is 1.0000 with minimum equal to median equal to maximum on every
+    recorded snapshot of both feeds (``exact.traded_band_gamma`` in the
+    artefact above, which is the half of that replay needing no assumption).
     It still discriminates where it can actually differ -- a vendor book like
     Cboe publishes delta and gamma as independent columns, and a feed that
     ships partial greeks, an empty band or a book of wings will move it.

@@ -1,0 +1,137 @@
+{
+  "what": "PRD T6: what scoring the greek term over the tradeable band did to the data score, over the bot's own recorded book",
+  "regenerate_with": "./.venv/bin/python scripts/measure_t6_greek_term.py --write",
+  "measured_at": "2026-09-19T23:27:37.979488+00:00",
+  "population": {
+    "store": "/Users/tejaraognadra/.trading-bot",
+    "chain_summary_rows": 6095,
+    "option_book_rows": 1704192,
+    "snapshots_joined": 2970,
+    "first_snapshot_ts": "2026-09-16T19:10:53.643629+00:00",
+    "last_snapshot_ts": "2026-09-19T23:19:26.129225+00:00"
+  },
+  "config": {
+    "traded_band": "1-45 days, |delta| 0.08-0.65",
+    "recording_band_abs_delta": [
+      0.02,
+      0.7
+    ],
+    "max_chain_staleness_s": 1200.0,
+    "agreement_held_at": 0.85
+  },
+  "exact": {
+    "note": "reconstructible without assumption: the traded band is a strict subset of the recording band the parquet holds",
+    "traded_band_gamma": {
+      "cboe_delayed": {
+        "n": 332,
+        "min": 1.0,
+        "median": 1.0,
+        "max": 1.0
+      },
+      "nasdaq_chain": {
+        "n": 2638,
+        "min": 1.0,
+        "median": 1.0,
+        "max": 1.0
+      }
+    },
+    "traded_band_open_interest": {
+      "cboe_delayed": {
+        "n": 332,
+        "min": 0.9401,
+        "median": 0.9887,
+        "max": 1.0
+      },
+      "nasdaq_chain": {
+        "n": 2638,
+        "min": 0.913,
+        "median": 0.9787,
+        "max": 1.0
+      }
+    },
+    "traded_band_contracts": {
+      "cboe_delayed": {
+        "n": 332,
+        "min": 319.0,
+        "median": 361.0,
+        "max": 391.0
+      },
+      "nasdaq_chain": {
+        "n": 2638,
+        "min": 12.0,
+        "median": 355.0,
+        "max": 632.0
+      }
+    }
+  },
+  "bounded": {
+    "old_term_is_not_on_disk": "the old term needed the WHOLE book; the parquet holds only the recording band, and chain_summary.contracts_usable is len(snap.quotable()) (storage/history.py:144), not usable_for_gex()",
+    "stand_in": "gamma > 0 AND open_interest > 0 over the RECORDED band (0.02-0.7 |delta|)",
+    "stand_in_direction": "the recording band excludes the deep-ITM and far-wing rows whose coverage is worst, so the stand-in OVERSTATES the old term and every figure here is a LOWER bound on the lift",
+    "stand_in_value": {
+      "cboe_delayed": {
+        "n": 332,
+        "min": 0.9287,
+        "median": 0.9773,
+        "max": 0.9948
+      },
+      "nasdaq_chain": {
+        "n": 2638,
+        "min": 0.9024,
+        "median": 0.9438,
+        "max": 1.0
+      }
+    },
+    "score_old": {
+      "n": 2970,
+      "min": 0.597,
+      "median": 0.693,
+      "max": 0.717
+    },
+    "score_new": {
+      "n": 2970,
+      "min": 0.604,
+      "median": 0.708,
+      "max": 0.722
+    },
+    "ratio_of_medians": 1.0216,
+    "distinct_per_snapshot_deltas": 17,
+    "crossings_of_the_is_tradeable_floor": 1,
+    "crossings_inside_r9": 0,
+    "crossings": [
+      {
+        "source": "cboe_delayed",
+        "snapshot_ts": "2026-09-19T04:34:28+00:00",
+        "data_age_s": 28148.0,
+        "old": 0.597,
+        "new": 0.614,
+        "inside_r9": false
+      }
+    ]
+  },
+  "retracted": {
+    "claim": "old median 0.640 -> new median 0.708, ratio 1.1062 (min 0.537->0.604, max 0.655->0.722); 36 snapshots cross the 0.60 floor, 9 of them inside R9",
+    "where": "commit 7c091da's message and the T6 test docstrings",
+    "why_it_is_not_a_measurement": "the three pairs differ by +0.067, +0.068 and +0.067 -- one constant to within a rounding unit, and that constant is 0.25 * (1.0 - 0.732). The old greek term was held CONSTANT at the PRD's whole-book figure for ONE live 2,293-row book. `reproduced_from_the_constant` is the demonstration, not the arithmetic: holding the term at 0.732 over THESE snapshots returns the retracted triple",
+    "constant": 0.732,
+    "offset": 0.067,
+    "retracted_old_triple": {
+      "min": 0.537,
+      "median": 0.64,
+      "max": 0.655
+    },
+    "retracted_new_triple": {
+      "min": 0.604,
+      "median": 0.708,
+      "max": 0.722
+    },
+    "reproduced_from_the_constant": {
+      "n": 2970,
+      "min": 0.537,
+      "median": 0.64,
+      "max": 0.655
+    },
+    "how_that_was_shown": "over 2970 snapshots (the claim quoted 2963): the retracted NEW triple 0.604/0.708/0.722 reproduces from this replay EXACTLY, which is why the NEW side is believed; the retracted OLD triple 0.537/0.64/0.655 reproduces EXACTLY from the SAME snapshots with the greek term held at the constant, which is why the OLD side is not a measurement",
+    "is_the_constant_an_upper_bound": "NO. It is one book's figure, not a ceiling on any other book's, so 36 and 9 are what that constant produces and not a proven upper bound on the true values"
+  }
+}
