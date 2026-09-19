@@ -1662,9 +1662,14 @@ function renderReadiness(v){
     +`${esc(String(v.summary||""))}</b>`;
 
   const pctOf=x=>x==null?"—":(x*100).toFixed(1)+"%";
+  // `of N` only when there IS a count. `Number(x)||0` drew a verdict that
+  // could not be computed as a confident "0 of 30" / "0 of 15" -- an invented
+  // measurement, and the only field on this panel that invented one: `money`
+  // and `pctOf` both already draw null as a dash. Unknown is not zero.
+  const count=(x,floor)=>x==null?`— of ${floor}`:`${Number(x)} of ${floor}`;
   const rows=[
-    ["Trades", `${Number(v.trades)||0} of 30`],
-    ["Separate sessions", `${Number(v.trading_days)||0} of 15`],
+    ["Trades", count(v.trades, 30)],
+    ["Separate sessions", count(v.trading_days, 15)],
     ["Win rate", `${pctOf(v.win_rate)} against a ${pctOf(v.breakeven)} breakeven`],
     ["Wilson 95% low", `${pctOf(v.wilson_low)} (margin ${v.margin==null?"—"
       :(v.margin*100).toFixed(1)+" pts"})`],

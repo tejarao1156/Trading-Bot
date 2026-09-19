@@ -2069,15 +2069,49 @@ def _readiness_view(state: DashboardState) -> dict[str, Any]:
         # is one of N, and `LabBook.readiness` still passes it.
         v = assess_readiness(trades, n_trials=1, starting_capital=capital)
     except Exception as exc:                       # never break the panel
+        # **Every field the verdict would have carried, at None.** This dict
+        # used to omit them, and omission is not the same as unknown once
+        # something renders it: `renderReadiness` drew
+        # `${Number(v.trading_days)||0} of 15`, so a verdict that could not be
+        # computed appeared on the page as a confident "0 of 15" -- an invented
+        # measurement, in the direction that makes the gate look further from
+        # ready than anyone has established. Every other unknown on that panel
+        # already degrades correctly: `money(undefined)` and `pctOf(undefined)`
+        # both draw a dash, and `assess_readiness([])` returns
+        # `net_after_costs = None`, so this dict was the one place a zero was
+        # invented. Before the panel existed the shape had no reader and was
+        # harmless; drawing it is what made it a defect.
+        #
+        # `trades` is None rather than `len(priced)`: `priced` counts PRICED
+        # REFLECTIONS, and by this point the population may already have been
+        # narrowed to one provenance tier, so `len(priced)` is not the number
+        # of judged trades and publishing it under that name is a second
+        # invented measurement. The population is reported under its own names
+        # -- `graded`, `unusable`, `unpriced`, `priced_population` -- where no
+        # reader can mistake it for a verdict.
         log.exception("readiness verdict not computable")
-        return {"ready": False, "trades": len(priced),
+        return {"ready": False,
+                "trades": None, "trading_days": None,
+                "win_rate": None, "wilson_low": None, "breakeven": None,
+                "margin": None, "net_after_costs": None,
+                "net_after_haircut": None, "max_drawdown": None,
+                "n_trials": None, "undated": None,
+                "graded": len(resolved), "unusable": len(resolved) - len(usable),
+                "unpriced": unpriced, "priced_population": len(priced),
+                "starting_capital": capital,
                 "money_source": money_source, "tier": judged_tier,
                 "tiers": tiers, "unledgered": unledgered,
                 "unkeyed_trips": len(join.unkeyed),
                 "ledger_trips": ledger_trips,
                 "reconciles_with_pnl": False,
                 "summary": f"readiness not computable: {type(exc).__name__}",
-                "failures": [], "notes": notes}
+                "failures": [],
+                "notes": [*notes,
+                          f"the verdict could not be computed "
+                          f"({type(exc).__name__}), so every figure below is "
+                          f"unknown rather than zero; {len(priced)} usable, "
+                          f"priced reflection(s) were in the population before "
+                          f"it failed"]}
     notes = [*notes, *v.notes,
              f"judged at one configuration and against the ${capital:,.0f} "
              f"float: this record was not selected from a search, it is the "
