@@ -341,7 +341,9 @@ class ChainRouter:
     **Why 1,200 and not some other number.** It is not a new opinion about
     staleness. It is ``max_chain_staleness_s``, the figure
     ``risk.rules.r9_quote_freshness`` already refuses an entry on, and
-    ``OrderIntent.quote_age_s`` is exactly this ``data_age_s`` (app.py:1826).
+    ``OrderIntent.quote_age_s`` is ``ChainSnapshot.quote_age_for(quote)``,
+    which is the worse of this ``data_age_s`` and any per-contract vendor
+    stamp -- so it is never *younger* than the figure this ceiling uses.
     So the ceiling refuses to *prefer* precisely what the risk engine refuses to
     *trade*, and the two cannot drift apart without a test failing.
 

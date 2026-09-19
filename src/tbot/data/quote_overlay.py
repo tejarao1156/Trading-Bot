@@ -327,6 +327,16 @@ def apply_overlay(snap: ChainSnapshot, overlays: dict[str, Any], *,
             sources.append(("open_interest", ov.source))
             ois += 1
 
+        # ---- is the vendor even quoting THIS market? -----------------------
+        # Judged ONCE, for the whole row, because it decides two different
+        # things: whether the vendor's depth may be borrowed, and whether the
+        # vendor's clock may be believed. A vendor at 9.00/9.50 against a book
+        # at 1.40/1.42 is not late -- it is quoting something else, and both
+        # its size and its timestamp are facts about that other market.
+        same_market = _same_market(quote, ov)
+        if not same_market:
+            mismatch += 1
+
         # ---- sizes, each side on its own, at a level both sources quote ---
         # Per side, because `sizes_known` is "bid_size is not None AND
         # ask_size is not None": a row where the chosen source published ONE
@@ -338,26 +348,24 @@ def apply_overlay(snap: ChainSnapshot, overlays: dict[str, Any], *,
         bs, as_ = _finite(ov.bid_size), _finite(ov.ask_size)
         wants_bid = quote.bid_size is None and bs is not None
         wants_ask = quote.ask_size is None and as_ is not None
-        if wants_bid or wants_ask:
-            if _same_market(quote, ov):
-                took_a_side = False
-                # A size is depth resting AT a price. A bid of 0.00 is nobody
-                # bidding, and two sources agreeing that nobody is bidding is
-                # not a level to hang depth on; the simulator caps fills at
-                # displayed size and would read the transferred figure as a
-                # market that exists.
-                if wants_bid and quote.bid > 0:
-                    taken["bid_size"] = bs
-                    sources.append(("bid_size", ov.source))
-                    took_a_side = True
-                if wants_ask and quote.ask > 0:
-                    taken["ask_size"] = as_
-                    sources.append(("ask_size", ov.source))
-                    took_a_side = True
-                if took_a_side:
-                    sizes += 1
-            else:
-                mismatch += 1
+        if (wants_bid or wants_ask) and same_market:
+            took_a_side = False
+            # A size is depth resting AT a price. A bid of 0.00 is nobody
+            # bidding, and two sources agreeing that nobody is bidding is not
+            # a level to hang depth on; the simulator caps fills at displayed
+            # size and would read the transferred figure as a market that
+            # exists.
+            if wants_bid and quote.bid > 0:
+                taken["bid_size"] = bs
+                sources.append(("bid_size", ov.source))
+                took_a_side = True
+            if wants_ask and quote.ask > 0:
+                taken["ask_size"] = as_
+                sources.append(("ask_size", ov.source))
+                took_a_side = True
+            if took_a_side:
+                sizes += 1
+
 
         # ---- the stamp, which is a measurement and is kept as one ----------
         # OUTSIDE the `if not taken` guard, deliberately and at the cost of a
@@ -366,7 +374,15 @@ def apply_overlay(snap: ChainSnapshot, overlays: dict[str, Any], *,
         # are is a fact about time. Letting the first decide whether the second
         # is recorded threw away the worse measurement on exactly the rows that
         # needed it least -- see the module docstring.
-        if ov.quoted_at is not None and ov.quoted_at != quote.quoted_at:
+        # ...but only from a vendor quoting THIS market. The stamp can only
+        # raise the age, and a raised age can make `r9_quote_freshness` refuse
+        # the contract -- so a stamp borrowed from a different market is a
+        # supplementary source stopping trading, which this module's own
+        # contract forbids: "the degraded mode here is 'no sizes this cycle',
+        # never 'no chain'". Evidence about the vendor's row does not transfer
+        # to ours once we have judged the two to be different markets.
+        if (same_market and ov.quoted_at is not None
+                and ov.quoted_at != quote.quoted_at):
             taken["quoted_at"] = ov.quoted_at
             sources.append(("quoted_at", ov.source))
             stamped += 1

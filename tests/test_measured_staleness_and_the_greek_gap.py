@@ -668,3 +668,38 @@ def test_the_greek_set_branch_is_documented_as_having_no_live_traffic():
     out, rep = apply_overlay(_snap([gap]), {gap.occ_symbol: _webull()})
     assert rep.greeks_filled == 1
     assert out.quotes[0].source_of("gamma") == "webull_quotes"
+
+def test_a_stamp_from_a_vendor_quoting_a_different_market_is_not_borrowed():
+    """The mistake: letting a supplementary source stop trading.
+
+    The stamp only ever *raises* the age, and a raised age can make
+    ``r9_quote_freshness`` refuse the contract. So a stamp taken from a vendor
+    this module has already judged to be quoting a different market is a
+    supplementary source halting a trade -- which ``apply_overlay``'s own
+    contract forbids: "the degraded mode here is 'no sizes this cycle', never
+    'no chain'".
+
+    A vendor at 9.00/9.50 against a book at 1.40/1.42 is not *late*. It is
+    quoting something else, and its clock is a fact about that other market.
+    Refusing its depth while believing its timestamp takes the one half of its
+    answer that can cost a trade.
+    """
+    stale = INGEST - dt.timedelta(seconds=23_400)
+    q = _quote(bid=1.40, ask=1.42)
+
+    elsewhere = _webull(bid=9.00, ask=9.50, quoted_at=stale)
+    out, report = apply_overlay(_snap([q]), {q.occ_symbol: elsewhere})
+    assert report.price_mismatch == 1
+    assert report.stamped == 0, "a different market's clock was borrowed"
+    assert out.quotes[0].quoted_at is None
+    assert out.quotes[0].source_of("quoted_at") is None
+    # and the book is therefore still tradeable on its own assumed age
+    assert out.quote_age_for(out.quotes[0]) == out.data_age_s
+
+    # The control: the SAME stale stamp, from a vendor quoting THIS market, is
+    # kept -- otherwise this test would pass by disabling the feature.
+    here = _webull(bid=1.40, ask=1.42, quoted_at=stale)
+    out2, report2 = apply_overlay(_snap([q]), {q.occ_symbol: here})
+    assert report2.stamped == 1
+    assert out2.quotes[0].quoted_at == stale
+    assert out2.quote_age_for(out2.quotes[0]) == pytest.approx(23_400.0)
