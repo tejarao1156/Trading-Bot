@@ -9,7 +9,15 @@ reaches no network, so there is nothing here to arm and
 
     python scripts/replay_recorded_book_exits.py              # the whole study
     python scripts/replay_recorded_book_exits.py --brief      # the verdict only
+    python scripts/replay_recorded_book_exits.py --census     # count the store
+    python scripts/replay_recorded_book_exits.py --alignment  # check the clock
     python scripts/replay_recorded_book_exits.py --parquet DIR --sqlite FILE
+
+``--census`` and ``--alignment`` exist because both used to be **prose**: a
+frozen file-and-row count in the module docstring that the still-running
+recorder made stale within the hour, and an alignment table with no code behind
+it. A figure a reader cannot recompute is a figure that rots. Both exit 0 --
+they report what is on the disk and conclude nothing.
 
 **What it answers, and what it refuses to.** For every round trip the recorded
 book covers it takes the contract the account actually bought, at the instant it
@@ -39,9 +47,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from tbot.config import load_config
 from tbot.research.option_book_replay import (
     DIVERGENCES,
+    alignment_check,
     book_dates_on_disk,
     load_ledger_round_trips,
     replay_recorded_exits,
+    store_census,
 )
 
 INSUFFICIENT_EXIT = 4
@@ -54,6 +64,30 @@ reasoning that puts ``return 3`` on the fixture path of
 """
 
 
+def report_only(args: argparse.Namespace, *, parquet: Path, sqlite: Path,
+                ) -> int | None:
+    """The modes that describe the disk and conclude nothing, or ``None``.
+
+    They live here rather than in :func:`main` for one reason:
+    ``test_an_insufficient_run_can_never_exit_zero`` reads ``main``'s AST and
+    allows it exactly one ``return 0``, so that an insufficient study can never
+    be mistaken for a successful measurement by a cron job or a shell ``&&``.
+    Adding early ``return 0`` branches to ``main`` would have blunted that
+    guard. Neither mode here calls :func:`replay_recorded_exits`, and the test
+    checks that too: a count of the store and a check of the clock are
+    successful reports, not findings, and there is no verdict in either to
+    mistake.
+    """
+    if args.census:
+        print(store_census(parquet).describe())
+        return 0
+    if args.alignment:
+        trips, _orphans = load_ledger_round_trips(sqlite)
+        print(alignment_check(trips, parquet_dir=parquet).describe())
+        return 0
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--parquet", default=None,
@@ -62,11 +96,20 @@ def main(argv: list[str] | None = None) -> int:
                     help="the fill ledger, opened read-only (default: config)")
     ap.add_argument("--brief", action="store_true",
                     help="the verdict and the money, without the per-trip rows")
+    ap.add_argument("--census", action="store_true",
+                    help="count the recorded book and stop; reads footers only")
+    ap.add_argument("--alignment", action="store_true",
+                    help="score candidate clocks against the account's own "
+                         "fills and stop")
     args = ap.parse_args(argv)
 
     cfg = load_config()
     parquet = Path(args.parquet or cfg["parquet_dir"])
     sqlite = Path(args.sqlite or cfg["sqlite_path"])
+
+    reported = report_only(args, parquet=parquet, sqlite=sqlite)
+    if reported is not None:
+        return reported
 
     # Say what is on disk before saying what it means. A run that found no book
     # and a run that found one and learned nothing print very different first

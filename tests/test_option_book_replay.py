@@ -678,6 +678,20 @@ def test_an_insufficient_run_can_never_exit_zero():
              and n.value.value == 0]
     assert len(zeros) == 1, "only the at-or-above-floor path may return 0"
 
+    # The report-only modes (--census, --alignment) exit 0 because a count of
+    # the disk IS a successful report. They live in their own function so this
+    # guard on main stays exact, and neither may run the study -- a mode that
+    # both concluded nothing and returned 0 after replaying would be the very
+    # confusion INSUFFICIENT_EXIT exists to prevent.
+    reporters = next(n for n in ast.walk(tree)
+                     if isinstance(n, ast.FunctionDef)
+                     and n.name == "report_only")
+    called = {n.func.id for n in ast.walk(reporters)
+              if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+    assert "replay_recorded_exits" not in called, called
+    assert any(isinstance(n, ast.Return) and isinstance(n.value, ast.Constant)
+               and n.value.value == 0 for n in ast.walk(reporters))
+
 
 # --------------------------------------------------------- it costs nothing
 def test_the_ledger_is_opened_read_only(monkeypatch, tmp_path):
@@ -840,6 +854,95 @@ def test_a_gap_longer_than_three_cycles_is_flagged_degraded(tmp_path):
     calm = replay_round_trip(_trip(entry=1.00, opened_min=0, closed_min=5),
                              _snapshots(tmp_path, tight), degraded_gap_s=180.0)
     assert calm.degraded is False
+
+
+def test_a_store_count_is_recomputed_and_never_frozen_into_a_docstring(
+        tmp_path):
+    """"157 files, 1,702,060 rows" was true for about an hour.
+
+    The recorder never stops, so a count written into prose is stale by the
+    next cycle: the same store recounted the same evening held 159 files and
+    then 161, and 1,704,192 rows. Three claims in that paragraph -- the file
+    count, the row count and the 151/6 column split -- were all unverifiable by
+    the time anyone read them. ``store_census`` counts, and the docstring sends
+    the reader to it.
+    """
+    # Two widths on purpose: files written before quoted_at/quote_age_s/
+    # field_sources existed are narrower, and the count must see both.
+    _write(tmp_path, _walk([(0, 1.00, 1.02), (1, 1.00, 1.02)]),
+           schema=_NARROW, name="book-0001-old.parquet")
+    _write(tmp_path, _walk([(2, 1.00, 1.02)]), name="book-0002-new.parquet")
+    census = obr.store_census(tmp_path)
+    assert census.files == 2
+    assert census.rows == 3
+    assert census.widths == {len(_NARROW): 1, len(SCHEMA): 1}
+    assert census.dates == (SESSION,)
+    assert census.taken_at.tzinfo is not None, (
+        "every timestamp is timezone-aware; a naive one is an error")
+    text = census.describe()
+    assert "still running, so a later count is larger" in text
+    assert "2 file(s), 3 row(s)" in text
+
+    # And the reader is sent to it rather than to a frozen number.
+    assert "--census" in (obr.__doc__ or "")
+    script = (Path(obr.__file__).parents[3] / "scripts"
+              / "replay_recorded_book_exits.py").read_text()
+    assert "--census" in script
+    called = {n.func.id for n in ast.walk(ast.parse(script))
+              if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+    assert "store_census" in called, (
+        "a census nothing calls is not a census; it is a component that was "
+        "built, tested and never reached")
+
+
+def test_the_alignment_table_is_computed_rather_than_quoted(tmp_path):
+    """The table that justifies the whole clock was prose with no code behind it.
+
+    "$0.39 at capture time vs $0.02 aligned vs a best free lag of 930 s" -- and
+    930 appeared nowhere in this repository except in that sentence. Recomputed,
+    the first two hold to the cent and the third does not: the minimum is flat
+    from 925 s to 935 s, so quoting one second inside the band was precision 22
+    fills cannot support.
+    """
+    # A tape that moves, so a 15-minute misplacement is worth real money. The
+    # account's fills are the true ask at entry and the true bid at exit, so a
+    # correct clock scores zero and capture time scores the drift.
+    walk = [(m, 1.00 + 0.02 * m, 1.02 + 0.02 * m) for m in range(40)]
+    _write(tmp_path, _walk(walk))
+    trip = _trip(entry=1.02 + 0.02 * 20, exit_price=1.00 + 0.02 * 35,
+                 opened_min=20, closed_min=35)
+    report = obr.alignment_check([trip], parquet_dir=tmp_path,
+                                 grid=[float(x) for x in range(0, 1801, 60)])
+    scored = {r.label: r for r in report.rows}
+    own = scored["the row's own data_age_s"]
+    capture = scored["capture time (snapshot_ts)"]
+    assert own.n == 2 and capture.n == 2
+    assert own.median == pytest.approx(0.0, abs=1e-9), (
+        "the row's own stated age places the quote exactly")
+    assert capture.median > own.median, (
+        "capture-time placement is the defect; it must score worse")
+    # 15 minutes of a $0.02-a-minute tape is $0.30 of error.
+    assert capture.median == pytest.approx(0.30, abs=1e-6)
+
+    assert report.best is not None
+    assert report.best.lag_s == pytest.approx(DELAY)
+    assert report.best_plateau is not None, (
+        "a single best lag quoted to the second is precision this sample "
+        "cannot support; the flat band is what is honest")
+    low, high = report.best_plateau
+    assert low <= report.best.lag_s <= high
+    text = report.describe()
+    assert "the rows themselves declare" in text
+    assert "check of the CLOCK, not of the study" in text
+    assert obr.DECLARED_DELAY_S == DELAY, "900 s, read from one place"
+
+    # Reachable, like the census: computed and never printed is not computed.
+    script = (Path(obr.__file__).parents[3] / "scripts"
+              / "replay_recorded_book_exits.py").read_text()
+    called = {n.func.id for n in ast.walk(ast.parse(script))
+              if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+    assert "alignment_check" in called
+    assert "--alignment" in script and "--alignment" in (obr.__doc__ or "")
 
 
 def test_the_freshness_advantage_is_measured_and_never_only_disclosed(tmp_path):

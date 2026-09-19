@@ -37,61 +37,89 @@ pricing exits off it -- which the first draft of this module did -- sells a
 position at the price it had fifteen minutes earlier while buying it at the
 price the account really paid.
 
-**What that cost, stated exactly rather than as a slogan.** The first draft sold
-TSLA260921C00375000 into a $1.48 bid at an instant the market for it was $0.76,
-and over the eleven covered trips it reported a ladder-minus-bot difference of
-**+$37.00** where the correctly clocked replay reports **+$51.00**. The
+**What that cost, stated exactly rather than as a slogan, and reproduced.** The
+first draft sold TSLA260921C00375000 into a $1.48 bid at an instant the market
+for it was $0.76, and over the covered trips it reported a ladder-minus-bot
+difference of **+$37.00** where the correctly clocked replay reports
+**+$51.00**. That +$37.00 was re-measured against the real ledger on 2026-09-19
+by forcing :attr:`BookQuote.effective_at` back to ``taken_at`` and re-running:
+total +$37.00, mean +$3.36, 0.35 SE from zero, largest trip +$73.00. It
+reproduces to the cent.
+:func:`test_a_recorded_quote_is_placed_when_it_was_true_not_when_it_was_captured`
+guards the fix on fixtures, where the defect is reinstated without touching a
+ledger. The
 direction of that gap is not the point and neither figure is significant. The
 point is that the fills were taken at prices that did not exist when they were
 taken, so the run had measured the shape of a lag rather than the shape of an
 exit -- and on a different sample the same defect lands the other way.
 
-**Measured, not assumed.** Every observation here is placed at
-``snapshot_ts - data_age_s`` -- the row's *own* stated age -- and that placement
-is corroborated out of sample against the account's 22 real fills (11 entries at
-the ask, 11 exits at the bid):
+**Measured, not assumed, and recomputable.** Every observation here is placed
+at ``snapshot_ts - data_age_s`` -- the row's *own* stated age -- and that
+placement is corroborated out of sample against the account's 22 real fills (11
+entries at the ask, 11 exits at the bid). This table **used to be prose**: the
+figures were right but no code produced them, and the "930 s" in particular
+appeared nowhere in this repository except in the sentence claiming it.
+:func:`alignment_check` computes it now; ``--alignment`` prints it. Reproduced
+2026-09-19:
 
 ===============================  ==========  ========  ==========
 alignment                        median|err| mean|err| max|err|
 ===============================  ==========  ========  ==========
-capture time (``snapshot_ts``)      $0.39      $0.37      --
-the row's own ``data_age_s``        $0.02      $0.027    $0.09
-best fixed lag, 930 s               $0.02      $0.027     --
+capture time (``snapshot_ts``)      $0.39      $0.366     $0.94
+the row's own ``data_age_s``        $0.02      $0.028     $0.07
+fixed lag, 900 s                    $0.02      $0.029     $0.09
 ===============================  ==========  ========  ==========
 
-A 19x reduction in error, and the free parameter that minimises it lands on
-930 s against the 900 s the rows themselves declare. Signed, the fills sit a
-median **+$0.01 above** the aligned ask on entry and **-$0.01 below** the
-aligned bid on exit -- both in the direction crossing a spread puts them, which
-is the shape a correct alignment must have.
+A 19x reduction in error. **The 930 s did not survive being computed**: on a 5 s
+grid the mean error is minimised across a flat band from **925 s to 935 s**, and
+quoting one second inside it was a precision 22 fills cannot support. The band
+straddles the 900 s the rows declare, which is the point; nothing in the shipped
+path is fitted, since it reads each row's own ``data_age_s``.
+
+Signed, the fills sit a median **+$0.01 above** the aligned ask on entry and
+**-$0.01 below** the aligned bid on exit -- both in the direction crossing a
+spread puts them, which is the shape a correct alignment must have.
 
 ``data_age_s`` is an **assumption**: ``age_is_measured`` is false on every row
 and ``publisher_stamped`` is false on every row, so no vendor stamped these
 quotes. The table above is what makes the assumption usable -- it is checked
 against fills the book never saw, rather than believed.
 
-On that clock the book is a clean tape: **384-388 observations per traded
-contract inside regular hours**, median gap **60.1 s**, p90 103-112 s, max
-184-191 s, and **zero** non-advancing stamps.
+On that clock the book is a clean tape. Counted 2026-09-19 over the seven
+traded contract-days, on the placed clock and inside regular hours:
+**384-388 observations per traded contract**, median gap **60.1 s**, p90
+102.6-111.8 s, max 184.1-191.2 s, and **zero** rows refused for being
+undateable or for not advancing.
+
+Those maxima are not trivia. The degraded threshold is 3 cycles = 180 s, so the
+two contract-days' worst gaps are **both over it**, and that is where the two
+DEGRADED windows come from. See :meth:`RecordedExitStudy.degradation`, which
+prints the paired difference with those windows excluded as well as with them
+in -- +$9.00 against +$51.00.
 
 What is on disk, measured 2026-09-19
 ------------------------------------
 
-**157 files, 1,702,060 rows**, in ``date=YYYY-MM-DD`` partitions for 2026-09-16
-through 09-19 (Eastern). The recorder is still running, so a later count is
-larger; every figure in this docstring is stamped with when it was taken rather
-than written as though it were fixed. For each of the six contracts the account
-traded on 09-17 and 09-18 the book holds **1,138-1,233 snapshots per
-contract-day, 100% two-sided**, at a capture cadence whose median gap is 60.18 s.
+**Do not read a count out of this paragraph; run** ``--census``. It was written
+here as "157 files, 1,702,060 rows", which was true when it was taken and stale
+within the hour: recounted the same evening the store held 159 files and then
+161, 1,704,192 rows, because the recorder never stopped. :func:`store_census`
+reads parquet footers only -- it does not materialise 1.7 million rows to count
+them -- and stamps the instant it counted.
 
-**151 of those 157 files are 39 columns and 6 are 42.** ``quoted_at``,
+What does not drift is the shape. Partitions are ``date=YYYY-MM-DD``, Eastern,
+from 2026-09-16. For each of the contracts the account traded on 09-17 and 09-18
+the book holds **1,138-1,233 snapshots per contract-day, 100% two-sided**
+(counted 2026-09-19), at a capture cadence whose median gap is 60.18 s.
+
+**The files are two widths, currently a 151/10 split.** ``quoted_at``,
 ``quote_age_s`` and ``field_sources`` were added hours ago, and
 ``pq.read_table(path, schema=SCHEMA)`` fills them as NULL on a file written
 before they existed. They are read as ``None`` here and never as ``0.0``: a
 quote whose age nobody measured is not a quote that is zero seconds old. On this
-disk today every one of the three is null on every row, **including in the six
-wide files** -- so the webull overlay's provenance columns exist and are empty,
-and that is reported rather than assumed either way.
+disk today every one of the three is null on every row, **including in the wide
+files** -- so the webull overlay's provenance columns exist and are empty, and
+that is reported rather than assumed either way.
 
 Displayed sizes are absent on ``nasdaq_chain`` and present on ``cboe_delayed``:
 measured, 150 of the 1,233 snapshots on a traded contract-day carry a bid and
@@ -224,17 +252,22 @@ log = logging.getLogger(__name__)
 
 __all__ = [
     "BOOK_COLUMNS",
+    "DECLARED_DELAY_S",
     "DIVERGENCES",
     "IDENTITY",
     "MIXED_SOURCES",
     "RECORDED_DELAYED",
+    "AlignmentReport",
     "BookQuote",
     "BookSnapshot",
+    "ClockErrors",
     "Observation",
     "PairedDifference",
     "RecordedExitStudy",
+    "StoreCensus",
     "TripReplay",
     "VenueArm",
+    "alignment_check",
     "book_dates_on_disk",
     "build_study",
     "iter_book_snapshots",
@@ -243,6 +276,7 @@ __all__ = [
     "paired_difference",
     "replay_recorded_exits",
     "replay_round_trip",
+    "store_census",
 ]
 
 IDENTITY = "bot_ledger"
@@ -740,10 +774,17 @@ class TripReplay:
     actual_net_at_measured_fees: float | None = None
     """The bot's own gross, re-charged at the measured $0.0575 schedule.
 
-    The ledger booked $0.08 a round trip -- the old $0.0375 rate -- and the
-    ladder arm is charged the measured one, so a straight difference of the two
-    nets would be partly a difference of fee schedules. This is the fee-neutral
-    baseline; :attr:`actual_net` stays as the ledger recorded it.
+    The ladder arm is charged the measured $0.0575/contract schedule and the
+    ledger booked less, so a straight difference of the two nets would be partly
+    a difference of fee schedules. This is the fee-neutral baseline;
+    :attr:`actual_net` stays as the ledger recorded it.
+
+    **Audited 2026-09-19, because "the ledger booked $0.08 at the old $0.0375
+    rate" was a recollection.** All thirteen round trips do round to $0.08 --
+    the range is $0.0792 to $0.0833, median $0.0802 -- but the $0.0375 is the
+    **buy leg only**. Every buy in the ledger is a flat $0.0375; every sell is
+    $0.0417 to $0.0458, because the sell carries a price-scaled regulatory
+    component the buy does not. Rounding to the cent hid a leg that is not flat.
     """
 
     # ---- provenance of everything the ladder read ----
@@ -1107,6 +1148,218 @@ def _uncovered(trip: RoundTrip, *, reason: str,
         observations_out_of_order=placed.out_of_order if placed else 0)
 
 
+# ------------------------------------------------ what is actually on disk
+@dataclass(frozen=True, slots=True)
+class StoreCensus:
+    """A count of the recorded book, taken at a stated instant.
+
+    **Every figure about this store used to be frozen in the module docstring**
+    -- "157 files, 1,702,060 rows", "151 of 157 are 39 columns and 6 are 42" --
+    stamped with the day they were taken and correct on that day. The recorder
+    is still running, so they were stale within the hour: recounted at 2026-09-19
+    17:55 ET the same store held 159 files, 1,703,126 rows and a 151/8 split.
+    Numbers a reader cannot recompute are numbers that quietly rot, so the count
+    is a function now and the docstring points at it.
+    """
+
+    taken_at: dt.datetime
+    root: Path
+    files: int
+    rows: int
+    widths: Mapping[int, int]
+    """Column count -> how many files have it. Files written before a column
+    existed are narrower; ``pq.read_table(path, schema=SCHEMA)`` fills the
+    missing ones with NULL, which is read as ``None`` and never as ``0.0``."""
+
+    dates: tuple[dt.date, ...]
+
+    def describe(self) -> str:
+        widths = ", ".join(f"{n} file(s) at {w} columns"
+                           for w, n in sorted(self.widths.items()))
+        return (
+            f"recorded option book at {self.root}\n"
+            f"  counted {self.taken_at.astimezone(ET):%Y-%m-%d %H:%M:%S} ET "
+            f"-- the recorder is still running, so a later count is larger\n"
+            f"  {self.files:,} file(s), {self.rows:,} row(s), "
+            f"{len(self.dates)} date partition(s): "
+            f"{', '.join(d.isoformat() for d in self.dates) or 'none'}\n"
+            f"  {widths or 'no files'}")
+
+
+def store_census(root: str | Path) -> StoreCensus:
+    """Count the recorded book without reading a single row of it.
+
+    Parquet footers carry the row count and the schema, so this is metadata
+    only: it does not materialise 1.7 million rows to say how many there are.
+    """
+    base = Path(root)
+    files = rows = 0
+    widths: dict[int, int] = {}
+    for day in book_dates_on_disk(base):
+        for path in _partition_files(base, day):
+            try:
+                meta = pq.read_metadata(path)
+            except Exception as exc:
+                log.warning("option book census: skipping unreadable %s (%s)",
+                            path, exc)
+                continue
+            files += 1
+            rows += meta.num_rows
+            widths[meta.num_columns] = widths.get(meta.num_columns, 0) + 1
+    return StoreCensus(taken_at=dt.datetime.now(dt.UTC), root=base / DIR_NAME,
+                       files=files, rows=rows, widths=widths,
+                       dates=tuple(book_dates_on_disk(base)))
+
+
+# --------------------------------------------- is the book on the right clock
+@dataclass(frozen=True, slots=True)
+class ClockErrors:
+    """One candidate clock, scored against fills the book never saw."""
+
+    label: str
+    lag_s: float | None
+    """Seconds subtracted from every capture stamp, or ``None`` for the shipped
+    placement, which uses each row's own ``data_age_s``."""
+
+    n: int
+    median: float
+    mean: float
+    worst: float
+
+    def describe(self) -> str:
+        return (f"  {self.label:<34} n={self.n:<3} median ${self.median:.2f}  "
+                f"mean ${self.mean:.3f}  worst ${self.worst:.2f}")
+
+
+@dataclass(frozen=True, slots=True)
+class AlignmentReport:
+    """The out-of-sample check that decides whether anything else here means
+    anything, computed rather than quoted.
+
+    **This table was prose.** The module docstring published "$0.39 median
+    |err| at capture time against $0.02 aligned, and a best free lag of 930 s"
+    with no code and no test behind any of it, and 930 never appeared in the
+    repository as anything but that sentence. Reproduced 2026-09-19: capture
+    time is $0.385 and the shipped placement is $0.02, so the two figures hold.
+    The 930 does not survive contact with a finer grid -- see :attr:`best`.
+    """
+
+    rows: tuple[ClockErrors, ...]
+    best: ClockErrors | None
+    best_plateau: tuple[float, float] | None
+    """Lowest and highest fixed lag achieving :attr:`best`'s mean error.
+
+    A single best lag quoted to the second is a precision 22 fills cannot
+    support: the minimum is flat across a band, and the band is what is honest.
+    """
+
+    def describe(self) -> str:
+        lines = ["alignment against the account's own fills, which the book "
+                 "never saw (entries at the ask, exits at the bid):"]
+        lines += [r.describe() for r in self.rows]
+        if self.best is not None:
+            band = ""
+            if self.best_plateau is not None:
+                lo, hi = self.best_plateau
+                band = (f" (flat from {lo:.0f}s to {hi:.0f}s -- a single best "
+                        f"lag to the second is precision this sample cannot "
+                        f"support)")
+            lines.append(
+                f"  the free parameter minimising mean |error| lands at "
+                f"{self.best.lag_s:.0f}s{band}, against the {DECLARED_DELAY_S:.0f}s "
+                f"the rows themselves declare")
+        lines.append("  NOTE: this is a check of the CLOCK, not of the study. "
+                     "A misaligned book would show dollars here rather than "
+                     "cents; a correct one says nothing about whether the exit "
+                     "ladder has an edge.")
+        return "\n".join(lines)
+
+
+DECLARED_DELAY_S = 900.0
+"""The delay the rows themselves declare, in seconds. Never fitted.
+
+The shipped code uses each row's own ``data_age_s`` and fits nothing; this
+constant exists so :class:`AlignmentReport` can say what the fitted lag is
+being compared against, and so the number stops being a literal in prose.
+"""
+
+
+def alignment_check(trips: Sequence[RoundTrip], *,
+                    parquet_dir: str | Path,
+                    grid: Sequence[float] = tuple(
+                        float(x) for x in range(600, 1301, 5)),
+                    ) -> AlignmentReport:
+    """Score candidate clocks against the account's 22 real fills.
+
+    For each round trip the book covers, take the quote the book would have
+    shown at the instant of the entry and of the exit under a given clock, and
+    compare it to what the account actually paid and received. The book never
+    saw those fills, so this is out of sample.
+    """
+    root = Path(parquet_dir)
+    have = set(book_dates_on_disk(root))
+    by_day: dict[dt.date, list[RoundTrip]] = {}
+    for trip in trips:
+        day = market_date(trip.opened_at)
+        if day in have:
+            by_day.setdefault(day, []).append(trip)
+
+    # (trip, quotes) once, then every clock is scored off the same rows.
+    windows: list[tuple[RoundTrip, list[BookQuote]]] = []
+    for day in sorted(by_day):
+        wanted = sorted({t.occ_symbol for t in by_day[day]})
+        session = list(iter_book_snapshots(
+            root, symbols=wanted, start=day, end=day + dt.timedelta(days=1)))
+        for trip in by_day[day]:
+            windows.append((trip, [q for snap in session
+                                   if (q := snap.get(trip.occ_symbol))
+                                   is not None]))
+
+    def errors(lag_s: float | None) -> list[float]:
+        out: list[float] = []
+        for trip, quotes in windows:
+            placed: list[tuple[dt.datetime, BookQuote]] = []
+            for quote in quotes:
+                at = (quote.effective_at if lag_s is None
+                      else quote.taken_at - dt.timedelta(seconds=lag_s))
+                if at is not None:
+                    placed.append((at, quote))
+            placed.sort(key=lambda pair: pair[0])
+            for when, paid, side in ((trip.opened_at, trip.entry_price, "ask"),
+                                     (trip.closed_at, trip.exit_price, "bid")):
+                seen = [q for at, q in placed if at <= when]
+                if not seen:
+                    continue
+                printed = getattr(seen[-1], side)
+                if printed is not None:
+                    out.append(abs(paid - printed))
+        return out
+
+    def score(label: str, lag_s: float | None) -> ClockErrors | None:
+        errs = errors(lag_s)
+        if not errs:
+            return None
+        return ClockErrors(label=label, lag_s=lag_s, n=len(errs),
+                           median=_pct(errs, 0.5) or 0.0,
+                           mean=sum(errs) / len(errs), worst=max(errs))
+
+    rows = [r for r in (
+        score("capture time (snapshot_ts)", 0.0),
+        score("the row's own data_age_s", None),
+        score(f"fixed lag, {DECLARED_DELAY_S:.0f}s", DECLARED_DELAY_S),
+    ) if r is not None]
+
+    fitted = [r for r in (score(f"fixed {lag:.0f}s", lag) for lag in grid)
+              if r is not None]
+    best = min(fitted, key=lambda r: r.mean) if fitted else None
+    plateau = None
+    if best is not None:
+        flat = [r.lag_s for r in fitted
+                if abs(r.mean - best.mean) < 1e-9 and r.lag_s is not None]
+        plateau = (min(flat), max(flat)) if flat else None
+    return AlignmentReport(rows=tuple(rows), best=best, best_plateau=plateau)
+
+
 # ------------------------------------------------------------- the whole study
 DIVERGENCES: tuple[str, ...] = (
     "Every observation is placed at snapshot_ts - data_age_s, the instant the "
@@ -1165,10 +1418,12 @@ DIVERGENCES: tuple[str, ...] = (
     "records around the clock; an order stamped outside the session cannot be "
     "submitted, so a fill there would be a fill that could not happen.",
     "Fees are the measured $0.0575/contract schedule on the ladder arm. The "
-    "ledger booked $0.08 a round trip at the old $0.0375 rate, so the bot's arm "
-    "is ALSO reported re-charged at the measured schedule -- otherwise part of "
-    "the difference between the two arms would be a difference of fee schedules "
-    "rather than of exits.",
+    "ledger booked less -- audited 2026-09-19 across all 13 round trips: "
+    "$0.0792-$0.0833, median $0.0802, being a flat $0.0375 on every buy and "
+    "$0.0417-$0.0458 on every sell, the sell carrying a price-scaled regulatory "
+    "component. So the bot's arm is ALSO reported re-charged at the measured "
+    "schedule -- otherwise part of the difference between the two arms would be "
+    "a difference of fee schedules rather than of exits.",
     "Recording gaps are measured per window against 3x the configured cycle, "
     "flagged per trip, counted in the header, and the paired difference is "
     "published BOTH ways -- the full sample and the degraded-excluded one, "
