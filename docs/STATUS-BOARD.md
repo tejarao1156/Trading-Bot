@@ -74,6 +74,61 @@ for** · ⏱️ **only time fixes it** · 🚫 **cannot be fixed by anyone**
 
 # 🔴 THE REDS
 
+## ⛔ Before buying real-time: it will **not** make this bot trade
+
+**Asked directly, measured live from `/api/blockers`, and the arithmetic
+reproduces the bot's own three published numbers exactly.**
+
+The score is a product: `news × flow × chart × data`.
+
+    news 0.1164 × flow 0.95 × chart 1.05 × data 0.641 = 0.0744   bar is 0.40
+
+The bot names its own binding factor, and it is **not** the option data:
+
+> *"NOT reachable on this source list: the best confidence any story has ever
+> reached here, this cycle included, is 33% over 542 recorded clusters, which
+> arrives at 21% against a 40% bar. Perfect news would give 64%, but no source
+> on the list has produced it: **the constraint is the SOURCE LIST, not the
+> story.**"*
+
+What perfect option data — real-time, 100% greeks, measured staleness, the lot —
+actually buys, with `data` going 0.641 → 1.0:
+
+| scenario | score | bar | verdict |
+|---|---|---|---|
+| today | 0.074 | 0.40 | no trade |
+| **perfect data**, today's news | 0.116 | 0.40 | **no trade** |
+| **perfect data + the best news ever recorded** | 0.333 | 0.40 | **still no trade** |
+
+**So real-time option data does not clear the bar, even combined with the best
+story this bot has seen in 542 clusters.**
+
+What it *does* buy, stated honestly: it lowers the news score needed to trade
+from **0.626 to 0.401**. That is a genuine gain. But the best non-tier-one story
+ever recorded is **0.334** — still short — and a tier-one SEC filing scores
+~0.90, which clears the bar **with or without** better data.
+
+### So what is real-time actually worth?
+
+Not more trades. **Better exits** — and the exits are the only thing earning
+money. Every exit fires on a mark, the ratcheting stop and the profit target
+both trigger off it, and today that mark is **15 minutes old**. Live exits fired
+at 22, 25, 33, 39 and 67 minutes; a 15-minute-stale price inside a 22-minute
+hold is not a detail.
+
+**That is the case for real-time, and it is a real one. "It will make the bot
+trade more" is not.**
+
+### The actual lever for trade frequency
+
+`corroboration = 0.3` on the best current story, and the stated fix is *"needs a
+second independent outlet on one story."* Only tier-one sources (`fred`,
+`nasdaq_halts`, `nhtsa`, `sec_edgar`) reach corroboration 1.0 from a single
+origin. The constraint is the **news source list**, and no amount of Databento
+changes it.
+
+
+
 ## 🚨 The readiness gate is reading net P&L **6.8× too high** — found 2026-09-19
 
 **This is the component that decides whether the bot may ever trade real money,
