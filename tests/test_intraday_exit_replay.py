@@ -17,6 +17,7 @@ import tbot.research.intraday_exit_replay as replay_mod
 import tbot.risk.exits as live_exits
 from tbot.broker.fees import schedule_for
 from tbot.research.intraday_exit_replay import (
+    DATA_END,
     DIVERGENCES,
     RULES_APPLIED,
     RULES_NOT_APPLIED,
@@ -464,6 +465,135 @@ def test_the_tenor_floor_is_r18s_rather_than_a_literal_copy_of_it(tmp_path):
     result = _run(tmp_path, rows, symbols={1: same_day})
     assert result.trades == []
     assert result.risk_refusals.get("R18", 0) > 0, result.risk_refusals
+
+
+# ------------------------------- the recording running out is not a decision
+def test_the_end_of_data_flatten_never_sells_on_the_minute_the_buy_filled(
+        tmp_path):
+    """A two-row recording force-closed a position on its own entry minute.
+
+    Reproduced by the reviewer: "opened 13:32 closed 13:32 held_min 0.0
+    entry_ask 1.01 exit_bid 0.99 reason data_end". The entry ask and the exit
+    bid came out of ONE quote, which is the same-bar fill this whole module is
+    arranged to prevent, and it contradicted _FILL_FLOOR -- printed with every
+    result -- which states that the shortest possible round trip here is two
+    minutes.
+
+    A position the recording outlived is not a round trip. It is reported as
+    never closed, which is what it is.
+    """
+    result = _run(tmp_path, [
+        _row(0, 1, 0.98, 1.00),                     # entry decided here
+        _row(1, 1, 0.99, 1.01),                     # BUY fills -- and the file ends
+    ])
+    assert result.trades == [], (
+        "a position bought on the last recorded minute was sold on it")
+    assert result.unclosed == 1
+    # The invariant, stated as the invariant rather than as this one case.
+    assert all(t.held_minutes >= 1.0 for t in result.trades)
+    assert all(t.closed_at > t.opened_at for t in result.trades)
+
+
+def test_a_data_end_close_is_not_counted_as_a_win_or_a_loss(tmp_path):
+    """"The recording ran out" is not a decision the exit ladder made.
+
+    Counting one as a win measures the length of a download. It is still shown,
+    because a run that silently dropped it would be hiding a trade it took --
+    so it is reported in its own two fields and excluded from the win rate, the
+    break-even and the margin.
+    """
+    result = _run(tmp_path, [
+        _row(0, 1, 0.98, 1.00),
+        _row(1, 1, 0.99, 1.01),                     # BUY at 1.01
+        _row(2, 1, 1.60, 1.64),                     # the file ends here
+    ])
+    trade, = result.trades
+    assert trade.exit_reason == DATA_END
+    assert trade.held_minutes == pytest.approx(1.0)
+    assert trade.pnl > 50.0                          # a healthy win, on paper
+
+    report = summarise(result.trades, sessions=(SESSION,), config=CFG)
+    assert report.n_trades == 0
+    assert report.wins == 0 and report.losses == 0
+    assert report.total_pnl == pytest.approx(0.0)
+    # Shown, not dropped.
+    assert report.data_end_trades == 1
+    assert report.data_end_pnl == pytest.approx(trade.pnl)
+    assert "EXCLUDED" in report.summary()
+    assert any("data_end" in d for d in DIVERGENCES)
+
+
+# ----------------------------- an exit is re-decided, never carried forward
+def test_an_exit_that_could_not_fill_does_not_keep_its_original_reason(tmp_path):
+    """Live re-runs should_exit every cycle; a replay that carries one cannot.
+
+    When an exit could not fill -- no bid, no mid -- the position stayed in
+    ``pending_exit`` and was then EXCLUDED from further should_exit calls by
+    ``if pos.opened_at >= minute or iid in pending_exit: continue``. Minutes
+    later, when a bid returned, it was sold under the ORIGINAL reason and the
+    ORIGINAL detail, whatever the live rules would say by then.
+
+    Here the stop fires at 0.48 on 13:33, the market goes one-sided on 13:34 so
+    nothing can be sold, and by 13:35 the contract is quoting 1.60 -- a 59%
+    WIN. The carried decision would book that win and label it "stop", with a
+    detail describing a price two minutes stale. The fresh decision, taken on
+    13:34 against a market with no mid, is UNPRICEABLE.
+    """
+    result = _run(tmp_path, [
+        _row(0, 1, 0.98, 1.00),
+        _row(1, 1, 0.99, 1.01),                     # BUY at 1.01
+        _row(2, 1, 0.48, 0.52),                     # -52% on the bid -> STOP
+        _row(3, 1, None, 1.05),                     # no bid: the exit cannot fill
+        _row(4, 1, 1.60, 1.64),                     # and the market comes back up
+    ])
+    trade, = result.trades
+    assert result.unfilled_exit_minutes == 1
+    assert trade.exit_bid == pytest.approx(1.60)
+    assert trade.pnl > 50.0                          # it really is a win
+    assert trade.exit_reason != "stop", (
+        "a stale stop was carried across a minute it could not fill and used "
+        "to label a 59% win")
+    assert trade.exit_reason == "unpriceable"
+    assert "0.48" not in trade.exit_detail
+
+
+def test_every_open_position_is_put_to_should_exit_on_every_minute(tmp_path):
+    """The structural half of the same defect: live decides every cycle.
+
+    A position with a working exit was skipped entirely, so the replay could
+    not return HOLD and withdraw one the way live does. Counting the calls is
+    what pins it -- the behavioural test above only sees the reason that
+    survived.
+    """
+    seen: list[tuple[dt.datetime, str]] = []
+    real = replay_mod.should_exit
+
+    def counting(**kw):
+        seen.append((kw["now"], kw["occ_symbol"]))
+        return real(**kw)
+
+    replay_mod.should_exit = counting
+    try:
+        result = _run(tmp_path, [
+            _row(0, 1, 0.98, 1.00),
+            _row(1, 1, 0.99, 1.01),                 # BUY fills on 13:32
+            _row(2, 1, 0.48, 0.52),                 # STOP decided on 13:33
+            _row(3, 1, None, 1.05),                 # no fill -- and re-decided
+            _row(4, 1, 1.60, 1.64),
+        ])
+    finally:
+        replay_mod.should_exit = real
+
+    assert len(result.trades) == 1
+    minutes = [m for m, _ in seen]
+    base = dt.datetime(2026, 9, 11, 13, 31, tzinfo=dt.UTC)
+    # Every minute the position was open and had not just been bought: 13:33
+    # and 13:34. 13:34 is the one the pending-exit short circuit skipped, and
+    # it is the decision the sale is made under. There is no 13:35 call because
+    # the sale fills at the top of that minute, before any decision is taken --
+    # which is the T+1 rule, not the defect.
+    assert minutes == [base + dt.timedelta(minutes=i) for i in (2, 3)], minutes
+    assert result.trades[0].closed_at == base + dt.timedelta(minutes=4)
 
 
 # ------------------------------------------------------- what may be bought
