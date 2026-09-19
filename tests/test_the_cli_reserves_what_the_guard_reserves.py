@@ -190,6 +190,34 @@ def test_the_margin_is_imported_from_the_guard_not_redefined_in_the_cli():
         "the second copy this test exists to prevent")
 
 
+def test_the_price_subcommand_reaches_the_corrected_verdict_from_main(
+        tmp_path, monkeypatch, capsys):
+    """A fix nothing calls is not a fix.
+
+    ``_price`` is reached only through ``main``'s subcommand table, so this
+    walks the operator's actual entry point -- ``python -m tbot.data.databento_cli
+    price --start ... --end ...`` -- rather than calling the function directly
+    and assuming the argument parser still routes to it.
+
+    ``TBOT_ALLOW_DATABENTO`` is not set and ``price`` cannot spend even when it
+    is: ``_fetch`` is the only subcommand that reaches ``billable``.
+    """
+    cfg = _config(tmp_path, "main", 10.0)
+    monkeypatch.setattr(cli, "load_config", lambda *a, **k: cfg)
+    monkeypatch.delenv("TBOT_ALLOW_DATABENTO", raising=False)
+    _no_dotenv(monkeypatch)
+    _fixed_estimate(monkeypatch, 8.01)
+
+    rc = cli.main(["price", "--start", "2026-09-18T13:30:00Z",
+                   "--end", "2026-09-18T20:00:00Z"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "reserved as   $10.0125" in out, out
+    assert "REFUSED" in out, (
+        "the entry point did not reach the corrected verdict: $8.01 x 1.25 is "
+        "$10.0125 against a $10.00 ceiling")
+
+
 def test_the_margin_itself_is_unchanged_and_still_reserves_above_the_estimate():
     """The PRD is explicit that this fix must not move the value.
 
