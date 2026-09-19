@@ -184,7 +184,8 @@ What this is NOT, stated before any number it produces
   attached. Refusing to conclude is a valid outcome and is the correct one here.
 * **Two sessions is not a sample of sessions.** Every covered trip is from
   2026-09-17 or 2026-09-18, and trips inside one session share its regime almost
-  completely, so the effective sample is nearer two than eleven.
+  completely, so the effective sample is nearer two *sessions* than it is to the
+  number of trips.
 
 Upstream and downstream, named before this is called finished
 ------------------------------------------------------------
@@ -515,18 +516,23 @@ def iter_book_snapshots(root: str | Path, *,
                         ) -> Iterator[BookSnapshot]:
     """Stream the recorded book, one snapshot at a time, in **capture** order.
 
-    ``symbols`` is pushed down into parquet, so a run that wants six contracts
-    reads six contracts' column chunks and not the 1.7 million rows around them.
-    ``start`` and ``end`` are **Eastern market dates**, both inclusive, because
-    that is how a session is named everywhere else here.
+    ``symbols`` is pushed down into parquet, so a run that wants a handful of
+    contracts reads their column chunks and not the 1.7 million rows around
+    them. ``start`` and ``end`` are **Eastern market dates**, both inclusive,
+    because that is how a session is named everywhere else here.
 
     **What is held in memory, exactly.** One Eastern date of the requested
     contracts, because a snapshot's rows are spread across the day's files and
     the files are named by content digest rather than by time, so nothing can be
-    yielded in order until the day has been read. For the eleven round trips
-    this module measures that is six contracts over one day -- about 7,400 rows.
-    It is never the whole store; a caller passing no ``symbols`` holds one day of
-    the recorded band instead, measured at 15,637 to 18,690 rows.
+    yielded in order until the day has been read. For the round trips this
+    module measures that is six contracts over one day: counted 2026-09-19,
+    6,834 rows on 09-17 and 7,398 on 09-18.
+
+    **Passing no ``symbols`` is expensive, and this docstring understated it by
+    a factor of forty.** It claimed "15,637 to 18,690 rows", which is the size
+    of the *largest single file* on a partition and not of a day: recounted
+    2026-09-19, a whole Eastern date of the recorded band is **329,253 to
+    684,104 rows**, and the count grows with the band. Pass ``symbols``.
 
     Two integrity checks, both counted rather than assumed:
 
@@ -669,9 +675,11 @@ def observations_for(snapshots: Iterable[BookSnapshot], occ_symbol: str,
     a quote was live is the optimistic direction, and it is the direction that
     fabricated a $37 edge in this module's first draft.
 
-    Measured on the traded contract-days: 384-388 observations inside regular
-    hours, median gap 60.1 s, p90 103-112 s, max 184-191 s, and **zero**
-    refused for either reason.
+    Counted 2026-09-19 over the seven traded contract-days: 384-388
+    observations inside regular hours, median gap 60.1 s, p90 102.6-111.8 s,
+    max 184.1-191.2 s, and **zero** refused for either reason. Those maxima sit
+    above the 180 s degraded threshold, which is where this study's two DEGRADED
+    windows come from.
     """
     placed: list[Observation] = []
     undateable = 0
@@ -908,10 +916,18 @@ class TripReplay:
             return (f"{head}\n{bot}\n  ladder: never closed over "
                     f"{self.observations_read} placed observations")
         tag = " (data_end, EXCLUDED)" if self.ladder_is_data_end else ""
+        # The size at the fill, said here rather than only in the aggregate:
+        # "sizes known on N" reports the input, not the assumption taken from
+        # it, and the assumption is that the whole lot filled regardless.
+        size = ("displayed bid size unknown, whole lot ASSUMED filled"
+                if self.fill_bid_size is None
+                else f"displayed bid size {self.fill_bid_size:g} against "
+                     f"{self.quantity}")
         ladder = (f"  ladder: sold {self.ladder_exit_bid:.2f} at the BID at "
                   f"{self.ladder_exit_at.astimezone(ET):%H:%M:%S}"      # type: ignore[union-attr]
                   f" ({self.ladder_reason}){tag} net {_money(self.ladder_net)}"
-                  f"  delta {_money(self.delta_vs_actual)}")
+                  f"  delta {_money(self.delta_vs_actual)}"
+                  f"  [{size}]")
         check = (f"  clock check: the account's fill sits "
                  f"{_money(self.entry_vs_book_ask)} against the book's aligned "
                  f"ask at entry and {_money(self.exit_vs_book_bid)} against its "
@@ -1450,13 +1466,16 @@ DIVERGENCES: tuple[str, ...] = (
     "is guarded by test. Stated here because a loosened guard on the one "
     "function whose job is refusing should never be something a reader has to "
     "find in a diff.",
-    "summarise() gates on identity tier and on the sample floor but NOT on "
-    "price tier, and every one of this study's real windows is "
-    "'mixed_sources'. At n>=30 a wholly mixed_sources sample would come back "
-    "published=True. Nothing is hidden -- the tier travels onto the report and "
-    "onto every trip -- and this is pre-existing summarise behaviour, but it "
-    "is newly reachable now that 'bot_ledger' is publishable, so it is "
-    "declared rather than discovered later.",
+    "summarise() gated identity tier and the sample floor and NOT price tier, "
+    "and every one of this study's real windows is 'mixed_sources'. Confirmed "
+    "by reinstating: a 34-trade mixed_sources sample came back "
+    "published=True. Nothing was hidden -- the tier travelled onto the report "
+    "and onto every trip -- but nothing hidden is not nothing published, and "
+    "the hole became reachable the day 'bot_ledger' joined "
+    "PUBLISHABLE_IDENTITY. It is now CLOSED: PUBLISHABLE_PRICE refuses "
+    "'modelled' and every unranked tier, 'mixed_sources' included, so this "
+    "study's own last line is a price-tier refusal rather than a sample-floor "
+    "one. It would refuse at n=3,000.",
 )
 """Every place this study knowingly differs from what the live path did.
 
@@ -2031,8 +2050,8 @@ def build_study(trips: Sequence[RoundTrip], *,
     for day in sorted(by_day):
         wanted = sorted({t.occ_symbol for t in by_day[day]})
         # Read the day once for every contract traded on it rather than once per
-        # trip: several of the eleven share a contract-day, and the partition is
-        # the expensive half.
+        # trip: several trips share a contract-day, and the partition is the
+        # expensive half.
         #
         # A position opened near the close can still be held into the next
         # session, so the day after is read too -- and the ladder's own

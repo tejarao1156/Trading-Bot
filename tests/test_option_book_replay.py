@@ -1020,6 +1020,9 @@ def test_an_uncapped_fill_at_the_printed_bid_is_stated_not_left_silent(tmp_path)
     trip, = study.ladder_closed
     assert trip.fill_bid_size is None
     assert trip.fill_size_covers_quantity is None, "unknown is not yes"
+    # And the per-trip row says what was assumed, not only what was known:
+    # "sizes known on N" reports the input, never the assumption taken from it.
+    assert "whole lot ASSUMED filled" in trip.describe()
     assert any("OPTIMISTIC" in d for d in obr.DIVERGENCES)
 
     # Where the size IS printed and is short of the lot, the run says so by
@@ -1035,9 +1038,10 @@ def test_an_uncapped_fill_at_the_printed_bid_is_stated_not_left_silent(tmp_path)
     assert fill.fill_size_covers_quantity is False
     assert "took more than the displayed size" in short.fill_assumption()
     assert "wanted 4 against 1" in short.fill_assumption()
+    assert "displayed bid size 1 against 4" in fill.describe()
 
 
-def test_a_win_rate_is_never_published_off_a_blended_price_tier():
+def test_a_win_rate_is_never_published_off_a_blended_price_tier(tmp_path):
     """summarise gated identity and the sample floor, and not the price tier.
 
     Every one of this study's real windows is 'mixed_sources' -- a window whose
@@ -1071,6 +1075,33 @@ def test_a_win_rate_is_never_published_off_a_blended_price_tier():
     assert MIXED_SOURCES not in intraday.PUBLISHABLE_PRICE
     assert "modelled" not in intraday.PUBLISHABLE_PRICE
     assert RECORDED_DELAYED in intraday.PUBLISHABLE_PRICE
+
+    # And the divergence note describing the gate must describe the gate that
+    # exists. It said "summarise gates ... NOT on price tier" for one commit
+    # after the gate went in, which is the same class of defect as the degraded
+    # count: a published note asserting behaviour the code had stopped having.
+    note = next(d for d in obr.DIVERGENCES if "PUBLISHABLE_PRICE" in d)
+    assert "now CLOSED" in note, note
+    assert "it is declared rather than discovered later" not in note
+
+    # And the study's own last line is that refusal rather than a sample-floor
+    # one, so a reader sees which gate actually bound.
+    rows = [_row(true_at=OPEN + dt.timedelta(minutes=m), bid=b, ask=a,
+                 source=("cboe_delayed" if m % 2 else "nasdaq_chain"),
+                 key=f"snap-{m}")
+            for m, b, a in ((0, 0.98, 1.00), (1, 0.99, 1.01),
+                            (2, 0.45, 0.49), (3, 0.50, 0.54))]
+    _write(tmp_path, rows)
+    study = build_study([_trip(entry=1.00, exit_price=0.50, opened_min=0,
+                               closed_min=1)],
+                        parquet_dir=tmp_path, config=CFG)
+    trip, = study.ladder_closed
+    assert trip.price_provenance == MIXED_SOURCES
+    assert study.ladder_report.published is False
+    assert "price tier is 'mixed_sources'" in study.ladder_report.reason
+    assert "below the sample floor" not in study.ladder_report.reason, (
+        "the price tier is what binds here; a sample-floor reason would "
+        "suggest thirty more of these would publish, and they would not")
 
 
 def test_a_degraded_window_is_never_argued_away_with_a_count_nobody_computed(
