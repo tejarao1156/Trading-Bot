@@ -99,6 +99,59 @@ def test_two_lots_of_one_contract_are_two_round_trips():
     assert trips[1].why_bought["headline"] == "second"
 
 
+def test_three_buys_and_three_sells_in_one_session_are_three_round_trips():
+    """Named after a claim this repository published and had to withdraw.
+
+    Contract 38 in the live ledger was bought three times in a row -- 1.52,
+    1.55, 1.59 at 14:16, 14:17 and 14:18 -- and sold three times -- 2.27, 2.44,
+    2.36. An ad-hoc pairing written for the exit-replay report aggregated that
+    *contiguous run of same-side fills* into one lot of three and closed it with
+    one averaged sale, which turned three wins into one and reported the whole
+    book as 11 round trips, 2 wins (18.2%), average win $174.83. The ledger's
+    own answer is 13 round trips, 4 wins (30.8%), average win $87.42 -- and
+    $174.83 is exactly twice $87.42, because two wins had been folded into a
+    third.
+
+    The tell was that the **total** agreed to the cent (+$103.95, which
+    ``/api/account`` corroborates as $1,103.95 equity against a $1,000 float).
+    Same fills, wrong pairing, and a correct total is what let it survive a
+    look. ``load_round_trips`` had the right answer the whole time; the mistake
+    was writing a second pairing rather than reusing it.
+
+    ``test_two_lots_of_one_contract_are_two_round_trips`` pins the two-lot case
+    and does not reach this one: two fills alternate, three in a row do not.
+    """
+    conn = _db()
+    t0 = dt.datetime(2026, 9, 18, 14, 16, tzinfo=dt.UTC)
+    # Three buys with nothing between them -- the shape that was collapsed.
+    for i, (oid, px) in enumerate((("b1", 1.52), ("b2", 1.55), ("b3", 1.59))):
+        _fill(conn, oid, 1, px, 0.0375, t0 + dt.timedelta(minutes=i),
+              {"headline": oid})
+    for i, (oid, px) in enumerate((("s1", 2.27), ("s2", 2.44), ("s3", 2.36))):
+        _fill(conn, oid, -1, px, 0.0455, t0 + dt.timedelta(minutes=30 + i),
+              {"reason": "target"})
+
+    trips, orphans = load_round_trips(conn)
+    assert len(trips) == 3, "a run of three same-side fills is three lots"
+    assert not orphans, "collapsing the run leaves its later sells unmatched"
+    # First in, first out, lot by lot: 1.52 closes against 2.27, not against an
+    # average of the three sales.
+    assert [t.entry_price for t in trips] == [1.52, 1.55, 1.59]
+    assert [t.exit_price for t in trips] == [2.27, 2.44, 2.36]
+    assert [t.why_bought["headline"] for t in trips] == ["b1", "b2", "b3"]
+    assert all(t.quantity == 1 for t in trips)
+    # Three wins, not one. The collapsed version reported one win worth the sum.
+    assert sum(1 for t in trips if t.won) == 3
+    collapsed = sum(t.net for t in trips)
+    assert max(t.net for t in trips) < collapsed / 2, (
+        "one round trip carries more than half the run's profit, which is what "
+        "an aggregated lot looks like")
+    # The total is the thing that agreed under the defect, so it is asserted
+    # here too: it must still agree, or this test would pass a pairing that
+    # fixed the count by losing money.
+    assert collapsed == pytest.approx(240.75, abs=0.01)
+
+
 def test_a_sell_with_no_recorded_buy_is_reported_not_dropped():
     """It means the ledger and the venue disagree about what was open.
 
