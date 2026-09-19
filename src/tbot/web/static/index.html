@@ -539,6 +539,20 @@
       <th>State</th></tr></thead><tbody id="learnpaths"></tbody></table>
   </section>
 
+  <!-- The gate between virtual money, paper money and real money. It was
+       computed on every request, served inside /api/learning, and drawn
+       nowhere: `lr.readiness` had no reader in this page, so the one verdict
+       that decides whether this bot may trade a funded account was invisible.
+       A readiness verdict nobody can see is a readiness verdict nobody acts
+       on. -->
+  <section class="s6">
+    <h2>Has anything earned real money
+      <span class="tag" id="t-readytier"></span></h2>
+    <div id="readysummary" style="font-size:11.5px;margin-bottom:6px"></div>
+    <table><tbody id="readygate"></tbody></table>
+    <div class="muted" style="font-size:10px;margin-top:6px" id="readynotes"></div>
+  </section>
+
   <section class="s6">
     <h2>Refusal log <span class="tag" id="t-refusals"></span></h2>
     <div class="muted" style="font-size:10.5px;margin-bottom:6px" id="refusalnote"></div>
@@ -1612,6 +1626,82 @@ function buyCell(b){
   return `<td class="bstate" title="${esc(b.why)}">${esc(b.label)}</td>`;
 }
 
+// The readiness gate, drawn. It was computed on every request, served inside
+// /api/learning and read by nothing: `lr.readiness` appeared nowhere in this
+// file, so the verdict that decides whether this bot may trade a funded
+// account was invisible on the one page anyone looks at.
+//
+// Three things it must never do, each of which this dashboard has shipped
+// before:
+//
+//   * print an unknown as a zero -- `net_after_costs` is null whenever the
+//     population cannot be priced, and `money()` already draws null as a dash;
+//   * quote a figure without its provenance -- `money_source` says whether the
+//     money came from the fill ledger or from a reflection's contract-
+//     cumulative number, and `tier` names the one provenance tier judged;
+//   * let this figure and /api/pnl's all-time net disagree in silence. They
+//     cover different populations whenever `reconciles_with_pnl` is false, and
+//     the reason is printed rather than left for the reader to work out.
+function renderReadiness(v){
+  const sum=$("readysummary"), tab=$("readygate");
+  const tag=$("t-readytier"), notes=$("readynotes");
+  if(!sum||!tab) return;
+  if(!v){
+    if(tag) tag.textContent="";
+    sum.innerHTML='<span class="empty">no verdict yet</span>';
+    tab.innerHTML="";
+    if(notes) notes.textContent="";
+    return;
+  }
+  // Provenance in the heading, not in a field nobody opens.
+  if(tag) tag.textContent = v.money_source==="ledger"
+    ? `${esc(String(v.tier||"?"))} tier · from the fill ledger`
+    : "from the lesson log — NOT the ledger";
+  const ok = v.ready===true;
+  sum.innerHTML=`<b style="color:${ok?"var(--good)":"var(--warn)"}">`
+    +`${esc(String(v.summary||""))}</b>`;
+
+  const pctOf=x=>x==null?"—":(x*100).toFixed(1)+"%";
+  const rows=[
+    ["Trades", `${Number(v.trades)||0} of 30`],
+    ["Separate sessions", `${Number(v.trading_days)||0} of 15`],
+    ["Win rate", `${pctOf(v.win_rate)} against a ${pctOf(v.breakeven)} breakeven`],
+    ["Wilson 95% low", `${pctOf(v.wilson_low)} (margin ${v.margin==null?"—"
+      :(v.margin*100).toFixed(1)+" pts"})`],
+    ["Net after costs", money(v.net_after_costs)],
+    ["After a 10% slippage haircut", money(v.net_after_haircut)],
+    ["Maximum drawdown", pctOf(v.max_drawdown)],
+  ];
+  // Every tier, never a sum across them. A simulator is its own counterparty,
+  // so adding its result to a venue's is how a record reports twice the
+  // evidence it has.
+  for(const t of (v.tiers||[])){
+    rows.push([`· ${esc(String(t.tier||"?"))} tier `
+      +`<span class="muted">${esc((t.venues||[]).join(", "))}</span>`,
+      `${Number(t.trades)||0} trips, ${money(t.net)}`
+      +(t.judged?" — judged":" — held apart, never added")]);
+  }
+  tab.innerHTML=rows.map(([k,val])=>
+    `<tr><td>${k}</td><td class="muted">${val}</td></tr>`).join("")
+    +(v.failures||[]).map(f=>
+      `<tr><td colspan="2" style="color:var(--warn)">${esc(String(f))}</td></tr>`
+    ).join("");
+
+  if(notes){
+    const bits=[];
+    if(v.reconciles_with_pnl===false) bits.push(
+      "<b>This figure and the realised P&amp;L panel are not the same "
+      +"population</b> — the reason is below, and neither is wrong.");
+    if(v.money_source!=="ledger") bits.push(
+      "<b>No trade ledger is attached</b>, so each trade's money comes from "
+      +"its lesson, where the figure is the CONTRACT'S cumulative run rather "
+      +"than that round trip's own result.");
+    for(const n of (v.notes||[])) bits.push(esc(String(n)));
+    notes.innerHTML=bits.map(b=>`<div style="margin-bottom:3px">${b}</div>`)
+      .join("");
+  }
+}
+
 function buyLegend(lim, stale){
   if(!lim) return "";
   const t = lim.threshold==null ? "the bar" : Math.round(lim.threshold*100)+"%";
@@ -2552,6 +2642,7 @@ async function refresh(){
     L.innerHTML=`<div class="empty">${lr&&lr.note?lr.note:"nothing learned yet"}</div>`
       +`<div class="muted" style="font-size:10.5px;text-align:center">thresholds adapt once 30 outcomes exist</div>`;
   }
+  renderReadiness((lr&&lr.readiness)||null);
 
   // ---- health, positions, rejections, cycles
   const hb=$("health");hb.innerHTML="";
@@ -2667,14 +2758,30 @@ async function refresh(){
       lb.innerHTML=ppKeys.map(k=>{
         const v=pp[k]||{};
         const n=Number(v.n)||0, wins=Number(v.wins)||0;
-        const needs=Number(v.needs)||0, net=Number(v.net_after_costs)||0;
+        const needs=Number(v.needs)||0;
+        // NOT `Number(x)||0`. `net_after_costs` is null whenever the path's
+        // money could not be established -- no ledger to join against, or only
+        // part of the path joined -- and `||0` drew that as a confident
+        // $0.00 in neutral grey. "This path made nothing" and "nobody could
+        // establish what this path made" are opposite claims. `money()`
+        // already draws null as a dash; the colour class has to stand aside
+        // too, or an unknown gets painted as a loss.
+        const net=v.net_after_costs==null?null:Number(v.net_after_costs);
+        const netCls=net==null?"muted":(net>0?"pos":"neg");
         const floor=n+needs;
         const verdict=v.verdict==="insufficient"
           ? `<span class="muted">${n}/${floor} graded</span>`
           : esc(String(v.verdict||""));
+        // Why it is unknown, where the dash is. A dash with no reason beside
+        // it reads as a rendering fault rather than as a finding.
+        const why={no_ledger:"no ledger joined",
+                   partly_unledgered:"only part of this path is in the ledger",
+                   costs_unmeasured:"a cost on this path was never measured"
+                  }[v.net_source]||"";
         return `<tr><td>${esc(k)}</td><td>${wins}/${n}</td>`
-          +`<td class="${net>0?'pos':'neg'}">${money(net)}</td>`
-          +`<td>${verdict}</td></tr>`;
+          +`<td class="${netCls}" title="${esc(why)}">${money(net)}`
+          +(net==null&&why?` <span class="muted">${esc(why)}</span>`:"")
+          +`</td><td>${verdict}</td></tr>`;
       }).join("");
     }
   }
