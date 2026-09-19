@@ -165,7 +165,7 @@ in parallel and merge one at a time with a full regression between.
 11. **Overlapping positions.** The live bot holds up to N at once; `allow_overlap`
     exists in the old backtest and must match live behaviour, not be convenient.
 12. **A result below the sample floor is insufficient, not a finding** — even at
-    750 trades, report the Wilson lower bound, never the observed rate.
+    145 trades, report the Wilson lower bound, never the observed rate.
 
 ### The Webull wiring
 13. **It stays disarmed by default.** Arming is a host action. Shipping it armed
@@ -193,7 +193,7 @@ in parallel and merge one at a time with a full regression between.
   mid-measurement would destroy the comparison.
 * **Does not add a data source to the live cycle.** Databento stays CLI-only and
   unreachable from `tick`.
-* **Does not promise the margin survives.** If 750 trades say the +7 points was
+* **Does not promise the margin survives.** If 145 trades say the +7 points was
   noise, that is the answer and it will be reported as the answer.
 
 ---
