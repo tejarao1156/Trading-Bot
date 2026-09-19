@@ -74,6 +74,50 @@ for** · ⏱️ **only time fixes it** · 🚫 **cannot be fixed by anyone**
 
 # 🔴 THE REDS
 
+## 🚨 The readiness gate is reading net P&L **6.8× too high** — found 2026-09-19
+
+**This is the component that decides whether the bot may ever trade real money,
+and it is wrong in the loosening direction.**
+
+Three independent sources, measured live:
+
+| source | trades | win rate | net |
+|---|---|---|---|
+| **`fill` ledger**, FIFO within contract | **13** | **30.8%** | **+$103.95** |
+| **`/api/account`** equity | — | — | **$1,103.95** − $1,000 float = **+$103.95** |
+| **the readiness gate** | 16 | 37.5% | **+$711.95** |
+
+The book and the ledger agree **to the cent**. The gate is the outlier, by
+**6.8×**.
+
+**Why.** The gate reads `state.learning_loop.reflections.resolved`, and each
+reflection carries `outcome.realised_pnl` — which is the **cumulative realised
+figure for that contract**, not that round trip's. Contracts 15, 32 and 38 were
+each traded 2–3 times in a session, so each of their reflections books the
+contract's *whole* run. That is also why it counts 16 where the ledger finds 13.
+
+**What this does NOT mean.** The money is fine. Equity, the ledger and the venue
+all agree; nothing is missing and nothing was mis-paid. What is wrong is the
+*statistic the gate judges readiness on*.
+
+**Why it matters anyway.** `docs/NOTE-live-trading-readiness.md` §4 already flags
+$711.95 as inflated and estimates it "roughly three times too large". **Measured,
+it is 6.8×.** If the gate ever reaches its 30-trade floor while these rows are
+still in the sample, it will judge readiness on a number nearly seven times too
+large — and it will judge it *loose*.
+
+**Note the direction of the correction.** On the honest figures the margin is
+*better*, not worse: break-even 23.8% against a 30.8% win rate is **+7.0 points**,
+where the gate's inflated inputs give **+3.6**. The defect is not hiding a loss —
+it is corrupting the evidence in both directions at once, which is why it has to
+be fixed rather than argued about.
+
+**Status:** the concurrent-lot defect itself was fixed on 2026-09-18
+(`_claim_pool_lot`), so no *new* row inflates. These are the poisoned historical
+rows, and per the note they will not wash out on their own.
+
+
+
 ## 🔑 Fixed by a Webull production key + OPRA entitlement
 
 | | what | now | with the key |
