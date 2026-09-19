@@ -720,7 +720,8 @@ class LearningLoop:
         join = join_round_trips(conn)
         if not join.available:
             return {"available": False, "changed": [], "unjoinable": [],
-                    "already_correct": 0, "applied": False}
+                    "already_correct": 0, "pending_untouched": [],
+                    "applied": False}
         net_by = join.by_decision
 
         changed, unjoinable = [], []
@@ -789,8 +790,14 @@ class LearningLoop:
                     # again: its money now comes from the ledger, whole.
                     entry["pool_lots"] = 1
                     entry["repriced_from_ledger"] = trip.closed_at.isoformat()
+        # Counted and returned, so the guard is VISIBLE rather than merely
+        # present: `scripts/repair_lessons_from_the_ledger.py` prints it, and a
+        # non-zero count is the operator's signal that lots are mid-horizon.
+        pending_untouched = sorted(d for d in net_by
+                                   if d in self.reflections.pending)
         return {"available": True, "changed": changed,
                 "unjoinable": unjoinable, "already_correct": already,
+                "pending_untouched": pending_untouched,
                 "applied": bool(apply)}
 
     @staticmethod

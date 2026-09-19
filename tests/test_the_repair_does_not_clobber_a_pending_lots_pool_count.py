@@ -26,6 +26,7 @@ closed 14:49:43, 14:56:40 and 14:57:42 -- every exit inside the first lot's
 sixty-minute horizon.
 """
 import datetime as dt
+from pathlib import Path
 
 import pytest
 
@@ -105,6 +106,45 @@ def test_the_repair_does_not_clobber_a_pending_lots_pool_count(live_lots):
                    for p in LOTS), (
         "a pending row was marked reconciled, which is a claim about a lesson "
         "that has not been graded yet")
+
+
+def test_the_repair_counts_the_pending_lots_it_left_alone(live_lots):
+    """A guard nobody can see is a guard nobody trusts.
+
+    `scripts/repair_lessons_from_the_ledger.py` prints this, so an operator
+    running the pass mid-session is told that lots are inside their horizon
+    rather than having to infer it from a `changed: 0` that looks like a no-op.
+    """
+    loop, _pf, conn = live_lots
+    report = loop.repair_from_ledger(conn, apply=True)
+    assert report["pending_untouched"] == sorted(_did(p) for p in LOTS)
+    assert report["changed"] == [] and report["already_correct"] == 0, (
+        "the fixture no longer reproduces the pass that looks like a no-op")
+
+    script = (Path(__file__).resolve().parents[1]
+              / "scripts/repair_lessons_from_the_ledger.py").read_text()
+    assert 'report["pending_untouched"]' in script, (
+        "the count has no reader, so the guard is invisible to the operator")
+
+
+def test_the_repair_reports_no_pending_lots_when_there_are_none(tmp_path):
+    """The key is always present, so a reader never has to guess."""
+    loop, _pf, conn = _mid_horizon(tmp_path)
+    for px in LOTS:
+        loop.reflections.pending.pop(_did(px), None)
+    assert loop.repair_from_ledger(conn)["pending_untouched"] == []
+
+
+def test_an_unreadable_ledger_still_reports_the_pending_key():
+    """A cycle never raises, and every caller reads the same shape."""
+
+    class Exploding:
+        def execute(self, *_a, **_k):
+            raise RuntimeError("torn row")
+
+    report = LearningLoop(horizon_min=60).repair_from_ledger(Exploding())
+    assert report["available"] is False
+    assert report["pending_untouched"] == []
 
 
 def test_a_repair_run_mid_horizon_does_not_re_book_the_pool_three_times(

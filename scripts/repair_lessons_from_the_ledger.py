@@ -24,6 +24,18 @@ the whole file on its next ``save()``. Applying this while the loop is live
 will be silently clobbered. Stop the bot first, or accept that the repair lasts
 until the next resolved lesson.
 
+A SECOND HAZARD, NOW CLOSED. This pass used to stamp ``pool_lots = 1`` on every
+decision it could join, including lots whose lesson was still inside its
+sixty-minute horizon -- a position routinely closes minutes after it opens, so
+a round trip can be closed in the ledger while its reflection is still pending.
+Each such lot would then have taken the contract's WHOLE realised pool at
+settle: MEASURED on the live 2026-09-18 three-lot shape, $759.00 against a
+$253.00 pool, with the pass reporting ``changed: 0`` and looking like a no-op.
+"Stop the bot first" was no help, because ``save`` persists the pending
+reflections and ``load`` restores them, so the clobbered denominator survived
+the restart. Pending lots are now left exactly as they are and COUNTED; the
+count is printed below.
+
 Usage::
 
     python scripts/repair_lessons_from_the_ledger.py            # dry run
@@ -70,6 +82,12 @@ def main() -> int:
         return 1
 
     print(f"{report['already_correct']} lesson(s) already agree with the ledger")
+    if report["pending_untouched"]:
+        print(f"{len(report['pending_untouched'])} lot(s) are closed in the "
+              f"ledger but their lesson has NOT settled yet; their pool count "
+              f"is left alone so they cannot book the contract's whole pool:")
+        for did in report["pending_untouched"]:
+            print(f"  {did}")
     for row in report["changed"]:
         print(f"  {row['occ_symbol']}  {row['was']:>10.2f} -> {row['now']:>10.2f}"
               f"  ({row['delta']:+.2f})  {row['decision_id']}")
