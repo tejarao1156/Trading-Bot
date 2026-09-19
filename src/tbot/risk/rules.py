@@ -13,7 +13,7 @@ losing money.
 from __future__ import annotations
 
 import datetime as dt
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from tbot.data.events import earnings_coverage, is_in_event_window
@@ -789,15 +789,24 @@ RULES: list[RuleFn] = [
 ]
 
 
-def evaluate(intent: OrderIntent, ctx: RuleContext, *, stop_early: bool = False) -> RiskDecision:
+def evaluate(intent: OrderIntent, ctx: RuleContext, *, stop_early: bool = False,
+             rules: Sequence[RuleFn] | None = None) -> RiskDecision:
     """Run every rule.
 
     All rules run by default even after one fails, because a rejection log that
     names only the first problem makes debugging a strategy far harder than it
     needs to be.
+
+    ``rules`` narrows the set, and the trading path never passes it: it is for a
+    caller whose inputs cannot answer every rule and which must therefore say,
+    in one declared place, exactly which gates it is and is not applying.
+    :mod:`tbot.research.intraday_exit_replay` is the one such caller -- a
+    recording with no greeks in it cannot evaluate R4 -- and it exists so that
+    caller runs *these* functions rather than a copy of them. Anything that
+    submits an order runs all of ``RULES``, which is the default.
     """
     verdicts: list[Verdict] = []
-    for rule in RULES:
+    for rule in (RULES if rules is None else rules):
         v = rule(intent, ctx)
         verdicts.append(v)
         if stop_early and not v.passed:
