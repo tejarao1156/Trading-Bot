@@ -377,7 +377,15 @@ def test_nasdaq_solves_greeks_locally_rather_than_taking_the_vendors():
     assert 0.0 < call.delta < 1.0
     assert call.gamma > 0
     assert call.theta < 0, "a long option decays"
-    assert call.vega == 0.0, "not computed here, and not invented either"
+    # Vega too, since PRD T12. It used to assert `vega == 0.0, "not computed
+    # here, and not invented either"`, which was honest while `greeks.py`
+    # exported no vega at all -- the placeholder was then the truthful answer.
+    # It is no longer: the same solve that produces delta, gamma and theta now
+    # produces vega, on the vendor's per-point scale, and `vega_known` is what
+    # keeps a computed one apart from the placeholder on the rows where the
+    # implied-volatility solve fails.
+    assert call.vega > 0.0
+    assert call.vega_known is True
 
 
 def test_nasdaq_expiry_group_header_rows_are_not_contracts():

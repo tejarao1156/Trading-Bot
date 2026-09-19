@@ -57,7 +57,13 @@ import re
 
 import httpx
 
-from tbot.compute.greeks import bs_delta, bs_gamma, bs_price, implied_vol
+from tbot.compute.greeks import (
+    bs_delta,
+    bs_gamma,
+    bs_price,
+    bs_vega_per_point,
+    implied_vol,
+)
 from tbot.compute.parity import implied_spot
 from tbot.compute.timeto import years_to_expiry
 from tbot.data.chain import ChainSnapshot, OptionQuote, occ_symbol
@@ -220,8 +226,21 @@ def _build(root: str, expiry: dt.date, right: str, strike: float, bid: float | N
         t2 = max(t - 1.0 / 365.0, 1e-6)
         theta = bs_price(spot, strike, t2, iv, right, r) - bs_price(
             spot, strike, t, iv, right, r)
+        # Per volatility POINT, not per 1.00 of volatility: that is the
+        # convention `OptionQuote.vega` carries, measured against the vendor
+        # (`compute.greeks.bs_vega`), and the one
+        # `learning.attribution.attribute` consumes. The same solve, the same
+        # rate and the same tenor as the three above, so the five greeks on a
+        # row are one model's answer rather than four of one and one of
+        # another.
+        vega = bs_vega_per_point(spot, strike, t, iv, r)
+        vega_known = True
     else:
-        delta = gamma = theta = 0.0
+        delta = gamma = theta = vega = 0.0
+        # The IV solve failed, so nobody computed a vega. Unknown is not zero:
+        # the flag is what stops the placeholder reading, on disk a year
+        # later, as a contract the market priced at no volatility exposure.
+        vega_known = False
     try:
         occ = _occ(root, expiry, right, strike)
     except ValueError as exc:
@@ -247,12 +266,15 @@ def _build(root: str, expiry: dt.date, right: str, strike: float, bid: float | N
         open_interest=oi if oi is not None else 0.0,
         open_interest_known=oi is not None,
         iv=iv, delta=delta, gamma=gamma, theta=theta,
-        # Vega is not computed here, and 0.0 is a placeholder rather than a
-        # reading. It was harmless while nothing read the field; the
-        # per-contract record reads it, and a placeholder zero on disk is
-        # indistinguishable a year later from a vendor's zero. The flag is what
-        # keeps them apart, exactly as `volume_known` does above.
-        vega=0.0, vega_known=False,
+        # Vega IS computed here now, on every row whose implied volatility
+        # solved, and the flag says which rows those are. It used to be a flat
+        # `0.0, vega_known=False`, which was harmless while nothing read the
+        # field and stopped being harmless twice over: the per-contract record
+        # stores the column, and `app.py` hands it to the learning loop, where
+        # a float zero is attributed as a confident $0.00 volatility leg on
+        # every trade this feed ever carried. Nasdaq supplies 5,344 of the
+        # 6,085 chain snapshots in the live store.
+        vega=vega, vega_known=vega_known,
     )
 
 

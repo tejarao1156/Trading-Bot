@@ -28,7 +28,7 @@ import json
 
 import httpx
 
-from tbot.compute.greeks import bs_delta, bs_gamma, bs_price
+from tbot.compute.greeks import bs_delta, bs_gamma, bs_price, bs_vega_per_point
 from tbot.compute.timeto import market_date, years_to_expiry
 from tbot.data.chain import ChainSnapshot, OptionQuote
 from tbot.data.rates import current_rate
@@ -88,12 +88,22 @@ def build_quote(
     years = years_to_expiry(instant, expiry)
     if r is None:
         r = current_rate(years, now=instant)
-    delta = gamma = theta = 0.0
+    delta = gamma = theta = vega = 0.0
+    # Unknown is not zero, and the flag is the only thing that can say so: a
+    # row whose greeks could not be derived carries the same 0.0 as a row the
+    # vendor genuinely priced flat.
+    vega_known = False
     if iv > 0 and spot > 0:
         try:
             delta = bs_delta(spot, strike, years, iv, right, r)
             gamma = bs_gamma(spot, strike, years, iv, r)
             theta = _theta(spot, strike, years, iv, right, r)
+            # Per volatility point, the convention `OptionQuote.vega` carries
+            # and `learning.attribution` consumes. Derived from the vendor's
+            # implied volatility like the three above it, which is what
+            # `greeks_source="vendor_iv_solved_greeks"` on this snapshot means.
+            vega = bs_vega_per_point(spot, strike, years, iv, r)
+            vega_known = True
         except ValueError:
             pass
 
@@ -114,11 +124,12 @@ def build_quote(
         delta=delta,
         gamma=gamma,
         theta=theta,
-        # Vega is not computed here at all. The flag says so, because the
-        # per-contract record stores this column and a bare 0.0 on disk reads
-        # as a measurement a year later.
-        vega=0.0,
-        vega_known=False,
+        # Computed, on every row whose implied volatility the vendor
+        # published. The flag still distinguishes those from the rows where it
+        # could not be: the per-contract record stores this column and a bare
+        # 0.0 on disk reads as a measurement a year later.
+        vega=vega,
+        vega_known=vega_known,
     )
 
 
@@ -259,7 +270,7 @@ class YahooChainClient:
             assumed_delay_s=ASSUMED_DELAY_S,
             # Two tiers in one snapshot, and naming it is the only way a later
             # study can tell the columns apart: `impliedVolatility` is Yahoo's,
-            # while delta, gamma and theta are computed here from it in
-            # `build_quote` and vega is not computed at all.
+            # while delta, gamma, theta and vega are all computed here from it
+            # in `build_quote`.
             greeks_source="vendor_iv_solved_greeks",
         )

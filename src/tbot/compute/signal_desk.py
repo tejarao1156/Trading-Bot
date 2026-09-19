@@ -319,8 +319,14 @@ def _best_intent(reading, *, tag: str, rows: list, view: MarketView,
                 "headline": f"signal desk: {tag} reads {reading.direction} "
                            f"{reading.confidence:.2f}",
                 "repriced": {quote.occ_symbol: rp.theo},
+                # `vega_known`, not a bare `quote.vega`. `attribution.attribute`
+                # guards on `None` and only on `None`, so a placeholder zero is
+                # attributed as a confident $0.00 volatility leg -- and that term
+                # selects `primary_cause` and writes the lesson the calibrator
+                # reads. Unknown is not zero.
                 "greeks": {"delta": quote.delta, "theta": quote.theta,
-                          "vega": quote.vega, "iv": quote.iv},
+                           "vega": quote.vega if quote.vega_known else None,
+                           "iv": quote.iv},
                 "factors": {"signal_desk": sig.confidence},
             },
         )

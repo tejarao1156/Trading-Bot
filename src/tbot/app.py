@@ -2047,8 +2047,14 @@ def _opening_drive_intents(
               "agreement": "single",
               "headline": reading.describe(),
               "repriced": {quote.occ_symbol: rp.theo},
+              # `vega_known`, not a bare `quote.vega`. `attribution.attribute`
+              # guards on `None` and only on `None`, so a placeholder zero is
+              # attributed as a confident $0.00 volatility leg -- and that term
+              # selects `primary_cause` and writes the lesson the calibrator
+              # reads. Unknown is not zero.
               "greeks": {"delta": quote.delta, "theta": quote.theta,
-                         "vega": quote.vega, "iv": quote.iv},
+                         "vega": quote.vega if quote.vega_known else None,
+                         "iv": quote.iv},
               "drive": {"direction": reading.direction, "move": reading.move,
                         "session_open": reading.session_open,
                         "last": reading.last},
@@ -2865,8 +2871,15 @@ def _make_proposer(config: dict, state: DashboardState,
                       # spread -- three times the friction -- so "right and
                       # eaten by theta" is the common loss, and it implies a
                       # completely different correction from "wrong".
+                      # `vega_known`, not a bare `quote.vega`. `attribution.attribute`
+                      # guards on `None` and only on `None`, so a placeholder zero is
+                      # attributed as a confident $0.00 volatility leg -- and that term
+                      # selects `primary_cause` and writes the lesson the calibrator
+                      # reads. Unknown is not zero.
                       "greeks": {"delta": quote.delta, "theta": quote.theta,
-                                 "vega": quote.vega, "iv": quote.iv},
+                                 "vega": (quote.vega if quote.vega_known
+                                          else None),
+                                 "iv": quote.iv},
                       # There may be no cluster at all: the structural thesis
                       # exists precisely for the quiet-news case. Dereferencing
                       # it unconditionally raised AttributeError, which the
