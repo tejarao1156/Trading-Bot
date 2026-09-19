@@ -182,10 +182,15 @@ log = logging.getLogger(__name__)
 __all__ = [
     "DATA_END",
     "DIVERGENCES",
+    "IDENTITY_TIERS",
+    "PUBLISHABLE_IDENTITY",
     "RULES_APPLIED",
     "RULES_NOT_APPLIED",
     "RULES_PARTIALLY_APPLIED",
     "BreakEvenFloor",
+    "ExitLadder",
+    "LadderStep",
+    "MarginArithmetic",
     "MarginReport",
     "ReplayConfig",
     "ReplaySummary",
@@ -193,10 +198,12 @@ __all__ = [
     "SessionCalm",
     "SessionReplay",
     "load_underlying_closes",
+    "margin_arithmetic",
     "measure_break_even_floor",
     "measure_session_calm",
     "replay_cached_sessions",
     "replay_session",
+    "round_trip_fees",
     "summarise",
 ]
 
@@ -321,7 +328,17 @@ class ReplayTrade:
     """One completed round trip, priced the way a venue would have priced it."""
 
     occ_symbol: str
-    instrument_id: int
+    instrument_id: int | None
+    """The vendor's integer id, or ``None`` where the source has no such thing.
+
+    ``None`` rather than ``0``. The bot's own recorded option book
+    (:mod:`tbot.research.option_book_replay`) is keyed by OCC symbol and has no
+    instrument id at all; writing a zero there would be a value that reads, to
+    anything downstream, like a contract whose id was looked up and found. This
+    is the same absent-is-not-zero rule the rest of the module applies to
+    prices, and ``occ_symbol`` is the identity either way.
+    """
+
     contracts: int
     opened_at: dt.datetime               # the minute the BUY filled
     closed_at: dt.datetime               # the minute the SELL filled
@@ -441,6 +458,134 @@ class _OpenPosition:
     entry_ask: float
     entry_mid: float
     opened_at: dt.datetime
+
+
+# --------------------------------------- the exit ladder, one observation at a time
+@dataclass(frozen=True, slots=True)
+class LadderStep:
+    """What one observation did to one position. Returned by :meth:`ExitLadder.observe`."""
+
+    filled: bool
+    """A decision taken on an EARLIER observation was sold into this one."""
+
+    reason: str | None
+    """The exit reason, on a step that filled or that decided."""
+
+    detail: str | None
+    managed: bool
+    """``should_exit`` was actually run on this observation."""
+
+    decided: bool
+    """A close is now pending, to be filled on the next observation that prices."""
+
+    unfilled: bool
+    """A pending decision found no two-sided market here, so it was withdrawn.
+
+    Live returns HOLD on the next cycle and cancels a working exit, so a replay
+    that kept the stale reason would sell minutes later for something the rules
+    had already withdrawn. The decision is re-taken on this same observation.
+    """
+
+
+@dataclass(slots=True)
+class ExitLadder:
+    """The live exit rules driven over a stream of observations, for one position.
+
+    **This is the one copy of the decide-here, fill-next discipline**, and it is
+    the seam a second data source plugs into. Two exit replays that drift apart
+    is exactly the two-copies defect this repository keeps paying for -- the
+    reflection log with no writer, the calibrator with no caller, the proposer
+    that ignored its own argument -- so the recorded-option-book replay in
+    :mod:`tbot.research.option_book_replay` drives *this* object rather than a
+    second engine that looks like it.
+
+    Three properties it exists to enforce, on every caller alike:
+
+    * **A decision taken on an observation is never filled on that observation.**
+      Same-bar fills are the most common way a backtest invents an edge, and
+      they are especially flattering here because the exits are triggered by the
+      very prices they would fill at.
+    * **The decision is the live one.** :func:`tbot.risk.exits.should_exit` is
+      imported and called, never re-implemented, and the stop is measured on
+      :func:`tbot.risk.exits.sellable_mark` -- a price the position can actually
+      be sold at -- rather than on the mid.
+    * **A withdrawn exit does not persist.** An observation that cannot price
+      the position drops the pending decision and re-decides, which is what the
+      live loop does every cycle.
+
+    ``quote`` is anything carrying ``bid`` and ``mid`` -- a
+    :class:`tbot.research.opra_cache.MinuteQuote`, a
+    :class:`tbot.research.option_book_replay.BookQuote`, or a live
+    :class:`tbot.data.chain.OptionQuote` -- and ``None`` when the observation
+    does not carry this contract at all. Nothing is ever carried forward from an
+    earlier observation to stand in for it.
+    """
+
+    entry_price: float
+    opened_at: dt.datetime
+    expiry: dt.date
+    occ_symbol: str
+    rules: ExitRules = field(default_factory=ExitRules)
+    pending: tuple[str, str] | None = None
+    closed: bool = False
+
+    def observe(self, now: dt.datetime, quote: object, *,
+                trend: float | None = None,
+                theta: float | None = None) -> LadderStep:
+        """Advance the ladder by one recorded observation.
+
+        ``theta`` is whatever the observation itself publishes, or ``None``
+        where it publishes none -- in which case the live rules charge their own
+        measured worst case through ``ExitRules.assumed_daily_decay``. It is
+        never defaulted to zero: a zero theta is a position that decays for
+        free, which is the optimistic direction.
+        """
+        if self.closed:
+            raise RuntimeError(
+                f"{self.occ_symbol} was already closed by this ladder; a closed "
+                f"position must not be observed again")
+        mark = getattr(quote, "mid", None) if quote is not None else None
+        unfilled = False
+        if self.pending is not None:
+            reason, detail = self.pending
+            self.pending = None
+            bid = getattr(quote, "bid", None) if quote is not None else None
+            if quote is None or bid is None or mark is None:
+                # Nothing to sell into. Booking the sale anyway -- at the last
+                # bid, at the mid, at anything -- would be a P&L for a trade
+                # that did not happen, on exactly the contracts whose market
+                # has gone away.
+                unfilled = True
+            else:
+                self.closed = True
+                return LadderStep(filled=True, reason=reason, detail=detail,
+                                  managed=False, decided=False, unfilled=False)
+        if self.opened_at >= now:
+            # A position is not managed on the observation its own buy filled.
+            # That is what the live loop does, and it is what keeps the trigger
+            # off the bar it filled on.
+            return LadderStep(filled=False, reason=None, detail=None,
+                              managed=False, decided=False, unfilled=unfilled)
+        decision = should_exit(
+            now=now,
+            entry_price=self.entry_price,
+            mark=mark,
+            sellable=sellable_mark(mark, quote),
+            opened_at=self.opened_at,
+            expiry=self.expiry,
+            theta=theta,
+            occ_symbol=self.occ_symbol,
+            trend=trend,
+            rules=self.rules,
+        )
+        if decision.should_close:
+            self.pending = (str(decision.reason), decision.detail)
+            return LadderStep(filled=False, reason=str(decision.reason),
+                              detail=decision.detail, managed=True,
+                              decided=True, unfilled=unfilled)
+        return LadderStep(filled=False, reason=str(decision.reason),
+                          detail=decision.detail, managed=True,
+                          decided=False, unfilled=unfilled)
 
 
 # ------------------------------------------- what a recorded minute can supply
@@ -950,8 +1095,8 @@ def _risk_verdict(intent: OrderIntent, ctx: RuleContext) -> RiskDecision:
     return evaluate(intent, ctx, rules=_RULES_RUN)
 
 
-def _fees(trade_date: dt.date, contracts: int, exit_price: float
-          ) -> tuple[float, float]:
+def round_trip_fees(trade_date: dt.date, contracts: int, exit_price: float
+                    ) -> tuple[float, float]:
     """``(buy, sell)`` fees from the live schedule, not a constant.
 
     Two halves rather than one total, because the account book is charged at
@@ -1005,7 +1150,12 @@ def replay_session(
 
     book: dict[int, _OpenPosition] = {}
     pending_entry: list[tuple[int, ContractIdentity]] = []
-    pending_exit: dict[int, tuple[str, str]] = {}
+    ladders: dict[int, ExitLadder] = {}
+    """One :class:`ExitLadder` per open position, created when its buy fills.
+
+    The decide-here, fill-next discipline lives in that object rather than in
+    this loop, so the recorded-option-book replay drives the same copy of it.
+    """
     seen: set[int] = set()
     unresolved: set[int] = set()
     last_minute: dt.datetime | None = None
@@ -1039,7 +1189,8 @@ def replay_session(
                 f"{pos.identity.occ_symbol} would close at {minute.isoformat()} "
                 f"on the minute it opened; refused (see _FILL_FLOOR)")
             return
-        buy_fees, sell_fees = _fees(market_date(minute), pos.contracts, quote.bid)
+        buy_fees, sell_fees = round_trip_fees(
+            market_date(minute), pos.contracts, quote.bid)
         account.fill(symbol=pos.identity.occ_symbol, qty=-pos.contracts,
                      price=quote.bid, fees=sell_fees, at=minute,
                      spread=(quote.spread or 0.0))
@@ -1068,26 +1219,27 @@ def replay_session(
         if (spot := closes.get(minute)) is not None:
             trail.note(spot, minute)
 
-        # 1. Fill what last minute decided. Sells at the bid, buys at the ask.
-        for iid, (reason, detail) in list(pending_exit.items()):
-            pos = book.get(iid)
+        # 1. Every open position gets this minute, through the one ladder.
+        #
+        #    `ExitLadder.observe` fills what last minute decided -- at the bid,
+        #    never at the mid -- and, when it does not fill, re-decides on this
+        #    minute. Both halves are in that object so this loop and the
+        #    recorded-option-book replay cannot drift apart on either.
+        #
+        #    A position filled *this* minute is skipped by the ladder itself
+        #    (`opened_at >= now`), so it is not managed until the next one.
+        trend = trail.trend(minute)
+        for iid, pos in list(book.items()):
             quote = by_id.get(iid)
-            if pos is None:
-                pending_exit.pop(iid, None)
-                continue
-            if quote is None or quote.bid is None or quote.mid is None:
-                # No quote to sell into, so no fill -- and the decision is NOT
-                # carried. Step 2 below re-runs should_exit on this position
-                # this same minute, exactly as the live loop does: live can and
-                # does return HOLD on the next cycle and cancel a working exit,
-                # and a replay that kept the stale reason would sell minutes
-                # later for something the live rules had already withdrawn.
+            step = ladders[iid].observe(minute, quote, trend=trend, theta=None)
+            #                                    cbbo-1m carries no greeks ^
+            if step.unfilled:
                 result.unfilled_exit_minutes += 1
-                pending_exit.pop(iid, None)
-                continue
-            pending_exit.pop(iid, None)
-            book.pop(iid, None)
-            book_trade(pos, iid, quote, minute, reason, detail)
+            if step.filled and quote is not None:
+                book.pop(iid, None)
+                ladders.pop(iid, None)
+                book_trade(pos, iid, quote, minute, str(step.reason),
+                           str(step.detail))
 
         for iid, identity in pending_entry:
             quote = by_id.get(iid)
@@ -1097,48 +1249,20 @@ def replay_session(
                 continue                         # no longer affordable at the fill
             if len(book) >= cfg.max_concurrent_positions or iid in book:
                 continue
-            buy_fees, _sell = _fees(market_date(minute), cfg.contracts_per_trade,
-                                    quote.ask)
+            buy_fees, _sell = round_trip_fees(
+                market_date(minute), cfg.contracts_per_trade, quote.ask)
             account.fill(symbol=identity.occ_symbol, qty=cfg.contracts_per_trade,
                          price=quote.ask, fees=buy_fees, at=minute,
                          spread=(quote.spread or 0.0))
             book[iid] = _OpenPosition(
                 identity=identity, contracts=cfg.contracts_per_trade,
                 entry_ask=quote.ask, entry_mid=quote.mid, opened_at=minute)
+            ladders[iid] = ExitLadder(
+                entry_price=quote.ask, opened_at=minute,
+                expiry=identity.expiry, occ_symbol=identity.occ_symbol, rules=r)
         pending_entry = []
 
-        # 2. Exit decisions, on positions that were already open when this
-        #    minute began. A position filled *this* minute is not managed until
-        #    the next one, which is what the live loop does and what keeps the
-        #    trigger off the bar it filled on. Every open position is re-decided
-        #    every minute -- there is no "already decided" short circuit --
-        #    because that is what live does.
-        trend = trail.trend(minute)
-        for iid, pos in list(book.items()):
-            if pos.opened_at >= minute:
-                continue
-            quote = by_id.get(iid)
-            mark = quote.mid if quote is not None else None
-            decision = should_exit(
-                now=minute,
-                entry_price=pos.entry_ask,
-                mark=mark,
-                sellable=sellable_mark(mark, quote),
-                opened_at=pos.opened_at,
-                expiry=pos.identity.expiry,
-                theta=None,                       # cbbo-1m carries no greeks
-                occ_symbol=pos.identity.occ_symbol,
-                trend=trend,
-                rules=r,
-            )
-            if decision.should_close:
-                pending_exit[iid] = (str(decision.reason), decision.detail)
-            else:
-                # Live re-runs should_exit every cycle and a HOLD withdraws a
-                # working exit. So does this.
-                pending_exit.pop(iid, None)
-
-        # 3. Entry decisions. Hard constraints, then ranking, then the live
+        # 2. Entry decisions. Hard constraints, then ranking, then the live
         #    risk engine with the account recomputed for every candidate.
         allowed, _ = can_submit_order(minute)
         stride_ok = result.minutes_seen % cfg.entry_stride_minutes == 0
@@ -1152,7 +1276,9 @@ def replay_session(
                 if identity is None:
                     unresolved.add(iid)
                     continue                      # never a backtest row
-                if iid in book or iid in pending_exit:
+                # Still held -- including a position whose exit is decided and
+                # not yet filled, which stays in the book until it sells.
+                if iid in book:
                     continue
                 if not _eligible(quote, identity, now=minute, cfg=cfg):
                     continue
@@ -1332,9 +1458,147 @@ class MarginReport:
         )
 
 
+IDENTITY_TIERS: tuple[str, ...] = ("fixture", "bot_ledger", "vendor_map")
+"""Contract-identity tiers, **weakest first**.
+
+* ``fixture`` -- an identity this repository invented so the pipeline could be
+  exercised. Nobody bought it, and no statistic is ever published off it.
+* ``bot_ledger`` -- the OCC symbol the bot's own fill record and its own
+  recorded option book agree on. Not a vendor's map and not a purchase: it is
+  the contract this account actually traded, named by the account.
+* ``vendor_map`` -- an instrument id resolved through a vendor's own definitions
+  file.
+
+An unrecognised tier ranks below every one of these, because a tier nobody
+declared is not a tier anybody checked.
+"""
+
+PUBLISHABLE_IDENTITY: frozenset[str] = frozenset({"bot_ledger", "vendor_map"})
+"""Identity tiers a win rate may be published off.
+
+``fixture`` is absent deliberately and permanently. The OPRA replay runs on
+fixture identity and its last line is "NO FINDING: contract identity is
+'fixture', not 'vendor_map'"; that refusal is the feature, and widening this set
+to make a run print numbers would be deleting it.
+"""
+
+_PRICE_TIERS: tuple[str, ...] = ("modelled", "recorded_delayed", "recorded")
+"""Price tiers, weakest first. A ``mixed:`` prefix ranks below all of them.
+
+``recorded_delayed`` is a quote this bot recorded off a fifteen-minute-delayed
+feed: a real printed price, at a stamp fifteen minutes behind the market. It is
+weaker than ``recorded`` (a real-time consolidated BBO) and stronger than
+``modelled`` (a price nobody quoted).
+"""
+
+
+def _weakest(tiers: set[str], order: tuple[str, ...]) -> str:
+    """The weakest tier present. Never an average, never a majority vote.
+
+    Provenance travels with every result and tiers are never blended, so a set
+    holding two tiers is reported at the worse of them. A tier the ladder does
+    not name -- including any ``mixed:...`` label -- is weaker than every tier
+    it does, because an unranked tier is one nobody has justified a rank for.
+    """
+    if not tiers:
+        return "none"
+    unranked = sorted(t for t in tiers if t not in order)
+    if unranked:
+        return unranked[0]
+    return min(tiers, key=order.index)
+
+
+@dataclass(frozen=True, slots=True)
+class MarginArithmetic:
+    """Win rate against break-even, with the error bar, for one set of round trips.
+
+    **One computer, two presentations.** :func:`summarise` publishes this only
+    when the identity tier and the sample floor both allow it;
+    :mod:`tbot.research.option_book_replay` prints the same fields at n=11
+    labelled INSUFFICIENT, because the task there is to show the arithmetic and
+    say plainly that eleven observations cannot support an inference. Two
+    call sites computing a break-even two ways is how a +7 point margin comes to
+    be quoted with two different error bars.
+    """
+
+    n: int
+    wins: int
+    losses: int
+    win_rate: float
+    avg_win: float
+    avg_loss: float
+    breakeven: float
+    margin: float                 # percentage points
+    standard_error: float         # percentage points
+    wilson_low: float
+    wilson_high: float
+
+    @property
+    def sigma_from_zero(self) -> float | None:
+        """How many standard errors the margin is from zero, or ``None``.
+
+        ``None`` when the standard error is zero -- a sample with no losses or
+        no wins cannot reach here, but a degenerate one would divide by it.
+        """
+        if self.standard_error <= 0.0:
+            return None
+        return abs(self.margin) / self.standard_error
+
+    def describe(self, *, label: str = "") -> str:
+        head = f"{label}: " if label else ""
+        sigma = self.sigma_from_zero
+        sigma_text = ("standard error undefined" if sigma is None
+                      else f"{sigma:.2f} SE from zero")
+        return (
+            f"{head}n={self.n} ({self.wins}W/{self.losses}L) "
+            f"win rate {self.win_rate:.1%} "
+            f"(Wilson 95% {self.wilson_low:.1%}-{self.wilson_high:.1%})\n"
+            f"avg win ${self.avg_win:,.2f}  avg loss ${self.avg_loss:,.2f}  "
+            f"break-even {self.breakeven:.1%}\n"
+            f"margin {self.margin:+.1f} points, standard error "
+            f"{self.standard_error:.1f} points ({sigma_text})")
+
+
+def margin_arithmetic(pnls: Iterable[float]) -> tuple[MarginArithmetic | None, str]:
+    """``(arithmetic, why_not)`` for a set of net round-trip P&Ls.
+
+    Says nothing about whether the answer may be *published* -- that is
+    :func:`summarise`'s job and it has two further gates. This is only the
+    arithmetic, and it refuses in the two cases where there is none: a sample
+    with no wins or no losses has no break-even, and a payoff whose average win
+    does not cover its average loss is not broken even by any hit rate.
+
+    A trade at exactly zero is a **loss**, which is the same convention
+    :attr:`ReplayTrade.is_win` uses (``pnl > 0``): a round trip that gave back
+    its whole premium in friction did not win.
+    """
+    values = list(pnls)
+    n = len(values)
+    wins = [p for p in values if p > 0]
+    losses = [p for p in values if p <= 0]
+    if not wins or not losses:
+        return None, ("a break-even needs both a win and a loss; this sample "
+                      f"has {len(wins)} wins and {len(losses)} losses")
+    avg_win = sum(wins) / len(wins)
+    avg_loss = sum(losses) / len(losses)
+    breakeven = breakeven_win_rate(avg_win, avg_loss)
+    if breakeven is None:
+        return None, ("no win rate breaks this payoff even; the average win "
+                      "does not cover the average loss at any hit rate")
+    rate = len(wins) / n
+    lo, hi = wilson_interval(len(wins), n)
+    se = (rate * (1.0 - rate) / n) ** 0.5
+    return MarginArithmetic(
+        n=n, wins=len(wins), losses=len(losses), win_rate=rate,
+        avg_win=avg_win, avg_loss=avg_loss, breakeven=breakeven,
+        margin=(rate - breakeven) * 100.0, standard_error=se * 100.0,
+        wilson_low=lo, wilson_high=hi), ""
+
+
 def summarise(trades: list[ReplayTrade], *,
               sessions: tuple[dt.date, ...] = (),
               config: ReplayConfig | None = None,
+              divergences: tuple[str, ...] | None = None,
               min_sample: int = MIN_SAMPLE) -> MarginReport:
     """Turn a set of round trips into a report that refuses when it should.
 
@@ -1343,6 +1607,13 @@ def summarise(trades: list[ReplayTrade], *,
     always: a +7 point margin on sixteen trades is 0.5 standard errors from
     zero, and quoting the 7 without the 14 is the whole reason this project has
     a rule about point estimates.
+
+    ``divergences`` overrides the OPRA-cache divergence list for a caller
+    driving the same ladder over a different recording. Every such caller has
+    its own places where it differs from live, and carrying this module's list
+    onto a result it does not describe would be worse than carrying none: the
+    reader of a divergence note is exactly the person who cannot check it
+    against the code.
     """
     cfg = config or ReplayConfig.from_live_config()
     # "The recording ran out" is not an exit-ladder decision, so a data_end
@@ -1354,15 +1625,9 @@ def summarise(trades: list[ReplayTrade], *,
     wins = [t for t in ladder if t.is_win]
     losses = [t for t in ladder if not t.is_win]
     n = len(ladder)
-    identity_tiers = {t.identity_provenance for t in trades}
-    price_tiers = {t.price_provenance for t in trades}
     # Never blended: a mixed set is reported at its weakest tier.
-    identity = ("none" if not identity_tiers
-                else ("fixture" if "fixture" in identity_tiers
-                      else sorted(identity_tiers)[0]))
-    price = ("none" if not price_tiers
-             else ("modelled" if "modelled" in price_tiers
-                   else sorted(price_tiers)[0]))
+    identity = _weakest({t.identity_provenance for t in trades}, IDENTITY_TIERS)
+    price = _weakest({t.price_provenance for t in trades}, _PRICE_TIERS)
     reasons: dict[str, int] = {}
     for t in trades:
         reasons[t.exit_reason] = reasons.get(t.exit_reason, 0) + 1
@@ -1374,40 +1639,31 @@ def summarise(trades: list[ReplayTrade], *,
         total_fees=sum(t.fees for t in ladder),
         sessions=sessions, identity_provenance=identity, price_provenance=price,
         published=False, reason="", config=cfg.as_dict(), exit_reasons=reasons,
-        divergences=_divergences(cfg),
+        divergences=(_divergences(cfg) if divergences is None else divergences),
         data_end_trades=len(forced),
         data_end_pnl=sum(t.pnl for t in forced))
 
-    if identity != "vendor_map":
+    if identity not in PUBLISHABLE_IDENTITY:
         return replace(base, reason=(
-            f"contract identity is '{identity}', not 'vendor_map'. No statistic "
-            f"is published off an identity nobody bought. See "
+            f"contract identity is '{identity}', not one of "
+            f"{sorted(PUBLISHABLE_IDENTITY)}. No statistic is published off an "
+            f"identity nobody bought. See "
             f"tbot.research.opra_symbols.OPERATOR_REQUEST."))
     if n < min_sample:
         return replace(base, reason=(
             f"{n} round trips is below the sample floor of {min_sample}"))
-    if not wins or not losses:
-        return replace(base, reason=(
-            "a break-even needs both a win and a loss; this sample has "
-            f"{len(wins)} wins and {len(losses)} losses"))
 
-    avg_win = sum(t.pnl for t in wins) / len(wins)
-    avg_loss = sum(t.pnl for t in losses) / len(losses)
-    breakeven = breakeven_win_rate(avg_win, avg_loss)
-    if breakeven is None:
-        return replace(base, reason=(
-            "no win rate breaks this payoff even; the average win does not "
-            "cover the average loss at any hit rate"))
-    rate = len(wins) / n
-    lo, hi = wilson_interval(len(wins), n)
-    se = (rate * (1.0 - rate) / n) ** 0.5
+    stats, why_not = margin_arithmetic([t.pnl for t in ladder])
+    if stats is None:
+        return replace(base, reason=why_not)
     return replace(
         base, published=True,
         reason=f"{n} round trips over {len(sessions)} recorded sessions",
-        win_rate=rate, win_rate_wilson_low=lo, win_rate_wilson_high=hi,
-        avg_win=avg_win, avg_loss=avg_loss, breakeven=breakeven,
-        margin=(rate - breakeven) * 100.0,
-        margin_standard_error=se * 100.0)
+        win_rate=stats.win_rate, win_rate_wilson_low=stats.wilson_low,
+        win_rate_wilson_high=stats.wilson_high,
+        avg_win=stats.avg_win, avg_loss=stats.avg_loss,
+        breakeven=stats.breakeven, margin=stats.margin,
+        margin_standard_error=stats.standard_error)
 
 
 # ------------------------------------------------ the identity-free measurement
