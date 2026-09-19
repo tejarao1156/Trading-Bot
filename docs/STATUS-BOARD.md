@@ -88,6 +88,67 @@ for** · ⏱️ **only time fixes it** · 🚫 **cannot be fixed by anyone**
 > The three cached days still earn their keep: they prove the loader, the
 > replay and the fee model end to end at **$0**, before a cent is committed.
 
+# 🅆 WEBULL — what it fixed, and what it still owes us
+
+## 🟢 Fixed WITH Webull (working, merged, verified)
+
+| | what | evidence |
+|---|---|---|
+| 🟢 | **Trading execution** | **24 fills, $0.00 divergence** from the venue |
+| 🟢 | Quote agreement | **$0.000 median** across 18 contracts vs our own book |
+| 🟢 | The quotes adapter | built, wired, **ships disarmed**; verified across **6** on/off combinations |
+| 🟢 | The overlay | merged `f77c803` — measured staleness, per-field provenance, per-side sizes |
+| 🟢 | Order-path isolation | quotes build only `DataClient`, hold **no account id**, define no `submit` — 5 tests enforce it |
+
+**The code side of Webull is done.** Everything below is a credential or an
+answer, not a build.
+
+## 🔴 What we still NEED from Webull
+
+| | what | measured state | who can fix |
+|---|---|---|---|
+| 🔴 | **Working data credentials** | `WEBULL_DATA_*` returns **HTTP 401** on **both** `api.webull.com` and `api.sandbox.webull.com` | **you** — this is the binding blocker |
+| 🔴 | `.env` line 43 | endpoint is `api.webull.com␣␣␣␣␣␣# only if y` — the loader strips quotes and whitespace but **not inline comments**, so that whole string is the hostname | **you** — one line |
+| 🔴 | Production API credentials | from Webull's **developer portal**, which is separate from the app account | **you** |
+| 🔴 | OPRA entitlement scope | is the subscription for **options**, or only equity Premium? | ask Webull — free |
+| 🔴 | Does OpenAPI honour it? | API access may carry its **own** entitlement separate from the consumer subscription | ask Webull — free |
+| 🔴 | Does it reach sandbox? | the sandbox is simulated and **may report `delay_minutes: 15` whatever you buy** | ask Webull — free |
+| 🔴 | MQTT streaming | `rc 104 Invalid AppKey` — the only path that could replace the chain wholesale | needs a valid production key |
+
+**Order those two free questions first.** They cost nothing and they decide
+whether any of the paid options are worth buying at all.
+
+---
+
+# ⏱️ IS EVERYTHING REAL TIME? — no, and here is every gap
+
+Measured live **2026-09-19 18:5x ET, Saturday, market closed since Friday
+16:00** — so the ages below are frozen weekend values, not failures.
+
+| what | actual latency | real time? | why |
+|---|---|---|---|
+| **TSLA spot** | ~**4.9s** when market is open (pyth) | ✅ **yes** | the only genuinely real-time input we have |
+| **TSLA spot, right now** | `realtime_spot: null` | ⚠️ | *"no source answered inside its freshness window"* — normal on a weekend, **must be re-checked at Monday's open** |
+| **Option bid/ask** | **15 min**, assumed not measured | ❌ | **OPRA licenses real-time.** Every free feed is delayed by rule |
+| The book we price from | `nasdaq_chain`, **27 h old** (Friday close) | ❌ | correctly shown as `≥27h`, `age_is_measured: false` |
+| `cboe_delayed` | 1,862s, **past the freshness ceiling** | ❌ | refused, correctly — not priced from |
+| **Open interest** | **T-1** | ❌ | OCC computes it from **overnight clearing**. No vendor has it live, at any price |
+| **GEX** | maths live, **positions T-1** | ⚠️ half | spot is live and recomputed every cycle; the positions it measures are a day old |
+| **Greeks** | solved from a 15-min book | ❌ | can only ever be as fresh as the quotes they come from |
+| News — best case | **136s** (`stocktwits`) | ✅ | |
+| News — `sec_edgar`, the only tier-one that clears the bar | **1,418 h** | ⚠️ | **correct** — Tesla files a median of 21 days apart. Sparse sources are judged on request success, not content age |
+| News — `globe_newswire`, `marketwatch` | **dead** | 🔴 | 11.7 h and 4.0 h against 1 h and 24 min expected |
+
+### The one-line answer
+
+**Only the stock price is real time.** Everything option-shaped is 15 minutes
+behind because OPRA sells real-time and no free feed may carry it, and open
+interest is a day behind because clearing happens overnight. **Neither gap is
+closeable with code** — the first costs $199/month plus a client we have not
+built, and the second is closed to everyone on earth.
+
+---
+
 # 🔴 THE REDS
 
 ## ⛔ Before buying real-time: it will **not** make this bot trade
