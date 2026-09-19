@@ -176,7 +176,9 @@ __all__ = [
     "PairedDifference",
     "RecordedExitStudy",
     "TripReplay",
+    "VenueArm",
     "book_dates_on_disk",
+    "build_study",
     "iter_book_snapshots",
     "load_ledger_round_trips",
     "observations_for",
@@ -1024,6 +1026,30 @@ the person who cannot check it against the code.
 
 
 @dataclass(frozen=True, slots=True)
+class VenueArm:
+    """One venue's round trips, kept apart from every other venue's.
+
+    **The ledger's thirteen round trips are not one tier.** One of them is a
+    *simulator* trip from a book that was replaced on 2026-09-14, worth
+    -$65.08, and the other twelve are webull, worth +$169.03. Adding them
+    produces the +$103.95 that appears on the dashboard, and that number is a
+    blend of a simulated fill and twelve real ones. Provenance travels with
+    every result and tiers are never blended, so this study reports each venue
+    on its own line and never adds across them into a headline.
+    """
+
+    venue: str
+    trips: int
+    covered: int
+    net: float
+    covered_net: float
+    stats: MarginArithmetic | None
+    reason: str
+    covered_stats: MarginArithmetic | None
+    covered_reason: str
+
+
+@dataclass(frozen=True, slots=True)
 class PairedDifference:
     """Ladder minus bot, trip by trip, and whether the total survives one trip.
 
@@ -1128,10 +1154,15 @@ class RecordedExitStudy:
     ladder_report: MarginReport
     ladder_stats: MarginArithmetic | None
     ladder_stats_reason: str
-    actual_stats_all: MarginArithmetic | None
-    actual_stats_all_reason: str
-    actual_stats_covered: MarginArithmetic | None
-    actual_stats_covered_reason: str
+    actual_by_venue: tuple[VenueArm, ...]
+    """The account's own round trips, per venue, never summed across them.
+
+    There is deliberately no all-venue headline on this object. The ledger's
+    thirteen trips are one simulator trip and twelve webull ones, and the
+    +$103.95 that comes of adding them is a blend of a simulated fill with
+    twelve real ones.
+    """
+
     paired: PairedDifference | None = None
     orphan_fills: int = 0
     min_sample: int = MIN_SAMPLE
@@ -1220,22 +1251,64 @@ class RecordedExitStudy:
             f"  the {len(self.uncovered)} uncovered trip(s) the bot booked at "
             f"${uncovered_bot:+,.2f}, which neither arm above includes")
 
+    @property
+    def ladder_venues(self) -> tuple[str, ...]:
+        """Which venues the ladder's entries were filled at.
+
+        The exits all come from one recorded book, but the entry price on every
+        trip is a venue fill, so the venue is part of what the ladder arm is
+        made of. A consumer of a per-venue number has to know which venue is
+        asking, and an arm spanning two says so rather than averaging them.
+        """
+        return tuple(sorted({t.actual_venue or "unknown"
+                             for t in self.ladder_closed}))
+
+    def by_venue(self) -> str:
+        """The account's own record, one venue at a time. Never a sum.
+
+        ``/api/pnl``'s +$103.95 headline is 1 simulator round trip at -$65.08
+        added to 12 webull ones at +$169.03. Adding a simulated fill to a real
+        one is the tier blend CLAUDE.md names, so this prints the lines and
+        refuses to print their total.
+        """
+        lines = ["THE BOT, per venue -- these are NOT added together"]
+        for arm in self.actual_by_venue:
+            lines.append(
+                f"  {arm.venue}: {arm.trips} trip(s), {arm.covered} covered, "
+                f"${arm.net:+,.2f} (covered alone ${arm.covered_net:+,.2f})")
+            for label, stats, why in (("all", arm.stats, arm.reason),
+                                      ("covered only", arm.covered_stats,
+                                       arm.covered_reason)):
+                if stats is None:
+                    lines.append(f"    {label}: NO ARITHMETIC: {why}")
+                    continue
+                lines.append(f"    {label}:")
+                lines.append("      "
+                             + stats.describe().replace("\n", "\n      "))
+                if stats.n < self.min_sample:
+                    lines.append(f"      INSUFFICIENT: {stats.n} observations "
+                                 f"against a floor of {self.min_sample}.")
+        if len(self.actual_by_venue) > 1:
+            lines.append("  no all-venue total is published: a simulator fill "
+                         "and a venue fill are different tiers")
+        return "\n".join(lines)
+
     def verdict(self) -> str:
         """The finding, or the refusal. Below the floor it is the refusal."""
         paired = (self.paired.describe(min_sample=self.min_sample)
                   if self.paired is not None
                   else "PAIRED DIFFERENCE\n  NO ARITHMETIC: fewer than two "
                        "trips have a number on both arms")
+        venues = self.ladder_venues
+        tier = (f" (entries filled at {venues[0]})" if len(venues) == 1
+                else f" (entries BLEND {len(venues)} venue tiers: "
+                     f"{', '.join(venues)})")
         return "\n\n".join([
             paired,
-            _stats_block("EXIT LADDER over the recorded book", self.ladder_stats,
-                         self.ladder_stats_reason, self.min_sample),
-            _stats_block("THE BOT, as the ledger recorded it (all trips)",
-                         self.actual_stats_all, self.actual_stats_all_reason,
+            _stats_block(f"EXIT LADDER over the recorded book{tier}",
+                         self.ladder_stats, self.ladder_stats_reason,
                          self.min_sample),
-            _stats_block("THE BOT, over the covered trips only",
-                         self.actual_stats_covered,
-                         self.actual_stats_covered_reason, self.min_sample),
+            self.by_venue(),
             self.ladder_report.summary(),
         ])
 
@@ -1271,15 +1344,40 @@ def replay_recorded_exits(*,
 
     Reads the account's own fills and the account's own book. No vendor, no
     network, no billable endpoint: every byte is already on this disk.
+
+    The two halves are split at :func:`build_study` so the arithmetic can be
+    exercised on constructed round trips without a ledger file to build. This
+    function is the one that reads the account's, and it is what the script
+    calls.
     """
     cfg = config or ReplayConfig.from_live_config()
     live = dict(cfg.live)
     root = Path(parquet_dir or live.get("parquet_dir")
                 or load_config()["parquet_dir"])
+    trips, orphans = load_ledger_round_trips(sqlite_path)
+    return build_study(trips, parquet_dir=root, orphan_fills=len(orphans),
+                       rules=rules, config=cfg, min_sample=min_sample)
+
+
+def build_study(trips: Sequence[RoundTrip], *,
+                parquet_dir: str | Path,
+                orphan_fills: int = 0,
+                rules: ExitRules | None = None,
+                config: ReplayConfig | None = None,
+                min_sample: int = MIN_SAMPLE,
+                ) -> RecordedExitStudy:
+    """Replay a known set of round trips over a recorded book. Pure of the ledger.
+
+    Every round trip handed in comes back in :attr:`RecordedExitStudy.trips`,
+    covered or not. A trip the book cannot see is reported as uncovered with the
+    dollars the account booked on it and is **never dropped**: a sample that
+    silently drops what it cannot see is a flattering sample.
+    """
+    cfg = config or ReplayConfig.from_live_config()
+    live = dict(cfg.live)
+    root = Path(parquet_dir)
     cycle_s = float(live.get("cycle_seconds", 60) or 60)
     degraded_gap_s = cycle_s * _DEGRADED_CYCLE_MULTIPLE
-
-    trips, orphans = load_ledger_round_trips(sqlite_path)
     dates = book_dates_on_disk(root)
     have = set(dates)
 
@@ -1317,14 +1415,29 @@ def replay_recorded_exits(*,
     closed = [t for t in out if t.ladder_closed]
     ladder_stats, ladder_why = margin_arithmetic(
         [t.ladder_net for t in closed if t.ladder_net is not None])
-    all_stats, all_why = margin_arithmetic([t.actual_net for t in out])
-    covered_stats, covered_why = margin_arithmetic(
-        [t.actual_net for t in closed])
+    # Per venue, never summed across. A simulator round trip and a venue round
+    # trip are different tiers, and the ledger holds one of the first.
+    per_venue: dict[str, list[TripReplay]] = {}
+    for replayed in out:
+        per_venue.setdefault(replayed.actual_venue or "unknown",
+                             []).append(replayed)
+    arms = []
+    for venue in sorted(per_venue):
+        rows = per_venue[venue]
+        covered_rows = [t for t in rows if t.ladder_closed]
+        stats, why = margin_arithmetic([t.actual_net for t in rows])
+        cov_stats, cov_why = margin_arithmetic(
+            [t.actual_net for t in covered_rows])
+        arms.append(VenueArm(
+            venue=venue, trips=len(rows),
+            covered=sum(1 for t in rows if t.covered),
+            net=sum(t.actual_net for t in rows),
+            covered_net=sum(t.actual_net for t in covered_rows),
+            stats=stats, reason=why,
+            covered_stats=cov_stats, covered_reason=cov_why))
     return RecordedExitStudy(
         trips=tuple(out), book_dates=tuple(dates), ladder_report=report,
         ladder_stats=ladder_stats, ladder_stats_reason=ladder_why,
-        actual_stats_all=all_stats, actual_stats_all_reason=all_why,
-        actual_stats_covered=covered_stats,
-        actual_stats_covered_reason=covered_why,
+        actual_by_venue=tuple(arms),
         paired=paired_difference(closed),
-        orphan_fills=len(orphans), min_sample=min_sample)
+        orphan_fills=orphan_fills, min_sample=min_sample)
