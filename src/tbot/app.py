@@ -29,6 +29,7 @@ from tbot.agents.panel import AgentPanel
 from tbot.broker.base import Broker
 from tbot.broker.simulator import SimulatedBroker
 from tbot.broker.webull import WebullBroker, webull_armed, webull_credentials
+from tbot.compute.confidence import TradeableBand
 from tbot.compute.conviction import (
     CHART_CAP_WHEN_LIVE,
     effective_chart_cap,
@@ -1495,6 +1496,12 @@ def publish_view(state, snapshot, clusters, *, config: dict,
         sources_agreeing=selection.sources_agreeing if selection else 1,
         spot_disagreement=disagreement,
         correction_now=now_,
+        # The band the engine may actually buy, read from the SAME config keys
+        # `_candidate_universe` passes to the funnel rather than copied as
+        # literals. The data score's greek term is measured over it (PRD T6);
+        # without this the panel and the engine would score two different
+        # books the moment an operator tuned a delta floor.
+        band=TradeableBand.from_config(config),
     )
     state.market_view = view
     return view

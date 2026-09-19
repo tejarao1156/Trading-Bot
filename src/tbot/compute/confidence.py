@@ -18,18 +18,28 @@ and the recommendation says which one is holding it back.
 
 from __future__ import annotations
 
+import datetime as dt
+import logging
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 
-from tbot.data.chain import ChainSnapshot
+from tbot.compute.timeto import market_date
+from tbot.config import DEFAULTS
+from tbot.data.chain import ChainSnapshot, OptionQuote
 from tbot.data.events import Timing
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "BANDS",
+    "DEFAULT_BAND",
+    "TENOR_FLOOR_DTE",
     "Action",
     "Band",
     "ConfidenceReading",
     "DataAccuracy",
+    "TradeableBand",
     "assess_data",
     "band_for",
     "explain",
@@ -97,13 +107,125 @@ def band_for(confidence: float) -> BandSpec:
     return BANDS[-1]
 
 
+TENOR_FLOOR_DTE = 1
+"""The shortest tenor the engine will buy: never an option expiring today.
+
+R18, applied in ``app._candidate_universe`` as ``tenor_floor = 1`` before the
+funnel ranks anything. It is a literal there and a literal here because it is
+not a config row; if it ever becomes one, both read the row.
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class TradeableBand:
+    """The contracts the engine may actually buy, as a filter.
+
+    "Rank only what you can buy" applied to *scoring* rather than to ranking.
+    ``assess_data``'s greek term used to be computed over the whole chain,
+    including the deep-in-the-money and far-wing rows the option book
+    structurally refuses -- rows whose missing greeks cost nothing, because no
+    candidate was ever going to come from them.
+
+    The numbers come from the same config keys ``_candidate_universe`` passes
+    to ``MarketView.affordable_funnel``, never copied as literals: an operator
+    who narrows ``single_leg_delta_min`` must not leave the data score
+    measuring a band the engine stopped trading.
+
+    **What this band deliberately is not.** Affordability and liquidity are
+    also hard constraints on a candidate, and they are not here. They are facts
+    about the account and the spread rather than about whether the *data*
+    describes a contract, and folding a $98 cash balance into a data-quality
+    score would make the number move for reasons that have nothing to do with
+    the feed.
+    """
+
+    dte_min: int
+    dte_max: int
+    abs_delta_min: float
+    abs_delta_max: float
+
+    @classmethod
+    def from_config(cls, config: Mapping | None = None) -> TradeableBand:
+        cfg = DEFAULTS if config is None else config
+        return cls(
+            dte_min=TENOR_FLOOR_DTE,
+            dte_max=int(cfg.get("max_dte", DEFAULTS["max_dte"])),
+            abs_delta_min=float(cfg.get("single_leg_delta_min",
+                                        DEFAULTS["single_leg_delta_min"])),
+            abs_delta_max=float(cfg.get("single_leg_delta_max",
+                                        DEFAULTS["single_leg_delta_max"])),
+        )
+
+    def holds(self, q: OptionQuote, asof: dt.date) -> bool:
+        """Whether one contract is inside the band on ``asof``.
+
+        The market's date, Eastern, supplied by the caller -- never
+        ``date.today()``. At 21:34 Eastern the UTC date is already tomorrow and
+        every tenor here would be a day short.
+        """
+        dte = (q.expiry - asof).days
+        if not (self.dte_min <= dte <= self.dte_max):
+            return False
+        d = abs(q.delta)
+        return self.abs_delta_min <= d <= self.abs_delta_max
+
+    def select(self, quotes: list[OptionQuote], asof: dt.date) -> list[OptionQuote]:
+        return [q for q in quotes if self.holds(q, asof)]
+
+    def describe(self) -> str:
+        return (f"{self.dte_min}-{self.dte_max} days, "
+                f"|delta| {self.abs_delta_min:.2f}-{self.abs_delta_max:.2f}")
+
+
+DEFAULT_BAND = TradeableBand.from_config()
+"""The band the shipped configuration trades, so every caller scores one book.
+
+``assess_data`` has five call sites, four of them in the dashboard, and they do
+not all hold the live config. A default read from ``config.DEFAULTS`` means the
+panel and the engine agree unless the operator has tuned a key -- and the one
+caller that *does* hold the tuned config (``app.publish_view``) passes it, so
+they agree then too.
+"""
+
+
 @dataclass(frozen=True, slots=True)
 class DataAccuracy:
     """How much the numbers behind a decision can be trusted."""
 
     score: float                     # 0 to 1
     staleness_s: float
-    greek_coverage: float            # share of the book with usable greeks
+    greek_coverage: float
+    """Share of the TRADEABLE BAND carrying a gamma somebody computed.
+
+    Two changes from what this field used to hold, both PRD T6, and the
+    docstring is here because the name did not change and the meaning did.
+
+    **It is scored over the band, not the whole chain.** MEASURED on the live
+    2,293-contract book of 2026-09-19: whole-book gamma coverage 82.60%, but
+    inside the band the engine may actually buy it was 533 of 533, 100.00%.
+    Scoring the rows the risk engine forbids buying charged the data score for
+    gaps that could never reach a decision. The whole-book figure is still
+    reported, in :attr:`greek_coverage_book`, so nothing that wants the old
+    question has to recompute it.
+
+    **It is gamma alone.** It used to be ``usable_for_gex()``, which is
+    ``gamma > 0 AND open_interest > 0`` -- so roughly a third of what was
+    reported as a missing *greek* was a missing *open interest* wearing a
+    greek's name, and the dashboard blamed the wrong input. Open interest is
+    reported separately, in :attr:`positionable_share`. ``usable_for_gex`` is
+    unchanged and still requires both: GEX legitimately needs them.
+
+    **The honest caveat, because 0.25 of the score rests on it.** On a book
+    this repository solves itself, delta and gamma come from the *same*
+    implied-volatility solve: a row whose solve failed carries ``delta = 0.0``
+    and is therefore already outside the band's delta floor. So on the Nasdaq
+    feed this term is close to tautological and will read ~1.00 almost always.
+    It still discriminates where it can actually differ -- a vendor book like
+    Cboe publishes delta and gamma as independent columns, and a feed that
+    ships partial greeks, an empty band or a book of wings will move it.
+    A term that reads 1.00 because everything buyable is covered is the true
+    answer to the question asked; it is not evidence that the feed is good.
+    """
     quotable_share: float            # share with a two-sided market
     sources_agreeing: int = 1
     cross_source_error: float | None = None    # relative disagreement, if measured
@@ -173,6 +295,43 @@ class DataAccuracy:
     ``"solved"`` for the whole Nasdaq book; this says how many of those rows
     are not."""
 
+    greek_coverage_book: float = 0.0
+    """The same gamma question asked of the WHOLE chain, reported not scored.
+
+    Kept because a reader of the old field was asking "how complete is this
+    book", and that question still has an answer: it is just not the question
+    the trade score should be charged for. Rendered into
+    :attr:`notes` beside the band figure, so the two are never seen apart."""
+
+    positionable_share: float | None = None
+    """Share of the band whose open interest was PUBLISHED and positive.
+
+    ``None``, not ``0.0``, when no band was scored -- the share of nothing is
+    not zero. Split out of the greek term so the dashboard stops reporting an
+    absent open interest as an absent greek. Deliberately **not** in the score:
+    open interest is T-1 by OPRA's design and no feed can fix it, so charging
+    the data score for it would charge it for the weather.
+
+    "Published and positive" is two conditions and they are different: Nasdaq
+    ships ``--`` on 28.9% of quoted rows (measured 2026-09-09), which
+    ``open_interest_known`` records as a substitution, while a published zero
+    is a measurement of a contract nobody holds."""
+
+    band_contracts: int = 0
+    """How many contracts the band selected. Context, and the fallback flag.
+
+    A coverage of 100% over four rows and over 533 are not the same evidence.
+    Zero means the band selected nothing and the score fell back to the
+    whole-book metric, which is stated in :attr:`notes` rather than left to be
+    inferred from a field nobody reads."""
+
+    band: str = ""
+    """The band those figures were measured over, in words. Empty when none was.
+
+    Provenance travels with the result: "100% covered" means nothing without
+    "of what", and the band is an operator-tunable config row rather than a
+    constant."""
+
     @property
     def is_tradeable(self) -> bool:
         return self.score >= 0.60
@@ -186,14 +345,45 @@ class DataAccuracy:
         return "poor"
 
 
+def _band_coverage(snap: ChainSnapshot, band: TradeableBand
+                   ) -> tuple[list[OptionQuote], str]:
+    """The band's rows, and why there are none when there are none.
+
+    Separated and guarded because this is the one part of the score that needs
+    a calendar and a per-contract tenor. ``assess_data`` is handed stand-in
+    snapshots by several tests and by the dashboard's degraded paths, and a
+    quality score that raises would take the cycle with it -- a cycle never
+    raises. The failure answer is the empty band, which falls back to the
+    whole-book metric this function replaced: the conservative direction,
+    because the whole book always scores lower.
+    """
+    try:
+        asof = market_date(snap.snapshot_ts)
+        return band.select(snap.quotes, asof), ""
+    except Exception as exc:                     # a calendar failure is not a band
+        log.warning("the tradeable band could not be read off this snapshot: "
+                    "%s: %s", type(exc).__name__, exc)
+        return [], f"{type(exc).__name__}"
+
+
 def assess_data(snap: ChainSnapshot, *, max_staleness_s: float = 1200.0,
                 cross_source_error: float | None = None,
-                sources_agreeing: int = 1) -> DataAccuracy:
+                sources_agreeing: int = 1,
+                band: TradeableBand | None = None) -> DataAccuracy:
     """Score the quality of one chain snapshot.
 
     Four things degrade it, each measured rather than assumed: age, how much of
     the book has usable greeks, how much has a two-sided market, and whether an
     independent source agrees.
+
+    **The greek term is scored over the band the engine may buy** (PRD T6), not
+    over the whole chain. ``band`` of ``None`` means :data:`DEFAULT_BAND`, the
+    shipped configuration; ``app.publish_view`` passes the live one so a tuned
+    delta floor moves the score with it. When the band selects nothing -- a
+    stand-in snapshot in a test, a book of wings, a calendar that cannot answer
+    -- this falls back to the old whole-book ``usable_for_gex`` metric and says
+    so in ``notes``. That direction is deliberate: the whole book always scores
+    at or below the band, so the fallback can never flatter a snapshot.
 
     **"Measured rather than assumed" was not true of the first of the four**,
     and had never been true. ``data_age_s`` is the source's declared delay --
@@ -230,7 +420,36 @@ def assess_data(snap: ChainSnapshot, *, max_staleness_s: float = 1200.0,
     notes: list[str] = []
     total = max(len(snap.quotes), 1)
     quotable = len(snap.quotable()) / total
-    greeks = len(snap.usable_for_gex()) / total
+
+    band = DEFAULT_BAND if band is None else band
+    in_band, band_error = _band_coverage(snap, band)
+    # The whole-book answer to the same question, reported rather than scored.
+    # Gamma alone: `usable_for_gex` is gamma AND open interest, and blending
+    # the two is what made the dashboard report a missing open interest as a
+    # missing greek.
+    greeks_book = sum(1 for q in snap.quotes if q.gamma > 0) / total
+    positionable: float | None = None
+    if in_band:
+        greeks = sum(1 for q in in_band if q.gamma > 0) / len(in_band)
+        positionable = sum(1 for q in in_band
+                           if q.open_interest_known and q.open_interest > 0
+                           ) / len(in_band)
+        notes.append(
+            f"greek coverage {greeks:.0%} over the {len(in_band)} contract(s) "
+            f"inside the tradeable band ({band.describe()}); the whole "
+            f"{len(snap.quotes)}-row book is {greeks_book:.0%}, and open "
+            f"interest is published and positive on {positionable:.0%} of the "
+            f"band")
+    else:
+        # Unknown is not zero, and an empty band is not a covered one: the old
+        # whole-book metric is kept verbatim so the fallback is the behaviour
+        # that existed before the band did, rather than a new number.
+        greeks = len(snap.usable_for_gex()) / total
+        notes.append(
+            f"no contract is inside the tradeable band ({band.describe()}), so "
+            f"greek coverage is scored over the whole {len(snap.quotes)}-row "
+            f"book on gamma and open interest together"
+            + (f" (the band could not be read: {band_error})" if band_error else ""))
 
     assumed_age = snap.data_age_s
     measured_age = getattr(snap, "measured_age_s", None)
@@ -258,7 +477,7 @@ def assess_data(snap: ChainSnapshot, *, max_staleness_s: float = 1200.0,
     if age > max_staleness_s:
         notes.append(f"snapshot is {age / 60:.0f} minutes old")
     if greeks < 0.5:
-        notes.append(f"only {greeks:.0%} of the book has usable greeks")
+        notes.append(f"only {greeks:.0%} of the scored contracts carry a gamma")
     if quotable < 0.7:
         notes.append(f"only {quotable:.0%} has a two-sided quote")
 
@@ -299,6 +518,10 @@ def assess_data(snap: ChainSnapshot, *, max_staleness_s: float = 1200.0,
         measured_age_s=measured_age,
         measured_age_contracts=stamped,
         greeks_from_overlay=overlaid_greeks,
+        greek_coverage_book=round(greeks_book, 3),
+        positionable_share=None if positionable is None else round(positionable, 3),
+        band_contracts=len(in_band),
+        band=band.describe() if in_band else "",
     )
 
 

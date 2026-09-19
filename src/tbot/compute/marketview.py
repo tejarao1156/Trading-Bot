@@ -90,7 +90,13 @@ import math
 import statistics as st
 from dataclasses import dataclass, field
 
-from tbot.compute.confidence import ConfidenceReading, DataAccuracy, assess_data, explain
+from tbot.compute.confidence import (
+    ConfidenceReading,
+    DataAccuracy,
+    TradeableBand,
+    assess_data,
+    explain,
+)
 from tbot.compute.contracts import ContractRow, week_table
 from tbot.compute.flow import is_unusual
 from tbot.compute.freshmark import Mark, refusal_reason, shift_marks
@@ -760,6 +766,7 @@ def build_view(
     sources_agreeing: int = 1,
     spot_disagreement: float | None = None,
     correction_now: dt.datetime | None = None,
+    band: TradeableBand | None = None,
 ) -> MarketView:
     """Read one snapshot completely, once.
 
@@ -796,8 +803,14 @@ def build_view(
     asof = market_date(snapshot.snapshot_ts)
     notes: list[str] = []
 
+    # `band` is the contracts the risk engine may actually buy, and the greek
+    # term of the data score is measured over them rather than over the whole
+    # chain (PRD T6). `None` falls back to `DEFAULT_BAND`, the shipped config;
+    # the live caller passes the tuned one, so an operator who narrows
+    # `single_leg_delta_min` does not leave the score measuring a band the
+    # engine stopped trading.
     accuracy = assess_data(snapshot, cross_source_error=cross_source_error,
-                           sources_agreeing=sources_agreeing)
+                           sources_agreeing=sources_agreeing, band=band)
 
     # Read here rather than beside the mark correction below, because the gamma
     # map now needs them too. They describe one thing -- whether there is a live
