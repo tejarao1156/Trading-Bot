@@ -297,11 +297,25 @@ third: the measured median gap on the quote clock is 60.1 s and the p90 is
 103-112 s, so a window this flags is silent well past anything normal cadence
 produces.
 
-Periods when the system was degraded are excluded from a *learning* statistic.
-Nothing is excluded here, because excluding one window of eleven leaves ten and
-this study refuses to conclude at either count. The flag is reported per trip
-and counted in the header instead, which is the honest form of the same rule at
-this sample size.
+Periods when the system was degraded are excluded from a *learning* statistic,
+and this study publishes that exclusion rather than arguing it away.
+
+**The sentence that used to be here was wrong, and flatteringly so.** It said
+"excluding one window of eleven leaves ten and this study refuses to conclude at
+either count", so a reader was told the rule changed one observation. The code's
+own run against this disk flags **two** windows, not one -- and both of them
+favour the ladder. Measured 2026-09-19 on the 11 covered trips: max gaps 191 s
+and 184 s against this 180 s threshold, carrying -$4.00 and +$46.00, so +$42.00
+of a +$51.00 headline sits inside the windows the rule says to drop. Excluding
+them takes the paired total to +$9.00, the mean to +$1.00 a trip and t from
+0.45 SE to 0.09 SE.
+
+So no count is written here any more and none is argued from. Every run
+computes the flagged set, prints the paired difference **both** ways -- full and
+degraded-excluded -- and prints what share of the total the flagged windows
+carry. See :meth:`RecordedExitStudy.degradation`. The verdict is unchanged at
+either count, and it is *stronger* at the excluded one; that is exactly why the
+excluded one has to be on the page.
 """
 
 
@@ -1066,9 +1080,17 @@ DIVERGENCES: tuple[str, ...] = (
     "is ALSO reported re-charged at the measured schedule -- otherwise part of "
     "the difference between the two arms would be a difference of fee schedules "
     "rather than of exits.",
-    "Nothing is excluded for degradation. Gaps in the recording are measured "
-    "and flagged per trip instead: excluding one window of eleven leaves ten, "
-    "and this study refuses to conclude at either count.",
+    "Recording gaps are measured per window against 3x the configured cycle, "
+    "flagged per trip, counted in the header, and the paired difference is "
+    "published BOTH ways -- the full sample and the degraded-excluded one, "
+    "which is what CLAUDE.md's rule 5 asks for. Neither is hidden behind the "
+    "other and the run prints what share of the total the flagged windows "
+    "carry. An earlier version of this note said \"excluding one window "
+    "of eleven leaves ten\"; the code flagged two, both favouring the "
+    "ladder, so the count is now computed on every run and never written "
+    "here. Measured "
+    "2026-09-19: 2 of 11, carrying +$42.00 of the +$51.00 total, and excluding "
+    "them gives +$9.00 at 0.09 SE from zero instead of +$51.00 at 0.45 SE.",
     "No lesson, reflection or calibration store is read at any point, so there "
     "is no point-in-time gate to get wrong here. The only inputs are the "
     "ledger's fills and the recorded book.",
@@ -1120,9 +1142,15 @@ class PairedDifference:
 
     :attr:`leave_one_out_low` and :attr:`leave_one_out_high` are the whole total
     recomputed with each single trip removed in turn. At this sample size that
-    is not a refinement, it is the headline: a total whose sign flips when one
-    of eleven observations is dropped has not measured anything, and the number
-    of trips it takes to flip it is the most honest summary available.
+    is not a refinement, it is the headline: a total whose sign flips when a
+    single one of :attr:`n` observations is dropped has not measured anything,
+    and the number of trips it takes to flip it is the most honest summary
+    available.
+
+    **No count is ever written into this class as a word.** ``n`` is a fact
+    about one afternoon's recording -- it was 11, it is 9 once the DEGRADED
+    windows come out, and the recorder is still running -- so every count in
+    :meth:`describe` is read off the object.
     """
 
     n: int
@@ -1149,14 +1177,25 @@ class PairedDifference:
             return False
         return (self.leave_one_out_low > 0) == (self.leave_one_out_high > 0)
 
-    def describe(self, *, min_sample: int = MIN_SAMPLE) -> str:
+    def describe(self, *, min_sample: int = MIN_SAMPLE,
+                 title: str = "PAIRED DIFFERENCE, ladder minus bot") -> str:
+        """The statistic, with every count read from this object.
+
+        **No sample size is ever written into this string as a word.** The
+        first version interpolated ``self.n`` in the header and then finished
+        with "a description of eleven paired outcomes", so at n=9 it published
+        "9 observations ... a description of eleven paired outcomes" -- a
+        statistic string stating a sample size it was not computed on. The
+        recorder is still running, so n=11 is a fact about one afternoon and
+        not about this class.
+        """
         t_text = ("undefined" if self.t is None
                   else f"{self.t:.2f} SE from zero")
         survives = ("the sign SURVIVES dropping any single trip"
                     if self.sign_survives_one_trip
                     else "the sign DOES NOT survive dropping a single trip")
         lines = [
-            f"PAIRED DIFFERENCE, ladder minus bot, on the same {self.n} entries",
+            f"{title}, on the same {self.n} entries",
             f"  total ${self.total:+,.2f}, mean ${self.mean:+,.2f} a trip, "
             f"sd ${self.sd:,.2f}, standard error ${self.standard_error:,.2f} "
             f"({t_text})",
@@ -1170,7 +1209,8 @@ class PairedDifference:
         if self.n < min_sample:
             lines.append(f"  INSUFFICIENT: {self.n} observations against a "
                          f"floor of {min_sample}. This is a description of "
-                         f"eleven paired outcomes, not an estimate of an edge.")
+                         f"{self.n} paired outcomes, not an estimate of an "
+                         f"edge.")
         return "\n".join(lines)
 
 
@@ -1226,6 +1266,13 @@ class RecordedExitStudy:
     orphan_fills: int = 0
     min_sample: int = MIN_SAMPLE
     divergences: tuple[str, ...] = DIVERGENCES
+    degraded_gap_s: float = 180.0
+    """The silence that makes a window DEGRADED, in seconds.
+
+    Carried onto the result rather than left in :func:`build_study`, so the
+    report can print the threshold beside the gaps it judged. It is
+    ``cycle_seconds * _DEGRADED_CYCLE_MULTIPLE``, read from live config.
+    """
 
     @property
     def covered(self) -> tuple[TripReplay, ...]:
@@ -1240,9 +1287,70 @@ class RecordedExitStudy:
         return tuple(t for t in self.covered if t.ladder_closed)
 
     @property
+    def degraded_closed(self) -> tuple[TripReplay, ...]:
+        """The closed windows a recording gap flagged. Never a hardcoded count."""
+        return tuple(t for t in self.ladder_closed if t.degraded)
+
+    @property
+    def paired_excluding_degraded(self) -> PairedDifference | None:
+        """The paired difference with every DEGRADED window dropped.
+
+        CLAUDE.md rule 5 -- "periods when the system was degraded are excluded"
+        -- applied rather than argued about. This is published beside
+        :attr:`paired` on every run, because the note that used to stand here
+        asserted the exclusion cost one window of eleven when the code flagged
+        two, and both of the two favoured the ladder.
+        """
+        return paired_difference(
+            [t for t in self.ladder_closed if not t.degraded])
+
+    @property
     def insufficient(self) -> bool:
         """True whenever the closed sample is below the floor. It always is."""
         return len(self.ladder_closed) < self.min_sample
+
+    def degradation(self) -> str:
+        """What the recording gaps are worth, and the total without them.
+
+        Every number here is computed from the run. The share in particular:
+        an earlier draft of this module put a count in prose, the count was
+        wrong, and it was wrong in the direction that kept the flattering
+        total on the page.
+        """
+        flagged = self.degraded_closed
+        full = self.paired
+        kept = self.paired_excluding_degraded
+        head = (f"DEGRADED WINDOWS (recording gap over "
+                f"{self.degraded_gap_s:.0f}s = "
+                f"{_DEGRADED_CYCLE_MULTIPLE:.0f} cycles)")
+        if not flagged:
+            return (f"{head}\n  none of the {len(self.ladder_closed)} closed "
+                    f"window(s) is flagged, so excluding the degraded ones "
+                    f"changes nothing")
+        lines = [head]
+        carried = 0.0
+        for t in flagged:
+            delta = t.delta_vs_actual
+            carried += delta or 0.0
+            lines.append(f"  {t.occ_symbol} max gap {_secs(t.max_gap_s)}, "
+                         f"ladder minus bot {_money(delta)}")
+        lines.append(
+            f"  {len(flagged)} of {len(self.ladder_closed)} closed window(s) "
+            f"flagged, carrying ${carried:+,.2f}"
+            + ("" if full is None else
+               f" of the ${full.total:+,.2f} full paired total"
+               + ("" if full.total == 0 else
+                  f", {carried / full.total:.0%} of it")))
+        if kept is None:
+            lines.append("  EXCLUDING them leaves fewer than two paired trips, "
+                         "so there is no arithmetic to publish without them")
+            return "\n".join(lines)
+        lines.append("")
+        lines.append(kept.describe(
+            min_sample=self.min_sample,
+            title="PAIRED DIFFERENCE excluding DEGRADED windows "
+                  "(CLAUDE.md rule 5)").replace("\n", "\n"))
+        return "\n".join(lines)
 
     def header(self) -> str:
         cov, unc = self.covered, self.uncovered
@@ -1301,14 +1409,25 @@ class RecordedExitStudy:
         neutral = sum(t.actual_net_at_measured_fees or 0.0 for t in closed)
         ladder = sum(t.ladder_net or 0.0 for t in closed)
         uncovered_bot = sum(t.actual_net for t in self.uncovered)
+        kept = [t for t in closed if not t.degraded]
+        kept_bot = sum(t.actual_net_at_measured_fees or 0.0 for t in kept)
+        kept_ladder = sum(t.ladder_net or 0.0 for t in kept)
+        difference = ladder - neutral
+        scale = ("" if difference == 0 else
+                 f", {abs(uncovered_bot) / abs(difference):.1f}x the "
+                 f"difference this study measures")
         return (
             f"over the {len(closed)} trips both arms could price:\n"
             f"  bot, as the ledger booked it     ${bot:+,.2f}\n"
             f"  bot, at the measured fee rate    ${neutral:+,.2f}\n"
             f"  exit ladder, selling at the bid  ${ladder:+,.2f}\n"
-            f"  difference (ladder - bot)        ${ladder - neutral:+,.2f}\n"
+            f"  difference (ladder - bot)        ${difference:+,.2f}\n"
+            f"  the same difference over the {len(kept)} window(s) left after "
+            f"DEGRADED ones are excluded (CLAUDE.md rule 5): "
+            f"${kept_ladder - kept_bot:+,.2f}\n"
             f"  the {len(self.uncovered)} uncovered trip(s) the bot booked at "
-            f"${uncovered_bot:+,.2f}, which neither arm above includes")
+            f"${uncovered_bot:+,.2f}{scale}, and no statistic anywhere in this "
+            f"study includes them")
 
     @property
     def ladder_venues(self) -> tuple[str, ...]:
@@ -1364,6 +1483,8 @@ class RecordedExitStudy:
                      f"{', '.join(venues)})")
         return "\n\n".join([
             paired,
+            self.degradation(),
+            _UNPAIRED_WARNING,
             _stats_block(f"EXIT LADDER over the recorded book{tier}",
                          self.ladder_stats, self.ladder_stats_reason,
                          self.min_sample),
@@ -1378,6 +1499,25 @@ class RecordedExitStudy:
         blocks.extend(["", "DIVERGENCES FROM THE LIVE PATH"])
         blocks.extend(f"* {d}" for d in self.divergences)
         return "\n".join(blocks)
+
+
+_UNPAIRED_WARNING = (
+    "THE TWO WIN RATES BELOW ARE NOT THE COMPARISON. The blocks that follow "
+    "are two UNPAIRED win rates over the same entries -- the exit ladder's and "
+    "the account's -- and subtracting one margin from the other throws away "
+    "the pairing and buys an error bar several times wider than the design "
+    "supports. Each is a description of one arm on its own. The paired "
+    "difference above is the statistic this study is shaped for, and it is the "
+    "only one of the three that answers 'did the ladder do better on the same "
+    "trades'."
+)
+"""Printed between the paired block and the per-arm blocks, every run.
+
+Both arms' blocks are already stamped INSUFFICIENT, but "+25.0 points +/-15.0
+against +17.6 +/-14.5" reads far more decisively than "+$51.00, 0.45 SE from
+zero" and a reader who takes the difference of two margins has done the
+comparison :class:`PairedDifference`'s own docstring calls the wrong one.
+"""
 
 
 def _stats_block(label: str, stats: MarginArithmetic | None, why: str,
@@ -1499,4 +1639,5 @@ def build_study(trips: Sequence[RoundTrip], *,
         ladder_stats=ladder_stats, ladder_stats_reason=ladder_why,
         actual_by_venue=tuple(arms),
         paired=paired_difference(closed),
-        orphan_fills=orphan_fills, min_sample=min_sample)
+        orphan_fills=orphan_fills, min_sample=min_sample,
+        degraded_gap_s=degraded_gap_s)

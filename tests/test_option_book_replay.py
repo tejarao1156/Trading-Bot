@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import datetime as dt
+import re
 import sqlite3
 from pathlib import Path
 
@@ -39,6 +40,15 @@ from tbot.storage.roundtrips import RoundTrip
 SESSION = dt.date(2026, 9, 18)
 OPEN = dt.datetime(2026, 9, 18, 13, 30, tzinfo=dt.UTC)
 OCC = "TSLA260921C00375000"
+OCC_B = "TSLA260921P00355000"
+OCC_C = "TSLA260921C00382500"
+OCC_D = "TSLA260921P00352500"
+"""Four of the contracts the account really traded on 2026-09-17/18.
+
+Real OCC symbols rather than invented ones: ``_row`` reads the strike and the
+right straight out of the symbol, so a made-up one would be a made-up contract.
+"""
+
 EXPIRY = dt.date(2026, 9, 21)
 DELAY = 900.0
 """The delay the recorded rows declare. Fixtures stamp `snapshot_ts` at
@@ -502,6 +512,40 @@ def _with_delta(trip: RoundTrip, delta: float) -> obr.TripReplay:
         observations_read=5)
 
 
+def test_a_paired_description_never_states_a_sample_size_it_was_not_computed_on():
+    """The INSUFFICIENT line hardcoded the word "eleven" inside a statistic.
+
+    ``describe`` interpolated ``self.n`` in its header and then finished with
+    "This is a description of eleven paired outcomes", so every run that was
+    not n=11 published a statistic string stating a sample size it had not been
+    computed on. Verbatim at n=9: "INSUFFICIENT: 9 observations against a floor
+    of 30. This is a description of eleven paired outcomes."
+
+    n=11 was a fact about one afternoon. The recorder is still running, so it
+    is already not the count, and dropping the two DEGRADED windows makes it
+    nine on the very same disk.
+    """
+    spelled = ("one", "two", "three", "four", "five", "six", "seven", "eight",
+               "nine", "ten", "eleven", "twelve", "thirteen", "twenty",
+               "thirty")
+    for n in (2, 9, 11, 13, 40):
+        deltas = [float(i) - n / 2.0 for i in range(n)]
+        paired = paired_difference([
+            _with_delta(_trip(), d) for d in deltas])
+        assert paired is not None and paired.n == n
+        text = paired.describe()
+        assert f"on the same {n} entries" in text
+        # No count is ever spelled as a word: a word cannot be recomputed.
+        words = set(text.lower().replace(",", " ").replace(".", " ").split())
+        assert not (words & set(spelled)), (
+            f"describe() at n={n} spells a count as a word: "
+            f"{sorted(words & set(spelled))} in {text!r}")
+        if n < MIN_SAMPLE:
+            assert f"description of {n} paired outcomes" in text
+        else:
+            assert "INSUFFICIENT" not in text
+
+
 def test_a_paired_difference_of_one_trip_has_no_error_bar_and_refuses():
     """One observation has a mean and no spread. Reporting it with an error bar
     of nothing is the shape of claim this repository has a rule against."""
@@ -695,6 +739,108 @@ def test_a_gap_longer_than_three_cycles_is_flagged_degraded(tmp_path):
     calm = replay_round_trip(_trip(entry=1.00, opened_min=0, closed_min=5),
                              _snapshots(tmp_path, tight), degraded_gap_s=180.0)
     assert calm.degraded is False
+
+
+def test_a_degraded_window_is_never_argued_away_with_a_count_nobody_computed(
+        tmp_path):
+    """The note said exclusion costs "one window of eleven". The code flagged two.
+
+    Both flagged windows favoured the ladder, carrying +$42.00 of the +$51.00
+    headline, so applying CLAUDE.md rule 5 took the paired total to +$9.00 and
+    t from 0.45 SE to 0.09 SE -- and the reader was shown the flattering total,
+    told the alternative dropped one trip when it dropped two, and never shown
+    the alternative at all.
+
+    Two halves, both guarded here: no prose may assert a degraded count (the
+    run computes it), and every run must publish the degraded-excluded paired
+    total beside the full one.
+    """
+    # The real disk's shape in miniature: two windows with a recording gap past
+    # three cycles carrying +$46.00 and -$4.00, and two clean ones carrying
+    # +$14.00 and -$5.00. Flagged total +$42.00 of a +$51.00 headline; excluded,
+    # +$9.00. Those are the measured figures from 2026-09-19, to the cent.
+    gappy_win = [(0, 0.98, 1.00), (1, 0.99, 1.01), (9, 1.60, 1.64),
+                 (10, 1.45, 1.49)]                      # 8-minute gap, target
+    gappy_loss = [(0, 0.98, 1.00), (1, 0.99, 1.01), (9, 0.45, 0.49),
+                  (10, 0.50, 0.54)]                     # 8-minute gap, stop
+    clean = [(0, 0.98, 1.00), (1, 0.99, 1.01), (2, 0.45, 0.49),
+             (3, 0.50, 0.54)]                           # 60s cadence, stop
+    rows: list[dict] = []
+    trips: list[RoundTrip] = []
+    for occ, walk, bot_exit in ((OCC, gappy_win, 0.99),
+                                (OCC_B, gappy_loss, 0.54),
+                                (OCC_C, clean, 0.36),
+                                (OCC_D, clean, 0.55)):
+        rows += _walk(walk, occ=occ)
+        trips.append(_trip(entry=1.00, exit_price=bot_exit, occ=occ,
+                           opened_min=0, closed_min=1))
+    _write(tmp_path, rows)
+    study = build_study(trips, parquet_dir=tmp_path, config=CFG)
+
+    assert len(study.ladder_closed) == 4
+    flagged = study.degraded_closed
+    assert {t.occ_symbol for t in flagged} == {OCC, OCC_B}, (
+        "the two gapped windows are the flagged ones")
+    assert study.paired is not None
+    assert study.paired.total == pytest.approx(51.0, abs=0.05)
+
+    full, kept = study.paired, study.paired_excluding_degraded
+    assert full is not None and kept is not None
+    assert full.n == 4 and kept.n == 2, (
+        "excluding the degraded windows drops exactly the flagged count, "
+        "whatever that count turns out to be")
+    carried = sum(t.delta_vs_actual or 0.0 for t in flagged)
+    assert kept.total == pytest.approx(full.total - carried)
+    assert kept.total == pytest.approx(9.0, abs=0.05)
+    # The flagged windows are the flattering ones here, as on the real disk:
+    # they carry 82% of the headline and dropping them all but erases it.
+    assert carried == pytest.approx(42.0, abs=0.05)
+    assert carried > 0 and kept.total < full.total
+
+    # ...and both totals reach the reader, with the share the flagged windows
+    # carry computed rather than written down.
+    text = study.describe()
+    assert "DEGRADED WINDOWS" in text
+    assert "excluding DEGRADED windows (CLAUDE.md rule 5)" in text
+    assert f"{full.total:+,.2f}" in text and f"{kept.total:+,.2f}" in text
+    assert "2 of 4 closed window(s) flagged" in text
+    assert f"{carried / full.total:.0%} of it" in text     # "82% of it"
+    assert "82% of it" in study.degradation()
+
+    # And no prose anywhere ASSERTS how many windows exclusion costs. That
+    # sentence is what was wrong, in both the module docstring and DIVERGENCES.
+    # Double-quoted spans are exempt: both places now quote the wrong sentence
+    # back, which is evidence of the mistake rather than a repeat of it.
+    counted = re.compile(
+        r"exclud\w*[^.]{0,40}?\b(one|two|three|four|five|six|seven|eight|nine|"
+        r"ten|eleven|twelve)\b[^.]{0,20}?window", re.IGNORECASE)
+    prose = "\n".join([obr.__doc__ or "", *obr.DIVERGENCES,
+                        obr.RecordedExitStudy.degradation.__doc__ or "",
+                        _module_constant_docstrings()])
+    hit = counted.search(re.sub(r'"[^"]*"', " ", prose))
+    assert hit is None, hit.group(0)     # type: ignore[union-attr]
+    # The guard has teeth only if the pattern really catches the sentence.
+    assert counted.search("excluding one window of eleven leaves ten")
+
+
+def _module_constant_docstrings() -> str:
+    """Every string literal that documents a module-level constant.
+
+    ``_DEGRADED_CYCLE_MULTIPLE``'s docstring is one of the two places the wrong
+    count was written, and a module constant's docstring is not reachable at
+    runtime, so it is read out of the source.
+    """
+    tree = ast.parse(Path(obr.__file__).read_text())
+    out: list[str] = []
+    previous: ast.stmt | None = None
+    for node in tree.body:
+        if (isinstance(node, ast.Expr)
+                and isinstance(node.value, ast.Constant)
+                and isinstance(node.value.value, str)
+                and isinstance(previous, ast.Assign | ast.AnnAssign)):
+            out.append(node.value.value)
+        previous = node
+    return "\n".join(out)
 
 
 def test_the_sample_floor_is_the_repositorys_and_not_a_local_number():
