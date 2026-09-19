@@ -433,6 +433,29 @@ class Engine:
     before. See :meth:`_safe_held_quotes` for why the exit path needs it.
     """
     deadline_s: float = 30.0
+    closed_chain_poll_s: float = 900.0
+    """How often to refetch the option book while the market is SHUT.
+
+    Fifteen minutes, against every 60 seconds today. **Nothing has changed in
+    between, and that is measurable rather than assumed.** On 2026-09-18 after
+    the 16:00 close, eight consecutive snapshots carried the identical
+    underlying -- `spot 364.37` on every one -- because the book is frozen and
+    the open interest behind the gamma figures is T-1 anyway.
+
+    So the loop was spending roughly 88,000 requests across a weekend, over 19
+    hosts, to re-read a file that cannot move, in a repository whose rules
+    already record two robots.txt breaches and a crawl-delay incident.
+
+    The LAST snapshot is reused on a skipped cycle rather than passing `None`
+    downstream, so the dashboard keeps showing the same (correct, frozen) book
+    and no panel goes blank. `0` disables the backoff.
+
+    News is deliberately NOT backed off: stories break overnight and at
+    weekends, and news is the binding factor on every candidate. Backing off
+    the chain gives news the whole ingest budget on a closed day, which is the
+    opposite of the starvation that 666 INGEST_SLOW refusals recorded.
+    """
+
     ingest_deadline_s: float = 15.0
     """How long ingest may have before the rest of it is skipped.
 
@@ -464,6 +487,10 @@ class Engine:
     """
     reconciled: bool = False
     last_snapshot: ChainSnapshot | None = None
+    _last_chain_at: dt.datetime | None = field(default=None, repr=False)
+    """When the book was last actually fetched. Only used by the closed-market
+    backoff; a restart forgets it and refetches once, which is the safe way
+    round."""
     spot_trail: SpotTrail = field(default_factory=SpotTrail)
     """The underlying's recent direction, for the exit's trend test.
 
@@ -709,10 +736,18 @@ class Engine:
         #    the other way round, and with nothing timing either of them a slow
         #    feed could take the whole cadence before a gate had been evaluated.
         snapshot: ChainSnapshot | None = None
-        try:
-            snapshot = self.fetch_chain(now)
-        except Exception as exc:
-            result.errors.append(f"chain: {type(exc).__name__}: {exc}")
+        fetched_chain = False
+        if self._chain_due(now, market_open=market_open):
+            fetched_chain = True
+            try:
+                snapshot = self.fetch_chain(now)
+            except Exception as exc:
+                result.errors.append(f"chain: {type(exc).__name__}: {exc}")
+        else:
+            # The market is shut and the book cannot have moved. Reuse the last
+            # one rather than passing `None` down: a skipped fetch must not
+            # blank the page or make the cycle look like a chain failure.
+            snapshot = self.last_snapshot
 
         news: list[NewsItem] = []
         spent = time.monotonic() - started
@@ -739,9 +774,13 @@ class Engine:
 
         result.news_items = len(news)
         result.chain_contracts = len(snapshot.quotes) if snapshot else 0
-        if snapshot is not None:
+        if snapshot is not None and fetched_chain:
+            # Only on a real fetch. Re-noting a reused snapshot would fill the
+            # spot trail with copies of one price and make a flat weekend look
+            # like a dense, calm market to anything reading the trail.
             self.last_snapshot = snapshot
             self.spot_trail.note(snapshot.spot, now)
+            self._last_chain_at = now
 
         # 2. Capability level, from live health plus what we can price.
         marks = self._safe_marks(result)
@@ -3739,6 +3778,37 @@ class Engine:
             elif market_date(at) == day:
                 out.append(p)
         return out
+
+    def _chain_due(self, now: dt.datetime, *, market_open: bool) -> bool:
+        """Should the option book be refetched this cycle?
+
+        Always, while the market is open -- every price in the system comes from
+        this book and a stale one is the most expensive thing here.
+
+        While it is SHUT, at most every `closed_chain_poll_s`. The book is
+        frozen: measured after the 2026-09-18 close, eight consecutive snapshots
+        carried the identical `spot 364.37`, and the open interest behind the
+        gamma figures is T-1 regardless. Re-reading it every sixty seconds spent
+        ~88,000 requests across a weekend to learn nothing.
+
+        Never raises: a backoff that could fail the cycle would be a new way to
+        stop trading, so anything unexpected answers "yes, fetch".
+        """
+        try:
+            if market_open:
+                return True
+            every = float(self.closed_chain_poll_s or 0.0)
+            if every <= 0:
+                return True
+            last = self._last_chain_at
+            if last is None:
+                # First cycle of this process. Fetch once so the page has a
+                # book and the ladder has something to assess.
+                return True
+            return (now - last).total_seconds() >= every
+        except Exception:
+            log.exception("chain backoff failed; fetching rather than skipping")
+            return True
 
     def _observe_day(self, day: dt.date) -> None:
         """Open the day's spend ledger, or mark the day unmeasurable.
