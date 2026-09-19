@@ -268,6 +268,144 @@ def test_the_volatility_leg_is_unmeasured_when_nobody_computed_vega():
     assert sites == 3, f"expected the three known greeks dicts, found {sites}"
 
 
+def _bare_vega_handoffs(path: pathlib.Path) -> list[tuple[int, str]]:
+    """Every place in one module that passes a quote's ``vega`` on ALONE.
+
+    A "bare handoff" is a `vega` whose value renders as `<something>.vega` --
+    the attribute read straight off an ``OptionQuote`` -- with no
+    ``vega_known`` travelling beside it, either inside the same dict literal
+    or as a keyword of the same call. That pairing is the whole mechanism: the
+    number is meaningless without the flag, and every consumer that has lost
+    the flag has silently turned "nobody computed this" into "measured zero".
+
+    Deliberately NOT keyed on the enclosing function or module. The T7 guard
+    was keyed on two file paths, and the fourth site was in a third file.
+    """
+    tree = ast.parse(path.read_text())
+    out: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Dict):
+            keys = {k.value for k in node.keys
+                    if isinstance(k, ast.Constant) and isinstance(k.value, str)}
+            if "vega" not in keys:
+                continue
+            value = next(v for k, v in zip(node.keys, node.values, strict=True)
+                         if isinstance(k, ast.Constant) and k.value == "vega")
+            companion = "vega_known" in keys
+        elif isinstance(node, ast.Call):
+            kw = {k.arg for k in node.keywords if k.arg}
+            if "vega" not in kw:
+                continue
+            value = next(k.value for k in node.keywords if k.arg == "vega")
+            companion = "vega_known" in kw
+        else:
+            continue
+        rendered = ast.unparse(value)
+        if companion or "vega_known" in rendered:
+            continue
+        if isinstance(value, ast.Attribute) and value.attr == "vega":
+            out.append((getattr(value, "lineno", 0), rendered))
+    return out
+
+
+def test_a_fourth_site_does_not_write_an_unknown_vega_as_a_confident_zero():
+    """`learning/shadow.py:137` wrote `vega=q.vega` into a column with no flag.
+
+    The T7 guard above walks exactly two files -- `app.py` and
+    `compute/signal_desk.py` -- because those are the three sites the PRD
+    named. `record_forward_cycle` is a fourth, it is not a dict literal but a
+    keyword argument, and it writes into `shadow_prediction.vega`: a nullable
+    REAL with NO `vega_known` companion column (`schema.sql`), so the
+    substitution is unrecoverable the moment it is stored.
+
+    T12 made that site strictly WORSE. Before it, `nasdaq_chain` and
+    `yahoo_chain` wrote `vega=0.0` on every row, so the column was uniformly a
+    placeholder and obviously so. After it, the solved rows carry real
+    per-point numbers and the unsolved rows still carried 0.0 -- now
+    indistinguishable from a genuine zero, permanently, in a per-contract
+    record. MEASURED on the live ledger, read-only 2026-09-19: 115
+    `shadow_prediction` rows, 81 with `vega` exactly 0.0, 0 NULL.
+
+    So this guard walks the WHOLE tree rather than a list of files, which is
+    the only version of it that could have caught the fourth site.
+    """
+    root = pathlib.Path(__file__).resolve().parents[1] / "src" / "tbot"
+    offenders = [(path.relative_to(root).as_posix(), lineno, rendered)
+                 for path in sorted(root.rglob("*.py"))
+                 for lineno, rendered in _bare_vega_handoffs(path)]
+    assert offenders == [], (
+        "a vega is handed on without the flag that says whether anybody "
+        "computed it: " + "; ".join(f"{f}:{ln} -> {r}" for f, ln, r in offenders))
+
+
+def test_an_unsolved_shadow_candidate_stores_a_null_vega_not_a_zero():
+    """The behavioural half of the guard above: what actually reaches the row.
+
+    `shadow_prediction.vega` is nullable and has no companion flag, so NULL is
+    the only thing it can say "nobody computed this" with. A solved quote must
+    still deliver its number -- a guard that refuses everything is not honesty,
+    it is a second way to lose the term.
+    """
+    from tbot.learning.shadow import record_forward_cycle
+    from tbot.storage.db import connect, migrate
+
+    conn = connect(":memory:")
+    migrate(conn)
+    try:
+        result = _shadow_cycle(
+            _shadow_quote(vega=0.2251, vega_known=True),
+            _shadow_quote(occ_symbol="TSLA260918C00380000", strike=380.0,
+                          vega=0.0, vega_known=False),
+        )
+        written = record_forward_cycle(
+            conn, result, config={"shadow_loop_top_n": 5},
+            spot=368.0, spot_source="test")
+        assert written == 2
+
+        rows = {r[0]: r[1] for r in
+                conn.execute("SELECT strike, vega FROM shadow_prediction")}
+        assert rows[370.0] == pytest.approx(0.2251)
+        assert rows[380.0] is None, (
+            "an unsolved vega was stored as a number; on disk a year later it "
+            "reads as a contract the market priced at no volatility exposure")
+    finally:
+        conn.close()
+
+
+SHADOW_AT = dt.datetime(2026, 9, 18, 13, 50, tzinfo=dt.UTC)
+
+
+def _shadow_quote(**over) -> OptionQuote:
+    base = dict(
+        occ_symbol="TSLA260918C00370000", root="TSLA",
+        expiry=dt.date(2026, 9, 18), right="C", strike=370.0,
+        bid=1.38, ask=1.42, bid_size=None, ask_size=None, last=1.40,
+        volume=100.0, open_interest=500.0, iv=0.44,
+        delta=0.45, gamma=0.012, theta=-0.05,
+    )
+    base.update(over)
+    return OptionQuote(**base)
+
+
+def _shadow_cycle(*quotes: OptionQuote):
+    """One `CycleResult` carrying a priced candidate per quote."""
+    from tbot.engine import CycleResult
+    from tbot.ops.health import Level
+    from tbot.risk.order import Leg, OrderIntent, Side
+    from tbot.risk.rules import RiskDecision, Verdict
+
+    result = CycleResult(at=SHADOW_AT, level=Level.L4_FULL, market_open=True)
+    result.priced_candidates = [
+        (OrderIntent(legs=[Leg(quote=q, side=Side.BUY)], quantity=1,
+                     limit_price=q.ask, submitted_at=SHADOW_AT,
+                     profit_target=10.0, quote_age_s=5.0, underlying_age_s=5.0,
+                     meta={"strategy": "test", "confidence": 0.55}),
+         RiskDecision(allowed=True, verdicts=[Verdict.ok("R1")]))
+        for q in quotes
+    ]
+    return result
+
+
 def test_a_measured_vega_still_reaches_the_attribution():
     """The fix must not turn every volatility leg into `None`.
 
