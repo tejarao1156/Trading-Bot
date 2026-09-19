@@ -781,10 +781,26 @@ def test_the_account_reading_is_visible_to_an_operator(tmp_path, capsys):
 def test_the_account_curve_orders_its_rows_in_python_not_in_sql(tmp_path):
     """ISO timestamps are never compared as TEXT in SQL here. Three bugs' worth.
 
-    `'T'` is 0x54 and `' '` is 0x20, so a row written with a space separator
-    sorts after every row written with a `T` whatever its date. Every row this
-    writer produces uses one format -- which is exactly the reasoning that was
-    wrong the previous three times -- so the ordering is done on parsed values.
+    `' '` is 0x20 and `'T'` is 0x54, so under TEXT ordering EVERY
+    space-separated row sorts BEFORE every `T`-separated row, whatever its
+    date. Every row this writer produces uses one format -- which is exactly
+    the reasoning that was wrong the previous three times -- so the ordering
+    is done on parsed values.
+
+    **This test was decoration and is named after that, not only after the
+    SQL.** Its first fixture put the space-separated row at 13:00, which is
+    chronologically FIRST, and its docstring asserted that such a row "sorts
+    last" lexically -- the byte comparison backwards. Because 0x20 < 0x54 the
+    row sorted first under BOTH orderings, so `first["equity"] == 1.0` and
+    `last["equity"] == 530.0` were satisfied either way: the Python sort could
+    be deleted and `ORDER BY as_of` substituted and this test still passed.
+    A test that passes both ways is worse than none, because it is also
+    teaching the next reader the comparison backwards.
+
+    The discriminating fixture is the opposite one: a space-separated row that
+    is chronologically LATEST. Lexically it sorts before every `T` row, so SQL
+    ordering reports it as `first` and reports a `T` row as `last` -- both ends
+    wrong, both asserted here.
     """
     from tbot.storage.db import connect, migrate
     from tbot.storage.trades import account_curve, record_account_snapshot
@@ -799,16 +815,29 @@ def test_the_account_curve_orders_its_rows_in_python_not_in_sql(tmp_path):
                 conn, as_of=dt.datetime(2026, 9, 18, 14, minute, tzinfo=dt.UTC),
                 cash=500.0, equity=500.0 + minute, buying_power=500.0,
                 realized_pnl=0.0, unrealized_pnl=0.0)
-        # A row stored with a space separator rather than a `T`: lexically it
-        # sorts last, chronologically it is first.
+        # A row stored with a space separator rather than a `T`, one hour
+        # AFTER the newest `T` row: chronologically last, lexically first.
         conn.execute(
             "INSERT INTO account_snapshot (as_of, cash, equity, buying_power, "
             "realized_pnl, unrealized_pnl, friction_spent_today, recorded_at) "
-            "VALUES ('2026-09-18 13:00:00+00:00', 500.0, 1.0, 500.0, 0, 0, 0, 'x')")
+            "VALUES ('2026-09-18 15:00:00+00:00', 500.0, 999.0, 500.0, 0, 0, 0, 'x')")
+
+        # The premise, asserted rather than asserted-about: TEXT ordering really
+        # does put the space-separated row first, so the two ends below are the
+        # two answers SQL would get wrong.
+        as_text = [r[0] for r in conn.execute(
+            "SELECT as_of FROM account_snapshot ORDER BY as_of")]
+        assert as_text[0] == "2026-09-18 15:00:00+00:00", (
+            "the fixture stopped discriminating: TEXT ordering must sort the "
+            "space-separated row first, or this test passes both ways again")
 
         count, first, last = account_curve(conn)
         assert count == 4
-        assert first["equity"] == 1.0, "the space-separated row sorted as latest"
-        assert last["equity"] == 530.0
+        assert first["equity"] == 500.0, (
+            "the chronologically-latest row sorted as first -- that is the "
+            "TEXT comparison, not a parsed one")
+        assert last["equity"] == 999.0, (
+            "the space-separated row is one hour later than every T row and "
+            "must be the last reading")
     finally:
         conn.close()
