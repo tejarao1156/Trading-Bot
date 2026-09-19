@@ -118,8 +118,16 @@ def test_three_buys_and_three_sells_in_one_session_are_three_round_trips():
     look. ``load_round_trips`` had the right answer the whole time; the mistake
     was writing a second pairing rather than reusing it.
 
-    ``test_two_lots_of_one_contract_are_two_round_trips`` pins the two-lot case
-    and does not reach this one: two fills alternate, three in a row do not.
+    ``test_two_lots_of_one_contract_are_two_round_trips`` is not idle against
+    a run-collapsing pairing -- its two buys are contiguous too, so collapsing
+    them blends $3.00 and $4.00 into a $3.50 entry and it fails. What it does
+    not reach is the arithmetic that made the published figure look right: with
+    two lots the collapsed version returns one trip and one leftover sell, and
+    with three it returns one trip whose profit is the sum of three while the
+    TOTAL over the book stays correct to the cent. That is the shape asserted
+    below -- the count, the unmatched sells, and the fact that no single trip
+    may carry more than half the run's profit -- and none of it is expressible
+    in two lots.
     """
     conn = _db()
     t0 = dt.datetime(2026, 9, 18, 14, 16, tzinfo=dt.UTC)
