@@ -2219,8 +2219,22 @@ async function refresh(){
     }else{
       // No live source answered. Show the chain's price WITH its age rather
       // than passing it off as current.
-      const age=mk.data_age_s==null?"?":Math.round(mk.data_age_s/60)+"m";
-      chip($("c-spot"),"TSLA "+money(mk.spot)+" ("+age+" old)","warn");
+      //
+      // `age_at_least_s`, not `data_age_s`. The latter is an ASSUMED constant
+      // -- 900s on every source here, stamped whether the market is open or
+      // shut. At 22:21 ET this chip read "TSLA $364.37 (15m old)" while that
+      // price had been frozen since the 16:00 close: really 6.4 hours old,
+      // understated 25x, in the one place whose job is "stale data is always
+      // visibly stale". Hours are shown as hours.
+      const secs = mk.age_at_least_s!=null ? mk.age_at_least_s : mk.data_age_s;
+      const age = secs==null ? "?"
+        : secs >= 86400 ? Math.round(secs/86400)+"d"
+        : secs >= 5400  ? (secs/3600).toFixed(1)+"h"
+        : Math.round(secs/60)+"m";
+      // "at least" when the number is a floor rather than a measurement, so the
+      // chip never reads as a precise claim it cannot support.
+      const approx = mk.age_is_measured ? "" : "≥";
+      chip($("c-spot"),"TSLA "+money(mk.spot)+" ("+approx+age+" old)","warn");
       const el=$("c-spot");
       if(el) el.title=mk.realtime_why||"no live quote this cycle";
     }

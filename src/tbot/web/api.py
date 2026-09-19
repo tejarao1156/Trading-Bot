@@ -2603,6 +2603,61 @@ def _realised_by_venue(conn) -> list[dict[str, Any]] | None:
     return out
 
 
+def _age_at_least_s(snap, now: dt.datetime) -> float | None:
+    """A FLOOR on how old this book really is, in seconds.
+
+    `data_age_s` is `ASSUMED_DELAY_S` on every source that publishes no
+    timestamp -- a hardcoded 900.0, stamped unconditionally. Measured on the
+    live store: `age_is_measured` is 0 on all 6,015 chain snapshots this bot has
+    ever taken, and `nasdaq_chain.data_age_s` is the literal constant 900 on all
+    5,275 of its rows.
+
+    Inside the session that assumption is reasonable. Outside it, it is a
+    falsehood in the dangerous direction. At 22:21 ET on 2026-09-18 the header
+    read "TSLA $364.37 (15m old)" while the chain's underlying had been frozen
+    at that exact price since the 16:00 close -- identical on eight consecutive
+    snapshots. The prices were **6.4 hours** old and the page said fifteen
+    minutes: understated by a factor of 25.
+
+    "Stale data is always visibly stale. A dashboard that looks fine while the
+    feed is dead is worse than one that is obviously broken."
+
+    An assumed delay cannot give the true age, but it CANNOT be younger than the
+    last moment the market traded, and that is knowable from the calendar. So
+    this returns the larger of the two: the vendor's claim, and time since the
+    most recent close. `None` when there is nothing to reason about.
+
+    Never raises: a header that cannot render is worse than one reading an
+    assumed age.
+    """
+    if snap is None:
+        return None
+    claimed = getattr(snap, "data_age_s", None)
+    if claimed is None:
+        return None
+    # A measured age is the real thing and needs no floor.
+    if getattr(snap, "age_is_measured", False):
+        return float(claimed)
+    try:
+        today = session_for(now.astimezone(ET).date())
+        if today is not None and today.open <= now.astimezone(ET) <= today.close:
+            # In session: the assumption is the best available answer.
+            return float(claimed)
+        # Otherwise walk back to the most recent close. Ten days covers a long
+        # holiday weekend; beyond that the floor is simply not applied rather
+        # than guessed at.
+        probe = now.astimezone(ET)
+        for _ in range(10):
+            sess = session_for(probe.date())
+            if sess is not None and sess.close <= now.astimezone(ET):
+                return max(float(claimed),
+                           (now.astimezone(ET) - sess.close).total_seconds())
+            probe -= dt.timedelta(days=1)
+    except Exception:
+        log.exception("could not floor the book age; reporting the claim")
+    return float(claimed)
+
+
 def create_app(state: DashboardState) -> FastAPI:
     app = FastAPI(title="Trading-Bot command centre", docs_url="/api/docs")
 
@@ -3471,6 +3526,11 @@ def create_app(state: DashboardState) -> FastAPI:
             }),
             "snapshot_ts": snap.snapshot_ts.isoformat(),
             "data_age_s": snap.data_age_s,
+            # What the page shows. `data_age_s` is an ASSUMED constant on every
+            # source here, so outside the session it understates the truth by
+            # up to 25x. See `_age_at_least_s`.
+            "age_at_least_s": _age_at_least_s(
+                snap, dt.datetime.now(dt.UTC)),
             "age_is_measured": snap.age_is_measured,
             "assumed_delay_s": snap.assumed_delay_s,
             "stale": snap.data_age_s > float(
