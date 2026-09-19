@@ -692,6 +692,13 @@ def fetch_chain(
     publishes no top-level ``timestamp``, so that is a ``KeyError`` raised
     inside a cycle by the very source that exists to stop Cboe being a single
     point of failure.
+
+    Three outcomes, and they are three different facts about the source:
+    a snapshot, ``None`` for "asked and it did not answer usefully", and
+    ``SourceNotDue`` for "not asked at all". A host inside its crawl delay is
+    the third, and it now yields a snapshot re-parsed from the body that host
+    last sent rather than the refusal -- see the comment on that branch for what
+    the missing replay cost.
     """
     now = now or dt.datetime.now(dt.UTC)
     if not spec.enabled:
@@ -715,7 +722,50 @@ def fetch_chain(
         # record it as one: a dead *critical* source pins the capability ladder
         # at L2_DEFENSIVE, which cannot open a position, so mislabelling a skip
         # as a failure stops the bot trading entirely.
-        raise SourceNotDue(spec.name)
+        #
+        # But it is also not "this chain does not exist this cycle", which is
+        # what returning nothing made it mean. The standing rule is to skip the
+        # source and **replay what it last returned**, and the news path has
+        # always done exactly that; the chain path never could, because the body
+        # was dropped at the fetch layer.
+        #
+        # What that cost, measured on the running bot: `cboe_delayed`'s floor is
+        # 60 seconds and the cycle is 60 seconds, so the router's cross-check --
+        # asking a second source purely to answer "does an independent provider
+        # agree" -- was refused by the slot the router's own first request had
+        # claimed moments earlier. Whenever the winner is not the source asked
+        # first, the check cannot happen at all: `nasdaq_chain` won 410 of the
+        # last 410 cycles, `/api/blockers` reported "using nasdaq_chain at 64%
+        # quality" with no agreement clause on every one of them, and both
+        # sources had answered in the same cycle. `assess_data`'s agreement term
+        # therefore sits on its single-source default of 0.85 -- 0.030 off a data
+        # score that multiplies every rating and must clear 0.75 to act.
+        #
+        # Re-parsed at the *current* ingest time rather than replayed as a
+        # finished snapshot, which is what keeps this honest. `snapshot_ts` is
+        # the payload's own stamp, so `data_age_s` grows on every replay and the
+        # staleness gates bind on a replayed book exactly as they bind on a
+        # fetched one -- past `max_chain_staleness_s` it is refused upstream,
+        # which is where that judgement belongs. Measured: re-parsing Cboe's
+        # whole 2.1 MB, 4,720-contract book costs 63 ms, against a 60-second
+        # cycle and the HTTP request it replaces.
+        # Health is deliberately untouched on this path: a skipped host must not
+        # acquire a history, success or failure, for a request nobody sent. This
+        # repository has already paid for the mirror image -- a breaker that was
+        # skipping Cboe still accrued two failures a cycle, and three failures
+        # make a critical source DEAD.
+        if result.body is None:
+            raise SourceNotDue(spec.name)
+        try:
+            return parse(result.body, ingest_ts=now, asof=asof)
+        except Exception:
+            # Nothing was asked, so an unreadable held body is still not a
+            # verdict on the source. Raising here would hand the router an
+            # exception it records as a failure for a request nobody made --
+            # the same mislabel, arriving through a different door.
+            log.warning("chain source %s: the held body could not be replayed",
+                        spec.name)
+            raise SourceNotDue(spec.name) from None
     if not result.ok:
         return None
     snap = parse(result.body, ingest_ts=now, asof=asof)

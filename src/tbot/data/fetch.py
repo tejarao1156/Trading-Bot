@@ -89,6 +89,12 @@ class FetchResult:
 
         Distinct from 304 so health is not misread: nothing was asked, so the
         source has neither answered nor failed.
+
+        ``body`` carries whatever that URL last returned, so a caller can replay
+        it -- the same answer a 304 gets, for the same reason. It is ``None``
+        only when nothing has ever been held. ``ok`` stays False either way,
+        because a body nobody asked for is not an answer; the caller decides
+        whether replaying is right for what it is reading.
         """
         return self.status == _NOT_DUE
 
@@ -207,13 +213,39 @@ class Fetcher:
                     health.record_failure(now, f"circuit open for {host}")
                 return FetchResult(url, 0, None, error=f"circuit open for {host}")
 
-            # A host whose crawl delay has not elapsed is skipped, not waited on.
+            entry = self._cache.get(url)
+
+            # A host whose crawl delay has not elapsed is skipped, not waited on
+            # -- and the body it last returned is handed back with the skip.
+            #
+            # It used to be handed back as ``None``, which made this branch say
+            # "this source does not exist right now" when what it means is
+            # "nothing was asked, so nothing has changed". `_claim_slot` below
+            # already states the contract -- "anything above the threshold is
+            # skipped and the caller replays what that source last returned,
+            # exactly as it already does for a 304" -- and that was true of the
+            # news path, which keeps its parsed items, and false here, because
+            # no caller was given anything to replay.
+            #
+            # Measured cost of the omission: `cboe_delayed` declares a 60-second
+            # floor and the cycle is 60 seconds, so the chain router's
+            # cross-check -- which asks a second source purely to answer "does an
+            # independent provider agree" -- was refused by the slot the router's
+            # own first request had claimed seconds earlier. Measured on the
+            # running bot: 410 of the last 410 cycles carried no agreement at
+            # all, so `assess_data`'s agreement term sat on its single-source
+            # default of 0.85 -- 0.030 off a data score that multiplies every
+            # rating and must clear 0.75 for the bot to act.
+            #
+            # `ok` stays False: a replay is not an answer, and a caller that has
+            # not decided what to do with one must keep treating this as a skip.
             wait = self._claim_slot(host)
             if wait is None:
-                return FetchResult(url, _NOT_DUE, None)
+                replay = entry.body if entry else None
+                return FetchResult(url, _NOT_DUE, replay,
+                                   from_cache=replay is not None)
 
             req_headers = dict(headers or {})
-            entry = self._cache.get(url)
             if conditional and entry:
                 if entry.etag:
                     req_headers["If-None-Match"] = entry.etag
