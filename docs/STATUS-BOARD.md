@@ -3,7 +3,11 @@
 Measured 2026-09-18 against the running system. 🟢 = real-time and healthy ·
 🟡 = works but degraded · 🔴 = not real-time, or broken
 
-**Fix column legend:** 🛠️ I can fix in code · 🔑 needs you · 🚫 cannot be fixed
+**Status:** 🟢 done · 🔵 **approved, implementing now** · 🟡 degraded · 🔴 broken
+**Fix column:** 🛠️ I can fix in code · 🔑 needs you · 🚫 cannot be fixed
+
+> 🔵 **Nothing is blue yet.** A PRD is being validated; once you approve it the
+> items move to 🔵 while I build them, then 🟢 when they are live and verified.
 
 ---
 
@@ -67,10 +71,10 @@ Measured 2026-09-18 against the running system. 🟢 = real-time and healthy ·
 | 🟢 | Exits | +$87 win / −$27 loss | — | — | — |
 | 🟢 | Restart safety | idempotent, verified | — | — | — |
 | 🟡 | Learning | **4 of 30** | **🚫 Only time fixes this.** ~4 independent observations/day → ~10 sessions per signal. Cannot be rushed without inventing evidence | — | weeks |
-| 🔴 | **Ingest budget** | **666 × INGEST_SLOW** | **🛠️ Fixable now, free, high value.** Chain takes 15.4s against a 15s budget, and when it blows, **news is skipped** — starving the factor above. Fetch the chain concurrently, or raise the budget | 🛠️ | ~4 h |
+| 🟢 | **Ingest budget** | **FIXED** `fd23851` | The chain was **unbounded** — median 27.2s, p90 72.6s, **max 139.5s** — because the router tried every source in sequence with no total budget. Now capped at 12s, inside the 15s ingest budget, so news is polled again | ✅ | done |
 | 🔴 | **Fee model** | 33% light | 🛠️ Read the venue's own fee field per fill; fall back to the measured $1.45/24 constant. Closes the last $0.48 between your two screens | 🛠️ | ~3 h |
 | 🔴 | Cancelled orders | **26 unrecorded** | 🛠️ Record every order's terminal state, not just fills. The `order` table already exists. Then measure what repricing costs | 🛠️ | ~4 h |
-| 🔴 | Weekend backoff | ~88,000 requests | 🛠️ Back off the *expensive fetches* when the market is closed, keep the 60s cycle so grading and the heartbeat stay on time | 🛠️ | ~3 h |
+| 🟢 | Weekend backoff | **FIXED** `67b84b2` | The book is frozen when shut — eight consecutive snapshots carried the identical `spot 364.37`. Now refetched every 15 min instead of 60s: **~73,000 → ~4,900** requests a weekend. News deliberately **not** backed off. Verified live: 1 fetch in 3 min | ✅ | done |
 | 🔴 | Empty tables | `source_health`, `market_session` | 🛠️ `market_session` can be filled from the exchange calendar today. `source_health` needs a writer | 🛠️ | ~3 h |
 
 ---
@@ -92,12 +96,12 @@ Measured 2026-09-18 against the running system. 🟢 = real-time and healthy ·
 | # | action | who | effort | why it is here |
 |---|---|---|---|---|
 | **1** | **Add independent news outlets** | 🛠️ | ~2 d | **The only thing that unblocks trading.** Nothing else moves the 40% bar |
-| **2** | **Fix the ingest budget** | 🛠️ | ~4 h | Free, and it is *actively starving* #1 by skipping news |
+| ~~2~~ | ~~Fix the ingest budget~~ | 🟢 | **DONE** | `fd23851` — router was unbounded at 139.5s max |
 | **3** | Ask Webull the two questions | 🔑 | 1 email | Decides whether any more money is worth spending |
 | **4** | Wire Webull `quote_time` + greeks | 🛠️ | ~1 d | Measured age instead of assumed; fills the 31% greek gap |
 | **5** | Fee model | 🛠️ | ~3 h | Closes the last gap between your two screens |
 | **6** | Record cancelled orders | 🛠️ | ~4 h | The repricing cost is currently invisible and may exceed the fee gap |
-| **7** | Weekend backoff | 🛠️ | ~3 h | 88,000 pointless requests; also a robots.txt exposure |
+| ~~7~~ | ~~Weekend backoff~~ | 🟢 | **DONE** | `67b84b2` — verified live, 1 fetch in 3 min |
 | **8** | Production Webull keys | 🔑 | — | Only route to real-time options **and** to MQTT replacing the chain |
 
 ---
