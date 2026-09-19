@@ -135,11 +135,20 @@ def test_a_computed_vega_is_on_the_vendors_per_point_scale():
     that column publishes per point.
 
     MEASURED here rather than recalled, against the captured Cboe book of
-    2026-09-03: every row within 3% of the $372.805 spot carrying a positive
-    vendor vega, 1 to 834 days to expiry. `bs_vega` over the published figure
-    runs ~100x with a median within 1% of it, which is the statement "the
-    vendor publishes per point" in a form that fails the build if either side
-    ever changes convention.
+    2026-09-03: the 188 rows within 3% of the $372.805 spot carrying a
+    positive vendor vega, 1 to 834 days to expiry. `bs_vega` over the
+    published figure runs 97.9x to 100.8x, median 99.9x, which is the
+    statement "the vendor publishes per point" in a form that fails the build
+    if either side ever changes convention.
+
+    **The whole range is pinned, not just the median**, because the median
+    alone was pinned before and the docstring beside it quoted a floor of
+    98.5x that reproduces from no tenor treatment at all. These figures are on
+    `years_to_expiry` -- continuous, to the 16:00 Eastern expiration moment.
+    On WHOLE-DAY tenors the same 188 rows give 82.3x to 100.8x, median 99.4x:
+    same conclusion, four times the low tail, because a 1-DTE row's vega is
+    acutely tenor-sensitive. Both are asserted, so neither number can drift
+    into the other's docstring again.
     """
     payload = json.loads(gzip.decompress(FIXTURE.read_bytes()))
     spot = payload["data"]["current_price"]
@@ -157,16 +166,113 @@ def test_a_computed_vega_is_on_the_vendors_per_point_scale():
         t = years_to_expiry(asof, expiry)
         ratios.append(bs_vega(spot, strike, t, row["iv"]) / row["vega"])
 
-    assert len(ratios) > 100, "the fixture stopped carrying a near-the-money book"
+    assert len(ratios) == 188, (
+        f"the near-the-money population moved: {len(ratios)} rows, not 188; "
+        f"the quoted range is only a measurement of the population it names")
     assert 99.0 <= st.median(ratios) <= 101.0, (
         f"the vendor's vega scale moved: median bs_vega/published = "
         f"{st.median(ratios):.2f}, not ~100")
+    assert (round(min(ratios), 1), round(max(ratios), 1)) == (97.9, 100.8), (
+        f"the range `greeks.bs_vega`'s docstring quotes is "
+        f"{min(ratios):.1f}x-{max(ratios):.1f}x, not 97.9x-100.8x")
+
+    # The same rows on WHOLE-DAY tenors, which is the treatment an independent
+    # reproduction reached for and got a four-times-wider low tail from. Both
+    # numbers are written down so neither can be quoted as the other.
+    whole_day = []
+    for row in payload["data"]["options"]:
+        body = row["option"][-15:]
+        expiry = dt.datetime.strptime(body[:6], "%y%m%d").date()
+        strike = int(body[7:]) / 1000.0
+        if row["iv"] <= 0 or row["vega"] <= 0:
+            continue
+        if abs(strike - spot) / spot > 0.03:
+            continue
+        days = (expiry - asof.date()).days
+        if days <= 0:
+            continue
+        whole_day.append(bs_vega(spot, strike, days / 365.0, row["iv"])
+                         / row["vega"])
+    assert (round(min(whole_day), 1), round(st.median(whole_day), 1),
+            round(max(whole_day), 1)) == (82.3, 99.4, 100.8), (
+        "the whole-day-tenor figures this docstring records have moved")
+    assert min(whole_day) < min(ratios), (
+        "a whole-day tenor overstates a 1-DTE row's remaining life, so its "
+        "low tail must be the wider one; if it is not, `years_to_expiry` has "
+        "stopped measuring to the expiration moment")
     # And the two exported conventions differ by exactly that hundred, so a
     # caller that picks the wrong one is wrong by a factor nothing downstream
     # range-checks rather than by a rounding.
     assert bs_vega(spot, spot, 0.1, 0.45) == pytest.approx(
         bs_vega_per_point(spot, spot, 0.1, 0.45) / VEGA_POINT)
     assert VEGA_POINT == 0.01
+
+
+def test_neither_parser_writes_the_per_1_00_vega_into_the_per_point_column():
+    """A 100x scale error in `yahoo_chain` passed the ENTIRE suite. Reproduced.
+
+    The mistake is a claim, not a line of code. The commit that added
+    `bs_vega`/`bs_vega_per_point` said "Both conventions are exported,
+    separately named, and a test fails the build if either side ever moves."
+    That is true of the two FUNCTIONS and was false of the two CALL SITES.
+
+    REPRODUCED before this test was written: `bs_vega_per_point` was replaced
+    with `bs_vega` in `yahoo_chain.build_quote` alone and the full suite ran
+    to **exit 0 with zero FAILED lines**. The equivalent defect in
+    `nasdaq_chain` IS caught, but only incidentally -- by the magnitude band
+    `0.2 < call.vega < 1.0` in `test_vega_is_computed_not_declared_zero`, which
+    has no counterpart on the Yahoo row two assertions below it.
+    `test_a_computed_vega_is_on_the_vendors_per_point_scale` does not help: it
+    compares `bs_vega` to the vendor and to `bs_vega_per_point` and never to
+    what a parser actually writes, so it passes unchanged with BOTH parsers
+    switched to the per-1.00 convention.
+
+    `yahoo_chain` is a `critical=True` chain source and writes into the same
+    `option_book.vega` column as Cboe's PUBLISHED per-point figure. Two scales
+    in one column is "never mix sources inside one snapshot" with a factor of
+    a hundred attached, and nothing downstream range-checks a vega.
+
+    So this pins the call sites, both of them, against the exported constant
+    rather than against a remembered magnitude.
+    """
+    expiry = dt.date(2026, 10, 16)
+    strike = 370.0
+    iv, r = 0.45, 0.04
+
+    # ---- Yahoo. `build_quote` dates an undated row at 12:00 UTC on `asof`.
+    row = {"contractSymbol": "TSLA261016C00370000", "strike": strike,
+           "expiration": int(dt.datetime(2026, 10, 16, tzinfo=dt.UTC).timestamp()),
+           "bid": 9.6, "ask": 9.8, "lastPrice": 9.7, "volume": 19315,
+           "openInterest": 10604, "impliedVolatility": iv}
+    yq = build_quote(row, spot=NASDAQ_SPOT, asof=NASDAQ_ASOF, right="C", r=r)
+    assert yq is not None and yq.vega_known
+    instant = dt.datetime.combine(NASDAQ_ASOF, dt.time(12), tzinfo=dt.UTC)
+    years = years_to_expiry(instant, expiry)
+    assert yq.vega == pytest.approx(
+        bs_vega_per_point(NASDAQ_SPOT, strike, years, iv, r)), (
+        "yahoo_chain stopped writing the per-POINT vega")
+    assert yq.vega != pytest.approx(bs_vega(NASDAQ_SPOT, strike, years, iv, r)), (
+        "yahoo_chain is writing the per-1.00 vega into a per-point column")
+
+    # ---- Nasdaq, in the same test, because one guarded site is how this
+    # happened. Its IV is solved from the mid rather than handed over, so the
+    # scale is pinned against `bs_vega_per_point` at the parser's own IV.
+    call = next(q for q in _nasdaq_snapshot().quotes if q.right == "C")
+    t = years_to_expiry(NASDAQ_INGEST, expiry)
+    assert call.vega == pytest.approx(
+        bs_vega_per_point(NASDAQ_SPOT, strike, t, call.iv, 0.04))
+    assert call.vega != pytest.approx(
+        bs_vega(NASDAQ_SPOT, strike, t, call.iv, 0.04))
+
+    # ---- And the magnitude, on BOTH, so a reader who never opens
+    # `greeks.py` can still see which convention landed: a ~37-day
+    # at-the-money TSLA call near $368 is worth tens of cents per share per
+    # volatility point, not tens of dollars.
+    for q, name in ((yq, "yahoo_chain"), (call, "nasdaq_chain")):
+        assert 0.2 < q.vega < 1.0, (
+            f"{name} wrote vega {q.vega:.4f}: that is the per-1.00 scale, "
+            f"a factor of {VEGA_POINT:g} out, into the column Cboe publishes "
+            f"per point")
 
 
 def test_bs_vega_is_the_derivative_of_the_price_in_volatility():

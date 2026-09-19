@@ -147,10 +147,23 @@ def bs_vega(s: float, k: float, t: float, sigma: float, r: float = DEFAULT_RATE)
     field is the vendor's convention -- per *one volatility point*, a hundredth
     of this -- and the two are indistinguishable once written to a float
     column. Measured against the captured Cboe book of 2026-09-03
-    (``tests/fixtures/tsla_chain_20260903.json.gz``, 4,720 rows): across every
-    row within 3% of the $372.805 spot carrying a positive vendor vega, from
-    1 to 834 days to expiry, ``bs_vega`` divided by the published figure is
-    98.5x to 100.8x, median 99.9x. The vendor publishes per point.
+    (``tests/fixtures/tsla_chain_20260903.json.gz``, 4,720 rows): across the
+    **188** rows within 3% of the $372.805 spot carrying a positive vendor
+    vega, from 1 to 834 days to expiry, ``bs_vega`` divided by the published
+    figure runs **97.9x to 100.8x, median 99.9x**. The vendor publishes per
+    point.
+
+    **The tenor treatment is part of that measurement, not a detail.** Those
+    figures are on ``compute.timeto.years_to_expiry`` -- continuous, to the
+    16:00 Eastern expiration moment -- which is what this tree prices with.
+    Re-measured on WHOLE-DAY tenors the same 188 rows give 82.3x to 100.8x,
+    median 99.4x: the conclusion is unchanged, but the low tail is four times
+    wider, because a 1-DTE row's vega is acutely tenor-sensitive and a
+    whole-day tenor overstates its remaining life by most of a session. An
+    earlier revision of this docstring said "98.5x to 100.8x", which is
+    neither figure and reproduces from neither treatment; it is corrected
+    here and the range is now pinned by
+    ``test_a_computed_vega_is_on_the_vendors_per_point_scale``.
 
     That measurement is the whole reason this function exists in two forms.
     ``docs/PRD-databento-realtime-and-today.md`` T12 specifies "the
