@@ -2434,7 +2434,14 @@ async function refresh(){
       : [["Realised",`<span class="${acct.realised_pnl>0?'pos':acct.realised_pnl<0?'neg':''}">${money(acct.realised_pnl)}</span>`]];
     kv($("account"),[["Equity",money(acct.equity)],["Cash",money(acct.cash)],
       ...pnlRows,
-      ["Fees",money(acct.fees_paid)],["Open",acct.open_positions],
+      ["Fees",money(acct.fees_paid)
+        // Where the number came from. The venue fee is INFERRED from one
+        // account-level figure across 24 fills, not read per fill, and a
+        // figure compared against a brokerage statement has to say so.
+        +(acct.fee_basis&&acct.fee_basis.basis
+          ? ` <span class="muted" title="${esc(acct.fee_basis.note||"")}">`
+            +`${acct.fee_basis.measured?"measured":"schedule only"}</span>` : "")],
+      ["Open",acct.open_positions],
       ["Unpriceable",acct.unpriceable.length?acct.unpriceable.length+" ⚠":"none"]]);
     const sh=acct.friction_budget?Math.min(1,acct.friction_today/acct.friction_budget):0;
     $("frictionbar").style.width=(sh*100).toFixed(0)+"%";

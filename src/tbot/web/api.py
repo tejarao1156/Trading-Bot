@@ -2838,6 +2838,37 @@ def _age_at_least_s(snap, now: dt.datetime) -> float | None:
     return float(claimed)
 
 
+def _fee_basis_now() -> dict[str, Any]:
+    """How today's per-contract fee was arrived at, in words the page can show.
+
+    Never raises: a panel that cannot render a provenance label is worse than
+    one that shows a dash, and this is display only.
+    """
+    try:
+        from tbot.broker.fees import FeeBasis, schedule_for
+
+        sched = schedule_for(market_date(dt.datetime.now(dt.UTC)))
+        basis = getattr(sched, "basis", None)
+        measured = basis == FeeBasis.VENUE_MEASURED
+        return {
+            "basis": str(basis) if basis is not None else None,
+            "measured": bool(measured),
+            "venue_fee_per_contract": round(
+                float(getattr(sched, "venue_fee_per_contract", 0.0) or 0.0), 4),
+            "note": (
+                "the venue's own charge, INFERRED from one account-level "
+                "figure across 24 fills rather than read per fill"
+                if measured else
+                "the published regulatory schedule only; this venue has not "
+                "been measured, which is not the same as charging nothing"),
+        }
+    except Exception:
+        log.exception("fee basis not readable")
+        return {"basis": None, "measured": False,
+                "venue_fee_per_contract": None,
+                "note": "the fee basis could not be read"}
+
+
 def create_app(state: DashboardState) -> FastAPI:
     app = FastAPI(title="Trading-Bot command centre", docs_url="/api/docs")
 
@@ -2977,6 +3008,16 @@ def create_app(state: DashboardState) -> FastAPI:
             "float_equity": pf.float_equity(marks),
             "realised_pnl": pf.realised_pnl,
             "fees_paid": pf.fees_paid,
+            # Where the fee number came from, carried to the page.
+            #
+            # `FeeBasis` was stamped on every `FeeSchedule` and read by NOTHING
+            # in src/ -- the repository's own named failure mode, "a component
+            # that is built, tested and never called is not a feature". It
+            # matters here more than most: the venue fee is INFERRED from one
+            # account-level number across 24 fills, not read per fill, and a
+            # figure the operator compares against a brokerage statement must
+            # say which it is. "Data provenance travels with every result."
+            "fee_basis": _fee_basis_now(),
             # Split by the venue that executed it, never summed across.
             # The operator held Webull's account screen (+$168.55) beside the
             # dashboard (+$103.95) and the two could not be reconciled, because

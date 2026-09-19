@@ -238,3 +238,63 @@ def test_a_fill_still_reaches_the_ledger_beside_its_order(ledger):
         venue="webull")
     assert record_order(ledger, filled)
     assert ledger.execute("SELECT COUNT(*) c FROM fill").fetchone()["c"] == 1
+
+
+def test_the_fee_basis_has_a_reader_and_reaches_the_page():
+    """`FeeBasis` was stamped on every `FeeSchedule` and read by NOTHING in
+    src/ -- "a component that is built, tested and never called is not a
+    feature".
+
+    It matters more here than most. The venue fee is INFERRED from a single
+    account-level figure across 24 fills, not read per fill, and a number the
+    operator holds against a brokerage statement has to say which it is.
+    "Data provenance travels with every result."
+    """
+    import pathlib
+
+    from tbot.web.api import _fee_basis_now
+
+    got = _fee_basis_now()
+    assert got["basis"], "the fee basis is not being read at all"
+    assert got["measured"] is True, (
+        "the Webull fee is a measured constant; reporting it as schedule-only "
+        "would understate the provenance as well as the cost")
+    assert "INFERRED" in got["note"], (
+        "the note must say the figure is inferred rather than read per fill")
+
+    api = pathlib.Path("src/tbot/web/api.py").read_text()
+    assert '"fee_basis"' in api, "the basis is computed and never served"
+    page = pathlib.Path("src/tbot/web/static/index.html").read_text()
+    assert "fee_basis" in page, (
+        "the basis is served and rendered by nobody -- the same failure one "
+        "layer up")
+
+
+def test_saying_nothing_about_the_fee_charges_it_rather_than_assuming_free():
+    """"Unknown is not zero", in the direction that costs rather than flatters.
+
+    Omitting `venue_fee` does NOT mean "this venue is free" -- it applies the
+    measured constant, and the basis says `venue_measured` so the page can say
+    the figure was inferred. A venue genuinely known to charge nothing has to
+    say `0.0` explicitly, which is a different claim and gets
+    `schedule_only`.
+
+    I asserted this the wrong way round first: that the default should be
+    schedule-only. It should not. Defaulting to free is exactly the optimistic
+    silent assumption the rule forbids, and it is how the fee model came to be
+    a third light in the first place.
+    """
+    import datetime as dt
+
+    from tbot.broker.fees import FeeBasis, schedule_for
+
+    day = dt.date(2026, 9, 18)
+
+    default = schedule_for(day)
+    assert default.basis == FeeBasis.VENUE_MEASURED
+    assert default.venue_fee_per_contract > 0.0, (
+        "saying nothing about the fee priced the trade as free")
+
+    explicit_free = schedule_for(day, venue_fee=0.0)
+    assert explicit_free.basis == FeeBasis.SCHEDULE_ONLY
+    assert explicit_free.venue_fee_per_contract == 0.0
