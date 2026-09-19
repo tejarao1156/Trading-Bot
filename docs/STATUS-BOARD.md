@@ -18,7 +18,8 @@ for** · ⏱️ **only time fixes it** · 🚫 **cannot be fixed by anyone**
 > | **G1** | **T1–T4 — the money truth.** The readiness gate, the calibrator and the lesson pool all read a contract's *cumulative* P&L as a round trip's | 🔵 building |
 > | **G2** | **T6–T12 — honest greeks and the unwired components.** `bs_vega`, the fabricated $0.00 vega attribution, band-scored coverage, `oi_asof` provenance, a snapshot writer with no caller | 🔵 building |
 > | **G3** | **T11, T13 — plumbing.** An unresolvable endpoint, and a reservation margin duplicated as a literal | 🔵 building |
-> | **A** | Databento loader → intraday exit replay → margin with its error bar | 🔵 fixes verifying |
+> | **A** | Databento loader → intraday exit replay → margin with its error bar | 🟢 **MERGED** |
+> | **T5** | The same ladder over the bot's **own** recorded book, with **real** identity | 🔵 building |
 > | **B** | Webull free tier: measured `quote_time` + the greek gap | 🟢 **MERGED AND LIVE** |
 >
 > Built from the PRD at `docs/PRD-databento-realtime-and-today.md`, three
@@ -288,6 +289,36 @@ it measures are a full day old. A Webull key does not change this.
 | 🟢 | Restart safety | idempotent replay, blue-green boot verified |
 | 🟢 | Webull quote agreement | **$0.000** median over 18 contracts |
 | 🟢 | Enable/disable switch | `TBOT_WEBULL_QUOTES`, verified across **6** combinations |
+
+## Merged 2026-09-19 — Group A, the exit replay
+
+An intraday replay driving the **real** exit code — `should_exit` plus **16 of
+the 18 live risk rules** through the live `risk.rules.evaluate` — over 5.7M
+recorded one-minute OPRA quotes. Buys at the ask, sells at the bid, fills on the
+next minute, charges the measured $0.0575/contract.
+
+**What running the real gates changed:** the book fell from **104 → 18 round
+trips**. The earlier figure had no live gates behind it. `R16` alone refused
+**72,834** candidate-minutes on 2026-09-11.
+
+    n=18 (7W/11L)  pnl=-$243.18  prices=recorded  identity=fixture
+    NO FINDING: contract identity is 'fixture', not 'vendor_map'.
+
+**It refuses to publish a margin**, and that is the correct behaviour — the
+Databento CSVs carry only an integer `instrument_id`, so it is running on
+invented identity. It also measured the mid-to-mid giveback at **16.1% / 18.2%
+/ 20.6% of mid**, which is what a replay that quoted mid-to-mid would have
+handed itself for free.
+
+Five defects were caught before merge. The one worth naming: **eleven live gates
+were absent and undisclosed**, and account state was never recomputed per
+candidate — so the replay had been measuring a far wider universe than the bot
+can actually trade. `evaluate()` gained an optional `rules` argument that
+defaults to the full set; `engine.py:1191` is unchanged, so **anything that
+submits an order still runs every rule.**
+
+Merged `ccb15f9`. 3,130 tests, ruff clean, suite exit 0. No byte was bought —
+every cache file still carries its original mtime.
 
 ## Merged 2026-09-19 — Group B, measured staleness
 
