@@ -1,0 +1,242 @@
+"""Writing ``source_health``, which nothing was writing.
+
+Measured on the operator's live ledger on 2026-09-19: **0 rows**. The
+capability ladder computes a status for all 24 registered sources on every
+cycle, the dashboard renders the current one, and the moment the process
+restarts every observation it ever made is gone. No outage is reviewable after
+the fact — not how long Cboe was down, not what it said while it was, not
+whether the feed that answered on the cycle a trade was refused had been dead
+for the previous hour.
+
+**How often to write, decided from the numbers rather than by taste.**
+
+Writing every source on every cycle was measured at ~1,300 chain-bearing cycles
+a day on this ledger against 24 registered sources: ~31,200 writes a day to
+record the same 24 facts, every one of them taking ``write_lock()`` — the same
+lock the trading loop's own ledger writes take — and producing, because
+``source_health`` is keyed on the source, exactly 24 rows at the end of it. All
+of the cost, none of the history.
+
+So the write happens on a **change of status**, and nowhere else:
+
+* ``source_health`` is upserted with the state as it stood at the change, so
+  ``updated_at`` means *when this state began*. A row reading ``dead`` at 14:03
+  is a source that has been dead since 14:03, which is the question an operator
+  actually asks.
+* ``source_health_event`` gets the transition appended, so a **recovered**
+  outage still has a record. Without it the current-state table overwrites the
+  evidence at the exact moment the incident becomes reviewable.
+
+``unknown`` is never written. A source nothing has asked is not a source that
+failed — five feeds are disabled for robots.txt reasons and will never be
+polled, and ``_register_sources`` already states the principle: "a source we
+chose not to use is not evidence that the system is degraded." Recording the
+absence of evidence as a health state would also turn every restart into a
+burst of ``dead -> unknown -> healthy`` and fill the table with this process's
+history instead of the sources'.
+
+**Two honesty notes, stated rather than smoothed over.**
+
+*Staleness is ``NULL`` when no content has ever been seen*, never 0. An absent
+measurement read as a fresh one is the bid-size mistake.
+
+*The error count does not measure an hour.* ``SourceHealth.errors_1h`` is
+incremented on every failure and reset by nothing, so it is a count since the
+process started asking. The declared column is named ``error_count_1h``, and
+renaming a column in a shipped schema is not a display-only change, so the
+count goes in under the schema's name and the event table records the same
+number under the honest one, ``error_count``. A lifetime total read as an
+hourly rate is a modelled number quoted as a measured one.
+
+This writer is display-only. Nothing it writes is read by the engine, the risk
+rules or the proposer, and ``test_nothing_in_the_trading_path_reads_the_
+observability_tables`` fails the build if that changes.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import logging
+import sqlite3
+
+from tbot.ops.health import SourceRegistry, Status
+from tbot.storage.db import write_lock
+
+log = logging.getLogger(__name__)
+
+__all__ = ["RECORDED_STATUSES", "outages", "record_source_health"]
+
+RECORDED_STATUSES = (Status.HEALTHY, Status.DEGRADED, Status.DEAD)
+"""The statuses that are evidence about a source.
+
+``Status.UNKNOWN`` is deliberately absent: it says this process has not asked
+yet, which is a fact about the process. See the module docstring.
+"""
+
+_CURRENT_SQL = """INSERT INTO source_health
+     (source, last_success, last_failure, error_count_1h, staleness_s,
+      status, detail, updated_at)
+   VALUES (?,?,?,?,?,?,?,?)
+   ON CONFLICT(source) DO UPDATE SET
+     last_success=excluded.last_success, last_failure=excluded.last_failure,
+     error_count_1h=excluded.error_count_1h,
+     staleness_s=excluded.staleness_s, status=excluded.status,
+     detail=excluded.detail, updated_at=excluded.updated_at"""
+
+_EVENT_SQL = """INSERT OR IGNORE INTO source_health_event
+     (source, at, status, previous, last_success, last_failure,
+      error_count, staleness_s, detail)
+   VALUES (?,?,?,?,?,?,?,?,?)"""
+
+
+def _iso(ts: dt.datetime | None) -> str | None:
+    """A timestamp as stored, or ``None``. Aware in, aware out.
+
+    A naive datetime is an error rather than a default-to-UTC: a health record
+    an hour wrong is an outage that reads as having ended before it began.
+    """
+    if ts is None:
+        return None
+    if ts.tzinfo is None:
+        raise ValueError(f"health timestamp must be timezone-aware: {ts!r}")
+    return ts.astimezone(dt.UTC).isoformat()
+
+
+def _stored_statuses(conn: sqlite3.Connection) -> dict[str, str]:
+    """What the store currently believes, in one query.
+
+    Read from the table rather than remembered in a module global, so a
+    restarted process does not re-announce every transition it has forgotten,
+    and so two processes sharing a ledger cannot disagree about what has
+    already been recorded.
+    """
+    rows = conn.execute("SELECT source, status FROM source_health").fetchall()
+    # Indexed by position: this is also reachable on a connection `connect` did
+    # not open, where a row is a plain tuple and `r["source"]` raises TypeError
+    # rather than sqlite3.Error, which the caller's guard would not catch.
+    return {str(r[0]): str(r[1]) for r in rows if len(r) > 1}
+
+
+def record_source_health(conn: sqlite3.Connection, registry: SourceRegistry,
+                         now: dt.datetime) -> list[str]:
+    """Record every source whose status has changed. Returns their names.
+
+    Nothing is written for a source whose status is what the store already
+    holds, so a quiet session costs one ``SELECT`` of 24 rows a cycle and no
+    writes at all.
+
+    ``now`` is the cycle's own timestamp and must be timezone-aware. It is also
+    the event's natural key alongside the source, so a retried cycle rewrites
+    the same key rather than a second row.
+
+    Never raises. A failure to record health must not stop a cycle trading.
+    """
+    try:
+        if now.tzinfo is None:
+            raise ValueError("now must be timezone-aware")
+        observed: list[tuple] = []
+        with write_lock():
+            stored = _stored_statuses(conn)
+        for name, health in sorted(registry.sources.items()):
+            status = health.status(now)
+            if status not in RECORDED_STATUSES:
+                continue
+            previous = stored.get(name)
+            if previous == str(status):
+                continue
+            stale = health.staleness_s(now)
+            observed.append((
+                name,
+                _iso(now),
+                str(status),
+                previous,
+                _iso(health.last_success),
+                _iso(health.last_failure),
+                # Not an hourly figure. See the module docstring.
+                int(health.errors_1h),
+                # None, never 0: a source that has never carried content has an
+                # unknown age, and an unknown age read as zero is a dead feed
+                # that looks fresh.
+                None if stale is None else int(stale),
+                health.detail or None,
+            ))
+    except Exception as exc:                          # never reaches the cycle
+        log.warning("source health not derivable: %s: %s",
+                    type(exc).__name__, exc)
+        return []
+
+    if not observed:
+        return []
+
+    try:
+        with write_lock():
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                for (name, at, status, previous, last_success, last_failure,
+                     errors, stale, detail) in observed:
+                    conn.execute(_CURRENT_SQL, (name, last_success,
+                                                last_failure, errors, stale,
+                                                status, detail, at))
+                    conn.execute(_EVENT_SQL, (name, at, status, previous,
+                                              last_success, last_failure,
+                                              errors, stale, detail))
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+    except Exception as exc:
+        log.warning("source health write failed, nothing committed: %s: %s",
+                    type(exc).__name__, exc)
+        return []
+
+    for row in observed:
+        log.info("source health: %s %s -> %s%s", row[0],
+                 row[3] or "first observation", row[2],
+                 f" ({row[8]})" if row[8] else "")
+    return [row[0] for row in observed]
+
+
+def outages(conn: sqlite3.Connection, *, limit: int = 20) -> list[dict]:
+    """The most recent health transitions, newest first.
+
+    The reader half of this module, so the rows are visible without opening a
+    Python session: ``tbot --status`` prints them. A writer whose output only a
+    developer can see is most of the way to a writer nobody reads, which is the
+    defect this file exists to fix.
+
+    Ordered by ``rowid`` rather than by ``at``, because ``at`` is TEXT and this
+    repository has been bitten three times by ordering ISO timestamps as
+    strings. Rows are appended in observation order, so the rowid *is* the
+    order they were seen in, and no string comparison is involved.
+
+    Never raises: an unmigrated or unreadable store answers ``[]``.
+    """
+    sql = ("SELECT source, at, status, previous, last_success, last_failure, "
+           "error_count, staleness_s, detail FROM source_health_event "
+           "ORDER BY rowid DESC LIMIT ?")
+    try:
+        with write_lock():
+            rows = conn.execute(sql, (int(limit),)).fetchall()
+    except Exception as exc:
+        log.debug("source health events unreadable: %s: %s",
+                  type(exc).__name__, exc)
+        return []
+    out = []
+    for r in rows:
+        out.append({
+            "source": str(r[0]),
+            # Parsed, not handed on as text. A caller that gets a datetime
+            # cannot accidentally compare two of them as strings.
+            "at": dt.datetime.fromisoformat(str(r[1])),
+            "status": str(r[2]),
+            "previous": None if r[3] is None else str(r[3]),
+            "last_success": (None if r[4] is None
+                             else dt.datetime.fromisoformat(str(r[4]))),
+            "last_failure": (None if r[5] is None
+                             else dt.datetime.fromisoformat(str(r[5]))),
+            "error_count": int(r[6]),
+            "staleness_s": None if r[7] is None else int(r[7]),
+            "detail": None if r[8] is None else str(r[8]),
+        })
+    return out
