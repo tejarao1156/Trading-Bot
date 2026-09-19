@@ -9,14 +9,21 @@ answer is months away.
 
 Thirteen, and the count is :func:`tbot.storage.roundtrips.load_round_trips`'s,
 not a fresh pairing written for this module. An earlier draft of this docstring
-said eleven, from an ad-hoc FIFO that matched on the *order* rather than on the
-lot: contract 38 was bought three times (1.52, 1.55, 1.59) and sold three times
-(2.27, 2.44, 2.36) inside one session, and collapsing those six fills into one
-round trip turned three wins into one, reported 11 trips and 2 wins (18.2%) at
-an average win of $174.83 -- which is exactly twice the true $87.42 -- against
-the ledger's own 13 trips, 4 wins (30.8%), average win $87.42, average loss
--$27.30, total +$103.95. The total P&L agreed, which is precisely why the error
-survived a look: the fills were right and the pairing was not. The repository
+said eleven, from an ad-hoc pairing that collapsed a **contiguous run of
+same-side fills** into one averaged lot. contract_id 38 was bought three times
+with nothing between them -- 1.52, 1.55, 1.59 at 14:16, 14:17 and 14:18 -- and
+sold three times at 2.27, 2.44 and 2.36; those six fills became one round trip
+worth the sum of three, so three wins became one and 13 trips became 11. Rerun
+over the live table that pairing returns "11 trips, 2 wins (18.2%), avg win
+$174.83, total +$103.95" exactly, and $174.83 is precisely twice the true
+$87.4171. contract_id 32 also has three buys and three sells, but its fills
+alternate buy/sell, so the run-collapsing left it alone -- which is why the
+count came out at 11 rather than 8. The ledger's own answer is 13 trips, 4 wins
+(30.8%), average win $87.42, average loss -$27.30, total +$103.95, 0 unclosed,
+0 anomalies; ``/api/account`` corroborates the total outside the ledger at
+$1,103.95 equity against a $1,000 float. The total P&L agreeing to the cent is
+precisely why the error survived a look: the fills were right and the pairing
+was not. The repository
 already had the correct pairing and a test for it
 (``test_two_lots_of_one_contract_are_two_round_trips``); the mistake was writing
 a second one. ``test_three_buys_and_three_sells_in_one_session_are_three_round_trips``
@@ -36,7 +43,7 @@ re-implemented. A re-implementation would only ever test the re-implementation;
 this module's whole claim is that the decision being measured is the decision
 the bot takes.
 
-**Four properties that decide whether the answer means anything.**
+**Five properties that decide whether the answer means anything.**
 
 *Buy at the ask, sell at the bid.* A mid-to-mid replay manufactures exactly the
 margin under test: it hands back the full round-trip spread, and that spread is
