@@ -26,6 +26,37 @@ nothing calls it.
 The SDK's own docstring says it too — *"For each request, up to 20 symbols can
 be subscribed"* — and the server enforces it with a 417.
 
+### 1.1b Request rate: no limit found, and that is not the same as no limit
+
+Thirty back-to-back snapshot requests against the sandbox:
+
+    30 requests in 4.1 s    =  7.3 req/s
+    errors                     0
+    latency   min 113   median 136   p90 155   max 175 ms
+    drift     first-10 median 141 ms -> last-10 139 ms   (no throttling)
+
+The SDK declares no rate-limit handling anywhere — the single `throttl` match in
+its source is boilerplate inside a borrowed Apache licence header.
+
+**Stated precisely, because the difference matters.** Nothing throttled and
+nothing errored at 7.3 req/s. That does **not** establish the absence of a
+per-minute or per-day quota: a four-second burst cannot see one, and
+undocumented quotas usually bind at the daily level. It was also the SANDBOX;
+production limits may differ.
+
+Deliberately not probed further. Establishing a daily quota means trying to trip
+it on the operator's live account, which is a real risk taken for a design that
+is not being built.
+
+It does not bind the design that IS being built:
+
+    supplement  (1 request per cycle)      ~1,440 requests/day
+    replace the chain (111 per cycle)    ~160,000 requests/day
+
+The supplement is roughly one-hundredth of the load, so no plausible quota
+reaches it — a second reason not to replace the chain, independent of the 25.6
+seconds of cycle budget it would consume.
+
 ### 1.2 The chain is 2,212 contracts
 
     chain contracts in the live snapshot     2,212
