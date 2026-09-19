@@ -31,9 +31,10 @@ import statistics as st
 
 import pytest
 
+from tbot.compute.contracts import week_table
 from tbot.compute.greeks import VEGA_POINT, bs_price, bs_vega, bs_vega_per_point
 from tbot.compute.timeto import years_to_expiry
-from tbot.data.chain import ChainSnapshot
+from tbot.data.chain import ChainSnapshot, OptionQuote
 from tbot.data.nasdaq_chain import parse_nasdaq
 from tbot.data.yahoo_chain import build_quote
 
@@ -284,3 +285,78 @@ def test_a_measured_vega_still_reaches_the_attribution():
                       theta_at_entry=call.theta, iv_in=0.44, iv_out=0.50,
                       vega_at_entry=vega, holding_days=0.5, friction=10.0)
     assert split.vega_pnl is not None and split.vega_pnl > 0.0
+
+
+# ------------------------------------------------------------------- T8
+SPOT = 372.805
+ASOF = dt.date(2026, 9, 3)
+BOOK_TS = dt.datetime(2026, 9, 3, 13, 48, 11, tzinfo=dt.UTC)
+
+
+def _quote(**kw):
+    base = dict(
+        occ_symbol="TSLA260904C00370000", root="TSLA",
+        expiry=dt.date(2026, 9, 4), right="C", strike=370.0,
+        bid=5.0, ask=5.2, bid_size=None, ask_size=None, last=5.1,
+        volume=1200.0, open_interest=4000.0, iv=0.44, delta=0.52,
+        gamma=0.0123, theta=-0.21, vega=0.33,
+    )
+    base.update(kw)
+    return OptionQuote(**base)
+
+
+def _book(*quotes) -> ChainSnapshot:
+    return ChainSnapshot(source="cboe_delayed", snapshot_ts=BOOK_TS,
+                         ingest_ts=BOOK_TS, spot=SPOT, quotes=list(quotes))
+
+
+def test_an_unknown_gamma_is_not_rendered_as_zero_gex():
+    """`gex=contract_gex(q, spot) if q.gamma > 0 else 0.0` published a substitute.
+
+    `contract_gex` returns None for a row it cannot price, for the written
+    reason that a zero is indistinguishable from a contract with no exposure.
+    The caller threw that away and the page printed `$0.0M`.
+
+    MEASURED on the captured Cboe whole book of 2026-09-03: 916 of 4,720 rows
+    (19.41%) carry `gamma <= 0`. NOT VERIFIED: the PRD's 17.40% of the live
+    2,293-row Nasdaq book, which cannot be re-measured from anything on disk
+    here -- `option_book` records only the 0.02-0.70 delta band, where gamma is
+    positive on 100% of the 65,046 rows recorded on 2026-09-18.
+    """
+    rows = week_table(_book(_quote(gamma=0.0)), ASOF)
+    assert len(rows) == 1
+    assert rows[0].gex is None, "an unknown gamma was published as a GEX of $0"
+
+    priced = week_table(_book(_quote()), ASOF)[0]
+    assert priced.gex is not None and priced.gex > 0.0
+
+
+def test_an_unpublished_open_interest_is_not_rendered_as_zero_gex():
+    """The same rule one field over, and the one that bites the live feed.
+
+    Exposure is proportional to open interest, so a row Nasdaq published `--`
+    for -- 28.9% of quoted rows, measured 2026-09-09 -- produces exactly
+    $0.00 of dealer flow. That is not a measurement of a contract nobody
+    holds; it is the substitution `open_interest_known` exists to record.
+    """
+    unknown = week_table(_book(_quote(open_interest=0.0,
+                                      open_interest_known=False)), ASOF)[0]
+    assert unknown.gex is None
+
+    # A PUBLISHED zero is a measurement and still prices to zero.
+    real_zero = week_table(_book(_quote(open_interest=0.0)), ASOF)[0]
+    assert real_zero.gex == 0.0
+
+
+def test_the_page_renders_an_unknown_gex_as_an_em_dash():
+    """Upstream and downstream in sync: the reader has to handle the None.
+
+    A serialiser that starts emitting null against a renderer that prints
+    `$NaNM` has moved the defect rather than fixed it. `mm()` is the function
+    `index.html` formats this column with.
+    """
+    page = (pathlib.Path(__file__).resolve().parents[1]
+            / "src" / "tbot" / "web" / "static" / "index.html").read_text()
+    assert 'const mm=v=>v==null?"—"' in page, (
+        "index.html no longer renders a null GEX as an em dash")
+    assert "mm(r.gex)" in page, "the week table stopped formatting gex with mm()"
