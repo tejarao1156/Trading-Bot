@@ -41,6 +41,37 @@ for** · ⏱️ **only time fixes it** · 🚫 **cannot be fixed by anyone**
 >    guessing**; resolving it needs one small vendor request, which is an
 >    operator action and is listed below.
 
+> ### ⚠️ Found while checking, before any money was spent
+>
+> **The three days we already own cannot answer the question. They can only
+> prove the pipeline works.**
+>
+> Measured against 501 sessions of TSLA history already on disk:
+>
+> | day we own | intraday range | percentile |
+> |---|---|---|
+> | 2026-09-11 | 1.94% | **6th** |
+> | 2026-09-15 | 2.32% | **14th** |
+> | 2026-09-16 | 2.83% | **24th** |
+>
+> All three sit in the **quietest quartile** (below p25 = 2.88%, median 3.73%),
+> and all three finished flat open-to-close (+0.33%, −0.58%, +0.08%). Three days
+> landing in the bottom quartile by chance is a **1.6%** event — they were
+> picked as three recent consecutive sessions, and mid-September was calm.
+>
+> This matters because the thing being tested is a **ratcheting stop and a
+> profit target**. That shape lives or dies on moves that did not happen on
+> these days. A +7 point margin measured only on quiet, directionless sessions
+> would say almost nothing about the ones that actually cost money.
+>
+> **So the paid pull must be stratified, not just recent.** ~60 sessions split
+> 25/50/25 across quiet / normal / volatile costs **$17.19** ($21.49 reserved
+> against the guard's $98.04) — and buying "the last three months" instead would
+> risk repeating exactly this mistake if those months were also calm.
+>
+> The three cached days still earn their keep: they prove the loader, the
+> replay and the fee model end to end at **$0**, before a cent is committed.
+
 # 🔴 THE REDS
 
 ## 🔑 Fixed by a Webull production key + OPRA entitlement
