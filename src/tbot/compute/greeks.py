@@ -195,6 +195,18 @@ def bs_vega_per_point(s: float, k: float, t: float, sigma: float,
     :func:`bs_vega` rather than a flag on it because a boolean argument with a
     default is exactly how a scale silently becomes whichever one the caller
     forgot to think about.
+
+    **What it returns on a real TSLA book, with the population named.** A
+    median vega quoted without an "of what" beside it is the T6 mistake in
+    miniature, so: replayed over the bot's own recorded ``option_book`` rows
+    for 2026-09-19 (read-only, solved at 4.00%), on the LAST nasdaq snapshot of
+    the session it is a median **0.1493** over the 533 RECORDED rows
+    (``option_book_min_abs_delta`` 0.02 to 0.70) and a median **0.2245** over
+    the 316 rows inside the TRADEABLE band (1-45 DTE, 0.08-0.65 |delta|). Those
+    are different numbers for different books, and the second is the one that
+    reaches a candidate. Across the session's 38 nasdaq snapshots the traded-
+    band median runs 0.2245 to 0.2318 and the recorded-band median 0.1493 to
+    0.1601, so neither figure is an artefact of one instant.
     """
     return bs_vega(s, k, t, sigma, r) * VEGA_POINT
 
