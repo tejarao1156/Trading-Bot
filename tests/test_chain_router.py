@@ -310,3 +310,209 @@ def test_the_dead_branch_can_fire_once_the_age_is_honest():
     h.record_success(now, content_ts=now - dt.timedelta(seconds=6000))
     assert reg.statuses(now)["cboe_delayed"] is not Status.HEALTHY, (
         "a 200 carrying content 100 minutes old still reads as healthy")
+
+
+# ------------------------------------------ a day-old book is a different market
+def aged(snap, at, age_s):
+    """The same chain presented as a publisher-stamped book ``age_s`` old.
+
+    Stamped rather than assumed so the age under test is exactly the number
+    written here: an assumed delay would add itself on top and the arithmetic in
+    each test would stop being readable.
+    """
+    return dataclasses.replace(
+        snap, snapshot_ts=at - dt.timedelta(seconds=age_s), ingest_ts=at,
+        publisher_stamped=True, assumed_delay_s=0.0,
+    )
+
+
+def test_a_twenty_one_hour_old_book_never_beats_a_fifteen_minute_one(snap):
+    """Measured on the live store, and it is not the "only source answering" case.
+
+    2026-09-14T07:57:30Z, one cycle: the router selected ``cboe_delayed``
+    carrying ``data_age_s`` of **75,564s -- 21.0 hours**. The cycle before it
+    (07:56:30Z) and the cycle after it (07:58:32Z) both selected
+    ``nasdaq_chain`` at 900s. Nasdaq answered every minute either side; the
+    day-old book won anyway, because it returned 4,738 contracts against
+    Nasdaq's 2,246 and the ranking was ``(tradeable >= 20, tradeable,
+    quality)``. Age entered only through ``quality``, the last tiebreaker, and
+    ``assess_data`` clamps freshness at zero past 1,200s so quality cannot tell
+    a 21-hour book from a 21-minute one.
+
+    Across 6,058 stored selections, 65 were past 1,200s and in **40 of them a
+    different source returned inside the ceiling in the adjacent cycle**.
+
+    This is the standing rule once more: apply the hard constraints before
+    scoring, never after. Age is a hard constraint, not a scoring dimension.
+    """
+    t0 = dt.datetime(2026, 9, 14, 7, 57, 30, tzinfo=dt.UTC)
+    day_old = aged(snap, t0, 75_564)                      # cboe_delayed, 21.0h
+    quarter_hour = dataclasses.replace(aged(snap, t0, 900),
+                                       quotes=snap.quotes[:400])   # nasdaq
+
+    counts = {id(day_old): 245, id(quarter_hour): 60}
+    r = ChainRouter(
+        fetchers=[("cboe_delayed", lambda n: day_old),
+                  ("nasdaq_chain", lambda n: quarter_hour)],
+        count_tradeable=lambda s: counts.get(id(s), 0),
+    )
+    sel = r.fetch(t0)
+    assert sel.chosen == "nasdaq_chain", (
+        "a 21-hour-old option book is not a degraded price, it is a different "
+        "market, and more contracts in it does not make it the better source"
+    )
+    assert not sel.beyond_ceiling
+    stale = next(a for a in sel.attempts if a.name == "cboe_delayed")
+    assert stale.beyond_ceiling, "the attempt must say why it lost"
+    assert "ceiling" in stale.describe()
+
+
+def test_a_chain_past_the_ceiling_is_flagged_not_silently_priced(snap):
+    """The degraded mode, stated rather than improvised.
+
+    Refusing every source would be worse than the defect: the chain also marks
+    open positions and drives the exit rules, and a bot with no book at all
+    cannot value what it already holds. So the freshest available snapshot is
+    still returned -- and it is returned *flagged*, with its age in the summary
+    that ``/api/blockers`` renders, so a stale book is visibly stale.
+
+    Nothing is lost by admitting it. ``max_age_s`` is the same 1,200s that
+    ``r9_quote_freshness`` refuses an entry on (``quote_age_s`` is exactly this
+    ``data_age_s``, set at app.py:1826), so a snapshot past the ceiling could
+    never have opened a position anyway. The ceiling changes which source is
+    *preferred*; the risk engine still decides what may be traded.
+    """
+    t0 = dt.datetime(2026, 9, 14, 7, 57, 30, tzinfo=dt.UTC)
+    r = ChainRouter(fetchers=[("cboe_delayed", lambda n: aged(snap, t0, 75_564))],
+                    count_tradeable=lambda s: 245)
+    sel = r.fetch(t0)
+
+    assert sel.ok, "refusing everything would blind the marks and the exits"
+    assert sel.chosen == "cboe_delayed"
+    assert sel.beyond_ceiling and sel.below_bar
+    assert sel.age_s == pytest.approx(75_564, abs=1)
+    assert "ceiling" in sel.summary()
+    assert "21" in sel.summary(), "the summary must carry how old, not just that"
+
+
+def test_the_ceiling_prefers_the_freshest_stale_book_not_the_deepest(snap):
+    """When every source is past the ceiling, depth stops being the question.
+
+    ``assess_data`` clamps freshness to zero past 1,200s, so quality cannot
+    separate two stale books and the old ranking would hand back whichever held
+    more contracts -- which is how a 21-hour Cboe book beat a fresh Nasdaq one.
+    Among books that are all too old to price from, the one closest to the
+    market now is the better one.
+    """
+    t0 = dt.datetime(2026, 9, 14, 7, 57, 30, tzinfo=dt.UTC)
+    deep_and_ancient = aged(snap, t0, 75_564)
+    thin_and_recent = dataclasses.replace(aged(snap, t0, 1_800),
+                                          quotes=snap.quotes[:400])
+    counts = {id(deep_and_ancient): 245, id(thin_and_recent): 60}
+    r = ChainRouter(
+        fetchers=[("ancient", lambda n: deep_and_ancient),
+                  ("recent", lambda n: thin_and_recent)],
+        count_tradeable=lambda s: counts.get(id(s), 0),
+    )
+    sel = r.fetch(t0)
+    assert sel.chosen == "recent"
+    assert sel.beyond_ceiling
+
+
+def test_the_ceiling_still_admits_both_live_sources_at_their_measured_floor(snap):
+    """A ceiling below 900s would refuse every source on every cycle.
+
+    Both live chain sources floor at 900s by construction: Cboe's free feed is
+    delayed exactly fifteen minutes (measured on the 2026-09-03 capture -- 430
+    trades in the 09:32 minute, zero in every minute after, against a stamp
+    fifteen minutes later), and Nasdaq publishes no stamp at all so it carries a
+    900s assumed delay. Measured across 6,058 stored selections the age
+    distribution is p50 900s, p90 917s, p95 944s, p99 1,221s.
+
+    So the ceiling has to sit above 900 or the bot has no chain, and 1,200 is
+    the lowest already-justified number above that floor. It costs 1.1% of
+    cycles.
+    """
+    t0 = dt.datetime(2026, 9, 14, 15, 0, tzinfo=dt.UTC)
+    r = ChainRouter(fetchers=[("at_the_floor", lambda n: aged(snap, t0, 900))],
+                    count_tradeable=lambda s: 245)
+    sel = r.fetch(t0)
+    assert not sel.beyond_ceiling, (
+        "the measured floor of both live sources must clear the ceiling"
+    )
+    assert r.max_age_s > 900.0
+
+
+def test_the_router_ceiling_is_the_number_the_risk_engine_refuses_on():
+    """Two numbers that must not drift apart.
+
+    The ceiling is defensible precisely because it is not a new opinion about
+    staleness: it is ``max_chain_staleness_s``, the figure ``r9_quote_freshness``
+    already refuses an entry on. If someone moves one the other has to move, or
+    the router starts preferring books the risk engine will not trade, or
+    refusing books it would.
+    """
+    from tbot.config import DEFAULTS
+
+    assert ChainRouter(fetchers=[]).max_age_s == DEFAULTS["max_chain_staleness_s"]
+
+
+def test_a_ceiling_breach_does_not_poison_the_cross_source_agreement(snap):
+    """Comparing a day-old book with a live one measures the day, not the sources.
+
+    The agreement is carried forward for ten minutes and reaches ``assess_data``
+    as ``cross_source_error``, where 10% error zeroes a fifth of the data score.
+    A comparison against a 21-hour book would record a disagreement that is
+    really the time gap, and every later cycle -- including ones that select a
+    perfectly fresh chain -- would pay for it.
+    """
+    t0 = dt.datetime(2026, 9, 14, 7, 57, 30, tzinfo=dt.UTC)
+    asked = {"partner": 0}
+
+    def partner(now):
+        asked["partner"] += 1
+        return fresh(snap, now)
+
+    r = ChainRouter(fetchers=[("ancient", lambda n: aged(snap, t0, 75_564)),
+                              ("partner", partner)],
+                    count_tradeable=lambda s: 245)
+    sel = r.fetch(t0)
+    assert sel.chosen == "partner", "the fresh partner is inside the ceiling"
+
+    # Now with the partner gone, so the stale book is all there is.
+    r2 = ChainRouter(fetchers=[("ancient", lambda n: aged(snap, t0, 75_564)),
+                               ("partner", lambda n: None)],
+                     count_tradeable=lambda s: 245)
+    sel2 = r2.fetch(t0)
+    assert sel2.beyond_ceiling
+    assert sel2.sources_agreeing == 1
+    assert r2.agreement is None, (
+        "no agreement may be recorded from a book past the ceiling"
+    )
+
+
+def test_a_book_past_the_ceiling_cannot_be_the_cross_check_partner(snap):
+    """The mirror of the selection defect, on the other side of the comparison.
+
+    Fixing the ranking means the *fresh* source now wins and the day-old one
+    becomes the obvious cross-check partner -- which is worse, not better. On
+    2026-09-14T07:57:30Z the two books were 900s and 75,564s apart; comparing
+    them measures twenty-one hours of TSLA, not whether Cboe and Nasdaq agree.
+    The result reaches ``assess_data`` as ``cross_source_error``, where 10%
+    zeroes a fifth of the data score, and it is carried forward for ten minutes
+    into cycles whose own chain is fresh.
+    """
+    t0 = dt.datetime(2026, 9, 14, 7, 57, 30, tzinfo=dt.UTC)
+    moved = dataclasses.replace(aged(snap, t0, 75_564), quotes=[
+        dataclasses.replace(q, bid=q.bid * 1.4, ask=q.ask * 1.4)
+        for q in snap.quotes])
+
+    r = ChainRouter(fetchers=[("nasdaq_chain", lambda n: aged(snap, t0, 900)),
+                              ("cboe_delayed", lambda n: moved)],
+                    count_tradeable=lambda s: 245)
+    sel = r.fetch(t0)
+    assert sel.chosen == "nasdaq_chain"
+    assert r.agreement is None, (
+        "a 21-hour-old partner measures the time gap, not the sources"
+    )
+    assert sel.sources_agreeing == 1, "unknown is not agreement"

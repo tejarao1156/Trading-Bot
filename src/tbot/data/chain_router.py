@@ -82,6 +82,15 @@ class ChainAttempt:
     age_measured: bool = False
     error: str = ""
 
+    beyond_ceiling: bool = False
+    """Whether this snapshot is older than the router will price from at all.
+
+    A scoring dimension could never express this. ``assess_data`` clamps its
+    freshness term at zero past ``max_staleness_s``, so quality gives the same
+    answer for a book 21 minutes old and one 21 hours old, and the ranking below
+    it is contract count -- which the older book usually wins.
+    """
+
     volume_unknown: int = 0
     open_interest_unknown: int = 0
     """Quoted rows for which the source published no figure at all.
@@ -109,12 +118,17 @@ class ChainAttempt:
                 f", volume unpublished on {self.volume_unknown / self.quotable:.0%}"
                 f" and open interest on "
                 f"{self.open_interest_unknown / self.quotable:.0%}")
+        past = ""
+        if self.beyond_ceiling:
+            hours = (self.age_s or 0.0) / 3600.0
+            past = (f", {hours:.1f}h old -- past the freshness ceiling, "
+                    f"not priced from")
         return (
             f"{self.name}: {self.contracts} contracts, "
             f"{self.quotable_share:.0%} two-sided, {self.tradeable} tradeable, "
             f"quality {self.quality:.0%}"
             + ("" if self.age_measured else ", age assumed")
-            + unpublished
+            + unpublished + past
         )
 
 
@@ -170,6 +184,21 @@ class ChainSelection:
     below_bar: bool = False
     agreement: Agreement | None = None
 
+    beyond_ceiling: bool = False
+    """Every source was older than ``ChainRouter.max_age_s``, and this is the
+    freshest of them, returned because no chain at all is worse.
+
+    Never a silent condition: it reaches ``/api/blockers`` through
+    :meth:`summary`, which that endpoint already renders as the data factor's
+    "why", and through each attempt's ``describe()`` in ``chain_attempts``.
+    """
+
+    age_s: float | None = None
+    """The chosen snapshot's own age. ``None`` when nothing was chosen."""
+
+    ceiling_s: float | None = None
+    """The ceiling in force, so the summary can name the number it breached."""
+
     @property
     def ok(self) -> bool:
         return self.snapshot is not None
@@ -190,7 +219,15 @@ class ChainSelection:
             return "no chain source answered: " + "; ".join(
                 a.describe() for a in self.attempts
             )
-        note = " (below the quality bar, used anyway)" if self.below_bar else ""
+        if self.beyond_ceiling:
+            age = self.age_s or 0.0
+            note = (f" -- BUT its book is {age / 3600:.1f}h old, past the "
+                    f"{(self.ceiling_s or 0.0) / 60:.0f}-minute ceiling, so no "
+                    f"source is fresh enough to open on")
+        elif self.below_bar:
+            note = " (below the quality bar, used anyway)"
+        else:
+            note = ""
         cross = f"; {self.agreement.describe()}" if self.agreement else ""
         return f"using {self.chosen} at {self.quality:.0%} quality{note}{cross}"
 
@@ -277,6 +314,54 @@ class ChainRouter:
     most tradeable contracts is used and the selection is flagged below_bar.
     """
 
+    max_age_s: float = 1200.0
+    """The age past which a snapshot cannot win the selection at all.
+
+    Measured on the live store, 6,058 recorded selections over two weeks. The
+    router had no ceiling: it scored sources and preferred the best, and age
+    entered only through ``assess_data``'s freshness term, which is the *last*
+    tiebreaker and is clamped at zero past 1,200s. Past that clamp quality
+    cannot tell a 21-minute book from a 21-hour one, so the effective ranking
+    among stale sources was contract count -- and the staler source usually has
+    more contracts, because it is the one with the whole day's book in it.
+
+    What that bought, at 2026-09-14T07:57:30Z: ``cboe_delayed`` selected
+    carrying ``data_age_s`` of **75,564s, 21.0 hours**, with 4,738 contracts.
+    The cycle before (07:56:30Z) and the cycle after (07:58:32Z) both selected
+    ``nasdaq_chain`` at 900s. This was not the "only source answering" case --
+    Nasdaq answered every single minute either side and lost on depth. Of the 65
+    selections past 1,200s, **40 had a different source answering inside the
+    ceiling in the adjacent cycle**. A 21-hour-old option book is not a degraded
+    price; it is a different market.
+
+    **Why 1,200 and not some other number.** It is not a new opinion about
+    staleness. It is ``max_chain_staleness_s``, the figure
+    ``risk.rules.r9_quote_freshness`` already refuses an entry on, and
+    ``OrderIntent.quote_age_s`` is exactly this ``data_age_s`` (app.py:1826).
+    So the ceiling refuses to *prefer* precisely what the risk engine refuses to
+    *trade*, and the two cannot drift apart without a test failing.
+
+    It also has a floor it must clear. Both live sources sit at 900s by
+    construction -- Cboe's free feed is delayed exactly fifteen minutes, and
+    Nasdaq publishes no stamp so it carries a 900s assumed delay -- and the
+    measured age distribution is p50 900s, p90 917s, p95 944s, p99 1,221s. Any
+    ceiling at or below 900 would refuse every source on every cycle. 1,200 is
+    the lowest already-justified value above that floor and it binds on 1.1% of
+    cycles.
+
+    **The degraded mode, stated.** When no source clears the ceiling the
+    freshest one is still returned, flagged ``beyond_ceiling`` and ``below_bar``
+    and saying its age in ``summary()``. Refusing everything would be worse than
+    the defect: the chain also marks open positions and feeds the exit rules, so
+    a bot with no book cannot value what it already holds, and the capability
+    ladder would read a chain outage rather than a stale chain. Nothing is lost
+    by admitting it either -- R9 already refuses to open on a book this old, so
+    the flagged snapshot can mark and exit but cannot enter.
+
+    Zero or less disables the ceiling, following ``deadline_s``. Nothing sets
+    that; it exists so a test can isolate the old behaviour.
+    """
+
     count_tradeable: Callable[[ChainSnapshot], int] | None = None
     """How to count what the account could buy. Supplied by the caller.
 
@@ -343,7 +428,12 @@ class ChainRouter:
         open, one provider had 5% two-sided quotes while another had 93%.
         """
         attempts: list[ChainAttempt] = []
-        best: tuple[float, ChainSnapshot, str] | None = None
+        best: tuple[tuple[bool, int, float], ChainSnapshot, str] | None = None
+        # Tracked apart from `best` on purpose. A snapshot past the ceiling is
+        # not a worse candidate, it is not a candidate: it may only be used when
+        # there is nothing else at all, and then the question is which is
+        # closest to now, not which is deepest.
+        stalest_fallback: tuple[float, ChainSnapshot, str, float] | None = None
         started = time.monotonic()
 
         for name, fetch in self.fetchers:
@@ -372,16 +462,27 @@ class ChainRouter:
             accuracy = assess_data(snap)
             tradeable = self._tradeable(snap)
             quotable = snap.quotable()
+            age = snap.data_age_s
+            within_ceiling = self.max_age_s <= 0 or age <= self.max_age_s
             attempt = ChainAttempt(
                 name=name, ok=True, contracts=len(snap.quotes),
                 quotable=len(quotable), quality=accuracy.score,
                 tradeable=tradeable,
-                age_s=snap.data_age_s, age_measured=snap.age_is_measured,
+                age_s=age, age_measured=snap.age_is_measured,
+                beyond_ceiling=not within_ceiling,
                 volume_unknown=sum(1 for q in quotable if not q.volume_known),
                 open_interest_unknown=sum(
                     1 for q in quotable if not q.open_interest_known),
             )
             attempts.append(attempt)
+
+            if not within_ceiling:
+                # A hard constraint, applied before scoring rather than after.
+                # It cannot be expressed as a score: quality is flat past the
+                # freshness clamp, so the day-old book wins on depth.
+                if stalest_fallback is None or age < stalest_fallback[0]:
+                    stalest_fallback = (age, snap, name, accuracy.score)
+                continue
 
             # Ranked on what the account can buy first, and on quality only
             # among sources that clear it. A fresher snapshot holding nothing
@@ -394,21 +495,39 @@ class ChainRouter:
                     and attempt.quotable_share >= self.min_quotable_share
                     and tradeable >= self.min_tradeable):
                 self._cross_check(snap, name, now)
-                self.last = ChainSelection(snap, name, accuracy.score, attempts,
-                                           agreement=self._reported_agreement(now))
+                self.last = ChainSelection(
+                    snap, name, accuracy.score, attempts,
+                    agreement=self._reported_agreement(now),
+                    age_s=age, ceiling_s=self.max_age_s)
                 return self.last
 
-        if best is None:
-            self.last = ChainSelection(None, None, 0.0, attempts)
+        if best is not None:
+            # Nothing cleared the bar. Return the best anyway, flagged, so the
+            # capability ladder and the confidence score can react rather than
+            # the bot silently trading on the worst available data.
+            rank, snap, name = best
+            self._cross_check(snap, name, now)
+            self.last = ChainSelection(
+                snap, name, rank[2], attempts, below_bar=True,
+                agreement=self._reported_agreement(now),
+                age_s=snap.data_age_s, ceiling_s=self.max_age_s)
             return self.last
 
-        # Nothing cleared the bar. Return the best anyway, flagged, so the
-        # capability ladder and the confidence score can react rather than the
-        # bot silently trading on the worst available data.
-        rank, snap, name = best
-        self._cross_check(snap, name, now)
-        self.last = ChainSelection(snap, name, rank[2], attempts, below_bar=True,
-                                   agreement=self._reported_agreement(now))
+        if stalest_fallback is None:
+            self.last = ChainSelection(None, None, 0.0, attempts,
+                                       ceiling_s=self.max_age_s)
+            return self.last
+
+        # Every source is past the ceiling. The freshest of them is handed on
+        # so marks and exits still have a book, flagged so nothing reads it as a
+        # price. No cross-check: comparing a day-old book against a live one
+        # measures the day, not the sources, and that number is carried forward
+        # for ten minutes into cycles that may have a perfectly fresh chain.
+        age, snap, name, score = stalest_fallback
+        self.last = ChainSelection(
+            snap, name, score, attempts, below_bar=True, beyond_ceiling=True,
+            agreement=self._reported_agreement(now),
+            age_s=age, ceiling_s=self.max_age_s)
         return self.last
 
     def _reported_agreement(self, now: dt.datetime) -> Agreement | None:
@@ -465,6 +584,14 @@ class ChainRouter:
             except Exception:
                 continue
             if other is None or not other.quotes:
+                continue
+            if self.max_age_s > 0 and other.data_age_s > self.max_age_s:
+                # The partner is past the ceiling, so the difference between
+                # the two books is mostly the hours between them. Recording it
+                # as a source disagreement would charge `assess_data` for the
+                # time gap -- 10% error zeroes a fifth of the data score -- and
+                # the number is carried forward for ten minutes into cycles
+                # whose own chain is perfectly fresh.
                 continue
             error, compared = compare_snapshots(chosen, other)
             if error is None:
