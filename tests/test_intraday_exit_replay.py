@@ -390,6 +390,34 @@ def test_the_divergence_notes_quote_thresholds_they_read_rather_than_retype():
     assert f"floor of {live['min_open_interest']} is NOT applied" in " ".join(
         DIVERGENCES)
 
+    # Every OTHER threshold a note quotes, the same way, and this is the half
+    # that was missing. The two assertions above pin `min_open_interest` alone,
+    # and the three thresholds they do not reach are exactly the ones the
+    # precedent is about: R4's band retyped as "0.40-0.65" -- the literal R4's
+    # own docstring carried for months -- rendered a note that told the reader
+    # the wrong band while the whole suite stayed green, because a hard-coded
+    # number leaves no `{}` behind for the brace check above to catch. A run
+    # configured away from the shipped figures must say ITS figures.
+    moved = replay_mod.ReplayConfig.from_live_config({
+        "capital": 1000.0, "max_cost_per_contract": 250.0, "min_premium": 0.5,
+        "max_spread_fraction": 0.05, "min_open_interest": 7,
+        "max_concurrent_positions": 1, "max_dte": 45, "cycle_seconds": 60,
+        "single_leg_delta_min": 0.33, "single_leg_delta_max": 0.77,
+        "max_chain_staleness_s": 4242, "max_underlying_staleness_s": 77,
+        "profile": "test"})
+    moved_notes = " ".join(replay_mod._divergences(moved))
+    assert "delta band (0.33-0.77)" in moved_notes, (
+        "R4's band is retyped into the note rather than read from the run")
+    assert "(4242s chain, 77s relative lag)" in moved_notes, (
+        "R9's staleness bounds are retyped into the note")
+    # And the shipped notes carry the shipped figures, not some third set.
+    shipped_notes = " ".join(DIVERGENCES)
+    assert (f"delta band ({live['single_leg_delta_min']}-"
+            f"{live['single_leg_delta_max']})") in shipped_notes
+    assert (f"({live['max_chain_staleness_s']}s chain, "
+            f"{live['max_underlying_staleness_s']}s relative lag)"
+            ) in shipped_notes
+
 
 def test_the_live_risk_rules_refuse_candidates_rather_than_being_skipped(tmp_path):
     """R7 is the gate CLAUDE.md calls "cost gates everything", and it was absent.
