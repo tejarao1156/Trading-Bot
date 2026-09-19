@@ -9,6 +9,23 @@ for** · ⏱️ **only time fixes it** · 🚫 **cannot be fixed by anyone**
 
 ---
 
+> ## 🔵 BUILDING NOW — approved 2026-09-19 02:45 ET
+>
+> | group | what | status |
+> |---|---|---|
+> | **A** | Databento loader → **intraday exit replay driving the LIVE exit code** → margin with its error bar | 🔵 building |
+> | **B** | Webull free tier: real `quote_time` (measured staleness) + greeks 69% → 100% | 🔵 building |
+>
+> Built against **three real OPRA trading days already on disk** (801 MB, paid
+> for) so development costs **$0**. The paid three-month pull ($19.80) happens
+> only after the pipeline is proven, and only by hand — spending is gated behind
+> `TBOT_ALLOW_DATABENTO`, which the build does not have.
+>
+> **Verified before starting:** the cost estimate was wrong by 85% and is
+> corrected ($0.314/day, not $0.218); the spend guard refuses before sending;
+> and `should_exit` is a pure function so the replay drives the real exits
+> rather than a copy.
+
 # 🔴 THE REDS
 
 ## 🔑 Fixed by a Webull production key + OPRA entitlement
