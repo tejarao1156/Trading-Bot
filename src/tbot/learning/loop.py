@@ -120,6 +120,17 @@ class LearningLoop:
     calibration: Calibration | None = None
     horizon_min: int = DEFAULT_HORIZON_MIN
     path: Path | None = None
+    conn: object | None = None
+    """The trade ledger, read-only, so a lesson's MONEY can come from the fills.
+
+    Set by whoever builds the loop; ``None`` is a supported state and not a
+    default to work around. `Outcome.realised_pnl` is the contract's cumulative
+    pool rather than the round trip's own result, so without this `recalibrate`
+    reports every path's net as ``None`` -- unknown, never zero and never the
+    inflated figure. Nothing here ever writes: the money is read, the ledger is
+    not touched.
+    """
+
     # Entry conditions, kept per decision so an outcome can be attributed. Never
     # discarded after a decision settles: `recalibrate` reads the confidence a
     # lesson was taken at from here.
@@ -604,12 +615,26 @@ class LearningLoop:
     # ------------------------------------------------------------- calibrate
     def recalibrate(self, now: dt.datetime, *, band_floors: dict[str, float],
                     source_weights: dict[str, float],
-                    class_direction: dict[str, str]) -> Calibration | None:
+                    class_direction: dict[str, str],
+                    conn=None) -> Calibration | None:
         """Move thresholds toward what actually worked.
 
         Returns ``None`` while the sample is too small, rather than an
         adjustment built on three trades. The calibrator enforces its own
         minimums and this never works around them.
+
+        ``conn`` is the trade ledger, and it is what makes each path's
+        ``net_after_costs`` a measurement rather than a multiple of one.
+        ``Outcome.realised_pnl`` is the CONTRACT'S cumulative pool, so several
+        lots of one contract each carry the position's whole run: measured
+        2026-09-18, ``calibration.json`` recorded
+        ``mean_reversion.net_after_costs = 710.17`` where the ledger's four
+        matching round trips total **$228.67**.
+
+        Falls back to :attr:`conn` on the loop, and with neither the calibrator
+        reports each path's net as ``None`` -- never as the inflated figure and
+        never as zero. `earned_confidence` already refuses to act on ``None``,
+        so the honest answer is also the conservative one.
         """
         if not self.reflections.resolved:
             return None
@@ -620,9 +645,33 @@ class LearningLoop:
             prior_class_direction=class_direction,
             now=now,
             confidence_of={d: e["confidence"] for d, e in self._entry.items()},
+            round_trip_net=self.round_trip_net(conn if conn is not None
+                                               else self.conn),
         )
         self.calibration = cal
         return cal
+
+    @staticmethod
+    def round_trip_net(conn) -> dict[str, float] | None:
+        """``{decision_id: net}`` from the fill ledger, or ``None`` with no store.
+
+        ``None`` rather than ``{}``: an empty mapping would say "every path made
+        nothing", and a missing ledger says nothing at all about what any path
+        made. The two are opposite claims and only one of them can ever be true.
+
+        The join key needs no schema change. A decision is recorded as
+        ``decision_id=order.idempotency_key`` and ``record_order`` writes that
+        same string into ``order_events.idempotency_key``; verified
+        byte-identical on the live store for all 13 round trips.
+        """
+        if conn is None:
+            return None
+        from tbot.storage.ledger_join import join_round_trips
+
+        join = join_round_trips(conn)
+        if not join.available:
+            return None
+        return {did: trip.net for did, trip in join.by_decision.items()}
 
     # ------------------------------------------------------------- durability
     @property
