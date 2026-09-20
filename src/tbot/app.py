@@ -3977,7 +3977,18 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     dashboard.consecutive_loss_halt = streak_halt
     ckpt = Checkpoint(Path(config["sqlite_path"]).with_name("checkpoint.json"))
     learning = LearningLoop(
-        path=Path(config["sqlite_path"]).with_name("lessons.json"))
+        path=Path(config["sqlite_path"]).with_name("lessons.json"),
+        # The trade ledger, and without it the whole ledger join is a
+        # subsystem with no caller. `LearningLoop.conn` has been a supported
+        # field since it was written, `recalibrate` falls back to it, and
+        # NOTHING EVER SET IT: `round_trip_net(None)` returns None, so every
+        # path reported `net_after_costs: null, net_source: "no_ledger"` and
+        # `recorded_venues` could not tier a single lesson. Three modules,
+        # full docstrings, passing tests, zero callers -- the exact shape
+        # CLAUDE.md names. Read-only here: the money and the venue are read,
+        # the ledger is never written. Safe across threads because
+        # `storage.db.connect` opens `check_same_thread=False`.
+        conn=conn)
     restored = learning.load()
     if restored:
         log.info("restored %d prior lessons across %d event classes",

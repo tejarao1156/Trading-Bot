@@ -109,22 +109,27 @@ def test_withdrawing_a_stale_net_is_idempotent():
 def test_every_net_source_the_calibrator_writes_is_one_the_loader_keeps():
     """Drift guard: a new `net_source` would silently withdraw a real number.
 
-    `calibrate` writes `net_source` and `Calibration.from_dict` decides from it
-    whether a row predates the ledger join. If the writer gains a value the
+    `grade_paths` writes `net_source` and `Calibration.from_dict` decides from
+    it whether a row predates the ledger join. If the writer gains a value the
     reader does not know, a freshly MEASURED net is withdrawn on the next
     restart -- the failure in the conservative direction, but still a
     measurement thrown away with no reason anyone can see.
+
+    Anchored at `grade_paths` rather than at `calibrate`: the per-path grading
+    moved out of `calibrate` so the record AT REST could be measured the same
+    way, and this scan silently found nothing afterwards. `assert emitted`
+    caught it, which is why that line is here.
     """
     src = (Path(__file__).resolve().parents[1]
            / "src/tbot/learning/calibration.py").read_text()
-    body = src[src.index("def calibrate("):]
+    body = src[src.index("def grade_paths("):]
     emitted = set(re.findall(r'net_source\s*=\s*"([a-z_]+)"', body))
     emitted |= set(re.findall(r'net,\s*net_source\s*=\s*[^,]+,\s*"([a-z_]+)"',
                               body))
     assert emitted, "no net_source literals found; the scan is out of date"
     assert emitted <= set(MEASURED_NET_SOURCES), (
         f"{sorted(emitted - set(MEASURED_NET_SOURCES))} is written by "
-        f"`calibrate` and not recognised by `from_dict`, so a measured net "
+        f"`grade_paths` and not recognised by `from_dict`, so a measured net "
         f"would be withdrawn on the next restart")
 
 

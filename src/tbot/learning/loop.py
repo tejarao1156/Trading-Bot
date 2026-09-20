@@ -652,6 +652,7 @@ class LearningLoop:
         """
         if not self.reflections.resolved:
             return None
+        ledger = conn if conn is not None else self.conn
         cal = calibrate(
             self.reflections.resolved,
             prior_band_floors=band_floors,
@@ -659,8 +660,14 @@ class LearningLoop:
             prior_class_direction=class_direction,
             now=now,
             confidence_of={d: e["confidence"] for d, e in self._entry.items()},
-            round_trip_net=self.round_trip_net(conn if conn is not None
-                                               else self.conn),
+            round_trip_net=self.round_trip_net(ledger),
+            venue_of=self.recorded_venues(ledger),
+            # The same ledger, asked a second question: not "what did this
+            # decision make" but "where was it executed". Without it every
+            # lesson written before `Reflection.venue` existed is untiered
+            # forever, and `calibrate` -- correctly, on what it was given --
+            # sets it aside. Measured live 2026-09-20: 6 of 13 round trips set
+            # aside, 5 of those 6 recoverable from the ledger as `webull`.
         )
         self.calibration = cal
         return cal
@@ -821,6 +828,55 @@ class LearningLoop:
         if not join.available:
             return None
         return {did: trip.net for did, trip in join.by_decision.items()}
+
+    @staticmethod
+    def recorded_venues(conn) -> dict[str, str] | None:
+        """``{decision_id: venue}`` for round trips executed at ONE real venue.
+
+        The tier a lesson belongs to is what decides whether it may teach
+        anything, and ``lessons.json`` is not where that fact lives -- the fill
+        ledger is. ``Reflection.venue`` was added on 2026-09-17 and the
+        RESOLVED payload learned to persist it a day later, so every lesson
+        written before that carries ``None`` and `calibrate` set all of them
+        aside. MEASURED on the live store, read-only 2026-09-20: 13 FIFO round
+        trips, 13 matching resolved lessons, **6** of them carrying
+        ``venue=None``. One of the six really is untiered evidence --
+        2026-09-14, executed at ``simulator`` -- and the other **five** are
+        ``webull`` fills the ledger has recorded all along.
+
+        Only ``RECORDED`` trips are returned. The other three tiers are left
+        out deliberately, each for its own reason:
+
+        * ``SIMULATED`` -- a venue that was its own counterparty is not
+          evidence about live money, and returning it would re-admit exactly
+          what the tier filter exists to exclude.
+        * ``MIXED`` -- a trip whose halves executed at different venues is not
+          evidence about either one, and ``RoundTrip.venue`` renders it as
+          ``"a->b"``, which is not a venue name and must never be filtered as
+          though it were.
+        * ``UNKNOWN`` -- the ledger has no venue either. Unknown stays unknown;
+          it does not acquire a default on the way through this function.
+
+        ``None`` rather than ``{}`` when there is no store: an empty mapping
+        would say "the ledger knows no venue for any decision", and a missing
+        ledger says nothing at all about any of them. Never raises -- a cycle
+        never raises, and an unreadable ledger leaves every lesson exactly as
+        tiered as it already was.
+        """
+        if conn is None:
+            return None
+        from tbot.storage.ledger_join import RECORDED, join_round_trips, tier_of
+
+        try:
+            join = join_round_trips(conn)
+        except Exception:               # a cycle never raises
+            log.exception("could not read venues from the trade ledger")
+            return None
+        if not join.available:
+            return None
+        return {did: str(trip.venue)
+                for did, trip in join.by_decision.items()
+                if tier_of(trip) == RECORDED and trip.venue}
 
     # ------------------------------------------------------------- durability
     @property
