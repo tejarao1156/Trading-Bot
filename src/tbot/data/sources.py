@@ -33,7 +33,14 @@ from urllib.parse import urlsplit
 
 from tbot.data.chain import ChainSnapshot, parse_cboe
 from tbot.data.chain_router import SourceNotDue
-from tbot.data.fetch import _OVER_CAP, SEC_USER_AGENT, Fetcher, FetchResult
+from tbot.data.fetch import (
+    _MAX_BLOCKING_WAIT_S,
+    _NOT_DUE,
+    _OVER_CAP,
+    SEC_USER_AGENT,
+    Fetcher,
+    FetchResult,
+)
 from tbot.data.news import NewsItem, TimestampKind, TimestampPrecision, origin_from_url
 from tbot.market_calendar import ET as EASTERN
 
@@ -1120,50 +1127,108 @@ fires, so it costs the cycle the cap and nothing more.
 # 485-487 items on every one of those ten cycles, capped or not.
 _PENDING: dict[str, cf.Future] = {}
 
-# Which member of a shared-host group gets first refusal on that host's slot.
+# How many slots each shared host has actually granted, by netloc.
+# `_turn_holder` turns that count into whose turn it is.
 #
 # **Two of three feeds never fetched once.** `_claim_slot` gives the host's next
 # request to whoever asks first, and whoever asks first is whoever the pool
 # started first, which is submission order. Measured on the three `nhtsa_*`
-# specs over 60 cycles with a floor above the fetcher's blocking threshold:
+# specs over 60 stages with a floor above the fetcher's blocking threshold:
 # `nhtsa_model_y` won all 15 available slots and the other two won none -- so
 # two thirds of the recall coverage was a component built, tested and never
 # called, and the health panel would have shown both as UNKNOWN for ever while
 # nothing looked wrong.
 #
-# Incremented per stage rather than derived from the clock so it advances once
-# per poll however fast the caller is going. Only the *submission* order moves;
-# the reduction still walks `specs`, so what a cycle returns is unchanged.
-_TURN = 0
+# **The first attempt at this rotated submission order once per stage, and at
+# the shipped cadence it moved which feed starved without stopping the
+# starvation.** A stage runs every `cycle_seconds` -- 60 by default -- while
+# api.nhtsa.gov opens its slot once every `min_interval_s` = 900s, so a slot
+# exists on one stage in fifteen. Rotating per stage means the offset at every
+# slot opportunity is `15k mod 3`, which is 0 for every k: the same member took
+# every slot for ever. Measured with the real `fetch_news` and a real `Fetcher`
+# over 90 stages at 60s against a 900s floor: 6 slots, all six to one feed, the
+# other two left at UNKNOWN -- identical to the defect it was meant to remove.
+# The test could not see it because it called `fetcher._last_call.clear()`
+# before every stage, manufacturing one slot per stage, a regime production
+# never runs in.
+#
+# So the turn moves **once per slot actually consumed**, not once per stage.
+# Nothing else divides evenly into anything: at 60s or 70s, at a 900s floor or
+# a 30s one, each member takes one slot and hands the turn on.
+#
+# Two consequences, both deliberate:
+#
+# * A member that is not the turn holder does not ask at all. It used to ask
+#   and be refused by the fetcher, which is the same request count and the same
+#   items -- the refusal replays what that feed last returned either way -- but
+#   it made the winner depend on which worker thread reached the fetcher's lock
+#   first. Deciding it here makes it deterministic.
+# * A stage where the host is not due consumes no slot, so the turn does not
+#   move. The holder keeps asking until it gets through; otherwise a group
+#   would rotate freely between openings and land on an arbitrary member.
+_SLOTS_TAKEN: dict[str, int] = {}
 
 
-def _submission_order(enabled: list[SourceSpec], turn: int) -> list[SourceSpec]:
-    """``enabled``, with each shared-host group rotated by ``turn``.
+def _contended_hosts(enabled: list[SourceSpec]) -> dict[str, list[SourceSpec]]:
+    """Shared-host groups whose floor is too long for one stage to share.
 
-    Feeds on their own host keep their position exactly -- a group of one
-    rotates to itself -- because the order of the rest is what decides which
-    feeds are in the first wave of workers, and that should not wander from
-    cycle to cycle for feeds that are not competing for anything. Only a group
-    actually contending for one host's slot moves, and it moves as a block, so
-    its members take the slot in turn instead of by list position.
+    Sharing a host is not by itself contention. A group whose per-host floor is
+    at or below the fetcher's `_MAX_BLOCKING_WAIT_S` is staggered *inside* one
+    stage -- the second member waits its second and fetches -- so every member
+    gets through every stage and nothing needs a turn. Only a floor above that
+    threshold turns the host into a single slot that one feed takes and the
+    others are skipped on, and only those groups are rotated.
 
-    Rotating the whole list would share the slot equally well and would also
-    reshuffle the wave every cycle, which is why this is per host group rather
-    than global.
+    The floor is read as the longest any member declares, which is the
+    conservative reading: `app.build` calls `set_rate_limit` once per spec, so
+    the host ends up with whichever member is last in the list, and treating a
+    group as contended when it is not costs one member one stage of latency,
+    while the opposite mistake is the starvation above.
     """
-    groups: dict[str, list[int]] = {}
-    for index, spec in enumerate(enabled):
-        groups.setdefault(urlsplit(spec.url).netloc, []).append(index)
+    groups: dict[str, list[SourceSpec]] = {}
+    for spec in enabled:
+        groups.setdefault(urlsplit(spec.url).netloc, []).append(spec)
+    return {host: members for host, members in groups.items()
+            if len(members) > 1
+            and max(m.min_interval_s for m in members) > _MAX_BLOCKING_WAIT_S}
 
-    order = list(range(len(enabled)))
-    for positions in groups.values():
-        if len(positions) < 2:
-            continue
-        offset = turn % len(positions)
-        rotated = positions[offset:] + positions[:offset]
-        for slot, source in zip(positions, rotated, strict=True):
-            order[slot] = source
-    return [enabled[i] for i in order]
+
+def _turn_holder(host: str, members: list[SourceSpec]) -> SourceSpec:
+    """The one member of ``members`` allowed to ask ``host`` this stage."""
+    return members[_SLOTS_TAKEN.get(host, 0) % len(members)]
+
+
+def _turn_moves_on(host: str) -> None:
+    """Hand the host's turn to the next member. Called once per slot consumed.
+
+    Counted rather than wrapped, and the modulo is taken in `_turn_holder`
+    instead. A wrapped counter cannot be told apart from a stage counter at the
+    shipped cadence -- 90 stages and 6 slots are both 0 mod 3 -- so the wrapped
+    form let a test assert the fix while the defect was reinstated. What this
+    number means is "slots this host has actually granted", which is a fact
+    about the host and is worth being able to read.
+    """
+    _SLOTS_TAKEN[host] = _SLOTS_TAKEN.get(host, 0) + 1
+
+
+def _deferred(spec: SourceSpec, host: str, holder: str) -> cf.Future:
+    """A finished future meaning "not this feed's turn on ``host``".
+
+    Shaped exactly like a not-due skip from the fetcher, because it is one: the
+    host's crawl delay has not produced enough slots for every feed on it, and
+    the caller's answer to both is to replay what this feed last returned.
+    Nothing is written against health -- the feed was not asked, so it has
+    neither answered nor failed, and `Status.UNKNOWN` until its first turn is
+    the honest reading rather than an optimistic one.
+    """
+    future: cf.Future = cf.Future()
+    future.set_result((
+        FetchResult(spec.url, _NOT_DUE, None,
+                    error=f"{host} has one slot per {spec.min_interval_s:.0f}s "
+                          f"and it is {holder}'s turn"),
+        None))
+    return future
+
 
 _POOL: cf.ThreadPoolExecutor | None = None
 _POOL_WORKERS = 0
@@ -1263,19 +1328,30 @@ def fetch_news(
     cap = max(0.0, float(stage_deadline_s))
     deadline = time.monotonic() + cap
 
-    global _TURN
     enabled = [spec for spec in specs if spec.enabled]
     futures: dict[str, cf.Future] = {}
-    # Submitted in rotated order so a host with more than one feed on it does
-    # not hand its only slot to the same feed for ever -- see `_TURN`. The
-    # reduction below still walks `enabled`, so this changes who asks first and
-    # nothing about what this function returns.
-    _TURN += 1
-    for spec in _submission_order(enabled, _TURN):
+    # A host that can answer one feed per quarter of an hour does not get asked
+    # by three of them. Whose turn it is, is decided here rather than left to
+    # whichever worker thread reaches the fetcher's lock first -- see
+    # `_SLOTS_TAKEN`, and the starvation that cost two of three recall feeds every
+    # slot they were ever entitled to.
+    contended = _contended_hosts(enabled)
+    holders = {host: _turn_holder(host, members).name
+               for host, members in contended.items()}
+    for spec in enabled:
         pending = _PENDING.get(spec.name)
-        if pending is None:
-            pending = _pool(workers).submit(_poll_one, fetcher, spec, now)
-            _PENDING[spec.name] = pending
+        if pending is not None:
+            # Still in flight from an earlier stage, turn or no turn: the
+            # request exists, the slot is already spent on it, and dropping the
+            # future would strand the body it is about to bring back.
+            futures[spec.name] = pending
+            continue
+        host = urlsplit(spec.url).netloc
+        if host in contended and holders[host] != spec.name:
+            futures[spec.name] = _deferred(spec, host, holders[host])
+            continue
+        pending = _pool(workers).submit(_poll_one, fetcher, spec, now)
+        _PENDING[spec.name] = pending
         futures[spec.name] = pending
 
     if futures:
@@ -1304,6 +1380,8 @@ def fetch_news(
             continue
 
         _PENDING.pop(spec.name, None)
+        host = urlsplit(spec.url).netloc
+        members = contended.get(host)
         try:
             result, parsed = future.result()
         except Exception as exc:
@@ -1314,9 +1392,23 @@ def fetch_news(
             results[spec.name] = FetchResult(
                 spec.url, 0, None, error=f"{type(exc).__name__}: {exc}")
             items.extend(_LAST_ITEMS.get(spec.name, ()))
+            # The turn moves on anyway. Whether the request happened before the
+            # raise is not knowable from here, and a feed whose parser always
+            # throws would otherwise hold its host's turn for ever -- which is
+            # the same starvation this rotation exists to remove, reintroduced
+            # through the error path.
+            if members is not None and holders[host] == spec.name:
+                _turn_moves_on(host)
             continue
 
         results[spec.name] = result
+        # A slot the host actually granted is a slot this feed has had. A
+        # not-due skip granted nothing, so the holder keeps its turn and asks
+        # again next stage; anything else -- a 200, a 304, a refusal, a
+        # timeout -- consumed the opening and hands the turn to the next member.
+        if (members is not None and holders[host] == spec.name
+                and not result.not_due):
+            _turn_moves_on(host)
         if parsed is None:
             # Three cases, one answer. A 304 means "unchanged since you last
             # asked"; a not-due result means we deliberately did not ask,
