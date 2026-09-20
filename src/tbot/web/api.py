@@ -52,7 +52,7 @@ from tbot.data.news import (
     score_cluster,
 )
 from tbot.engine import CycleResult
-from tbot.market_calendar import ET, session_for
+from tbot.market_calendar import ET, age_at_least_s, session_for
 from tbot.ops import instance_lock
 from tbot.ops.health import SourceRegistry
 from tbot.research.lab_heartbeat import sentence as lab_sentence
@@ -3130,6 +3130,15 @@ def _age_at_least_s(snap, now: dt.datetime) -> float | None:
     this returns the larger of the two: the vendor's claim, and time since the
     most recent close. `None` when there is nothing to reason about.
 
+    **The arithmetic is not here any more, and that is the point.** It lives in
+    `market_calendar.age_at_least_s`, because two other places must read the
+    same number or they are not the same gate: `risk.rules.r9_quote_freshness`,
+    which decides what may be traded, and `ChainRouter.max_age_s`, whose own
+    docstring claims to mirror it. A dashboard that told a different story from
+    the gates would be the "looks fine while the feed is dead" failure with the
+    honest number one function away. This is the adapter that reads the two
+    fields off a snapshot; the calendar reasoning is shared.
+
     Never raises: a header that cannot render is worse than one reading an
     assumed age.
     """
@@ -3138,27 +3147,14 @@ def _age_at_least_s(snap, now: dt.datetime) -> float | None:
     claimed = getattr(snap, "data_age_s", None)
     if claimed is None:
         return None
-    # A measured age is the real thing and needs no floor.
-    if getattr(snap, "age_is_measured", False):
-        return float(claimed)
     try:
-        today = session_for(now.astimezone(ET).date())
-        if today is not None and today.open <= now.astimezone(ET) <= today.close:
-            # In session: the assumption is the best available answer.
-            return float(claimed)
-        # Otherwise walk back to the most recent close. Ten days covers a long
-        # holiday weekend; beyond that the floor is simply not applied rather
-        # than guessed at.
-        probe = now.astimezone(ET)
-        for _ in range(10):
-            sess = session_for(probe.date())
-            if sess is not None and sess.close <= now.astimezone(ET):
-                return max(float(claimed),
-                           (now.astimezone(ET) - sess.close).total_seconds())
-            probe -= dt.timedelta(days=1)
+        return age_at_least_s(
+            float(claimed), now,
+            # A measured age is the real thing and needs no floor.
+            measured=bool(getattr(snap, "age_is_measured", False)))
     except Exception:
         log.exception("could not floor the book age; reporting the claim")
-    return float(claimed)
+        return float(claimed)
 
 
 def _fee_basis_now() -> dict[str, Any]:
@@ -3725,6 +3721,14 @@ def create_app(state: DashboardState) -> FastAPI:
         return {
             "available": snap is not None,
             "book_age_s": getattr(snap, "data_age_s", None) if snap else None,
+            # The floor, and it is the number the panel leads with. This panel's
+            # whole subject is "how old the book really is", and it was reading
+            # `data_age_s` -- the assumed 900 that is stamped whether the market
+            # is open or shut. At 22:21 ET it printed "15 min" about a book
+            # frozen since the 16:00 close: 6.4 hours, understated 25x, in the
+            # one panel written to prevent exactly that. Same function as the
+            # header, the router ceiling and R9; see `_age_at_least_s`.
+            "book_age_at_least_s": _age_at_least_s(snap, dt.datetime.now(dt.UTC)),
             "book_age_is_measured": (getattr(snap, "age_is_measured", None)
                                      if snap else None),
             "book_spot": book_spot,
@@ -4008,7 +4012,18 @@ def create_app(state: DashboardState) -> FastAPI:
 
     @app.get("/api/health")
     def health() -> list[dict[str, Any]]:
-        """Every source, with the age of its content. Stale is always visible."""
+        """Every source, with the age of its content. Stale is always visible.
+
+        Two ages, never one. ``staleness_s`` is the wall clock -- the honest
+        answer to "when did this feed last say anything" -- and
+        ``effective_staleness_s`` is the figure the status was actually decided
+        on, which outside trading hours is smaller because a weekday cadence
+        says nothing about a Sunday. A panel showing only the second would be
+        the "looks fine while the feed is dead" failure with the fix's name on
+        it, and one showing only the first cannot explain why a feed 13,681
+        seconds behind reads healthy. ``staleness_basis`` says in words which
+        clock was used, so the page never has to infer it.
+        """
         if state.registry is None:
             return []
         now = dt.datetime.now(dt.UTC)
@@ -4019,8 +4034,15 @@ def create_app(state: DashboardState) -> FastAPI:
                 "critical": h.critical,
                 "sparse": h.sparse,
                 "staleness_s": h.staleness_s(now),
+                # The age the status was judged on, and the words for why.
+                "effective_staleness_s": h.effective_staleness_s(now),
+                "staleness_basis": h.staleness_basis(now),
                 "expected_gap_s": h.expected_gap_s,
                 "consecutive_failures": h.consecutive_failures,
+                # The other half of "a 200 is not health": successful fetches
+                # in a row that parsed into nothing anyone could use.
+                "consecutive_unusable": h.consecutive_unusable,
+                "unusable_limit": h.unusable_limit,
                 "detail": h.detail,
             }
             for name, h in sorted(state.registry.sources.items())

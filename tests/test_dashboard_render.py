@@ -657,7 +657,7 @@ def test_a_delayed_underlying_is_not_rendered_as_what_TSLA_actually_is():
                'correction_available:false,shifted_count:0,'
                'correction_refused_because:"the underlying print is '
                'as delayed as its own option book"}')
-    html = _node_eval(["esc", "freshSummary"], f"freshSummary({delayed})")
+    html = _node_eval(["esc", "ago", "freshSummary"], f"freshSummary({delayed})")
     assert "TSLA actually" not in html, \
         "a print as old as the book is not what TSLA actually is"
     assert "delayed" in html and "warn" in html, "and it is not visibly stale"
@@ -671,7 +671,7 @@ def test_a_delayed_underlying_is_not_rendered_as_what_TSLA_actually_is():
             'spot_disagreement:0.02,underlying_last_is_realtime:true,'
             'correction_available:true,correction_refused_because:null,'
             'shifted_count:2}')
-    html = _node_eval(["esc", "freshSummary"], f"freshSummary({live})")
+    html = _node_eval(["esc", "ago", "freshSummary"], f"freshSummary({live})")
     assert "TSLA actually" in html, "a live print is still the live print"
     assert "$+3.00" in html
     assert "applied to 2 marks" in html

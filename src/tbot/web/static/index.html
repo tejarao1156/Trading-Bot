@@ -940,18 +940,41 @@ function sessionChip(s,open){
 // age is a vendor-policy assumption rather than a published timestamp — while
 // the header printed the spot off it with no mark at all. Stale data is always
 // visibly stale, and an assumed age never renders as a measured one.
+// `age_at_least_s`, not `data_age_s`, and the two disagree by up to 238x. The
+// chip beside the header already reads the floor; this one did not, so the
+// page told two different stories about the same book in the same row of
+// chips: "TSLA $364.37 (≥6.4h old)" next to "chain 15m". Measured over all
+// 6,120 rows of the live chain_summary, 4,064 of the 6,054 that cleared the
+// 1,200s ceiling on the vendor's claim were really past it -- one of them
+// (2026-09-14T07:35:49Z, nasdaq_chain) claiming 900s about a 59.6-hour book.
+//
+// The floor is inert inside a session, measured: 0 of the 1,902 in-session
+// rows change. So this is only ever different out of hours, which is exactly
+// when "stale data is always visibly stale" is load-bearing.
 function chainChip(mk){
   if(!mk||!mk.available)
     return {text:"chain —", cls:"", title:"no chain snapshot yet"};
   const measured = mk.age_is_measured!==false;
+  // Unknown is not zero: fall back to the vendor's claim when the floor is
+  // absent, rather than drawing a missing age as a fresh one.
+  const secs = mk.age_at_least_s!=null ? mk.age_at_least_s : mk.data_age_s;
+  // "at least" when the number is a floor rather than a reading, so the chip
+  // never states a precision it cannot support.
+  const approx = measured ? "" : "≥";
+  const floored = mk.age_at_least_s!=null && mk.data_age_s!=null
+                  && mk.age_at_least_s > mk.data_age_s + 1;
   const basis = measured
     ? "age measured from the feed's own published timestamp"
     : `age assumed: this feed publishes none, so ${ago(mk.assumed_delay_s)} of `
       +`vendor delay is assumed rather than measured`;
+  const why = floored
+    ? ` — the market has been shut since the last close, so this book cannot `
+      +`be younger than ${ago(secs)}; the vendor still claims ${ago(mk.data_age_s)}`
+    : "";
   return {
-    text:"chain "+ago(mk.data_age_s)+(measured?"":" (assumed)")+(mk.stale?" STALE":""),
-    cls: mk.stale?"dead":(measured?"live":"warn"),
-    title: basis+(mk.stale?" — past the bot's own max_chain_staleness_s bound":""),
+    text:"chain "+approx+ago(secs)+(measured?"":" (assumed)")+(mk.stale?" STALE":""),
+    cls: (mk.stale||floored)?"dead":(measured?"live":"warn"),
+    title: basis+why+(mk.stale?" — past the bot's own max_chain_staleness_s bound":""),
   };
 }
 
@@ -1796,8 +1819,23 @@ function renderDrive(d){
 function freshSummary(f){
   // The freshness summary as markup, pure so it can be run in a test rather
   // than grepped. The panel below only puts it in the page.
-  const age=f.book_age_s==null?"unknown":`${Math.round(f.book_age_s/60)} min`;
-  const measured=f.book_age_is_measured?"measured":"assumed";
+  //
+  // The age shown is the FLOOR, not `book_age_s`. This panel's whole subject
+  // is "how old the book really is", and it was rendering the one number in
+  // the payload that is a vendor policy rather than an age: the assumed 900,
+  // stamped whether the market is open or shut, and `Math.round(x/60)+" min"`
+  // then printed 6.4 hours as "384 min". Both halves are wrong in the same
+  // direction, in the panel written to stop exactly that.
+  const secs=f.book_age_at_least_s!=null?f.book_age_at_least_s:f.book_age_s;
+  const floored=f.book_age_at_least_s!=null&&f.book_age_s!=null
+                &&f.book_age_at_least_s>f.book_age_s+1;
+  const age=secs==null?"unknown":(floored?"at least ":"")+ago(secs);
+  // Three states, not two. A floored age is neither the vendor's measurement
+  // nor its assumption: it is what the exchange calendar proves, and saying
+  // "assumed" about it would understate what is known.
+  const measured=f.book_age_is_measured?"measured"
+    :(floored?"floored by the exchange calendar; the feed claims "+ago(f.book_age_s)
+             :"assumed");
   const div=f.spot_divergence==null?"—":`$${f.spot_divergence>=0?"+":""}${f.spot_divergence.toFixed(2)}`;
   const dis=f.spot_disagreement==null?"unknown":`$${f.spot_disagreement.toFixed(2)}`;
   // The veto: above $0.75 the correction is measured to be worse than nothing.
@@ -1826,13 +1864,64 @@ function freshSummary(f){
         ? "not applied — "+corrWhy
         : (f.shifted_count?"applied to "+f.shifted_count+" mark"+(f.shifted_count===1?"":"s")
                           :"available"));
-  return `<dt>option book</dt><dd class="${f.book_age_s>=600?"warn":""}">${esc(age)} old (${esc(measured)})</dd>`
+  return `<dt>option book</dt><dd class="${secs>=600?"warn":""}">${esc(age)} old (${esc(measured)})</dd>`
     +`<dt>book thinks TSLA is</dt><dd>${f.book_spot==null?"—":"$"+f.book_spot.toFixed(2)}</dd>`
     +`<dt>${esc(lastLabel)}</dt><dd class="${delayed?"warn":""}">${esc(last)}</dd>`
     +`<dt>the book is behind by</dt><dd class="${delayed?"warn":(Math.abs(f.spot_divergence||0)>1?"warn":"")}">${esc(behind)}</dd>`
     +`<dt>spot sources differ</dt><dd class="${vetoed?"warn":""}">${esc(dis)}${vetoed?" — correction vetoed":""}</dd>`
     +`<dt>correction</dt><dd class="${f.correction_available===false?"warn":""}">${esc(corr)}</dd>`
     +`<dt>decisions act on</dt><dd>${esc(f.acting_on||"recorded")} prices</dd>`;
+}
+
+// One source's row in Source health. Pure, so the suite can run it rather
+// than grep the markup.
+//
+// The row used to show the wall clock alone, which could not explain itself in
+// either direction. On Sunday 2026-09-20 at 05:20 UTC `cboe_delayed` sat at
+// 13,681s against a 900s cadence and read DEAD -- and it was answering, with a
+// weekday cadence judged against a weekend. The status is now decided on
+// `effective_staleness_s`, so showing only `staleness_s` would leave a healthy
+// feed beside a huge number with nothing joining them, and showing only the
+// effective figure would hide a genuinely silent feed behind a frozen clock:
+// "a dashboard that looks fine while the feed is dead is worse than one that is
+// obviously broken." Both are shown, and `staleness_basis` says which decided.
+function healthRow(h){
+  const wall=h.staleness_s==null?"—":ago(h.staleness_s);
+  // Shown only when the two differ, so an ordinary trading day reads exactly
+  // as it did. Unknown is not zero: an absent effective age falls back to the
+  // wall clock rather than to a dash that would read as "fresh".
+  const eff=h.effective_staleness_s;
+  const corrected=eff!=null&&h.staleness_s!=null&&eff<h.staleness_s-1;
+  const shown=corrected
+    ?`${wall} <span class="muted">(${ago(eff)} of market time)</span>`
+    :wall;
+  // The empty-200 counter, visible before it bites rather than only after.
+  // `bing_news` answered 200 with zero items for hours while supplying 90.5%
+  // of the news corpus, and no panel said so.
+  // Counted against its own limit, because "2x empty" alone does not say how
+  // close to degrading it is. The limit was served and rendered nowhere, which
+  // is the defect this panel's own test file names as its model.
+  const lim=h.unusable_limit;
+  const empty=(h.consecutive_unusable||0)>0
+    ?` <span class="warn">${h.consecutive_unusable}x empty`
+      +`${lim?` of ${lim}`:""}</span>`:"";
+  // The failure counter, drawn the same way. `detail` carries the last error
+  // text and was the only thing shown, so a source failing repeatedly looked
+  // exactly like one that failed once and recovered.
+  const failed=(h.consecutive_failures||0)>0
+    ?` <span class="warn">${h.consecutive_failures}x failed</span>`:"";
+  const title=esc([h.staleness_basis||"",
+    h.expected_gap_s==null?"":`cadence ${ago(h.expected_gap_s)} (p90)`,
+    h.detail||""].filter(Boolean).join(" · "));
+  // `·sparse` beside `·crit`: a sparse row is judged on request success, not
+  // content age, so its age column is not evidence of anything and the operator
+  // has to be able to see which rows those are. Tesla files 8-Ks a median of 21
+  // days apart, and a 60-day age on that row is normal rather than alarming.
+  return `<td title="${title}"><span class="dot ${h.status}"></span>${esc(h.source)}`
+    +`${h.critical?' <span class="muted">·crit</span>':''}`
+    +`${h.sparse?' <span class="muted">·sparse</span>':''}</td>`
+    +`<td class="muted">${esc(h.status)}${empty}${failed}</td>`
+    +`<td class="muted" title="${title}">${shown}</td>`;
 }
 
 function renderFreshness(f){
@@ -2694,8 +2783,7 @@ async function refresh(){
   const hb=$("health");hb.innerHTML="";
   for(const h of (hp||[])){
     const tr=document.createElement("tr");
-    tr.innerHTML=`<td><span class="dot ${h.status}"></span>${h.source}${h.critical?' <span class="muted">·crit</span>':''}</td>`
-      +`<td class="muted">${h.status}</td><td class="muted">${h.staleness_s==null?"—":ago(h.staleness_s)}</td>`;
+    tr.innerHTML=healthRow(h);
     hb.appendChild(tr);
   }
   const pb=$("positions");pb.innerHTML="";

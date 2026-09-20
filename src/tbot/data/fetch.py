@@ -183,10 +183,25 @@ class Fetcher:
         ``registry.sources[...].record_success`` directly because the parse may
         be running on a news worker thread, and a ``SourceHealth`` is a plain
         mutable record that nothing else serialises.
+
+        **``content_ts is None`` here means the parse produced nothing usable**,
+        and that is a measurement rather than an inference. This is only ever
+        called on a fresh body -- never on a 304, a not-due skip or a failure --
+        and its one caller passes
+        ``max((i.published_ts for i in parsed if i.published_ts), default=None)``.
+        So ``None`` says: of everything in this body, not one item carried a
+        publication time. An item with no time is dropped by ``cluster_items``
+        before it can corroborate anything, so zero *timestamped* items and zero
+        items that reach the trading path are the same number.
+
+        That is the second half of "a 200 response is not health", and it was
+        missing: ``bing_news`` returns 200 with 662 bytes and zero items, and
+        every one of those polls was recorded as an unqualified success.
         """
         with self._lock:
             if (health := self.registry.sources.get(source)) is not None:
-                health.record_success(now, content_ts=content_ts)
+                health.record_success(now, content_ts=content_ts,
+                                      usable=content_ts is not None)
 
     def record_unusable(self, source: str, now: dt.datetime, detail: str) -> None:
         """Record a 200 whose body carried nothing readable, as a failure.

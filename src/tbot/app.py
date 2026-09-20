@@ -3838,6 +3838,23 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
                     getattr(selection.snapshot, "liveness_ts", None)
                     if (selection.snapshot is not None
                         and attempt.name == selection.chosen) else None)
+                # `attempt.age_s`, NEVER `attempt.ceiling_age_s`. The second is
+                # the calendar floor -- the vendor's claim raised to the time
+                # since the last close -- and it is the right figure for what
+                # the router may prefer and for what the page displays. It is
+                # the wrong figure here, because `content_ts` is documented as
+                # "the newest content this source published" and no publisher
+                # said it. MEASURED at Friday 22:21 ET with the floored age
+                # wired in by mistake: `age_s` 900 -> 22,860, and this record's
+                # `last_content_ts` moved from 22:06 to 16:00:00 -- the exchange
+                # close, served to /api/health as though Cboe had stamped it.
+                #
+                # STATED, because it is an assumption and not a measurement:
+                # where `attempt.age_measured` is False -- which is every row of
+                # the live store, all 6,120 of them -- this timestamp is the
+                # source's declared delay subtracted from now, not something the
+                # source published. `liveness_ts` above is the real stamp and is
+                # preferred whenever it exists.
                 content = stamped_at or (
                     now - dt.timedelta(seconds=max(0.0, attempt.age_s)))
                 health.record_success(now, content_ts=content)
