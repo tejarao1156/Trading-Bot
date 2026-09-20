@@ -60,6 +60,8 @@ __all__ = [
     "DEFAULT_EXIT_TOLERANCE_S",
     "ResolveSummary",
     "ShadowStats",
+    "independent_n",
+    "independent_rows",
     "record_forward_cycle",
     "resolve_due",
     "stats_for",
@@ -281,6 +283,101 @@ class ShadowStats:
     mean_pnl_pct: float | None
     median_pnl_pct: float | None
     ci95: tuple[float, float] | None
+    """Wilson 95% over every graded row, CORRELATED ones included.
+
+    Kept because it is what the existing reader prints, and it is the honest
+    description of the raw stream -- but it is not a statement about how much
+    is known. On the live record it is computed over 108 rows describing 3
+    hold windows. Read ``ci95_independent`` beside it, never this alone.
+    """
+
+    independent_wins: int = 0
+    ci95_independent: tuple[float, float] | None = None
+    """The same interval over the non-overlapping subset, which is the one a
+    reader can act on.
+
+    MEASURED live, read-only 2026-09-20, ``signal='opening_drive'``:
+    **[1.4%, 9.1%]** over 108 correlated rows (4 won) against
+    **[6.1%, 79.2%]** over the 3 hold windows those rows describe (1 won) --
+    7.7 points wide against 73.1, so the published interval was **9.5x too
+    narrow**. The first reads as "this signal is definitively bad"; the second
+    reads as "nobody knows yet", and only the second is supportable from three
+    windows."""
+
+
+def independent_n(rows) -> int:
+    """How many NON-OVERLAPPING hold windows this set of predictions contains.
+
+    **The previous implementation could never collapse anything, and the
+    number it published was the one that widens every claim.** It was
+    ``len({r.resolve_after for r in graded})``, and ``resolve_after`` is
+    ``result.at + hold`` -- computed once per CYCLE in
+    :func:`record_forward_cycle`. The cycle loop runs every 60 seconds and the
+    hold is two hours, so 120 consecutive cycles predicting the same three
+    contracts produce 120 distinct keys describing 120 windows that overlap
+    almost entirely. The set collapsed the ranked candidates *within* one cycle
+    and nothing else, which is the one axis along which they were already
+    unique.
+
+    MEASURED on the live ledger, read-only 2026-09-19,
+    ``signal='opening_drive'``: 108 graded rows, 108 distinct ``resolve_after``
+    values, 108 distinct ``cycle_at`` values -- and **3** non-overlapping
+    windows, over 3 contracts and 2 market dates spanning 25.4 hours. A Wilson
+    interval built on 108 is roughly ``sqrt(108/3)`` = **6x too narrow** as the
+    interval on 3, and it is narrow in the direction that admits a claim.
+
+    The measurement is the classic interval sweep -- earliest *end* first, keep
+    a window only when it starts at or after the last kept window's end -- over
+    each row's own observed interval ``[cycle_at, resolve_after)``. That needs
+    no ``hold_hours``: both ends are recorded columns, so a row with an
+    unrecorded hold is still measured exactly rather than assumed.
+
+    **Where the PRD's recipe is wrong, stated rather than quietly worked
+    around.** ``docs/PRD-fixes-today.md`` §1.5 says to *use*
+    :func:`tbot.learning.evidence.independent_windows` here. That function is
+    ``bars // hold_bars`` -- the same arithmetic, on a REGULAR bar grid, which
+    this stream is not. Applied directly it answers the wrong question twice
+    over:
+
+    * fed a row count it returns ``108 // 120 = 0``, which is not "no
+      evidence";
+    * fed the observed span it returns ``91512s // 7200s = 12``, because the
+      live 25.4-hour span contains an overnight closure and a restart. Twelve
+      windows *could* have existed; three were observed, and a count of
+      windows nobody observed is exactly the invention this repository's
+      data-honesty rule forbids.
+
+    It was also tried here as a defensive CEILING and removed, because it can
+    never bind and dead code that looks like a safety check is worse than
+    none: ``k`` disjoint intervals of at least ``h`` each need at least
+    ``k*h`` of span, so the sweep is already ``<= span // h`` by construction.
+    The helper is instead used as the ORACLE this function is tested against
+    -- on a regular contiguous grid the two must agree exactly, which is
+    `test_the_sweep_agrees_with_independent_windows_on_a_regular_grid`.
+    """
+    return len(independent_rows(rows))
+
+
+def independent_rows(rows) -> list:
+    """The non-overlapping subset :func:`independent_n` counts.
+
+    Returned rather than only counted so the interval can be computed over the
+    same observations the count claims, instead of over the correlated stream
+    beside it. Deterministic: the sweep sorts on
+    ``(resolve_after, cycle_at)`` -- values, never the rows -- and Python's
+    sort is stable, so one input always yields one subset.
+    """
+    ordered = [r for r in rows
+               if getattr(r, "cycle_at", None) is not None
+               and getattr(r, "resolve_after", None) is not None]
+    ordered.sort(key=lambda r: (r.resolve_after, r.cycle_at))
+    kept: list = []
+    frontier = None
+    for r in ordered:
+        if frontier is None or r.cycle_at >= frontier:
+            kept.append(r)
+            frontier = r.resolve_after
+    return kept
 
 
 def stats_for(rows) -> ShadowStats:
@@ -292,14 +389,13 @@ def stats_for(rows) -> ShadowStats:
     prediction into "loss" or excluding it silently are the two ways this
     number lies.
 
-    ``independent_n`` is the count of non-overlapping cycles: consecutive
-    predictions from the same signal whose holds overlap are correlated
-    observations, not independent ones, exactly as
-    :func:`tbot.learning.evidence.independent_windows` treats overlapping bars.
-    Approximated here by keeping one observation per
-    ``resolve_after`` (i.e. one per hold-window that has actually closed)
-    rather than one per cycle, since two cycles a minute apart before the same
-    hold elapses are reporting the *same* window, not two of them.
+    ``independent_n`` is the count of non-overlapping hold windows among the
+    GRADED rows -- see :func:`independent_n`, which measures it. Consecutive
+    predictions whose holds overlap are correlated observations, not
+    independent ones, and ``ci95`` beside it is a descriptive interval computed
+    on the raw graded count: the two are deliberately different numbers, and
+    :mod:`scripts.shadow_report` prints both so neither can be mistaken for the
+    other.
     """
     n = len(rows)
     unknown = sum(1 for r in rows if r.resolution == "UNKNOWN")
@@ -311,11 +407,15 @@ def stats_for(rows) -> ShadowStats:
     mean_pct = (sum(pcts) / len(pcts)) if pcts else None
     median_pct = _median(pcts) if pcts else None
     ci95 = wilson_interval(wins, len(graded)) if graded else None
-    independent_n = len({r.resolve_after for r in graded})
-    return ShadowStats(n=n, independent_n=independent_n, wins=wins,
+    indep = independent_rows(graded)
+    indep_wins = sum(1 for r in indep if r.resolution == "WIN")
+    return ShadowStats(n=n, independent_n=len(indep), wins=wins,
                        losses=losses, unknown=unknown, win_rate=win_rate,
                        mean_pnl_pct=mean_pct, median_pnl_pct=median_pct,
-                       ci95=ci95)
+                       ci95=ci95, independent_wins=indep_wins,
+                       ci95_independent=(wilson_interval(indep_wins,
+                                                         len(indep))
+                                         if indep else None))
 
 
 def _median(xs: list[float]) -> float:

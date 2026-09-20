@@ -92,7 +92,14 @@ def main(argv: list[str] | None = None) -> int:
                  f"{stats.win_rate:.1%}")
             lo, hi = stats.ci95
             print(f"  95% CI (Wilson, uncorrected -- a descriptive interval, "
-                 f"not the evidence gate): [{lo:.1%}, {hi:.1%}]")
+                 f"not the evidence gate): [{lo:.1%}, {hi:.1%}] over "
+                 f"{stats.wins + stats.losses} CORRELATED rows")
+            ilo, ihi = stats.ci95_independent
+            print(f"  95% CI over the {stats.independent_n} INDEPENDENT hold "
+                 f"window(s) ({stats.independent_wins} won): "
+                 f"[{ilo:.1%}, {ihi:.1%}] -- this is the one that says how "
+                 f"much is known. The line above is computed over rows whose "
+                 f"holds overlap and is narrower than the evidence supports.")
             print(f"  mean P&L: {stats.mean_pnl_pct:+.1%}  "
                  f"median P&L: {stats.median_pnl_pct:+.1%}")
         print("  base rate: not computed -- no unconditioned control stream "

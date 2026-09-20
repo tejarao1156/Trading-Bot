@@ -396,3 +396,91 @@ def test_stats_for_keeps_unknown_separate_from_win_and_loss():
     assert stats.unknown == 1
     assert stats.wins == 1 and stats.losses == 1
     assert stats.win_rate == pytest.approx(0.5)
+
+
+# ------------------------------------------------- independent observations
+def _graded(cycle_at: dt.datetime, hold_h: float, i: int = 0,
+            res: str = "LOSS"):
+    """One graded prediction whose hold window is ``[cycle_at, +hold_h)``."""
+    return shadow_db.PredictionRow(
+        id=i, cycle_at=cycle_at, market_date=cycle_at.date(), rank=1,
+        occ_symbol=f"TSLA26092{i % 3}C00390000", right="C", strike=390.0,
+        expiry=cycle_at.date(), dte=1, entry_price=1.0, bid=0.9, ask=1.1,
+        mid=1.0, delta=0.3, gamma=0.01, theta=-0.2, vega=0.05, iv=0.5,
+        spot=400.0, spot_source="cboe", signal="opening_drive",
+        confidence=0.55, hold_hours=hold_h, risk_allowed=True,
+        refusing_rule=None, quantity=1,
+        resolve_after=cycle_at + dt.timedelta(hours=hold_h),
+        resolved=True, resolution=res, exit_at=cycle_at, exit_price=0.5,
+        exit_source="book", pnl_dollars=-50.0, pnl_pct=-0.5)
+
+
+def test_resolve_after_is_unique_per_cycle_so_it_cannot_collapse_a_hold():
+    """108 overlapping cycles are 3 observations, not 108.
+
+    ``independent_n`` was ``len({r.resolve_after for r in graded})``, and
+    ``resolve_after`` is ``cycle_at + hold`` -- one value per CYCLE. The cycle
+    loop runs every 60 seconds against a two-hour hold, so the key is unique
+    by construction and the set collapsed nothing. MEASURED on the live
+    ledger, read-only 2026-09-19: ``signal='opening_drive'`` reported **108**
+    independent observations from 108 graded rows over 3 contracts and 2
+    market dates, where 3 non-overlapping hold windows exist. A Wilson
+    interval on 108 is ~6x narrower than the one on 3, in the direction that
+    admits a claim.
+    """
+    # Three clusters four hours apart; inside each cluster, 36 cycles a minute
+    # apart, every one of them inside the same two-hour hold.
+    start = dt.datetime(2026, 9, 17, 14, 0, tzinfo=dt.UTC)
+    rows = []
+    for cluster in range(3):
+        base = start + dt.timedelta(hours=4 * cluster)
+        for minute in range(36):
+            rows.append(_graded(base + dt.timedelta(minutes=minute),
+                                hold_h=2.0, i=len(rows)))
+    assert len(rows) == 108
+    assert len({r.resolve_after for r in rows}) == 108, (
+        "the fixture must reproduce the defect's own premise: every cycle "
+        "carries its own resolve_after")
+
+    assert shadow_loop.independent_n(rows) == 3, (
+        "108 predictions whose holds overlap are 3 independent observations")
+    stats = shadow_loop.stats_for(rows)
+    assert stats.independent_n == 3
+    # And the interval beside it must be computed over those 3, not over the
+    # 108: an interval on the correlated stream is the whole reason the count
+    # mattered. Measured live 2026-09-20 on this shape, [1.4%, 9.1%] over 108
+    # rows against [6.1%, 79.2%] over the 3 windows they describe.
+    raw_lo, raw_hi = stats.ci95
+    ind_lo, ind_hi = stats.ci95_independent
+    assert (ind_hi - ind_lo) > (raw_hi - raw_lo) * 5, (
+        "the independent interval must be far wider than the correlated one")
+
+
+def test_the_sweep_agrees_with_independent_windows_on_a_regular_grid():
+    """`evidence.independent_windows` is the oracle, not a decorative cap.
+
+    That helper is ``bars // hold_bars`` and is exact on a REGULAR contiguous
+    grid, which is the one case where the sweep has a known right answer from
+    an independent implementation. 600 one-minute cycles under a 120-minute
+    hold are 5 independent observations by both routes; a sweep that is off by
+    one, or one that counts rows instead of windows, disagrees here.
+    """
+    from tbot.learning.evidence import independent_windows
+
+    start = dt.datetime(2026, 9, 17, 13, 30, tzinfo=dt.UTC)
+    rows = [_graded(start + dt.timedelta(minutes=m), hold_h=2.0, i=m)
+            for m in range(600)]
+    assert independent_windows(600, 120) == 5
+    assert shadow_loop.independent_n(rows) == independent_windows(600, 120)
+
+
+def test_independent_n_of_simultaneous_instants_is_not_zero():
+    """A zero-length window cannot overlap, so it is its own observation.
+
+    `independent_windows(bars, 0)` returns `bars`, and the span of a set of
+    simultaneous instants is zero -- so applying the ceiling here would report
+    two observations as none. Unknown is not zero and neither is this.
+    """
+    at = dt.datetime(2026, 9, 17, 14, 0, tzinfo=dt.UTC)
+    rows = [_graded(at, hold_h=0.0, i=k) for k in range(2)]
+    assert shadow_loop.independent_n(rows) == 2
