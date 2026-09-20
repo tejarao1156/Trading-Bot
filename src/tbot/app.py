@@ -2147,9 +2147,15 @@ def _opening_drive_intents(
               # attributed as a confident $0.00 volatility leg -- and that term
               # selects `primary_cause` and writes the lesson the calibrator
               # reads. Unknown is not zero.
+              # and `iv_known`, not a bare `quote.iv`, one line below it. The
+              # vega guard shipped without this and the two are the same
+              # defect: a Nasdaq row whose solve REFUSES carries iv=0.0,
+              # iv_known=False, and `attribution.attribute` guards `iv_in` on
+              # None and only on None -- so an unsolved book reached the
+              # lesson as a confident zero volatility move.
               "greeks": {"delta": quote.delta, "theta": quote.theta,
                          "vega": quote.vega if quote.vega_known else None,
-                         "iv": quote.iv},
+                         "iv": quote.iv if quote.iv_known else None},
               "drive": {"direction": reading.direction, "move": reading.move,
                         "session_open": reading.session_open,
                         "last": reading.last},
@@ -2971,10 +2977,13 @@ def _make_proposer(config: dict, state: DashboardState,
                       # attributed as a confident $0.00 volatility leg -- and that term
                       # selects `primary_cause` and writes the lesson the calibrator
                       # reads. Unknown is not zero.
+                      # and `iv_known` one line below, for the same reason:
+                      # `iv_in` is guarded on None and only on None.
                       "greeks": {"delta": quote.delta, "theta": quote.theta,
                                  "vega": (quote.vega if quote.vega_known
                                           else None),
-                                 "iv": quote.iv},
+                                 "iv": (quote.iv if quote.iv_known
+                                        else None)},
                       # There may be no cluster at all: the structural thesis
                       # exists precisely for the quiet-news case. Dereferencing
                       # it unconditionally raised AttributeError, which the

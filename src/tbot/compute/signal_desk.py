@@ -324,9 +324,11 @@ def _best_intent(reading, *, tag: str, rows: list, view: MarketView,
                 # attributed as a confident $0.00 volatility leg -- and that term
                 # selects `primary_cause` and writes the lesson the calibrator
                 # reads. Unknown is not zero.
+                # and `iv_known` one line below, for the same reason:
+                # `iv_in` is guarded on None and only on None.
                 "greeks": {"delta": quote.delta, "theta": quote.theta,
                            "vega": quote.vega if quote.vega_known else None,
-                           "iv": quote.iv},
+                           "iv": quote.iv if quote.iv_known else None},
                 "factors": {"signal_desk": sig.confidence},
             },
         )

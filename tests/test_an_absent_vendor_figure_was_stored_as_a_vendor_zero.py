@@ -29,6 +29,7 @@ import pytest
 
 from tbot.data.chain import parse_cboe
 from tbot.data.nasdaq_chain import parse_nasdaq
+from tbot.data.webull_quotes import quote_from_snapshot
 from tbot.data.yahoo_chain import build_quote
 
 ASOF = dt.date(2026, 9, 18)
@@ -236,6 +237,24 @@ def _from_nasdaq(row: dict):
     return next((q for q in snap.quotes if q.right == "C"), None)
 
 
+# `webull_quotes.quote_from_snapshot` is the fifth producer of these flags and
+# was NOT in this list, so a reviewer's mutation of `iv_known=iv is not None`
+# to a hard-wired `True` passed the whole suite. It is a parser by every test
+# this file applies; it was left out because it lives under a different name.
+def _webull_row(**kw) -> dict:
+    base = {"symbol": "TSLA260925C00370000", "bid": 9.6, "ask": 9.8,
+            "bid_size": 10, "ask_size": 12, "price": 9.7,
+            "volume": 19315, "open_interest": 10604, "imp_vol": 0.45,
+            "delta": 0.5, "gamma": 0.01, "theta": -0.4, "vega": 0.30}
+    base.update(kw)
+    return base
+
+
+def _from_webull(row: dict):
+    snap = quote_from_snapshot(row)
+    return snap.quote if snap is not None else None
+
+
 # (parser name, builder, row factory, {flag: the key to delete})
 _PARSERS = [
     ("cboe", _from_cboe, _cboe_row, {
@@ -257,6 +276,12 @@ _PARSERS = [
     ("nasdaq", _from_nasdaq, _nasdaq_row, {
         "volume_known": "c_Volume",
         "open_interest_known": "c_Openinterest",
+    }),
+    ("webull", _from_webull, _webull_row, {
+        "volume_known": "volume",
+        "open_interest_known": "open_interest",
+        "iv_known": "imp_vol",
+        "vega_known": "vega",
     }),
 ]
 
@@ -297,11 +322,17 @@ def test_a_quote_rebuilt_with_no_market_data_does_not_claim_a_volatility():
     """Two constructors are not chain parsers and the guard above cannot see them.
 
     ``intraday_exit_replay._recorded_quote`` builds a quote from a cbbo-1m
-    minute, which publishes no greeks at all, and ``webull._legs_from_order``
+    minute, which publishes no greeks at all, and ``webull._legs_from_row``
     rebuilds a leg from a venue order, which carries no market data whatever.
     Both already said ``volume_known=False``; both left ``iv_known`` -- and one
     of them ``vega_known`` -- riding the True default beside a NaN. A NaN that
     reads as a measurement is the same defect as a zero that does.
+
+    This docstring used to claim it covered BOTH and the body exercised only
+    the first, so deleting ``iv_known=False, vega_known=False`` from
+    ``broker/webull.py`` passed the entire suite. The second half is now
+    actually here, and the method is ``_legs_from_row`` -- the name in the old
+    docstring did not exist either.
     """
     import math
 
@@ -318,3 +349,20 @@ def test_a_quote_rebuilt_with_no_market_data_does_not_claim_a_volatility():
     assert math.isnan(q.iv)
     assert q.iv_known is False and q.vega_known is False, (
         "a recorded minute with no greeks claimed a volatility it never had")
+
+    # The second half, which the docstring claimed and the body never ran.
+    from tbot.broker.webull import WebullBroker
+
+    broker = WebullBroker(app_key="k", app_secret="s", account_id="A",
+                          orders=object(), clock=lambda: INGEST)
+    legs = broker._legs_from_row({"legs": [{
+        "side": "BUY", "quantity": "1", "symbol": "TSLA",
+        "strike_price": "370", "option_expire_date": "2026-09-25",
+        "option_type": "CALL", "instrument_type": "OPTION"}]})
+    assert len(legs) == 1
+    rebuilt = legs[0].quote
+    assert math.isnan(rebuilt.iv) and math.isnan(rebuilt.vega)
+    assert rebuilt.iv_known is False and rebuilt.vega_known is False, (
+        "a leg rebuilt from a venue order, which carries no market data at "
+        "all, claimed a volatility and a vega the venue never sent")
+    assert rebuilt.volume_known is False and rebuilt.open_interest_known is False
