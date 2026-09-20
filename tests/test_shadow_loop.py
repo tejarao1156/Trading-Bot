@@ -9,6 +9,7 @@ loop is a second instance of the same shape of feature.
 from __future__ import annotations
 
 import ast
+import dataclasses
 import datetime as dt
 import pathlib
 
@@ -280,8 +281,14 @@ def test_resolve_due_scores_a_win_at_the_bid_not_the_mid(conn, book, tmp_path):
 
 
 def test_resolve_due_marks_unknown_with_no_book_nearby(conn, tmp_path):
-    """No snapshot anywhere near the exit instant: UNKNOWN, not dropped and
-    not scored as a loss."""
+    """No snapshot near the exit instant, and the book had its chance: UNKNOWN.
+
+    Not dropped, and not scored as a loss. The prediction is only scored once
+    waiting can no longer help -- here, once the grace has elapsed -- because
+    "the book holds nothing for this instant" and "the book has not been
+    written this far yet" are opposite claims. See
+    `test_a_prediction_is_not_scored_unknown_against_a_book_not_yet_written`.
+    """
     cfg = load_config(env={})
     result = _result([(_intent(), _allowed())])
     shadow_loop.record_forward_cycle(conn, result, config=cfg, spot=400.0,
@@ -289,16 +296,98 @@ def test_resolve_due_marks_unknown_with_no_book_nearby(conn, tmp_path):
     hold = shadow_loop.hold_hours(cfg)
     exit_at = AT + dt.timedelta(hours=hold)
 
-    summary = shadow_loop.resolve_due(conn, str(tmp_path),
-                                      now=exit_at + dt.timedelta(minutes=1))
+    late = exit_at + dt.timedelta(seconds=shadow_loop.LATE_BOOK_GRACE_S + 60)
+    summary = shadow_loop.resolve_due(conn, str(tmp_path), now=late)
     assert summary.resolved == 1
     assert summary.unknown == 1
+    assert summary.deferred == 0
     assert summary.wins == 0 and summary.losses == 0
 
     row = shadow_db.load_shadow_predictions(conn)[0]
     assert row.resolution == "UNKNOWN"
     assert row.resolved is True, "scored so it is not rechecked forever"
     assert row.pnl_dollars is None and row.exit_price is None
+
+
+def test_a_prediction_is_not_scored_unknown_against_a_book_not_yet_written(
+        conn, tmp_path):
+    """Seven live rows were scored unknowable against data that existed.
+
+    The option book recorder compacts every 30 cycles -- up to half an hour of
+    snapshots in a buffer -- and `resolve_due` runs on the cycle right after a
+    hold elapses. It found nothing in parquet, wrote
+    `resolution="UNKNOWN", resolved=1`, and never looked again.
+
+    MEASURED on the live store, read-only 2026-09-20. ALL SEVEN resolved
+    UNKNOWN rows have a usable bid in the book within tolerance, and every one
+    of them lives in a parquet part written AFTER the pass that gave up:
+
+        id 3  11:54:00 ET  nearest 20.2s bid 1.34  part written +1.8 min
+        id 4  12:12:03 ET  nearest 48.8s bid 0.72  part written +16.7 min
+        id 5  12:16:04 ET  nearest  9.6s bid 1.56  part written +12.7 min
+        id 8  12:23:05 ET  nearest 21.4s bid 1.02  part written +5.7 min
+        id 9  12:24:05 ET  nearest 21.3s bid 0.80  part written +4.7 min
+
+    Three of them are on `TSLA260928C00390000`, the contract the account
+    actually bought that morning.
+    """
+    cfg = load_config(env={})
+    result = _result([(_intent(), _allowed())])
+    shadow_loop.record_forward_cycle(conn, result, config=cfg, spot=400.0,
+                                     spot_source="cboe_delayed")
+    hold = shadow_loop.hold_hours(cfg)
+    exit_at = AT + dt.timedelta(hours=hold)
+
+    # One minute after the hold elapsed, exactly as the live loop asks. The
+    # book has not been compacted this far yet.
+    summary = shadow_loop.resolve_due(conn, str(tmp_path),
+                                      now=exit_at + dt.timedelta(minutes=1))
+    assert summary.deferred == 1, (
+        "the prediction was scored against a book that has not been written "
+        "as far as its exit instant; that is a permanent UNKNOWN on data that "
+        "arrives minutes later")
+    assert summary.resolved == 0 and summary.unknown == 0
+
+    row = shadow_db.load_shadow_predictions(conn)[0]
+    assert row.resolved is False, "a deferred prediction must stay pending"
+    assert row.resolution is None
+
+    # And it is BOUNDED: once the grace has passed it is scored, so nothing
+    # waits for ever for a snapshot that is never coming.
+    late = exit_at + dt.timedelta(seconds=shadow_loop.LATE_BOOK_GRACE_S + 60)
+    summary = shadow_loop.resolve_due(conn, str(tmp_path), now=late)
+    assert summary.deferred == 0
+    assert summary.unknown == 1
+    assert shadow_db.load_shadow_predictions(conn)[0].resolution == "UNKNOWN"
+
+
+def test_a_book_that_has_passed_the_exit_instant_scores_unknown_at_once(
+        conn, book, tmp_path):
+    """The wait is a measured condition, not a timer.
+
+    Once the recorder has written snapshots for this contract LATER than the
+    window the exit could be in, waiting cannot help and the prediction is
+    scored immediately -- no grace, no delay in the evidence.
+    """
+    cfg = load_config(env={})
+    result = _result([(_intent(), _allowed())])
+    shadow_loop.record_forward_cycle(conn, result, config=cfg, spot=400.0,
+                                     spot_source="cboe_delayed")
+    hold = shadow_loop.hold_hours(cfg)
+    exit_at = AT + dt.timedelta(hours=hold)
+
+    # A snapshot past the exit window, so the recorder demonstrably got this
+    # far and simply had nothing close enough.
+    _write_book(book, at=exit_at + dt.timedelta(hours=5),
+                occ="TSLA260918C00380000", bid=2.00, ask=2.40)
+
+    summary = shadow_loop.resolve_due(
+        conn, str(tmp_path), now=exit_at + dt.timedelta(minutes=1),
+        tolerance_s=900.0)
+    assert summary.deferred == 0, (
+        "the book had already recorded past this exit window; holding the "
+        "prediction delays evidence that is never going to improve")
+    assert summary.unknown == 1
 
 
 def test_resolve_due_respects_the_exit_tolerance(conn, book, tmp_path):
@@ -320,6 +409,12 @@ def test_resolve_due_respects_the_exit_tolerance(conn, book, tmp_path):
 
 
 def test_resolve_due_never_raises_on_an_unreadable_book_root(conn, tmp_path):
+    """A cycle never raises, and a transient read failure destroys nothing.
+
+    An unreadable root is held rather than scored while the grace lasts: a
+    book that cannot be read for one cycle is not evidence that an exit was
+    unknowable. Past the grace it is scored UNKNOWN, so nothing waits for ever.
+    """
     cfg = load_config(env={})
     result = _result([(_intent(), _allowed())])
     shadow_loop.record_forward_cycle(conn, result, config=cfg, spot=400.0,
@@ -327,8 +422,13 @@ def test_resolve_due_never_raises_on_an_unreadable_book_root(conn, tmp_path):
     hold = shadow_loop.hold_hours(cfg)
     exit_at = AT + dt.timedelta(hours=hold)
     bogus = tmp_path / "not_a_real_parquet_dir_but_readable_path"
-    summary = shadow_loop.resolve_due(conn, str(bogus),
-                                      now=exit_at + dt.timedelta(minutes=1))
+
+    held = shadow_loop.resolve_due(conn, str(bogus),
+                                   now=exit_at + dt.timedelta(minutes=1))
+    assert held.resolved == 0 and held.deferred == 1
+
+    late = exit_at + dt.timedelta(seconds=shadow_loop.LATE_BOOK_GRACE_S + 60)
+    summary = shadow_loop.resolve_due(conn, str(bogus), now=late)
     assert summary.resolved == 1
     assert summary.unknown == 1
 
@@ -336,7 +436,7 @@ def test_resolve_due_never_raises_on_an_unreadable_book_root(conn, tmp_path):
 def test_resolve_due_with_nothing_pending_does_nothing(conn, tmp_path):
     summary = shadow_loop.resolve_due(conn, str(tmp_path),
                                       now=dt.datetime.now(dt.UTC))
-    assert summary == shadow_loop.ResolveSummary(0, 0, 0, 0)
+    assert summary == shadow_loop.ResolveSummary(0, 0, 0, 0, 0)
 
 
 # --------------------------------------------------------- end-to-end via app
@@ -396,3 +496,196 @@ def test_stats_for_keeps_unknown_separate_from_win_and_loss():
     assert stats.unknown == 1
     assert stats.wins == 1 and stats.losses == 1
     assert stats.win_rate == pytest.approx(0.5)
+
+
+# ------------------------------------------------- independent observations
+def _graded(cycle_at: dt.datetime, hold_h: float, i: int = 0,
+            res: str = "LOSS"):
+    """One graded prediction whose hold window is ``[cycle_at, +hold_h)``."""
+    return shadow_db.PredictionRow(
+        id=i, cycle_at=cycle_at, market_date=cycle_at.date(), rank=1,
+        occ_symbol=f"TSLA26092{i % 3}C00390000", right="C", strike=390.0,
+        expiry=cycle_at.date(), dte=1, entry_price=1.0, bid=0.9, ask=1.1,
+        mid=1.0, delta=0.3, gamma=0.01, theta=-0.2, vega=0.05, iv=0.5,
+        spot=400.0, spot_source="cboe", signal="opening_drive",
+        confidence=0.55, hold_hours=hold_h, risk_allowed=True,
+        refusing_rule=None, quantity=1,
+        resolve_after=cycle_at + dt.timedelta(hours=hold_h),
+        resolved=True, resolution=res, exit_at=cycle_at, exit_price=0.5,
+        exit_source="book", pnl_dollars=-50.0, pnl_pct=-0.5)
+
+
+def test_resolve_after_is_unique_per_cycle_so_it_cannot_collapse_a_hold():
+    """108 overlapping cycles are 3 observations, not 108.
+
+    ``independent_n`` was ``len({r.resolve_after for r in graded})``, and
+    ``resolve_after`` is ``cycle_at + hold`` -- one value per CYCLE. The cycle
+    loop runs every 60 seconds against a two-hour hold, so the key is unique
+    by construction and the set collapsed nothing. MEASURED on the live
+    ledger, read-only 2026-09-19: ``signal='opening_drive'`` reported **108**
+    independent observations from 108 graded rows over 3 contracts and 2
+    market dates, where 3 non-overlapping hold windows exist. A Wilson
+    interval on 108 is ~6x narrower than the one on 3, in the direction that
+    admits a claim.
+    """
+    # Three clusters four hours apart; inside each cluster, 36 cycles a minute
+    # apart, every one of them inside the same two-hour hold.
+    start = dt.datetime(2026, 9, 17, 14, 0, tzinfo=dt.UTC)
+    rows = []
+    for cluster in range(3):
+        base = start + dt.timedelta(hours=4 * cluster)
+        for minute in range(36):
+            rows.append(_graded(base + dt.timedelta(minutes=minute),
+                                hold_h=2.0, i=len(rows)))
+    assert len(rows) == 108
+    assert len({r.resolve_after for r in rows}) == 108, (
+        "the fixture must reproduce the defect's own premise: every cycle "
+        "carries its own resolve_after")
+
+    assert shadow_loop.independent_n(rows) == 3, (
+        "108 predictions whose holds overlap are 3 independent observations")
+    stats = shadow_loop.stats_for(rows)
+    assert stats.independent_n == 3
+    # And the interval beside it must be computed over those 3, not over the
+    # 108: an interval on the correlated stream is the whole reason the count
+    # mattered. Measured live 2026-09-20 on this shape, [1.4%, 9.1%] over 108
+    # rows against [6.1%, 79.2%] over the 3 windows they describe.
+    raw_lo, raw_hi = stats.ci95
+    ind_lo, ind_hi = stats.ci95_independent
+    assert (ind_hi - ind_lo) > (raw_hi - raw_lo) * 5, (
+        "the independent interval must be far wider than the correlated one")
+
+
+def test_the_sweep_agrees_with_independent_windows_on_a_regular_grid():
+    """`evidence.independent_windows` is the oracle, not a decorative cap.
+
+    That helper is ``bars // hold_bars`` and is exact on a REGULAR contiguous
+    grid, which is the one case where the sweep has a known right answer from
+    an independent implementation. 600 one-minute cycles under a 120-minute
+    hold are 5 independent observations by both routes, so a sweep that counts
+    ROWS rather than windows -- the defect this whole function replaced --
+    reads 600 here and fails.
+
+    **It does NOT catch an off-by-one at the frontier, and an earlier version
+    of this docstring claimed it did.** MEASURED: changing
+    ``r.cycle_at >= frontier`` to ``> frontier`` still yields 5 on this grid
+    and this test still PASSES. It cannot bite, and not by accident -- the
+    oracle ``bars // hold_bars`` only agrees with the sweep when the row count
+    is an exact multiple of the hold, which is precisely the grid on which the
+    strict comparison lands one minute short and picks up the next row anyway.
+    A grid where the two diverge is a grid where the oracle is wrong, so no
+    choice of grid can make this test do that job.
+
+    The frontier is guarded by
+    `test_a_window_that_starts_exactly_when_the_last_one_ended_is_a_new_observation`
+    instead, which is named after that mistake and fails under it.
+    """
+    from tbot.learning.evidence import independent_windows
+
+    start = dt.datetime(2026, 9, 17, 13, 30, tzinfo=dt.UTC)
+    rows = [_graded(start + dt.timedelta(minutes=m), hold_h=2.0, i=m)
+            for m in range(600)]
+    assert independent_windows(600, 120) == 5
+    assert shadow_loop.independent_n(rows) == independent_windows(600, 120)
+
+
+def test_independent_n_of_simultaneous_instants_is_not_zero():
+    """A zero-length window cannot overlap, so it is its own observation.
+
+    `independent_windows(bars, 0)` returns `bars`, and the span of a set of
+    simultaneous instants is zero -- so applying the ceiling here would report
+    two observations as none. Unknown is not zero and neither is this.
+    """
+    at = dt.datetime(2026, 9, 17, 14, 0, tzinfo=dt.UTC)
+    rows = [_graded(at, hold_h=0.0, i=k) for k in range(2)]
+    assert shadow_loop.independent_n(rows) == 2
+
+
+def test_a_window_that_starts_exactly_when_the_last_one_ended_is_a_new_observation():
+    """Touching is not overlapping, and `>` drops half the evidence.
+
+    The sweep keeps a row when its window starts at or after the frontier.
+    With a strict `>` a window beginning at the exact instant the previous one
+    ended is discarded as correlated with it -- and on a regular cycle grid
+    under a fixed hold, "exactly at the frontier" is the COMMON case, not an
+    edge: every clean hold boundary lands there. MEASURED on the 600-row grid,
+    the count is 5 either way, so that test cannot see this.
+
+    Two two-hour holds, back to back, sharing one instant. They overlap on a
+    set of measure zero and are two observations, not one.
+    """
+    at = dt.datetime(2026, 9, 17, 14, 0, tzinfo=dt.UTC)
+    rows = [_graded(at, hold_h=2.0, i=0),
+            _graded(at + dt.timedelta(hours=2), hold_h=2.0, i=1)]
+    assert shadow_loop.independent_n(rows) == 2, (
+        "a hold that begins exactly when the previous one ended was counted "
+        "as correlated with it; the frontier is inclusive")
+    kept = shadow_loop.independent_rows(rows)
+    assert [r.id for r in kept] == [0, 1]
+
+    # And one that starts a second EARLIER really does overlap, so the same
+    # comparison must still exclude it.
+    overlapping = [_graded(at, hold_h=2.0, i=0),
+                   _graded(at + dt.timedelta(hours=2, seconds=-1),
+                           hold_h=2.0, i=1)]
+    assert shadow_loop.independent_n(overlapping) == 1
+
+
+def test_one_naive_timestamp_does_not_take_the_whole_report_down():
+    """`sorted` on mixed naive/aware datetimes raises, and nothing caught it.
+
+    `record_forward_cycle` normalises to UTC only `if tzinfo is not None`, so
+    a naive datetime handed in is stored naive and read back naive. One of
+    those among aware rows made `independent_rows`'s sort raise
+    `TypeError: can't compare offset-naive and offset-aware datetimes`, which
+    takes `scripts/shadow_report.py` down entirely.
+
+    A naive datetime is an error here, not a default-to-UTC: guessing a zone
+    would invent the provenance of the one thing the window is measured in.
+    The row is excluded and counted.
+
+    MEASURED on the live store, read-only 2026-09-20: 115 shadow rows, 230
+    timestamps, **0 naive and 0 unparseable**. This changes nothing on the
+    real record; it stops one bad row taking the report with it.
+    """
+    at = dt.datetime(2026, 9, 17, 14, 0, tzinfo=dt.UTC)
+    good = _graded(at, hold_h=2.0, i=0)
+    naive = _graded(at + dt.timedelta(hours=4), hold_h=2.0, i=1)
+    naive = dataclasses.replace(
+        naive, cycle_at=naive.cycle_at.replace(tzinfo=None),
+        resolve_after=naive.resolve_after.replace(tzinfo=None))
+
+    assert shadow_loop.independent_n([good, naive]) == 1, (
+        "a naive row was either counted as an observation or took the sort "
+        "down with it")
+    stats = shadow_loop.stats_for([good, naive])
+    assert stats.independent_n == 1
+    # The correlated count still sees both: excluding it from the TIMELINE is
+    # not the same as pretending the prediction never happened.
+    assert stats.wins + stats.losses == 2
+
+
+def test_an_unplaceable_window_reports_unknown_rather_than_crashing_the_report():
+    """`ilo, ihi = stats.ci95_independent` unpacked `None` and raised.
+
+    When no graded row can be placed on the timeline the independent interval
+    is `None` -- correctly, because nothing is known -- and the report
+    unpacked it as a pair. That is a crash at the exact moment the report's
+    job is to say the evidence is unusable.
+    """
+    at = dt.datetime(2026, 9, 17, 14, 0, tzinfo=dt.UTC)
+    rows = [dataclasses.replace(_graded(at, hold_h=2.0, i=k, res="WIN"),
+                                cycle_at=None)
+            for k in range(3)]
+    stats = shadow_loop.stats_for(rows)
+    assert stats.independent_n == 0
+    assert stats.ci95_independent is None, (
+        "an interval was published over windows that could not be placed")
+    assert stats.win_rate is not None, "the correlated stream is still graded"
+
+    body = (pathlib.Path(__file__).resolve().parents[1]
+            / "scripts/shadow_report.py").read_text()
+    assert "if stats.ci95_independent is None:" in body, (
+        "the report still unpacks the independent interval without checking "
+        "it, so a store whose windows cannot be placed crashes the report "
+        "instead of being told about")

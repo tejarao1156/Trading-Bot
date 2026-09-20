@@ -150,13 +150,26 @@ def test_a_positive_verdict_is_never_reached_on_an_unknown_net():
 
 
 def test_the_simulator_tier_is_still_set_aside_when_the_ledger_is_supplied():
-    """One tier, not two. A ledger does not make a simulated fill real."""
+    """One tier, not two. A ledger does not make a simulated fill real.
+
+    And it is set aside for a NAMED reason. `set_aside_untiered` counted this
+    row -- which is tiered, and correctly excluded -- alongside rows with no
+    round trip at all, which are the only ones an operator could ever supply.
+    On the live record that single number read 4 where the answer is "1 out for
+    ever, 3 you could still send me".
+    """
     rows = [*_three_lots(), _lot(9.99, venue="simulator")]
     ledger = {r.decision_id: 10.0 for r in rows}
     cal = _call(rows, ledger)
     path = cal.path_performance["mean_reversion"]
     assert path["n"] == 3, "a simulated venue entered the graded sample"
-    assert path["set_aside_untiered"] == 1
+    assert path["set_aside"] == 1
+    assert path["set_aside_simulated"] == 1, (
+        "a correctly excluded simulated trip was filed under a reason an "
+        "operator might try to act on")
+    assert path["set_aside_no_fills"] == 0
+    assert path["set_aside_split_venue"] == 0
+    assert path["set_aside_unasked"] == 0
 
 
 def test_the_loop_reads_the_ledger_it_was_handed_and_never_opens_its_own(

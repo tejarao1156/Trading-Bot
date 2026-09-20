@@ -92,7 +92,28 @@ def main(argv: list[str] | None = None) -> int:
                  f"{stats.win_rate:.1%}")
             lo, hi = stats.ci95
             print(f"  95% CI (Wilson, uncorrected -- a descriptive interval, "
-                 f"not the evidence gate): [{lo:.1%}, {hi:.1%}]")
+                 f"not the evidence gate): [{lo:.1%}, {hi:.1%}] over "
+                 f"{stats.wins + stats.losses} CORRELATED rows")
+            # `None` when NO graded row could be placed on the timeline --
+            # every one carrying an unreadable or naive `cycle_at` /
+            # `resolve_after`. Unpacking it raised `TypeError: cannot unpack
+            # non-sequence NoneType` and took the whole report down, at the
+            # exact moment the report's job is to say the evidence is
+            # unusable. Unknown is not zero and it is not a crash either.
+            if stats.ci95_independent is None:
+                print("  95% CI over INDEPENDENT hold windows: UNKNOWN -- no "
+                     "graded row carries a readable, timezone-aware "
+                     "cycle_at/resolve_after pair, so no window could be "
+                     "placed on the timeline. The interval above is computed "
+                     "over correlated rows and says less than it looks.")
+            else:
+                ilo, ihi = stats.ci95_independent
+                print(f"  95% CI over the {stats.independent_n} INDEPENDENT "
+                     f"hold window(s) ({stats.independent_wins} won): "
+                     f"[{ilo:.1%}, {ihi:.1%}] -- this is the one that says "
+                     f"how much is known. The line above is computed over "
+                     f"rows whose holds overlap and is narrower than the "
+                     f"evidence supports.")
             print(f"  mean P&L: {stats.mean_pnl_pct:+.1%}  "
                  f"median P&L: {stats.median_pnl_pct:+.1%}")
         print("  base rate: not computed -- no unconditioned control stream "

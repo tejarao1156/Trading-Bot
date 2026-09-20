@@ -25,19 +25,26 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import logging
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from tbot.learning.reflection import Reflection
-from tbot.storage.ledger_join import SIMULATED_VENUES
+from tbot.storage.ledger_join import SIMULATED, SIMULATED_VENUES
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "MIN_BAND_SAMPLE",
     "MIN_CLASS_SAMPLE",
     "MIN_SOURCE_SAMPLE",
+    "SET_ASIDE_BUCKETS",
     "Adjustment",
     "Calibration",
     "calibrate",
+    "grade_paths",
+    "graded_for_path",
+    "tier_by_path",
 ]
 
 # Floors, chosen so an adjustment means something. Separating a 55% hit rate
@@ -275,6 +282,281 @@ def _hit_rate(rows: list[Reflection]) -> float:
     return sum(1 for r in rows if r.outcome.was_right_directionally) / len(rows)
 
 
+GRADED = "graded"
+SET_ASIDE_SIMULATED = "set_aside_simulated"
+SET_ASIDE_SPLIT_VENUE = "set_aside_split_venue"
+SET_ASIDE_NO_FILLS = "set_aside_no_fills"
+SET_ASIDE_UNASKED = "set_aside_unasked"
+
+SET_ASIDE_BUCKETS = (SET_ASIDE_SIMULATED, SET_ASIDE_SPLIT_VENUE,
+                     SET_ASIDE_NO_FILLS, SET_ASIDE_UNASKED)
+"""Every reason a usable lesson can fail to reach a path's measurement.
+
+One counter said all of this at once, and the two halves it merged are the
+exact decision an operator is being asked to make. MEASURED on the live
+record 2026-09-20, `opening_drive`: ``set_aside_untiered: 4`` -- which is one
+2026-09-14 round trip the ledger tiers `simulated` and correctly excludes
+FOREVER, beside three 2026-09-09/10/11 lessons with no round trip in the
+ledger at all, which are the only ones anybody could ever supply. Reported as
+a single 4, they are indistinguishable, and "how much of this is recoverable"
+has no answer in the record.
+
+They are never summed into a verdict. Each is a different claim:
+
+``set_aside_simulated``
+    A venue that was its own counterparty. Tiers are never blended, so this is
+    correctly excluded and nothing can change it.
+``set_aside_split_venue``
+    The ledger has the round trip and it cannot yield one real venue -- halves
+    at two venues (`RoundTrip.venue` renders `"a->b"`, which is not a venue
+    name), or a trip whose venue the ledger never recorded either. Evidence
+    about neither venue; correctly excluded.
+``set_aside_no_fills``
+    The ledger has NO round trip for this decision. **This is the only bucket
+    an operator can act on**, by supplying the missing fills.
+``set_aside_unasked``
+    There was no ledger to ask. Unknown is not zero and it is not
+    ``no_fills`` either: nobody looked.
+"""
+
+
+def _classify(r: Reflection, *, venue_of: dict[str, str] | None,
+              ledger_tier_of: dict[str, str] | None) -> tuple[str, bool, bool]:
+    """``(bucket, recovered, disagreed)`` for one lesson. No counting.
+
+    Split out so the measurement and :meth:`tbot.learning.loop.LearningLoop.
+    _correction_key` decide what is evidence by running the SAME code. They
+    did not: the key digested every usable lesson filed under the path while
+    the measurement graded only the venue-tiered subset, so on the live record
+    ``opening_drive``'s key covered 12 decision ids against a measurement of
+    n=8 -- and the 4 extras were precisely the ids the measurement excludes.
+    A key that moves on data that did not enter the measurement cannot tell a
+    replay from a new measurement, which is the one property a key is for.
+    """
+    venue = (getattr(r, "venue", None) or "").strip().lower()
+    ledger_venue = ((venue_of or {}).get(r.decision_id) or "").strip().lower()
+    recovered = disagreed = False
+    if venue and ledger_venue and venue != ledger_venue:
+        disagreed = True
+        log.warning("decision %s is filed at %r in the lesson log and %r "
+                    "in the fill ledger; the lesson is kept and the "
+                    "disagreement is recorded", r.decision_id, venue,
+                    ledger_venue)
+    elif not venue and ledger_venue:
+        venue = ledger_venue
+        recovered = True
+    if venue and venue not in SIMULATED_VENUES:
+        return GRADED, recovered, disagreed
+    if venue:                                   # the lesson itself says sim
+        return SET_ASIDE_SIMULATED, recovered, disagreed
+    # No venue at either store. WHY is a different question in each case, and
+    # merging them is what hid the one an operator could fix.
+    if ledger_tier_of is None:
+        return SET_ASIDE_UNASKED, recovered, disagreed
+    tier = ledger_tier_of.get(r.decision_id)
+    if tier is None:
+        return SET_ASIDE_NO_FILLS, recovered, disagreed
+    if tier == SIMULATED:
+        return SET_ASIDE_SIMULATED, recovered, disagreed
+    return SET_ASIDE_SPLIT_VENUE, recovered, disagreed
+
+
+def tier_by_path(usable: list[Reflection], *,
+                 venue_of: dict[str, str] | None = None,
+                 ledger_tier_of: dict[str, str] | None = None,
+                 ) -> dict[str, dict]:
+    """Per evidence path: what it grades, and what it set aside and why.
+
+    **Per path, not global.** Every one of these counters used to be totalled
+    across all usable lessons and then stamped into EVERY path's entry.
+    MEASURED on the live record 2026-09-20: `mean_reversion` recovered nothing
+    -- all five recoveries were `opening_drive` -- and its stored row read
+    ``venue_recovered: 5``. A reader asking "was this path's sample recovered
+    from the ledger or recorded in its own lessons?" got 5 where the answer
+    is 0. A per-path-looking provenance field that is false for that path is
+    invented data, and provenance travels with the result it describes or it
+    describes nothing.
+    """
+    out: dict[str, dict] = {}
+    for r in usable:
+        bucket, recovered, disagreed = _classify(
+            r, venue_of=venue_of, ledger_tier_of=ledger_tier_of)
+        d = out.setdefault(r.carried_by, {
+            GRADED: [], "venue_recovered": 0, "venue_disagreed": 0,
+            **{b: 0 for b in SET_ASIDE_BUCKETS}})
+        d["venue_recovered"] += int(recovered)
+        d["venue_disagreed"] += int(disagreed)
+        if bucket == GRADED:
+            d[GRADED].append(r)
+        else:
+            d[bucket] += 1
+    return out
+
+
+def graded_for_path(usable: list[Reflection], path: str, *,
+                    venue_of: dict[str, str] | None = None,
+                    ledger_tier_of: dict[str, str] | None = None,
+                    ) -> list[Reflection]:
+    """Exactly the lessons :func:`grade_paths` measures for ``path``.
+
+    The one definition of "this path's evidence", so a natural key digests the
+    evidence and not a superset of it.
+    """
+    return tier_by_path(usable, venue_of=venue_of,
+                        ledger_tier_of=ledger_tier_of
+                        ).get(path, {}).get(GRADED, [])
+
+
+def grade_paths(usable: list[Reflection], *,
+                round_trip_net: dict[str, float] | None = None,
+                venue_of: dict[str, str] | None = None,
+                ledger_tier_of: dict[str, str] | None = None,
+                ) -> dict[str, dict]:
+    """How each evidence path is actually doing, one tier only.
+
+    Grouped by the route that produced the belief, not by anything inferred
+    afterwards, and reported with a Wilson lower bound rather than a raw rate:
+    7 wins from 10 and 700 from 1000 are the same rate and not the same
+    evidence.
+
+    **One tier, not two.** Outcomes from a venue that was its own counterparty
+    are excluded, because averaging them with real fills is how a strategy
+    reports twice the record it has. Measured 2026-09-17: the drive read 2 wins
+    from 6, and BOTH wins were 09-10 and 09-11, before the Webull cutover -- at
+    the real venue it was 0 from 3.
+
+    ``venue_of`` is ``{decision_id: venue}`` read from the FILL LEDGER, and it
+    is what stops "unknown" being permanent. A lesson with no recorded venue is
+    still never assumed live -- but a lesson whose venue was never written to
+    `lessons.json` is not a trade nobody can tier; it is a trade the ledger
+    tiered all along, and refusing to look there discards real evidence under
+    the name of caution.
+
+    ``ledger_tier_of`` is ``{decision_id: tier}`` for every round trip the
+    ledger holds, and it is what tells the two kinds of set-aside apart. It
+    never admits anything: a decision it tiers `simulated` is excluded exactly
+    as before. It only records WHY, which is the difference between "correctly
+    excluded forever" and "nobody has supplied these fills yet" -- and only
+    the second is something an operator can act on.
+
+    MEASURED on the live store, read-only 2026-09-20. Thirteen FIFO round trips
+    join to thirteen resolved lessons. Six carried ``venue=None`` because they
+    were written before `Reflection.venue` existed, so the filter set all six
+    aside and **7 of 13** reached a path's record. Of the six:
+
+        1  correctly excluded -- 2026-09-14, tier `simulated`, the venue was
+           its own counterparty and tiers are never blended
+        5  silently dropped  -- tier `recorded`, venue `webull` in the ledger,
+           unknown only in the lesson file
+
+    With the ledger consulted, ``opening_drive`` goes **n=3 -> n=8** and 12 of
+    13 round trips reach the learner. Nothing is invented: the venue comes from
+    the ledger row, which is the authoritative record of what executed where.
+
+    **Every count on an entry is that path's own.** They were totalled across
+    the whole calibration and stamped into each path, which made them read as
+    per-path provenance while being nothing of the kind. MEASURED on the live
+    record, before the fix: `mean_reversion` recovered **0** of its four
+    lessons from the ledger -- all five recoveries were `opening_drive` -- and
+    its row published ``venue_recovered: 5``.
+
+    The set-aside total is split by reason, because one number merged the only
+    bucket anybody can act on with three they cannot. On the live record
+    `opening_drive`'s four are **one** 2026-09-14 trip the ledger tiers
+    `simulated` -- correctly excluded forever -- and **three** 2026-09-09/10/11
+    lessons with no round trip in the ledger at all, which is the whole of what
+    an operator could supply. See :data:`SET_ASIDE_BUCKETS`.
+
+    Only a round trip whose two halves executed at the SAME real venue is
+    recovered -- see :meth:`tbot.learning.loop.LearningLoop.recorded_venues`.
+    A trip split across two venues is not evidence about either one and stays
+    unknown.
+
+    Where the lesson and the ledger BOTH name a venue and disagree, the lesson
+    is kept and the disagreement is counted into ``venue_disagreed`` and
+    logged, rather than silently resolved: two stores contradicting each other
+    about where money was executed is a finding, not a merge conflict.
+    """
+    from tbot.research.metrics import wilson_interval
+
+    # A lesson with NO venue at either store is excluded rather than assumed
+    # live: unknown is not the favourable value, and every lesson written
+    # before `Reflection.venue` existed carries None. What was set aside
+    # travels with the result -- per path and split by REASON -- so a path is
+    # never silently graded on a sample smaller than it appears, and the one
+    # bucket an operator can do anything about is not merged into three they
+    # cannot.
+    tiered = tier_by_path(usable, venue_of=venue_of,
+                          ledger_tier_of=ledger_tier_of)
+
+    out: dict[str, dict] = {}
+    for path, bucket in tiered.items():
+        rows = bucket[GRADED]
+        if not rows:
+            # No graded evidence is not a path record. It is reported through
+            # the set-aside counters of the paths that do have one, and
+            # through `restate_path_performance`'s dropped list.
+            continue
+        wins = sum(1 for r in rows if r.outcome.was_right_directionally)
+        # Costs are None when they were not measured, and a None must not be
+        # read as a zero: "this trade cost nothing" and "nobody measured what
+        # this trade cost" are opposite claims, and only one of them is ever
+        # true. A path whose costs are incomplete reports its net as unknown.
+        # `priced` requires BOTH costs to have been measured.
+        priced = [r for r in rows if r.outcome.friction is not None
+                  and r.outcome.fees is not None]
+        # The money itself comes from the LEDGER, not from
+        # `outcome.realised_pnl`. That field is the CONTRACT'S cumulative pool,
+        # so three lots of one contract each booked the position's whole run:
+        # measured 2026-09-18, `mean_reversion` reported $710.17 where the
+        # ledger's four matching round trips total $228.67. Summing
+        # `realised_pnl - fees` here was the second place that 3.1x error was
+        # published, and this one gates whether a path may act.
+        joined = ([round_trip_net[r.decision_id] for r in priced
+                   if r.decision_id in round_trip_net]
+                  if round_trip_net is not None else [])
+        if round_trip_net is None:
+            net, net_source = None, "no_ledger"
+        elif len(priced) != len(rows):
+            net, net_source = None, "costs_unmeasured"
+        elif len(joined) != len(rows):
+            # Unknown is not zero, and a partial sum is worse than unknown: it
+            # looks like a measurement of the whole path.
+            net, net_source = None, "partly_unledgered"
+        else:
+            net, net_source = round(sum(joined), 2), "ledger"
+        set_aside = {b: bucket[b] for b in SET_ASIDE_BUCKETS}
+        entry = {"n": len(rows), "wins": wins, "net_after_costs": net,
+                 "net_source": net_source, "ledgered": len(joined),
+                 "priced": len(priced),
+                 # THIS path's provenance, never the calibration's. How many
+                 # of its lessons were tiered from the ledger rather than from
+                 # their own record, so a reader can tell a path graded on
+                 # what was written from one graded on what was recovered --
+                 # and how many never reached it at all, split by whether
+                 # anybody could ever change that.
+                 "venue_recovered": bucket["venue_recovered"],
+                 "venue_disagreed": bucket["venue_disagreed"],
+                 "set_aside": sum(set_aside.values()),
+                 **set_aside}
+        if len(rows) < MIN_PATH_SAMPLE:
+            entry["verdict"] = "insufficient"
+            entry["needs"] = MIN_PATH_SAMPLE - len(rows)
+        else:
+            lo, hi = wilson_interval(wins, len(rows))
+            # "positive" requires beating chance *and* being net positive after
+            # costs. A path that is right more often than not and still loses
+            # money to friction has not earned anything, and on this universe
+            # -- $15-46 a round trip -- that is the common case.
+            entry.update(win_rate=round(wins / len(rows), 4),
+                         ci_low=round(lo, 4), ci_high=round(hi, 4),
+                         verdict=("unproven" if net is None
+                                  else "positive" if lo > 0.5 and net > 0
+                                  else "unproven"))
+        out[path] = entry
+    return out
+
+
 def calibrate(
     reflections: list[Reflection],
     *,
@@ -285,6 +567,8 @@ def calibrate(
     fill_errors: list[float] | None = None,
     confidence_of: dict[str, float] | None = None,
     round_trip_net: dict[str, float] | None = None,
+    venue_of: dict[str, str] | None = None,
+    ledger_tier_of: dict[str, str] | None = None,
 ) -> Calibration:
     """Derive learned values from resolved outcomes.
 
@@ -315,10 +599,18 @@ def calibrate(
     only ``n`` and ``wins``. MEASURED, same record at n=40 wins=30: +$500,
     ``None`` and -$900 all return the identical
     ``Earned(confidence=0.5981, adapted=True)``. The refusal is the verdict
-    branch a few lines below this -- ``"unproven" if net is None`` -- and the
-    money gate on the acting path is ``earned_confidence``'s ``break_even``
-    argument, the per-contract hit rate at which a trade stops losing money
-    after costs. A ``None`` net loosens nothing; the stated reason was wrong.
+    branch inside :func:`grade_paths` -- ``"unproven" if net is None`` -- and
+    the money gate on the acting path is ``earned_confidence``'s
+    ``break_even`` argument, the per-contract hit rate at which a trade stops
+    losing money after costs. A ``None`` net loosens nothing; the stated
+    reason was wrong.
+
+    ``venue_of`` maps a decision id to the venue the FILL LEDGER recorded for
+    that round trip, and it decides how much of the evidence reaches the
+    learner at all. Measured live 2026-09-20: without it, 6 of 13 round trips
+    were set aside as untiered and only 7 reached a path's record; with it,
+    12 do. See :func:`grade_paths` for the breakdown of which six and why one
+    of them stays out.
     """
     usable = [r for r in reflections if r.usable_for_learning]
     cal = Calibration(
@@ -331,88 +623,16 @@ def calibrate(
     adjustments: list[Adjustment] = []
 
     # --- how each evidence path is actually doing --------------------------
-    # Grouped by the route that produced the belief, not by anything inferred
-    # afterwards. A Wilson lower bound rather than a raw rate, because 7 wins
-    # from 10 and 700 from 1000 are the same rate and not the same evidence.
-    from tbot.research.metrics import wilson_interval
-
-    # **One tier, not two.** Outcomes from a venue that was its own
-    # counterparty are excluded, because averaging them with real fills is how
-    # a strategy reports twice the record it has. Measured 2026-09-17: the
-    # drive read 2 wins from 6, and BOTH wins were 09-10 and 09-11, before the
-    # Webull cutover -- at the real venue it was 0 from 3.
-    #
-    # A lesson with NO recorded venue is also excluded rather than assumed
-    # live: unknown is not the favourable value, and every lesson written
-    # before `Reflection.venue` existed carries None. The count of what was set
-    # aside is reported beside the result, so a path is never silently graded
-    # on a sample smaller than it appears.
     # `SIMULATED_VENUES` is imported from `storage.ledger_join` rather than
     # spelled out here: the same set was also a local in `web.api` holding only
     # {"simulator"}, so the panel and the calibrator could disagree about
     # whether a `paper_sim` fill was real. One definition, and the wider of the
-    # two.
-    graded, set_aside = [], 0
-    for r in usable:
-        venue = (getattr(r, "venue", None) or "").strip().lower()
-        if not venue or venue in SIMULATED_VENUES:
-            set_aside += 1
-            continue
-        graded.append(r)
-
-    by_path: dict[str, list[Reflection]] = {}
-    for r in graded:
-        by_path.setdefault(r.carried_by, []).append(r)
-    for path, rows in by_path.items():
-        wins = sum(1 for r in rows if r.outcome.was_right_directionally)
-        # Costs are None when they were not measured, and a None must not be
-        # read as a zero: "this trade cost nothing" and "nobody measured what
-        # this trade cost" are opposite claims, and only one of them is ever
-        # true. A path whose costs are incomplete reports its net as unknown.
-        priced = [r for r in rows if r.outcome.friction is not None
-                  and r.outcome.fees is not None]
-        # `priced` requires BOTH costs to have been measured -- an unmeasured
-        # friction means the row's costs are incomplete and its net is unknown,
-        # which is a different claim from "friction was zero".
-        #
-        # The money itself comes from the LEDGER, not from
-        # `outcome.realised_pnl`. That field is the CONTRACT'S cumulative pool,
-        # so three lots of one contract each booked the position's whole run:
-        # measured 2026-09-18, `mean_reversion` reported $710.17 where the
-        # ledger's four matching round trips total $228.67. Summing
-        # `realised_pnl - fees` here was the second place that 3.1x error was
-        # published, and this one gates whether a path may act.
-        joined = ([round_trip_net[r.decision_id] for r in priced
-                   if r.decision_id in round_trip_net]
-                  if round_trip_net is not None else [])
-        if round_trip_net is None:
-            net, net_source = None, "no_ledger"
-        elif len(priced) != len(rows):
-            net, net_source = None, "costs_unmeasured"
-        elif len(joined) != len(rows):
-            # Unknown is not zero, and a partial sum is worse than unknown: it
-            # looks like a measurement of the whole path.
-            net, net_source = None, "partly_unledgered"
-        else:
-            net, net_source = round(sum(joined), 2), "ledger"
-        entry = {"n": len(rows), "wins": wins, "net_after_costs": net,
-                 "net_source": net_source, "ledgered": len(joined),
-                 "priced": len(priced), "set_aside_untiered": set_aside}
-        if len(rows) < MIN_PATH_SAMPLE:
-            entry["verdict"] = "insufficient"
-            entry["needs"] = MIN_PATH_SAMPLE - len(rows)
-        else:
-            lo, hi = wilson_interval(wins, len(rows))
-            # "positive" requires beating chance *and* being net positive after
-            # costs. A path that is right more often than not and still loses
-            # money to friction has not earned anything, and on this universe
-            # -- $15-46 a round trip -- that is the common case.
-            entry.update(win_rate=round(wins / len(rows), 4),
-                         ci_low=round(lo, 4), ci_high=round(hi, 4),
-                         verdict=("unproven" if net is None
-                                  else "positive" if lo > 0.5 and net > 0
-                                  else "unproven"))
-        cal.path_performance[path] = entry
+    # two. The grading itself is :func:`grade_paths`, which lives outside this
+    # function because the record AT REST needs exactly the same measurement --
+    # see `LearningLoop.restate_path_performance`. One definition there too.
+    cal.path_performance.update(grade_paths(
+        usable, round_trip_net=round_trip_net, venue_of=venue_of,
+        ledger_tier_of=ledger_tier_of))
 
     # --- source reliability, from whether a source's news preceded a move -----
     refused: dict[str, int] = {}

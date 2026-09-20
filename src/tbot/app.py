@@ -1190,6 +1190,15 @@ class Application:
                     log.debug("shadow loop: resolved %d (%d win, %d loss, "
                              "%d unknown)", summary.resolved, summary.wins,
                              summary.losses, summary.unknown)
+                if summary.deferred:
+                    # Held, not lost: the option book had not been written as
+                    # far as their exit instant. Said at INFO because the
+                    # alternative -- scoring them UNKNOWN for ever against
+                    # data that arrives minutes later -- is what this replaced,
+                    # and it was completely silent.
+                    log.info("shadow loop: %d prediction(s) held pending; the "
+                            "option book has not yet recorded past their exit "
+                            "instant", summary.deferred)
         except Exception:
             log.exception("shadow loop: resolution failed; cycle unaffected")
 
@@ -1364,6 +1373,17 @@ class Application:
                 band_floors={str(b.band): b.floor for b in BANDS},
                 source_weights=dict(SOURCE_RELIABILITY),
                 class_direction={},
+                # The trade ledger, PASSED rather than left to the
+                # `self.conn` fallback. The fallback works -- `build()` now
+                # constructs the loop with `conn=conn` -- but a wiring that
+                # exists only as a fallback cannot be asserted at this site,
+                # and the guard that was meant to fail the build when the
+                # wiring landed read this call and found no `conn=`. Two
+                # sites, two explicit arguments, one AST test over both:
+                # `build()` decides what the loop can read after a RESTART,
+                # this call decides what it reads on the cycle that resolves
+                # a lesson.
+                conn=self.conn,
             )
             loop.save()
 
@@ -3986,7 +4006,18 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     dashboard.consecutive_loss_halt = streak_halt
     ckpt = Checkpoint(Path(config["sqlite_path"]).with_name("checkpoint.json"))
     learning = LearningLoop(
-        path=Path(config["sqlite_path"]).with_name("lessons.json"))
+        path=Path(config["sqlite_path"]).with_name("lessons.json"),
+        # The trade ledger, and without it the whole ledger join is a
+        # subsystem with no caller. `LearningLoop.conn` has been a supported
+        # field since it was written, `recalibrate` falls back to it, and
+        # NOTHING EVER SET IT: `round_trip_net(None)` returns None, so every
+        # path reported `net_after_costs: null, net_source: "no_ledger"` and
+        # `recorded_venues` could not tier a single lesson. Three modules,
+        # full docstrings, passing tests, zero callers -- the exact shape
+        # CLAUDE.md names. Read-only here: the money and the venue are read,
+        # the ledger is never written. Safe across threads because
+        # `storage.db.connect` opens `check_same_thread=False`.
+        conn=conn)
     restored = learning.load()
     if restored:
         log.info("restored %d prior lessons across %d event classes",

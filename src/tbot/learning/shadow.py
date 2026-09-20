@@ -58,13 +58,48 @@ log = logging.getLogger(__name__)
 
 __all__ = [
     "DEFAULT_EXIT_TOLERANCE_S",
+    "LATE_BOOK_GRACE_S",
     "ResolveSummary",
     "ShadowStats",
+    "independent_n",
+    "independent_rows",
     "record_forward_cycle",
     "resolve_due",
     "stats_for",
     "wilson_interval",
 ]
+
+LATE_BOOK_GRACE_S = 4 * 3600.0
+"""How long a prediction may stay pending while the book catches up.
+
+**The book is written lazily and the resolver read it eagerly.** The option
+book recorder compacts every ``option_book_compact_every`` cycles -- 30 by
+config, so up to half an hour of snapshots sit in a buffer -- while
+`resolve_due` runs on the very next cycle after a hold elapses, finds nothing
+in parquet, and writes ``resolution="UNKNOWN", resolved=1``. That row is never
+re-checked, and the snapshot it needed lands minutes later.
+
+MEASURED on the live store, read-only 2026-09-20. All **7** resolved-UNKNOWN
+rows have a usable bid in the book within tolerance, and every one of them
+lives in a parquet part written AFTER the resolution pass could have run:
+
+    id resolution instant   nearest snapshot   part written    lag
+     3  11:54:00 ET          20.2s  bid 1.34   11:55:48 ET    +1.8 min
+     4  12:12:03 ET          48.8s  bid 0.72   12:28:47 ET   +16.7 min
+     5  12:16:04 ET           9.6s  bid 1.56   12:28:47 ET   +12.7 min
+     8  12:23:05 ET          21.4s  bid 1.02   12:28:47 ET    +5.7 min
+     9  12:24:05 ET          21.3s  bid 0.80   12:28:47 ET    +4.7 min
+
+Seven predictions were scored unknowable against data that existed the whole
+time, three of them on the contract the account actually bought that morning.
+
+The wait is not a timer. A prediction is held ONLY while the book has not yet
+recorded anything past the window its exit could still arrive in -- a precise,
+measurable condition -- and this is the backstop for the case where the book
+never advances for that contract at all (it expired, or recording stopped).
+Four hours is generous against the 30-cycle compaction and a restart, and
+still well inside one session, so nothing waits overnight for a snapshot that
+is never coming."""
 
 DEFAULT_EXIT_TOLERANCE_S = 900.0
 """How far from the target exit instant an option-book snapshot may sit and
@@ -176,6 +211,36 @@ class ResolveSummary:
     wins: int
     losses: int
     unknown: int
+    deferred: int = 0
+    """Held pending because the book has not yet reached their exit instant.
+
+    Not resolved and not unknown -- a third answer, and the honest one. See
+    :data:`LATE_BOOK_GRACE_S`."""
+
+
+def _book_has_passed(rows, resolve_after: dt.datetime,
+                     tolerance_s: float) -> bool:
+    """Has the book recorded anything past the window this exit could be in?
+
+    ``True`` means waiting cannot help: the recorder has written snapshots for
+    this contract later than ``resolve_after + tolerance_s``, and none of them
+    was close enough, so the exit really is unknowable. ``False`` means the
+    book simply has not got there yet, which is not the same claim.
+
+    No rows at all for the contract is ``False``: an unrecorded contract may
+    start being recorded, and "the book holds nothing for this symbol" is not
+    evidence that the exit is unknowable. :data:`LATE_BOOK_GRACE_S` bounds it.
+    """
+    if rows is None or not len(rows):
+        return False
+    latest = rows["snapshot_ts"].max()
+    try:
+        return (latest - resolve_after).total_seconds() > tolerance_s
+    except TypeError:
+        # A naive stamp on one side and an aware one on the other. Guessing a
+        # zone to rescue the comparison would invent the provenance of the one
+        # thing the window is measured in; the row is scored rather than held.
+        return True
 
 
 def resolve_due(conn: sqlite3.Connection, option_book_root: str, *,
@@ -190,11 +255,20 @@ def resolve_due(conn: sqlite3.Connection, option_book_root: str, *,
     the sign of the realised dollar P&L. When none exists the prediction is
     resolved to ``UNKNOWN``: scored (so it stops being re-checked every cycle)
     but never counted as a win, a loss, or silently dropped from the sample.
+
+    **Unless the book has simply not been written that far yet.** The recorder
+    compacts every 30 cycles and this runs on the next one, so a prediction
+    was being scored unknowable against data that arrived minutes later and
+    was never looked at again -- all 7 live UNKNOWN rows, measured. Such a
+    prediction is now DEFERRED, not scored: left pending and re-checked, while
+    the book has recorded nothing past the window its exit could be in and for
+    at most :data:`LATE_BOOK_GRACE_S`. Deferred is a third answer and it is
+    reported as one -- it is neither resolved nor unknown.
     """
     from tbot.storage.option_book import load_option_book
 
     pending = shadow_db.pending_predictions(conn, now)
-    resolved = wins = losses = unknown = 0
+    resolved = wins = losses = unknown = deferred = 0
     if not pending:
         return ResolveSummary(0, 0, 0, 0)
 
@@ -226,6 +300,26 @@ def resolve_due(conn: sqlite3.Connection, option_book_root: str, *,
                         exit_at = row["snapshot_ts"].to_pydatetime()
 
         if exit_price is None:
+            # "The book has nothing for this instant" and "the book has not
+            # been written this far yet" are opposite claims, and the second
+            # one was being recorded as the first -- permanently, because a
+            # scored row is never re-checked. See `LATE_BOOK_GRACE_S`: all 7
+            # live UNKNOWN rows have a usable bid in a parquet part written
+            # 1.8 to 16.7 minutes after the pass that gave up on them.
+            symbol_rows = (book[book["occ_symbol"] == pred.occ_symbol]
+                           if book is not None and len(book) else None)
+            try:
+                waited = (now - pred.resolve_after).total_seconds()
+            except TypeError:
+                # Mixed naive/aware: how long this has waited is unknowable,
+                # so it is scored now rather than held for ever on a stamp
+                # nobody can place.
+                waited = LATE_BOOK_GRACE_S + 1.0
+            if (waited <= LATE_BOOK_GRACE_S
+                    and not _book_has_passed(symbol_rows, pred.resolve_after,
+                                             tolerance_s)):
+                deferred += 1
+                continue
             shadow_db.resolve_prediction(
                 conn, pred.id, exit_at=exit_at, exit_price=None,
                 exit_source=None, pnl_dollars=None, pnl_pct=None,
@@ -248,7 +342,7 @@ def resolve_due(conn: sqlite3.Connection, option_book_root: str, *,
             wins += 1
         else:
             losses += 1
-    return ResolveSummary(resolved, wins, losses, unknown)
+    return ResolveSummary(resolved, wins, losses, unknown, deferred)
 
 
 def _is_nan(x: object) -> bool:
@@ -287,6 +381,129 @@ class ShadowStats:
     mean_pnl_pct: float | None
     median_pnl_pct: float | None
     ci95: tuple[float, float] | None
+    """Wilson 95% over every graded row, CORRELATED ones included.
+
+    Kept because it is what the existing reader prints, and it is the honest
+    description of the raw stream -- but it is not a statement about how much
+    is known. On the live record it is computed over 108 rows describing 3
+    hold windows. Read ``ci95_independent`` beside it, never this alone.
+    """
+
+    independent_wins: int = 0
+    ci95_independent: tuple[float, float] | None = None
+    """The same interval over the non-overlapping subset, which is the one a
+    reader can act on.
+
+    MEASURED live, read-only 2026-09-20, ``signal='opening_drive'``:
+    **[1.4%, 9.1%]** over 108 correlated rows (4 won) against
+    **[6.1%, 79.2%]** over the 3 hold windows those rows describe (1 won) --
+    7.7 points wide against 73.1, so the published interval was **9.5x too
+    narrow**. The first reads as "this signal is definitively bad"; the second
+    reads as "nobody knows yet", and only the second is supportable from three
+    windows."""
+
+
+def independent_n(rows) -> int:
+    """How many NON-OVERLAPPING hold windows this set of predictions contains.
+
+    **The previous implementation could never collapse anything, and the
+    number it published was the one that widens every claim.** It was
+    ``len({r.resolve_after for r in graded})``, and ``resolve_after`` is
+    ``result.at + hold`` -- computed once per CYCLE in
+    :func:`record_forward_cycle`. The cycle loop runs every 60 seconds and the
+    hold is two hours, so 120 consecutive cycles predicting the same three
+    contracts produce 120 distinct keys describing 120 windows that overlap
+    almost entirely. The set collapsed the ranked candidates *within* one cycle
+    and nothing else, which is the one axis along which they were already
+    unique.
+
+    MEASURED on the live ledger, read-only 2026-09-19,
+    ``signal='opening_drive'``: 108 graded rows, 108 distinct ``resolve_after``
+    values, 108 distinct ``cycle_at`` values -- and **3** non-overlapping
+    windows, over 3 contracts and 2 market dates spanning 25.4 hours. A Wilson
+    interval built on 108 is roughly ``sqrt(108/3)`` = **6x too narrow** as the
+    interval on 3, and it is narrow in the direction that admits a claim.
+
+    The measurement is the classic interval sweep -- earliest *end* first, keep
+    a window only when it starts at or after the last kept window's end -- over
+    each row's own observed interval ``[cycle_at, resolve_after)``. That needs
+    no ``hold_hours``: both ends are recorded columns, so a row with an
+    unrecorded hold is still measured exactly rather than assumed.
+
+    **Where the PRD's recipe is wrong, stated rather than quietly worked
+    around.** ``docs/PRD-fixes-today.md`` §1.5 says to *use*
+    :func:`tbot.learning.evidence.independent_windows` here. That function is
+    ``bars // hold_bars`` -- the same arithmetic, on a REGULAR bar grid, which
+    this stream is not. Applied directly it answers the wrong question twice
+    over:
+
+    * fed a row count it returns ``108 // 120 = 0``, which is not "no
+      evidence";
+    * fed the observed span it returns ``91512s // 7200s = 12``, because the
+      live 25.4-hour span contains an overnight closure and a restart. Twelve
+      windows *could* have existed; three were observed, and a count of
+      windows nobody observed is exactly the invention this repository's
+      data-honesty rule forbids.
+
+    It was also tried here as a defensive CEILING and removed, because it can
+    never bind and dead code that looks like a safety check is worse than
+    none: ``k`` disjoint intervals of at least ``h`` each need at least
+    ``k*h`` of span, so the sweep is already ``<= span // h`` by construction.
+    The helper is instead used as the ORACLE this function is tested against
+    -- on a regular contiguous grid the two must agree exactly, which is
+    `test_the_sweep_agrees_with_independent_windows_on_a_regular_grid`.
+    """
+    return len(independent_rows(rows))
+
+
+def independent_rows(rows) -> list:
+    """The non-overlapping subset :func:`independent_n` counts.
+
+    Returned rather than only counted so the interval can be computed over the
+    same observations the count claims, instead of over the correlated stream
+    beside it. Deterministic: the sweep sorts on
+    ``(resolve_after, cycle_at)`` -- values, never the rows -- and Python's
+    sort is stable, so one input always yields one subset.
+    """
+    ordered = []
+    naive = 0
+    for r in rows:
+        start = getattr(r, "cycle_at", None)
+        end = getattr(r, "resolve_after", None)
+        if start is None or end is None:
+            # `_parse_dt` returns None for a column it cannot read. A window
+            # with no measured end is not a window; it is not a zero-length
+            # one either.
+            continue
+        if start.tzinfo is None or end.tzinfo is None:
+            # A naive datetime is an error here, not a default-to-UTC. The
+            # column is written tz-aware by `record_forward_cycle` -- but only
+            # `if tzinfo is not None`, so a naive value handed in is stored
+            # naive and read back naive, and ONE of those among aware ones
+            # makes this sort raise `TypeError: can't compare offset-naive and
+            # offset-aware datetimes`, which would take `scripts/
+            # shadow_report.py` down entirely. Guessing a zone to rescue it
+            # would invent the provenance; the row is excluded and counted.
+            #
+            # MEASURED on the live store, read-only 2026-09-20: 115 rows, 230
+            # timestamps, **0 naive and 0 unparseable**. This changes no
+            # number on the real record; it stops one bad row taking the
+            # report with it.
+            naive += 1
+            continue
+        ordered.append(r)
+    if naive:
+        log.warning("%d shadow row(s) carry a naive timestamp and cannot be "
+                    "placed on the timeline; they are excluded from the "
+                    "independent count rather than assigned a zone", naive)
+    ordered.sort(key=lambda r: (r.resolve_after, r.cycle_at))
+    kept: list = []
+    frontier = None
+    for r in ordered:
+        if frontier is None or r.cycle_at >= frontier:
+            kept.append(r)
+            frontier = r.resolve_after
+    return kept
 
 
 def stats_for(rows) -> ShadowStats:
@@ -298,14 +515,13 @@ def stats_for(rows) -> ShadowStats:
     prediction into "loss" or excluding it silently are the two ways this
     number lies.
 
-    ``independent_n`` is the count of non-overlapping cycles: consecutive
-    predictions from the same signal whose holds overlap are correlated
-    observations, not independent ones, exactly as
-    :func:`tbot.learning.evidence.independent_windows` treats overlapping bars.
-    Approximated here by keeping one observation per
-    ``resolve_after`` (i.e. one per hold-window that has actually closed)
-    rather than one per cycle, since two cycles a minute apart before the same
-    hold elapses are reporting the *same* window, not two of them.
+    ``independent_n`` is the count of non-overlapping hold windows among the
+    GRADED rows -- see :func:`independent_n`, which measures it. Consecutive
+    predictions whose holds overlap are correlated observations, not
+    independent ones, and ``ci95`` beside it is a descriptive interval computed
+    on the raw graded count: the two are deliberately different numbers, and
+    :mod:`scripts.shadow_report` prints both so neither can be mistaken for the
+    other.
     """
     n = len(rows)
     unknown = sum(1 for r in rows if r.resolution == "UNKNOWN")
@@ -317,11 +533,15 @@ def stats_for(rows) -> ShadowStats:
     mean_pct = (sum(pcts) / len(pcts)) if pcts else None
     median_pct = _median(pcts) if pcts else None
     ci95 = wilson_interval(wins, len(graded)) if graded else None
-    independent_n = len({r.resolve_after for r in graded})
-    return ShadowStats(n=n, independent_n=independent_n, wins=wins,
+    indep = independent_rows(graded)
+    indep_wins = sum(1 for r in indep if r.resolution == "WIN")
+    return ShadowStats(n=n, independent_n=len(indep), wins=wins,
                        losses=losses, unknown=unknown, win_rate=win_rate,
                        mean_pnl_pct=mean_pct, median_pnl_pct=median_pct,
-                       ci95=ci95)
+                       ci95=ci95, independent_wins=indep_wins,
+                       ci95_independent=(wilson_interval(indep_wins,
+                                                         len(indep))
+                                         if indep else None))
 
 
 def _median(xs: list[float]) -> float:

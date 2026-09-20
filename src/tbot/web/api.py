@@ -4951,6 +4951,16 @@ def create_app(state: DashboardState) -> FastAPI:
             # page while the number that would have exposed them sat one
             # attribute away. Carried now, with the tier that was being lost.
             "path_performance": getattr(cal, "path_performance", None) or {},
+            # What the startup restatement changed in the PRIMARY store, and
+            # when. It happens once, in `LearningLoop.load`, and on the live
+            # record it rewrote `mean_reversion` from $710.17 to $228.67 and
+            # `opening_drive` from -$56.32 to -$59.64 while growing its sample
+            # from 3 to 8 -- with its return value discarded at the only call
+            # site and no log line on the branch that changed something. A
+            # figure that moves under the operator must be visible somewhere
+            # the operator looks.
+            "restatement": getattr(getattr(state, "learning_loop", None),
+                                   "last_restatement", None),
             "model_error_abs": getattr(cal, "model_error_abs", None),
         }
 
