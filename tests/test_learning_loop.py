@@ -580,8 +580,17 @@ def test_each_evidence_path_is_graded_on_its_own_record():
     rows = ([refl(i, "news", i < 24) for i in range(32)]
             + [refl(i, "chart", i < 10) for i in range(32)])
 
+    # The ledger, because a path's net is now a MEASUREMENT rather than a sum
+    # of `outcome.realised_pnl`. That field is the contract's cumulative pool,
+    # so a contract traded more than once booked its whole run on every lesson
+    # -- `mean_reversion` read $710.17 against the ledger's $228.67 on
+    # 2026-09-18. Without a ledger the net is `None` and every verdict is
+    # "unproven", which is the honest reading and also the conservative one;
+    # this test is about how a path is GRADED, so it supplies the measurement.
+    ledger = {r.decision_id: r.outcome.realised_pnl - r.outcome.fees
+              for r in rows}
     cal = calibrate(rows, prior_band_floors={}, prior_source_weights={},
-                    prior_class_direction={}, now=now)
+                    prior_class_direction={}, now=now, round_trip_net=ledger)
 
     news, chart = cal.path_performance["news"], cal.path_performance["chart"]
     assert news["n"] == 32 and chart["n"] == 32

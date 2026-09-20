@@ -29,6 +29,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from tbot.learning.reflection import Reflection
+from tbot.storage.ledger_join import SIMULATED_VENUES
 
 __all__ = [
     "MIN_BAND_SAMPLE",
@@ -195,13 +196,77 @@ class Calibration:
             band_floors=raw.get("band_floors", {}),
             source_weights=raw.get("source_weights", {}),
             class_direction=raw.get("class_direction", {}),
-            path_performance=raw.get("path_performance", {}),
+            path_performance={
+                k: _restate_stale_path(v)
+                for k, v in (raw.get("path_performance") or {}).items()},
             model_error_abs=raw.get("model_error_abs"),
             adjustments=[Adjustment(**a) for a in raw.get("adjustments", [])],
             updated_at=raw.get("updated_at"),
             observations=int(raw.get("observations", 0)),
             refused_sources=raw.get("refused_sources", {}),
         )
+
+
+MEASURED_NET_SOURCES = frozenset({
+    "ledger", "no_ledger", "partly_unledgered", "costs_unmeasured",
+})
+"""Every value :func:`calibrate` can write into a path's ``net_source``.
+
+A persisted row carrying none of them was written before a path's net was
+measured from the fill ledger, so its ``net_after_costs`` is the sum of
+``outcome.realised_pnl``, which is the CONTRACT'S cumulative pool.
+"""
+
+STALE_PRECORRECTION = "stale_precorrection"
+"""What a restored pre-ledger path row reports instead of a number."""
+
+
+def _restate_stale_path(entry: dict) -> dict:
+    """Refuse to republish a net that was computed before the ledger join.
+
+    A ``Calibration`` is persisted inside ``lessons.json`` and restored
+    verbatim by ``LearningLoop.load``, which runs in ``build()`` before
+    anything settles. So correcting :func:`calibrate` was not enough: the row
+    the corrected code would never write again is read straight back off disk
+    and served until the next lesson resolves -- and in an ordinary session
+    nothing resolves for the length of the holding window.
+
+    MEASURED on the live store, read-only 2026-09-19. ``~/.trading-bot/
+    lessons.json`` (written 2026-09-18T18:52:46Z) carries
+    ``mean_reversion {n: 4, wins: 3, net_after_costs: 710.17}`` and **no**
+    ``net_source`` key, against the ledger's four matching FIFO round trips at
+    **$228.67**. Loading it into a `LearningLoop` restored all sixteen lessons
+    and republished the 710.17 unchanged. ``/api/learning`` serves
+    ``path_performance`` straight from that object, and the page's explanation
+    is keyed off ``net_source`` -- absent, so no caveat was drawn -- while the
+    colour class keyed off the number's sign, so the figure T2 exists to kill
+    was rendered as a confident green $710.17.
+
+    Unknown is not zero and it is certainly not 3.1x. The number is withdrawn,
+    the reason travels with the row, and the discredited figure is kept under a
+    name nothing renders so the contradiction between the two stores stays on
+    the record rather than being quietly deleted.
+
+    A ``positive`` verdict is demoted with it: ``calibrate`` requires
+    ``net > 0`` before a path may act, so a verdict resting on a withdrawn net
+    is a verdict resting on nothing. ``insufficient`` is left alone -- it is a
+    statement about sample size, which the ledger has no bearing on.
+    """
+    if not isinstance(entry, dict):
+        return entry
+    out = dict(entry)
+    if out.get("net_source") in MEASURED_NET_SOURCES:
+        return out
+    net = out.get("net_after_costs")
+    if net is not None:
+        # Kept, not deleted: two stores disagree, and the disagreement is the
+        # finding. Nothing reads this key -- see the reader in index.html.
+        out.setdefault("net_discredited", net)
+    out["net_after_costs"] = None
+    out["net_source"] = STALE_PRECORRECTION
+    if out.get("verdict") == "positive":
+        out["verdict"] = "unproven"
+    return out
 
 
 def _hit_rate(rows: list[Reflection]) -> float:
@@ -219,12 +284,41 @@ def calibrate(
     now: dt.datetime,
     fill_errors: list[float] | None = None,
     confidence_of: dict[str, float] | None = None,
+    round_trip_net: dict[str, float] | None = None,
 ) -> Calibration:
     """Derive learned values from resolved outcomes.
 
     ``confidence_of`` maps a decision id to the confidence it was taken at, so
     outcomes can be grouped by band. Without it, band calibration is skipped
     rather than guessed.
+
+    ``round_trip_net`` maps a decision id to what that ROUND TRIP actually made,
+    net of its own fees, read from the fill ledger. It exists because
+    ``Outcome.realised_pnl`` does not answer that question: it is read off
+    ``Position.realised``, one pool for the whole *contract*, so several lots of
+    one contract bought before any is sold each settle to the position's entire
+    figure. Measured on the live store 2026-09-18,
+    ``calibration.json`` recorded ``mean_reversion.net_after_costs = 710.17``
+    against the ledger's **$228.67** -- 3.1x, and in the loosening direction,
+    because ``calibrate`` requires ``net > 0`` before a path may earn its
+    confidence. Only ``MIN_PATH_SAMPLE = 30`` against n=4 was holding it back.
+
+    Without it a path's net is reported as ``None``, never as the inflated
+    figure and never as zero: "this path made nothing" and "nobody could
+    establish what this path made" are opposite claims. ``net_source`` on each
+    entry says which of the three it is, so a reader never has to infer it from
+    the shape of the number.
+
+    **Where the ``None`` is actually made safe**, corrected. An earlier version
+    of this paragraph said "``earned_confidence`` already refuses to act on
+    ``None``". It does not, and cannot: it never reads ``net_after_costs`` --
+    only ``n`` and ``wins``. MEASURED, same record at n=40 wins=30: +$500,
+    ``None`` and -$900 all return the identical
+    ``Earned(confidence=0.5981, adapted=True)``. The refusal is the verdict
+    branch a few lines below this -- ``"unproven" if net is None`` -- and the
+    money gate on the acting path is ``earned_confidence``'s ``break_even``
+    argument, the per-contract hit rate at which a trade stops losing money
+    after costs. A ``None`` net loosens nothing; the stated reason was wrong.
     """
     usable = [r for r in reflections if r.usable_for_learning]
     cal = Calibration(
@@ -253,11 +347,15 @@ def calibrate(
     # before `Reflection.venue` existed carries None. The count of what was set
     # aside is reported beside the result, so a path is never silently graded
     # on a sample smaller than it appears.
-    SIMULATED = {"simulator", "sim", "paper_sim", "backtest", "lab"}
+    # `SIMULATED_VENUES` is imported from `storage.ledger_join` rather than
+    # spelled out here: the same set was also a local in `web.api` holding only
+    # {"simulator"}, so the panel and the calibrator could disagree about
+    # whether a `paper_sim` fill was real. One definition, and the wider of the
+    # two.
     graded, set_aside = [], 0
     for r in usable:
         venue = (getattr(r, "venue", None) or "").strip().lower()
-        if not venue or venue in SIMULATED:
+        if not venue or venue in SIMULATED_VENUES:
             set_aside += 1
             continue
         graded.append(r)
@@ -273,16 +371,32 @@ def calibrate(
         # true. A path whose costs are incomplete reports its net as unknown.
         priced = [r for r in rows if r.outcome.friction is not None
                   and r.outcome.fees is not None]
-        # Fees only: the crossing is already inside `realised_pnl` (see
-        # `Outcome.gross_pnl`), so subtracting `friction` as well charged the
-        # spread twice and made every path look worse than it was. `priced`
-        # still requires BOTH costs to have been measured -- an unmeasured
+        # `priced` requires BOTH costs to have been measured -- an unmeasured
         # friction means the row's costs are incomplete and its net is unknown,
         # which is a different claim from "friction was zero".
-        net = (round(sum(r.outcome.realised_pnl - r.outcome.fees
-                         for r in priced), 2)
-               if len(priced) == len(rows) else None)
+        #
+        # The money itself comes from the LEDGER, not from
+        # `outcome.realised_pnl`. That field is the CONTRACT'S cumulative pool,
+        # so three lots of one contract each booked the position's whole run:
+        # measured 2026-09-18, `mean_reversion` reported $710.17 where the
+        # ledger's four matching round trips total $228.67. Summing
+        # `realised_pnl - fees` here was the second place that 3.1x error was
+        # published, and this one gates whether a path may act.
+        joined = ([round_trip_net[r.decision_id] for r in priced
+                   if r.decision_id in round_trip_net]
+                  if round_trip_net is not None else [])
+        if round_trip_net is None:
+            net, net_source = None, "no_ledger"
+        elif len(priced) != len(rows):
+            net, net_source = None, "costs_unmeasured"
+        elif len(joined) != len(rows):
+            # Unknown is not zero, and a partial sum is worse than unknown: it
+            # looks like a measurement of the whole path.
+            net, net_source = None, "partly_unledgered"
+        else:
+            net, net_source = round(sum(joined), 2), "ledger"
         entry = {"n": len(rows), "wins": wins, "net_after_costs": net,
+                 "net_source": net_source, "ledgered": len(joined),
                  "priced": len(priced), "set_aside_untiered": set_aside}
         if len(rows) < MIN_PATH_SAMPLE:
             entry["verdict"] = "insufficient"

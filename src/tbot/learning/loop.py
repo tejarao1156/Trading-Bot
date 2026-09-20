@@ -46,7 +46,7 @@ import json
 import logging
 import os
 import tempfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from tbot.learning.attribution import attribute
@@ -120,6 +120,17 @@ class LearningLoop:
     calibration: Calibration | None = None
     horizon_min: int = DEFAULT_HORIZON_MIN
     path: Path | None = None
+    conn: object | None = None
+    """The trade ledger, read-only, so a lesson's MONEY can come from the fills.
+
+    Set by whoever builds the loop; ``None`` is a supported state and not a
+    default to work around. `Outcome.realised_pnl` is the contract's cumulative
+    pool rather than the round trip's own result, so without this `recalibrate`
+    reports every path's net as ``None`` -- unknown, never zero and never the
+    inflated figure. Nothing here ever writes: the money is read, the ledger is
+    not touched.
+    """
+
     # Entry conditions, kept per decision so an outcome can be attributed. Never
     # discarded after a decision settles: `recalibrate` reads the confidence a
     # lesson was taken at from here.
@@ -604,12 +615,40 @@ class LearningLoop:
     # ------------------------------------------------------------- calibrate
     def recalibrate(self, now: dt.datetime, *, band_floors: dict[str, float],
                     source_weights: dict[str, float],
-                    class_direction: dict[str, str]) -> Calibration | None:
+                    class_direction: dict[str, str],
+                    conn=None) -> Calibration | None:
         """Move thresholds toward what actually worked.
 
         Returns ``None`` while the sample is too small, rather than an
         adjustment built on three trades. The calibrator enforces its own
         minimums and this never works around them.
+
+        ``conn`` is the trade ledger, and it is what makes each path's
+        ``net_after_costs`` a measurement rather than a multiple of one.
+        ``Outcome.realised_pnl`` is the CONTRACT'S cumulative pool, so several
+        lots of one contract each carry the position's whole run: measured
+        2026-09-18, ``calibration.json`` recorded
+        ``mean_reversion.net_after_costs = 710.17`` where the ledger's four
+        matching round trips total **$228.67**.
+
+        Falls back to :attr:`conn` on the loop, and with neither the calibrator
+        reports each path's net as ``None`` -- never as the inflated figure and
+        never as zero.
+
+        An earlier version of this paragraph said "`earned_confidence` already
+        refuses to act on ``None``". That was WRONG, and vacuously so:
+        `earned_confidence` never reads ``net_after_costs`` at all -- only
+        ``n`` and ``wins``. MEASURED, same record at n=40 wins=30: a net of
+        +$500, of ``None`` and of -$900 all return the identical
+        ``Earned(confidence=0.5981, adapted=True)``. See
+        `test_a_paths_net_is_not_what_earned_confidence_refuses_on`.
+
+        The real None-safety is in :func:`calibrate`'s own verdict branch --
+        ``"unproven" if net is None else "positive" if lo > 0.5 and net > 0
+        else "unproven"`` -- and the money gate on the acting path is
+        `earned_confidence`'s ``break_even`` argument, the per-contract hit
+        rate at which a trade stops losing money after costs. A ``None`` net
+        therefore loosens nothing, but not for the reason that was given.
         """
         if not self.reflections.resolved:
             return None
@@ -620,9 +659,168 @@ class LearningLoop:
             prior_class_direction=class_direction,
             now=now,
             confidence_of={d: e["confidence"] for d, e in self._entry.items()},
+            round_trip_net=self.round_trip_net(conn if conn is not None
+                                               else self.conn),
         )
         self.calibration = cal
         return cal
+
+    def repair_from_ledger(self, conn, *, apply: bool = False,
+                           tolerance: float = 0.005) -> dict:
+        """Re-price already-resolved lessons against the fill ledger.
+
+        `_pool_shares` divides a contract's realised pool by the number of lots
+        sharing it, with the denominator fixed when the lot is recorded. That
+        fix is live and **inert on history**: every one of the sixteen entry
+        records in the live ``lessons.json`` predates it and carries no
+        ``pool_lots`` at all (**MEASURED**: ``Counter({'None': 16})``), so
+        ``int(entry.get("pool_lots", qty) or qty)`` yields 1 and the share is
+        1.0. Resolved reflections are terminal and are never re-graded, so the
+        three $241.00 rows stay $241.00 each.
+
+        **The repair joins the ledger; it does not divide by a lot count.**
+        The PRD's recipe -- group the persisted entries by
+        ``(occ, realised_at_entry)`` and divide -- is wrong on this file, and
+        measurably so. ``TSLA260921P00355000`` appears twice with the same
+        ``realised_at_entry`` of 108.999..., at 14:54:28 and at 17:41:47, two
+        hours and forty-seven minutes apart on a sixty-minute horizon: they are
+        SEQUENTIAL re-entries, each a pool of one, and the live
+        `_claim_pool_lot` correctly gave each ``pool_lots`` 1 because the first
+        had left ``pending`` before the second was recorded. The persisted file
+        keeps no record of what was pending when, so that key cannot tell the
+        two cases apart. Grouping them would halve a row the ledger already
+        agrees with to the cent: -$6.08 would become -$3.04.
+
+        The ledger has no such ambiguity. FIFO pairs each lot to its own exit,
+        which is also *more* exact than an equal split: the three lots of
+        ``TSLA260928C00390000`` are +$74.92, +$88.92 and +$76.92, not $80.25
+        three times. They sum to the same $240.75 either way, and only one of
+        the two is what happened -- the equal split is wrong by up to **$8.67 a
+        lot**, and every one of those five figures is measured on the live
+        ledger, read-only 2026-09-19, on the one $240.75 base. (An earlier
+        write-up of this quoted "$80.17 a lot, wrong by up to $12.73". That was
+        an equal split of the TEST FIXTURE'S net, $240.50/3, compared against
+        per-lot figures taken from the LIVE ledger's $253.00 gross pool: two
+        bases, so the difference it reported was not a difference in anything.
+        The conclusion it drew is unaffected; the arithmetic is corrected here
+        because a number nobody can reproduce is not evidence.)
+
+        **A row whose lesson has not settled is never stamped.** See the guard
+        in the ``apply`` branch: a round trip can be closed in the ledger while
+        its reflection is still inside the holding window, and marking that lot
+        reconciled would hand it the contract's whole pool at settle.
+
+        Read-only unless ``apply`` is true, and a row that cannot be joined is
+        left exactly as it is and reported. Returns the report either way, so a
+        dry run and a real run answer the same question.
+        """
+
+        from tbot.storage.ledger_join import join_round_trips
+
+        join = join_round_trips(conn)
+        if not join.available:
+            return {"available": False, "changed": [], "unjoinable": [],
+                    "already_correct": 0, "pending_untouched": [],
+                    "applied": False}
+        net_by = join.by_decision
+
+        changed, unjoinable = [], []
+        replacements: dict[int, Reflection] = {}
+        already = 0
+        for i, refl in enumerate(self.reflections.resolved):
+            trip = net_by.get(refl.decision_id)
+            if trip is None:
+                unjoinable.append(refl.decision_id)
+                continue
+            was = refl.outcome.realised_pnl - (refl.outcome.fees or 0.0)
+            now_net = trip.net
+            if abs(was - now_net) <= tolerance:
+                already += 1
+                continue
+            changed.append({"decision_id": refl.decision_id,
+                            "occ_symbol": trip.occ_symbol,
+                            "was": round(was, 4), "now": round(now_net, 4),
+                            "delta": round(now_net - was, 4)})
+            # `friction` is untouched: it is the spread this decision crossed,
+            # which the caller measured on the way in and the ledger does not
+            # record per decision. Only the two fields the ledger is
+            # authoritative about are rewritten.
+            replacements[i] = replace(
+                refl, outcome=replace(refl.outcome,
+                                      realised_pnl=trip.gross,
+                                      fees=trip.fees))
+        if apply:
+            for i, refl in replacements.items():
+                self.reflections.resolved[i] = refl
+            # **Only rows this pass actually reconciled.** A decision can be
+            # closed in the LEDGER while its reflection is still PENDING: the
+            # live 2026-09-18 shape bought three lots of TSLA260928C00390000 at
+            # 14:16/14:17/14:18 and sold them at 15:16/15:17/15:18, so from
+            # 15:18 until the sixty-minute horizon expires every round trip is
+            # in `net_by` and every lesson is still in `reflections.pending`.
+            #
+            # Stamping `pool_lots = 1` on those pending rows would hand each lot
+            # the contract's WHOLE realised pool when it finally settles --
+            # `_pool_shares` reads the stamp and divides by 1 -- which is the
+            # exact defect this repair exists to remove, reinstated by the
+            # repair itself and in the loosening direction. MEASURED on that
+            # fixture: `changed: 0, already_correct: 0` (the pass looks like a
+            # no-op) and the three lessons then book $759.00 against a $253.00
+            # pool.
+            #
+            # "Stop the bot first" does not help: `save` persists
+            # `reflections.pending` and `load` restores it, so a clobbered
+            # denominator survives the restart and fires on the first settle
+            # after it.
+            #
+            # The stamp is not needed on a pending row at all. `_pool_shares`
+            # runs only over resolvable PENDING decisions, and a resolved
+            # reflection is terminal -- it is never re-graded, so its
+            # denominator is never read again. Only the resolved rows this pass
+            # joined are marked, and the mark is a record of what was
+            # reconciled rather than an instruction to a future divide.
+            reconciled = {r.decision_id for r in self.reflections.resolved}
+            for did, trip in net_by.items():
+                if did in self.reflections.pending or did not in reconciled:
+                    continue
+                entry = self._entry.get(did)
+                if entry is not None:
+                    # Recorded so the next reader can see this row has been
+                    # reconciled, and so `_pool_shares` can never divide it
+                    # again: its money now comes from the ledger, whole.
+                    entry["pool_lots"] = 1
+                    entry["repriced_from_ledger"] = trip.closed_at.isoformat()
+        # Counted and returned, so the guard is VISIBLE rather than merely
+        # present: `scripts/repair_lessons_from_the_ledger.py` prints it, and a
+        # non-zero count is the operator's signal that lots are mid-horizon.
+        pending_untouched = sorted(d for d in net_by
+                                   if d in self.reflections.pending)
+        return {"available": True, "changed": changed,
+                "unjoinable": unjoinable, "already_correct": already,
+                "pending_untouched": pending_untouched,
+                "applied": bool(apply)}
+
+    @staticmethod
+    def round_trip_net(conn) -> dict[str, float] | None:
+        """``{decision_id: net}`` from the fill ledger, or ``None`` with no store.
+
+        ``None`` rather than ``{}``: an empty mapping would say "every path made
+        nothing", and a missing ledger says nothing at all about what any path
+        made. The two are opposite claims and only one of them can ever be true.
+
+        The join key needs no schema change. A decision is recorded as
+        ``decision_id=order.idempotency_key`` and ``record_order`` writes that
+        same string into ``order_events.idempotency_key``; verified
+        byte-identical on the live store for all 13 round trips.
+        """
+        if conn is None:
+            return None
+        from tbot.storage.ledger_join import join_round_trips
+
+        join = join_round_trips(conn)
+        if not join.available:
+            return None
+        return {did: trip.net for did, trip in join.by_decision.items()}
 
     # ------------------------------------------------------------- durability
     @property

@@ -67,6 +67,12 @@ from tbot.risk.losing_streak import (
 from tbot.risk.portfolio import Portfolio, affordable_cap
 from tbot.risk.rules import passes_liquidity
 from tbot.storage.db import write_lock
+from tbot.storage.ledger_join import (
+    RECORDED,
+    SIMULATED_VENUES,
+    join_round_trips,
+    tier_of,
+)
 from tbot.storage.roundtrips import load_round_trips, order_details, pnl_summary
 from tbot.web.buystate import (
     CONSIDERED,
@@ -1772,6 +1778,37 @@ def _readiness_view(state: DashboardState) -> dict[str, Any]:
 
     **The float, not an account size from a previous era.** ``starting_capital``
     is the configured capital the engine is actually sizing against.
+
+    **The money comes from the ledger, not from the reflection.**
+    ``outcome.realised_pnl`` is read off ``Position.realised``, which is one
+    pool for the whole *contract*, so three lots of ``TSLA260928C00390000``
+    bought a minute apart each settled to the position's entire +$241.00.
+    Measured read-only on the live store 2026-09-19: sixteen resolved rows
+    summing to **$714.00** against the fill ledger's thirteen FIFO round trips
+    at **$103.95** -- 6.8x, in the direction that loosens a gate, on the one
+    component that decides whether this bot may trade a funded account.
+    ``/api/account`` reports equity $1,103.9507 against a $1,000 float, so the
+    ledger and the book agree to the cent and this gate was the outlier.
+
+    The reflections are kept as the *integrity filter* and the ledger supplies
+    the *money*: a wholesale swap to :func:`load_round_trips` would have thrown
+    away ``usable_for_learning``, ``costs_known``, provisional and impaired,
+    which are the only place "periods when the system was degraded are
+    excluded" is enforced.
+
+    **One provenance tier, never a sum across tiers.** The verdict is computed
+    on round trips both of whose halves filled at one real venue. Simulated,
+    unknown and mixed-venue trips are reported in ``tiers`` and never added:
+    on the live store the $103.95 all-tier figure is one simulator trip at
+    -$65.08 beside twelve recorded trips at +$169.03. Because of that this
+    verdict and ``/api/pnl`` describe different populations whenever
+    ``reconciles_with_pnl`` is false, and ``notes`` says so rather than letting
+    two numbers disagree silently on one dashboard.
+
+    **With no ledger attached the panel still answers**, from the reflections,
+    and says so in ``money_source`` and in ``notes``. A gate that blanks is a
+    gate nobody can act on, and a caveated number is not the same claim as an
+    uncaveated one.
     """
     from tbot.research.readiness import assess_readiness
 
@@ -1856,24 +1893,194 @@ def _readiness_view(state: DashboardState) -> dict[str, Any]:
                 "graded": len(resolved), "unusable": len(resolved) - len(usable),
                 "unpriced": unpriced, "undated": 0,
                 "starting_capital": capital,
+                "money_source": None, "tier": None, "tiers": [],
+                "unledgered": [], "unkeyed_trips": 0, "ledger_trips": 0,
+                "reconciles_with_pnl": False,
                 "summary": f"NOT READY: {why}", "failures": [why],
                 "notes": notes}
 
     class _T:
         __slots__ = ("net", "opened", "won")
 
-        def __init__(self, refl):
-            o = refl.outcome
-            # Fees, not `total_cost`. `total_cost` is friction + fees, and
-            # the friction half is already inside `realised_pnl`; charging it
-            # again flipped `won` on any trade whose gross move was smaller
-            # than its own spread.
-            self.net = o.realised_pnl - (o.fees or 0.0)
-            self.opened = entry_date(loop, refl.decision_id)
-            self.won = self.net > 0
+        def __init__(self, net: float, opened: dt.date | None):
+            self.net = net
+            self.opened = opened
+            self.won = net > 0
+
+    def _from_reflection(refl) -> _T:
+        """Today's arithmetic, kept for the case where there is no ledger.
+
+        Fees, not `total_cost`. `total_cost` is friction + fees, and the
+        friction half is already inside `realised_pnl`; charging it again
+        flipped `won` on any trade whose gross move was smaller than its own
+        spread.
+
+        `realised_pnl` is the CONTRACT'S CUMULATIVE figure, which is the defect
+        the ledger join below exists to close. It is still what this path
+        returns, because with no ledger attached there is nothing truer to
+        return -- but the caller says so in `notes` and in `money_source`
+        rather than publishing it as though it were the trade's own result.
+        """
+        o = refl.outcome
+        return _T(o.realised_pnl - (o.fees or 0.0),
+                  entry_date(loop, refl.decision_id))
+
+    # The money comes from the LEDGER; the reflections stay the judge of which
+    # trades count.
+    #
+    # `outcome.realised_pnl` is read off `Position.realised`, one pool for the
+    # whole contract, so every lot of a contract booked the position's entire
+    # run. Measured on the live store 2026-09-19, read-only: sixteen resolved
+    # rows summing to $714.00 against the fill ledger's thirteen FIFO round
+    # trips at $103.95 -- 6.8x, and in the LOOSENING direction, on the one
+    # component that decides whether this bot may trade a funded account.
+    # `/api/account` reports equity $1,103.9507 against a $1,000 float, so the
+    # book and the ledger agree to the cent and this gate was the outlier.
+    #
+    # Swapping wholesale to `load_round_trips` would have lost the integrity
+    # filtering above -- `usable_for_learning`, `costs_known`, provisional,
+    # impaired -- and quietly re-admitted every period the system was degraded
+    # in. So: the reflections choose the population, the ledger prices it.
+    join = join_round_trips(getattr(state, "conn", None))
+    unledgered: list[str] = []
+    tiers: list[dict[str, Any]] = []
+    tier_counts: dict[str, int] = {}
+    money_source = "reflections"
+    judged_tier: str | None = None
+    all_tier_curve: list = []
+    ledger_trips = 0
+    reconciles = False
 
     try:
-        trades = [_T(r) for r in priced]
+        if not join.available:
+            trades = [_from_reflection(r) for r in priced]
+            notes.append(
+                "no trade ledger is attached, so each trade's money is taken "
+                "from its reflection, where `realised_pnl` is the CONTRACT'S "
+                "cumulative figure: a contract traded more than once books its "
+                "whole run on every one of its lessons. Measured on the live "
+                "store, that reads $711.95 where the ledger reads $103.95")
+        else:
+            money_source = "ledger"
+            paired = [(r, join.by_decision.get(r.decision_id)) for r in priced]
+            unledgered = [r.decision_id for r, trip in paired if trip is None]
+            by_tier: dict[str, list] = {}
+            for _refl, trip in paired:
+                if trip is not None:
+                    by_tier.setdefault(tier_of(trip), []).append(trip)
+            tier_counts = {k: len(v) for k, v in by_tier.items()}
+
+            # Ordered by CLOSED_AT, because the equity curve `assess_readiness`
+            # draws its drawdown from moves when the money moves, and money
+            # moves when a position closes.
+            #
+            # MEASURED on the live store, read-only 2026-09-19, and here is the
+            # exact recipe, because a review could not reproduce it from the
+            # earlier one-line version. "Reflection order" means the order the
+            # rows appear in `resolved[]` in ~/.trading-bot/lessons.json -- the
+            # order the settle loop happened to grade them in -- NOT the order
+            # `load_round_trips` returns. Joining those sixteen resolved rows
+            # to the ledger gives thirteen trips, and over the SAME thirteen:
+            #
+            #   reflection order (resolved[] as written) : 17.74%
+            #   sorted by opened_at                      : 17.74%
+            #   sorted by closed_at                      : 18.95%
+            #   `load_round_trips` order                 : 18.95%
+            #
+            # So ledger order happens to agree with closed_at on this store,
+            # which is why checking it looks like a no-op; reflection order
+            # does not. On the recorded tier alone -- the twelve this gate now
+            # judges -- it is 11.23% in reflection order against 12.44%
+            # ordered. Understated both times, and understated is the
+            # loosening direction.
+            def _curve(trips_in: list) -> list[_T]:
+                return [_T(t.net, t.opened_on)
+                        for t in sorted(trips_in, key=lambda t: t.closed_at)]
+
+            for name, rows in sorted(by_tier.items()):
+                tiers.append({
+                    "tier": name,
+                    "venues": sorted({t.venue or VENUE_UNKNOWN for t in rows}),
+                    "trades": len(rows),
+                    "wins": sum(1 for t in rows if t.won),
+                    "net": round(sum(t.net for t in rows), 2),
+                    "trading_days": len({t.opened_on for t in rows}),
+                    "judged": name == RECORDED,
+                })
+
+            # One tier, never a sum across tiers. A venue that was its own
+            # counterparty is not evidence about live money, and a round trip
+            # entered at one venue and exited at another is not evidence about
+            # either. Measured on the live store: the $103.95 all-tier headline
+            # is one simulator trip at -$65.08 beside twelve recorded trips at
+            # +$169.03, and the gate additionally counted three simulator trips
+            # from a ledger replaced on 2026-09-14.
+            judged_tier = RECORDED
+            trades = _curve(by_tier.get(RECORDED, []))
+            # Kept so the panel can say which DIRECTION the split moved the
+            # headline. See the comparison after the verdict is computed.
+            all_tier_curve = _curve(
+                [t for rows_in in by_tier.values() for t in rows_in])
+            other = {k: v for k, v in tier_counts.items() if k != RECORDED}
+            if other:
+                notes.append(
+                    "judged on the recorded-fill tier alone ("
+                    + ", ".join(f"{n} {k}" for k, n in sorted(other.items()))
+                    + " round trip(s) held apart and never added): a venue "
+                    "that was its own counterparty is not evidence about live "
+                    "money. /api/pnl's all-time headline is the same tier, so "
+                    "the two are directly comparable; its `book_total` is the "
+                    "across-tier sum and is not")
+            if unledgered:
+                notes.append(
+                    f"{len(unledgered)} priced lesson(s) have no round trip in "
+                    f"this ledger and are excluded rather than counted at a "
+                    f"number nothing can check: "
+                    + ", ".join(sorted(unledgered)[:4])
+                    + ("..." if len(unledgered) > 4 else ""))
+            if join.unkeyed:
+                notes.append(
+                    f"{len(join.unkeyed)} round trip(s) carry no idempotency "
+                    f"key, so no decision can be named for them; they are "
+                    f"reported and never attributed by guesswork")
+            # The reconciliation sentence, stated rather than left to the
+            # reader. `/api/pnl` sums EVERY round trip in the ledger; this gate
+            # judges only the ones a usable, priced reflection vouches for, at
+            # one provenance tier. When those two populations differ the two
+            # figures differ, and a dashboard carrying two numbers that
+            # disagree with no explanation is the failure this note closes.
+            # `/api/pnl`'s all-time headline is now the RECORDED tier of every
+            # round trip in the ledger, not a sum across tiers -- see
+            # `pnl_summary`. So the two panels reconcile exactly when every
+            # recorded trip in the ledger is vouched for by a usable, priced
+            # reflection. A trip held apart in another tier is no longer a
+            # reason they differ, because the headline does not contain it
+            # either.
+            ledger_trips = len(join.by_decision) + len(join.unkeyed)
+            recorded_in_ledger = sum(
+                1 for t in (*join.by_decision.values(), *join.unkeyed)
+                if tier_of(t) == RECORDED)
+            unvouched = recorded_in_ledger - len(trades)
+            if unvouched > 0:
+                notes.append(
+                    f"{unvouched} further recorded round trip(s) are in the "
+                    f"ledger and not in this verdict because no usable, priced "
+                    f"reflection vouches for them -- an ungraded trade cannot "
+                    f"be shown to have been taken while the system was healthy")
+            reconciles = unvouched == 0
+            if reconciles:
+                notes.append(
+                    f"this verdict and /api/pnl's all-time headline describe "
+                    f"the same population: all {len(trades)} recorded round "
+                    f"trip(s) in this ledger, at one tier, and they are "
+                    f"expected to agree to the cent")
+            else:
+                notes.append(
+                    f"this verdict covers {len(trades)} of the ledger's "
+                    f"{recorded_in_ledger} recorded round trip(s) (and "
+                    f"{ledger_trips} in total), so it is NOT expected to equal "
+                    f"/api/pnl's all-time headline")
+
         undated = sum(1 for t in trades if t.opened is None)
         if undated:
             notes.append(
@@ -1899,10 +2106,98 @@ def _readiness_view(state: DashboardState) -> dict[str, Any]:
         # The registry count still belongs to the lab, where a book genuinely
         # is one of N, and `LabBook.readiness` still passes it.
         v = assess_readiness(trades, n_trials=1, starting_capital=capital)
+
+        # **Which way the tier split moved the headline, said out loud.**
+        #
+        # Holding the simulator apart is required -- a venue that was its own
+        # counterparty is not evidence about live money -- but it must not be
+        # SOLD as a tightening, because on this data it is not. MEASURED
+        # read-only on the live store 2026-09-19, both populations ordered by
+        # `closed_at`:
+        #
+        #   all tiers (13) : 30.77% against a 25.30% breakeven  = +5.5 pt
+        #                    wilson 12.68%  net $103.95  drawdown 18.95%
+        #   recorded (12)  : 33.33% against a 19.50% breakeven  = +13.8 pt
+        #                    wilson 13.81%  net $169.03  drawdown 12.44%
+        #
+        # The recorded tier is the more favourable population on every one of
+        # those four headlines. `ready` is False either way, because the Wilson
+        # test fails in both -- which is the substantive point -- but a reader
+        # who is told only "tiers are never blended" would take the split for a
+        # tightening, and on this record it is not one.
+        #
+        # Its own try/except: a note that cannot be computed must not cost the
+        # verdict. A cycle never raises, and neither does this.
+        if len(tier_counts) > 1 and all_tier_curve:
+            try:
+                blended = assess_readiness(all_tier_curve, n_trials=1,
+                                           starting_capital=capital)
+                pts = [(v.win_rate, v.breakeven), (blended.win_rate,
+                                                   blended.breakeven)]
+                if all(a is not None and b is not None for a, b in pts):
+                    judged_pt = v.win_rate - v.breakeven
+                    blend_pt = blended.win_rate - blended.breakeven
+                    way = ("MORE favourable than" if judged_pt > blend_pt
+                           else "less favourable than" if judged_pt < blend_pt
+                           else "the same as")
+                    notes.append(
+                        f"direction of the tier split, stated rather than "
+                        f"assumed: judging the {judged_tier} tier alone gives "
+                        f"{v.win_rate:.1%} against a {v.breakeven:.1%} "
+                        f"breakeven ({judged_pt * 100:+.1f} pt), where all "
+                        f"{blended.trades} round trip(s) together give "
+                        f"{blended.win_rate:.1%} against {blended.breakeven:.1%} "
+                        f"({blend_pt * 100:+.1f} pt) -- so the split is {way} "
+                        f"the blend on point-estimate margin. Holding tiers "
+                        f"apart is required either way; it is not a tightening "
+                        f"and is not offered as one")
+            except Exception:          # a note is never worth the verdict
+                log.exception("could not compare the tier split against the "
+                              "blended population")
     except Exception as exc:                       # never break the panel
-        return {"ready": False, "trades": len(priced),
+        # **Every field the verdict would have carried, at None.** This dict
+        # used to omit them, and omission is not the same as unknown once
+        # something renders it: `renderReadiness` drew
+        # `${Number(v.trading_days)||0} of 15`, so a verdict that could not be
+        # computed appeared on the page as a confident "0 of 15" -- an invented
+        # measurement, in the direction that makes the gate look further from
+        # ready than anyone has established. Every other unknown on that panel
+        # already degrades correctly: `money(undefined)` and `pctOf(undefined)`
+        # both draw a dash, and `assess_readiness([])` returns
+        # `net_after_costs = None`, so this dict was the one place a zero was
+        # invented. Before the panel existed the shape had no reader and was
+        # harmless; drawing it is what made it a defect.
+        #
+        # `trades` is None rather than `len(priced)`: `priced` counts PRICED
+        # REFLECTIONS, and by this point the population may already have been
+        # narrowed to one provenance tier, so `len(priced)` is not the number
+        # of judged trades and publishing it under that name is a second
+        # invented measurement. The population is reported under its own names
+        # -- `graded`, `unusable`, `unpriced`, `priced_population` -- where no
+        # reader can mistake it for a verdict.
+        log.exception("readiness verdict not computable")
+        return {"ready": False,
+                "trades": None, "trading_days": None,
+                "win_rate": None, "wilson_low": None, "breakeven": None,
+                "margin": None, "net_after_costs": None,
+                "net_after_haircut": None, "max_drawdown": None,
+                "n_trials": None, "undated": None,
+                "graded": len(resolved), "unusable": len(resolved) - len(usable),
+                "unpriced": unpriced, "priced_population": len(priced),
+                "starting_capital": capital,
+                "money_source": money_source, "tier": judged_tier,
+                "tiers": tiers, "unledgered": unledgered,
+                "unkeyed_trips": len(join.unkeyed),
+                "ledger_trips": ledger_trips,
+                "reconciles_with_pnl": False,
                 "summary": f"readiness not computable: {type(exc).__name__}",
-                "failures": [], "notes": notes}
+                "failures": [],
+                "notes": [*notes,
+                          f"the verdict could not be computed "
+                          f"({type(exc).__name__}), so every figure below is "
+                          f"unknown rather than zero; {len(priced)} usable, "
+                          f"priced reflection(s) were in the population before "
+                          f"it failed"]}
     notes = [*notes, *v.notes,
              f"judged at one configuration and against the ${capital:,.0f} "
              f"float: this record was not selected from a search, it is the "
@@ -1917,6 +2212,26 @@ def _readiness_view(state: DashboardState) -> dict[str, Any]:
         "graded": len(resolved), "unusable": len(resolved) - len(usable),
         "unpriced": unpriced, "undated": undated,
         "starting_capital": capital,
+        # Provenance travels with the result. `money_source` says whether each
+        # trade's profit came from the fill ledger or from a reflection's
+        # contract-cumulative figure, and `tier` names the one provenance tier
+        # this verdict was computed on. A reader that cannot tell those apart
+        # cannot tell a measured $169.03 from a blended $103.95.
+        "money_source": money_source,
+        "tier": judged_tier,
+        "tiers": tiers,
+        # Named, not just counted: a lesson whose round trip is missing from
+        # this ledger is a disagreement between two stores, and the ids are
+        # what makes it checkable. Three today, all from a ledger replaced on
+        # 2026-09-14.
+        "unledgered": unledgered,
+        "unkeyed_trips": len(join.unkeyed),
+        "ledger_trips": ledger_trips,
+        # Whether this verdict and `/api/pnl`'s all-time headline describe the
+        # same population. False means they are EXPECTED to differ, and the
+        # reason is in `notes` -- two numbers disagreeing silently on one
+        # dashboard is the failure this flag exists to stop.
+        "reconciles_with_pnl": reconciles,
         "summary": v.summary(), "failures": v.failures, "notes": notes,
     }
 
@@ -2735,14 +3050,21 @@ def _realtime_spot(state: DashboardState) -> dict[str, Any]:
     }
 
 
-SIMULATED_VENUES = frozenset({"simulator"})
-"""Venues whose results are not evidence about a market.
-
-A simulator is its own counterparty, so its wins say nothing about whether a
-price was available. Kept beside the real venues on the page and never added to
-them. `test_the_simulator_venue_name_matches_the_broker` pins this against
-`SimulatedBroker.venue` so the two cannot drift.
-"""
+# `SIMULATED_VENUES` -- venues whose results are not evidence about a market --
+# is imported from `storage.ledger_join` at the top of this module and
+# re-exported here, where the panels that use it live.
+#
+# A simulator is its own counterparty, so its wins say nothing about whether a
+# price was available. Kept beside the real venues on the page and never added
+# to them. `test_the_simulator_venue_name_matches_the_broker` pins it against
+# `SimulatedBroker.venue` so the two cannot drift.
+#
+# It used to be spelled out twice -- `{"simulator"}` here and all five of
+# `{"simulator", "sim", "paper_sim", "backtest", "lab"}` as a local inside
+# `calibrate` -- so this panel and the calibrator could disagree about whether a
+# `paper_sim` fill was real. One definition now, and the wider of the two: a
+# venue wrongly called real is the failure that costs money, and one wrongly
+# called simulated only costs evidence.
 
 
 def _realised_by_venue(conn) -> list[dict[str, Any]] | None:
