@@ -353,6 +353,7 @@ def quote_from_snapshot(row: dict) -> Snapshot | None:
     volume = _f(row, "volume")
     oi = _f(row, "open_interest")
     vega = _f(row, "vega")
+    iv = _f(row, "imp_vol")
     # `*_known` is how this book distinguishes "the vendor said zero" from "the
     # vendor did not say". Both render as 0.0 in the float; only the flag can
     # tell a downstream reader which it is looking at.
@@ -365,13 +366,14 @@ def quote_from_snapshot(row: dict) -> Snapshot | None:
             last=_f(row, "price") or _f(row, "close") or 0.0,
             volume=volume or 0.0,
             open_interest=oi or 0.0,
-            iv=_f(row, "imp_vol") or 0.0,
+            iv=iv or 0.0,
             delta=_f(row, "delta") or 0.0,
             gamma=_f(row, "gamma") or 0.0,
             theta=_f(row, "theta") or 0.0,
             vega=vega or 0.0,
             volume_known=volume is not None,
             open_interest_known=oi is not None,
+            iv_known=iv is not None,
             vega_known=vega is not None,
             last_trade_at=_when(row, "last_trade_time"),
         ),

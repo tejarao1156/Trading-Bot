@@ -314,6 +314,14 @@ def apply_overlay(snap: ChainSnapshot, overlays: dict[str, Any], *,
             got = ov.greek_set
             if got is not None:
                 taken.update(got)
+                # `greek_set` returns all four required greeks or nothing, so
+                # an overlaid set always carries an implied volatility -- and
+                # the quote it is replacing had `iv_known=False`, because the
+                # branch above is entered on `iv <= 0`. Leaving the flag alone
+                # would report a vendor's measured volatility as one nobody
+                # solved, which is the mirror of the defect the flag exists for.
+                if "iv" in got:
+                    taken["iv_known"] = True
                 if "vega" in got:
                     taken["vega_known"] = True
                 sources.extend((name, ov.source) for name in got)

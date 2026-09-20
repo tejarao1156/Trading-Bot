@@ -1045,10 +1045,18 @@ def parse_cboe(
                 volume_known=_known(row, "volume"),
                 open_interest_known=_known(row, "open_interest"),
                 iv=_f(row, "iv"),
+                # Cboe publishes an implied volatility and a vega on every row
+                # of the captured 4,720-row book, so these are True in practice
+                # -- which is exactly why they were never written down, and why
+                # an absent one would have read as a measurement the day the
+                # payload changed shape. The same `_known` mirror the volume
+                # and open interest above already use.
+                iv_known=_known(row, "iv"),
                 delta=_f(row, "delta"),
                 gamma=_f(row, "gamma"),
                 theta=_f(row, "theta"),
                 vega=_f(row, "vega"),
+                vega_known=_known(row, "vega"),
                 # The same parser the underlying's print goes through, so a
                 # contract stamp cannot pick up a different zone, a different
                 # midnight rule or a different notion of missing from the

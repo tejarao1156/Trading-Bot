@@ -45,6 +45,24 @@ _CHAIN_URL = "https://query1.finance.yahoo.com/v7/finance/options/{symbol}"
 ASSUMED_DELAY_S = 900.0
 
 
+def _published(row: dict, key: str) -> float | None:
+    """One of Yahoo's optional numbers, or ``None`` when it did not publish it.
+
+    ``None`` for an absent key, an explicit null, or anything unparseable --
+    never a zero standing in for a figure nobody gave. The caller substitutes
+    the conservative zero and sets the ``_known`` flag beside it, which is what
+    keeps an unpublished figure from reading, on disk a year later, as a
+    measured one.
+    """
+    value = row.get(key)
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def _theta(s: float, k: float, t: float, sigma: float, right: str, r: float) -> float:
     """Daily theta by finite difference. Simple, and consistent across sources."""
     day = 1.0 / 365.0
@@ -83,6 +101,18 @@ def build_quote(
     bid = float(row.get("bid") or 0.0)
     ask = float(row.get("ask") or 0.0)
     iv = float(row.get("impliedVolatility") or 0.0)
+    # `x or 0.0` cannot tell an absent field from a published zero, and on
+    # these three the difference is the whole claim. A number Yahoo did not
+    # publish is not a number Yahoo published as zero -- the same mistake
+    # `nasdaq_chain` records for `--`, arriving here as an omitted key.
+    #
+    # `bid`, `ask` and `lastPrice` are deliberately NOT flagged, and that is a
+    # limit rather than an oversight: `OptionQuote` has no flag for them, every
+    # consumer already reads a zero bid as "no quote" and refuses the row, and
+    # inventing a fourth flag for a source that is switched off would be a
+    # column nobody reads. Said here rather than left to be rediscovered.
+    volume = _published(row, "volume")
+    open_interest = _published(row, "openInterest")
 
     instant = now or dt.datetime.combine(asof, dt.time(12), tzinfo=dt.UTC)
     years = years_to_expiry(instant, expiry)
@@ -118,9 +148,19 @@ def build_quote(
         bid_size=None,       # Yahoo publishes no sizes; None, never zero
         ask_size=None,
         last=float(row.get("lastPrice") or 0.0),
-        volume=float(row.get("volume") or 0.0),
-        open_interest=float(row.get("openInterest") or 0.0),
+        # The conservative substitution stays, because every arithmetic
+        # consumer of volume and open interest expects a float; the flag is
+        # what says the zero is ours rather than the vendor's.
+        volume=volume if volume is not None else 0.0,
+        volume_known=volume is not None,
+        open_interest=open_interest if open_interest is not None else 0.0,
+        open_interest_known=open_interest is not None,
         iv=iv,
+        # Yahoo's own, when it published one. A row with no `impliedVolatility`
+        # reaches here as 0.0 and must not read as a contract the market priced
+        # at no volatility -- the same claim `vega_known` makes about the vega
+        # derived from it, on the same rows.
+        iv_known=iv > 0,
         delta=delta,
         gamma=gamma,
         theta=theta,
@@ -273,4 +313,19 @@ class YahooChainClient:
             # while delta, gamma, theta and vega are all computed here from it
             # in `build_quote`.
             greeks_source="vendor_iv_solved_greeks",
+            # The instant the four derived greeks were priced at. Yahoo's
+            # implied volatility is the vendor's, but delta, gamma, theta and
+            # vega are computed here and a tenor was chosen to compute them --
+            # this is which one, so a recorded row cannot be read as though
+            # nobody chose.
+            #
+            # It is the INGEST instant, and unlike `nasdaq_chain` this source
+            # does NOT clamp it back to the instant its quotes were struck.
+            # That is stated rather than fixed: the source is off by default
+            # (its robots.txt is a blanket disallow) and the store holds zero
+            # yahoo rows, so there is no data to measure the correction on and
+            # a change made only against tests has not been measured. See
+            # `tbot.data.nasdaq_chain.quotes_struck_at` for what it is worth
+            # where it could be measured.
+            greeks_solved_at=now,
         )

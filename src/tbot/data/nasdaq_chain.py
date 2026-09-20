@@ -288,7 +288,7 @@ def _occ(root: str, expiry: dt.date, right: str, strike: float) -> str:
 
 # The tail of `drillDownURL`: the OCC contract with the root padded to six
 # characters with hyphens -- ".../call-put-options/tsla--260918c00370000".
-_DRILL = re.compile(r"/([A-Za-z0-9]{1,6})-*\d{6}[cp]\d{8}$", re.I)
+_DRILL = re.compile(r"/([A-Za-z0-9]{1,6})-*(\d{2})(\d{2})(\d{2})[cp]\d{8}$", re.I)
 
 
 def _root_from_url(url: str | None) -> str | None:
@@ -305,10 +305,43 @@ def _root_from_url(url: str | None) -> str | None:
     2026-09-09 capture: all 1,201 strike rows carry a parseable
     ``drillDownURL`` and all of them name ``tsla``.
     """
-    if not url:
-        return None
-    m = _DRILL.search(url)
+    m = _DRILL.search(url) if url else None
     return m.group(1).upper() if m else None
+
+
+def _expiry_from_url(url: str | None) -> dt.date | None:
+    """The expiry the vendor publishes, rather than the year we guess.
+
+    ``expiryDate`` is ``"Sep 25"`` -- a month and a day, no year -- and the
+    parser supplied the year by assuming any date more than 180 days behind the
+    as-of date belonged to the next one. That heuristic has two failure modes,
+    and neither is loud: a contract more than 180 days *ahead* is kept dated a
+    year early, and one that lands a day behind the as-of date is dropped as
+    expired.
+
+    It never had to guess. The same ``drillDownURL`` this module already reads
+    the root out of carries the full OCC contract -- ``tsla--260925c00370000``
+    -- whose first six digits are ``YYMMDD``. All 1,201 strike rows of the
+    2026-09-09 capture carry one. The vendor states the year; this reads it.
+
+    ``None`` when the URL is missing or unparseable, which is a real degraded
+    mode rather than an impossibility: the caller falls back to the heuristic
+    and counts it, exactly as it already falls back for the root.
+
+    NOT MEASURED to have mis-dated a live row. The client requests a 90-day
+    window (``fetch(max_dte=90)``), and inside a window that narrow the
+    heuristic happens to be right -- so this is a guess replaced by a published
+    fact, not a bug caught in the wild, and saying otherwise would overstate
+    it. The two failure modes are real for any caller that widens the window,
+    and ``parse_nasdaq`` is public.
+    """
+    m = _DRILL.search(url) if url else None
+    if m is None:
+        return None
+    try:
+        return dt.date(2000 + int(m.group(2)), int(m.group(3)), int(m.group(4)))
+    except ValueError:            # a URL naming month 13 is not a date
+        return None
 
 
 def _build(root: str, expiry: dt.date, right: str, strike: float, bid: float | None,
@@ -465,25 +498,50 @@ def parse_nasdaq(payload: dict, *, symbol: str, ingest_ts: dt.datetime,
 
     year = asof.year
     unnamed = 0
+    guessed_year = 0
+    disagreed = 0
     for row in rows:
         strike = _num(row.get("strike"))
         raw_expiry = row.get("expiryDate")
         if strike is None or not raw_expiry:
             continue
+        url = row.get("drillDownURL")
+        # The year the VENDOR publishes, out of the OCC contract at the tail of
+        # the same URL the root comes from. `expiryDate` is "Sep 25" and
+        # carries no year; the heuristic below supplied one by assuming any
+        # date more than 180 days behind `asof` belonged to the next year,
+        # which keeps a contract more than 180 days AHEAD dated a year early
+        # and drops one a day behind as expired.
+        published = _expiry_from_url(url)
         try:
             # "Sep 4" carries no year; roll forward when the month is behind us.
             parsed = dt.datetime.strptime(f"{raw_expiry} {year}", "%b %d %Y").date()
             if (parsed - asof).days < -180:
                 parsed = parsed.replace(year=year + 1)
         except ValueError:
-            continue
+            # A month and day this parser cannot read is still a contract the
+            # vendor named in full, so the published date is not thrown away
+            # with it.
+            if published is None:
+                continue
+            parsed = published
+        if published is not None:
+            if (published.month, published.day) != (parsed.month, parsed.day):
+                # The two halves of one row disagree about which contract this
+                # is. Counted and said out loud rather than settled silently:
+                # the URL is the identifier the OCC symbol is built from, so it
+                # wins, but a vendor contradicting itself is worth recording.
+                disagreed += 1
+            parsed = published
+        else:
+            guessed_year += 1
         if parsed < asof:
             continue
         # The vendor's own root where it gives one. Falling back to the
         # requested symbol keeps a renamed field from emptying the chain in
         # silence -- the lesson the space-padded OCC symbol taught -- but it is
         # a degraded mode and it is counted rather than assumed away.
-        root = _root_from_url(row.get("drillDownURL"))
+        root = _root_from_url(url)
         if root is None:
             unnamed += 1
             root = symbol
@@ -503,6 +561,16 @@ def parse_nasdaq(payload: dict, *, symbol: str, ingest_ts: dt.datetime,
                     "their root is the requested %s and an adjusted series "
                     "among them would read as standard", unnamed, len(rows),
                     symbol)
+    if guessed_year:
+        log.warning("%d of %d Nasdaq rows published no expiry year, so it was "
+                    "inferred from the as-of date; a contract more than 180 "
+                    "days out would be dated a year early", guessed_year,
+                    len(rows))
+    if disagreed:
+        log.warning("%d of %d Nasdaq rows disagree with their own "
+                    "drillDownURL about the expiry month or day; the URL is "
+                    "what the OCC symbol is built from and is what was used",
+                    disagreed, len(rows))
 
     if underlying_stamped:
         # Recorded rather than acted on: the gap between the equity clock and
