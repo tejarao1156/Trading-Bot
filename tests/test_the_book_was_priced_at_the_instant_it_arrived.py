@@ -32,7 +32,7 @@ from tbot.compute.greeks import (
     implied_vol,
 )
 from tbot.compute.timeto import years_to_expiry
-from tbot.data.chain import parse_cboe
+from tbot.data.chain import ChainSnapshot, parse_cboe
 from tbot.data.nasdaq_chain import (
     ASSUMED_DELAY_S,
     parse_nasdaq,
@@ -558,3 +558,99 @@ def test_the_delta_bound_in_the_docstring_was_recalled_not_measured():
     assert "0.9610" in doc and "0.0028" in doc, (
         "the docstring must carry the measured bounds, not the recalled ones")
     assert "at or above 0.98" not in doc and "at or below ``0.0013``" not in doc
+
+
+def _snapshot_at(ingest: dt.datetime):
+    """A Nasdaq snapshot as `parse_nasdaq` builds one, at a chosen instant."""
+    return _parse(ingest)
+
+
+def test_a_book_priced_at_last_weeks_close_still_gated_as_900_seconds_old():
+    """Two fields of one snapshot disagreed, and the gate read the wrong one.
+
+    ``data_age_s`` is ``(ingest_ts - snapshot_ts) + assumed_delay_s``, which on
+    a Nasdaq book nobody stamps is a flat 900.0 -- exactly 900.0 on all
+    1,526,207 recorded ``nasdaq_chain`` rows, no other value present. The same
+    commit established with the exchange calendar that 77.6% of those rows were
+    struck at a session close hours or days before ingest, the widest measured
+    gap being 35.6 hours. ``r9_quote_freshness`` gates on
+    ``quote_age_for(quote)``, and that returned the 900.
+
+    The correction may only RAISE an age: the struck instant is never after the
+    ingest instant. Measured blast radius on the recorded book: of the 324,856
+    rows in a snapshot ``r13_session_gate`` would pass at all, 238 change --
+    9 snapshots on 2 days, all inside open+0-15m.
+    """
+    # 1. In session and past the opening window: nothing moves. This is the
+    #    99.93% case and it is the one that must not regress.
+    midday = dt.datetime(2026, 9, 18, 14, 0, tzinfo=dt.UTC)     # 10:00 ET
+    snap = _snapshot_at(midday)
+    assert snap.greeks_solved_at == quotes_struck_at(midday)
+    assert snap.data_age_s == pytest.approx(ASSUMED_DELAY_S)
+    assert snap.priced_age_s == pytest.approx(ASSUMED_DELAY_S)
+    quote = snap.quotes[0]
+    assert snap.quote_age_for(quote) == pytest.approx(ASSUMED_DELAY_S), (
+        "an ordinary in-session book must gate exactly as it did before")
+
+    # 2. Out of session: the book is last session's and the gate now says so.
+    weekend = dt.datetime(2026, 9, 20, 7, 23, tzinfo=dt.UTC)    # Sun 03:23 ET
+    snap = _snapshot_at(weekend)
+    friday_close = dt.datetime(2026, 9, 18, 16, 0, tzinfo=ET)
+    assert snap.greeks_solved_at == friday_close
+    assert snap.data_age_s == pytest.approx(ASSUMED_DELAY_S), (
+        "the declared delay is unchanged -- this fix does not move it")
+    hours = snap.priced_age_s / 3600.0
+    assert 35.0 < hours < 36.0, f"{hours:.2f}h is not the measured weekend gap"
+    assert snap.quote_age_for(snap.quotes[0]) == pytest.approx(
+        snap.priced_age_s), (
+        "the gate read 900 seconds on a book struck a day and a half earlier")
+
+    # 3. The opening window, which is the only place this changes a decision.
+    inside = dt.datetime(2026, 9, 18, 13, 37, 35, tzinfo=dt.UTC)   # 09:37 ET
+    snap = _snapshot_at(inside)
+    assert snap.priced_age_s / 3600.0 == pytest.approx(17.63, abs=0.02)
+    assert snap.quote_age_for(snap.quotes[0]) > 1200.0, (
+        "R9's ceiling is 1200s; a 17.6-hour book must not clear it")
+
+    # 4. And it can only ever refuse. Never lower an age, on any instant.
+    for hour in range(0, 24):
+        at = dt.datetime(2026, 9, 18, hour, 17, tzinfo=dt.UTC)
+        s = _snapshot_at(at)
+        assert s.quote_age_for(s.quotes[0]) >= s.data_age_s, (
+            f"{at:%H:%M}Z lowered the gated age below the declared one")
+
+
+def test_a_book_cboe_priced_itself_is_not_aged_by_a_solve_that_never_ran():
+    """``priced_age_s`` is ``None`` where nobody here solved anything.
+
+    Cboe publishes its own greeks, so ``greeks_solved_at`` is ``None`` and this
+    must not invent an age from it. Yahoo prices at the ingest instant, so its
+    own value can never be the worse one. Neither venue's gate moves.
+    """
+    payload = {"timestamp": "2026-09-18T11:00:00",
+               "data": {"current_price": SPOT, "close": SPOT, "options": [{
+                   "option": "TSLA260925C00370000", "bid": 9.6, "ask": 9.8,
+                   "bid_size": 10, "ask_size": 12, "last_trade_price": 9.7,
+                   "volume": 19315, "open_interest": 10604, "iv": 0.45,
+                   "delta": 0.5, "gamma": 0.01, "theta": -0.4, "vega": 0.30}]}}
+    ingest = dt.datetime(2026, 9, 20, 7, 23, tzinfo=dt.UTC)
+    snap = parse_cboe(payload, ingest_ts=ingest, asof=ASOF)
+    assert snap.greeks_solved_at is None
+    assert snap.priced_age_s is None, (
+        "a venue that published its own greeks was given a solve instant")
+    assert snap.quote_age_for(snap.quotes[0]) == pytest.approx(snap.data_age_s)
+
+    # Yahoo is the case that proves the worse-of is a worse-of rather than a
+    # replace-with. It prices at the ingest instant, so `priced_age_s` is 0.0
+    # while the book still carries the conventional 900-second delay: a gate
+    # that took this number instead of the worse of the two would read a
+    # fifteen-minute-old book as struck this instant.
+    yahoo = ChainSnapshot(
+        source="yahoo_chain", snapshot_ts=ingest, ingest_ts=ingest, spot=SPOT,
+        quotes=list(snap.quotes), publisher_stamped=False,
+        assumed_delay_s=900.0, greeks_source="vendor_iv_solved_greeks",
+        greeks_solved_at=ingest)
+    assert yahoo.priced_age_s == pytest.approx(0.0)
+    assert yahoo.data_age_s == pytest.approx(900.0)
+    assert yahoo.quote_age_for(yahoo.quotes[0]) == pytest.approx(900.0), (
+        "the pricing instant LOWERED a declared age; it may only raise one")
