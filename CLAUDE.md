@@ -188,3 +188,108 @@ request conflicts with one, say so before building.
   history write from the trading loop failed silently for 44 cycles, because a
   failing stage is recorded rather than raised. Open with
   `check_same_thread=False` and serialise with a lock.
+
+---
+
+# Working with BMAD — personas, parallelism, and who wins
+
+BMAD supplies the **process** this file never had: idea → brief → PRD →
+architecture → stories → build → retrospective. This file supplies the
+**domain**. They are layers, not rivals.
+
+> **The precedence rule, and it is not negotiable.** Where a BMAD default and a
+> rule above disagree, **the rule above wins.** BMAD is a general agile method;
+> it does not know that a 15-minute options delay is a licence rather than a
+> bug, that open interest is T-1 by clearing, or that a test must be named after
+> the mistake it catches. Those cost real money to learn here.
+
+## 1. The personas, and what each actually owns
+
+| persona | skill | owns | hand off when |
+|---|---|---|---|
+| **Mary** — analyst | `bmad-agent-analyst` | research, vendor comparison, market questions | the question becomes "so what should we build" |
+| **John** — PM | `bmad-agent-pm` | requirements, the PRD, scope and trade-offs | the what is settled and the how is open |
+| **Winston** — architect | `bmad-agent-architect` | system shape, invariants, seams, what breaks what | the design is agreed and code must be written |
+| **Amelia** — dev | `bmad-agent-dev` | implementation, stories, the actual diff | the work is built and needs judging |
+| **Sally** — UX | `bmad-agent-ux-designer` | the dashboard, what a reader sees and believes | — |
+
+**A persona persists until dismissed.** That is a feature going deep on one
+kind of work and a trap when the next question belongs to someone else. Say
+*"talk to John"* or *"dismiss the persona"* to switch cleanly.
+
+## 2. Invoking several at once — three patterns, pick by shape
+
+### a. `bmad-party-mode` — for a genuine fork, not for show
+
+Use when a decision has **several defensible answers** and the disagreement is
+the point: buy the feed or fix the news list; raise the cap or enforce it. The
+personas argue, and the argument is the output.
+
+Do **not** use it for work that is merely large. Five voices agreeing loudly is
+not five perspectives.
+
+### b. Parallel worktrees — for independent build work
+
+The pattern that works here, proven on 2026-09-19 across six merged groups:
+
+    split the work so the groups are FILE-DISJOINT
+      -> one agent per group, each in its own git worktree
+      -> an adversarial reviewer per group, whose job is to find what is wrong
+      -> a fix pass on every blocking finding
+      -> an independent verifier who RUNS the code and mutation-tests each
+         regression test: reinstate the defect, confirm the named test fails
+      -> merge ONE AT A TIME with a full regression between each
+      -> restart, verify the book to the cent, update the board
+
+**File-disjointness is the whole trick.** Give one shared file (`app.py`) to
+exactly one group. Two agents editing one file is how a clean night becomes a
+bad merge.
+
+**Why the review stages earn their cost.** In one day they caught: an author
+claiming the ledger contradicted our own ground truth (it did not — he had
+mis-paired FIFO); a headline measurement overstated by 5×; a test that passed
+with the defect reinstated; and **32 of 35 findings refuted before publication**,
+five of them by something already in this repo.
+
+### c. Fan-out audit — for questions, not changes
+
+Several agents on **different dimensions** of one question, every load-bearing
+finding attacked by an independent refuter, then one synthesis. Read-only.
+Used on 2026-09-20 with 165 agents across three waves.
+
+**Always instruct the refuters to be harsh about severity.** The commonest
+error is calling a reporting bug a money bug; demand a traced decision before
+accepting that label.
+
+## 3. The sequence that wastes least
+
+    Mary researches   -> John scopes   -> Winston designs
+                      -> parallel worktrees build
+                      -> adversarial review -> verify -> merge one at a time
+                      -> bmad-retrospective
+
+Skip stages deliberately, not by accident. A one-line fix does not need a PRD.
+A trading-path change needs every stage, because **data quality multiplies every
+rating** and a change measured only in tests has not been measured.
+
+## 4. Where BMAD has no equivalent — do not force it
+
+`security-review` · `workflow-authoring` · `dataviz` · `claude-api` ·
+`loop` / `schedule` · `run` · `artifact-*` · `update-config` · `simplify` ·
+`init` · and the superpowers set (`systematic-debugging`,
+`test-driven-development`, `verification-before-completion`,
+`using-git-worktrees`).
+
+BMAD is the front door, not a fence. Route through it, then reach for whichever
+tool is actually right.
+
+## 5. Three failure modes seen here, so they are not relearned
+
+- **Interrupting a running build.** Messages sent mid-build interrupt agents.
+  One fix round stalled six times and produced nothing. If a build is running,
+  let it run — or expect a restart.
+- **A persona outliving its question.** Amelia stays adopted and then answers an
+  architecture question as a developer. Dismiss deliberately.
+- **Trusting an agent's own report.** Every author's account here has contained
+  at least one claim its reviewer refuted. **The report is a hypothesis; the
+  verifier's run is the evidence.**
