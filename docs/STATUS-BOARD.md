@@ -9,145 +9,57 @@ for** · ⏱️ **only time fixes it** · 🚫 **cannot be fixed by anyone**
 
 ---
 
-> ## 🔵 BUILDING NOW — approved 2026-09-19 02:45 ET
+> ## 🟢 ALL MERGED AND LIVE — 2026-09-19 20:4x ET
 >
-> | group | what | status |
+> | group | items | status |
 > |---|---|---|
-> | group | what | status |
-> |---|---|---|
-> | **G1** | **T1–T4 — the money truth.** The readiness gate, the calibrator and the lesson pool all read a contract's *cumulative* P&L as a round trip's | 🔵 building |
-> | **G2** | **T6–T12 — honest greeks and the unwired components.** `bs_vega`, the fabricated $0.00 vega attribution, band-scored coverage, `oi_asof` provenance, a snapshot writer with no caller | 🔵 building |
-> | **G3** | **T11, T13 — plumbing.** An unresolvable endpoint, and a reservation margin duplicated as a literal | 🔵 building |
-> | **A** | Databento loader → intraday exit replay → margin with its error bar | 🟢 **MERGED** |
-> | **T5** | The same ladder over the bot's **own** recorded book, with **real** identity | 🔵 building |
-> | **B** | Webull free tier: measured `quote_time` + the greek gap | 🟢 **MERGED AND LIVE** |
+> | **A** | Databento exit replay, 16 of 18 live rules | 🟢 merged `ccb15f9` |
+> | **B** | Webull free tier: measured staleness + the greek gap | 🟢 merged `f77c803` |
+> | **T5** | The ladder over the bot's **own** book, real identity | 🟢 merged `018f9f8` |
+> | **G1** | T1–T4 — the money truth | 🟢 merged |
+> | **G2** | T6–T12 — honest greeks and the unwired components | 🟢 merged |
+> | **G3** | T11, T13 — plumbing | 🟢 merged |
 >
-> Built from the PRD at `docs/PRD-databento-realtime-and-today.md`, three
-> **file-disjoint** groups in parallel, each going through build → adversarial
-> review → fix → independent verify. `app.py` belongs to exactly one group so
-> two agents can never fight over it. Merged one at a time with a full
-> regression between, then an end-to-end pass and a safe restart.
+> `main = 95bb65d`. **Ruff clean, full suite exit 0, zero FAILED/ERROR.**
+> Restarted and verified live: **equity $1,103.9507 unchanged to the cent**,
+> heartbeat 0.0s, dashboard 200 at 154 KB, and **every new API field has a
+> reader in the page**.
 >
-> **T5 — replaying the exits on the bot's own recorded book, for $0 — is held
-> until A merges**, so it reuses that replay engine rather than building a
-> second one.
+> **13 of 14 PRD items shipped.** T14 is a decision, not code.
 >
-> Built against **three real OPRA trading days already on disk** (801 MB, paid
-> for) so development costs **$0**. The paid three-month pull ($19.80) happens
-> only after the pipeline is proven, and only by hand — spending is gated behind
-> `TBOT_ALLOW_DATABENTO`, which the build does not have.
+> ### The headline: the gate now tells the truth
 >
-> **Verified before starting, from the live spend ledger:** 6 requests, **$1.96
-> settled**, **$98.04 remaining**. What is on disk is **three FULL sessions** of
-> OPRA `cbbo-1m` — 2026-09-11, 09-15, 09-16 — 5.7M quote rows over **4,982
-> distinct contracts**, more than double the 2,212 the live chain sees. Measured
-> cost of a full trading day: **$0.2865**. The spend guard refuses before
-> sending, and `should_exit` is a pure function, so the replay drives the real
-> exits rather than a copy.
+>     before   16 trades   +$711.95   (the contract's cumulative figure, 6.8x)
+>     after    12 trades   +$169.03   money_source=ledger  tier=recorded
+>                                     reconciles_with_pnl = TRUE
 >
-> **Two things found while checking, both worth knowing:**
+> And it publishes **three named failures**, including a Wilson failure at
+> 13.81% against a 19.50% break-even **that it previously believed it passed.**
 >
-> 1. **The guard's budget is set to $100, but the free credit is $125.** It is
->    deliberately stopping **$25 short**. Not a bug — a conservative default —
->    but it is your money and one config value.
-> 2. **The cached quotes identify contracts only by integer `instrument_id`.**
->    There is no strike, expiry or symbol column: the original pulls did not ask
->    for one. So the replay can read every quote but cannot yet say *which
->    contract* it is reading. Group A builds the seam and **refuses rather than
->    guessing**; resolving it needs one small vendor request, which is an
->    operator action and is listed below.
-
-> ### ⚠️ Found while checking, before any money was spent
+> ### And the exit edge — the question this was all for
 >
-> **The three days we already own cannot answer the question. They can only
-> prove the pipeline works.**
+>     PAIRED DIFFERENCE, ladder minus bot, same 11 entries
+>       total +$51.00, mean +$4.64 a trip  --  0.45 SE from zero
+>       leave-one-out ranges -$23 to +$113: the sign does NOT survive
+>       dropping a single trip
+>     excluding the two DEGRADED windows, as CLAUDE.md rule 5 requires
+>       total +$9.00, mean +$1.00 a trip  --  0.09 SE from zero
 >
-> Measured against 501 sessions of TSLA history already on disk:
+> **There is no detectable difference between the exit ladder and what the bot
+> actually did.** 82% of the flattering +$51 sat inside two windows the repo's
+> own rule says to discard. The study refuses to publish — and not even on the
+> sample floor: `NO FINDING: price tier is 'mixed_sources'`.
 >
-> | day we own | intraday range | percentile |
-> |---|---|---|
-> | 2026-09-11 | 1.94% | **6th** |
-> | 2026-09-15 | 2.32% | **14th** |
-> | 2026-09-16 | 2.83% | **24th** |
+> A reviewer also caught that the ladder had been handed a tape **900 s fresher
+> than the live bot ever saw** — worth a median **$10.00 a contract per
+> decision**, twice the effect under test. Now measured and printed above every
+> statistic.
 >
-> All three sit in the **quietest quartile** (below p25 = 2.88%, median 3.73%),
-> and all three finished flat open-to-close (+0.33%, −0.58%, +0.08%). Three days
-> landing in the bottom quartile by chance is a **1.6%** event — they were
-> picked as three recent consecutive sessions, and mid-September was calm.
->
-> This matters because the thing being tested is a **ratcheting stop and a
-> profit target**. That shape lives or dies on moves that did not happen on
-> these days. A +7 point margin measured only on quiet, directionless sessions
-> would say almost nothing about the ones that actually cost money.
->
-> **So the paid pull must be stratified, not just recent.** ~60 sessions split
-> 25/50/25 across quiet / normal / volatile costs **$17.19** ($21.49 reserved
-> against the guard's $98.04) — and buying "the last three months" instead would
-> risk repeating exactly this mistake if those months were also calm.
->
-> The three cached days still earn their keep: they prove the loader, the
-> replay and the fee model end to end at **$0**, before a cent is committed.
-
-# 🅆 WEBULL — what it fixed, and what it still owes us
-
-## 🟢 Fixed WITH Webull (working, merged, verified)
-
-| | what | evidence |
-|---|---|---|
-| 🟢 | **Trading execution** | **24 fills, $0.00 divergence** from the venue |
-| 🟢 | Quote agreement | **$0.000 median** across 18 contracts vs our own book |
-| 🟢 | The quotes adapter | built, wired, **ships disarmed**; verified across **6** on/off combinations |
-| 🟢 | The overlay | merged `f77c803` — measured staleness, per-field provenance, per-side sizes |
-| 🟢 | Order-path isolation | quotes build only `DataClient`, hold **no account id**, define no `submit` — 5 tests enforce it |
-
-**The code side of Webull is done.** Everything below is a credential or an
-answer, not a build.
-
-## 🔴 What we still NEED from Webull
-
-| | what | measured state | who can fix |
-|---|---|---|---|
-| 🔴 | **Working data credentials** | `WEBULL_DATA_*` returns **HTTP 401** on **both** `api.webull.com` and `api.sandbox.webull.com` | **you** — this is the binding blocker |
-| 🔴 | `.env` line 43 | endpoint is `api.webull.com␣␣␣␣␣␣# only if y` — the loader strips quotes and whitespace but **not inline comments**, so that whole string is the hostname | **you** — one line |
-| 🔴 | Production API credentials | from Webull's **developer portal**, which is separate from the app account | **you** |
-| 🔴 | OPRA entitlement scope | is the subscription for **options**, or only equity Premium? | ask Webull — free |
-| 🔴 | Does OpenAPI honour it? | API access may carry its **own** entitlement separate from the consumer subscription | ask Webull — free |
-| 🔴 | Does it reach sandbox? | the sandbox is simulated and **may report `delay_minutes: 15` whatever you buy** | ask Webull — free |
-| 🔴 | MQTT streaming | `rc 104 Invalid AppKey` — the only path that could replace the chain wholesale | needs a valid production key |
-
-**Order those two free questions first.** They cost nothing and they decide
-whether any of the paid options are worth buying at all.
-
----
-
-# ⏱️ IS EVERYTHING REAL TIME? — no, and here is every gap
-
-Measured live **2026-09-19 18:5x ET, Saturday, market closed since Friday
-16:00** — so the ages below are frozen weekend values, not failures.
-
-| what | actual latency | real time? | why |
-|---|---|---|---|
-| **TSLA spot** | ~**4.9s** when market is open (pyth) | ✅ **yes** | the only genuinely real-time input we have |
-| **TSLA spot, right now** | `realtime_spot: null` | ⚠️ | *"no source answered inside its freshness window"* — normal on a weekend, **must be re-checked at Monday's open** |
-| **Option bid/ask** | **15 min**, assumed not measured | ❌ | **OPRA licenses real-time.** Every free feed is delayed by rule |
-| The book we price from | `nasdaq_chain`, **27 h old** (Friday close) | ❌ | correctly shown as `≥27h`, `age_is_measured: false` |
-| `cboe_delayed` | 1,862s, **past the freshness ceiling** | ❌ | refused, correctly — not priced from |
-| **Open interest** | **T-1** | ❌ | OCC computes it from **overnight clearing**. No vendor has it live, at any price |
-| **GEX** | maths live, **positions T-1** | ⚠️ half | spot is live and recomputed every cycle; the positions it measures are a day old |
-| **Greeks** | solved from a 15-min book | ❌ | can only ever be as fresh as the quotes they come from |
-| News — best case | **136s** (`stocktwits`) | ✅ | |
-| News — `sec_edgar`, the only tier-one that clears the bar | **1,418 h** | ⚠️ | **correct** — Tesla files a median of 21 days apart. Sparse sources are judged on request success, not content age |
-| News — `globe_newswire`, `marketwatch` | **dead** | 🔴 | 11.7 h and 4.0 h against 1 h and 24 min expected |
-
-### The one-line answer
-
-**Only the stock price is real time.** Everything option-shaped is 15 minutes
-behind because OPRA sells real-time and no free feed may carry it, and open
-interest is a day behind because clearing happens overnight. **Neither gap is
-closeable with code** — the first costs $199/month plus a client we have not
-built, and the second is closed to everyone on earth.
-
----
+> **Three of my own figures were retracted by the reviewers, which is the
+> process working:** T6's lift was **1.0216, not 1.1062** (one fifth of the
+> claim, zero actionable crossings); the corrupted endpoint is **31 characters,
+> not 35**; and the PRD's T2 premise — *"the same inflated number gates a
+> strategy path"* — is **wrong**: it was published, never acted on.
 
 # 🔴 THE REDS
 
