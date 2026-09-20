@@ -233,11 +233,37 @@ def market_seconds_between(start: dt.datetime, end: dt.datetime,
     sixty-six hours of wall clock and **3,900 seconds** of this, because the
     exchange was shut for every second in between.
 
-    The regular session and nothing wider, deliberately. Premarket is real
-    publishing time for a newswire and counting it would be the more generous
-    reading; the exchange session is the only window the calendar itself
-    defines, and taking the narrow one means this can only ever *find* staleness
-    that a wall clock would also have found, never hide staleness from it.
+    The regular session and nothing wider, because the exchange session is the
+    only window this calendar defines. Premarket is real publishing time for a
+    newswire, and counting it would add seconds to every age.
+
+    **That makes the narrow window the LENIENT choice, not the strict one, and
+    an earlier draft of this docstring had it exactly backwards.** It claimed
+    the narrow reading "can only ever *find* staleness that a wall clock would
+    also have found, never hide staleness from it." The first half is true and
+    the second is false, and they contradict each other: this function returns
+    no more than the wall clock, so every second it removes is a second of
+    staleness hidden from it. Counting *more* window is the stricter reading.
+
+    MEASURED, so the cost of the lenient choice is on the record rather than
+    inferred. A feed silent since Friday's 16:00 close, judged against a 900s
+    cadence::
+
+        Mon 09:00 ET (pre-open)   wall 234,000s   effective       0s   HEALTHY
+        Mon 09:29 ET (pre-open)   wall 235,740s   effective       0s   HEALTHY
+        Mon 09:35 ET (in session) wall 236,100s   effective     300s   HEALTHY
+        Mon 10:45 ET (in session) wall 240,300s   effective   4,500s   DEGRADED
+
+    So before the opening bell every intrasession-cadence feed reports zero
+    effective staleness however long it has actually been silent, and a
+    genuinely dead feed is not called dead until roughly 75 minutes into the
+    session. That is deliberate -- it is the whole point of not judging a
+    weekday cadence against a weekend -- but it is a real loss of cover and it
+    replaced an accidental safeguard that used to catch a feed that died on the
+    Friday. :meth:`SourceHealth.staleness_basis` states the substitution in
+    words on the row, and the dashboard renders it, so it is visible rather than
+    silent. The remaining gap is written up in
+    ``docs/MISSING-block-c-staleness-health-dashboard.md``.
 
     Returns the plain wall-clock elapsed -- uncorrected -- when the span is
     longer than ``max_span_days``. That is the strict direction: the correction

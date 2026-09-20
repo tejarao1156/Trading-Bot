@@ -345,3 +345,61 @@ def test_a_sparse_source_answering_with_nothing_does_not_cap_the_ladder():
         ladder.evaluate(now, market_open=True)
     assert ladder.level is Level.L4_FULL, (
         "a day with no trading halts pinned the desk to half size")
+
+
+# ------------------------------- the lenient half of the session-aware clock
+def test_before_the_bell_a_feed_dead_since_friday_reads_healthy():
+    """The cost of the fix, pinned, because the docstring got it backwards.
+
+    ``market_seconds_between`` counts the regular session and nothing wider.
+    That removes seconds from every age, so it is the LENIENT reading -- an
+    earlier draft of its docstring claimed the opposite, that it could "never
+    hide staleness" from the wall clock, which is the one thing it does.
+
+    This is not a bug report against the fix. A weekday cadence judged against a
+    weekend is what routed the desk to L2_DEFENSIVE and opened nothing on a
+    Monday. It IS a loss of cover that used to exist by accident, and it is
+    pinned here so nobody rediscovers it as a surprise on a Monday morning.
+    """
+    silent_since = FRI_CLOSE
+    for at, expect_eff, expect in [
+            (dt.datetime(2026, 9, 21, 9, 0, tzinfo=ET), 0.0, Status.HEALTHY),
+            (dt.datetime(2026, 9, 21, 9, 29, tzinfo=ET), 0.0, Status.HEALTHY),
+            (dt.datetime(2026, 9, 21, 9, 35, tzinfo=ET), 300.0, Status.HEALTHY),
+            (dt.datetime(2026, 9, 21, 10, 45, tzinfo=ET), 4500.0, Status.DEGRADED)]:
+        h = SourceHealth(name="cboe_delayed", critical=True, expected_gap_s=900.0)
+        h.record_success(at, content_ts=silent_since)
+        assert h.effective_staleness_s(at) == expect_eff
+        assert h.status(at) is expect, f"at {at:%H:%M} ET"
+        assert h.staleness_s(at) > 230_000, "the wall clock must still be huge"
+
+    # And the row says so rather than hiding it: the basis is what makes the
+    # substitution visible instead of silent.
+    at = dt.datetime(2026, 9, 21, 9, 0, tzinfo=ET)
+    h = SourceHealth(name="cboe_delayed", critical=True, expected_gap_s=900.0)
+    h.record_success(at, content_ts=silent_since)
+    basis = h.staleness_basis(at)
+    assert "shut market" in basis and "market hours only" in basis, (
+        "a feed silent since Friday reads healthy and the page does not say "
+        "which clock decided that")
+
+
+def test_the_narrow_window_never_reports_more_staleness_than_the_wall_clock():
+    """The half of the old claim that was true, kept and made a test.
+
+    Market seconds are a subset of wall seconds, so the effective age is a
+    floor-free *reduction*. Stating it as a test is what stops the next reader
+    re-deriving the inverted safety argument from the arithmetic.
+    """
+    from tbot.market_calendar import market_seconds_between
+
+    spans = [(FRI_CLOSE, dt.datetime(2026, 9, 21, 9, 0, tzinfo=ET)),
+             (FRI_CLOSE, dt.datetime(2026, 9, 21, 12, 0, tzinfo=ET)),
+             (dt.datetime(2026, 9, 18, 10, 0, tzinfo=ET),
+              dt.datetime(2026, 9, 18, 15, 0, tzinfo=ET)),
+             (SUNDAY, MON_OPEN)]
+    for a, b in spans:
+        wall = (b - a).total_seconds()
+        assert 0.0 <= market_seconds_between(a, b) <= wall, (
+            "the session window reported MORE staleness than the wall clock, "
+            "which would mean it is inventing closed hours")
