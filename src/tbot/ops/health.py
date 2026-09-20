@@ -161,6 +161,15 @@ class SourceHealth:
     is the same threshold ``consecutive_failures`` already uses for DEAD, and it
     degrades rather than kills: the feed is answering, and what is wrong is what
     it is answering with.
+
+    **Counted for every source; it decides the status of none that is
+    ``sparse``.** For a sparse source an empty body is the normal reading --
+    ``nasdaq_halts`` is empty by design on a day with no halts -- and
+    "sparse sources are judged on request success, not content age" is the rule
+    that a tier-one source was already killed for breaking once. The count is
+    still kept and still drawn on the page, so an operator can watch a sparse
+    feed answering with nothing; it simply is not evidence of breakage. See
+    :meth:`status`.
     """
     attempts_1h: int = 0
     errors_1h: int = 0
@@ -328,12 +337,42 @@ class SourceHealth:
             if stale is not None and stale > self.expected_gap_s * 2:
                 return Status.DEGRADED
 
-        # The other half of "a 200 response is not health": a body that parsed
-        # into nothing a consumer can use. Placed after the age checks so a
-        # source that is both empty and ancient still reports the worse of the
-        # two, and it degrades rather than kills because the host is answering.
-        if self.consecutive_unusable >= self.unusable_limit:
-            return Status.DEGRADED
+            # The other half of "a 200 response is not health": a body that
+            # parsed into nothing a consumer can use. Placed after the age
+            # checks so a source that is both empty and ancient still reports
+            # the worse of the two, and it degrades rather than kills because
+            # the host is answering.
+            #
+            # INSIDE the `not sparse` branch, and that placement is the whole
+            # point. It sat at method level and so applied to sparse sources
+            # too, which is "sparse sources are judged on request success, not
+            # content age" broken by the commit that quotes it. `record_content`
+            # passes `usable=content_ts is not None` for every news spec --
+            # sources.py:531 is inside `_poll_one`, which has no sparse branch
+            # -- so a sparse feed answering 200 with nothing timestamped in it
+            # walked straight into this counter.
+            #
+            # MEASURED on the live classes: SourceHealth(name='sec_edgar',
+            # sparse=True, expected_gap_s=1_840_000) reads HEALTHY with a
+            # 60-day-old real filing, then DEGRADED after three bodies that
+            # parse to no timestamped item -- while its own `staleness_basis`
+            # still says "sparse: judged on request success, not content age".
+            # The row contradicted itself on the page.
+            #
+            # It is not only sec_edgar. inside_evs, cleantechnica and
+            # not_a_tesla_app are sparse today (sources.py:283, 287, 294), and
+            # PRD 4.1 wires `nasdaq_halts` -- a feed that is EMPTY BY DESIGN on
+            # a day with no halts. Three empty polls and it degrades; one
+            # impaired source caps the ladder at L3_REDUCED (health.py:555),
+            # which is half size and a 0.75 confidence ceiling. That is the
+            # tier-one-source kill this repository already paid for once.
+            #
+            # The counter still COUNTS for a sparse source and the page still
+            # draws it, so an operator can see a feed answering with nothing.
+            # It simply does not decide the status, because for these sources
+            # emptiness is not evidence of breakage.
+            if self.consecutive_unusable >= self.unusable_limit:
+                return Status.DEGRADED
 
         if self.attempts_1h >= 5 and (self.errors_1h / self.attempts_1h) > error_rate_limit:
             return Status.DEGRADED

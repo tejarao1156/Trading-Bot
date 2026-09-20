@@ -275,3 +275,73 @@ def test_the_health_check_answers_on_the_wall_clock_when_the_calendar_cannot():
         assert h.status(SUNDAY) is Status.DEAD
     finally:
         health_mod.SourceHealth.cadence_is_intrasession = real
+
+
+# --------------------------------------- a feed empty by design is not broken
+def test_an_empty_body_never_degrades_a_source_that_is_empty_by_nature():
+    """The counter sat at method level, so it applied to sparse sources too.
+
+    "Sparse sources are judged on request success, not content age. Tesla files
+    8-Ks a median of 21 days apart; treating that as staleness killed a working
+    tier-one source." The empty-200 counter reintroduced exactly that, in the
+    commit that quotes the rule.
+
+    ``Fetcher.record_content`` passes ``usable=content_ts is not None`` for
+    every news spec -- ``sources.py:531`` is inside ``_poll_one``, which has no
+    sparse branch -- so a sparse feed whose body carries no *timestamped* item
+    walks into the counter on every poll.
+
+    MEASURED on these classes before the fix: ``sec_edgar`` HEALTHY with a
+    60-day-old real filing, DEGRADED after three such bodies, while its own
+    ``staleness_basis`` still read "sparse: judged on request success, not
+    content age". The row contradicted itself.
+    """
+    now = dt.datetime(2026, 9, 21, 11, 0, tzinfo=ET)
+    h = SourceHealth(name="sec_edgar", sparse=True, expected_gap_s=1_840_000)
+    h.record_success(now, content_ts=now - dt.timedelta(days=60), usable=True)
+    assert h.status(now) is Status.HEALTHY, "a 21-day filing cadence is normal"
+
+    for _ in range(h.unusable_limit * 2):
+        h.record_success(now, content_ts=None, usable=False)
+    assert h.status(now) is Status.HEALTHY, (
+        "a sparse source degraded on an empty body; nasdaq_halts is EMPTY BY "
+        "DESIGN on a day with no halts, and one impaired source caps the "
+        "ladder at L3_REDUCED -- half size and a 0.75 confidence ceiling")
+    assert h.consecutive_unusable == h.unusable_limit * 2, (
+        "the count must still be kept and drawn, just not acted on")
+    assert "request success" in h.staleness_basis(now), (
+        "the row would say one thing and the status another")
+
+
+def test_a_dense_source_still_degrades_on_an_empty_body():
+    """The exemption is for sparse sources and for nothing else.
+
+    `bing_news` is not sparse -- it is a 30,600s cadence feed that answered 200
+    with 662 bytes and zero items while supplying 90.5% of the corpus. Widening
+    the exemption to every source would hand that defect straight back.
+    """
+    now = dt.datetime(2026, 9, 21, 11, 0, tzinfo=ET)
+    h = SourceHealth(name="bing_news", sparse=False, expected_gap_s=30_600)
+    h.record_success(now, content_ts=now - dt.timedelta(seconds=60), usable=True)
+    for _ in range(h.unusable_limit):
+        h.record_success(now, content_ts=None, usable=False)
+    assert h.status(now) is Status.DEGRADED
+
+
+def test_a_sparse_source_answering_with_nothing_does_not_cap_the_ladder():
+    """The consequence, priced. One impaired source is half size for the desk."""
+    now = dt.datetime(2026, 9, 21, 11, 0, tzinfo=ET)
+    reg = SourceRegistry()
+    chain = reg.register("nasdaq_chain", critical=True, expected_gap_s=900.0)
+    chain.record_success(now, content_ts=now - dt.timedelta(seconds=60),
+                         usable=True)
+    halts = reg.register("nasdaq_halts", expected_gap_s=1_840_000, sparse=True)
+    halts.record_success(now, content_ts=now - dt.timedelta(days=3), usable=True)
+    for _ in range(halts.unusable_limit):
+        halts.record_success(now, content_ts=None, usable=False)
+
+    ladder = CapabilityLadder(reg)
+    for _ in range(3):
+        ladder.evaluate(now, market_open=True)
+    assert ladder.level is Level.L4_FULL, (
+        "a day with no trading halts pinned the desk to half size")
