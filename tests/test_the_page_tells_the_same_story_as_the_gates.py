@@ -22,23 +22,72 @@ why a feed 13,681 seconds behind reads healthy.
 ``test_every_endpoint_the_api_serves_has_a_reader_in_the_page`` is the model
 this follows: fail the build rather than ask anyone to remember.
 """
+import ast
 import json
 import re
 import shutil
 import subprocess
+from pathlib import Path
 
 import pytest
 
-from tests.test_dashboard_render import _node_eval, script_source
+from tests.test_dashboard_render import _node_eval, _without_comments, script_source
 
 
 # ------------------------------------------------------- every field is read
 def _served_keys(payload_fn, *keys) -> None:
-    src = script_source()
-    missing = [k for k in keys if k not in src]
+    """Assert every named field is read by the script, comments excluded.
+
+    **The comments are stripped, and that is the whole point of this helper.**
+    The first spelling searched ``script_source()`` raw, which is the served
+    ``<script>`` text including the comment block above ``healthRow`` -- and
+    that block names ``effective_staleness_s`` and ``staleness_basis``
+    verbatim, while line 935's comment names ``age_at_least_s``. Proved by
+    mutation: with ``const eff=h.effective_staleness_s`` replaced by
+    ``const eff=null`` and ``h.staleness_basis||""`` replaced by ``""`` -- both
+    readers gone from the code -- this test passed. It guarded three of its four
+    fields not at all, in the file whose subject is a panel that contradicts the
+    gate it reports on.
+
+    ``tests.test_dashboard_render._without_comments`` already existed for
+    exactly this and was not used. A word-boundary match, too, so that
+    ``staleness_s`` is not satisfied by ``effective_staleness_s``.
+    """
+    src = _without_comments(script_source())
+    missing = [k for k in keys if not re.search(rf"\b{re.escape(k)}\b", src)]
     assert not missing, (
         f"{payload_fn} serves {missing} and no panel reads them; a field "
         f"nobody renders is a measurement nobody sees")
+
+
+def _health_payload_keys() -> list[str]:
+    """Every field ``/api/health`` serves, read off the endpoint itself.
+
+    Enumerated from the route rather than listed here, because a hand-written
+    list cannot see the field the *next* commit adds -- which is precisely what
+    happened. ``unusable_limit`` was added to the payload in the same commit
+    that wrote this file, this file named three other fields, and so the test
+    whose entire job is catching an unrendered field passed straight over it.
+    ``test_every_endpoint_the_api_serves_has_a_reader_in_the_page`` enumerates
+    the app's own routes for the same reason; this is that idea one level down.
+    """
+    tree = ast.parse(Path("src/tbot/web/api.py").read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.FunctionDef):
+            continue
+        if not any(isinstance(d, ast.Call)
+                   and getattr(d.func, "attr", "") == "get"
+                   and d.args
+                   and getattr(d.args[0], "value", None) == "/api/health"
+                   for d in node.decorator_list):
+            continue
+        keys = [k.value
+                for sub in ast.walk(node) if isinstance(sub, ast.Dict)
+                for k in sub.keys
+                if isinstance(k, ast.Constant) and isinstance(k.value, str)]
+        assert keys, "/api/health no longer builds its payload as a dict literal"
+        return sorted(set(keys))
+    raise AssertionError("no /api/health route found in src/tbot/web/api.py")
 
 
 def test_every_session_aware_health_field_has_a_reader_in_the_page():
@@ -47,9 +96,12 @@ def test_every_session_aware_health_field_has_a_reader_in_the_page():
     ``effective_staleness_s`` is the number the *status* is decided on. Serving
     it while the page draws only the wall clock would leave an operator reading
     "healthy" beside 13,681 seconds with nothing anywhere joining them.
+
+    Every field of the payload, not a list of three. ``unusable_limit``,
+    ``consecutive_failures`` and ``sparse`` were all served with no reader; the
+    first of those shipped in the very commit that added this test.
     """
-    _served_keys("/api/health", "effective_staleness_s", "staleness_basis",
-                 "consecutive_unusable")
+    _served_keys("/api/health", *_health_payload_keys())
 
 
 def test_the_floored_book_age_has_a_reader_in_the_page():
@@ -190,12 +242,59 @@ def test_a_feed_answering_200_with_nothing_in_it_is_visible_before_it_bites():
         'detail:"",staleness_basis:"wall clock"}')
     assert "2x empty" in row, (
         "a feed two polls from degrading shows nothing at all")
+    assert "2x empty of 3" in row, (
+        "the counter is drawn without the limit it is counting towards, so "
+        "'2x empty' says nothing about how close to degrading this is -- and "
+        "`unusable_limit` was served to the page and read by nothing")
     clean = _health_row(
         '{source:"bing_news",status:"healthy",critical:false,sparse:false,'
         'staleness_s:60,effective_staleness_s:60,expected_gap_s:30600,'
         'consecutive_failures:0,consecutive_unusable:0,unusable_limit:3,'
         'detail:"",staleness_basis:"wall clock"}')
     assert "empty" not in clean
+
+
+def test_a_sparse_row_says_its_age_is_not_being_judged():
+    """A 60-day age on `sec_edgar` is normal, and the row must say why.
+
+    Tesla files 8-Ks a median of 21 days apart. Without the marker the operator
+    reads a two-month-old content age beside `healthy` and has no way to tell
+    a source that is quiet by nature from one that has silently stopped.
+    """
+    row = _health_row(
+        '{source:"sec_edgar",status:"healthy",critical:false,sparse:true,'
+        'staleness_s:5184000,effective_staleness_s:5184000,'
+        'expected_gap_s:1840000,consecutive_failures:0,consecutive_unusable:0,'
+        'unusable_limit:3,detail:"",'
+        'staleness_basis:"sparse: judged on request success, not content age"}')
+    assert "·sparse" in row, "nothing on the row says the age is not evidence"
+    dense = _health_row(
+        '{source:"cnbc",status:"healthy",critical:false,sparse:false,'
+        'staleness_s:60,effective_staleness_s:60,expected_gap_s:6480,'
+        'consecutive_failures:0,consecutive_unusable:0,unusable_limit:3,'
+        'detail:"",staleness_basis:"wall clock"}')
+    assert "sparse" not in dense
+
+
+def test_a_source_failing_over_and_over_does_not_look_like_one_that_failed_once():
+    """`consecutive_failures` was served every request and rendered nowhere.
+
+    `detail` carries only the *last* error string, so one 404 and nine in a row
+    drew the identical row. Three consecutive failures is the DEAD threshold, so
+    this is the one counter an operator most needs to watch climb.
+    """
+    row = _health_row(
+        '{source:"pr_newswire",status:"degraded",critical:false,sparse:false,'
+        'staleness_s:900,effective_staleness_s:900,expected_gap_s:1800,'
+        'consecutive_failures:2,consecutive_unusable:0,unusable_limit:3,'
+        'detail:"HTTP 404",staleness_basis:"wall clock"}')
+    assert "2x failed" in row, "the failure counter reaches the page nowhere"
+    once = _health_row(
+        '{source:"pr_newswire",status:"healthy",critical:false,sparse:false,'
+        'staleness_s:900,effective_staleness_s:900,expected_gap_s:1800,'
+        'consecutive_failures:0,consecutive_unusable:0,unusable_limit:3,'
+        'detail:"",staleness_basis:"wall clock"}')
+    assert "failed" not in once
 
 
 def test_the_health_row_escapes_what_the_source_gave_it():

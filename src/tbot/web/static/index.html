@@ -1890,14 +1890,29 @@ function healthRow(h){
   // The empty-200 counter, visible before it bites rather than only after.
   // `bing_news` answered 200 with zero items for hours while supplying 90.5%
   // of the news corpus, and no panel said so.
+  // Counted against its own limit, because "2x empty" alone does not say how
+  // close to degrading it is. The limit was served and rendered nowhere, which
+  // is the defect this panel's own test file names as its model.
+  const lim=h.unusable_limit;
   const empty=(h.consecutive_unusable||0)>0
-    ?` <span class="warn">${h.consecutive_unusable}x empty</span>`:"";
+    ?` <span class="warn">${h.consecutive_unusable}x empty`
+      +`${lim?` of ${lim}`:""}</span>`:"";
+  // The failure counter, drawn the same way. `detail` carries the last error
+  // text and was the only thing shown, so a source failing repeatedly looked
+  // exactly like one that failed once and recovered.
+  const failed=(h.consecutive_failures||0)>0
+    ?` <span class="warn">${h.consecutive_failures}x failed</span>`:"";
   const title=esc([h.staleness_basis||"",
     h.expected_gap_s==null?"":`cadence ${ago(h.expected_gap_s)} (p90)`,
     h.detail||""].filter(Boolean).join(" · "));
+  // `·sparse` beside `·crit`: a sparse row is judged on request success, not
+  // content age, so its age column is not evidence of anything and the operator
+  // has to be able to see which rows those are. Tesla files 8-Ks a median of 21
+  // days apart, and a 60-day age on that row is normal rather than alarming.
   return `<td title="${title}"><span class="dot ${h.status}"></span>${esc(h.source)}`
-    +`${h.critical?' <span class="muted">·crit</span>':''}</td>`
-    +`<td class="muted">${esc(h.status)}${empty}</td>`
+    +`${h.critical?' <span class="muted">·crit</span>':''}`
+    +`${h.sparse?' <span class="muted">·sparse</span>':''}</td>`
+    +`<td class="muted">${esc(h.status)}${empty}${failed}</td>`
     +`<td class="muted" title="${title}">${shown}</td>`;
 }
 
