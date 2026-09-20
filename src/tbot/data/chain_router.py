@@ -83,7 +83,43 @@ class ChainAttempt:
     contracts: int = 0
     quotable: int = 0
     quality: float = 0.0
+
     age_s: float | None = None
+    """The age **the source itself presented**, and nothing else: ``data_age_s``.
+
+    Recorded, not derived. It is the publisher's stamp where there is one and
+    the source's declared delay where there is not, and ``age_measured`` says
+    which -- but either way it is the vendor's account of its own book.
+
+    **It has a consumer outside this module and that is why it is spelled out
+    here.** ``app.py`` turns it into ``now - age_s`` and hands that to
+    ``SourceHealth.record_success`` as ``content_ts``, a field documented as
+    "the newest content this source published". So whatever is put in here is
+    written into the health record, served as ``/api/health``'s ``staleness_s``,
+    and judged against that source's cadence.
+
+    It briefly carried the calendar-floored age instead, and the consequence was
+    MEASURED at Friday 22:21 ET: ``age_s`` 900 -> 22,860, and the health
+    record's ``last_content_ts`` moved from 22:06 to 16:00:00 -- the exchange
+    close, a calendar artefact, presented as a publisher timestamp. Provenance
+    travels with every result and tiers are never blended; a modelled figure is
+    never quoted as a recorded one. The floor lives in ``ceiling_age_s``.
+    """
+
+    ceiling_age_s: float | None = None
+    """The same age floored by the exchange calendar -- what the ceiling judged.
+
+    **Derived, not recorded**, which is the whole reason it is a separate field.
+    ``market_calendar.age_at_least_s`` raises the vendor's claim to at least the
+    time since the last close, so out of session this is hours where ``age_s``
+    is the stamped 900. That is the honest figure for *ranking and display* and
+    it is the wrong figure for a content timestamp, because no publisher said
+    it.
+
+    In session the two are equal by construction: measured over all 6,120 rows
+    of the live ``chain_summary``, 0 in-session rows change under the floor.
+    """
+
     age_measured: bool = False
     error: str = ""
 
@@ -125,9 +161,18 @@ class ChainAttempt:
                 f"{self.open_interest_unknown / self.quotable:.0%}")
         past = ""
         if self.beyond_ceiling:
-            hours = (self.age_s or 0.0) / 3600.0
-            past = (f", {hours:.1f}h old -- past the freshness ceiling, "
-                    f"not priced from")
+            # The FLOORED age, because that is the one the ceiling refused on,
+            # and the vendor's own claim beside it: out of session they differ
+            # by a factor of 25 and a reader shown only one of them cannot tell
+            # which number did the refusing. Provenance travels with the result.
+            floored = self.ceiling_age_s
+            if floored is None:
+                floored = self.age_s or 0.0
+            past = (f", {floored / 3600.0:.1f}h old -- past the freshness "
+                    f"ceiling, not priced from")
+            if self.age_s is not None and floored > self.age_s + 1:
+                past += (f" (calendar floor; the source claimed "
+                         f"{self.age_s / 60:.0f}m)")
         return (
             f"{self.name}: {self.contracts} contracts, "
             f"{self.quotable_share:.0%} two-sided, {self.tradeable} tradeable, "
@@ -520,7 +565,13 @@ class ChainRouter:
                 name=name, ok=True, contracts=len(snap.quotes),
                 quotable=len(quotable), quality=accuracy.score,
                 tradeable=tradeable,
-                age_s=age, age_measured=snap.age_is_measured,
+                # Two ages, and they are not interchangeable. `age_s` is what
+                # the SOURCE said; `ceiling_age_s` is that floored by the
+                # calendar, which is what the ceiling just judged. `app.py`
+                # derives a publisher content timestamp from the first, so a
+                # calendar figure put there is a tier blend -- see `age_s`.
+                age_s=float(snap.data_age_s), ceiling_age_s=age,
+                age_measured=snap.age_is_measured,
                 beyond_ceiling=not within_ceiling,
                 replayed=getattr(snap, "replayed", False),
                 volume_unknown=sum(1 for q in quotable if not q.volume_known),

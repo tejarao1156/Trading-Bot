@@ -212,3 +212,84 @@ def test_the_router_never_raises_when_the_calendar_cannot_answer():
             "the fallback must be the vendor's claim, not an exception")
     finally:
         mod.age_at_least_s = real
+
+
+# ----------------------------------- the floor is not a publisher's timestamp
+def test_the_calendar_floor_never_reaches_the_health_record_as_a_publisher_stamp():
+    """``ChainAttempt.age_s`` has a consumer outside this module, and it bit.
+
+    ``app.py`` does ``content = stamped_at or (now - timedelta(attempt.age_s))``
+    and hands that to ``SourceHealth.record_success`` as ``content_ts`` -- a
+    field documented as "the newest content this source published". When
+    ``age_s`` briefly carried the calendar-floored age, the health record's
+    ``last_content_ts`` became the exchange close.
+
+    MEASURED at Friday 22:21 ET on the live code before the split::
+
+        attempt.age_s        900  ->  22,860
+        last_content_ts    22:06  ->  16:00:00
+        /api/health staleness_s for cboe_delayed   900  ->  22,860
+
+    For Cboe ``liveness_ts`` returns ``None`` outside the session, so the
+    fallback is what fires. "Provenance travels with every result and tiers are
+    never blended; modelled prices must never be quoted as recorded ones."
+    """
+    router = ChainRouter(
+        fetchers=[("cboe_delayed",
+                   lambda now: _snap("cboe_delayed", now, age_s=900.0))],
+        max_age_s=1200.0, min_tradeable=1,
+    )
+    sel = router.fetch(AFTER_HOURS)
+    attempt = sel.attempts[0]
+
+    assert attempt.age_s == 900.0, (
+        "the attempt reports a derived age as the source's own claim; that "
+        "number becomes a publisher content timestamp in app.py")
+    assert attempt.ceiling_age_s == pytest.approx(CLOSE_TO_2221), (
+        "the floored age the ceiling judged on is not carried anywhere")
+    assert attempt.ceiling_age_s > attempt.age_s * 20, (
+        "the fixture is not actually out of session, so this proves nothing")
+
+    # What app.py then writes, replayed exactly.
+    from tbot.ops.health import SourceHealth
+    health = SourceHealth(name="cboe_delayed", critical=True, expected_gap_s=900.0)
+    health.record_success(
+        AFTER_HOURS,
+        content_ts=AFTER_HOURS - dt.timedelta(seconds=max(0.0, attempt.age_s)))
+    assert health.last_content_ts == AFTER_HOURS - dt.timedelta(seconds=900), (
+        "the health record's 'newest content this source published' is a "
+        "calendar artefact rather than anything the vendor said")
+    assert health.staleness_s(AFTER_HOURS) == pytest.approx(900.0)
+
+
+def test_app_derives_the_content_timestamp_from_the_recorded_age_not_the_floor():
+    """The structural half, and it is parsed rather than grepped.
+
+    ``app.py`` now carries a comment that names ``ceiling_age_s`` in order to
+    say "never this one". A substring search would read that comment as a
+    reader and pass while the code below it did the wrong thing -- which is
+    exactly the defect ``_served_keys`` shipped with in the dashboard test.
+    """
+    import ast
+    from pathlib import Path
+
+    tree = ast.parse(Path("src/tbot/app.py").read_text(encoding="utf-8"))
+    reads: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Assign):
+            continue
+        if not any(isinstance(t, ast.Name) and t.id == "content"
+                   for t in node.targets):
+            continue
+        reads += [n.attr for n in ast.walk(node.value)
+                  if isinstance(n, ast.Attribute)
+                  and n.attr in {"age_s", "ceiling_age_s"}]
+
+    assert "age_s" in reads, (
+        "app.py no longer derives the chain content timestamp from the age the "
+        "source itself reported; if that moved, this coupling moved with it")
+    assert "ceiling_age_s" not in reads, (
+        "the calendar floor is being written into the health record as a "
+        "publisher content timestamp -- a derived number quoted as a recorded "
+        "one, and it makes cboe_delayed's served staleness jump to hours "
+        "out of session")
