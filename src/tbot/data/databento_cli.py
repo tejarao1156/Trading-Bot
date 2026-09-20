@@ -25,10 +25,12 @@ from typing import Any
 
 from tbot.config import load_config
 from tbot.data.databento import (
+    DEFAULT_MARGIN,
     BudgetExceeded,
     DatabentoClient,
     DatabentoUnavailable,
     allow_databento,
+    spent_usd,
     summarise_spend,
     timeseries_params,
 )
@@ -69,8 +71,24 @@ def _status(config: dict[str, Any], _args: argparse.Namespace) -> int:
 
 
 def _price(config: dict[str, Any], args: argparse.Namespace) -> int:
-    """What would this cost? Free, and never buys anything."""
-    _, client = _open(config)
+    """What would this cost? Free, and never buys anything.
+
+    **This must answer exactly what the guard would answer.** It used to carry
+    its own ``1.25``, and a second copy of a constant is a constant that drifts:
+    raise ``DEFAULT_MARGIN`` and this would have gone on telling an operator a
+    query was affordable while ``_reserve`` refused it -- or the reverse, which
+    is worse, because it reads as the vendor's fault.
+
+    So the reservation is computed once, from the guard's own constant, and
+    printed and gated from that one value; and the verdict reproduces
+    ``_reserve``'s own comparison against ``spent_usd(conn)`` rather than
+    against :attr:`SpendSummary.remaining_usd`. Those two agree everywhere
+    except one corner, and money is where corners are worth spending three
+    lines on: ``remaining_usd`` is floored at zero, so a **free** query against
+    an over-committed ledger reads as "$0.0000 <= $0.0000, affordable" here
+    while ``already + 0 > budget`` refuses it there.
+    """
+    conn, client = _open(config)
     params = timeseries_params(args.dataset, args.symbols, args.schema,
                                args.start, args.end, stype_in=args.stype_in)
     params.pop("encoding")
@@ -80,10 +98,12 @@ def _price(config: dict[str, Any], args: argparse.Namespace) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     s = client.summary()
+    reserved = cost * DEFAULT_MARGIN
+    already = spent_usd(conn)
     print(f"estimate      ${cost:.4f}")
-    print(f"reserved as   ${cost * 1.25:.4f}  (estimate x margin)")
+    print(f"reserved as   ${reserved:.4f}  (estimate x {DEFAULT_MARGIN:g} margin)")
     print(f"budget left   ${s.remaining_usd:.4f} of ${s.budget_usd:.2f}")
-    print("affordable" if cost * 1.25 <= s.remaining_usd
+    print("affordable" if already + reserved <= s.budget_usd
           else "REFUSED: this would pass the ceiling")
     return 0
 

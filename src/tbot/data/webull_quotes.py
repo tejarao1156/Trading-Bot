@@ -109,6 +109,28 @@ the stamp comes back past the 1,200-second staleness ceiling::
 That second row is why the freshness half of this is not a free win and why
 the source ships disarmed. See ``docs/RUNBOOK-enable-webull-data.md`` for the
 one in-session check to run before arming it.
+
+---
+
+**A configured endpoint is not a dialled endpoint.** ``.env`` line 43 carries
+an inline comment, and ``.env`` values are literal, so ``WEBULL_DATA_ENDPOINT``
+arrives here as ``'api.webull.com      # only if y'`` -- 31 characters, not a
+host. :func:`endpoint_problem` refuses it by name and ``from_env`` returns
+``None`` rather than quietly dialling the sandbox default instead, because a
+book read from a venue the operator did not configure is a provenance lie.
+
+**This does not make the source usable**, and nothing here should be read as
+claiming it does. Two independent blockers were measured; this removes the
+second. The first is the credential: ``api.webull.com`` and
+``api.sandbox.webull.com`` both answered
+``{"error_code":"UNAUTHORIZED","http_status":401}`` to the ``WEBULL_DATA_*``
+pair -- measured 2026-09-19 by the session that filed
+``docs/PRD-databento-realtime-and-today.md``, and NOT re-run since, because
+re-running it means asking a venue. What was re-measured here is the shape of
+the pair: ``WEBULL_DATA_APP_KEY`` is 21 characters and
+``WEBULL_DATA_APP_SECRET`` 24, against the working TRADING pair's 35 and 32.
+Fixing the typo turns "cannot resolve" into "401". That is a better error, not
+a working source.
 """
 
 from __future__ import annotations
@@ -127,6 +149,7 @@ __all__ = [
     "DEFAULT_DATA_ENDPOINT",
     "MAX_SYMBOLS_PER_REQUEST",
     "WebullQuotes",
+    "endpoint_problem",
     "overlay_from_snapshot",
     "quote_from_snapshot",
 ]
@@ -150,6 +173,63 @@ where real-money orders go, so pointing at it is a decision an operator makes
 explicitly through `WEBULL_DATA_ENDPOINT` -- never a default this file chose for
 them.
 """
+
+
+def endpoint_problem(endpoint: str) -> str | None:
+    """Why ``endpoint`` cannot be a hostname, or ``None`` when nothing says so.
+
+    **The trap this exists for is live in the operator's own file.** ``.env``
+    line 43 reads::
+
+        WEBULL_DATA_ENDPOINT=api.webull.com      # only if y
+
+    ``load_dotenv`` (``storage/postgres.py``) strips whitespace and quotes and
+    *deliberately* does not strip an inline comment: a secret may legitimately
+    contain ``#``, and silently truncating a credential is a worse failure --
+    silent, and security-relevant -- than the one it would fix. So the value
+    this module receives is the literal 31-character string
+    ``'api.webull.com      # only if y'`` (MEASURED 2026-09-19 by re-running
+    ``load_dotenv``'s own parse over the file; the PRD says 35, which is wrong).
+
+    **What that string becomes** (MEASURED here, offline, by handing the URL the
+    SDK would build to ``requests``' own ``PreparedRequest.prepare_url``)::
+
+        https://api.webull.com%20%20%20%20%20%20/#%20only%20if%20y/api/...
+
+    -- the spaces are percent-encoded into the *host* and everything from the
+    ``#`` becomes a fragment, which is why the live failure on 2026-09-18 read
+    ``Failed to resolve 'api.webull.com%20%20%20%20%20%20'``. Once a cycle,
+    caught and logged as "snapshot failed", with nothing naming the cause.
+
+    **Deliberately narrow.** This rejects what certainly is *not* a hostname
+    rather than trying to decide what is one, because a false rejection would
+    silently delete a source that works. Whitespace, ``#`` and control
+    characters cannot appear in a host name under any reading. A scheme can:
+    ``webull/core/http/response.py`` prefixes ``https://`` only when the host
+    does not already start with one, so ``https://api.webull.com`` is a
+    configuration the SDK accepts verbatim and this must not refuse it. A port
+    is untested -- the SDK appends its own -- and is left to fail at the vendor,
+    where the answer is real rather than guessed here.
+
+    The reason is returned rather than a bare ``False`` because "invalid" does
+    not tell an operator which of the three things they typed is the problem.
+    """
+    if not endpoint:
+        return "it is empty"
+    # '#' is tested before whitespace deliberately. The live value fails both,
+    # and "it contains whitespace" sends the operator hunting for a stray space
+    # while the actual cause -- a comment that became part of the value -- goes
+    # unnamed. The reason an operator reads first should be the one that tells
+    # them what to do.
+    if "#" in endpoint:
+        return ("it contains '#' (an .env value is literal, so a trailing "
+                "comment is part of it)")
+    if any(ch.isspace() for ch in endpoint):
+        return "it contains whitespace"
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in endpoint):
+        return "it contains a control character"
+    return None
+
 
 _CATEGORY = "US_OPTION"
 
@@ -363,6 +443,16 @@ class WebullQuotes:
                  read_timeout_s: float = READ_TIMEOUT_S) -> None:
         if not (app_key and app_secret):
             raise ValueError("webull quotes: credentials are incomplete")
+        # Refused here as well as in `from_env`, because a script builds this
+        # class directly from its own environment read
+        # (`scripts/compare_webull_chain.py`) and would otherwise learn about a
+        # malformed host from a DNS error. `from_env` checks first and returns
+        # `None`, so the cycle's path never reaches this raise.
+        problem = endpoint_problem(endpoint)
+        if problem is not None:
+            raise ValueError(
+                f"webull quotes: {endpoint[:120]!r} is not a hostname "
+                f"({problem})")
         self._app_key = app_key
         self._app_secret = app_secret
         self._endpoint = endpoint
@@ -378,6 +468,13 @@ class WebullQuotes:
 
         ``None`` is the shipped answer. A source that constructs itself because
         a key happened to be present is a source nobody chose.
+
+        ``None`` is also the answer to a *misconfigured* endpoint, and that is
+        the conservative assumption stated out loud: the supplement is off for
+        this run and the log says why and how to fix it. It is not an error a
+        caller has to handle -- ``app.build`` already treats ``None`` as "this
+        source does not exist", so the chain the bot already trusts is what
+        decides, exactly as it does on a host that never armed the venue.
         """
         e = os.environ if env is None else env
         if not str(e.get(ARM_KEY, "")).strip():
@@ -392,10 +489,29 @@ class WebullQuotes:
                 "%s is set but WEBULL_DATA_APP_KEY/WEBULL_DATA_APP_SECRET are "
                 "not; refusing to borrow the trading credentials", ARM_KEY)
             return None
+        # Absent means "use the documented default". Present-but-unusable does
+        # NOT: an operator who typed a production host and silently got the
+        # sandbox would be reading a different venue from the one they
+        # configured, under a provenance string that names neither. Unknown is
+        # not zero, and a misconfigured venue is not the default venue.
+        endpoint = (str(e.get("WEBULL_DATA_ENDPOINT", "")).strip()
+                    or DEFAULT_DATA_ENDPOINT)
+        problem = endpoint_problem(endpoint)
+        if problem is not None:
+            log.error(
+                "WEBULL_DATA_ENDPOINT is not a hostname -- %s. Read as %r. "
+                "load_dotenv must not learn to strip '#' globally: a secret "
+                "may legitimately contain one and truncating a credential "
+                "silently is the worse failure, so the correction belongs in "
+                "the file -- put the bare hostname alone on the line and move "
+                "the note to its own line above it. Measured quotes are OFF "
+                "for this run; the chain and every existing source are "
+                "unaffected.",
+                problem, endpoint[:120])
+            return None
         return cls(
             app_key=key, app_secret=secret,
-            endpoint=(str(e.get("WEBULL_DATA_ENDPOINT", "")).strip()
-                      or DEFAULT_DATA_ENDPOINT),
+            endpoint=endpoint,
             region=(str(e.get("WEBULL_DATA_REGION", "")).strip() or "us"),
         )
 

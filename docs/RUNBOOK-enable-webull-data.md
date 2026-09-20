@@ -17,6 +17,41 @@ Optional, and only when you actually want production rather than sandbox:
 
     WEBULL_DATA_ENDPOINT=api.webull.com
 
+### `.env` values are literal. No trailing comments.
+
+The loader strips whitespace and quotes and **deliberately does not strip a
+`#`** — a secret may legitimately contain one, and silently truncating a
+credential is a far worse failure than the one it would fix. So this:
+
+    WEBULL_DATA_ENDPOINT=api.webull.com      # only if y
+
+sets the endpoint to the whole 31-character string `api.webull.com      # only
+if y`, which is not a hostname. That is what `.env` line 43 says today, and it
+is why every request became `Failed to resolve
+'api.webull.com%20%20%20%20%20%20'`. **The one-line correction** — put the note
+above the value, not beside it:
+
+    # only if you want production rather than sandbox
+    WEBULL_DATA_ENDPOINT=api.webull.com
+
+Since 2026-09-19 the reader **refuses** such a value rather than dialling it.
+The log names the variable and the character, and the supplement stays off for
+the run. It does **not** quietly fall back to the sandbox: a book from a venue
+you did not configure would be labelled `webull_quotes` exactly like one you
+did.
+
+### And fixing that does not make the source work
+
+Both `api.webull.com` and `api.sandbox.webull.com` answered
+`{"error_code":"UNAUTHORIZED","http_status":401}` to the `WEBULL_DATA_*` pair —
+measured 2026-09-19 by the session that filed
+`docs/PRD-databento-realtime-and-today.md`, and **not re-run since**, because
+re-running it means asking a venue. `WEBULL_DATA_APP_KEY` is 21 characters and
+`WEBULL_DATA_APP_SECRET` 24, against the working **trading** pair's 35 and 32,
+which is consistent with the data pair not being a complete credential. Fixing
+the endpoint turns "cannot resolve" into "401". That is a better error, not a
+working source: expect `ON -> and it says so in the log`, not quotes.
+
 Then restart:
 
     launchctl kickstart -k gui/501/ai.wybe.tbot
