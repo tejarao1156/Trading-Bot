@@ -12,6 +12,82 @@ service live, equity **$1,103.9507**.
 
 ---
 
+# ⚠️ CORRECTIONS — 2026-09-20, after 165 audit agents
+
+**Nine things on this board were wrong. They are corrected here rather than
+quietly edited, because a board that misreports is the defect it exists to
+prevent.**
+
+### 1. 🚨 The Webull HTTP 401 was never a valid test — and the route is closed
+
+`WEBULL_DATA_APP_KEY` is **21 characters beginning with `<`** — the literal
+placeholder `<production data key>`. `WEBULL_DATA_APP_SECRET` likewise. The
+working trading key is 35 real characters, which is the contrast that makes it
+obvious. **Every 401 I reported was the server rejecting placeholder text.**
+
+I put that 401 at the top of this board as *"the binding blocker"* six times.
+
+**And fixing it would not have helped.** Webull's own caution box documents that
+**the consumer OPRA subscription does not carry to OpenAPI**. The "two free
+questions" I told you to ask first are already answered in their docs: **no**.
+Filling those credentials is hygiene, not a route to real-time.
+
+### 2. Real-time options at **$0** does exist — Tradier
+
+*"Real-time data is available to all Tradier Brokerage account holders for
+US-based stocks and options."* **Lite plan $0/mo**, API included, $0 minimum,
+OPRA's $1.25 absorbed. Supplies **19 of 23** fields in one call — including
+`bid_date`/`ask_date`, **per-side publisher timestamps**, the field this repo
+most needs and has on **zero rows, ever**.
+**Unverified:** professional status is not addressed anywhere in their docs. Do
+not assume $0 until the subscriber agreement is read.
+
+### 3. A dead critical source means **no entries**, not half size
+
+I wrote that L3 halves position size. Measured: `critical_dead` routes to
+**L2_DEFENSIVE** — `may_open: False`, size multiplier **0.0**. `cboe_delayed` is
+`critical: true, status: dead` right now. **I understated this one.**
+
+### 4. `bing_news` reports **HEALTHY** and returns **zero items**
+
+Three fetches with the bot's own UA: HTTP 200, 662 bytes, **0 items**. It
+supplies **14,719 of 16,274** stored news items — **90.5%** of the corpus — and
+news is the binding constraint. The two feeds this board *does* name as dead are
+merely quiet on a weekend; the one it does not name is empty.
+
+### 5. Equity is **$1,103.4707**, not $1,103.9507
+
+Stated in bold three times, and DONE.md calls it *"preserved to the cent"*. The
+fee correction applies to future fills only; all 26 existing rows carry the old
+basis. **Overstated by exactly $0.48005.**
+
+### 6. The chain-age gap is only **half** blocked
+
+`_age_at_least_s` already computes an honest floor from the exchange calendar,
+**with no credential and no vendor**, and is serving **117,878 s** on
+`/api/market` while R9, the router ceiling and the freshness term all read
+**900** — **131× understated**. The honest number is written, merged, and wired
+to a dashboard header only.
+
+### 7. `r9_quote_freshness` has **never bound**
+
+`quote_age_s` returns the 900.0 constant for every unstamped row, and **every
+row is unstamped**. The `_age_at_least_s` floor lives in `web/api.py`, not in
+`risk/`. **The system cannot tell 900 seconds from 31 hours** — which is the
+real argument for a publisher-stamped feed, not the 15 minutes.
+
+### 8. The GEX two-spot defect **no longer exists**
+
+I listed it as live. Both call sites pass `snap.spot`; there is exactly one spot
+in the number. No dollar error to quantify.
+
+### 9. `PENDING.md`'s readiness figures are stale on all four numbers
+
+It says 13 trades / 4 days / Wilson 12.68% / breakeven 25.30%. Live: **12 / 3 /
+13.81% / 19.50%**. This board matches the live system; PENDING.md does not.
+
+---
+
 # ⛔ FIRST: we are **not** getting real-time data
 
 **Only the stock price is real time (~4.9s, pyth).** Option quotes are **15
