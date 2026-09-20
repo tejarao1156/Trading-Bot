@@ -3721,6 +3721,14 @@ def create_app(state: DashboardState) -> FastAPI:
         return {
             "available": snap is not None,
             "book_age_s": getattr(snap, "data_age_s", None) if snap else None,
+            # The floor, and it is the number the panel leads with. This panel's
+            # whole subject is "how old the book really is", and it was reading
+            # `data_age_s` -- the assumed 900 that is stamped whether the market
+            # is open or shut. At 22:21 ET it printed "15 min" about a book
+            # frozen since the 16:00 close: 6.4 hours, understated 25x, in the
+            # one panel written to prevent exactly that. Same function as the
+            # header, the router ceiling and R9; see `_age_at_least_s`.
+            "book_age_at_least_s": _age_at_least_s(snap, dt.datetime.now(dt.UTC)),
             "book_age_is_measured": (getattr(snap, "age_is_measured", None)
                                      if snap else None),
             "book_spot": book_spot,
@@ -4004,7 +4012,18 @@ def create_app(state: DashboardState) -> FastAPI:
 
     @app.get("/api/health")
     def health() -> list[dict[str, Any]]:
-        """Every source, with the age of its content. Stale is always visible."""
+        """Every source, with the age of its content. Stale is always visible.
+
+        Two ages, never one. ``staleness_s`` is the wall clock -- the honest
+        answer to "when did this feed last say anything" -- and
+        ``effective_staleness_s`` is the figure the status was actually decided
+        on, which outside trading hours is smaller because a weekday cadence
+        says nothing about a Sunday. A panel showing only the second would be
+        the "looks fine while the feed is dead" failure with the fix's name on
+        it, and one showing only the first cannot explain why a feed 13,681
+        seconds behind reads healthy. ``staleness_basis`` says in words which
+        clock was used, so the page never has to infer it.
+        """
         if state.registry is None:
             return []
         now = dt.datetime.now(dt.UTC)
@@ -4015,8 +4034,15 @@ def create_app(state: DashboardState) -> FastAPI:
                 "critical": h.critical,
                 "sparse": h.sparse,
                 "staleness_s": h.staleness_s(now),
+                # The age the status was judged on, and the words for why.
+                "effective_staleness_s": h.effective_staleness_s(now),
+                "staleness_basis": h.staleness_basis(now),
                 "expected_gap_s": h.expected_gap_s,
                 "consecutive_failures": h.consecutive_failures,
+                # The other half of "a 200 is not health": successful fetches
+                # in a row that parsed into nothing anyone could use.
+                "consecutive_unusable": h.consecutive_unusable,
+                "unusable_limit": h.unusable_limit,
                 "detail": h.detail,
             }
             for name, h in sorted(state.registry.sources.items())
