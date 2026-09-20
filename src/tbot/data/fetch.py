@@ -188,6 +188,33 @@ class Fetcher:
             if (health := self.registry.sources.get(source)) is not None:
                 health.record_success(now, content_ts=content_ts)
 
+    def record_unusable(self, source: str, now: dt.datetime, detail: str) -> None:
+        """Record a 200 whose body carried nothing readable, as a failure.
+
+        The counterpart to `record_content`, and it exists for the same reason:
+        the caller is the only one that can tell, because only the caller has
+        read the body, and it may be doing so on a news worker thread.
+
+        **A 200 is not health.** Measured 2026-09-20, `bing_news` supplies 91%
+        of this bot's news corpus, and the whole of the health check it passed
+        was "the request did not fail" -- so a 200 carrying an empty channel
+        would read HEALTHY for as long as it kept happening.
+
+        The other example once given here -- "one request in 35 to the Nasdaq
+        halt feed answered 200 with a 212-byte body" -- is one author's count
+        and has NOT been reproduced: 1 of 1 and 8 of 8 later polls carried
+        items, and neither attempt repeated the run 35 times. Withdrawn as
+        evidence, kept as a possibility. The bing_news reading stands on its
+        own and is what this method is for.
+
+        **How many empty bodies make an outage is not decided here.** The
+        caller counts them; `sources.EMPTY_BODY_TOLERANCE` says why, and what
+        one premature call to this method costs on the trading path.
+        """
+        with self._lock:
+            if (health := self.registry.sources.get(source)) is not None:
+                health.record_failure(now, detail)
+
     # ------------------------------------------------------------------ core
     def get(
         self,

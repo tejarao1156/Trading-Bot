@@ -4,9 +4,16 @@ Each source declares its own reliability prior, expected cadence and parser. The
 registry pattern is taken from TradingAgents (`analyst_execution.py:20-53`):
 adding a feed is a table row, not new wiring.
 
-None of these need an API key. The two that do, Reddit and FRED, are declared
+None of these needs an API key.
+
+That last sentence used to end "The two that do, Reddit and FRED, are declared
 here but disabled until credentials arrive, so their absence is visible in the
-health panel rather than silently missing.
+health panel rather than silently missing." **Neither was declared here.**
+There is no Reddit spec and no FRED spec in `NEWS_SOURCES`, so nothing was
+visible in the health panel and the docstring described a design rather than
+the file under it. FRED was simultaneously carrying tier-one status in
+`data.news.TIER1`, which is how a source with no fetcher came to be advertised
+to the operator as the strongest evidence this bot can receive. Both are gone.
 """
 
 from __future__ import annotations
@@ -22,26 +29,61 @@ import time
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from urllib.parse import urlsplit
 
 from tbot.data.chain import ChainSnapshot, parse_cboe
 from tbot.data.chain_router import SourceNotDue
-from tbot.data.fetch import _OVER_CAP, SEC_USER_AGENT, Fetcher, FetchResult
+from tbot.data.fetch import (
+    _MAX_BLOCKING_WAIT_S,
+    _NOT_DUE,
+    _OVER_CAP,
+    SEC_USER_AGENT,
+    Fetcher,
+    FetchResult,
+)
 from tbot.data.news import NewsItem, TimestampKind, TimestampPrecision, origin_from_url
+from tbot.market_calendar import ET as EASTERN
 
 log = logging.getLogger(__name__)
+
+
+class UnreadableBody(ValueError):
+    """This body is an error page wearing a success envelope. Not an answer.
+
+    Distinct from "the source published nothing", which is an ordinary empty
+    list. A parser raises this when the payload is structurally a success and
+    is known -- measured, not assumed -- to be what that API sends when the
+    request was rejected. Returning ``[]`` for one of those is the "missing
+    data became invented data" failure in its quietest form: a confident *zero*
+    where the truthful answer is *this cannot be read*.
+
+    `_poll_one` catches it and records it exactly as it records any body that
+    carried no readable records, so through the news stage this is a health
+    fact rather than an exception. A caller outside the stage -- a backfill
+    script, a fixture replay, a cached body -- gets the raise, which is the
+    point of it.
+    """
 
 __all__ = [
     "CHAIN_SOURCES",
     "DEFAULT_NEWS_MAX_CONCURRENCY",
     "DEFAULT_NEWS_STAGE_DEADLINE_S",
+    "HALT_SYMBOLS",
     "NEWS_SOURCES",
+    "NHTSA_VEHICLES",
+    "SEC_FORMS",
     "NewsPoller",
     "SourceSpec",
     "close_news_pool",
     "fetch_chain",
     "fetch_news",
+    "parse_nasdaq_halts",
+    "parse_nhtsa_recalls",
     "parse_rss",
+    "parse_sec_submissions",
     "parse_stocktwits",
+    "records_in_feed",
+    "sec_news_id",
 ]
 
 
@@ -85,8 +127,16 @@ def _yahoo_allowed() -> bool:
 def parse_rss(body: bytes, source: str) -> list[NewsItem]:
     """Parse RSS or Atom into news items.
 
-    A feed that parses to zero items is not an error here. It is reported as
-    such and the health layer decides, because a feed can legitimately be quiet.
+    Zero items back from a 200 **is** a failure for every feed that reaches
+    this function, and `_poll_one` records it as one. It did not used to be:
+    this docstring said "a feed that parses to zero items is not an error here,
+    it is reported as such and the health layer decides", and the health layer
+    then decided it was healthy, because nothing downstream ever looked at the
+    count. An RSS body carries a publisher's whole recent window, so a feed
+    with no items in it is truncated, throttled or an error page -- not quiet.
+
+    A source whose *filter* legitimately empties a good body is the exception,
+    and it declares `SourceSpec.records_in` rather than being exempted here.
 
     The originating publisher comes from the ``<source>`` element where a feed
     emits one and otherwise from the article link, because **no feed emits
@@ -176,6 +226,675 @@ def parse_stocktwits(body: bytes, source: str = "stocktwits") -> list[NewsItem]:
     return items
 
 
+def records_in_feed(body: bytes) -> int:
+    """How many records an RSS or Atom body carried, before any filter of ours.
+
+    The health layer needs this separately from the parser's output, because
+    the two answer different questions. "Zero items came back" can mean the
+    body was truncated, throttled or an error page -- which is a fact about the
+    source -- or it can mean the body was perfect and nothing in it was ours,
+    which is a fact about the day. `parse_nasdaq_halts` keeps only TSLA out of
+    a market-wide feed, so it returns nothing almost every time it is called
+    and the feed is working perfectly.
+
+    Returns 0 for a body that will not parse at all, which is the reading the
+    health layer wants: a 200 carrying no readable records is a failure.
+    """
+    try:
+        root = ET.fromstring(body)
+    except ET.ParseError:
+        return 0
+    return len(root.findall(".//item")) + len(root.findall(f".//{_ATOM}entry"))
+
+
+# --------------------------------------------------------------- SEC filings
+SEC_FORMS: dict[str, str] = {
+    "8-K": "current report",
+    "10-Q": "quarterly report",
+    "10-K": "annual report",
+    "10-K/A": "annual report (amended)",
+}
+"""The forms this bot treats as Tesla's own market-moving filings.
+
+**An allowlist, not a widening, and the difference is the whole point.** 91
+filings landed under Tesla's CIK in the 365 days to 2026-09-20 (measured from
+data.sec.gov, not recalled), and Tesla-the-registrant filed about half of them:
+
+    DEFA14A         31   proxy soliciting material, the registrant's, but
+                         boilerplate around one annual meeting
+    4               17   individual insiders' ownership reports
+    PX14A6G         11   THIRD PARTY activist solicitations -- not Tesla's
+    144             10   individual insiders' proposed sales
+    8-K              9   <- the registrant's own current reports
+    SCHEDULE 13G/A    4  institutional holders -- not Tesla's
+    10-Q              3  <-
+    S-8               2
+    SD, 10-K, 10-K/A, SCHEDULE 13G  1 each
+
+Everything in `sec_edgar` inherits reliability 1.00 **and** corroboration 1.00,
+because the source is tier one. Handing that to a hedge fund's 13G or an
+activist's PX14A6G because it shares a CIK is reliability laundering: the
+score would say "the registrant said this" about a document the registrant did
+not write. The four forms above are the ones Tesla itself files to say
+something new about its business -- about 14 a year against the 9 the previous
+`type=8-K` feed saw.
+
+Keys are matched exactly against the API's `form` field, which is where the
+"/A" amendments live too.
+"""
+
+SEC_RECENT_FILINGS = 40
+"""How many of the newest filings to carry forward, by acceptance time.
+
+The feed this replaced asked for ``count=40`` and got the last 40 8-Ks, so 40
+keeps the item volume a like-for-like swap and the only change is *which*
+forms. The submissions payload holds 1,003 filings back to 2018, of which 165
+are in `SEC_FORMS`, and carrying all of them costs 216 ms of clustering a cycle
+(measured on the live 700-item corpus: 1,008 ms to 1,224 ms) and writes 164
+single-item archive clusters that can never score anything -- every one of them
+decays to ``D < 0.001`` inside a day.
+
+**A count, not a date window, and that choice is load-bearing.** A "last 90
+days" rule returns nothing during a normal quiet spell -- Tesla's p90 gap
+between these forms is 63.5 days and the longest measured is 73.9 -- and an
+empty parse is now a health failure, so a date window would walk a working
+tier-one source to DEAD on the calendar. A count always returns
+``min(40, what exists)``.
+"""
+
+# Item headings as they appear in Tesla's own 8-K documents on
+# sec.gov/Archives/edgar/data -- read out of the filings themselves on
+# 2026-09-20 rather than recalled, because a recalled reference table has
+# already been wrong twice in this repository. That check earned its keep on
+# the first pass: 2.03 ends "Off-Balance Sheet Agreement of a Registrant", not
+# "Arrangement", which is what memory supplied.
+#
+# Tesla has used 13 item codes in 8.2 years and two of them -- 3.02 and 5.08 --
+# could not be read back from a filing, so they are **absent rather than
+# guessed**. An unmapped code renders as its bare number, which is honest and
+# still unambiguous to an operator.
+_SEC_8K_ITEMS: dict[str, str] = {
+    "1.01": "Entry into a Material Definitive Agreement",
+    "1.02": "Termination of a Material Definitive Agreement",
+    "2.02": "Results of Operations and Financial Condition",
+    "2.03": ("Creation of a Direct Financial Obligation or an Obligation "
+             "under an Off-Balance Sheet Agreement of a Registrant"),
+    "3.03": "Material Modification to Rights of Security Holders",
+    "5.02": ("Departure of Directors or Certain Officers; Election of "
+             "Directors; Appointment of Certain Officers; Compensatory "
+             "Arrangements of Certain Officers"),
+    "5.03": ("Amendments to Articles of Incorporation or Bylaws; Change in "
+             "Fiscal Year"),
+    "5.07": "Submission of Matters to a Vote of Security Holders",
+    "7.01": "Regulation FD Disclosure",
+    "8.01": "Other Events",
+    "9.01": "Financial Statements and Exhibits",
+}
+
+
+def sec_news_id(source: str, accession: str) -> str:
+    """The `news_item` key for one filing -- the one the store already holds.
+
+    **The port from the Atom feed to data.sec.gov silently changed this, and
+    changing it duplicates the whole archive on the first run.** `news_id` is
+    `news_item`'s TEXT PRIMARY KEY and `record_cycle` upserts
+    `ON CONFLICT(news_id)`, so a new key does not update the old row -- it adds
+    a second one beside it, for every filing, for ever, and no test that
+    compares the new code against itself can see it. Two `run_once` cycles
+    landing 495 rows rather than 990 proves the code is idempotent against
+    *itself*; it says nothing about the 40 rows written before the port.
+
+    Read out of the live store read-only on 2026-09-20: 40 `sec_edgar` rows,
+    **40 of 40** of the form
+
+        sec_edgar:urn:tag:sec.gov,2008:accession-number=0001628280-26-049213
+
+    and all 40 referenced by a `news_cluster_member` row. The accession inside
+    that string is byte-identical to `accessionNumber` in the JSON this parser
+    now reads -- verified live the same day against
+    `data.sec.gov/submissions/CIK0001318605.json`, which returns that filing as
+    `'0001628280-26-049213'` -- so the key can be rebuilt exactly without the
+    feed it came from.
+
+    The `urn:tag:` wrapper is the Atom feed's own `<id>`, and it is kept
+    deliberately rather than cleaned up. The alternative is a migration that
+    rewrites a primary key with a foreign key pointing at it, and
+    `storage/db.py` is being changed by another block in the same round, which
+    already holds `SCHEMA_VERSION = 7`. Two writers on one migration chain is a
+    worse bug than a verbose key. **The accession number is still the natural
+    key**; this function is only the spelling of it that the disk already
+    agrees with.
+    """
+    return f"{source}:urn:tag:sec.gov,2008:accession-number={accession}"
+
+
+def _sec_items_phrase(items: str) -> str:
+    """The 8-K's item codes, named where this repo has verified the name."""
+    codes = [c.strip() for c in (items or "").split(",") if c.strip()]
+    if not codes:
+        return ""
+    return "; ".join(_SEC_8K_ITEMS.get(c, f"Item {c}") for c in codes)
+
+
+def parse_sec_submissions(body: bytes, source: str = "sec_edgar") -> list[NewsItem]:
+    """Tesla's filing history from data.sec.gov, the path robots.txt permits.
+
+    **This replaced a standing terms-of-service violation.** The feed before it
+    was ``sec.gov/cgi-bin/browse-edgar?...&output=atom`` and
+    ``sec.gov/robots.txt`` line 85 is ``Disallow: /cgi-bin`` (verified
+    2026-09-20). The one source carrying tier-one status was the one being
+    fetched from a disallowed path. ``data.sec.gov`` serves no robots.txt at
+    all (404, verified the same day), and the same file explicitly carries
+    ``Allow: /Archives/edgar/data``, which is where the URLs assembled below
+    point.
+
+    **It is not a URL swap, and treating it as one would have been silent.**
+    ``parse_rss`` is ``ET.fromstring`` over RSS or Atom; this endpoint is
+    columnar JSON, so the old parser returns zero items from it and the only
+    working tier-one feed would have gone quiet while every health check stayed
+    green. Four things have to be built rather than renamed: a JSON reader, a
+    synthesised title (the payload has no title field of any kind), a URL
+    assembled from ``accessionNumber`` and ``primaryDocument``, and a published
+    timestamp taken from ``acceptanceDateTime``.
+
+    Measured live 2026-09-20: HTTP 200, 162,409 bytes (27,429 gzipped), 0.21 to
+    0.34 seconds over ten consecutive requests, 1,003 filings in ``recent``,
+    every one of them carrying an ``acceptanceDateTime`` ending in ``Z``.
+
+    The timestamp is the **acceptance** instant, not the filing date, which is
+    why it is stamped ``TimestampKind.ACCEPTED``. The two differ: a filing
+    accepted at 20:35 Eastern carries the next calendar day in some renderings
+    and the market cares about the instant. It is compared against the Atom
+    feed this replaces and agrees exactly -- accession 0001628280-26-049213 is
+    ``2026-07-22T20:35:52Z`` in both -- so the 40 rows already in the store and
+    the rows this writes are on the same clock.
+
+    **And on the same key.** Agreeing on the clock is not agreeing on the row.
+    The first version of this parser wrote ``sec_edgar:{accession}`` where the
+    store holds ``sec_edgar:urn:tag:sec.gov,2008:accession-number={accession}``,
+    which would have added a second copy of all 40 filings on the first cycle
+    and gone on adding one per new filing for ever. See ``sec_news_id``.
+
+    Only `SEC_FORMS` survives. See that table for why the rest must not.
+    """
+    try:
+        payload = json.loads(body)
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(payload, dict):
+        return []
+    recent = (payload.get("filings") or {}).get("recent") or {}
+    accessions = recent.get("accessionNumber") or []
+    if not isinstance(accessions, list):
+        return []
+
+    cik_raw = str(payload.get("cik") or "").strip()
+    try:
+        cik = int(cik_raw)
+    except ValueError:
+        cik = None
+    entity = str(payload.get("name") or "").strip() or "the registrant"
+    ticker = (payload.get("tickers") or [None])[0]
+
+    def column(key: str) -> list:
+        col = recent.get(key)
+        return col if isinstance(col, list) else []
+
+    forms = column("form")
+    accepted = column("acceptanceDateTime")
+    documents = column("primaryDocument")
+    item_codes = column("items")
+
+    items: list[NewsItem] = []
+    for i, accession in enumerate(accessions):
+        form = forms[i] if i < len(forms) else ""
+        if form not in SEC_FORMS:
+            continue
+        stamp = accepted[i] if i < len(accepted) else ""
+        published = _parse_rfc822(stamp) if stamp else None
+        if published is None:
+            # A filing we cannot place in time cannot be scored for recency,
+            # and recency multiplies into confidence. Dropping it is the
+            # conservative answer; inventing "now" for it would make every
+            # archive filing look like it had just been filed.
+            log.warning("sec: %s %s has no readable acceptanceDateTime (%r)",
+                        form, accession, stamp)
+            continue
+
+        document = documents[i] if i < len(documents) else ""
+        url = None
+        if cik is not None and document:
+            url = (f"https://www.sec.gov/Archives/edgar/data/{cik}/"
+                   f"{str(accession).replace('-', '')}/{document}")
+
+        phrase = _sec_items_phrase(item_codes[i] if i < len(item_codes) else "")
+        symbol = f" ({ticker})" if ticker else ""
+        title = f"{form} - {entity}{symbol} - {SEC_FORMS[form]}"
+        if phrase:
+            title = f"{title}: {phrase}"
+
+        items.append(
+            NewsItem(
+                # The accession number is the SEC's own natural key for a
+                # filing, so a restart or a retry writes the same row rather
+                # than a second copy of the same 8-K -- and `sec_news_id`
+                # spells it the way the 40 rows already on disk spell it, which
+                # is the half of that sentence this port nearly broke.
+                news_id=sec_news_id(source, accession),
+                source=source,
+                title=title,
+                published_ts=published,
+                ts_kind=TimestampKind.ACCEPTED,
+                ts_precision=TimestampPrecision.SECOND,
+                origin_domain="sec.gov",
+                url=url,
+            )
+        )
+    # Newest first, then bounded. Sorted explicitly rather than trusting the
+    # payload's order: `recent` is ordered by filing DATE and acceptance is the
+    # instant the market cares about, and the two disagree either side of a
+    # midnight.
+    items.sort(key=lambda i: i.published_ts, reverse=True)
+    return items[:SEC_RECENT_FILINGS]
+
+
+# ------------------------------------------------------------------ halts
+HALT_SYMBOLS = frozenset({"TSLA"})
+"""Which symbols in the market-wide halt feed are this bot's business.
+
+TSLA is Nasdaq-listed -- ``data.sec.gov`` reports ``exchanges: ['Nasdaq']`` --
+so a halt in it appears in this feed. Nothing else in the feed does: the 13
+items on 2026-09-20 were microcaps under T12 suspensions going back to 2019.
+"""
+
+# Nasdaq's own reason codes, read from nasdaqtrader.com/Trader.aspx?id=
+# TradeHaltCodes on 2026-09-20 rather than recalled. Only the codes that can
+# apply to an ordinary listed equity are here; an unmapped code renders as its
+# bare value rather than as a guess.
+_HALT_REASONS: dict[str, str] = {
+    "T1": "news pending",
+    "T2": "news released",
+    "T5": "single stock trading pause, 10% move in five minutes",
+    "T6": "extraordinary market activity",
+    "T8": "ETF halt",
+    "T12": "additional information requested by Nasdaq",
+    "H4": "non-compliance with listing requirements",
+    "H9": "not current in required filings",
+    "H10": "SEC trading suspension",
+    "H11": "regulatory concern",
+    "O1": "operations halt",
+    "M1": "corporate action",
+    "M2": "quotation not available",
+    "LUDP": "volatility trading pause",
+    "LUDS": "volatility trading pause, straddle condition",
+    "MWC1": "market-wide circuit breaker, level 1",
+    "MWC2": "market-wide circuit breaker, level 2",
+    "MWC3": "market-wide circuit breaker, level 3",
+    "MWC0": "market-wide circuit breaker carried over from the previous day",
+}
+
+_NDAQ = "{http://www.nasdaqtrader.com/}"
+
+# How far a halt instant may sit in the future before it is refused. A halt
+# cannot be published before it happens, so the only thing above zero this
+# buys is clock skew between this machine and Nasdaq's.
+_HALT_FUTURE_GRACE_S = 120.0
+
+
+def _halt_instant(halt_date: str, halt_time: str) -> dt.datetime | None:
+    """``MM/DD/YYYY`` plus ``HH:MM:SS[.mmm]``, read as Eastern.
+
+    **The timezone is an assumption, and it is stated rather than hidden.**
+    Nasdaq documents the two fields as "Date of initial halt being
+    implemented" and "Time of initial halt being implemented including
+    milliseconds if applicable", and names no zone for either, on the feed page
+    or on the reason-code page (both read 2026-09-20).
+
+    What *is* proved is the date: every item's RSS ``pubDate`` is exactly
+    midnight Eastern on its ``HaltDate``, and it tracks daylight saving in both
+    directions -- ``04:00:00 GMT`` for a September halt, ``05:00:00 GMT`` for a
+    December one. A feed that renders its date in Eastern is not rendering its
+    time in UTC, and the times cluster where Eastern sessions end: nine of the
+    thirteen items on 2026-09-20 sit at 19:50:00, ten minutes before the
+    post-market close, and one at 16:02:01, two minutes after the regular one.
+
+    The reading is checked rather than trusted. If Eastern is wrong and the
+    field is really UTC, a fresh halt read as Eastern lands up to five hours in
+    the **future**, which is impossible -- so `parse_nasdaq_halts` refuses a
+    future-dated halt and says so in the log. That refusal is the experiment:
+    it costs one skipped item and it proves the assumption on the first live
+    TSLA halt instead of on a trade.
+    """
+    try:
+        month, day, year = (int(p) for p in halt_date.split("/"))
+    except (ValueError, AttributeError):
+        return None
+    clock = (halt_time or "").strip().split(".")[0]
+    try:
+        hour, minute, second = (int(p) for p in clock.split(":"))
+        return dt.datetime(year, month, day, hour, minute, second,
+                           tzinfo=EASTERN).astimezone(dt.UTC)
+    except (ValueError, TypeError):
+        return None
+
+
+def parse_nasdaq_halts(body: bytes, source: str = "nasdaq_halts", *,
+                       now: dt.datetime | None = None) -> list[NewsItem]:
+    """TSLA halts out of Nasdaq's market-wide trade-halt feed.
+
+    Three traps, and `parse_rss` walks into all three.
+
+    **The title is a bare ticker.** Every ``<title>`` in this feed is the
+    halted symbol and nothing else -- "UZX", "HCHL". Parsed generically, a
+    Tesla halt would arrive as a news item titled "TSLA", which the relevance
+    filter drops, and the fix somebody would reach for -- adding the feed to
+    `SYMBOL_SPECIFIC_SOURCES` -- turns every microcap pause in the file into a
+    tier-one Tesla signal at reliability 1.00 and corroboration 1.00. So the
+    symbol filter is here, and the titles written below name TSLA themselves.
+
+    **The RSS timestamp is midnight, not the halt.** ``pubDate`` is the halt
+    *date* at 00:00 Eastern; the instant lives in ``ndaq:HaltDate`` and
+    ``ndaq:HaltTime``. A 10:15 halt read from ``pubDate`` is 10 hours old the
+    moment it arrives, and against `HALF_LIFE_S[HALT]` of 90 minutes that is
+    ``D = 0.009``. The tier-one route with the best claim to firing inside a
+    session would have scored 0.9% and never traded.
+
+    **A 200 is not a feed.** One request in 35 on 2026-09-20 answered 200 with
+    a 212-byte body that could not be reproduced. `records_in_feed` is what
+    catches that, because this parser legitimately returns nothing on almost
+    every call and cannot be used as the health signal itself.
+
+    ``now`` exists so the future-dated guard is testable rather than dependent
+    on the wall clock.
+    """
+    try:
+        root = ET.fromstring(body)
+    except ET.ParseError:
+        return []
+    now = now or dt.datetime.now(dt.UTC)
+    horizon = now + dt.timedelta(seconds=_HALT_FUTURE_GRACE_S)
+
+    items: list[NewsItem] = []
+    for node in root.findall(".//item"):
+        symbol = (node.findtext(f"{_NDAQ}IssueSymbol")
+                  or node.findtext("title") or "").strip().upper()
+        name = (node.findtext(f"{_NDAQ}IssueName") or "").strip()
+        if symbol not in HALT_SYMBOLS and "tesla" not in name.lower():
+            continue
+
+        halted_at = _halt_instant(node.findtext(f"{_NDAQ}HaltDate") or "",
+                                  node.findtext(f"{_NDAQ}HaltTime") or "")
+        if halted_at is None:
+            log.warning("halts: %s has no readable halt instant; skipped", symbol)
+            continue
+        if halted_at > horizon:
+            # See `_halt_instant`: Eastern is an assumption and this is the
+            # experiment that tests it. Refusing is the conservative answer --
+            # a halt that cannot be placed in time cannot be scored, and
+            # scoring it anyway would read a stale halt as a fresh one.
+            log.error(
+                "halts: %s reads %s, which is in the future -- the Eastern "
+                "assumption in _halt_instant is wrong for this feed and the "
+                "item is refused rather than scored", symbol,
+                halted_at.isoformat())
+            continue
+
+        reason_code = (node.findtext(f"{_NDAQ}ReasonCode") or "").strip()
+        reason = _HALT_REASONS.get(reason_code, reason_code or "reason not given")
+        market = (node.findtext(f"{_NDAQ}Market") or "").strip()
+        resumed = (node.findtext(f"{_NDAQ}ResumptionTradeTime") or "").strip()
+
+        title = f"Trading halt: {symbol}"
+        if name:
+            title = f"{title} ({name})"
+        if market:
+            title = f"{title} halted on {market}"
+        title = f"{title} - {reason}"
+        if reason_code and reason_code != reason:
+            title = f"{title} [{reason_code}]"
+        if resumed:
+            title = f"{title}; trading resumes {resumed}"
+
+        items.append(
+            NewsItem(
+                # Symbol plus halt instant: the same halt re-read on the next
+                # cycle writes the same row.
+                news_id=f"{source}:{symbol}:{halted_at:%Y%m%dT%H%M%S}",
+                source=source,
+                title=title,
+                published_ts=halted_at,
+                ts_kind=TimestampKind.PUBLISHED,
+                ts_precision=TimestampPrecision.SECOND,
+                origin_domain="nasdaqtrader.com",
+                url="https://www.nasdaqtrader.com/trader.aspx?id=tradehalts",
+            )
+        )
+    return items
+
+
+# ------------------------------------------------------------------ recalls
+NHTSA_VEHICLES: dict[str, tuple[str, int]] = {
+    "nhtsa_model_y": ("model y", 2026),
+    "nhtsa_cybertruck": ("cybertruck", 2024),
+    "nhtsa_model_3": ("model 3", 2023),
+}
+"""Which vehicle queries stand in for "Tesla recalls", and why these three.
+
+``recallsByVehicle`` answers only to make **and** model **and** modelYear
+together, so there is no single Tesla URL -- ``?make=tesla`` alone, and
+``?make=tesla&modelYear=2026``, both answer HTTP 400 with a body reading
+``{"Count":0,...,"Message":"Results returned successfully","results":[]}``.
+A silent empty is worse than an error, and this one carries a success message
+inside a failure status.
+
+Recall campaigns name several models, so the queries overlap, and the question
+is how few cover the campaigns that actually arrive. Measured 2026-09-20 over
+all seven Tesla models across model years 2023-2027 -- 46 distinct campaigns,
+28 of them still listed for a current vehicle:
+
+    model y / 2026       5 of the 10 campaigns received in the last 365 days
+    + cybertruck / 2024  8 of 10
+    + model 3 / 2023    10 of 10
+
+Three requests, complete coverage of the last year, and a fourth adds nothing.
+The set is measured rather than reasoned and it will drift: a combination that
+has never had a recall answers 400, and 15 of the 28 combinations probed did.
+Combinations that *have* one only gain more -- a campaign is never withdrawn --
+so these three cannot stop answering, but a 2028 vehicle will need adding.
+"""
+
+
+def _nhtsa_day(value: str) -> dt.datetime | None:
+    """``ReportReceivedDate`` -- ``DD/MM/YYYY``, day-first, no time at all.
+
+    Day-first is measured, not assumed: of the 28 campaign dates read on
+    2026-09-20, 20 have a first field above 12 and **none** has a second field
+    above 12, which only one reading survives.
+
+    There is no time in the field, so the instant is the **earliest** the date
+    can mean -- midnight Eastern -- and that choice is the conservative one on
+    purpose. Confidence falls with age, so placing a day-precision event at the
+    start of its day makes it score lower than placing it at the end would.
+    The optimistic reading is the one that would put a recall received
+    yesterday at yesterday evening and let it trade this morning.
+
+    The honest consequence, stated here because it decides what this source is
+    for: against `HALF_LIFE_S[RECALL]` of six hours, a recall received today is
+    9.5 hours old at 09:30 Eastern, so ``D = 0.33`` and ``R x C x D = 0.32``
+    against a 0.40 bar. **NHTSA cannot clear the acting bar during a session**
+    -- not because the bot is cautious but because the API publishes days and
+    the scorer measures hours. It is corroboration and a record, not a trigger,
+    and no amount of wiring changes that without a source that publishes a
+    time.
+    """
+    parts = (value or "").strip().split("/")
+    if len(parts) != 3:
+        return None
+    try:
+        day, month, year = (int(p) for p in parts)
+        return dt.datetime(year, month, day, tzinfo=EASTERN).astimezone(dt.UTC)
+    except (ValueError, TypeError):
+        return None
+
+
+def _claims_success(payload: dict) -> bool:
+    """Does this envelope say the request worked?
+
+    `Message` is NHTSA's own wording and it is identical on the 200s and on the
+    400s, which is the whole difficulty: ``"Results returned successfully"``.
+    Matched loosely on purpose -- the claim is what matters, not the
+    punctuation -- and only ever used to REFUSE a body, never to accept one.
+    """
+    message = str(payload.get("Message") or "").strip().lower()
+    return "successfully" in message
+
+
+def parse_nhtsa_recalls(body: bytes, source: str = "nhtsa") -> list[NewsItem]:
+    """Tesla recall campaigns from api.nhtsa.gov.
+
+    **The envelope is checked before the results are read, and the check has
+    to be the success claim rather than the presence of a key.** This API
+    answers a rejected request with HTTP 400 and the body
+
+        {"Count":0,"Message":"Results returned successfully","results":[]}
+
+    which *has* a ``results`` key. An envelope guard written as
+    ``"results" not in payload`` therefore passed it straight through and
+    returned ``[]`` -- "no recalls" -- which is exactly the reading it was
+    written to prevent, and removing that clause left the whole suite green.
+
+    Measured live 2026-09-20, six probes:
+
+        make=tesla model=model y  modelYear=2026   200   Count 8
+        make=tesla model=model s  modelYear=2027   400   Count 0, results []
+        make=tesla model=roadster modelYear=2011   400   Count 0, results []
+        make=tesla model=semi     modelYear=2023   400   Count 0, results []
+        make=tesla model=model x  modelYear=2030   400   Count 0, results []
+        make=nosuch model=nosuch  modelYear=2024   400   Count 0, results []
+
+    Every zero-result answer was a 400 and every 200 carried ``Count`` above
+    zero; a 200 with an empty result set was not observed, here or across the
+    28 make/model/year combinations probed the same day. So a success envelope
+    with no results in it is an error page, and this refuses it with
+    ``UnreadableBody`` rather than reporting no recalls.
+
+    **What the check cannot do, stated rather than implied.** The body of a
+    rejected request is byte-identical to what a legitimately empty answer
+    would look like, so nothing here can tell them apart -- only the status
+    line can, and that is read in ``Fetcher.get``, which collapses any
+    non-200/304 to a failure before this function is reached. This guard is
+    therefore the *second* line, for callers that are not the poller. Its
+    conservative direction is deliberate: if NHTSA ever begins answering 200
+    with an empty result set, this refuses a legitimate answer and the feed
+    reads as unusable, which is visible, rather than inventing a zero, which
+    is not.
+
+    Titles are synthesised from the campaign: the payload has no headline, and
+    ``Summary`` is a paragraph. Every title names Tesla and the component, so
+    it clusters with the press coverage of the same recall and the relevance
+    filter passes it on its own content.
+
+    **This is unbounded where ``parse_sec_submissions`` caps at 40, and that is
+    a choice with a measured cost.** The API returns a vehicle's whole recall
+    history, not a recent window. Measured live 2026-09-21:
+
+        nhtsa_model_y      8 campaigns
+        nhtsa_cybertruck  11
+        nhtsa_model_3     12   (back to 2021)
+        ----------------------------------------
+        31 items a cycle, 29 distinct campaigns
+
+    against the 10 campaigns Tesla received in the 365 days to 2026-09-20. So
+    roughly twenty near-zero-recency archive items enter the corpus every
+    cycle. They are **not** capped, deliberately: a cap would have to sort by
+    recency and drop the oldest, and a recall from 2021 that is still open is
+    still a fact about the vehicle. They cost nothing they should not --
+    ``D`` decays them to nothing long before the 0.40 bar, as
+    ``_nhtsa_day`` explains -- and 31 items against a corpus of ~486 a cycle
+    is not a volume problem. Recorded so the next reader knows it is a decision
+    rather than an oversight.
+    """
+    try:
+        payload = json.loads(body)
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(payload, dict):
+        return []
+    results = payload.get("results")
+    if not isinstance(results, list):
+        # Not this API's shape at all. Read as "no readable records" by the
+        # stage, which is the same verdict the refusal below produces; it is
+        # not raised because nothing about it claims to have succeeded.
+        return []
+    if not results and _claims_success(payload):
+        raise UnreadableBody(
+            f"api.nhtsa.gov answered {str(payload.get('Message') or '').strip()!r} "
+            f"with Count={payload.get('Count')!r} and no results; measured "
+            f"2026-09-20, that envelope is what a REJECTED request carries "
+            f"(HTTP 400) and no 200 has ever carried it")
+
+    items: list[NewsItem] = []
+    for record in results:
+        if not isinstance(record, dict):
+            continue
+        campaign = str(record.get("NHTSACampaignNumber") or "").strip()
+        received = _nhtsa_day(str(record.get("ReportReceivedDate") or ""))
+        if not campaign or received is None:
+            continue
+        make = str(record.get("Make") or "").strip().title() or "Tesla"
+        model = str(record.get("Model") or "").strip().title()
+        year = str(record.get("ModelYear") or "").strip()
+        component = str(record.get("Component") or "").strip()
+        vehicle = " ".join(p for p in (year, model) if p)
+
+        title = f"Recall {campaign}: {make} recalls {vehicle}".strip()
+        if component:
+            title = f"{title} - {component}"
+        if record.get("parkIt"):
+            title = f"{title} [do not drive]"
+        elif record.get("parkOutSide"):
+            title = f"{title} [park outside]"
+        if record.get("overTheAirUpdate"):
+            title = f"{title} [remedied over the air]"
+
+        items.append(
+            NewsItem(
+                # The campaign number is NHTSA's own key, and the same campaign
+                # appears under several vehicle queries -- one row, not three.
+                #
+                # **The prefix is the publisher, not the feed, and that is a
+                # deliberate departure from the `source:native_id` shape the
+                # schema otherwise describes.** `schema.sql` now says so at the
+                # column. One recall is one event; `nhtsa_model_y`,
+                # `nhtsa_cybertruck` and `nhtsa_model_3` are three QUERIES
+                # against one API, forced apart only because it answers to
+                # make + model + modelYear together. Keying by spec name would
+                # write campaign 26V-123 three times and tell the dashboard
+                # three recalls had been announced.
+                #
+                # `NewsItem.source` still carries the spec that fetched it,
+                # because `data.news.TIER1` and `RELIABILITY` are keyed on the
+                # three spec names -- a single `nhtsa` name is exactly what
+                # that module removed for having no fetcher. Which of the three
+                # is credited with a campaign that several of them return is
+                # settled by `_one_row_per_story`: first in `enabled` order,
+                # the same answer every cycle and after a restart.
+                news_id=f"nhtsa:{campaign}",
+                source=source,
+                title=title,
+                published_ts=received,
+                ts_kind=TimestampKind.PUBLISHED,
+                # The API publishes a date and no time. Saying so is the
+                # difference between a day-old recall and one that looks like
+                # it arrived at midnight.
+                ts_precision=TimestampPrecision.DAY,
+                origin_domain="nhtsa.gov",
+                url=("https://www.nhtsa.gov/recalls?nhtsaId=" + campaign),
+            )
+        )
+    return items
+
+
 @dataclass(frozen=True, slots=True)
 class SourceSpec:
     """One feed: where it is, how often, how reliable, and how to read it."""
@@ -195,6 +914,30 @@ class SourceSpec:
     min_interval_s: float = 30.0
     headers: dict[str, str] = field(default_factory=dict)
     note: str = ""
+    records_in: Callable[[bytes], int] | None = None
+    """How many records the body carried, for feeds whose filter may empty it.
+
+    Zero items out of a 200 is a failure for almost every feed here, and
+    `_poll_one` records it as one. The exception is a feed this bot filters
+    hard: `nasdaq_halts` is market-wide and only TSLA survives, so it yields
+    nothing on nearly every poll while working perfectly.
+
+    Where this is set, health is judged on what the body *contained* rather
+    than on what came out of the filter. Where it is ``None`` the two are the
+    same thing and the parser's own output is the signal.
+
+    It is not an exemption. A `nasdaq_halts` body that will not parse, or that
+    carries no items at all, still counts as a failure.
+
+    **The measurement that motivated it has NOT been reproduced, and saying so
+    is part of it.** "One request in 35 on 2026-09-20 answered HTTP 200 with
+    212 bytes" is a single author's count. Two independent attempts have failed
+    to see it since: one request on 2026-09-20 returned 200 with 17,475 bytes
+    and 13 items, and 8 of 8 polls on 2026-09-21 carried items. Neither
+    repeated the run 35 times, so the figure is neither confirmed nor refuted.
+    The exemption is still right on its own reasoning -- a body that will not
+    parse is not a filter result -- and it no longer rests on that number.
+    """
 
 
 # Cadences are the measured **90th-percentile** inter-item gap, not the median.
@@ -203,12 +946,28 @@ class SourceSpec:
 # times this value, so it fires on genuine breakage rather than on a slow news day.
 NEWS_SOURCES: list[SourceSpec] = [
     SourceSpec("sec_edgar",
-               "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=0001318605"
-               "&type=8-K&dateb=&owner=include&count=40&output=atom",
-               parse_rss, expected_gap_s=1_840_000, min_interval_s=1.0, sparse=True,
+               "https://data.sec.gov/submissions/CIK0001318605.json",
+               parse_sec_submissions, expected_gap_s=5_487_130,
+               min_interval_s=120.0, sparse=True,
                headers={"User-Agent": SEC_USER_AGENT},
-               note="tier 1; sparse by nature (median 21 days between 8-Ks), so "
-                    "health is request success, not content age"),
+               note=("tier 1. Ported off sec.gov/cgi-bin on 2026-09-20: "
+                     "sec.gov/robots.txt line 85 is 'Disallow: /cgi-bin', so "
+                     "the one source carrying tier-one status was a standing "
+                     "terms-of-service violation. data.sec.gov serves no "
+                     "robots.txt (404, verified) and SEC asks for a declared "
+                     "user agent and at most 10 requests a second: the header "
+                     "below is the first and the 120s floor is far inside the "
+                     "second -- politer than the 1.0s the cgi-bin feed ran at, "
+                     "and 120s of detection lag costs a fresh filing 1.5% of "
+                     "its recency term against a 90-minute half-life. Sparse "
+                     "by nature, so health is request success, not content "
+                     "age; expected_gap_s is the measured p90 inter-filing gap "
+                     "over the last three years (63.5 days) and replaces the "
+                     "21-day figure, which was the MEDIAN -- the exact "
+                     "substitution this repo's cadence rule exists to stop. "
+                     "Measured live: 200, 162,409 bytes, 0.21-0.34s over ten "
+                     "consecutive requests."),
+               ),
     SourceSpec("yahoo_finance",
                "https://feeds.finance.yahoo.com/rss/2.0/headline?s=TSLA&region=US&lang=en-US",
                parse_rss,
@@ -328,6 +1087,59 @@ NEWS_SOURCES: list[SourceSpec] = [
                "https://news.google.com/rss/search?q=Tesla+OR+TSLA&hl=en-US&gl=US&ceid=US:en",
                parse_rss, expected_gap_s=13200, enabled=False, min_interval_s=300.0,
                note="DISABLED: robots.txt disallows crawling; opt-in only"),
+    # --- the two tier-one sources that were declared and never fetched -------
+    # `data.news.TIER1` has advertised `nasdaq_halts` and `nhtsa` to the
+    # operator through /api/blockers since the module was written, and neither
+    # had a spec, a poller or a single row in the store. Appended rather than
+    # inserted: `tests/test_fetch.py` addresses `NEWS_SOURCES[1]` by index.
+    SourceSpec("nasdaq_halts",
+               "https://www.nasdaqtrader.com/rss.aspx?feed=tradehalts",
+               parse_nasdaq_halts, expected_gap_s=86_400, sparse=True,
+               min_interval_s=60.0, records_in=records_in_feed,
+               note=("tier 1, and the only tier-one route that fires INSIDE a "
+                     "session by construction -- a halt happens while the "
+                     "market is open. Market-wide: 13 items on 2026-09-20, "
+                     "none of them Tesla, and `parse_nasdaq_halts` keeps only "
+                     "TSLA. `records_in` is therefore set, so health reads the "
+                     "body rather than the filter. TERMS UNVERIFIED: no "
+                     "robots.txt is served (a request for it 302s to a 'Page "
+                     "Not Available' page), and the site's terms are a PDF "
+                     "this repo could not extract text from, so nothing has "
+                     "been read that either permits or forbids this. Recorded "
+                     "rather than assumed, and polled once a minute at most. "
+                     "Measured live 2026-09-20: 35 requests, 34 of them 200 "
+                     "with 17,475 bytes and 13 items, 0.10-0.95s. The 35th, a "
+                     "200 carrying 212 bytes, is ONE AUTHOR'S COUNT AND HAS "
+                     "NOT BEEN REPRODUCED -- two later attempts saw items on "
+                     "every poll (1 of 1 on 2026-09-20, 8 of 8 on 2026-09-21) "
+                     "and neither repeated the run 35 times, so it is neither "
+                     "confirmed nor refuted. expected_gap_s is a "
+                     "placeholder -- sparse=True means content age is not read "
+                     "-- because a TSLA halt is rare enough that no p90 of "
+                     "them exists to measure."),
+               ),
+    *(SourceSpec(name,
+                 "https://api.nhtsa.gov/recalls/recallsByVehicle?make=tesla"
+                 f"&model={model.replace(' ', '%20')}&modelYear={year}",
+                 parse_nhtsa_recalls, expected_gap_s=19_094_400, sparse=True,
+                 min_interval_s=900.0,
+                 note=(f"tier 1. One of three vehicle queries that together "
+                       f"cover all 10 recall campaigns Tesla received in the "
+                       f"365 days to 2026-09-20 -- see NHTSA_VEHICLES for the "
+                       f"measurement and for why one URL cannot do it. "
+                       f"api.nhtsa.gov serves no robots.txt (403 'Missing "
+                       f"Authentication Token'); it is a public US government "
+                       f"API with no key and no published rate limit. Three "
+                       f"specs share one host, so the fetcher's own per-host "
+                       f"floor lets one through per {900.0:.0f}s and the other "
+                       f"two replay -- about 96 requests a day for a source "
+                       f"that publishes eight campaigns a year. Sparse: a "
+                       f"recall is a day-precision event, so content age says "
+                       f"nothing about whether the API works. "
+                       f"{model.title()} {year}, measured live: 200, "
+                       f"0.12-0.26s over ten consecutive requests."),
+                 )
+      for name, (model, year) in NHTSA_VEHICLES.items()),
 ]
 
 CHAIN_SOURCES: list[SourceSpec] = [
@@ -381,6 +1193,78 @@ CHAIN_SOURCES: list[SourceSpec] = [
 # than a cache expiry having to guess when they stop mattering.
 _LAST_ITEMS: dict[str, tuple] = {}
 
+EMPTY_BODY_TOLERANCE = 3
+"""How many consecutive empty bodies from one feed count as an outage.
+
+**A 200 with nothing readable in it is not health -- but one of them is not an
+outage either, and calling it one moves money.** `record_unusable` calls
+`record_failure`, which sets `consecutive_failures = 1`, which
+`SourceHealth.status` reports as DEGRADED, which `CapabilityLadder._target`
+folds into `impaired`, and any impaired source returns L3_REDUCED.
+
+MEASURED with the real ladder, 20 healthy feeds and one transient empty body
+from one ordinary feed:
+
+    20 feeds, all answering    L4  size x1.0  ceiling 1.0
+    one empty body             L3  size x0.5  ceiling 0.75   <- two cycles
+    (upgrades need 2 confirmations, so it stays there for the cycle after too)
+
+That is **position size halved system-wide, and the confidence ceiling cut from
+1.00 to 0.75, by one empty response from any one of twenty feeds** -- including
+`bing_news`, which supplies 91.6% of this bot's corpus (17,407 of 18,993 rows,
+counted in the live store) and which has been observed answering 200 with 662
+bytes and no items. Before the "a 200 is not health" fix an empty parse was
+recorded as a SUCCESS and cost nothing at all; that was wrong, and so is making
+it cost half the book's size on the first occurrence.
+
+So an empty body is recorded as a failure on the THIRD consecutive one, which
+at the 60-second cycle is three minutes of a feed saying nothing. Below the
+threshold nothing at all is written against health -- not a success, which is
+the bug being fixed, and not a failure, which is the overreaction. The feed
+keeps the state it had, exactly as a not-due skip leaves it.
+
+**How often does an enabled feed actually answer 200 with nothing in it?**
+Measured live 2026-09-21, all 20 enabled feeds, real `Fetcher`, conditional
+requests, per-host floors honoured, 8 rounds 70 seconds apart:
+
+    fresh 200 bodies    76   (18 of the 20 feeds answered at least once)
+    empty bodies         0
+    bing_news          8 of 8 carried items
+    nasdaq_halts       8 of 8 carried items
+
+**That is a bound, not a rate, and it is a wide one.** 0 of 76 gives a 95%
+Wilson upper bound of **4.81%** per fresh body. At 20 feeds over a 6.5-hour
+session that upper bound is ~374 single-empty events a session, and even a rate
+of 0.1% is ~8 -- each of which, before this threshold, halved position size and
+cut the confidence ceiling to 0.75 for two cycles. The sample does not
+establish that empty bodies are rare; it establishes that they were not seen in
+nine minutes. It is the measurement this change is entitled to claim and no
+more, and the threshold is justified by the *cost* of a false positive rather
+than by a rate this sample cannot supply.
+
+The 1-in-35 212-byte body previously reported for `nasdaq_halts` was not
+reproduced here either (8 of 8 carried items), which is now two independent
+non-reproductions of that figure.
+
+**Nothing is lost by waiting, for a feed whose age is read.** `status` already
+marks a non-sparse feed DEGRADED at twice its `expected_gap_s` without content
+and DEAD at five times, and an empty body advances no content timestamp -- so a
+feed that is genuinely dead is caught by its own measured cadence whether or not
+this counter ever fires. The counter exists for the `sparse=True` feeds, whose
+content age is deliberately not read at all, and to catch the rest sooner than
+their cadence would.
+
+The streak does not survive a restart, and that is deliberate: two empty bodies
+before a restart are not evidence about the feed after it.
+"""
+
+_EMPTY_STREAK: dict[str, int] = {}
+"""Consecutive empty bodies per feed, reset by the first readable one.
+
+Mutated from news worker threads without a lock, which is safe for exactly one
+reason: `_PENDING` allows one in-flight poll per source name, so each key has a
+single writer. Nothing reads another feed's entry."""
+
 # ---------------------------------------------------------------- the news stage
 #
 # Sixteen feeds used to be polled one after another inside a 15-second ingest
@@ -412,10 +1296,16 @@ DEFAULT_NEWS_MAX_CONCURRENCY = 8
 
 Sockets and threads, not politeness: the per-host floor is enforced by the
 fetcher whatever this says, and two feeds that share a host serialise each other
-through its claim rather than through this number. Sixteen feeds are enabled and
-today each is on a distinct host (verified 2026-09-16; the only shared pairs in
-the table, the two Yahoo feeds and the two Dow Jones feeds, each have a member
-disabled).
+through its claim rather than through this number.
+
+Twenty feeds are enabled as of 2026-09-20, and they are **no longer one per
+host**: the three `nhtsa_*` specs all live on api.nhtsa.gov, which is the whole
+mechanism by which they take turns. One claims the host's slot and fetches, the
+other two read "not due", return instantly and replay what they last parsed, so
+the family costs one request per 900 seconds rather than three per cycle. That
+is the right cadence for a source that publishes eight campaigns a year, and it
+is bought with the machinery `_claim_slot` already had rather than with new
+scheduling here.
 
 Eight makes the common case two short waves -- the median individual poll is
 well under a second -- while a stalled feed holds one slot of eight rather than
@@ -470,6 +1360,109 @@ fires, so it costs the cycle the cap and nothing more.
 # stall are cycles the bot spent inside the opening drive. The stage returned
 # 485-487 items on every one of those ten cycles, capped or not.
 _PENDING: dict[str, cf.Future] = {}
+
+# How many slots each shared host has actually granted, by netloc.
+# `_turn_holder` turns that count into whose turn it is.
+#
+# **Two of three feeds never fetched once.** `_claim_slot` gives the host's next
+# request to whoever asks first, and whoever asks first is whoever the pool
+# started first, which is submission order. Measured on the three `nhtsa_*`
+# specs over 60 stages with a floor above the fetcher's blocking threshold:
+# `nhtsa_model_y` won all 15 available slots and the other two won none -- so
+# two thirds of the recall coverage was a component built, tested and never
+# called, and the health panel would have shown both as UNKNOWN for ever while
+# nothing looked wrong.
+#
+# **The first attempt at this rotated submission order once per stage, and at
+# the shipped cadence it moved which feed starved without stopping the
+# starvation.** A stage runs every `cycle_seconds` -- 60 by default -- while
+# api.nhtsa.gov opens its slot once every `min_interval_s` = 900s, so a slot
+# exists on one stage in fifteen. Rotating per stage means the offset at every
+# slot opportunity is `15k mod 3`, which is 0 for every k: the same member took
+# every slot for ever. Measured with the real `fetch_news` and a real `Fetcher`
+# over 90 stages at 60s against a 900s floor: 6 slots, all six to one feed, the
+# other two left at UNKNOWN -- identical to the defect it was meant to remove.
+# The test could not see it because it called `fetcher._last_call.clear()`
+# before every stage, manufacturing one slot per stage, a regime production
+# never runs in.
+#
+# So the turn moves **once per slot actually consumed**, not once per stage.
+# Nothing else divides evenly into anything: at 60s or 70s, at a 900s floor or
+# a 30s one, each member takes one slot and hands the turn on.
+#
+# Two consequences, both deliberate:
+#
+# * A member that is not the turn holder does not ask at all. It used to ask
+#   and be refused by the fetcher, which is the same request count and the same
+#   items -- the refusal replays what that feed last returned either way -- but
+#   it made the winner depend on which worker thread reached the fetcher's lock
+#   first. Deciding it here makes it deterministic.
+# * A stage where the host is not due consumes no slot, so the turn does not
+#   move. The holder keeps asking until it gets through; otherwise a group
+#   would rotate freely between openings and land on an arbitrary member.
+_SLOTS_TAKEN: dict[str, int] = {}
+
+
+def _contended_hosts(enabled: list[SourceSpec]) -> dict[str, list[SourceSpec]]:
+    """Shared-host groups whose floor is too long for one stage to share.
+
+    Sharing a host is not by itself contention. A group whose per-host floor is
+    at or below the fetcher's `_MAX_BLOCKING_WAIT_S` is staggered *inside* one
+    stage -- the second member waits its second and fetches -- so every member
+    gets through every stage and nothing needs a turn. Only a floor above that
+    threshold turns the host into a single slot that one feed takes and the
+    others are skipped on, and only those groups are rotated.
+
+    The floor is read as the longest any member declares, which is the
+    conservative reading: `app.build` calls `set_rate_limit` once per spec, so
+    the host ends up with whichever member is last in the list, and treating a
+    group as contended when it is not costs one member one stage of latency,
+    while the opposite mistake is the starvation above.
+    """
+    groups: dict[str, list[SourceSpec]] = {}
+    for spec in enabled:
+        groups.setdefault(urlsplit(spec.url).netloc, []).append(spec)
+    return {host: members for host, members in groups.items()
+            if len(members) > 1
+            and max(m.min_interval_s for m in members) > _MAX_BLOCKING_WAIT_S}
+
+
+def _turn_holder(host: str, members: list[SourceSpec]) -> SourceSpec:
+    """The one member of ``members`` allowed to ask ``host`` this stage."""
+    return members[_SLOTS_TAKEN.get(host, 0) % len(members)]
+
+
+def _turn_moves_on(host: str) -> None:
+    """Hand the host's turn to the next member. Called once per slot consumed.
+
+    Counted rather than wrapped, and the modulo is taken in `_turn_holder`
+    instead. A wrapped counter cannot be told apart from a stage counter at the
+    shipped cadence -- 90 stages and 6 slots are both 0 mod 3 -- so the wrapped
+    form let a test assert the fix while the defect was reinstated. What this
+    number means is "slots this host has actually granted", which is a fact
+    about the host and is worth being able to read.
+    """
+    _SLOTS_TAKEN[host] = _SLOTS_TAKEN.get(host, 0) + 1
+
+
+def _deferred(spec: SourceSpec, host: str, holder: str) -> cf.Future:
+    """A finished future meaning "not this feed's turn on ``host``".
+
+    Shaped exactly like a not-due skip from the fetcher, because it is one: the
+    host's crawl delay has not produced enough slots for every feed on it, and
+    the caller's answer to both is to replay what this feed last returned.
+    Nothing is written against health -- the feed was not asked, so it has
+    neither answered nor failed, and `Status.UNKNOWN` until its first turn is
+    the honest reading rather than an optimistic one.
+    """
+    future: cf.Future = cf.Future()
+    future.set_result((
+        FetchResult(spec.url, _NOT_DUE, None,
+                    error=f"{host} has one slot per {spec.min_interval_s:.0f}s "
+                          f"and it is {holder}'s turn"),
+        None))
+    return future
+
 
 _POOL: cf.ThreadPoolExecutor | None = None
 _POOL_WORKERS = 0
@@ -526,7 +1519,46 @@ def _poll_one(fetcher: Fetcher, spec: SourceSpec,
     result = fetcher.get(spec.url, source=spec.name, headers=spec.headers, now=now)
     if result.not_due or result.unchanged or not result.ok:
         return result, None
-    parsed = spec.parser(result.body, spec.name)
+
+    refused = ""
+    try:
+        parsed = spec.parser(result.body, spec.name)
+    except UnreadableBody as exc:
+        # A parser that REFUSES is not a parser that crashed, and it must not
+        # go to `fetch_news`'s catch-all -- that branch writes nothing against
+        # health, so an error page in a success envelope would have cost the
+        # source nothing at all. It is read here as what it is: a body that
+        # carried no readable records.
+        parsed, refused = [], str(exc)
+        carried = 0
+    else:
+        # A 200 is not health. The count that decides is what the BODY carried,
+        # which is the parser's output for every feed but the ones that filter
+        # hard -- those declare `records_in` and are judged on the body
+        # instead. See `SourceSpec.records_in` and `Fetcher.record_unusable`.
+        carried = spec.records_in(result.body) if spec.records_in else len(parsed)
+
+    if carried <= 0:
+        # Counted, not immediately condemned. One empty body from one of twenty
+        # feeds used to halve position size system-wide through the capability
+        # ladder; `EMPTY_BODY_TOLERANCE` says why, and what is measured.
+        streak = _EMPTY_STREAK[spec.name] = _EMPTY_STREAK.get(spec.name, 0) + 1
+        detail = (f"HTTP {result.status} carried no readable records "
+                  f"({len(result.body)} bytes), {streak} in a row")
+        if refused:
+            detail = f"{detail} -- {refused}"
+        if streak >= EMPTY_BODY_TOLERANCE:
+            fetcher.record_unusable(spec.name, now, detail)
+        else:
+            # Nothing written against health: not a success, which is the bug
+            # this branch exists to fix, and not a failure, which is the
+            # overreaction. An empty body advances no content timestamp either
+            # way, so a feed whose age is read is still walked towards DEGRADED
+            # by its own measured cadence while this counter waits.
+            log.warning("news: %s -- %s", spec.name, detail)
+        return result, ()
+
+    _EMPTY_STREAK.pop(spec.name, None)
     newest = max((i.published_ts for i in parsed if i.published_ts), default=None)
     fetcher.record_content(spec.name, now, newest)
     return result, tuple(parsed)
@@ -558,11 +1590,28 @@ def fetch_news(
 
     enabled = [spec for spec in specs if spec.enabled]
     futures: dict[str, cf.Future] = {}
+    # A host that can answer one feed per quarter of an hour does not get asked
+    # by three of them. Whose turn it is, is decided here rather than left to
+    # whichever worker thread reaches the fetcher's lock first -- see
+    # `_SLOTS_TAKEN`, and the starvation that cost two of three recall feeds every
+    # slot they were ever entitled to.
+    contended = _contended_hosts(enabled)
+    holders = {host: _turn_holder(host, members).name
+               for host, members in contended.items()}
     for spec in enabled:
         pending = _PENDING.get(spec.name)
-        if pending is None:
-            pending = _pool(workers).submit(_poll_one, fetcher, spec, now)
-            _PENDING[spec.name] = pending
+        if pending is not None:
+            # Still in flight from an earlier stage, turn or no turn: the
+            # request exists, the slot is already spent on it, and dropping the
+            # future would strand the body it is about to bring back.
+            futures[spec.name] = pending
+            continue
+        host = urlsplit(spec.url).netloc
+        if host in contended and holders[host] != spec.name:
+            futures[spec.name] = _deferred(spec, host, holders[host])
+            continue
+        pending = _pool(workers).submit(_poll_one, fetcher, spec, now)
+        _PENDING[spec.name] = pending
         futures[spec.name] = pending
 
     if futures:
@@ -591,6 +1640,8 @@ def fetch_news(
             continue
 
         _PENDING.pop(spec.name, None)
+        host = urlsplit(spec.url).netloc
+        members = contended.get(host)
         try:
             result, parsed = future.result()
         except Exception as exc:
@@ -601,9 +1652,23 @@ def fetch_news(
             results[spec.name] = FetchResult(
                 spec.url, 0, None, error=f"{type(exc).__name__}: {exc}")
             items.extend(_LAST_ITEMS.get(spec.name, ()))
+            # The turn moves on anyway. Whether the request happened before the
+            # raise is not knowable from here, and a feed whose parser always
+            # throws would otherwise hold its host's turn for ever -- which is
+            # the same starvation this rotation exists to remove, reintroduced
+            # through the error path.
+            if members is not None and holders[host] == spec.name:
+                _turn_moves_on(host)
             continue
 
         results[spec.name] = result
+        # A slot the host actually granted is a slot this feed has had. A
+        # not-due skip granted nothing, so the holder keeps its turn and asks
+        # again next stage; anything else -- a 200, a 304, a refusal, a
+        # timeout -- consumed the opening and hands the turn to the next member.
+        if (members is not None and holders[host] == spec.name
+                and not result.not_due):
+            _turn_moves_on(host)
         if parsed is None:
             # Three cases, one answer. A 304 means "unchanged since you last
             # asked"; a not-due result means we deliberately did not ask,
@@ -636,8 +1701,15 @@ def fetch_news(
             # parse is kept and replayed instead. An RSS body carries the
             # source's whole recent window, so a feed that is genuinely quiet
             # republishes the same items and this replays what it would have
-            # returned anyway. Health is still told the request succeeded, with
-            # no content timestamp, which is what an unreadable body is.
+            # returned anyway.
+            #
+            # Health used to be told the request SUCCEEDED here, with no
+            # content timestamp -- and that is the half of this branch that was
+            # wrong. An empty parse left `last_success` fresh, `last_content_ts`
+            # untouched and `consecutive_failures` at zero, which is HEALTHY on
+            # every reading `SourceHealth.status` makes. `_poll_one` now records
+            # it as the failure it is before the items ever get here; this
+            # branch keeps only the replay, which was always right.
             items.extend(_LAST_ITEMS.get(spec.name, ()))
 
     if capped:
@@ -645,7 +1717,38 @@ def fetch_news(
             "news stage cap of %.1fs reached; %d of %d feeds replayed their last "
             "parse instead of answering: %s", cap, len(capped), len(enabled),
             ", ".join(capped))
-    return items, results
+    return _one_row_per_story(items), results
+
+
+def _one_row_per_story(items: list[NewsItem]) -> list[NewsItem]:
+    """Collapse items that are the same story under the same key.
+
+    Ordinarily a no-op: `news_id` is `{feed}:{guid}` for every RSS source, so
+    two feeds cannot collide. It exists for the one family that keys on the
+    publisher rather than on the feed -- the three NHTSA specs, which are three
+    QUERIES against one API and legitimately return the same campaign.
+
+    MEASURED live 2026-09-21, all three recall feeds in one pass:
+
+        nhtsa_model_y  8 + nhtsa_cybertruck 11 + nhtsa_model_3 12  =  31 items
+        distinct campaigns                                            29
+        campaigns returned by more than one feed                       2
+
+    Without this the news list carries 31 items for 29 recalls, and a cluster
+    holding one recall reports ``item_count`` 2 or 3 -- three announcements
+    where NHTSA made one. The scorer is not inflated by it (a tier-one item
+    forces ``C`` to 1.0 from a single origin whether there are one or three of
+    them, which is why this was not urgent), but the count is read by a person
+    and it was wrong.
+
+    First occurrence wins, and the order is `enabled`'s, so which of the three
+    feeds is credited with a shared campaign is deterministic across cycles and
+    across restarts rather than depending on which answered first.
+    """
+    seen: dict[str, NewsItem] = {}
+    for item in items:
+        seen.setdefault(str(item.news_id), item)
+    return list(seen.values())
 
 
 @dataclass
