@@ -28,6 +28,7 @@ Three halves are pinned here, because a guard in one of them is not a guard:
 Plus the drift guard: every `net_source` `calibrate` can emit must be one the
 loader recognises, or a freshly measured row would be withdrawn on restart.
 """
+import ast
 import datetime as dt
 import json
 import re
@@ -39,10 +40,23 @@ from tbot.learning.calibration import (
     MEASURED_NET_SOURCES,
     STALE_PRECORRECTION,
     Calibration,
+    grade_paths,
 )
 from tbot.learning.loop import LearningLoop
+from tbot.learning.reflection import Outcome, Reflection
 
 STATIC = Path(__file__).resolve().parents[1] / "src/tbot/web/static/index.html"
+
+
+def _tiered_lesson(did: str = "entry|2026-09-18|x:buy:1|1|1.96#0") -> Reflection:
+    """One resolved lesson the tier filter admits, so a path row exists."""
+    return Reflection(
+        decision_id=did,
+        resolved_at=dt.datetime(2026, 9, 18, 16, 0, tzinfo=dt.UTC),
+        direction="up", event_class="STRUCTURAL", sources=("chart",),
+        venue="webull", lesson="", carried_by="mean_reversion",
+        outcome=Outcome(realised_pnl=79.0, friction=4.0, fees=0.10,
+                        holding_s=3600.0, benchmark_move=0.01))
 
 # The live row, copied out of ~/.trading-bot/lessons.json read-only 2026-09-19.
 LIVE_ROW = {"n": 4, "wins": 3, "net_after_costs": 710.17, "priced": 4,
@@ -212,39 +226,93 @@ def test_the_discredited_figure_is_never_drawn(tmp_path):
 APP = Path(__file__).resolve().parents[1] / "src/tbot/app.py"
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "NOT WIRED IN PRODUCTION, at BOTH sites. `build()` constructs "
-    "`LearningLoop(path=...)` without `conn=conn`, and `Service._learn` calls "
-    "`loop.recalibrate(...)` without `conn=`, so `round_trip_net` is None and "
-    "every path's net reads `no_ledger` -- conservative and honest, but "
-    "unknown rather than the measured $228.67. src/tbot/app.py is owned by "
-    "another group this round (it carries 132 lines of their in-flight "
-    "changes) and was deliberately not touched. Delete this marker the moment "
-    "the wiring lands."))
+def _learning_loop_calls() -> list[ast.Call]:
+    """Every `LearningLoop(...)` construction in `app.py`, as syntax."""
+    tree = ast.parse(APP.read_text())
+    return [n for n in ast.walk(tree)
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+            and n.func.id == "LearningLoop"]
+
+
+def _recalibrate_calls() -> list[ast.Call]:
+    """Every `<something>.recalibrate(...)` call in `app.py`, as syntax."""
+    tree = ast.parse(APP.read_text())
+    return [n for n in ast.walk(tree)
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+            and n.func.attr == "recalibrate"]
+
+
+def test_a_text_window_cannot_see_a_wiring_a_comment_pushed_out_of_it():
+    """The guard that was supposed to fail the build was blind, and green.
+
+    Both wiring checks here used to read a 200-character TEXT WINDOW from the
+    `LearningLoop(` call site. The wiring landed with a nine-line explanatory
+    comment above it, which pushed `conn=conn` to offset 822 -- so
+    `"conn=conn" in body[start:start + 200]` measured **False** while the app
+    was wired, the strict xfail went on "failing" for a reason that had
+    nothing to do with the code, and its sibling pin asserting
+    `"conn=conn" not in ...` passed GREEN while asserting the opposite of the
+    truth. Deleting the wiring outright changed neither verdict.
+
+    A guard must fail the build rather than ask anyone to remember, and a
+    character window is not a guard: a comment, a line wrap or a renamed
+    local moves the thing it is looking for out of sight. Both checks are now
+    AST, which is what the comment cannot move.
+    """
+    body = APP.read_text()
+    start = body.index("LearningLoop(")
+    window = body[start:start + 200]
+    assert "conn=conn" not in window, (
+        "the window happens to contain the wiring today; that is luck, not a "
+        "guard -- this test exists because it did not")
+    # And the AST sees it regardless of where the comment put it.
+    assert any("conn" in {k.arg for k in c.keywords}
+               for c in _learning_loop_calls()), (
+        "the AST check must see the wiring the text window cannot")
+
+
 def test_the_calibrator_is_handed_the_trade_ledger_at_both_sites():
     """A component that is built, tested and never called is not a feature.
 
     Both sites, because wiring one and not the other is a half-delivery that
     looks finished: `build()` decides what the loop can read after a RESTART,
-    and `_learn` decides what it reads on the cycle that resolves a lesson.
+    and `Service._learn` decides what it reads on the cycle that resolves a
+    lesson.
+
+    `recalibrate` falls back to `self.conn`, so the second site would *work*
+    unwired -- and a wiring that exists only as a fallback cannot be asserted
+    where it is used, which is how the previous version of this test ended up
+    strict-xfail while the app was already wired. It is passed explicitly at
+    both sites now, and checked as syntax rather than as text.
     """
-    body = APP.read_text()
-    start = body.index("LearningLoop(")
-    built = "conn=conn" in body[start:start + 200]
-    call = body.index("loop.recalibrate(")
-    called = "conn=" in body[call:call + 400]
-    assert built and called, (
-        f"LearningLoop built with the ledger: {built}; recalibrate called with "
-        f"it: {called}. Both are needed -- one covers the restart, the other "
-        f"covers the cycle that resolves a lesson")
+    built = _learning_loop_calls()
+    assert built, "build() no longer constructs a LearningLoop"
+    for call in built:
+        assert "conn" in {k.arg for k in call.keywords}, (
+            "LearningLoop must be handed the trade ledger: without it "
+            "round_trip_net and recorded_venues both return None and the "
+            "whole ledger join is a subsystem with no caller")
+    called = _recalibrate_calls()
+    assert called, "app.py no longer calls recalibrate()"
+    for call in called:
+        assert "conn" in {k.arg for k in call.keywords}, (
+            "recalibrate() must be handed the ledger at the call site: "
+            "the `self.conn` fallback makes an unwired call look identical "
+            "to a wired one")
 
 
-def test_the_unwired_calibrator_reports_unknown_and_never_a_number():
-    """What production actually does today, asserted rather than assumed.
+def test_the_calibrator_reports_unknown_and_never_a_number_with_no_ledger():
+    """With no ledger, a path's net is unknown -- never zero, never a figure.
 
-    This is the claim the xfail above is the counterpart to: until the wiring
-    lands, every path's net is None with `net_source: "no_ledger"`. Pinned so
-    that "not wired" cannot quietly become "wired and wrong".
+    This used to also assert `"conn=conn" not in body[start:start + 200]`,
+    i.e. that `build()` does NOT hand the loop a ledger. That claim was false
+    the moment the wiring landed and the test stayed green anyway, because
+    the author's own comment pushed `conn=conn` out of the window it read.
+    A green test asserting the opposite of the truth is worse than no test,
+    so the app-state half is gone -- it is now
+    `test_the_calibrator_is_handed_the_trade_ledger_at_both_sites`, on the
+    AST -- and what is left is the claim that is actually about this module:
+    handed no ledger, the calibrator refuses rather than invents.
     """
     from tbot.learning.calibration import calibrate
 
@@ -252,10 +320,14 @@ def test_the_unwired_calibrator_reports_unknown_and_never_a_number():
                     prior_class_direction={},
                     now=dt.datetime(2026, 9, 19, tzinfo=dt.UTC),
                     round_trip_net=None)
-    assert cal.path_performance == {}
-    body = APP.read_text()
-    start = body.index("LearningLoop(")
-    assert "conn=conn" not in body[start:start + 200], (
-        "the app now hands the loop a ledger; delete the xfail marker on "
-        "test_the_calibrator_is_handed_the_trade_ledger_at_both_sites and "
-        "this test with it")
+    assert cal.path_performance == {}, "no lessons is no path record"
+
+    # And with lessons but no ledger: a row, with the net withheld and the
+    # reason on it. Unknown is not zero.
+    graded = grade_paths([_tiered_lesson()], round_trip_net=None)
+    row = graded["mean_reversion"]
+    assert row["n"] == 1
+    assert row["net_after_costs"] is None, (
+        "a path with no ledger published a number nothing measured")
+    assert row["net_source"] == "no_ledger"
+    assert row["verdict"] != "positive"

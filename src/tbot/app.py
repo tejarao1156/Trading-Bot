@@ -1364,6 +1364,17 @@ class Application:
                 band_floors={str(b.band): b.floor for b in BANDS},
                 source_weights=dict(SOURCE_RELIABILITY),
                 class_direction={},
+                # The trade ledger, PASSED rather than left to the
+                # `self.conn` fallback. The fallback works -- `build()` now
+                # constructs the loop with `conn=conn` -- but a wiring that
+                # exists only as a fallback cannot be asserted at this site,
+                # and the guard that was meant to fail the build when the
+                # wiring landed read this call and found no `conn=`. Two
+                # sites, two explicit arguments, one AST test over both:
+                # `build()` decides what the loop can read after a RESTART,
+                # this call decides what it reads on the cycle that resolves
+                # a lesson.
+                conn=self.conn,
             )
             loop.save()
 
