@@ -52,7 +52,7 @@ from tbot.data.news import (
     score_cluster,
 )
 from tbot.engine import CycleResult
-from tbot.market_calendar import ET, session_for
+from tbot.market_calendar import ET, age_at_least_s, session_for
 from tbot.ops import instance_lock
 from tbot.ops.health import SourceRegistry
 from tbot.research.lab_heartbeat import sentence as lab_sentence
@@ -3130,6 +3130,15 @@ def _age_at_least_s(snap, now: dt.datetime) -> float | None:
     this returns the larger of the two: the vendor's claim, and time since the
     most recent close. `None` when there is nothing to reason about.
 
+    **The arithmetic is not here any more, and that is the point.** It lives in
+    `market_calendar.age_at_least_s`, because two other places must read the
+    same number or they are not the same gate: `risk.rules.r9_quote_freshness`,
+    which decides what may be traded, and `ChainRouter.max_age_s`, whose own
+    docstring claims to mirror it. A dashboard that told a different story from
+    the gates would be the "looks fine while the feed is dead" failure with the
+    honest number one function away. This is the adapter that reads the two
+    fields off a snapshot; the calendar reasoning is shared.
+
     Never raises: a header that cannot render is worse than one reading an
     assumed age.
     """
@@ -3138,27 +3147,14 @@ def _age_at_least_s(snap, now: dt.datetime) -> float | None:
     claimed = getattr(snap, "data_age_s", None)
     if claimed is None:
         return None
-    # A measured age is the real thing and needs no floor.
-    if getattr(snap, "age_is_measured", False):
-        return float(claimed)
     try:
-        today = session_for(now.astimezone(ET).date())
-        if today is not None and today.open <= now.astimezone(ET) <= today.close:
-            # In session: the assumption is the best available answer.
-            return float(claimed)
-        # Otherwise walk back to the most recent close. Ten days covers a long
-        # holiday weekend; beyond that the floor is simply not applied rather
-        # than guessed at.
-        probe = now.astimezone(ET)
-        for _ in range(10):
-            sess = session_for(probe.date())
-            if sess is not None and sess.close <= now.astimezone(ET):
-                return max(float(claimed),
-                           (now.astimezone(ET) - sess.close).total_seconds())
-            probe -= dt.timedelta(days=1)
+        return age_at_least_s(
+            float(claimed), now,
+            # A measured age is the real thing and needs no floor.
+            measured=bool(getattr(snap, "age_is_measured", False)))
     except Exception:
         log.exception("could not floor the book age; reporting the claim")
-    return float(claimed)
+        return float(claimed)
 
 
 def _fee_basis_now() -> dict[str, Any]:

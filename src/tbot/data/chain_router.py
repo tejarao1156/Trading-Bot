@@ -37,6 +37,7 @@ from dataclasses import dataclass, field, replace
 
 from tbot.compute.confidence import assess_data
 from tbot.data.chain import ChainSnapshot
+from tbot.market_calendar import age_at_least_s
 
 __all__ = ["Agreement", "ChainAttempt", "ChainRouter", "ChainSelection",
            "SourceNotDue", "compare_snapshots"]
@@ -347,6 +348,17 @@ class ChainRouter:
     So the ceiling refuses to *prefer* precisely what the risk engine refuses to
     *trade*, and the two cannot drift apart without a test failing.
 
+    **The age compared against it is the calendar-floored one**, not the raw
+    ``data_age_s``, and that is the same half-sentence as above rather than a
+    new rule. ``data_age_s`` is a stamped constant -- 900 on every row of every
+    source the live store holds -- so out of session it is not an age at all,
+    it is a vendor policy: at 22:21 ET the header read "15m old" beside a price
+    frozen since the 16:00 close, 6.4 hours, understated 25x. The floor comes
+    from ``market_calendar.age_at_least_s``, which is the *same function* R9 and
+    the dashboard header read, so "the figure the risk engine refuses to trade"
+    stays one figure. In session the floor is inert by construction and this
+    behaves exactly as it did.
+
     It also has a floor it must clear. Both live sources sit at 900s by
     construction -- Cboe's free feed is delayed exactly fifteen minutes, and
     Nasdaq publishes no stamp so it carries a 900s assumed delay -- and the
@@ -363,6 +375,18 @@ class ChainRouter:
     ladder would read a chain outage rather than a stale chain. Nothing is lost
     by admitting it either -- R9 already refuses to open on a book this old, so
     the flagged snapshot can mark and exit but cannot enter.
+
+    **Out of session every source takes that path**, because out of session
+    every source *is* past the ceiling -- the market shut hours ago and no book
+    is younger than that. That is the honest reading and it is also the one the
+    marks need: the fallback still hands back a snapshot, so a held contract can
+    still be valued overnight, and it is flagged rather than trusted. The
+    fallback's own ranking is by floored age and then by what the account could
+    buy and the measured quality, never by position in the source list: out of
+    session the floor is identical across sources, so a bare age comparison
+    would have quietly made the first-listed source win -- "choose between
+    alternatives by measured quality every cycle, never by position in a list",
+    reintroduced by the tie the floor creates.
 
     Zero or less disables the ceiling, following ``deadline_s``. Nothing sets
     that; it exists so a test can isolate the old behaviour.
@@ -447,7 +471,17 @@ class ChainRouter:
         # not a worse candidate, it is not a candidate: it may only be used when
         # there is nothing else at all, and then the question is which is
         # closest to now, not which is deepest.
-        stalest_fallback: tuple[float, ChainSnapshot, str, float] | None = None
+        #
+        # Keyed `(age, -tradeable, -quality)` and taken at the minimum, so the
+        # freshest still wins outright and only a *tie* on age falls through to
+        # what the account can buy and then to measured quality. The tie is not
+        # hypothetical since the ceiling began reading the calendar floor: out
+        # of session every source floors to the same number, so a bare age
+        # comparison would have handed the selection to whichever source happens
+        # to be listed first -- which is the one thing this module exists to
+        # stop doing.
+        stalest_fallback: tuple[
+            tuple[float, int, float], ChainSnapshot, str, float] | None = None
         started = time.monotonic()
 
         for name, fetch in self.fetchers:
@@ -476,7 +510,11 @@ class ChainRouter:
             accuracy = assess_data(snap)
             tradeable = self._tradeable(snap)
             quotable = snap.quotable()
-            age = snap.data_age_s
+            # The age the ceiling judges, and it is the one R9 judges: the
+            # vendor's claim floored by the exchange calendar. `data_age_s` is
+            # a stamped constant, so out of session it says 900 about a book
+            # that has not moved since the close. See `max_age_s`.
+            age = self._ceiling_age(snap, now)
             within_ceiling = self.max_age_s <= 0 or age <= self.max_age_s
             attempt = ChainAttempt(
                 name=name, ok=True, contracts=len(snap.quotes),
@@ -495,8 +533,9 @@ class ChainRouter:
                 # A hard constraint, applied before scoring rather than after.
                 # It cannot be expressed as a score: quality is flat past the
                 # freshness clamp, so the day-old book wins on depth.
-                if stalest_fallback is None or age < stalest_fallback[0]:
-                    stalest_fallback = (age, snap, name, accuracy.score)
+                key = (age, -tradeable, -accuracy.score)
+                if stalest_fallback is None or key < stalest_fallback[0]:
+                    stalest_fallback = (key, snap, name, accuracy.score)
                 continue
 
             # Ranked on what the account can buy first, and on quality only
@@ -525,7 +564,7 @@ class ChainRouter:
             self.last = ChainSelection(
                 snap, name, rank[2], attempts, below_bar=True,
                 agreement=self._reported_agreement(now),
-                age_s=snap.data_age_s, ceiling_s=self.max_age_s)
+                age_s=self._ceiling_age(snap, now), ceiling_s=self.max_age_s)
             return self.last
 
         if stalest_fallback is None:
@@ -538,7 +577,8 @@ class ChainRouter:
         # price. No cross-check: comparing a day-old book against a live one
         # measures the day, not the sources, and that number is carried forward
         # for ten minutes into cycles that may have a perfectly fresh chain.
-        age, snap, name, score = stalest_fallback
+        key, snap, name, score = stalest_fallback
+        age = key[0]
         self.last = ChainSelection(
             snap, name, score, attempts, below_bar=True, beyond_ceiling=True,
             # `None`, not the carried-forward measurement. The comment above
@@ -565,6 +605,28 @@ class ChainRouter:
         if self.agreement.is_fresh(now, self.agreement_max_age_s):
             return self.agreement
         return replace(self.agreement, error=None, expired=True)
+
+    @staticmethod
+    def _ceiling_age(snap: ChainSnapshot, now: dt.datetime) -> float:
+        """The age ``max_age_s`` is compared against. One definition, one place.
+
+        The vendor's ``data_age_s`` floored by the exchange calendar, which is
+        the same number ``risk.rules.r9_quote_freshness`` and the dashboard
+        header read -- ``market_calendar.age_at_least_s``. A ceiling that
+        differs from the gate it claims to mirror is a silent divergence, and
+        that claim is written out in ``max_age_s`` above.
+
+        Never raises, and falls back to the raw claim: a router that throws
+        costs the cycle its chain, and a chain nobody can mark is worse than one
+        whose age is the vendor's assumption.
+        """
+        claimed = float(snap.data_age_s)
+        try:
+            floored = age_at_least_s(claimed, now,
+                                     measured=bool(snap.age_is_measured))
+        except Exception:
+            return claimed
+        return claimed if floored is None else float(floored)
 
     def _tradeable(self, snap: ChainSnapshot) -> int:
         """How many contracts the account could buy from this snapshot.
@@ -608,7 +670,7 @@ class ChainRouter:
                 continue
             if other is None or not other.quotes:
                 continue
-            if self.max_age_s > 0 and other.data_age_s > self.max_age_s:
+            if self.max_age_s > 0 and self._ceiling_age(other, now) > self.max_age_s:
                 # The partner is past the ceiling, so the difference between
                 # the two books is mostly the hours between them. Recording it
                 # as a source disagreement would charge `assess_data` for the

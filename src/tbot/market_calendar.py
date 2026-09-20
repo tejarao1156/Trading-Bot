@@ -23,6 +23,7 @@ __all__ = [
     "ET",
     "RejectReason",
     "Session",
+    "age_at_least_s",
     "can_submit_order",
     "expected_bar_count",
     "is_trading_day",
@@ -261,6 +262,52 @@ def market_seconds_between(start: dt.datetime, end: dt.datetime,
                 total += (hi - lo).total_seconds()
         day += dt.timedelta(days=1)
     return total
+
+
+def age_at_least_s(claimed_age_s: float | None, now: dt.datetime,
+                   *, measured: bool = False) -> float | None:
+    """A **floor** on how old a quote really is, from the calendar alone.
+
+    No credential, no vendor, no second request: just the larger of what the
+    source claims and the time since the exchange last closed. ``None`` when
+    there is nothing to reason about.
+
+    It exists because ``data_age_s`` is a stamped constant on every source this
+    bot has. Measured on the live store, read-only at 2026-09-19T19:35Z:
+    ``age_is_measured`` is 0 on all 6,080 rows of ``chain_summary`` and
+    ``nasdaq_chain.data_age_s`` is exactly 900 on all 5,339 of its own. At 22:21
+    ET on 2026-09-18 that made the dashboard read "TSLA $364.37 (15m old)" while
+    the price had been frozen since the 16:00 close -- **6.4 hours**,
+    understated by a factor of 25.
+
+    Three callers must read the same number or they are not the same gate:
+    ``risk.rules.r9_quote_freshness`` (what may be traded),
+    ``data.chain_router.ChainRouter.max_age_s`` (what may be *preferred*), and
+    the dashboard header (what the operator is told). A ceiling that differs
+    from the gate it claims to mirror is a silent divergence, so the arithmetic
+    lives here once rather than three times.
+
+    ``measured=True`` returns the claim untouched: a real venue stamp is the
+    thing itself and needs no floor.
+
+    Never raises. A gate that throws is worse than a gate reading an assumed
+    age, so on any failure the claim is returned unchanged -- which is the
+    behaviour that was there before this existed.
+    """
+    if claimed_age_s is None:
+        return None
+    claimed = float(claimed_age_s)
+    if measured:
+        return claimed
+    try:
+        since = seconds_since_last_close(now)
+    except Exception:
+        return claimed
+    if since is None:
+        # In session, or no close within the lookback. Either way the calendar
+        # has nothing to add and the vendor's assumption stands alone.
+        return claimed
+    return max(claimed, float(since))
 
 
 def regular_session_seconds(
