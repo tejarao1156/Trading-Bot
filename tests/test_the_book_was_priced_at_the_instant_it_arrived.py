@@ -442,9 +442,12 @@ def test_a_volatility_the_price_cannot_distinguish_is_not_a_measurement():
     """``tol`` is a tolerance on PRICE, and that is not a tolerance on vol.
 
     A $250-strike 1-DTE TSLA call generated at a true **5%** volatility solved
-    back to **125.0075%**: its vega is 1.9e-62 per point, so every volatility
-    in the bracket reproduces its price to within a millionth of a cent and
-    bisection returns whichever midpoint it reached first.
+    back to **125.0075%**: its vega at that volatility underflows to exactly
+    **0.0** per point, and every volatility from 0.01% to **151.3%**
+    reproduces its price to within ``tol``, so bisection returns whichever
+    midpoint it reached first. (An earlier draft of this docstring said
+    "1.9e-62 per point" and "every volatility in the bracket"; neither
+    reproduces -- at 500% the price is $2.19 higher -- and both are withdrawn.)
     """
     s, k, t = 372.805, 250.0, 1.0 / 365.0
     price = bs_price(s, k, t, 0.05, "C")
@@ -501,3 +504,57 @@ def test_an_unsolvable_volatility_is_not_written_as_a_confident_zero():
     ordinary = next(q for q in _parse(
         dt.datetime(2026, 9, 18, 14, 0, tzinfo=dt.UTC)).quotes if q.right == "C")
     assert ordinary.iv > 0 and ordinary.iv_known and ordinary.vega_known
+
+
+def test_the_delta_bound_in_the_docstring_was_recalled_not_measured():
+    """A production docstring stated a bound nobody had measured.
+
+    ``implied_vol`` justified "the money impact is nil" with two numbers: that
+    all 163 refused rows carry ``|delta|`` at or above **0.98** and gamma at or
+    below **0.0013**. Both were recalled. Re-measured on the same fixture the
+    minimum ``|delta|`` is **0.9610** -- 12 rows sit below 0.98 -- and the
+    maximum gamma is **0.0028**, more than double the bound written down.
+
+    The conclusion survives, and that is exactly why this test exists: the next
+    reader would have trusted 0.98 as the headroom between this population and
+    the traded band, and widened a band into it. The real headroom is 0.9610.
+
+    This asserts the measurement AND that the docstring states it, because a
+    number in prose that no test reads is a number free to drift again.
+    """
+    snap = _captured_book()
+    deltas, gammas = [], []
+    for q in snap.quotes:
+        if q.bid is None or q.ask is None or q.bid <= 0 or q.ask <= 0:
+            continue
+        mid = (q.bid + q.ask) / 2.0
+        t = years_to_expiry(_BOOK_AT, q.expiry)
+        if implied_vol(mid, snap.spot, q.strike, t, q.right) is not None:
+            continue
+        # A row this solver refuses that the OLD one answered: the old solver
+        # refused only a price below the UNDISCOUNTED intrinsic, so anything at
+        # or above that and inside the bracket used to return a number.
+        if mid < max(0.0, (snap.spot - q.strike) if q.right == "C"
+                     else (q.strike - snap.spot)) - 1e-6:
+            continue
+        deltas.append(abs(q.delta))
+        gammas.append(q.gamma)
+
+    assert len(deltas) == 163, f"the affected population is {len(deltas)}, not 163"
+    assert min(deltas) == pytest.approx(0.9610, abs=5e-4), (
+        "the docstring's 0.98 floor was recalled; 0.9610 is measured")
+    assert max(gammas) == pytest.approx(0.0028, abs=5e-5), (
+        "the docstring's 0.0013 gamma ceiling was recalled; 0.0028 is measured")
+    assert sum(1 for d in deltas if d < 0.98) == 12
+    assert sum(1 for g in gammas if g > 0.0013) == 5
+
+    # The conclusion, restated on the corrected numbers rather than the old.
+    assert not [d for d in deltas if 0.02 <= d <= 0.70], (
+        "a refused row reached the band the option book records")
+    assert not [d for d in deltas if 0.08 <= d <= 0.65], (
+        "a refused row reached the band a trade is chosen from")
+
+    doc = implied_vol.__doc__ or ""
+    assert "0.9610" in doc and "0.0028" in doc, (
+        "the docstring must carry the measured bounds, not the recalled ones")
+    assert "at or above 0.98" not in doc and "at or below ``0.0013``" not in doc
