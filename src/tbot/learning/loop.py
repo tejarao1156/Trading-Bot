@@ -42,6 +42,7 @@ history, and every decision still open at a restart was never settled at all.
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import logging
 import os
@@ -50,7 +51,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from tbot.learning.attribution import attribute
-from tbot.learning.calibration import Calibration, calibrate
+from tbot.learning.calibration import Calibration, calibrate, grade_paths
 from tbot.learning.precedent import MoveObservation, PrecedentBook
 from tbot.learning.reflection import (
     Outcome,
@@ -829,6 +830,135 @@ class LearningLoop:
             return None
         return {did: trip.net for did, trip in join.by_decision.items()}
 
+    def restate_path_performance(self, conn=None, *,
+                                 now: dt.datetime | None = None) -> dict:
+        """Re-measure the STORED path record from the ledger. Idempotent.
+
+        `_restate_stale_path` withdraws the pre-ledger figure as the file is
+        read, so nothing SERVES it any more -- and the file on disk still says
+        it. MEASURED read-only 2026-09-20: ``~/.trading-bot/lessons.json``
+        carries ``path_performance.mean_reversion.net_after_costs = 710.17``
+        where the ledger's four matching FIFO round trips total **$228.67**,
+        while ``/api/learning`` serves ``net_after_costs: null, net_source:
+        "stale_precorrection", net_discredited: 710.17``. The API is honest
+        and the store is not, and the store is what the next reader opens.
+
+        It does not currently gate anything -- `earned_confidence` reads only
+        ``n`` and ``wins``, never ``net_after_costs`` -- which is exactly why
+        it has to be fixed now rather than when something starts reading it.
+
+        Waiting for `recalibrate` does not fix it either. That runs only on a
+        cycle in which a lesson RESOLVED, and in an ordinary session nothing
+        resolves for the length of the holding window; the live file has stood
+        since 2026-09-18.
+
+        **Idempotent on a deterministic natural key.** The key is a digest of
+        the evidence itself -- the path's name, the decision ids composing it,
+        and what the ledger says each one made -- so a replay recomputes the
+        same key, finds it already stamped on the row, and does nothing. It is
+        not a digest of the stored row: that would change the moment the row
+        was corrected, and a key that cannot be recomputed is not a key. When
+        the evidence itself changes the key changes with it and the row is
+        restated again, which is a new measurement rather than a double-apply.
+
+        The withdrawn figure is kept under ``net_discredited``, which nothing
+        renders, so the contradiction between the two stores stays on the
+        record instead of being quietly deleted.
+
+        Read-only in three cases, each for its own reason: with no stored
+        calibration there is nothing to correct; with no resolved lessons
+        nothing can be measured and wiping the record would be worse than a
+        stale number; and a path whose fresh measurement is ``None`` is left
+        exactly as it was, because replacing one unknown with another is not a
+        correction. A stored path the measurement no longer produces is kept
+        and logged rather than deleted -- erasing a record is not a repair.
+
+        Returns the report either way, so a run that changed nothing and a run
+        that changed everything answer the same question. Never raises: this is
+        reached from `load`, which runs inside `build()`, and a raise there is
+        a crash-loop under KeepAlive.
+        """
+        report: dict = {"restated": [], "unchanged": [], "unmeasurable": [],
+                        "dropped_from_measurement": [], "saved": False}
+        cal = self.calibration
+        if cal is None or not getattr(cal, "path_performance", None):
+            return report
+        if not self.reflections.resolved:
+            # Nothing to measure is not "every path made nothing". Returning
+            # here keeps both the stored record and the restored one exactly
+            # as they are -- and `build()` assigns `dashboard.calibration =
+            # learning.calibration` on the very next line, so a record emptied
+            # in memory is a record served empty.
+            return report
+        try:
+            ledger = conn if conn is not None else self.conn
+            net_by = self.round_trip_net(ledger)
+            venues = self.recorded_venues(ledger)
+            usable = [r for r in self.reflections.resolved
+                      if r.usable_for_learning]
+            fresh = grade_paths(usable, round_trip_net=net_by,
+                                venue_of=venues)
+            stamp = (now or dt.datetime.now(dt.UTC)).isoformat()
+            changed = False
+            for path in list(cal.path_performance):
+                if path not in fresh:
+                    report["dropped_from_measurement"].append(path)
+                    log.warning(
+                        "stored path %r is not produced by the current "
+                        "measurement; it is kept rather than deleted", path)
+            for path, entry in fresh.items():
+                stored = cal.path_performance.get(path) or {}
+                if entry.get("net_after_costs") is None:
+                    report["unmeasurable"].append(path)
+                    continue
+                key = self._correction_key(path, usable, net_by)
+                if (stored.get("net_correction") or {}).get("key") == key:
+                    report["unchanged"].append(path)
+                    continue
+                was = stored.get("net_after_costs")
+                if was is None:
+                    # `_restate_stale_path` already withdrew it on the way in
+                    # and parked the original here. That original is what the
+                    # FILE still says, and it is what a correction is FROM.
+                    was = stored.get("net_discredited")
+                row = dict(entry)
+                if was is not None:
+                    row.setdefault("net_discredited", was)
+                row["net_correction"] = {
+                    "key": key, "was": was,
+                    "now": entry.get("net_after_costs"),
+                    "source": entry.get("net_source"), "at": stamp}
+                cal.path_performance[path] = row
+                report["restated"].append(
+                    {"path": path, "was": was,
+                     "now": entry.get("net_after_costs"),
+                     "n_was": stored.get("n"), "n_now": entry.get("n"),
+                     "key": key})
+                changed = True
+            if changed:
+                report["saved"] = self.save()
+        except Exception:               # a cycle never raises
+            log.exception("could not restate the stored path record; it is "
+                          "left exactly as it was")
+        return report
+
+    @staticmethod
+    def _correction_key(path: str, usable: list, net_by: dict | None) -> str:
+        """The natural key of one path's correction: its own evidence.
+
+        Deterministic and recomputable: the path's name, every decision id
+        filed under it in sorted order, and what the ledger says each made, to
+        the cent. Not a digest of the stored row -- that changes the instant
+        the row is corrected, and a key you cannot recompute cannot tell a
+        replay from a new measurement.
+        """
+        parts = [path]
+        for did in sorted(r.decision_id for r in usable
+                          if r.carried_by == path):
+            money = (net_by or {}).get(did)
+            parts.append(f"{did}={'?' if money is None else format(money, '.2f')}")
+        return hashlib.sha256("|".join(parts).encode()).hexdigest()[:16]
+
     @staticmethod
     def recorded_venues(conn) -> dict[str, str] | None:
         """``{decision_id: venue}`` for round trips executed at ONE real venue.
@@ -1097,6 +1227,14 @@ class LearningLoop:
                                 "at": dt.datetime.fromisoformat(row["at"])}
         self._attributed.update(payload.get("attributed", {}))
         self._restore_calibration(payload.get("calibration"))
+        # And correct the record AT REST, here, where `_restate_stale_path`
+        # has just withdrawn the pre-ledger figure in memory and the file on
+        # disk still carries it. This is the only moment in an ordinary
+        # session that can: `recalibrate` runs solely on a cycle in which a
+        # lesson resolved, and nothing resolves for the length of the holding
+        # window -- the live figure has stood since 2026-09-18. Idempotent on
+        # a deterministic key, so the second start writes nothing.
+        self.restate_path_performance()
         return len(self.reflections.resolved)
 
     def _restore_calibration(self, raw: dict | None) -> None:
