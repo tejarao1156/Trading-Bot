@@ -536,7 +536,15 @@
     <h2>How each strategy is grading
       <span class="tag">per path, live venue fills only</span></h2>
     <table><thead><tr><th>Strategy</th><th>W/N</th><th>Net</th>
-      <th>State</th></tr></thead><tbody id="learnpaths"></tbody></table>
+      <th>Sample</th><th>State</th></tr></thead>
+      <tbody id="learnpaths"></tbody></table>
+    <!-- What the startup restatement changed in the primary store. It runs
+         once, in LearningLoop.load, and on the live record it rewrote
+         mean_reversion from $710.17 to $228.67. Its return value was
+         discarded at the only call site and no log line was emitted on the
+         branch that changed something, so a figure moved under the operator
+         in complete silence. -->
+    <div id="learnrestate" class="muted"></div>
   </section>
 
   <!-- The gate between virtual money, paper money and real money. It was
@@ -2827,11 +2835,74 @@ async function refresh(){
                      +"net was measured from the ledger, so the figure was the "
                      +"contract's whole run, not this path's"
                   }[v.net_source]||"";
+        // WHERE THE SAMPLE CAME FROM, beside the sample. Without it the page
+        // reads `opening_drive 8/30 graded` and nothing anywhere says that 5
+        // of those 8 were tiered from the FILL LEDGER rather than recorded in
+        // their own lesson -- the sample grew 71% and the provenance that
+        // justifies the growth was visible to nobody. Provenance travels with
+        // the result or it describes nothing.
+        //
+        // Set-aside is split by REASON because one of the four buckets is the
+        // only one anybody can act on. `no_fills` means the ledger has no
+        // round trip for that decision and somebody could supply it;
+        // `simulated` is correctly excluded for ever and nothing can change
+        // it. Reported as one number they are indistinguishable, which is
+        // exactly the decision an operator is being asked to make.
+        const rec=Number(v.venue_recovered)||0;
+        const dis=Number(v.venue_disagreed)||0;
+        const aside=Number(v.set_aside)||0;
+        const why_aside=[[Number(v.set_aside_no_fills)||0,"no fills in the ledger"],
+                         [Number(v.set_aside_simulated)||0,"simulated venue"],
+                         [Number(v.set_aside_split_venue)||0,"no single real venue"],
+                         [Number(v.set_aside_unasked)||0,"no ledger to ask"]]
+          .filter(x=>x[0]>0).map(x=>`${x[0]} ${x[1]}`).join(", ");
+        const prov=[];
+        if(rec>0)prov.push(`${rec} tiered from the ledger`);
+        if(aside>0)prov.push(`${aside} set aside \u2014 ${why_aside}`);
+        // A contradiction between two stores about where money executed is a
+        // finding, not a footnote, so it is drawn loudly rather than muted.
+        const disHtml=dis>0
+          ?`<div class="neg">${dis} venue disagreement(s) between the lesson `
+            +`log and the fill ledger</div>`:"";
         return `<tr><td>${esc(k)}</td><td>${wins}/${n}</td>`
           +`<td class="${netCls}" title="${esc(why)}">${money(net)}`
           +(net==null&&why?` <span class="muted">${esc(why)}</span>`:"")
-          +`</td><td>${verdict}</td></tr>`;
+          +`</td><td class="muted">${prov.length?esc(prov.join("; ")):"all recorded in their own lesson"}`
+          +`${disHtml}</td><td>${verdict}</td></tr>`;
       }).join("");
+    }
+  }
+  // The restatement, said out loud. `restated` is the branch that CHANGED a
+  // figure in the primary learning store; `unchanged` is a replay finding its
+  // own key already stamped, which is the idempotence working and is worth
+  // one quiet line rather than none.
+  // NOT `rs`: that identifier is already declared in this scope and a
+  // duplicate `const` is a JavaScript EARLY error -- the whole <script>
+  // block fails to parse and the dashboard ships 100% blank while every
+  // endpoint still answers 200. It has happened here before.
+  const restateBox=$("learnrestate");
+  if(restateBox){
+    const rep=(lr&&lr.restatement)||null;
+    if(!rep){restateBox.innerHTML="";}
+    else{
+      const did=(rep.restated||[]).map(r=>
+        `<div><b>${esc(String(r.path))}</b> restated from the ledger at `
+        +`startup: ${money(r.was==null?null:Number(r.was))} `
+        +`\u2192 ${money(r.now==null?null:Number(r.now))} `
+        +`(${esc(String(r.source||""))}), sample ${Number(r.n_was)||0} `
+        +`\u2192 ${Number(r.n_now)||0}</div>`).join("");
+      const un=(rep.unmeasurable||[]).length
+        ?`<div>left exactly as stored \u2014 the ledger could not measure `
+          +`${esc((rep.unmeasurable||[]).join(", "))}; replacing one unknown `
+          +`with another is not a correction</div>`:"";
+      const dropped=(rep.dropped_from_measurement||[]).length
+        ?`<div class="neg">kept but no longer produced by the measurement: `
+          +`${esc((rep.dropped_from_measurement||[]).join(", "))}</div>`:"";
+      const saved=(rep.restated||[]).length&&!rep.saved
+        ?`<div class="neg">restated in memory and NOT written to disk</div>`:"";
+      restateBox.innerHTML=did+un+dropped+saved
+        ||`<div>nothing to restate: the stored record already matches the `
+          +`ledger</div>`;
     }
   }
   if(!ent.length){

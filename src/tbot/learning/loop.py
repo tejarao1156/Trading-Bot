@@ -51,7 +51,13 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from tbot.learning.attribution import attribute
-from tbot.learning.calibration import Calibration, calibrate, grade_paths
+from tbot.learning.calibration import (
+    MEASURED_NET_SOURCES,
+    Calibration,
+    calibrate,
+    grade_paths,
+    graded_for_path,
+)
 from tbot.learning.precedent import MoveObservation, PrecedentBook
 from tbot.learning.reflection import (
     Outcome,
@@ -154,6 +160,27 @@ class LearningLoop:
     # into lessons.json on every save and still not cover the case that matters,
     # because `save` runs on a fill or a resolved lesson and an exit is neither.
     _spots: list[tuple[dt.datetime, float]] = field(default_factory=list)
+
+    # Resolved rows `load` could not parse, kept VERBATIM so `save` can write
+    # them back. `load` skips a malformed row per-row so the process can start
+    # -- refusing to boot because one lesson is damaged would be the
+    # durability layer causing the outage it exists to prevent -- and `save`
+    # serialises `self.reflections.resolved`, which by then does not contain
+    # it. Before `restate_path_performance` was called from `load`, that only
+    # cost you the row on the next save that happened for some other reason;
+    # now the FIRST restart on which a restatement fires would delete it, with
+    # one `.bak` generation as the only recovery. A skipped row must not
+    # become a deleted row: local disk is the primary store, and the bot does
+    # not get to decide that a lesson it cannot read never happened.
+    _unparsed_resolved: list[dict] = field(default_factory=list)
+
+    # The last `restate_path_performance` report, kept so the restatement has
+    # a READER. It happens exactly once, at startup, and it rewrote $710.17 to
+    # $228.67 on the live record with no log line and its return value thrown
+    # away at the only call site. `/api/learning` serves this and the page
+    # draws it, so a number that changed under the operator is not a number
+    # that changed in silence.
+    last_restatement: dict | None = None
 
     # ---------------------------------------------------------------- record
     def record(self, *, decision_id: str, now: dt.datetime, occ_symbol: str,
@@ -663,6 +690,11 @@ class LearningLoop:
             confidence_of={d: e["confidence"] for d, e in self._entry.items()},
             round_trip_net=self.round_trip_net(ledger),
             venue_of=self.recorded_venues(ledger),
+            # The same ledger, asked a THIRD question: not what a decision
+            # made, nor where it executed, but whether the ledger has a round
+            # trip for it at all. Without it "correctly excluded" and "nobody
+            # supplied these fills" are one number.
+            ledger_tier_of=self.ledger_tiers(ledger),
             # The same ledger, asked a second question: not "what did this
             # decision make" but "where was it executed". Without it every
             # lesson written before `Reflection.venue` existed is untiered
@@ -861,9 +893,13 @@ class LearningLoop:
         the evidence itself changes the key changes with it and the row is
         restated again, which is a new measurement rather than a double-apply.
 
-        The withdrawn figure is kept under ``net_discredited``, which nothing
-        renders, so the contradiction between the two stores stays on the
-        record instead of being quietly deleted.
+        The withdrawn figure is kept under ``net_discredited``, and it is the
+        FIRST one -- the figure the pre-ledger store published -- not whatever
+        the previous restatement wrote. It survives every later restatement,
+        so the contradiction between the two stores stays on the record
+        instead of being quietly deleted on the next one. A measured net that
+        a newer measurement supersedes is NOT discredited and is not written
+        here; ``net_correction.was`` records that.
 
         Read-only in three cases, each for its own reason: with no stored
         calibration there is nothing to correct; with no resolved lessons
@@ -894,10 +930,11 @@ class LearningLoop:
             ledger = conn if conn is not None else self.conn
             net_by = self.round_trip_net(ledger)
             venues = self.recorded_venues(ledger)
+            tiers = self.ledger_tiers(ledger)
             usable = [r for r in self.reflections.resolved
                       if r.usable_for_learning]
             fresh = grade_paths(usable, round_trip_net=net_by,
-                                venue_of=venues)
+                                venue_of=venues, ledger_tier_of=tiers)
             stamp = (now or dt.datetime.now(dt.UTC)).isoformat()
             changed = False
             for path in list(cal.path_performance):
@@ -911,7 +948,9 @@ class LearningLoop:
                 if entry.get("net_after_costs") is None:
                     report["unmeasurable"].append(path)
                     continue
-                key = self._correction_key(path, usable, net_by)
+                key = self._correction_key(path, usable, net_by,
+                                           venue_of=venues,
+                                           ledger_tier_of=tiers)
                 if (stored.get("net_correction") or {}).get("key") == key:
                     report["unchanged"].append(path)
                     continue
@@ -922,8 +961,28 @@ class LearningLoop:
                     # FILE still says, and it is what a correction is FROM.
                     was = stored.get("net_discredited")
                 row = dict(entry)
-                if was is not None:
-                    row.setdefault("net_discredited", was)
+                # THE FIRST WITHDRAWN FIGURE, KEPT FOR EVER. `row` is a fresh
+                # `grade_paths` entry with no `net_discredited` of its own, so
+                # `row.setdefault("net_discredited", was)` was not a guard at
+                # all: on the SECOND restatement `was` is the already-corrected
+                # number and it overwrote the original. PROVEN on a byte copy
+                # of the live record -- 1st restate `opening_drive net=-59.64
+                # discredited=-56.32`; after one more ordinary ledgered webull
+                # round trip resolved, 2nd restate gave `net=-9.74
+                # discredited=-59.64` and **-56.32 was gone from the file**.
+                # Days of ordinary operation, not an exotic path.
+                #
+                # And only what was genuinely DISCREDITED is kept here. A
+                # measured net superseded by a newer measurement was not
+                # withdrawn, it was just older, and `net_correction.was`
+                # already records it -- writing it here would turn an ordinary
+                # re-measurement into a permanent accusation.
+                discredited = stored.get("net_discredited")
+                if (discredited is None
+                        and stored.get("net_source") not in MEASURED_NET_SOURCES):
+                    discredited = stored.get("net_after_costs")
+                if discredited is not None:
+                    row["net_discredited"] = discredited
                 row["net_correction"] = {
                     "key": key, "was": was,
                     "now": entry.get("net_after_costs"),
@@ -932,7 +991,9 @@ class LearningLoop:
                 report["restated"].append(
                     {"path": path, "was": was,
                      "now": entry.get("net_after_costs"),
+                     "source": entry.get("net_source"),
                      "n_was": stored.get("n"), "n_now": entry.get("n"),
+                     "venue_recovered": entry.get("venue_recovered"),
                      "key": key})
                 changed = True
             if changed:
@@ -943,21 +1004,75 @@ class LearningLoop:
         return report
 
     @staticmethod
-    def _correction_key(path: str, usable: list, net_by: dict | None) -> str:
+    def _correction_key(path: str, usable: list, net_by: dict | None, *,
+                        venue_of: dict | None = None,
+                        ledger_tier_of: dict | None = None) -> str:
         """The natural key of one path's correction: its own evidence.
 
-        Deterministic and recomputable: the path's name, every decision id
-        filed under it in sorted order, and what the ledger says each made, to
-        the cent. Not a digest of the stored row -- that changes the instant
-        the row is corrected, and a key you cannot recompute cannot tell a
-        replay from a new measurement.
+        Deterministic and recomputable: the path's name, the decision ids the
+        MEASUREMENT GRADES in sorted order, and what the ledger says each
+        made, to the cent. Not a digest of the stored row -- that changes the
+        instant the row is corrected, and a key you cannot recompute cannot
+        tell a replay from a new measurement.
+
+        **Graded, not filed.** It used to iterate every usable lesson filed
+        under the path, which is a SUPERSET of the evidence it claims to key.
+        MEASURED on the live record 2026-09-20: `opening_drive`'s key covered
+        **12** decision ids against a measurement of **n=8**, and the four
+        extras were exactly the ids the measurement deliberately excludes --
+        2026-09-09/10/11, which have no round trip, and the 2026-09-14
+        simulator trip. The moment the operator supplies those three sets of
+        fills the key changes and a restatement fires, on a measurement whose
+        graded set may not have moved at all. A key that moves on data that
+        did not enter the measurement cannot tell a replay from a new
+        measurement, which is the one property it exists for.
+
+        :func:`tbot.learning.calibration.graded_for_path` is the same code the
+        measurement uses to decide that, so the two cannot drift apart.
         """
+        graded = graded_for_path(usable, path, venue_of=venue_of,
+                                 ledger_tier_of=ledger_tier_of)
         parts = [path]
-        for did in sorted(r.decision_id for r in usable
-                          if r.carried_by == path):
+        for did in sorted(r.decision_id for r in graded):
             money = (net_by or {}).get(did)
             parts.append(f"{did}={'?' if money is None else format(money, '.2f')}")
         return hashlib.sha256("|".join(parts).encode()).hexdigest()[:16]
+
+    @staticmethod
+    def ledger_tiers(conn) -> dict[str, str] | None:
+        """``{decision_id: tier}`` for every round trip the ledger holds.
+
+        It admits nothing. :meth:`recorded_venues` decides what may be graded
+        and this decides nothing at all -- it only says WHY a lesson the
+        measurement excluded was excluded, which is the difference between
+        "correctly excluded forever" and "nobody has supplied these fills".
+
+        The distinction is invisible without it, and that is not a stylistic
+        point. MEASURED live, read-only 2026-09-20: `opening_drive` sets four
+        lessons aside, and `grade_paths` on its own sees all four as "no venue
+        at either store" -- because `recorded_venues` deliberately withholds
+        simulated trips, the 2026-09-14 simulator round trip arrives looking
+        exactly like the 2026-09-09/10/11 lessons that have no round trip at
+        all. One of those four is permanently, correctly out; three are the
+        only evidence anybody could ever supply, and the record could not tell
+        them apart.
+
+        ``None`` rather than ``{}`` with no store: an empty mapping would say
+        "the ledger holds no round trip for any decision", and no ledger says
+        nothing about any of them. Never raises -- a cycle never raises.
+        """
+        if conn is None:
+            return None
+        from tbot.storage.ledger_join import join_round_trips, tier_of
+
+        try:
+            join = join_round_trips(conn)
+        except Exception:               # a cycle never raises
+            log.exception("could not read round-trip tiers from the ledger")
+            return None
+        if not join.available:
+            return None
+        return {did: tier_of(trip) for did, trip in join.by_decision.items()}
 
     @staticmethod
     def recorded_venues(conn) -> dict[str, str] | None:
@@ -1035,6 +1150,17 @@ class LearningLoop:
         Pending decisions and their entry conditions are written alongside the
         resolved lessons. Without them a restart lost every decision still in
         its holding window, so nothing recorded before the restart ever settled.
+
+        **Rows `load` could not parse are written back verbatim.** This method
+        serialises `self.reflections.resolved`, and a row `load` skipped is
+        not in it -- so every save silently deleted it. That was survivable
+        while `load` never wrote: the damaged row sat in the file until some
+        later cycle happened to save, and on the live machine lessons.json had
+        not been rewritten since 2026-09-18 14:53. `restate_path_performance`
+        is now called from `load`, so the first restart on which a restatement
+        fires would have erased it permanently, with one `.bak` generation as
+        the only recovery and the warning that named it scrolling past in the
+        boot log. See :attr:`_unparsed_resolved`.
         """
         if self.path is None:
             return False
@@ -1069,7 +1195,7 @@ class LearningLoop:
                                  "holding_s": r.outcome.holding_s,
                                  "benchmark_move": r.outcome.benchmark_move}}
                     for r in self.reflections.resolved
-                ],
+                ] + list(self._unparsed_resolved),
                 "observations": [
                     {"at": o.at.isoformat(), "event_class": o.event_class,
                      "move": o.move, "horizon_minutes": o.horizon_minutes,
@@ -1187,11 +1313,18 @@ class LearningLoop:
                 ))
             except Exception as exc:
                 skipped += 1
+                # Kept verbatim, not merely counted. `save` writes it back
+                # unchanged, so the damaged row survives every restart and
+                # every restatement and stays visible in the file where
+                # somebody can repair it.
+                self._unparsed_resolved.append(row)
                 log.warning("lesson row skipped (%s): %s",
                             type(exc).__name__, str(row)[:120])
         if skipped:
             log.error("%d lesson(s) could not be read and were skipped; the "
-                      "graded history is short by that much", skipped)
+                      "graded history is short by that much. They are kept "
+                      "verbatim and written back on every save, so none is "
+                      "lost -- repair them in %s", skipped, self.path)
         # In one call: `record_many` had no caller anywhere in the source tree,
         # and a bulk recorder that nothing bulk-records through is not a
         # feature. This is the bulk restore it was written for.
@@ -1234,7 +1367,26 @@ class LearningLoop:
         # lesson resolved, and nothing resolves for the length of the holding
         # window -- the live figure has stood since 2026-09-18. Idempotent on
         # a deterministic key, so the second start writes nothing.
-        self.restate_path_performance()
+        report = self.restate_path_performance()
+        self.last_restatement = report
+        # USED, not discarded. `reconcile()`'s thrown-away return value is one
+        # of the five instances CLAUDE.md names of exactly this defect, and
+        # this rewrote a figure in the primary learning store with no log line
+        # at all on the branch that changed something.
+        for row in report["restated"]:
+            log.info("path %r restated from the ledger: net %s -> %s (%s), "
+                     "n %s -> %s, key %s", row["path"], row["was"],
+                     row["now"], row["source"],
+                     row["n_was"], row["n_now"], row["key"])
+        if report["unmeasurable"]:
+            log.info("path record left exactly as it was for %s: the ledger "
+                     "could not measure them, and replacing one unknown with "
+                     "another is not a correction",
+                     ", ".join(report["unmeasurable"]))
+        if report["restated"] and not report["saved"]:
+            log.error("the path record was restated in memory and NOT written "
+                      "to %s; the file still carries the withdrawn figures",
+                      self.path)
         return len(self.reflections.resolved)
 
     def _restore_calibration(self, raw: dict | None) -> None:
