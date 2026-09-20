@@ -309,8 +309,13 @@ def quotes_struck_at(ingest_ts: dt.datetime,
       repriced value *down* -- the struck instant is never after the ingest
       instant, so the solved volatility is never higher -- and it did, on
       **100.0%** of them, by a median of **-0.057% of mid** (-$0.0031 against a
-      $15-46 round trip). Immaterial, and that is a population statistic.
-    * Inside open+0-15m: a median **-5.18% of mid** and as much as -18.2%.
+      $15-46 round trip) and a worst case of -2.1%. Immaterial, and that one IS
+      a population statistic. (The report of this work said "196,761 in-session
+      traded-band rows" for this figure. 196,761 is the in-session band; the
+      -0.057% is over the 196,616 of them outside the opening window, and the
+      other 145 are the bullet below. The two were quoted as one.)
+    * Inside open+0-15m: a median **-5.18% of mid** (-$0.2577) and as much as
+      -18.2%.
       **This is NOT a population statistic and must not be read as one.** It is
       145 banded rows from the same 9 snapshots on 2 days described above. The
       arithmetic on those 145 rows is right; the sample is far below the floor,
