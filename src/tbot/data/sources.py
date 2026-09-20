@@ -29,6 +29,7 @@ import time
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from urllib.parse import urlsplit
 
 from tbot.data.chain import ChainSnapshot, parse_cboe
 from tbot.data.chain_router import SourceNotDue
@@ -1119,6 +1120,51 @@ fires, so it costs the cycle the cap and nothing more.
 # 485-487 items on every one of those ten cycles, capped or not.
 _PENDING: dict[str, cf.Future] = {}
 
+# Which member of a shared-host group gets first refusal on that host's slot.
+#
+# **Two of three feeds never fetched once.** `_claim_slot` gives the host's next
+# request to whoever asks first, and whoever asks first is whoever the pool
+# started first, which is submission order. Measured on the three `nhtsa_*`
+# specs over 60 cycles with a floor above the fetcher's blocking threshold:
+# `nhtsa_model_y` won all 15 available slots and the other two won none -- so
+# two thirds of the recall coverage was a component built, tested and never
+# called, and the health panel would have shown both as UNKNOWN for ever while
+# nothing looked wrong.
+#
+# Incremented per stage rather than derived from the clock so it advances once
+# per poll however fast the caller is going. Only the *submission* order moves;
+# the reduction still walks `specs`, so what a cycle returns is unchanged.
+_TURN = 0
+
+
+def _submission_order(enabled: list[SourceSpec], turn: int) -> list[SourceSpec]:
+    """``enabled``, with each shared-host group rotated by ``turn``.
+
+    Feeds on their own host keep their position exactly -- a group of one
+    rotates to itself -- because the order of the rest is what decides which
+    feeds are in the first wave of workers, and that should not wander from
+    cycle to cycle for feeds that are not competing for anything. Only a group
+    actually contending for one host's slot moves, and it moves as a block, so
+    its members take the slot in turn instead of by list position.
+
+    Rotating the whole list would share the slot equally well and would also
+    reshuffle the wave every cycle, which is why this is per host group rather
+    than global.
+    """
+    groups: dict[str, list[int]] = {}
+    for index, spec in enumerate(enabled):
+        groups.setdefault(urlsplit(spec.url).netloc, []).append(index)
+
+    order = list(range(len(enabled)))
+    for positions in groups.values():
+        if len(positions) < 2:
+            continue
+        offset = turn % len(positions)
+        rotated = positions[offset:] + positions[:offset]
+        for slot, source in zip(positions, rotated, strict=True):
+            order[slot] = source
+    return [enabled[i] for i in order]
+
 _POOL: cf.ThreadPoolExecutor | None = None
 _POOL_WORKERS = 0
 _POOL_LOCK = threading.Lock()
@@ -1217,9 +1263,15 @@ def fetch_news(
     cap = max(0.0, float(stage_deadline_s))
     deadline = time.monotonic() + cap
 
+    global _TURN
     enabled = [spec for spec in specs if spec.enabled]
     futures: dict[str, cf.Future] = {}
-    for spec in enabled:
+    # Submitted in rotated order so a host with more than one feed on it does
+    # not hand its only slot to the same feed for ever -- see `_TURN`. The
+    # reduction below still walks `enabled`, so this changes who asks first and
+    # nothing about what this function returns.
+    _TURN += 1
+    for spec in _submission_order(enabled, _TURN):
         pending = _PENDING.get(spec.name)
         if pending is None:
             pending = _pool(workers).submit(_poll_one, fetcher, spec, now)
