@@ -175,9 +175,23 @@ def _as_of(last_trade: str | None, fallback: dt.datetime) -> tuple[dt.datetime, 
 _CLAMP_LOOKBACK_DAYS = 12
 """How far back to walk for the last session close. Never a hard-coded list.
 
-Four calendar days is the longest closure the NYSE schedule produces -- a
-holiday abutting a weekend -- and twelve leaves room for a closure this
-repository has not seen without ever becoming an unbounded loop inside a cycle.
+An earlier draft said "four calendar days is the longest closure the NYSE
+schedule produces". That was recalled, and it is wrong. From primary sources:
+after the September 11 2001 attacks the equities and options markets did not
+reopen until **Monday September 17** (SEC testimony, 2001-09-26,
+``sec.gov/news/testimony/092601tshlp.htm``: "equities and options markets on
+Monday, September 17 ... all U.S. securities markets resumed trading without
+incident"), and the last session before was Monday September 10. A probe
+walking back a day at a time from the Sunday needs **six** steps to reach it.
+Hurricane Sandy closed the exchange on Monday 2012-10-29 and Tuesday
+2012-10-30, reopening Wednesday the 31st, which is four calendar days without
+a session and four probes back from the Tuesday.
+
+Twelve is therefore double the longest closure in the modern record rather
+than triple the longest one anybody remembered, and it still cannot become an
+unbounded loop inside a cycle. The constant did not change; only the reason
+written beside it, which was a recalled figure in a repository whose standing
+rule is to check primary sources.
 """
 
 
@@ -197,22 +211,48 @@ def quotes_struck_at(ingest_ts: dt.datetime,
     recorded option book were solved outside 09:30-16:00 Eastern.
 
     MEASURED against Cboe's published greeks, on the 321 contracts the two
-    sources shared in the tradeable band (1-45 DTE, ``|delta|`` 0.08-0.65) of
-    the last book of the week, taken 01:23 Eastern on the Sunday:
+    sources shared in the tradeable band (1-45 DTE, ``|delta|`` 0.08-0.65).
+
+    **The instant is part of the measurement and an earlier draft omitted it**,
+    which is why this docstring once said "14x" while the report of the same
+    work said "13.6x". Both were real; neither said when. The shipped instant
+    drifts away from a book that is frozen at Friday's close, so the ratio
+    grows all weekend. The whole curve, each row a named snapshot replayed from
+    the recorded option book against ``cboe_delayed@2026-09-20T01:47:15``:
+
+    ======================  =====  ============  ============  ==========
+    nasdaq book ingested    n      ``|iv|`` as   ``|iv|``      ratio
+    (Eastern)                      shipped       clamped
+    ======================  =====  ============  ============  ==========
+    2026-09-19 16:03:49     321    0.0154        0.0016        9.8x
+    2026-09-19 19:49:31     321    0.0182        0.0016        11.5x
+    2026-09-19 23:53:11     321    0.0212        0.0016        13.1x
+    2026-09-20 03:38:34     321    0.0239        0.0017        14.1x
+    ======================  =====  ============  ============  ==========
+
+    The clamped column barely moves because the clamp resolves all four of
+    those books to the same instant, Friday 2026-09-18 16:00 Eastern. Quote one
+    ratio from this and you are quoting a clock, so: **9.8x to 14.1x across one
+    weekend**, and the honest summary is that the error IS the distance between
+    ingest and the close, which the clamp removes.
+
+    At the last of those instants, the three candidate pricings side by side:
 
     ===========================  ===============  ============  ==============
     priced at                    ``|iv|`` median  ``|iv|`` p90  vega / vendor
     ===========================  ===============  ============  ==============
-    ``ingest_ts`` (as shipped)   0.0223           0.0588        0.9430
-    ``ingest_ts`` - 900s         0.0221           0.0582        0.9433
-    the clamp below              **0.0016**       **0.0052**    **0.9932**
+    ``ingest_ts`` (as shipped)   0.0239           0.0641        0.9394
+    ``ingest_ts`` - 900s         0.0238           0.0635        0.9398
+    the clamp below              **0.0017**       **0.0053**    **0.9931**
     ===========================  ===============  ============  ==============
 
-    A **14x** reduction from moving one timestamp, and the middle row is why the
-    clamp exists rather than a bare subtraction: over a weekend 900 seconds buys
-    nothing. By tenor bucket the worst of it is at the front, where this bot
-    trades: at 1-2 DTE ``|iv|`` runs 0.1018 as shipped against 0.0061 clamped,
-    and vega is **27.5% low** against 1.0% low.
+    The middle row is why the clamp exists rather than a bare subtraction: over
+    a weekend 900 seconds buys nothing. By tenor bucket the worst of it is at
+    the front, where this bot trades: at 1-2 DTE (n=14) ``|iv|`` runs 0.0633 to
+    0.1133 as shipped across that weekend against 0.0058-0.0062 clamped, and
+    vega is **19.2% to 29.7% low** against 1.0% low. The single "27.5% low"
+    this docstring used to carry, and the report's "28.7%", are two points on
+    that one drift and neither was labelled with its instant.
 
     The clamp: take ``ingest_ts - delay_s``, and if that instant is not inside a
     trading session, move it back to the **last session close at or before it**,
@@ -220,31 +260,76 @@ def quotes_struck_at(ingest_ts: dt.datetime,
     closure, not the half day a casual reading assumes, and 2026 has two 13:00
     closes, so the close this returns is that session's own.
 
-    **The pre-open window is not an edge case, it is measured.** At 09:35
-    Eastern ``ingest_ts - 900s`` is 09:20, before the bell, and the clamp sends
-    it back to the previous close. That is what the feed actually does: on
-    2026-09-17 and 2026-09-18 every Nasdaq book taken between the open and
-    open+15 minutes was **100.0% identical, mid for mid**, to the last book of
-    the previous session, and the first book after open+15 minutes was **0.0%**
-    identical. The delayed feed really is still publishing yesterday, and this
-    is the only code in the tree that says so.
+    **The pre-open window is a STATED CONSERVATIVE ASSUMPTION, not a
+    finding**, and an earlier draft of this docstring got that backwards. At
+    09:35 Eastern ``ingest_ts - 900s`` is 09:20, before the bell, and the clamp
+    sends it back to the previous close.
 
-    **What it costs the trading path, measured on 196,761 in-session
-    traded-band rows of the recorded book.** The correction can only ever move
-    a repriced value *down* -- the struck instant is never after the ingest
-    instant, so the solved volatility is never higher, and a lower volatility
-    at an unchanged tenor is a lower theoretical value -- and it did, on
-    **100.0%** of them. Outside the opening window the move is a median
-    **-0.057% of mid** (-$0.0031 against a $15-46 round trip), which is
-    immaterial. Inside open+0-15m it is a median **-5.18% of mid** and as much
-    as -18.2%, which is the fifteen minutes when the book is provably last
-    session's. It withdraws trades there; it cannot add one anywhere.
+    What the draft claimed, in bold, as the measured justification: "on
+    2026-09-17 and 2026-09-18 **every** Nasdaq book taken between the open and
+    open+15 minutes was 100.0% identical, mid for mid, to the last book of the
+    previous session, and the first book after open+15 minutes was 0.0%
+    identical."
+
+    What the recorded book actually contains, recounted: that window holds
+    **238 rows across 9 snapshots on 2 days** -- 145 of them in the traded band
+    -- out of 1,526,207 Nasdaq rows. **0.0156% of the record.** "Every Nasdaq
+    book" is nine books, and each of the nine shares only **20 to 41** contracts
+    with the previous session's, because the feed publishes a stub during the
+    opening and a full book afterwards. The "0.0% identical" contrast is the
+    comparison of two books.
+
+    Nine snapshots is below this repository's sample floor of thirty, so it is
+    reported as insufficient and **not** as a finding. The direction is
+    striking and is recorded as such -- 100.0% identical on 20-41 shared
+    contracts in all nine, then 0.0% on 538-558 shared contracts in the very
+    next book, with the spot having moved $9.61 meanwhile -- but nine is nine.
+
+    The clamp applies in that window anyway, and this is why: if the window is
+    unresolved, the two available readings are "the book may be last session's"
+    and "the book is live". Pricing it as live is the optimistic reading and it
+    is silent; pricing it at the last close is the conservative one and it is
+    stated here. **Unknown is not zero.** What the nine snapshots buy is not
+    the decision -- they are evidence that the conservative reading is the
+    likely one, not the reason the conservative reading was chosen.
+
+    **The clamp is discontinuous at open+15m, and that was not stated either.**
+    At 09:44 Eastern the pricing instant is the previous close; at 09:46 it is
+    09:31 today. For a 1-DTE contract that is a multiple-fold change in ``T``
+    between two cycles a minute apart, and every greek steps with it. That is
+    honest -- the feed's own content steps at the same place, from 100.0%
+    identical to 0.0% -- but a reader must not be surprised by it, and a
+    smoother rule would be inventing a transition nothing has measured.
+
+    **What it costs the trading path.** Two populations, and they must not be
+    quoted as one:
+
+    * Outside the opening window, on **196,616 in-session traded-band rows**
+      across 561 snapshots on 3 days: the correction can only ever move a
+      repriced value *down* -- the struck instant is never after the ingest
+      instant, so the solved volatility is never higher -- and it did, on
+      **100.0%** of them, by a median of **-0.057% of mid** (-$0.0031 against a
+      $15-46 round trip). Immaterial, and that is a population statistic.
+    * Inside open+0-15m: a median **-5.18% of mid** and as much as -18.2%.
+      **This is NOT a population statistic and must not be read as one.** It is
+      145 banded rows from the same 9 snapshots on 2 days described above. The
+      arithmetic on those 145 rows is right; the sample is far below the floor,
+      and the least-evidenced number in this module is the only one that moves
+      P&L. It withdraws trades there; it cannot add one anywhere.
+
+    Since 2026-09-20 the same 9 snapshots also drive a refusal rather than only
+    a lower theo: :attr:`tbot.data.chain.ChainSnapshot.priced_age_s` reports
+    that window as 17.5-17.8 hours old and ``r9_quote_freshness`` refuses it
+    against a 1,200-second ceiling. That is a consequence of the clamp rather
+    than a second judgement -- a book cannot be priced at Thursday's close and
+    gated as 900 seconds old -- but it rests on the same nine snapshots and is
+    named here so nobody has to find that out from the diff.
 
     **The honest limit.** Intraday this changes almost nothing, and the reason
     to do it is the record rather than the cycle: over 19,666 in-session rows
     the solved volatility moves by a median of **0.000153** and vega by
     **0.04%**. The cost was confined to out-of-session solves and the shortest
-    tenors, and that is where the whole of the 14x lives.
+    tenors, and that is where the whole of the 9.8x-14.1x lives.
 
     A calendar that cannot answer returns the unclamped instant rather than
     raising: a cycle never raises, and ``ingest_ts - delay_s`` is still strictly

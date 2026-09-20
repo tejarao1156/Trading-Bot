@@ -32,8 +32,10 @@ from tbot.compute.greeks import (
     implied_vol,
 )
 from tbot.compute.timeto import years_to_expiry
+from tbot.data import nasdaq_chain
 from tbot.data.chain import ChainSnapshot, parse_cboe
 from tbot.data.nasdaq_chain import (
+    _CLAMP_LOOKBACK_DAYS,
     ASSUMED_DELAY_S,
     parse_nasdaq,
     quotes_struck_at,
@@ -654,3 +656,98 @@ def test_a_book_cboe_priced_itself_is_not_aged_by_a_solve_that_never_ran():
     assert yahoo.data_age_s == pytest.approx(900.0)
     assert yahoo.quote_age_for(yahoo.quotes[0]) == pytest.approx(900.0), (
         "the pricing instant LOWERED a declared age; it may only raise one")
+
+
+def test_nine_snapshots_were_reported_as_every_nasdaq_book():
+    """A 9-snapshot sample was written up as a population, in bold.
+
+    The claim: "on 2026-09-17 and 2026-09-18 **every** Nasdaq book taken
+    between the open and open+15 minutes was 100.0% identical, mid for mid, to
+    the last book of the previous session". Recounted in the recorded option
+    book, that window holds **238 rows across 9 snapshots on 2 days** -- 145 of
+    them in the traded band -- out of 1,526,207 Nasdaq rows. 0.0156% of the
+    record, and each of the nine shares only 20-41 contracts with the previous
+    session's book.
+
+    Nine is below this repository's sample floor of thirty, so the docstring
+    must report it as insufficient rather than as a finding, and must not
+    present the -5.18% / -18.2% opening-window move as a population statistic
+    when the 196,616-row out-of-window figure beside it genuinely is one.
+
+    The clamp itself is NOT withdrawn: pricing a book that may be last
+    session's as though it were live is the optimistic reading and it is
+    silent, which is the thing this repository forbids. What is withdrawn is
+    calling nine snapshots a measurement of every book.
+
+    This reads the shipped docstring because that is where the claim lives and
+    where the next reader will find it. A number in prose that no test reads is
+    free to drift back.
+    """
+    # Whitespace-normalised, because a docstring rewraps and a claim must not
+    # be able to escape this guard by moving one word onto the next line.
+    # The first attempt at this test did exactly that and survived its own
+    # mutation.
+    doc = " ".join((quotes_struck_at.__doc__ or "").split())
+
+    # "every Nasdaq book" may appear ONCE and only as a quotation of the
+    # withdrawn claim, with the recount immediately after it. Forbidding the
+    # string outright would forbid recording what was withdrawn, and a claim
+    # quietly deleted teaches nobody anything.
+    assert doc.count("every Nasdaq book") <= 1, (
+        "the withdrawn claim appears more than once")
+    if "every Nasdaq book" in doc:
+        before, after = doc.split("every Nasdaq book", 1)
+        assert before.endswith("**"), (
+            "the claim is stated in this docstring's own voice, not quoted")
+        assert "What the draft claimed" in before, (
+            "the withdrawn claim is no longer marked as withdrawn")
+        assert "What the recorded book actually contains" in after, (
+            "the withdrawn claim is not followed by the recount")
+    for figure in ("238 rows across 9 snapshots on 2 days",
+                   "0.0156% of the record",
+                   "below this repository's sample floor of thirty",
+                   "20 to 41",
+                   "not** as a finding"):
+        assert figure in doc, f"the docstring no longer states {figure!r}"
+
+    # The two populations must be distinguished, not quoted as one.
+    assert "196,616" in doc, "the out-of-window population lost its count"
+    window = doc[doc.index("-5.18%"):]
+    assert "NOT a population statistic" in window, (
+        "the opening-window move is presented as a population statistic")
+    assert "145 banded rows" in window and "9 snapshots" in window
+
+    # And the conservative assumption is stated as an assumption.
+    assert "STATED CONSERVATIVE ASSUMPTION" in doc
+    assert "Unknown is not zero" in doc
+    # The discontinuity the review found unstated.
+    assert "discontinuous at open+15m" in doc
+
+
+def test_the_longest_nyse_closure_was_recalled_from_memory():
+    """"Four calendar days is the longest closure the NYSE schedule produces."
+
+    Wrong, and this repository's standing rule is to check primary sources.
+    The SEC's own testimony of 2001-09-26 records that the equities and options
+    markets did not resume until Monday September 17 2001; the last session
+    before the attacks was Monday September 10, so a probe walking back one day
+    at a time needs SIX steps, not four. Hurricane Sandy closed 2012-10-29 and
+    2012-10-30, four calendar days without a session.
+
+    The constant is 12 and did not change, so there was never a functional bug.
+    What changed is that the reason beside it is now checkable, and this test
+    also proves the constant really does clear the longest closure on record.
+    """
+    module = pathlib.Path(nasdaq_chain.__file__).read_text()
+    block = module[module.index("_CLAMP_LOOKBACK_DAYS = "):]
+    block = block[:block.index('"""', block.index('"""') + 3)]
+
+    assert "Four calendar days is the longest closure" not in block, (
+        "the recalled figure is back")
+    assert "September 17" in block and "sec.gov" in block, (
+        "the primary source for the 2001 closure is not cited")
+    assert "2012-10-29" in block, "the Sandy closure is not stated"
+    # Six probes is the worst the record holds, and the constant doubles it.
+    assert _CLAMP_LOOKBACK_DAYS == 12
+    assert _CLAMP_LOOKBACK_DAYS >= 2 * 6, (
+        "the lookback no longer clears twice the longest closure on record")
