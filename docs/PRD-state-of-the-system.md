@@ -120,6 +120,23 @@ tell 900 seconds from 31 hours.**
 
 ---
 
+## 4b. 🧠 The learning rate — audited separately, five gaps
+
+**The rate mechanism is correct and must not be changed.** It moves toward the
+Wilson *lower bound*, never the observed rate — exactly the repo's rule.
+
+| gap | measured |
+|---|---|
+| **Nothing has ever adapted** | `MIN_INDEPENDENT = 30`; both paths at **n=4** and **n=3**, `adapted=False`. Every trade ever made used the untouched 0.55 prior. **~5 weeks to the floor** at 2.3 outcomes/day — and only if it trades |
+| **6 of 13 round trips missing** | Only **7** graded outcomes exist. **46% of the evidence never reaches the learner** |
+| **The inflated figure survives in the store** | `lessons.json` still holds `net_after_costs = 710.17`; true ≈ **$228.67**. Withdrawn from the API, not from disk |
+| **`independent_n` can never collapse** | Reports **108** independent observations where there are **3** — Wilson **6× too narrow** |
+| **One market sampled N times** | 3 trading days. Reaching the floor is necessary, not sufficient |
+
+Full detail and the implementation plan: **`docs/PRD-fixes-today.md`**.
+
+---
+
 ## 5. ✅ FIXABLE RIGHT NOW — free, no vendor, no subscription
 
 Ranked by (value to making money) ÷ (risk of breaking something).
