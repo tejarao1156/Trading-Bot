@@ -11,6 +11,16 @@ Two properties matter more than the details:
   measured by content freshness against the feed's own expected cadence, never by
   status code. This was observed live: two feeds returned valid XML whose newest
   item was over a year old.
+* **A feed returning HTTP 200 with *nothing in it* is not healthy either.** That
+  is the other half of the same rule and it went unimplemented for months:
+  ``bing_news`` answered 200 with 662 bytes and zero items while supplying 90.5%
+  of the news corpus, and this module called it HEALTHY. See
+  :attr:`SourceHealth.consecutive_unusable`.
+* **A shut market is not a dead feed.** Cadences are weekday figures, and judging
+  one against a weekend marked ``marketwatch`` and the *critical* ``cboe_delayed``
+  DEAD at 05:20 UTC on Sunday 2026-09-20 -- which routes the ladder to
+  L2_DEFENSIVE, where ``may_open`` is False and ``size_multiplier`` is 0.0. Not
+  half size: no entries at all. See :meth:`SourceHealth.effective_staleness_s`.
 * **Downgrades are immediate, upgrades are not.** A flapping feed must not
   oscillate the system into and out of trading, so recovery requires the
   condition to hold for consecutive observations.
@@ -130,11 +140,50 @@ class SourceHealth:
     last_failure: dt.datetime | None = None
     last_content_ts: dt.datetime | None = None
     consecutive_failures: int = 0
+    consecutive_unusable: int = 0
+    """Successful fetches in a row that yielded nothing a consumer could use.
+
+    "A 200 response is not health" has two halves and only one was implemented.
+    The first -- a 200 carrying old content -- is the staleness check below. The
+    second is a 200 carrying *nothing*, and it was invisible: ``bing_news``
+    answers HTTP 200 with 662 bytes and **zero items**, and because
+    :meth:`record_success` was told only that the request worked, the panel
+    reported it HEALTHY while it supplied 90.5% of the news corpus.
+
+    It looked healthy through the staleness check too, and that is the subtle
+    part: an empty parse leaves ``last_content_ts`` frozen at the last real one,
+    so the age creeps up from a *recent* stamp rather than jumping, and against
+    a 30,600s cadence it sat at 0.94 of the limit for hours (measured live at
+    05:20 UTC on 2026-09-20: staleness 28,753s, status ``healthy``).
+
+    Counted rather than latched, because a single empty poll is not a failure --
+    a feed is allowed to be quiet, and a truncated body happens. Three in a row
+    is the same threshold ``consecutive_failures`` already uses for DEAD, and it
+    degrades rather than kills: the feed is answering, and what is wrong is what
+    it is answering with.
+    """
     attempts_1h: int = 0
     errors_1h: int = 0
     detail: str = ""
 
-    def record_success(self, now: dt.datetime, content_ts: dt.datetime | None = None) -> None:
+    unusable_limit: int = 3
+    """Consecutive empty parses before the source is degraded. See above."""
+
+    def record_success(self, now: dt.datetime,
+                       content_ts: dt.datetime | None = None,
+                       *, usable: bool | None = None) -> None:
+        """Record a request that worked, and what came back in it.
+
+        ``usable`` is the second half of "a 200 is not health": ``True`` when
+        the body parsed into something a consumer can actually use, ``False``
+        when it parsed into nothing at all.
+
+        ``None`` is the default and it means **the caller did not say**, not
+        "nothing came back". Unknown is not zero: the 304 path knows only that
+        the host answered, and the chain path reports usability through the
+        router's own attempt record instead. Neither may be read as an empty
+        body, so neither touches the counter in either direction.
+        """
         self.last_success = now
         self.consecutive_failures = 0
         self.attempts_1h += 1
@@ -144,6 +193,10 @@ class SourceHealth:
         # `detail: "HTTP 404"` -- answering again, while the dashboard still
         # showed the error from an earlier attempt.
         self.detail = ""
+        if usable is True:
+            self.consecutive_unusable = 0
+        elif usable is False:
+            self.consecutive_unusable += 1
         if content_ts is not None:
             self.last_content_ts = content_ts
 
@@ -155,9 +208,101 @@ class SourceHealth:
         self.detail = detail
 
     def staleness_s(self, now: dt.datetime) -> float | None:
+        """Wall-clock seconds since the newest content this source published."""
         if self.last_content_ts is None:
             return None
         return (now - self.last_content_ts).total_seconds()
+
+    # ------------------------------------------------------- session-aware age
+    def cadence_is_intrasession(self, now: dt.datetime) -> bool:
+        """Whether this source's declared cadence was measured inside sessions.
+
+        The test is the exchange calendar's own: a cadence **shorter than one
+        regular session**. It is not a preference. A feed whose ninetieth
+        -percentile inter-item gap is 1,440 seconds publishes roughly sixteen
+        times in a single session, so the window those gaps were measured over
+        cannot have contained a night, let alone a weekend -- the figure is a
+        *weekday publishing* cadence. ``pr_newswire``'s note in ``sources.py``
+        records exactly that provenance: "p90 inter-item gap 960s" taken across
+        the twenty items the feed returns.
+
+        A cadence *longer* than a session is the opposite case and must be left
+        alone. ``electrek`` declares 146,880s from a measured 1.7 items a day:
+        that number already contains every night between those items, so
+        subtracting closed hours from the elapsed side would count the same
+        closure twice and could leave a genuinely abandoned feed reading healthy
+        for a month.
+
+        Never raises, and the fallback is ``False`` -- the stricter reading, in
+        which the wall clock is used unchanged.
+        """
+        try:
+            from tbot.market_calendar import ET, regular_session_seconds
+            session_s = regular_session_seconds(now.astimezone(ET).date())
+        except Exception:                       # a cycle never raises
+            return False
+        if session_s is None:
+            return False
+        return float(self.expected_gap_s) < session_s
+
+    def effective_staleness_s(self, now: dt.datetime) -> float | None:
+        """The age the content-age check should actually judge, in seconds.
+
+        For a weekday-cadence source this is the wall clock **with the hours
+        the exchange was shut removed**, because press releases do not go out at
+        weekends and a cadence measured on a weekday says nothing about a
+        Sunday. For every other source it is the wall clock unchanged.
+
+        Measured, live, at 05:20 UTC on Sunday 2026-09-20: ``marketwatch``
+        12,916s of wall clock against a 1,440s cadence -- 9.0x, DEAD -- and
+        **0 seconds** of market time; ``cboe_delayed`` 13,681s against 900s --
+        15.2x, DEAD, and *critical*, which routes the ladder to L2_DEFENSIVE
+        where ``may_open`` is False and ``size_multiplier`` is 0.0.
+
+        This does not make a feed unkillable over a weekend. Request success is
+        untouched -- three consecutive failures are still DEAD, at any hour --
+        and a feed that stopped publishing at Friday 10:00 still carries six
+        hours of market time into Monday and still dies. What stops accruing is
+        only the part of the clock in which nothing was ever going to publish.
+
+        Never raises: a health check that throws takes the cycle's ladder with
+        it. On any failure the wall clock is returned, which is the strict
+        reading.
+        """
+        wall = self.staleness_s(now)
+        if wall is None or self.last_content_ts is None:
+            return None
+        try:
+            if not self.cadence_is_intrasession(now):
+                return wall
+            from tbot.market_calendar import market_seconds_between
+            return min(wall, market_seconds_between(self.last_content_ts, now))
+        except Exception:                       # a cycle never raises
+            return wall
+
+    def staleness_basis(self, now: dt.datetime) -> str:
+        """Which clock :meth:`effective_staleness_s` used, in words for the page.
+
+        Served and rendered, not merely computed: a dashboard that silently
+        stopped ageing a feed over the weekend would be the "looks fine while
+        the feed is dead" failure wearing the fix's clothes.
+        """
+        try:
+            if self.last_content_ts is None:
+                return "no content has been read from this source yet"
+            if self.sparse:
+                return "sparse: judged on request success, not content age"
+            if not self.cadence_is_intrasession(now):
+                return ("wall clock: this cadence is longer than one session, "
+                        "so it already spans closed hours")
+            wall = self.staleness_s(now) or 0.0
+            eff = self.effective_staleness_s(now) or 0.0
+            if eff >= wall - 1.0:
+                return "market hours only: the market has been open throughout"
+            return (f"market hours only: {eff:,.0f}s of the {wall:,.0f}s "
+                    f"elapsed fell inside a session; the rest was a shut market")
+        except Exception:                       # display only; never a 500
+            return "the staleness basis could not be determined"
 
     def status(self, now: dt.datetime, *, stale_multiple: float = 5.0,
                error_rate_limit: float = 0.20) -> Status:
@@ -173,12 +318,22 @@ class SourceHealth:
             return Status.DEAD
 
         if not self.sparse:
-            stale = self.staleness_s(now)
+            # The session-aware age, not the wall clock. A weekday cadence
+            # judged against a weekend is what marked two answering feeds DEAD
+            # and a critical one with them; see `effective_staleness_s`.
+            stale = self.effective_staleness_s(now)
             if stale is not None and stale > self.expected_gap_s * stale_multiple:
                 # HTTP 200 with old content is the failure mode that looks healthy.
                 return Status.DEAD
             if stale is not None and stale > self.expected_gap_s * 2:
                 return Status.DEGRADED
+
+        # The other half of "a 200 response is not health": a body that parsed
+        # into nothing a consumer can use. Placed after the age checks so a
+        # source that is both empty and ancient still reports the worse of the
+        # two, and it degrades rather than kills because the host is answering.
+        if self.consecutive_unusable >= self.unusable_limit:
+            return Status.DEGRADED
 
         if self.attempts_1h >= 5 and (self.errors_1h / self.attempts_1h) > error_rate_limit:
             return Status.DEGRADED

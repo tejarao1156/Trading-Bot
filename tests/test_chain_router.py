@@ -293,14 +293,25 @@ def test_chain_health_measures_content_age_not_request_recency():
 
 
 def test_the_dead_branch_can_fire_once_the_age_is_honest():
-    """The check exists precisely for a source that answers with old content."""
+    """The check exists precisely for a source that answers with old content.
+
+    Pinned to a *mid-session* instant rather than ``now``. It used to read the
+    wall clock, which made it a test of the day it was run on: staleness is
+    session-aware since ``effective_staleness_s``, so a hundred minutes of a
+    Sunday is a hundred minutes in which no exchange was open and the source is
+    correctly not dead. Run on a Saturday the old spelling asserted the
+    opposite of the rule. 15:00 ET on Thursday 2026-09-03 is 6,000 seconds
+    after 13:20 ET the same afternoon, so the age under test is 6,000 seconds
+    of market time and the branch is exercised for the reason it was written.
+    """
     import datetime as dt
 
+    from tbot.market_calendar import ET
     from tbot.ops.health import SourceRegistry, Status
 
     reg = SourceRegistry()
     reg.register("cboe_delayed", critical=True, expected_gap_s=900)
-    now = dt.datetime.now(dt.UTC)
+    now = dt.datetime(2026, 9, 3, 15, 0, tzinfo=ET)
     h = reg.get("cboe_delayed")
 
     h.record_success(now, content_ts=now - dt.timedelta(seconds=30))
