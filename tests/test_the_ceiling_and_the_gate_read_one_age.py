@@ -340,6 +340,15 @@ def _field_docstring(module_path: str, cls: str, field: str) -> str:
 
 NO_MIRROR_YET = "R9 does not read that floor yet"
 
+# Every spelling of "the calendar floor" this repository has. A tripwire that
+# knew only ONE of them would stay green while R9 gained the floor by the other
+# name -- and that is not hypothetical: the risk branch floors R9 with
+# `seconds_since_last_close`, which computes the same fact as `age_at_least_s`
+# and was written independently, in the same file, at the same time. Checking
+# one name would have let the very drift this file exists for walk straight
+# past it.
+FLOOR_FUNCTIONS = ("age_at_least_s", "seconds_since_last_close")
+
 
 def test_the_ceiling_does_not_claim_a_mirror_that_r9_has_not_got():
     """The claim and the code, held to each other in BOTH directions.
@@ -356,19 +365,27 @@ def test_the_ceiling_does_not_claim_a_mirror_that_r9_has_not_got():
     paragraph explaining a divergence that no longer exists is the next version
     of the same lie. One line to update, and the build tells you rather than
     trusting anyone to remember.
+
+    Checked against **every** spelling of the floor, not just this module's.
     """
     from tbot.risk.rules import r9_quote_freshness
 
     doc = _field_docstring("src/tbot/data/chain_router.py",
                            "ChainRouter", "max_age_s")
-    r9_floors = "age_at_least_s" in _calls_in(r9_quote_freshness)
+    called = _calls_in(r9_quote_freshness)
+    r9_floors = any(f in called for f in FLOOR_FUNCTIONS)
 
     if r9_floors:
         assert NO_MIRROR_YET not in doc, (
             "R9 now reads the calendar floor, so the ceiling and the gate DO "
             "mirror each other -- and max_age_s still carries the paragraph "
             "saying they do not. Delete it; the divergence it describes is "
-            "over. (This failure is the handover from PRD 4.3's R9 half.)")
+            "over. (This failure is the handover from PRD 4.3's R9 half.) "
+            "AND CHECK WHICH FLOOR IT READ: if R9 calls "
+            "`seconds_since_last_close` while the router calls "
+            "`age_at_least_s`, the gates agree today by coincidence and not "
+            "by construction -- two implementations of one calendar fact is "
+            "the copy this whole file exists to prevent. Consolidate them.")
     else:
         assert NO_MIRROR_YET in doc, (
             "max_age_s claims a mirror R9 has not got. r9_quote_freshness does "
