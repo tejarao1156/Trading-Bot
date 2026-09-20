@@ -281,8 +281,14 @@ def test_resolve_due_scores_a_win_at_the_bid_not_the_mid(conn, book, tmp_path):
 
 
 def test_resolve_due_marks_unknown_with_no_book_nearby(conn, tmp_path):
-    """No snapshot anywhere near the exit instant: UNKNOWN, not dropped and
-    not scored as a loss."""
+    """No snapshot near the exit instant, and the book had its chance: UNKNOWN.
+
+    Not dropped, and not scored as a loss. The prediction is only scored once
+    waiting can no longer help -- here, once the grace has elapsed -- because
+    "the book holds nothing for this instant" and "the book has not been
+    written this far yet" are opposite claims. See
+    `test_a_prediction_is_not_scored_unknown_against_a_book_not_yet_written`.
+    """
     cfg = load_config(env={})
     result = _result([(_intent(), _allowed())])
     shadow_loop.record_forward_cycle(conn, result, config=cfg, spot=400.0,
@@ -290,16 +296,98 @@ def test_resolve_due_marks_unknown_with_no_book_nearby(conn, tmp_path):
     hold = shadow_loop.hold_hours(cfg)
     exit_at = AT + dt.timedelta(hours=hold)
 
-    summary = shadow_loop.resolve_due(conn, str(tmp_path),
-                                      now=exit_at + dt.timedelta(minutes=1))
+    late = exit_at + dt.timedelta(seconds=shadow_loop.LATE_BOOK_GRACE_S + 60)
+    summary = shadow_loop.resolve_due(conn, str(tmp_path), now=late)
     assert summary.resolved == 1
     assert summary.unknown == 1
+    assert summary.deferred == 0
     assert summary.wins == 0 and summary.losses == 0
 
     row = shadow_db.load_shadow_predictions(conn)[0]
     assert row.resolution == "UNKNOWN"
     assert row.resolved is True, "scored so it is not rechecked forever"
     assert row.pnl_dollars is None and row.exit_price is None
+
+
+def test_a_prediction_is_not_scored_unknown_against_a_book_not_yet_written(
+        conn, tmp_path):
+    """Seven live rows were scored unknowable against data that existed.
+
+    The option book recorder compacts every 30 cycles -- up to half an hour of
+    snapshots in a buffer -- and `resolve_due` runs on the cycle right after a
+    hold elapses. It found nothing in parquet, wrote
+    `resolution="UNKNOWN", resolved=1`, and never looked again.
+
+    MEASURED on the live store, read-only 2026-09-20. ALL SEVEN resolved
+    UNKNOWN rows have a usable bid in the book within tolerance, and every one
+    of them lives in a parquet part written AFTER the pass that gave up:
+
+        id 3  11:54:00 ET  nearest 20.2s bid 1.34  part written +1.8 min
+        id 4  12:12:03 ET  nearest 48.8s bid 0.72  part written +16.7 min
+        id 5  12:16:04 ET  nearest  9.6s bid 1.56  part written +12.7 min
+        id 8  12:23:05 ET  nearest 21.4s bid 1.02  part written +5.7 min
+        id 9  12:24:05 ET  nearest 21.3s bid 0.80  part written +4.7 min
+
+    Three of them are on `TSLA260928C00390000`, the contract the account
+    actually bought that morning.
+    """
+    cfg = load_config(env={})
+    result = _result([(_intent(), _allowed())])
+    shadow_loop.record_forward_cycle(conn, result, config=cfg, spot=400.0,
+                                     spot_source="cboe_delayed")
+    hold = shadow_loop.hold_hours(cfg)
+    exit_at = AT + dt.timedelta(hours=hold)
+
+    # One minute after the hold elapsed, exactly as the live loop asks. The
+    # book has not been compacted this far yet.
+    summary = shadow_loop.resolve_due(conn, str(tmp_path),
+                                      now=exit_at + dt.timedelta(minutes=1))
+    assert summary.deferred == 1, (
+        "the prediction was scored against a book that has not been written "
+        "as far as its exit instant; that is a permanent UNKNOWN on data that "
+        "arrives minutes later")
+    assert summary.resolved == 0 and summary.unknown == 0
+
+    row = shadow_db.load_shadow_predictions(conn)[0]
+    assert row.resolved is False, "a deferred prediction must stay pending"
+    assert row.resolution is None
+
+    # And it is BOUNDED: once the grace has passed it is scored, so nothing
+    # waits for ever for a snapshot that is never coming.
+    late = exit_at + dt.timedelta(seconds=shadow_loop.LATE_BOOK_GRACE_S + 60)
+    summary = shadow_loop.resolve_due(conn, str(tmp_path), now=late)
+    assert summary.deferred == 0
+    assert summary.unknown == 1
+    assert shadow_db.load_shadow_predictions(conn)[0].resolution == "UNKNOWN"
+
+
+def test_a_book_that_has_passed_the_exit_instant_scores_unknown_at_once(
+        conn, book, tmp_path):
+    """The wait is a measured condition, not a timer.
+
+    Once the recorder has written snapshots for this contract LATER than the
+    window the exit could be in, waiting cannot help and the prediction is
+    scored immediately -- no grace, no delay in the evidence.
+    """
+    cfg = load_config(env={})
+    result = _result([(_intent(), _allowed())])
+    shadow_loop.record_forward_cycle(conn, result, config=cfg, spot=400.0,
+                                     spot_source="cboe_delayed")
+    hold = shadow_loop.hold_hours(cfg)
+    exit_at = AT + dt.timedelta(hours=hold)
+
+    # A snapshot past the exit window, so the recorder demonstrably got this
+    # far and simply had nothing close enough.
+    _write_book(book, at=exit_at + dt.timedelta(hours=5),
+                occ="TSLA260918C00380000", bid=2.00, ask=2.40)
+
+    summary = shadow_loop.resolve_due(
+        conn, str(tmp_path), now=exit_at + dt.timedelta(minutes=1),
+        tolerance_s=900.0)
+    assert summary.deferred == 0, (
+        "the book had already recorded past this exit window; holding the "
+        "prediction delays evidence that is never going to improve")
+    assert summary.unknown == 1
 
 
 def test_resolve_due_respects_the_exit_tolerance(conn, book, tmp_path):
@@ -321,6 +409,12 @@ def test_resolve_due_respects_the_exit_tolerance(conn, book, tmp_path):
 
 
 def test_resolve_due_never_raises_on_an_unreadable_book_root(conn, tmp_path):
+    """A cycle never raises, and a transient read failure destroys nothing.
+
+    An unreadable root is held rather than scored while the grace lasts: a
+    book that cannot be read for one cycle is not evidence that an exit was
+    unknowable. Past the grace it is scored UNKNOWN, so nothing waits for ever.
+    """
     cfg = load_config(env={})
     result = _result([(_intent(), _allowed())])
     shadow_loop.record_forward_cycle(conn, result, config=cfg, spot=400.0,
@@ -328,8 +422,13 @@ def test_resolve_due_never_raises_on_an_unreadable_book_root(conn, tmp_path):
     hold = shadow_loop.hold_hours(cfg)
     exit_at = AT + dt.timedelta(hours=hold)
     bogus = tmp_path / "not_a_real_parquet_dir_but_readable_path"
-    summary = shadow_loop.resolve_due(conn, str(bogus),
-                                      now=exit_at + dt.timedelta(minutes=1))
+
+    held = shadow_loop.resolve_due(conn, str(bogus),
+                                   now=exit_at + dt.timedelta(minutes=1))
+    assert held.resolved == 0 and held.deferred == 1
+
+    late = exit_at + dt.timedelta(seconds=shadow_loop.LATE_BOOK_GRACE_S + 60)
+    summary = shadow_loop.resolve_due(conn, str(bogus), now=late)
     assert summary.resolved == 1
     assert summary.unknown == 1
 
@@ -337,7 +436,7 @@ def test_resolve_due_never_raises_on_an_unreadable_book_root(conn, tmp_path):
 def test_resolve_due_with_nothing_pending_does_nothing(conn, tmp_path):
     summary = shadow_loop.resolve_due(conn, str(tmp_path),
                                       now=dt.datetime.now(dt.UTC))
-    assert summary == shadow_loop.ResolveSummary(0, 0, 0, 0)
+    assert summary == shadow_loop.ResolveSummary(0, 0, 0, 0, 0)
 
 
 # --------------------------------------------------------- end-to-end via app

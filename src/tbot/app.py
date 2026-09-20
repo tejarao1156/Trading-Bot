@@ -1190,6 +1190,15 @@ class Application:
                     log.debug("shadow loop: resolved %d (%d win, %d loss, "
                              "%d unknown)", summary.resolved, summary.wins,
                              summary.losses, summary.unknown)
+                if summary.deferred:
+                    # Held, not lost: the option book had not been written as
+                    # far as their exit instant. Said at INFO because the
+                    # alternative -- scoring them UNKNOWN for ever against
+                    # data that arrives minutes later -- is what this replaced,
+                    # and it was completely silent.
+                    log.info("shadow loop: %d prediction(s) held pending; the "
+                            "option book has not yet recorded past their exit "
+                            "instant", summary.deferred)
         except Exception:
             log.exception("shadow loop: resolution failed; cycle unaffected")
 

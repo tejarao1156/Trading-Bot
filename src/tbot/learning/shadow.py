@@ -68,6 +68,38 @@ __all__ = [
     "wilson_interval",
 ]
 
+LATE_BOOK_GRACE_S = 4 * 3600.0
+"""How long a prediction may stay pending while the book catches up.
+
+**The book is written lazily and the resolver read it eagerly.** The option
+book recorder compacts every ``option_book_compact_every`` cycles -- 30 by
+config, so up to half an hour of snapshots sit in a buffer -- while
+`resolve_due` runs on the very next cycle after a hold elapses, finds nothing
+in parquet, and writes ``resolution="UNKNOWN", resolved=1``. That row is never
+re-checked, and the snapshot it needed lands minutes later.
+
+MEASURED on the live store, read-only 2026-09-20. All **7** resolved-UNKNOWN
+rows have a usable bid in the book within tolerance, and every one of them
+lives in a parquet part written AFTER the resolution pass could have run:
+
+    id resolution instant   nearest snapshot   part written    lag
+     3  11:54:00 ET          20.2s  bid 1.34   11:55:48 ET    +1.8 min
+     4  12:12:03 ET          48.8s  bid 0.72   12:28:47 ET   +16.7 min
+     5  12:16:04 ET           9.6s  bid 1.56   12:28:47 ET   +12.7 min
+     8  12:23:05 ET          21.4s  bid 1.02   12:28:47 ET    +5.7 min
+     9  12:24:05 ET          21.3s  bid 0.80   12:28:47 ET    +4.7 min
+
+Seven predictions were scored unknowable against data that existed the whole
+time, three of them on the contract the account actually bought that morning.
+
+The wait is not a timer. A prediction is held ONLY while the book has not yet
+recorded anything past the window its exit could still arrive in -- a precise,
+measurable condition -- and this is the backstop for the case where the book
+never advances for that contract at all (it expired, or recording stopped).
+Four hours is generous against the 30-cycle compaction and a restart, and
+still well inside one session, so nothing waits overnight for a snapshot that
+is never coming."""
+
 DEFAULT_EXIT_TOLERANCE_S = 900.0
 """How far from the target exit instant an option-book snapshot may sit and
 still count as "the exit". Fifteen minutes: generous against the 60-second
@@ -172,6 +204,36 @@ class ResolveSummary:
     wins: int
     losses: int
     unknown: int
+    deferred: int = 0
+    """Held pending because the book has not yet reached their exit instant.
+
+    Not resolved and not unknown -- a third answer, and the honest one. See
+    :data:`LATE_BOOK_GRACE_S`."""
+
+
+def _book_has_passed(rows, resolve_after: dt.datetime,
+                     tolerance_s: float) -> bool:
+    """Has the book recorded anything past the window this exit could be in?
+
+    ``True`` means waiting cannot help: the recorder has written snapshots for
+    this contract later than ``resolve_after + tolerance_s``, and none of them
+    was close enough, so the exit really is unknowable. ``False`` means the
+    book simply has not got there yet, which is not the same claim.
+
+    No rows at all for the contract is ``False``: an unrecorded contract may
+    start being recorded, and "the book holds nothing for this symbol" is not
+    evidence that the exit is unknowable. :data:`LATE_BOOK_GRACE_S` bounds it.
+    """
+    if rows is None or not len(rows):
+        return False
+    latest = rows["snapshot_ts"].max()
+    try:
+        return (latest - resolve_after).total_seconds() > tolerance_s
+    except TypeError:
+        # A naive stamp on one side and an aware one on the other. Guessing a
+        # zone to rescue the comparison would invent the provenance of the one
+        # thing the window is measured in; the row is scored rather than held.
+        return True
 
 
 def resolve_due(conn: sqlite3.Connection, option_book_root: str, *,
@@ -186,11 +248,20 @@ def resolve_due(conn: sqlite3.Connection, option_book_root: str, *,
     the sign of the realised dollar P&L. When none exists the prediction is
     resolved to ``UNKNOWN``: scored (so it stops being re-checked every cycle)
     but never counted as a win, a loss, or silently dropped from the sample.
+
+    **Unless the book has simply not been written that far yet.** The recorder
+    compacts every 30 cycles and this runs on the next one, so a prediction
+    was being scored unknowable against data that arrived minutes later and
+    was never looked at again -- all 7 live UNKNOWN rows, measured. Such a
+    prediction is now DEFERRED, not scored: left pending and re-checked, while
+    the book has recorded nothing past the window its exit could be in and for
+    at most :data:`LATE_BOOK_GRACE_S`. Deferred is a third answer and it is
+    reported as one -- it is neither resolved nor unknown.
     """
     from tbot.storage.option_book import load_option_book
 
     pending = shadow_db.pending_predictions(conn, now)
-    resolved = wins = losses = unknown = 0
+    resolved = wins = losses = unknown = deferred = 0
     if not pending:
         return ResolveSummary(0, 0, 0, 0)
 
@@ -222,6 +293,26 @@ def resolve_due(conn: sqlite3.Connection, option_book_root: str, *,
                         exit_at = row["snapshot_ts"].to_pydatetime()
 
         if exit_price is None:
+            # "The book has nothing for this instant" and "the book has not
+            # been written this far yet" are opposite claims, and the second
+            # one was being recorded as the first -- permanently, because a
+            # scored row is never re-checked. See `LATE_BOOK_GRACE_S`: all 7
+            # live UNKNOWN rows have a usable bid in a parquet part written
+            # 1.8 to 16.7 minutes after the pass that gave up on them.
+            symbol_rows = (book[book["occ_symbol"] == pred.occ_symbol]
+                           if book is not None and len(book) else None)
+            try:
+                waited = (now - pred.resolve_after).total_seconds()
+            except TypeError:
+                # Mixed naive/aware: how long this has waited is unknowable,
+                # so it is scored now rather than held for ever on a stamp
+                # nobody can place.
+                waited = LATE_BOOK_GRACE_S + 1.0
+            if (waited <= LATE_BOOK_GRACE_S
+                    and not _book_has_passed(symbol_rows, pred.resolve_after,
+                                             tolerance_s)):
+                deferred += 1
+                continue
             shadow_db.resolve_prediction(
                 conn, pred.id, exit_at=exit_at, exit_price=None,
                 exit_source=None, pnl_dollars=None, pnl_pct=None,
@@ -244,7 +335,7 @@ def resolve_due(conn: sqlite3.Connection, option_book_root: str, *,
             wins += 1
         else:
             losses += 1
-    return ResolveSummary(resolved, wins, losses, unknown)
+    return ResolveSummary(resolved, wins, losses, unknown, deferred)
 
 
 def _is_nan(x: object) -> bool:
