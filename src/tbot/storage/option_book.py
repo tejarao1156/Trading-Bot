@@ -42,16 +42,20 @@ deleted" reads back as one row per key.
 **Unknown stays unknown.** ``bid_size`` and ``ask_size`` are NULL on a source
 that publishes no sizes rather than zero; ``mid`` is NULL on a one-sided or
 crossed quote rather than a phantom price; ``volume_known`` and
-``open_interest_known`` travel beside the numbers they qualify, and so does
-``vega_known``, because two of the three chain parsers here write ``vega=0.0``
-without computing anything.
+``open_interest_known`` travel beside the numbers they qualify, and so do
+``iv_known`` and ``vega_known``, because two of the three chain parsers here
+write ``vega=0.0`` without computing anything and one of them used to write
+``iv=0.0`` the same way.
 
 **Provenance travels with every row.** ``source``, ``greeks_source``,
-``solved_rate``, ``solved_rate_source``, ``data_age_s``, ``age_is_measured``,
-``assumed_delay_s`` and ``publisher_stamped`` are all on the row, so a modelled
-delta can never be read back as a recorded one and a 900-second-old book can
-never be read back as a live one. Tiers are never blended: a file holds
-whatever the cycle's chosen source said, labelled with that source's name.
+``greeks_solved_at``, ``solved_rate``, ``solved_rate_source``, ``data_age_s``,
+``age_is_measured``, ``assumed_delay_s`` and ``publisher_stamped`` are all on
+the row, so a modelled delta can never be read back as a recorded one and a
+900-second-old book can never be read back as a live one. Tiers are never
+blended: a file holds whatever the cycle's chosen source said, labelled with
+that source's name -- and, since 2026-09-20, with the instant its modelled
+greeks were priced at, which is what tells the 1,521,410 rows solved at their
+arrival instant from the ones solved at the instant their quotes were struck.
 
 What it records, and what it costs
 ----------------------------------
@@ -220,6 +224,11 @@ SCHEMA = pa.schema([
     ("open_interest_known", pa.bool_()),
     # ---- the greeks, with the flag that says whose they are ----
     ("iv", pa.float64()),
+    # Whether anybody solved that volatility. `nasdaq_chain` wrote
+    # `implied_vol(...) or 0.0`, so a refusal became a confident zero with
+    # `vega_known=True` beside it. NULL on the 1.5M rows written before this
+    # column existed.
+    ("iv_known", pa.bool_()),
     ("delta", pa.float64()),
     ("gamma", pa.float64()),
     ("theta", pa.float64()),
@@ -246,6 +255,14 @@ SCHEMA = pa.schema([
     ("publisher_stamped", pa.bool_()),
     # ---- provenance of the numbers ----
     ("greeks_source", pa.string()),
+    # WHEN the modelled greeks were priced, which `greeks_source` cannot say.
+    # Until 2026-09-20 `nasdaq_chain` solved every row at the instant the file
+    # arrived, on a book it declares 900 seconds old -- and a whole weekend old
+    # out of session, which is 78.6% of the 1,521,410 Nasdaq rows on disk.
+    # Those rows read back NULL, so a study can tell them from the corrected
+    # ones instead of averaging two tiers. NULL is also the right answer for
+    # Cboe, which publishes its own greeks and priced nothing here.
+    ("greeks_solved_at", pa.timestamp("us", tz="UTC")),
     ("solved_rate", pa.float64()),
     ("solved_rate_source", pa.string()),
     # ---- provenance of the FIELDS, where it differs from the snapshot's ----
@@ -344,6 +361,7 @@ def band_rows(snap: ChainSnapshot, asof: dt.date, *,
     measured = snap.age_is_measured
     assumed = None if measured else float(snap.assumed_delay_s)
     greeks_source = getattr(snap, "greeks_source", None)
+    greeks_solved_at = getattr(snap, "greeks_solved_at", None)
     rate_source = snap.solved_rate_source
     rates = snap.solved_rates
     rows: list[dict[str, Any]] = []
@@ -370,6 +388,7 @@ def band_rows(snap: ChainSnapshot, asof: dt.date, *,
             "open_interest": q.open_interest,
             "open_interest_known": q.open_interest_known,
             "iv": q.iv,
+            "iv_known": q.iv_known,
             "delta": q.delta,
             "gamma": q.gamma,
             "theta": q.theta,
@@ -387,6 +406,7 @@ def band_rows(snap: ChainSnapshot, asof: dt.date, *,
             "assumed_delay_s": assumed,
             "publisher_stamped": snap.publisher_stamped,
             "greeks_source": greeks_source,
+            "greeks_solved_at": greeks_solved_at,
             # The rate *this* contract's greeks were solved at, or NULL when the
             # greeks are the vendor's. Carrying it per row is what lets a study
             # reprice a contract at the number it was solved at rather than at

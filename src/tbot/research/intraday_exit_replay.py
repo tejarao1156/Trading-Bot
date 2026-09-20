@@ -961,7 +961,12 @@ def _recorded_quote(quote: MinuteQuote, identity: ContractIdentity) -> OptionQuo
         else _ABSENT,
         volume=_ABSENT, open_interest=_NO_OI_RECORDED, iv=_ABSENT,
         delta=_ABSENT, gamma=_ABSENT, theta=_ABSENT, vega=_ABSENT,
-        volume_known=False, open_interest_known=False, vega_known=False,
+        volume_known=False, open_interest_known=False,
+        # cbbo-1m publishes no implied volatility either, and a NaN
+        # that reads as a measurement is the same defect as a zero
+        # that does. Every greek on this row is absent, so every flag
+        # that can say so says so.
+        iv_known=False, vega_known=False,
         last_trade_at=quote.last_trade_at)
 
 

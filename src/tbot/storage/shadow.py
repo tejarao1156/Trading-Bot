@@ -30,7 +30,9 @@ log = logging.getLogger(__name__)
 
 __all__ = [
     "PredictionRow",
+    "TimestampRepair",
     "load_shadow_predictions",
+    "normalise_prediction_timestamps",
     "pending_predictions",
     "record_shadow_candidate",
     "resolve_prediction",
@@ -193,15 +195,56 @@ def record_shadow_candidate(conn: sqlite3.Connection, *,
 
 def pending_predictions(conn: sqlite3.Connection, now: dt.datetime,
                         *, limit: int = 500) -> list[PredictionRow]:
-    """Predictions whose hold has elapsed and that have not yet been scored."""
-    rows = conn.execute(
-        """SELECT * FROM shadow_prediction
-             WHERE resolved = 0 AND resolve_after <= ?
-             ORDER BY resolve_after ASC LIMIT ?""",
-        # Compared in UTC against UTC; see `record_shadow_candidate`.
-        ((now.astimezone(dt.UTC) if now.tzinfo else now).isoformat(), limit),
-    ).fetchall()
-    return [_row_to_prediction(r) for r in rows]
+    """Predictions whose hold has elapsed and that have not yet been scored.
+
+    **The comparison is done in Python, on parsed instants, never in SQL.**
+    SQLite has no datetime type: ``resolve_after <= ?`` compares two ISO
+    strings byte by byte, and an ISO string does not sort by instant across
+    offsets. ``T`` is 0x54 and a space is 0x20, and an hour field is compared
+    before an offset is ever reached -- so ``2026-09-18T11:54:00-04:00``, which
+    is 15:54 UTC, sorted *before* a UTC ``2026-09-18T13:55:00+00:00`` and the
+    row read as due four hours early.
+
+    MEASURED on the live store: 9 of 115 rows were written with an Eastern
+    offset, every one of them became due four hours early, and **7 of those 9
+    resolved to UNKNOWN before the option-book snapshot they needed had been
+    taken** -- which is every UNKNOWN in the table. This repository has been
+    bitten by an ISO-string comparison three times; the write side already
+    normalises to UTC and :func:`normalise_prediction_timestamps` repairs the
+    rows written before it did, and neither of those makes the comparison safe
+    on its own. A row whose offset is wrong must read correctly anyway, so the
+    fix is the comparison.
+
+    ``resolved = 0`` stays in SQL because it is an integer and the index
+    ``ix_shadow_pending`` is on ``(resolved, resolve_after)``. The set it
+    returns is bounded by the hold window -- a double handful of rows a
+    session, and 0 on the live store right now -- so ordering and the limit are
+    applied here, where they can be applied to instants.
+    """
+    if now.tzinfo is None:
+        raise ValueError("timestamp must be timezone-aware")
+    cutoff = now.astimezone(dt.UTC)
+    due: list[tuple[dt.datetime, sqlite3.Row]] = []
+    for row in conn.execute(
+            "SELECT * FROM shadow_prediction WHERE resolved = 0").fetchall():
+        when = _parse_dt(row["resolve_after"])
+        if when is None:
+            # An unparseable stamp is not a due date. Kept unresolved and said
+            # out loud rather than scored against a guess.
+            log.warning("shadow prediction %s has an unreadable resolve_after "
+                        "%r and is left pending", row["id"],
+                        row["resolve_after"])
+            continue
+        if when.tzinfo is None:
+            # Never written by this module -- `record_shadow_candidate` stamps
+            # an offset on every row -- so this is a hand-edited or migrated
+            # value. UTC is the store's declared zone and the reading is
+            # stated rather than silent.
+            when = when.replace(tzinfo=dt.UTC)
+        if when <= cutoff:
+            due.append((when, row))
+    due.sort(key=lambda pair: pair[0])
+    return [_row_to_prediction(row) for _, row in due[:limit]]
 
 
 def resolve_prediction(conn: sqlite3.Connection, prediction_id: int, *,
@@ -230,6 +273,123 @@ def resolve_prediction(conn: sqlite3.Connection, prediction_id: int, *,
     except sqlite3.Error as exc:
         log.warning("shadow prediction %s not resolved: %s", prediction_id, exc)
         return False
+
+
+@dataclass(frozen=True, slots=True)
+class TimestampRepair:
+    """What :func:`normalise_prediction_timestamps` actually changed.
+
+    Returned rather than logged and dropped, because a repair whose result
+    nobody reads is a repair nobody can check ran -- the same defect as
+    ``reconcile()``'s discarded return value.
+    """
+
+    normalised: int
+    """Rows whose stored stamps were rewritten from an offset into UTC."""
+
+    reopened: int
+    """Rows whose UNKNOWN verdict was withdrawn because it was reached early."""
+
+    def describe(self) -> str:
+        if not self.normalised and not self.reopened:
+            return "shadow predictions: every stamp already UTC"
+        return (f"shadow predictions: {self.normalised} row(s) restamped in "
+                f"UTC, {self.reopened} UNKNOWN verdict(s) withdrawn because "
+                f"they were reached before the snapshot they needed existed")
+
+
+def normalise_prediction_timestamps(
+        conn: sqlite3.Connection) -> TimestampRepair:
+    """Rewrite non-UTC stamps as UTC, and withdraw the verdicts they cost.
+
+    Idempotent, like every migration in this package: the condition it selects
+    on is "this stamp carries an offset that is not UTC", and the repair
+    removes that condition, so a second run finds nothing and a restart cannot
+    apply it twice.
+
+    **Two things, because one defect caused both.** ``pending_predictions``
+    compared ``resolve_after`` as TEXT, and 9 of the 115 rows on the live store
+    were written with an Eastern offset before ``record_shadow_candidate``
+    began normalising. ``2026-09-18T11:54:00-04:00`` is 15:54 UTC and sorts
+    before a UTC ``2026-09-18T13:55:00+00:00``, because the hour field is
+    reached long before the offset is, so every one of those rows read as due
+    four hours early.
+
+    Seven of the nine were then asked for an option-book snapshot that had not
+    been taken yet, found nothing, and were written down as ``UNKNOWN`` -- which
+    is **every UNKNOWN in the table**. That is not an outcome, it is the
+    system's own defect recorded as one, and this repository's rule is that a
+    period when the system was degraded is excluded rather than learned from.
+    Those rows are put back to unresolved so the next cycle scores them against
+    the data that does exist: measured read-only against the recorded book on
+    2026-09-20, all seven have a snapshot within **9 to 49 seconds** of their
+    corrected exit instant, against a 900-second tolerance.
+
+    A row that resolved to a WIN or a LOSS is never reopened, whatever its
+    offset: the other two of the nine found a snapshot 9 seconds from their
+    true exit instant and their verdicts stand. ``resolution = 'UNKNOWN'`` is
+    the whole discriminator, because an UNKNOWN is the only verdict that means
+    "no snapshot was found", which is the symptom of having been asked before
+    one could exist. ``exit_price`` is not used as a second test: an UNKNOWN
+    written by :func:`resolve_prediction` always carries a NULL price, so a
+    clause on it could never discriminate anything and would be untested
+    defence dressed as care.
+
+    A correctly-timed UNKNOWN cannot be caught by this. Only rows carrying a
+    non-UTC offset are candidates, every one of those read as due early under
+    the TEXT comparison, and the write side has stamped UTC since 2026-09-18,
+    so no new row can join the population.
+
+    This does not make the comparison safe and is not a substitute for it. A
+    row whose stamp is wrong must still read correctly, which is why
+    :func:`pending_predictions` compares parsed instants in Python.
+    """
+    normalised = reopened = 0
+    try:
+        rows = conn.execute(
+            "SELECT id, cycle_at, resolve_after, exit_at, resolved, "
+            "resolution FROM shadow_prediction").fetchall()
+    except sqlite3.Error as exc:
+        log.warning("shadow prediction stamps not inspected: %s", exc)
+        return TimestampRepair(0, 0)
+
+    for row in rows:
+        stamps = {}
+        for column in ("cycle_at", "resolve_after", "exit_at"):
+            parsed = _parse_dt(row[column])
+            if parsed is None or parsed.tzinfo is None:
+                continue
+            if parsed.utcoffset() != dt.timedelta(0):
+                stamps[column] = parsed.astimezone(dt.UTC).isoformat()
+        if not stamps:
+            continue
+        # Decided on the PRE-repair row: after the rewrite the offset is gone
+        # and this can never match again, which is what makes it idempotent.
+        withdraw = ("resolve_after" in stamps
+                    and bool(row["resolved"])
+                    and row["resolution"] == "UNKNOWN")
+        sets = ", ".join(f"{name} = ?" for name in stamps)
+        params: list[object] = list(stamps.values())
+        if withdraw:
+            sets += (", resolved = 0, resolution = NULL, exit_at = NULL, "
+                     "exit_source = NULL, pnl_dollars = NULL, pnl_pct = NULL")
+        params.append(row["id"])
+        try:
+            with write_lock():
+                conn.execute(
+                    f"UPDATE shadow_prediction SET {sets} WHERE id = ?",
+                    params)
+        except sqlite3.Error as exc:
+            log.warning("shadow prediction %s not restamped: %s",
+                        row["id"], exc)
+            continue
+        normalised += 1
+        reopened += int(withdraw)
+
+    repair = TimestampRepair(normalised, reopened)
+    if normalised or reopened:
+        log.warning("%s", repair.describe())
+    return repair
 
 
 def load_shadow_predictions(conn: sqlite3.Connection, *,

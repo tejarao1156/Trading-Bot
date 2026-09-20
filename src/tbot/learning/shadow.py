@@ -149,7 +149,13 @@ def record_forward_cycle(conn: sqlite3.Connection, result: CycleResult, *,
             # 81 predates this line and stays ambiguous; `cycle_at` is the only
             # thing that dates them, and it is not a substitute for the flag.
             vega=q.vega if q.vega_known else None,
-            iv=q.iv, spot=spot, spot_source=spot_source,
+            # `iv_known` for the same reason the line above reads
+            # `vega_known`: a refused solve writes iv=0.0, and a 0.0 in this
+            # column is indistinguishable from a market that priced no
+            # volatility. NULL is the only thing it can say "nobody solved
+            # this" with.
+            iv=q.iv if q.iv_known else None,
+            spot=spot, spot_source=spot_source,
             signal=str(meta.get("strategy") or meta.get("carried_by") or ""),
             confidence=meta.get("confidence"),
             hold_hours=hold,

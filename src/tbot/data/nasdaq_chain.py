@@ -68,11 +68,12 @@ from tbot.compute.parity import implied_spot
 from tbot.compute.timeto import years_to_expiry
 from tbot.data.chain import ChainSnapshot, OptionQuote, occ_symbol
 from tbot.data.rates import merge_source, rate_basis
-from tbot.market_calendar import ET
+from tbot.market_calendar import ET, session_for
 
 log = logging.getLogger(__name__)
 
-__all__ = ["ASSUMED_DELAY_S", "NasdaqChainClient", "parse_nasdaq"]
+__all__ = ["ASSUMED_DELAY_S", "NasdaqChainClient", "parse_nasdaq",
+           "quotes_struck_at"]
 
 _URL = "https://api.nasdaq.com/api/quote/{symbol}/option-chain"
 
@@ -171,6 +172,198 @@ def _as_of(last_trade: str | None, fallback: dt.datetime) -> tuple[dt.datetime, 
     return naive.replace(tzinfo=ET).astimezone(dt.UTC), True
 
 
+_CLAMP_LOOKBACK_DAYS = 12
+"""How far back to walk for the last session close. Never a hard-coded list.
+
+An earlier draft said "four calendar days is the longest closure the NYSE
+schedule produces". That was recalled, and it is wrong. From primary sources:
+after the September 11 2001 attacks the equities and options markets did not
+reopen until **Monday September 17** (SEC testimony, 2001-09-26,
+``sec.gov/news/testimony/092601tshlp.htm``: "equities and options markets on
+Monday, September 17 ... all U.S. securities markets resumed trading without
+incident"), and the last session before was Monday September 10. A probe
+walking back a day at a time from the Sunday needs **six** steps to reach it.
+Hurricane Sandy closed the exchange on Monday 2012-10-29 and Tuesday
+2012-10-30, reopening Wednesday the 31st, which is four calendar days without
+a session and four probes back from the Tuesday.
+
+Twelve is therefore double the longest closure in the modern record rather
+than triple the longest one anybody remembered, and it still cannot become an
+unbounded loop inside a cycle. The constant did not change; only the reason
+written beside it, which was a recalled figure in a repository whose standing
+rule is to check primary sources.
+"""
+
+
+def quotes_struck_at(ingest_ts: dt.datetime,
+                     delay_s: float = ASSUMED_DELAY_S) -> dt.datetime:
+    """The instant this book's quotes were true, not the instant they arrived.
+
+    **The single highest-value correction in this module.** Every implied
+    volatility and every greek on a Nasdaq row is solved from the quoted mid,
+    and a solve needs a tenor; the tenor was measured from ``ingest_ts``. The
+    module declares in the same breath that the book is 900 seconds old
+    (:data:`ASSUMED_DELAY_S`, ``publisher_stamped=False``) and then prices it as
+    though it had been struck the moment it arrived.
+
+    Outside the session the gap is not 900 seconds. It is a whole evening, or a
+    whole weekend: **78.6% of the 1,521,410 Nasdaq rows** in the bot's own
+    recorded option book were solved outside 09:30-16:00 Eastern.
+
+    MEASURED against Cboe's published greeks, on the 321 contracts the two
+    sources shared in the tradeable band (1-45 DTE, ``|delta|`` 0.08-0.65).
+
+    **The instant is part of the measurement and an earlier draft omitted it**,
+    which is why this docstring once said "14x" while the report of the same
+    work said "13.6x". Both were real; neither said when. The shipped instant
+    drifts away from a book that is frozen at Friday's close, so the ratio
+    grows all weekend. The whole curve, each row a named snapshot replayed from
+    the recorded option book against ``cboe_delayed@2026-09-20T01:47:15``:
+
+    ======================  =====  ============  ============  ==========
+    nasdaq book ingested    n      ``|iv|`` as   ``|iv|``      ratio
+    (Eastern)                      shipped       clamped
+    ======================  =====  ============  ============  ==========
+    2026-09-19 16:03:49     321    0.0154        0.0016        9.8x
+    2026-09-19 19:49:31     321    0.0182        0.0016        11.5x
+    2026-09-19 23:53:11     321    0.0212        0.0016        13.1x
+    2026-09-20 03:38:34     321    0.0239        0.0017        14.1x
+    ======================  =====  ============  ============  ==========
+
+    The clamped column barely moves because the clamp resolves all four of
+    those books to the same instant, Friday 2026-09-18 16:00 Eastern. Quote one
+    ratio from this and you are quoting a clock, so: **9.8x to 14.1x across one
+    weekend**, and the honest summary is that the error IS the distance between
+    ingest and the close, which the clamp removes.
+
+    At the last of those instants, the three candidate pricings side by side:
+
+    ===========================  ===============  ============  ==============
+    priced at                    ``|iv|`` median  ``|iv|`` p90  vega / vendor
+    ===========================  ===============  ============  ==============
+    ``ingest_ts`` (as shipped)   0.0239           0.0641        0.9394
+    ``ingest_ts`` - 900s         0.0238           0.0635        0.9398
+    the clamp below              **0.0017**       **0.0053**    **0.9931**
+    ===========================  ===============  ============  ==============
+
+    The middle row is why the clamp exists rather than a bare subtraction: over
+    a weekend 900 seconds buys nothing. By tenor bucket the worst of it is at
+    the front, where this bot trades: at 1-2 DTE (n=14) ``|iv|`` runs 0.0633 to
+    0.1133 as shipped across that weekend against 0.0058-0.0062 clamped, and
+    vega is **19.2% to 29.7% low** against 1.0% low. The single "27.5% low"
+    this docstring used to carry, and the report's "28.7%", are two points on
+    that one drift and neither was labelled with its instant.
+
+    The clamp: take ``ingest_ts - delay_s``, and if that instant is not inside a
+    trading session, move it back to the **last session close at or before it**,
+    from the exchange calendar. Never a hard-coded list -- July 3 2026 is a full
+    closure, not the half day a casual reading assumes, and 2026 has two 13:00
+    closes, so the close this returns is that session's own.
+
+    **The pre-open window is a STATED CONSERVATIVE ASSUMPTION, not a
+    finding**, and an earlier draft of this docstring got that backwards. At
+    09:35 Eastern ``ingest_ts - 900s`` is 09:20, before the bell, and the clamp
+    sends it back to the previous close.
+
+    What the draft claimed, in bold, as the measured justification: "on
+    2026-09-17 and 2026-09-18 **every** Nasdaq book taken between the open and
+    open+15 minutes was 100.0% identical, mid for mid, to the last book of the
+    previous session, and the first book after open+15 minutes was 0.0%
+    identical."
+
+    What the recorded book actually contains, recounted: that window holds
+    **238 rows across 9 snapshots on 2 days** -- 145 of them in the traded band
+    -- out of 1,526,207 Nasdaq rows. **0.0156% of the record.** "Every Nasdaq
+    book" is nine books, and each of the nine shares only **20 to 41** contracts
+    with the previous session's, because the feed publishes a stub during the
+    opening and a full book afterwards. The "0.0% identical" contrast is the
+    comparison of two books.
+
+    Nine snapshots is below this repository's sample floor of thirty, so it is
+    reported as insufficient and **not** as a finding. The direction is
+    striking and is recorded as such -- 100.0% identical on 20-41 shared
+    contracts in all nine, then 0.0% on 538-558 shared contracts in the very
+    next book, with the spot having moved $9.61 meanwhile -- but nine is nine.
+
+    The clamp applies in that window anyway, and this is why: if the window is
+    unresolved, the two available readings are "the book may be last session's"
+    and "the book is live". Pricing it as live is the optimistic reading and it
+    is silent; pricing it at the last close is the conservative one and it is
+    stated here. **Unknown is not zero.** What the nine snapshots buy is not
+    the decision -- they are evidence that the conservative reading is the
+    likely one, not the reason the conservative reading was chosen.
+
+    **The clamp is discontinuous at open+15m, and that was not stated either.**
+    At 09:44 Eastern the pricing instant is the previous close; at 09:46 it is
+    09:31 today. For a 1-DTE contract that is a multiple-fold change in ``T``
+    between two cycles a minute apart, and every greek steps with it. That is
+    honest -- the feed's own content steps at the same place, from 100.0%
+    identical to 0.0% -- but a reader must not be surprised by it, and a
+    smoother rule would be inventing a transition nothing has measured.
+
+    **What it costs the trading path.** Two populations, and they must not be
+    quoted as one:
+
+    * Outside the opening window, on **196,616 in-session traded-band rows**
+      across 561 snapshots on 3 days: the correction can only ever move a
+      repriced value *down* -- the struck instant is never after the ingest
+      instant, so the solved volatility is never higher -- and it did, on
+      **100.0%** of them, by a median of **-0.057% of mid** (-$0.0031 against a
+      $15-46 round trip) and a worst case of -2.1%. Immaterial, and that one IS
+      a population statistic. (The report of this work said "196,761 in-session
+      traded-band rows" for this figure. 196,761 is the in-session band; the
+      -0.057% is over the 196,616 of them outside the opening window, and the
+      other 145 are the bullet below. The two were quoted as one.)
+    * Inside open+0-15m: a median **-5.18% of mid** (-$0.2577) and as much as
+      -18.2%.
+      **This is NOT a population statistic and must not be read as one.** It is
+      145 banded rows from the same 9 snapshots on 2 days described above. The
+      arithmetic on those 145 rows is right; the sample is far below the floor,
+      and the least-evidenced number in this module is the only one that moves
+      P&L. It withdraws trades there; it cannot add one anywhere.
+
+    Since 2026-09-20 the same 9 snapshots also drive a refusal rather than only
+    a lower theo: :attr:`tbot.data.chain.ChainSnapshot.priced_age_s` reports
+    that window as 17.5-17.8 hours old and ``r9_quote_freshness`` refuses it
+    against a 1,200-second ceiling. That is a consequence of the clamp rather
+    than a second judgement -- a book cannot be priced at Thursday's close and
+    gated as 900 seconds old -- but it rests on the same nine snapshots and is
+    named here so nobody has to find that out from the diff.
+
+    **The honest limit.** Intraday this changes almost nothing, and the reason
+    to do it is the record rather than the cycle: over 19,666 in-session rows
+    the solved volatility moves by a median of **0.000153** and vega by
+    **0.04%**. The cost was confined to out-of-session solves and the shortest
+    tenors, and that is where the whole of the 9.8x-14.1x lives.
+
+    A calendar that cannot answer returns the unclamped instant rather than
+    raising: a cycle never raises, and ``ingest_ts - delay_s`` is still strictly
+    better than ``ingest_ts``.
+    """
+    if ingest_ts.tzinfo is None:
+        raise ValueError("timestamp must be timezone-aware")
+    priced = ingest_ts - dt.timedelta(seconds=delay_s)
+    local = priced.astimezone(ET)
+    try:
+        session = session_for(local.date())
+        if session is not None:
+            if session.open <= local < session.close:
+                return priced
+            if local >= session.close:
+                return session.close
+        probe = local.date()
+        for _ in range(_CLAMP_LOOKBACK_DAYS):
+            probe -= dt.timedelta(days=1)
+            previous = session_for(probe)
+            if previous is not None:
+                return previous.close
+    except Exception:            # a calendar failure is not a pricing instant
+        log.warning("exchange calendar unavailable; pricing the Nasdaq book at "
+                    "%.0fs before ingest rather than at the last session close",
+                    delay_s, exc_info=True)
+    return priced
+
+
 def _occ(root: str, expiry: dt.date, right: str, strike: float) -> str:
     """The canonical builder, never a second copy of the format string.
 
@@ -185,7 +378,7 @@ def _occ(root: str, expiry: dt.date, right: str, strike: float) -> str:
 
 # The tail of `drillDownURL`: the OCC contract with the root padded to six
 # characters with hyphens -- ".../call-put-options/tsla--260918c00370000".
-_DRILL = re.compile(r"/([A-Za-z0-9]{1,6})-*\d{6}[cp]\d{8}$", re.I)
+_DRILL = re.compile(r"/([A-Za-z0-9]{1,6})-*(\d{2})(\d{2})(\d{2})[cp]\d{8}$", re.I)
 
 
 def _root_from_url(url: str | None) -> str | None:
@@ -202,22 +395,68 @@ def _root_from_url(url: str | None) -> str | None:
     2026-09-09 capture: all 1,201 strike rows carry a parseable
     ``drillDownURL`` and all of them name ``tsla``.
     """
-    if not url:
-        return None
-    m = _DRILL.search(url)
+    m = _DRILL.search(url) if url else None
     return m.group(1).upper() if m else None
+
+
+def _expiry_from_url(url: str | None) -> dt.date | None:
+    """The expiry the vendor publishes, rather than the year we guess.
+
+    ``expiryDate`` is ``"Sep 25"`` -- a month and a day, no year -- and the
+    parser supplied the year by assuming any date more than 180 days behind the
+    as-of date belonged to the next one. That heuristic has two failure modes,
+    and neither is loud: a contract more than 180 days *ahead* is kept dated a
+    year early, and one that lands a day behind the as-of date is dropped as
+    expired.
+
+    It never had to guess. The same ``drillDownURL`` this module already reads
+    the root out of carries the full OCC contract -- ``tsla--260925c00370000``
+    -- whose first six digits are ``YYMMDD``. All 1,201 strike rows of the
+    2026-09-09 capture carry one. The vendor states the year; this reads it.
+
+    ``None`` when the URL is missing or unparseable, which is a real degraded
+    mode rather than an impossibility: the caller falls back to the heuristic
+    and counts it, exactly as it already falls back for the root.
+
+    NOT MEASURED to have mis-dated a live row. The client requests a 90-day
+    window (``fetch(max_dte=90)``), and inside a window that narrow the
+    heuristic happens to be right -- so this is a guess replaced by a published
+    fact, not a bug caught in the wild, and saying otherwise would overstate
+    it. The two failure modes are real for any caller that widens the window,
+    and ``parse_nasdaq`` is public.
+    """
+    m = _DRILL.search(url) if url else None
+    if m is None:
+        return None
+    try:
+        return dt.date(2000 + int(m.group(2)), int(m.group(3)), int(m.group(4)))
+    except ValueError:            # a URL naming month 13 is not a date
+        return None
 
 
 def _build(root: str, expiry: dt.date, right: str, strike: float, bid: float | None,
            ask: float | None, last: float | None, volume: float | None,
-           oi: float | None, spot: float, now: dt.datetime,
+           oi: float | None, spot: float, priced_at: dt.datetime,
            r: float) -> OptionQuote | None:
-    """One contract, with greeks solved locally from the quoted mid."""
+    """One contract, with greeks solved locally from the quoted mid.
+
+    ``priced_at`` is the instant the *quotes* were struck -- see
+    :func:`quotes_struck_at` -- not the instant they arrived. It used to be the
+    ingest instant, which priced a book the module itself declares 900 seconds
+    old as though it were live, and over a weekend as though a whole weekend
+    had not happened.
+    """
     if bid is None or ask is None or bid <= 0 or ask <= 0 or ask < bid:
         return None
     mid = (bid + ask) / 2.0
-    t = years_to_expiry(now, expiry)
-    iv = implied_vol(mid, spot, strike, t, right, r) or 0.0
+    t = years_to_expiry(priced_at, expiry)
+    # `or 0.0` used to stand here, which turned the solver's refusal into a
+    # confident zero and then wrote `vega_known=True` beside it, because a zero
+    # is not falsy enough to notice. Unknown is not zero: the None is kept, the
+    # conservative 0.0 substitution stays because every arithmetic consumer of
+    # `iv` expects a float, and `iv_known` is what says the number is ours.
+    solved = implied_vol(mid, spot, strike, t, right, r)
+    iv = solved if solved is not None else 0.0
     if iv > 0:
         delta = bs_delta(spot, strike, t, iv, right, r)
         gamma = bs_gamma(spot, strike, t, iv, r)
@@ -234,13 +473,14 @@ def _build(root: str, expiry: dt.date, right: str, strike: float, bid: float | N
         # row are one model's answer rather than four of one and one of
         # another.
         vega = bs_vega_per_point(spot, strike, t, iv, r)
-        vega_known = True
+        iv_known = vega_known = True
     else:
         delta = gamma = theta = vega = 0.0
-        # The IV solve failed, so nobody computed a vega. Unknown is not zero:
-        # the flag is what stops the placeholder reading, on disk a year
-        # later, as a contract the market priced at no volatility exposure.
-        vega_known = False
+        # The IV solve refused, so nobody computed a volatility and nobody
+        # computed a vega. Unknown is not zero: the flags are what stop the
+        # placeholders reading, on disk a year later, as a contract the market
+        # priced at no volatility and no volatility exposure.
+        iv_known = vega_known = False
     try:
         occ = _occ(root, expiry, right, strike)
     except ValueError as exc:
@@ -265,7 +505,7 @@ def _build(root: str, expiry: dt.date, right: str, strike: float, bid: float | N
         volume_known=volume is not None,
         open_interest=oi if oi is not None else 0.0,
         open_interest_known=oi is not None,
-        iv=iv, delta=delta, gamma=gamma, theta=theta,
+        iv=iv, iv_known=iv_known, delta=delta, gamma=gamma, theta=theta,
         # Vega IS computed here now, on every row whose implied volatility
         # solved, and the flag says which rows those are. It used to be a flat
         # `0.0, vega_known=False`, which was harmless while nothing read the
@@ -313,6 +553,14 @@ def parse_nasdaq(payload: dict, *, symbol: str, ingest_ts: dt.datetime,
     underlying_ts, underlying_stamped = _as_of(data.get("lastTrade"), ingest_ts)
     underlying_last = _last_price(data.get("lastTrade"))
     snapshot_ts, stamped = ingest_ts, False
+    # The instant every implied volatility, greek and rate below is solved at.
+    # DELIBERATELY NOT `snapshot_ts`, and the two must not be merged: this is
+    # when the quotes were *true*, while `snapshot_ts` is what `data_age_s`
+    # measures the book's age from and already has `assumed_delay_s` added to
+    # it. Setting `snapshot_ts` to this instant would subtract the delay in one
+    # place and add it again in the other, reporting a 900-second-old book as
+    # 1,800 seconds old.
+    priced_at = quotes_struck_at(ingest_ts)
 
     quotes: list[OptionQuote] = []
     # The rate every implied volatility and greek below is solved at, resolved
@@ -328,33 +576,62 @@ def parse_nasdaq(payload: dict, *, symbol: str, ingest_ts: dt.datetime,
             if r is not None:
                 solved[expiry] = r
             else:
-                basis = rate_basis(years_to_expiry(snapshot_ts, expiry),
-                                   now=snapshot_ts)
+                # At `priced_at`, the same instant the volatilities are solved
+                # at. The tenor a rate is read at and the tenor it is used at
+                # have to be one number or the curve is being read for a
+                # contract that is not the one being priced.
+                basis = rate_basis(years_to_expiry(priced_at, expiry),
+                                   now=priced_at)
                 solved[expiry] = basis.rate
                 solved_source = merge_source(solved_source, basis.source)
         return solved[expiry]
 
     year = asof.year
     unnamed = 0
+    guessed_year = 0
+    disagreed = 0
     for row in rows:
         strike = _num(row.get("strike"))
         raw_expiry = row.get("expiryDate")
         if strike is None or not raw_expiry:
             continue
+        url = row.get("drillDownURL")
+        # The year the VENDOR publishes, out of the OCC contract at the tail of
+        # the same URL the root comes from. `expiryDate` is "Sep 25" and
+        # carries no year; the heuristic below supplied one by assuming any
+        # date more than 180 days behind `asof` belonged to the next year,
+        # which keeps a contract more than 180 days AHEAD dated a year early
+        # and drops one a day behind as expired.
+        published = _expiry_from_url(url)
         try:
             # "Sep 4" carries no year; roll forward when the month is behind us.
             parsed = dt.datetime.strptime(f"{raw_expiry} {year}", "%b %d %Y").date()
             if (parsed - asof).days < -180:
                 parsed = parsed.replace(year=year + 1)
         except ValueError:
-            continue
+            # A month and day this parser cannot read is still a contract the
+            # vendor named in full, so the published date is not thrown away
+            # with it.
+            if published is None:
+                continue
+            parsed = published
+        if published is not None:
+            if (published.month, published.day) != (parsed.month, parsed.day):
+                # The two halves of one row disagree about which contract this
+                # is. Counted and said out loud rather than settled silently:
+                # the URL is the identifier the OCC symbol is built from, so it
+                # wins, but a vendor contradicting itself is worth recording.
+                disagreed += 1
+            parsed = published
+        else:
+            guessed_year += 1
         if parsed < asof:
             continue
         # The vendor's own root where it gives one. Falling back to the
         # requested symbol keeps a renamed field from emptying the chain in
         # silence -- the lesson the space-padded OCC symbol taught -- but it is
         # a degraded mode and it is counted rather than assumed away.
-        root = _root_from_url(row.get("drillDownURL"))
+        root = _root_from_url(url)
         if root is None:
             unnamed += 1
             root = symbol
@@ -363,7 +640,7 @@ def parse_nasdaq(payload: dict, *, symbol: str, ingest_ts: dt.datetime,
                 root, parsed, right, strike,
                 _num(row.get(f"{prefix}Bid")), _num(row.get(f"{prefix}Ask")),
                 _num(row.get(f"{prefix}Last")), _num(row.get(f"{prefix}Volume")),
-                _num(row.get(f"{prefix}Openinterest")), spot, snapshot_ts,
+                _num(row.get(f"{prefix}Openinterest")), spot, priced_at,
                 rate_at(parsed),
             )
             if q is not None:
@@ -374,6 +651,16 @@ def parse_nasdaq(payload: dict, *, symbol: str, ingest_ts: dt.datetime,
                     "their root is the requested %s and an adjusted series "
                     "among them would read as standard", unnamed, len(rows),
                     symbol)
+    if guessed_year:
+        log.warning("%d of %d Nasdaq rows published no expiry year, so it was "
+                    "inferred from the as-of date; a contract more than 180 "
+                    "days out would be dated a year early", guessed_year,
+                    len(rows))
+    if disagreed:
+        log.warning("%d of %d Nasdaq rows disagree with their own "
+                    "drillDownURL about the expiry month or day; the URL is "
+                    "what the OCC symbol is built from and is what was used",
+                    disagreed, len(rows))
 
     if underlying_stamped:
         # Recorded rather than acted on: the gap between the equity clock and
@@ -396,6 +683,12 @@ def parse_nasdaq(payload: dict, *, symbol: str, ingest_ts: dt.datetime,
         # `solved_rates`. Labelled so a recorded row can never be mistaken for
         # a vendor measurement.
         greeks_source="solved",
+        # And WHEN they were solved, which `greeks_source` cannot say. Every
+        # one of the 1,521,410 Nasdaq rows already on disk was solved at its
+        # own `ingest_ts` and reads back NULL here, so a study can tell the
+        # corrected rows from the ones that need re-deriving instead of
+        # averaging the two.
+        greeks_solved_at=priced_at,
     )
 
 
@@ -461,7 +754,17 @@ class NasdaqChainClient:
         # a guess when too few pairs agree, and a spot invented from thin quotes
         # would mis-solve every greek -- which is the failure this prevents, not
         # one to relocate.
-        implied = implied_spot(snap.quotes, now, reference=spot)
+        #
+        # At the instant the quotes were struck, like everything else solved
+        # from this book. Put-call parity discounts the strike by `exp(-rT)`,
+        # so reading T from the arrival instant makes a FROZEN book imply a
+        # DRIFTING spot: measured over the weekend of 2026-09-20, the same
+        # unchanged Friday-close book implied 364.418094 at 03:38 UTC and
+        # 364.420993 at 05:23 UTC. That is $0.0029 over 1.75 hours, and it is
+        # exactly `K * r * dT` -- $370 x 4.00% x 1.75/8760 = $0.00296 -- so it
+        # is the discount factor moving, not the market, which was shut.
+        implied = implied_spot(snap.quotes, quotes_struck_at(now),
+                               reference=spot)
         if implied is None:
             log.info("no parity estimate; keeping the supplied spot %.2f", spot)
             return snap

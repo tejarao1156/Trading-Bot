@@ -2330,7 +2330,12 @@ class WebullBroker(Broker):
                     open_interest=float("nan"), iv=float("nan"),
                     delta=float("nan"), gamma=float("nan"),
                     theta=float("nan"), vega=float("nan"),
+                    # A leg rebuilt from a venue order carries no
+                    # market data at all: every number above is NaN and
+                    # every flag that can say so says so, so a reader
+                    # cannot take one for a quote anybody measured.
                     volume_known=False, open_interest_known=False,
+                    iv_known=False, vega_known=False,
                 ),
                 side=Side.SELL if side == "SELL" else Side.BUY,
                 ratio=max(1, int(_number(item, ("quantity", "qty")) or 1)),

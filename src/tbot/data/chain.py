@@ -167,6 +167,24 @@ class OptionQuote:
     """
     open_interest_known: bool = True
 
+    iv_known: bool = True
+    """Whether ``iv`` is a volatility anybody solved.
+
+    The same shape and the same reason as ``vega_known`` below, applied to the
+    number the other four greeks are derived *from*. ``nasdaq_chain`` used to
+    write ``implied_vol(...) or 0.0``, which turned the solver's ``None`` into a
+    confident zero -- and then wrote ``vega_known=True`` beside it, because a
+    float zero is not falsy enough for anyone to notice.
+
+    It is currently True on exactly the rows ``vega_known`` is True on, because
+    every parser in this tree that fails to solve a volatility also fails to
+    derive a vega from it. That is a fact about today's parsers, not a reason to
+    read one flag off the other: Cboe publishes an implied volatility on rows
+    whose vega it omits, and "safety by coincidence of two assignments is not
+    safety" is a lesson this file already records elsewhere. Each flag states
+    its own column's provenance.
+    """
+
     vega_known: bool = True
     """Whether ``vega`` is a number anybody computed.
 
@@ -480,6 +498,36 @@ class ChainSnapshot:
     that a modelled delta can never be read back as a recorded one.
     """
 
+    greeks_solved_at: dt.datetime | None = None
+    """The instant the modelled greeks on these rows were priced at.
+
+    ``None`` means nobody here solved anything -- Cboe publishes its own -- or
+    that the row predates this field. It is **not** :attr:`snapshot_ts` and must
+    never be merged with it: ``snapshot_ts`` is where :attr:`data_age_s` starts
+    measuring and already has :attr:`assumed_delay_s` added to it, so writing
+    the pricing instant there would subtract the 900-second delay once and add
+    it back once, reporting a 900-second-old book as half an hour old.
+
+    **That reason is correct and it only ever covered the 900 seconds.** Out of
+    session the gap is not a delay to be double-counted, it is a closed market,
+    and leaving it out of the age silently dropped it: 77.6% of the recorded
+    Nasdaq rows are struck before their own ``data_age_s`` claims, by up to
+    35.6 hours. :attr:`priced_age_s` is what reads this field, and
+    :meth:`quote_age_for` takes the worse of the two so a gate cannot read the
+    constant while the pricing reads the calendar.
+
+    It exists because ``greeks_source`` can say *whose* the numbers are and
+    cannot say *when* they were true, and until 2026-09-20 the answer was "at
+    the instant the file arrived" on a book the same module declares a quarter
+    of an hour old -- and a whole weekend old out of session, which is
+    **78.6%** of the 1,521,410 Nasdaq rows recorded so far. Those rows read back
+    NULL here, which is the point: a study can tell them from the corrected ones
+    rather than averaging the two tiers together.
+
+    Timezone-aware or absent. See :func:`tbot.data.nasdaq_chain.quotes_struck_at`
+    for how it is derived and for what the correction was measured to be worth.
+    """
+
     underlying_realtime: bool | None = None
     replayed: bool = False
     """This book is a re-parse of the body the source LAST returned, because its
@@ -623,6 +671,45 @@ class ChainSnapshot:
         return max(0.0, age)
 
     @property
+    def priced_age_s(self) -> float | None:
+        """How old this book is by the instant its greeks were priced at.
+
+        ``None`` where nobody here solved anything -- Cboe publishes its own
+        greeks -- or where the row predates :attr:`greeks_solved_at`. Not a
+        substitute for :attr:`data_age_s`: that one is what the SOURCE declares
+        about the book, and this one is what THIS TREE concluded about when its
+        quotes can have been struck, from the exchange calendar.
+
+        **The two disagreed, and the one that gates trading was the wrong
+        one.** ``data_age_s`` is ``(ingest_ts - snapshot_ts) +
+        assumed_delay_s``, which on a Nasdaq book nobody stamps is a flat
+        900.0 -- exactly 900.0 on all 1,526,207 ``nasdaq_chain`` rows of the
+        recorded option book, read-only 2026-09-20, no other value present --
+        while ``quotes_struck_at`` had just established on the same rows that
+        **77.6%** of them were struck at a session close hours or days before
+        ingest, the widest measured gap being **35.6 hours**. Two fields of one
+        snapshot, disagreeing about the same book by a day and a half.
+
+        This is the number :meth:`quote_age_for` takes the worse of, so
+        ``r9_quote_freshness`` reads the book's real age rather than a
+        constant. It may only ever RAISE the age: the struck instant is never
+        after the ingest instant.
+
+        What it does NOT do, stated rather than left to be discovered: it does
+        not move ``data_age_s`` itself, so the router's own ceiling, the
+        dashboard's "chain N ago" and ``assess_data``'s staleness penalty still
+        read the declared 900. Moving that number changes which SOURCE is
+        chosen out of session, which is a different decision from whether an
+        ORDER may be written, and it belongs with ``_age_at_least_s`` and the
+        session-aware staleness work rather than here. The disagreement is
+        narrowed to display, and named, instead of being left on the gate.
+        """
+        if self.greeks_solved_at is None:
+            return None
+        return max(0.0, (self.ingest_ts
+                         - self.greeks_solved_at).total_seconds())
+
+    @property
     def age_is_measured(self) -> bool:
         return self.publisher_stamped
 
@@ -685,8 +772,35 @@ class ChainSnapshot:
         exact contracts under consideration, and the whole point of a hard gate
         is that it asks about the thing being bought. Falls straight back to
         ``data_age_s`` for every row nobody stamped, which today is all of them.
+
+        A third input joined the worse-of on 2026-09-20: :attr:`priced_age_s`,
+        the age of the instant this tree priced the book's greeks at. It is
+        there because ``quotes_struck_at`` made ``greeks_solved_at`` a real
+        statement about when the quotes were struck, and a snapshot must not
+        say "priced at Thursday's close" and "900 seconds old" at once.
+
+        **Measured blast radius**, replayed over 1,526,207 recorded Nasdaq
+        rows: 1,184,001 of them (77.6%) get an older age, up to 35.6 hours.
+        Almost none of that reaches a decision -- ``r13_session_gate`` already
+        refuses every order outside 09:30-16:00, so of the 324,856 rows in a
+        snapshot R13 would pass at all, exactly **238** change, across **9
+        snapshots on 2 days**, and 145 of those are in the traded band. All 238
+        are inside open+0-15m, where the age goes from 900s to 17.5-17.8 hours
+        and R9's 1,200s ceiling then refuses them.
+
+        That 9-snapshot population is thin and is named as thin: see
+        :func:`tbot.data.nasdaq_chain.quotes_struck_at`, which will not call it
+        a finding either. It is not offered as a statistic. It is offered as
+        the arithmetic consequence of the clamp already shipping: if the book
+        in that window is last session's -- and this tree now prices it as
+        though it were -- then it is 17.5 hours old, and saying 900 seconds is
+        the silent optimistic assumption. Keeping one and rejecting the other
+        would leave the snapshot arguing with itself.
         """
         age = self.data_age_s
+        priced = self.priced_age_s
+        if priced is not None and priced > age:
+            age = priced
         for q in quotes:
             measured = q.measured_age_s(self.ingest_ts)
             if measured is not None and measured > age:
@@ -1005,10 +1119,18 @@ def parse_cboe(
                 volume_known=_known(row, "volume"),
                 open_interest_known=_known(row, "open_interest"),
                 iv=_f(row, "iv"),
+                # Cboe publishes an implied volatility and a vega on every row
+                # of the captured 4,720-row book, so these are True in practice
+                # -- which is exactly why they were never written down, and why
+                # an absent one would have read as a measurement the day the
+                # payload changed shape. The same `_known` mirror the volume
+                # and open interest above already use.
+                iv_known=_known(row, "iv"),
                 delta=_f(row, "delta"),
                 gamma=_f(row, "gamma"),
                 theta=_f(row, "theta"),
                 vega=_f(row, "vega"),
+                vega_known=_known(row, "vega"),
                 # The same parser the underlying's print goes through, so a
                 # contract stamp cannot pick up a different zone, a different
                 # midnight rule or a different notion of missing from the
