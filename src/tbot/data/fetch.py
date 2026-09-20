@@ -188,6 +188,24 @@ class Fetcher:
             if (health := self.registry.sources.get(source)) is not None:
                 health.record_success(now, content_ts=content_ts)
 
+    def record_unusable(self, source: str, now: dt.datetime, detail: str) -> None:
+        """Record a 200 whose body carried nothing readable, as a failure.
+
+        The counterpart to `record_content`, and it exists for the same reason:
+        the caller is the only one that can tell, because only the caller has
+        read the body, and it may be doing so on a news worker thread.
+
+        **A 200 is not health.** Measured 2026-09-20, `bing_news` supplies 91%
+        of this bot's news corpus, and the whole of the health check it passed
+        was "the request did not fail" -- so a 200 carrying an empty channel
+        would read HEALTHY for as long as it kept happening. The same day, one
+        request in 35 to the Nasdaq halt feed answered 200 with a 212-byte
+        body. Neither is a failure to a status-code check and both are outages.
+        """
+        with self._lock:
+            if (health := self.registry.sources.get(source)) is not None:
+                health.record_failure(now, detail)
+
     # ------------------------------------------------------------------ core
     def get(
         self,

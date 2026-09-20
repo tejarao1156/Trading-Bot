@@ -35,9 +35,11 @@ __all__ = [
     "AGGREGATOR_SOURCES",
     "FILING_SOURCES",
     "HALF_LIFE_S",
+    "NHTSA_SOURCES",
     "SOCIAL_SOURCES",
     "SOURCE_RELIABILITY",
     "SYMBOL_SPECIFIC_SOURCES",
+    "TIER1",
     "EventClass",
     "NewsCluster",
     "NewsItem",
@@ -128,8 +130,14 @@ SOURCE_RELIABILITY: dict[str, float] = {
     "yahoo_topstories": 0.65,
     "sec_edgar": 1.00,
     "nasdaq_halts": 1.00,
-    "fred": 1.00,
-    "nhtsa": 0.95,
+    # One logical source, three feeds. NHTSA's recall API answers only to
+    # make + model + modelYear together, so "Tesla recalls" is not a URL --
+    # it is a set of them, and the set below is the smallest one measured to
+    # cover every campaign Tesla received in the last 365 days. See
+    # `data.sources.NHTSA_VEHICLES` for the measurement.
+    "nhtsa_model_y": 0.95,
+    "nhtsa_cybertruck": 0.95,
+    "nhtsa_model_3": 0.95,
     "alpaca_news": 0.80,
     "cnbc": 0.75,
     "marketwatch": 0.75,
@@ -157,7 +165,42 @@ SOURCE_RELIABILITY: dict[str, float] = {
     "reddit": 0.20,
 }
 
-TIER1 = frozenset({"sec_edgar", "nasdaq_halts", "fred", "nhtsa"})
+NHTSA_SOURCES = frozenset({"nhtsa_model_y", "nhtsa_cybertruck", "nhtsa_model_3"})
+"""The NHTSA recall feeds, as a family, because the API forces one per vehicle.
+
+Every one of them is `make=tesla`, so each item is a Tesla recall whatever the
+headline says, and they share a single reliability prior.
+"""
+
+TIER1 = frozenset({"sec_edgar", "nasdaq_halts"}) | NHTSA_SOURCES
+"""Sources that reach corroboration 1.0 from a single origin.
+
+`score_cluster` short-circuits `C` to 1.0 for any cluster holding a tier-one
+item, which is the only path to 1.0 without a second independent publisher.
+Membership is therefore the strongest statement this module makes, and it has
+to be **earned by a fetcher that exists**.
+
+Two names were removed on 2026-09-20 and the removals are the point of this
+docstring.
+
+**`fred` was tier one with no fetcher, and must never be tier one with one.**
+There is no FRED spec in `data.sources.NEWS_SOURCES`, no poller and zero rows
+in the store, so the list advertised a source to the operator through
+`/api/blockers` that did not exist. Worse than absent: at reliability 1.00 with
+`C` forced to 1.0, a routine CPI or FOMC print would arrive at
+`R x C x D = 1.0 x 1.0 x ~1.0` and clear the 0.40 bar -- firing a TSLA options
+trade on a story with no TSLA content in it. The relevance filter is the only
+thing that would have stood in the way, and a macro headline that happens to
+mention Tesla defeats it. If FRED is ever wired it belongs at an ordinary
+prior, never here.
+
+**`nhtsa` was tier one under a name no feed can carry.** The recall API answers
+only to make + model + modelYear together, so the source is a family rather
+than a URL; the three names above are the fetchers that actually exist.
+
+`tests/test_a_tier_one_source_without_a_fetcher_is_an_advertisement.py` fails
+the build if either mistake returns.
+"""
 
 FILING_SOURCES = frozenset({"sec_edgar"})
 """Sources whose items are the company's own filings rather than reporting.
@@ -174,6 +217,17 @@ half-life instead of 90 minutes, and no self-corroboration. Forty filings are
 in the store carrying a class they could never have been given.
 
 Tests prove a component works; they do not prove anyone calls it.
+
+**`FILING_8K` is read as "a registrant's own current or periodic filing".**
+Since 2026-09-20 the SEC feed also carries 10-Q, 10-K and 10-K/A, and all four
+take this class and its 90-minute half-life. The half-life is right for all of
+them -- a filing is the primary source and does not wait for a second outlet --
+and the enum member's *name* is now narrower than what it holds. Renaming it
+would rewrite a class string that is already on disk in `news_cluster`, so the
+name stays and this paragraph is the correction. Nothing reads the difference:
+measured over 8.2 years of Tesla's filings, no 10-Q, 10-K or 10-K/A has ever
+been accepted inside a trading session, so the periodic filings decay to
+nothing before the next open whatever clock they are given.
 """
 SOCIAL_SOURCES = frozenset({"stocktwits", "reddit"})
 SOCIAL_CONFIDENCE_CAP = 0.30
@@ -265,10 +319,20 @@ _RELEVANCE = re.compile(r"\b(tesla|tsla|musk|cybercab|robotaxi|optimus|"
                         r"full self.driving|fsd)\b", re.I)
 
 # Feeds that only ever carry Tesla items, so a headline need not name it.
+#
+# `nasdaq_halts` is deliberately NOT here and must never be added. It is a
+# market-wide feed -- 13 items on 2026-09-20, none of them Tesla -- and every
+# item in it is tier one at reliability 1.00. Exempting it from the relevance
+# filter would turn a volatility pause in any Nasdaq microcap into a Tesla
+# signal scoring R x C x D = 1.0 x 1.0 x ~1.0. The symbol filter lives in
+# `data.sources.parse_nasdaq_halts` instead, where it can be proved, and the
+# titles that parser writes name TSLA so the relevance filter passes them on
+# their own content. Guarded by
+# `tests/test_a_halt_in_another_company_is_never_a_tesla_signal.py`.
 SYMBOL_SPECIFIC_SOURCES = frozenset({
     "yahoo_finance", "yahoo_topstories", "seeking_alpha", "electrek",
     "teslarati", "stocktwits", "sec_edgar", "nasdaq_tsla",
-})
+}) | NHTSA_SOURCES
 
 _WORD_RE = re.compile(r"[a-z0-9]+")
 _STOP = frozenset({"the", "a", "an", "of", "to", "in", "on", "for", "and", "is", "as", "at"})
