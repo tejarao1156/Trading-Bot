@@ -58,6 +58,7 @@ log = logging.getLogger(__name__)
 
 __all__ = [
     "DEFAULT_EXIT_TOLERANCE_S",
+    "LATE_BOOK_GRACE_S",
     "ResolveSummary",
     "ShadowStats",
     "independent_n",
