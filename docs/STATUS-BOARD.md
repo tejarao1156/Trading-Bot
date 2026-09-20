@@ -13,6 +13,52 @@ Every gap is sorted by **who can close it**:
 
 ---
 
+# ⛔ NO — WE ARE NOT GETTING REAL-TIME DATA
+
+**Read this first. It is the most misread thing on this board.**
+
+**Only the stock price is real time. Nothing else is, and almost none of it can
+be made so.**
+
+| what | actual latency | real time? |
+|---|---|---|
+| **TSLA stock price** | ~**4.9s** (pyth) | ✅ **the only one** |
+| `realtime_spot` right now | `null` — *"no source answered inside its freshness window"* | ⚠️ normal with the market shut; **re-check Monday 09:30** |
+| **Option bid/ask** | **15 minutes**, and the age is *assumed*, not measured | ❌ |
+| The book we price from | **Friday's close** | ❌ |
+| **Open interest** | **T-1 — a full DAY**, and it changes **zero times** during market hours | ❌ |
+| **GEX** | maths live, **positions a day old** | ⚠️ half |
+| Greeks | only ever as fresh as the quotes they come from | ❌ |
+| News | 136s at best; two feeds falsely dead | ⚠️ |
+
+### Nothing merged on 2026-09-19 changed any of this
+
+Everything shipped made the bot **honest about how stale its data is**. That is
+not the same as making the data fresh, and it was never sold as that. The data
+term improved **0.641 → 0.708** — real, and still nowhere near enough.
+
+### Why the two big gaps cannot be closed by code
+
+* **Option quotes: OPRA licenses real-time.** Every free feed is delayed 15
+  minutes *by rule*. Databento **does** sell genuine real-time — 42µs
+  cross-connect, 590µs internet — but our key carries **no live licence** (the
+  gateway accepts the CRAM digest, then refuses), the repo has **no live client,
+  no CRAM handshake and no DBN decoder**, and the SDK is not installed. That is
+  **$199/month plus a build**.
+* **Open interest: the OCC computes it from overnight clearing.** There is no
+  real-time open interest to buy, from anyone, at any price. Confirmed twice —
+  Databento's `statistics` prices at **$0.000000 across the whole session**, and
+  Barchart updates once daily at ~09:50 ET.
+
+### And buying it would not make the bot trade
+
+Measured: **perfect data reaches 0.136 against a 0.40 bar.** The binding factor
+is news. What real-time would genuinely buy is **better exits** — and
+`freshmark` already corrects ~89% of that error for free.
+
+---
+
+
 # 🧠 THE ONE THAT MATTERS
 
 ## The bot will not trade, and the reason is news
@@ -165,24 +211,6 @@ reads `net_after_costs` or `verdict`. Budget it as a reporting fix.
 | 🟡 | `load_shadow_predictions` has **no caller** in `src/` — only an operator script |
 | 🟡 | Two docstrings freeze counts that have **already drifted** |
 | 🟡 | 97 worktrees, **1.9 GB** — housekeeping |
-
----
-
-# ⏱️ WHAT IS REAL TIME — every gap
-
-| what | latency | real time? |
-|---|---|---|
-| **TSLA stock price** | ~**4.9s** (pyth) | ✅ **the only one** |
-| `realtime_spot` right now | `null` — *"no source answered inside its freshness window"* | ⚠️ normal with the market shut; **re-check Monday** |
-| Option bid/ask | **15 min**, assumed not measured | ❌ |
-| The book priced from | **Friday's close** | ❌ |
-| Open interest | **T-1**, frozen all session | ❌ |
-| GEX | maths live, positions T-1 | ⚠️ half |
-| Greeks | only as fresh as the quotes | ❌ |
-| News | 136s at best; two feeds falsely dead | ⚠️ |
-
-**Only the stock price is real time.** Neither option gap is closeable with
-code.
 
 ---
 
