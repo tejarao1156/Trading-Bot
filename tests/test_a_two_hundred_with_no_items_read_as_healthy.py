@@ -15,6 +15,18 @@ check was "the request did not fail".
 CLAUDE.md has said *"a 200 response is not health"* since the day two feeds
 were found serving year-old XML. Nothing in the news stage implemented it.
 
+**The first implementation of it overcorrected, and the overcorrection reached
+the trading path.** One empty body set ``consecutive_failures = 1``, which is
+DEGRADED, which the capability ladder folds into ``impaired``, which is
+L3_REDUCED: position size halved system-wide and the confidence ceiling cut to
+0.75, from one transient empty response out of twenty feeds. So an empty body
+is now recorded as a failure on the ``EMPTY_BODY_TOLERANCE``-th consecutive one
+-- three, about three minutes at this cadence -- and below that nothing at all
+is written against health. It is still **never** recorded as a success, which
+is the mistake this file is named after.
+tests/test_a_health_fix_halved_position_size_on_one_empty_body.py holds the
+ladder measurement.
+
 The second half of this file is the exception that makes the rule safe. A feed
 this bot filters hard returns nothing on nearly every poll while working
 perfectly, and judging *that* on the parser's output would mark it failed on
@@ -29,6 +41,7 @@ import respx
 
 from tbot.data.fetch import Fetcher
 from tbot.data.sources import (
+    EMPTY_BODY_TOLERANCE,
     SourceSpec,
     fetch_news,
     parse_nasdaq_halts,
@@ -70,13 +83,21 @@ NOT_A_FEED = b"<html><head><title>Page Not Available</title></head></html>"
 
 @pytest.fixture(autouse=True)
 def _empty_replay_cache():
-    from tbot.data.sources import _LAST_ITEMS, _PENDING
+    from tbot.data.sources import _EMPTY_STREAK, _LAST_ITEMS, _PENDING
 
-    _LAST_ITEMS.clear()
-    _PENDING.clear()
+    for store in (_LAST_ITEMS, _PENDING, _EMPTY_STREAK):
+        store.clear()
     yield
-    _LAST_ITEMS.clear()
-    _PENDING.clear()
+    for store in (_LAST_ITEMS, _PENDING, _EMPTY_STREAK):
+        store.clear()
+
+
+def _poll(fetcher, spec, times, *, start=None):
+    """Run the stage ``times`` times, a minute apart."""
+    at = start or T0
+    for minute in range(times):
+        fetch_news(fetcher, [spec], now=at + dt.timedelta(minutes=minute),
+                   stage_deadline_s=5.0)
 
 
 def _rig(spec):
@@ -99,10 +120,13 @@ def test_a_two_hundred_with_no_items_is_not_recorded_as_healthy():
     try:
         respx.get(BING.url).mock(
             return_value=httpx.Response(200, content=EMPTY_CHANNEL))
-        fetch_news(fetcher, [BING], now=T0, stage_deadline_s=5.0)
+        _poll(fetcher, BING, EMPTY_BODY_TOLERANCE)
         health = registry.sources["bing_news"]
-        assert health.consecutive_failures == 1, (
+        assert health.last_success is None, (
             "an empty channel was recorded as a successful poll")
+        assert health.consecutive_failures == 1, (
+            "three consecutive empty bodies must be recorded as the outage "
+            "they are")
         assert health.status(T0) is not Status.HEALTHY, (
             "the source supplying 91% of this bot's news read HEALTHY while "
             "returning nothing")
@@ -117,10 +141,10 @@ def test_a_feed_that_keeps_saying_nothing_eventually_reads_dead():
     try:
         respx.get(BING.url).mock(
             return_value=httpx.Response(200, content=EMPTY_CHANNEL))
-        for minute in range(3):
-            fetch_news(fetcher, [BING],
-                       now=T0 + dt.timedelta(minutes=minute),
-                       stage_deadline_s=5.0)
+        # Three empties to record the first failure, then one per empty after
+        # it; `status` reads DEAD at three consecutive failures.
+        _poll(fetcher, BING, EMPTY_BODY_TOLERANCE + 2)
+        assert registry.sources["bing_news"].consecutive_failures == 3
         assert registry.sources["bing_news"].status(T0) is Status.DEAD
     finally:
         fetcher.close()
@@ -144,7 +168,10 @@ def test_an_empty_answer_still_replays_what_the_feed_last_said():
         assert len(items) == 1, (
             "the last real parse must still be replayed; a health verdict is "
             "not a reason to drop a feed's news")
-        assert registry.sources["bing_news"].consecutive_failures == 1
+        # One empty body, so no verdict yet -- and no success either.
+        assert registry.sources["bing_news"].consecutive_failures == 0
+        assert registry.sources["bing_news"].last_success == T0, (
+            "the empty poll must not advance last_success past the real one")
     finally:
         fetcher.close()
 
@@ -158,6 +185,10 @@ def test_a_working_market_wide_feed_is_not_failed_by_its_own_filter():
             return_value=httpx.Response(200, content=HALTS_NO_TSLA))
         items, _ = fetch_news(fetcher, [HALTS], now=T0, stage_deadline_s=5.0)
         assert items == [], "no Tesla halt, so nothing for the news list"
+        # Repeated, because the tolerance must not be what is carrying this:
+        # `records_in` has to exempt it for ever, not for three polls.
+        _poll(fetcher, HALTS, EMPTY_BODY_TOLERANCE + 2,
+              start=T0 + dt.timedelta(minutes=1))
         health = registry.sources["nasdaq_halts"]
         assert health.consecutive_failures == 0, (
             "a healthy market-wide feed was failed for carrying somebody "
@@ -174,7 +205,7 @@ def test_a_body_that_is_not_a_feed_at_all_still_fails_that_source():
     try:
         respx.get(HALTS.url).mock(
             return_value=httpx.Response(200, content=NOT_A_FEED))
-        fetch_news(fetcher, [HALTS], now=T0, stage_deadline_s=5.0)
+        _poll(fetcher, HALTS, EMPTY_BODY_TOLERANCE)
         health = registry.sources["nasdaq_halts"]
         assert health.consecutive_failures == 1, (
             "an exempted source must still be failed when the body carries no "

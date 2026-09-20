@@ -46,6 +46,24 @@ from tbot.market_calendar import ET as EASTERN
 
 log = logging.getLogger(__name__)
 
+
+class UnreadableBody(ValueError):
+    """This body is an error page wearing a success envelope. Not an answer.
+
+    Distinct from "the source published nothing", which is an ordinary empty
+    list. A parser raises this when the payload is structurally a success and
+    is known -- measured, not assumed -- to be what that API sends when the
+    request was rejected. Returning ``[]`` for one of those is the "missing
+    data became invented data" failure in its quietest form: a confident *zero*
+    where the truthful answer is *this cannot be read*.
+
+    `_poll_one` catches it and records it exactly as it records any body that
+    carried no readable records, so through the news stage this is a health
+    fact rather than an exception. A caller outside the stage -- a backfill
+    script, a fixture replay, a cached body -- gets the raise, which is the
+    point of it.
+    """
+
 __all__ = [
     "CHAIN_SOURCES",
     "DEFAULT_NEWS_MAX_CONCURRENCY",
@@ -719,16 +737,57 @@ def _nhtsa_day(value: str) -> dt.datetime | None:
         return None
 
 
+def _claims_success(payload: dict) -> bool:
+    """Does this envelope say the request worked?
+
+    `Message` is NHTSA's own wording and it is identical on the 200s and on the
+    400s, which is the whole difficulty: ``"Results returned successfully"``.
+    Matched loosely on purpose -- the claim is what matters, not the
+    punctuation -- and only ever used to REFUSE a body, never to accept one.
+    """
+    message = str(payload.get("Message") or "").strip().lower()
+    return "successfully" in message
+
+
 def parse_nhtsa_recalls(body: bytes, source: str = "nhtsa") -> list[NewsItem]:
     """Tesla recall campaigns from api.nhtsa.gov.
 
-    The envelope is checked before the results are read, because this API
-    answers a malformed request with HTTP 400 and the body
-    ``{"Count":0,"Message":"Results returned successfully","results":[]}``.
-    ``FetchResult.ok`` already refuses a 400 so that body never reaches here
-    through the poller, but a parser that reads ``results`` out of any dict
-    would turn the same payload into "no recalls" the moment anything else
-    handed it one.
+    **The envelope is checked before the results are read, and the check has
+    to be the success claim rather than the presence of a key.** This API
+    answers a rejected request with HTTP 400 and the body
+
+        {"Count":0,"Message":"Results returned successfully","results":[]}
+
+    which *has* a ``results`` key. An envelope guard written as
+    ``"results" not in payload`` therefore passed it straight through and
+    returned ``[]`` -- "no recalls" -- which is exactly the reading it was
+    written to prevent, and removing that clause left the whole suite green.
+
+    Measured live 2026-09-20, six probes:
+
+        make=tesla model=model y  modelYear=2026   200   Count 8
+        make=tesla model=model s  modelYear=2027   400   Count 0, results []
+        make=tesla model=roadster modelYear=2011   400   Count 0, results []
+        make=tesla model=semi     modelYear=2023   400   Count 0, results []
+        make=tesla model=model x  modelYear=2030   400   Count 0, results []
+        make=nosuch model=nosuch  modelYear=2024   400   Count 0, results []
+
+    Every zero-result answer was a 400 and every 200 carried ``Count`` above
+    zero; a 200 with an empty result set was not observed, here or across the
+    28 make/model/year combinations probed the same day. So a success envelope
+    with no results in it is an error page, and this refuses it with
+    ``UnreadableBody`` rather than reporting no recalls.
+
+    **What the check cannot do, stated rather than implied.** The body of a
+    rejected request is byte-identical to what a legitimately empty answer
+    would look like, so nothing here can tell them apart -- only the status
+    line can, and that is read in ``Fetcher.get``, which collapses any
+    non-200/304 to a failure before this function is reached. This guard is
+    therefore the *second* line, for callers that are not the poller. Its
+    conservative direction is deliberate: if NHTSA ever begins answering 200
+    with an empty result set, this refuses a legitimate answer and the feed
+    reads as unusable, which is visible, rather than inventing a zero, which
+    is not.
 
     Titles are synthesised from the campaign: the payload has no headline, and
     ``Summary`` is a paragraph. Every title names Tesla and the component, so
@@ -739,11 +798,20 @@ def parse_nhtsa_recalls(body: bytes, source: str = "nhtsa") -> list[NewsItem]:
         payload = json.loads(body)
     except (ValueError, TypeError):
         return []
-    if not isinstance(payload, dict) or "results" not in payload:
+    if not isinstance(payload, dict):
         return []
     results = payload.get("results")
     if not isinstance(results, list):
+        # Not this API's shape at all. Read as "no readable records" by the
+        # stage, which is the same verdict the refusal below produces; it is
+        # not raised because nothing about it claims to have succeeded.
         return []
+    if not results and _claims_success(payload):
+        raise UnreadableBody(
+            f"api.nhtsa.gov answered {str(payload.get('Message') or '').strip()!r} "
+            f"with Count={payload.get('Count')!r} and no results; measured "
+            f"2026-09-20, that envelope is what a REJECTED request carries "
+            f"(HTTP 400) and no 200 has ever carried it")
 
     items: list[NewsItem] = []
     for record in results:
@@ -1095,6 +1163,78 @@ CHAIN_SOURCES: list[SourceSpec] = [
 # than a cache expiry having to guess when they stop mattering.
 _LAST_ITEMS: dict[str, tuple] = {}
 
+EMPTY_BODY_TOLERANCE = 3
+"""How many consecutive empty bodies from one feed count as an outage.
+
+**A 200 with nothing readable in it is not health -- but one of them is not an
+outage either, and calling it one moves money.** `record_unusable` calls
+`record_failure`, which sets `consecutive_failures = 1`, which
+`SourceHealth.status` reports as DEGRADED, which `CapabilityLadder._target`
+folds into `impaired`, and any impaired source returns L3_REDUCED.
+
+MEASURED with the real ladder, 20 healthy feeds and one transient empty body
+from one ordinary feed:
+
+    20 feeds, all answering    L4  size x1.0  ceiling 1.0
+    one empty body             L3  size x0.5  ceiling 0.75   <- two cycles
+    (upgrades need 2 confirmations, so it stays there for the cycle after too)
+
+That is **position size halved system-wide, and the confidence ceiling cut from
+1.00 to 0.75, by one empty response from any one of twenty feeds** -- including
+`bing_news`, which supplies 91.6% of this bot's corpus (17,407 of 18,993 rows,
+counted in the live store) and which has been observed answering 200 with 662
+bytes and no items. Before the "a 200 is not health" fix an empty parse was
+recorded as a SUCCESS and cost nothing at all; that was wrong, and so is making
+it cost half the book's size on the first occurrence.
+
+So an empty body is recorded as a failure on the THIRD consecutive one, which
+at the 60-second cycle is three minutes of a feed saying nothing. Below the
+threshold nothing at all is written against health -- not a success, which is
+the bug being fixed, and not a failure, which is the overreaction. The feed
+keeps the state it had, exactly as a not-due skip leaves it.
+
+**How often does an enabled feed actually answer 200 with nothing in it?**
+Measured live 2026-09-21, all 20 enabled feeds, real `Fetcher`, conditional
+requests, per-host floors honoured, 8 rounds 70 seconds apart:
+
+    fresh 200 bodies    76   (18 of the 20 feeds answered at least once)
+    empty bodies         0
+    bing_news          8 of 8 carried items
+    nasdaq_halts       8 of 8 carried items
+
+**That is a bound, not a rate, and it is a wide one.** 0 of 76 gives a 95%
+Wilson upper bound of **4.81%** per fresh body. At 20 feeds over a 6.5-hour
+session that upper bound is ~374 single-empty events a session, and even a rate
+of 0.1% is ~8 -- each of which, before this threshold, halved position size and
+cut the confidence ceiling to 0.75 for two cycles. The sample does not
+establish that empty bodies are rare; it establishes that they were not seen in
+nine minutes. It is the measurement this change is entitled to claim and no
+more, and the threshold is justified by the *cost* of a false positive rather
+than by a rate this sample cannot supply.
+
+The 1-in-35 212-byte body previously reported for `nasdaq_halts` was not
+reproduced here either (8 of 8 carried items), which is now two independent
+non-reproductions of that figure.
+
+**Nothing is lost by waiting, for a feed whose age is read.** `status` already
+marks a non-sparse feed DEGRADED at twice its `expected_gap_s` without content
+and DEAD at five times, and an empty body advances no content timestamp -- so a
+feed that is genuinely dead is caught by its own measured cadence whether or not
+this counter ever fires. The counter exists for the `sparse=True` feeds, whose
+content age is deliberately not read at all, and to catch the rest sooner than
+their cadence would.
+
+The streak does not survive a restart, and that is deliberate: two empty bodies
+before a restart are not evidence about the feed after it.
+"""
+
+_EMPTY_STREAK: dict[str, int] = {}
+"""Consecutive empty bodies per feed, reset by the first readable one.
+
+Mutated from news worker threads without a lock, which is safe for exactly one
+reason: `_PENDING` allows one in-flight poll per source name, so each key has a
+single writer. Nothing reads another feed's entry."""
+
 # ---------------------------------------------------------------- the news stage
 #
 # Sixteen feeds used to be polled one after another inside a 15-second ingest
@@ -1349,20 +1489,46 @@ def _poll_one(fetcher: Fetcher, spec: SourceSpec,
     result = fetcher.get(spec.url, source=spec.name, headers=spec.headers, now=now)
     if result.not_due or result.unchanged or not result.ok:
         return result, None
-    parsed = spec.parser(result.body, spec.name)
 
-    # A 200 is not health. The count that decides is what the BODY carried,
-    # which is the parser's output for every feed but the ones that filter
-    # hard -- those declare `records_in` and are judged on the body instead.
-    # See `SourceSpec.records_in` and `Fetcher.record_unusable`.
-    carried = spec.records_in(result.body) if spec.records_in else len(parsed)
+    refused = ""
+    try:
+        parsed = spec.parser(result.body, spec.name)
+    except UnreadableBody as exc:
+        # A parser that REFUSES is not a parser that crashed, and it must not
+        # go to `fetch_news`'s catch-all -- that branch writes nothing against
+        # health, so an error page in a success envelope would have cost the
+        # source nothing at all. It is read here as what it is: a body that
+        # carried no readable records.
+        parsed, refused = [], str(exc)
+        carried = 0
+    else:
+        # A 200 is not health. The count that decides is what the BODY carried,
+        # which is the parser's output for every feed but the ones that filter
+        # hard -- those declare `records_in` and are judged on the body
+        # instead. See `SourceSpec.records_in` and `Fetcher.record_unusable`.
+        carried = spec.records_in(result.body) if spec.records_in else len(parsed)
+
     if carried <= 0:
-        fetcher.record_unusable(
-            spec.name, now,
-            f"HTTP {result.status} carried no readable records "
-            f"({len(result.body)} bytes)")
+        # Counted, not immediately condemned. One empty body from one of twenty
+        # feeds used to halve position size system-wide through the capability
+        # ladder; `EMPTY_BODY_TOLERANCE` says why, and what is measured.
+        streak = _EMPTY_STREAK[spec.name] = _EMPTY_STREAK.get(spec.name, 0) + 1
+        detail = (f"HTTP {result.status} carried no readable records "
+                  f"({len(result.body)} bytes), {streak} in a row")
+        if refused:
+            detail = f"{detail} -- {refused}"
+        if streak >= EMPTY_BODY_TOLERANCE:
+            fetcher.record_unusable(spec.name, now, detail)
+        else:
+            # Nothing written against health: not a success, which is the bug
+            # this branch exists to fix, and not a failure, which is the
+            # overreaction. An empty body advances no content timestamp either
+            # way, so a feed whose age is read is still walked towards DEGRADED
+            # by its own measured cadence while this counter waits.
+            log.warning("news: %s -- %s", spec.name, detail)
         return result, ()
 
+    _EMPTY_STREAK.pop(spec.name, None)
     newest = max((i.published_ts for i in parsed if i.published_ts), default=None)
     fetcher.record_content(spec.name, now, newest)
     return result, tuple(parsed)

@@ -34,7 +34,12 @@ from tbot.data.news import (
     cluster_items,
     score_cluster,
 )
-from tbot.data.sources import NEWS_SOURCES, NHTSA_VEHICLES, parse_nhtsa_recalls
+from tbot.data.sources import (
+    NEWS_SOURCES,
+    NHTSA_VEHICLES,
+    UnreadableBody,
+    parse_nhtsa_recalls,
+)
 
 SPECS = {spec.name: spec for spec in NEWS_SOURCES}
 
@@ -151,10 +156,103 @@ def test_the_silent_empty_envelope_is_never_read_as_a_successful_poll():
         _PENDING.clear()
 
 
+def test_a_success_envelope_with_no_results_is_refused_not_read_as_zero():
+    """The assertion this file used to make was decoration.
+
+    It asserted ``parse_nhtsa_recalls(SILENT_EMPTY) == []``, which HOLDS with
+    the envelope guard deleted -- the ``not isinstance(results, list)`` check
+    below it catches the same cases -- so the clause the docstring credited
+    could be removed and the whole suite stayed green. It was the only
+    assertion in the seven files of that change that survived its own defect.
+
+    What must actually be true: a body claiming success while carrying no
+    results is an error page, measured six times out of six on 2026-09-20 --
+    every zero-result query answered HTTP 400 with exactly this body, and no
+    200 carried it -- and the parser must refuse it rather than report that
+    Tesla has no recalls.
+    """
+    with pytest.raises(UnreadableBody) as refusal:
+        parse_nhtsa_recalls(SILENT_EMPTY, "nhtsa_model_y")
+    assert "Results returned successfully" in str(refusal.value)
+
+    # A real answer carrying real campaigns is untouched by the guard.
+    assert len(parse_nhtsa_recalls(RECALLS, "nhtsa_model_y")) == 2
+
+
+def test_the_guard_is_the_success_claim_and_not_the_presence_of_a_key():
+    """`"results" not in payload` cannot see the body it was written for.
+
+    The error body HAS a ``results`` key. This is the assertion that fails if
+    the guard is ever rewritten as a key check.
+    """
+    assert b'"results"' in SILENT_EMPTY
+    with pytest.raises(UnreadableBody):
+        parse_nhtsa_recalls(SILENT_EMPTY, "nhtsa_model_y")
+    # An empty list with no success claim is merely unreadable, not a lie, and
+    # the stage reads it as "no readable records" either way.
+    assert parse_nhtsa_recalls(b'{"results":[]}', "nhtsa_model_y") == []
+
+
 def test_an_unreadable_recall_body_yields_nothing_rather_than_guessing():
-    assert parse_nhtsa_recalls(SILENT_EMPTY, "nhtsa_model_y") == []
+    """Bodies that claim nothing get the ordinary empty, not a raise."""
     assert parse_nhtsa_recalls(b'{"Message":"whatever"}', "nhtsa_model_y") == []
     assert parse_nhtsa_recalls(b"not json", "nhtsa_model_y") == []
+    assert parse_nhtsa_recalls(b'{"results":"nonsense"}', "nhtsa_model_y") == []
+
+
+def test_a_refused_body_reaching_the_stage_is_health_not_an_exception():
+    """A cycle never raises, and a refusal must still cost the source.
+
+    `fetch_news`'s catch-all writes nothing against health, so a refusal routed
+    there would have cost this feed nothing at all. `_poll_one` catches it and
+    records it as the empty body it is.
+    """
+    import httpx
+    import respx
+
+    from tbot.data.fetch import Fetcher
+    from tbot.data.sources import (
+        _EMPTY_STREAK,
+        _LAST_ITEMS,
+        _PENDING,
+        EMPTY_BODY_TOLERANCE,
+        SourceSpec,
+        fetch_news,
+    )
+    from tbot.ops.health import SourceRegistry
+
+    for store in (_LAST_ITEMS, _PENDING, _EMPTY_STREAK):
+        store.clear()
+    spec = SourceSpec("nhtsa_model_y", "https://nhtsa.test/recalls",
+                      parse_nhtsa_recalls, expected_gap_s=19_094_400,
+                      sparse=True, min_interval_s=0.0)
+    registry = SourceRegistry()
+    registry.register(spec.name, expected_gap_s=spec.expected_gap_s, sparse=True)
+    fetcher = Fetcher(registry=registry, max_retries=0)
+    try:
+        with respx.mock:
+            # 200, because a 400 never reaches the parser -- `Fetcher.get`
+            # refuses it first. This is the case the second line of defence
+            # exists for.
+            respx.get(spec.url).mock(
+                return_value=httpx.Response(200, content=SILENT_EMPTY))
+            for minute in range(EMPTY_BODY_TOLERANCE):
+                items, results = fetch_news(
+                    fetcher, [spec],
+                    now=dt.datetime(2026, 9, 20, 14, minute, tzinfo=dt.UTC),
+                    stage_deadline_s=5.0)
+        assert items == [], "a refused body must not become news"
+        assert results["nhtsa_model_y"].status == 200, (
+            "the refusal is about the body, not about the request")
+        health = registry.sources["nhtsa_model_y"]
+        assert health.last_success is None, (
+            "an error page in a success envelope was recorded as a good poll")
+        assert health.consecutive_failures == 1
+        assert "Results returned successfully" in health.detail
+    finally:
+        fetcher.close()
+        for store in (_LAST_ITEMS, _PENDING, _EMPTY_STREAK):
+            store.clear()
 
 
 def test_one_campaign_under_three_vehicle_queries_is_one_row():
