@@ -63,8 +63,15 @@ CFG = ReplayConfig(
 
 _NARROW = pa.schema([f for f in SCHEMA
                      if f.name not in ("quoted_at", "quote_age_s",
-                                       "field_sources")])
-"""The 39-column schema every file already on disk was written with."""
+                                       "field_sources", "iv_known",
+                                       "greeks_solved_at")])
+"""The 39-column schema every file already on disk was written with.
+
+Two more columns joined `SCHEMA` on 2026-09-20 -- `iv_known` and
+`greeks_solved_at` -- and they are excluded here for the same reason the first
+three are: the 185 files already written do not carry them, and the promise
+being tested is that `pq.read_table(path, schema=SCHEMA)` reads an older file
+back as NULL rather than needing a migration."""
 
 
 def _row(*, true_at: dt.datetime, bid: float | None, ask: float | None,
@@ -91,15 +98,15 @@ def _row(*, true_at: dt.datetime, bid: float | None, ask: float | None,
         "mid": mid, "last": None, "last_trade_at": None,
         "volume": None, "volume_known": False,
         "open_interest": None, "open_interest_known": False,
-        "iv": 0.4, "delta": 0.4, "gamma": 0.01, "theta": theta,
-        "vega": 0.0, "vega_known": False,
+        "iv": 0.4, "iv_known": True, "delta": 0.4, "gamma": 0.01,
+        "theta": theta, "vega": 0.0, "vega_known": False,
         "snapshot_ts": taken, "ingest_ts": taken, "market_date": SESSION,
         "source": source, "spot": spot, "underlying_last": spot,
         "underlying_realtime": False,
         "data_age_s": age_s, "age_is_measured": False,
         "assumed_delay_s": DELAY, "publisher_stamped": False,
-        "greeks_source": "solved", "solved_rate": 0.04,
-        "solved_rate_source": "treasury",
+        "greeks_source": "solved", "greeks_solved_at": true_at,
+        "solved_rate": 0.04, "solved_rate_source": "treasury",
         "quoted_at": None, "quote_age_s": quote_age_s,
         "field_sources": field_sources, "recorded_at": taken,
     }
@@ -279,7 +286,7 @@ def test_a_null_quote_age_on_a_thirty_nine_column_file_is_never_read_as_zero(
     """
     rows = _walk([(0, 1.00, 1.02), (1, 1.00, 1.02)])
     _write(tmp_path, rows, schema=_NARROW)
-    assert len(_NARROW) == 39 and len(SCHEMA) == 42
+    assert len(_NARROW) == 39 and len(SCHEMA) == 44
     snapshots = list(iter_book_snapshots(tmp_path, symbols=[OCC]))
     quotes = [s.get(OCC) for s in snapshots]
     assert quotes and all(q is not None for q in quotes)

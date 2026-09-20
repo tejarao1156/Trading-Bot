@@ -41,7 +41,7 @@ from tbot.compute.greeks import (
 )
 from tbot.compute.timeto import years_to_expiry
 from tbot.data.chain import ChainSnapshot, OptionQuote
-from tbot.data.nasdaq_chain import parse_nasdaq
+from tbot.data.nasdaq_chain import parse_nasdaq, quotes_struck_at
 from tbot.data.yahoo_chain import build_quote
 
 FIXTURE = pathlib.Path(__file__).parent / "fixtures" / "tsla_chain_20260903.json.gz"
@@ -264,7 +264,12 @@ def test_neither_parser_writes_the_per_1_00_vega_into_the_per_point_column():
     # happened. Its IV is solved from the mid rather than handed over, so the
     # scale is pinned against `bs_vega_per_point` at the parser's own IV.
     call = next(q for q in _nasdaq_snapshot().quotes if q.right == "C")
-    t = years_to_expiry(NASDAQ_INGEST, expiry)
+    # At the parser's own pricing instant. `NASDAQ_INGEST` is 00:31 Eastern, so
+    # the book was struck at the previous session's close and that is where
+    # `nasdaq_chain` now solves it; reading the tenor from the arrival instant
+    # would make this test disagree with the parser about the contract, not
+    # about the vega convention it is here to pin.
+    t = years_to_expiry(quotes_struck_at(NASDAQ_INGEST), expiry)
     assert call.vega == pytest.approx(
         bs_vega_per_point(NASDAQ_SPOT, strike, t, call.iv, 0.04))
     assert call.vega != pytest.approx(

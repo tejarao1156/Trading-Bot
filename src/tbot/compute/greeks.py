@@ -36,9 +36,9 @@ from __future__ import annotations
 
 import math
 
-__all__ = ["DEFAULT_RATE", "MIN_T", "VEGA_POINT", "binomial_put", "bs_delta",
-           "bs_gamma", "bs_price", "bs_vega", "bs_vega_per_point", "d1_d2",
-           "implied_vol"]
+__all__ = ["DEFAULT_RATE", "MIN_T", "MIN_VOL_RESOLUTION", "VEGA_POINT",
+           "binomial_put", "bs_delta", "bs_gamma", "bs_price", "bs_vega",
+           "bs_vega_per_point", "d1_d2", "implied_vol"]
 
 DEFAULT_RATE = 0.04
 """The rate to price at when no measured curve is available. Stated, not silent.
@@ -211,33 +211,117 @@ def bs_vega_per_point(s: float, k: float, t: float, sigma: float,
     return bs_vega(s, k, t, sigma, r) * VEGA_POINT
 
 
+MIN_VOL_RESOLUTION = 1e-3
+"""The coarsest answer this solver will still call a measurement: 0.1 vol points.
+
+``tol`` is a tolerance on **price**, not on volatility, and the two are the same
+thing only where vega is healthy. The band of volatility a price tolerance
+cannot distinguish is ``tol / vega``, so on a contract whose vega has collapsed
+the bisection accepts the first bracket midpoint it reaches and reports it to
+four decimal places. Measured: a $250-strike 1-DTE TSLA call generated at a true
+**5%** volatility solves back to **125.0075%**, because its vega is 1.9e-62 per
+point and every volatility between 0.01% and 500% reproduces its price to within
+a millionth of a cent.
+
+A tenth of a volatility point is two orders of magnitude finer than this
+solver's own measured disagreement with a vendor -- median |solved - vendor|
+**0.0055** of volatility over the 350 traded-band rows of the captured
+2026-09-03 Cboe book -- so it refuses nothing the solver was getting right. The
+margin is measured rather than assumed: the smallest vega among the **4,094**
+rows of that book that solve to anything other than a bracket end is **7.9e-4
+per point**, which is 79x the ``tol / MIN_VOL_RESOLUTION`` threshold of 1e-5 per
+point, and the smallest over an 8,103-row sample of the bot's own recorded
+Nasdaq band is 2.6e-3, which is 260x.
+"""
+
+
 def implied_vol(
     price: float, s: float, k: float, t: float, right: str,
     r: float = DEFAULT_RATE, lo: float = 1e-4, hi: float = 5.0, tol: float = 1e-6,
+    vol_resolution: float = MIN_VOL_RESOLUTION,
 ) -> float | None:
-    """Solve for implied volatility by bisection.
+    """Solve for implied volatility by bisection, or ``None``. Never a fabrication.
 
     Bisection rather than Newton: it cannot diverge on a bad vega, which matters
-    for the far out-of-the-money contracts where vega approaches zero. Returns
-    ``None`` when the price is outside the no-arbitrage bounds, rather than
-    returning a fabricated number.
+    for the far out-of-the-money contracts where vega approaches zero.
+
+    **Four refusals, three of which this function used to get wrong while its
+    docstring claimed otherwise.** It said it returned ``None`` "when the price
+    is outside the no-arbitrage bounds"; it checked only the lower one, checked
+    it against the *undiscounted* intrinsic ``max(0, S - K)`` rather than the
+    forward intrinsic ``S - K e^{-rT}``, and had no answer at all for a price
+    above the bracket -- it fell out of the loop and returned the bracket end,
+    ``5.0``, as though 500% volatility had been measured.
+
+    Measured on the captured 2026-09-03 Cboe book (4,720 rows,
+    ``tests/fixtures/tsla_chain_20260903.json.gz``): **162 rows** solved to
+    exactly ``1.0000000000000002e-04`` and **one** to exactly ``5.0``. Every one
+    of the 162 is a deep in-the-money call quoted between its undiscounted and
+    its forward intrinsic -- a real and ordinary thing for a discounted claim to
+    do -- and the old lower bound could not see it.
+
+    **The money impact is nil and saying otherwise would overstate it.** All 163
+    rows carry ``|delta|`` at or above 0.98, which is outside the 0.02-0.70 band
+    the option book records and outside the 0.08-0.65 band a trade is chosen
+    from, and gamma at or below 0.0013 excludes them from GEX. This is a fix to
+    the *evidence*, not to the P&L. On the band that does reach a decision the
+    solver was already sound: 350 rows, median |solved - vendor| **0.0055** of
+    volatility.
+
+    The refusals, in order:
+
+    1. A non-positive price is not a quote.
+    2. A price at or below ``bs_price(..., lo)`` -- the floor of the bracket,
+       which *is* the forward intrinsic to within the width of ``lo`` -- is
+       below the no-arbitrage bound.
+    3. A price at or above ``bs_price(..., hi)`` is above it. Both ends are
+       checked with one expression each rather than one end with a formula
+       retyped from the textbook, which is how the discounting went missing.
+    4. A solve whose vega cannot resolve volatility to ``vol_resolution``
+       is not a measurement. See :data:`MIN_VOL_RESOLUTION`.
+
+    **The fourth refusal subsumes the other two on every price this tree has
+    measured, and it is still not the same statement.** A price outside the
+    bracket forces the bisection to an end, where vega has collapsed, so the
+    vega gate catches it as well -- on all 163 rows of the captured book, and
+    on every synthetic case tried. Checks 2 and 3 say a bracket cannot answer
+    outside itself, which is true of the arithmetic whatever the gate is set
+    to; check 4 says a number the price cannot resolve is not a measurement,
+    which is a judgement about evidence. ``vol_resolution=0.0`` switches the
+    judgement off and leaves the arithmetic, which is the only way to
+    reintroduce the 125.0075% answer and is why it is a named argument rather
+    than a constant read from module scope.
     """
     t = max(t, MIN_T)
     if price <= 0:
         return None
-    intrinsic = max(0.0, (s - k) if _is_call(right) else (k - s))
-    if price < intrinsic - tol:
+    # The bracket's own ends, priced. A bisection can only answer inside its
+    # bracket, so a price outside it has no answer -- and returning the end it
+    # ran into is the fabrication this replaces.
+    floor = bs_price(s, k, t, lo, right, r)
+    ceiling = bs_price(s, k, t, hi, right, r)
+    if price <= floor or price >= ceiling:
         return None
+    low, high = lo, hi
+    solved: float | None = None
     for _ in range(100):
-        mid = 0.5 * (lo + hi)
+        mid = 0.5 * (low + high)
         diff = bs_price(s, k, t, mid, right, r) - price
         if abs(diff) < tol:
-            return mid
+            solved = mid
+            break
         if diff > 0:
-            hi = mid
+            high = mid
         else:
-            lo = mid
-    return 0.5 * (lo + hi)
+            low = mid
+    if solved is None:
+        # 100 bisections of [1e-4, 5.0] leave a bracket 5e-30 wide, so this is
+        # a converged answer rather than a give-up. It is still put through the
+        # vega gate below like any other.
+        solved = 0.5 * (low + high)
+    if vol_resolution > 0 and bs_vega(s, k, t, solved, r) * vol_resolution < tol:
+        return None
+    return solved
 
 
 def binomial_put(

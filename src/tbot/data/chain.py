@@ -167,6 +167,24 @@ class OptionQuote:
     """
     open_interest_known: bool = True
 
+    iv_known: bool = True
+    """Whether ``iv`` is a volatility anybody solved.
+
+    The same shape and the same reason as ``vega_known`` below, applied to the
+    number the other four greeks are derived *from*. ``nasdaq_chain`` used to
+    write ``implied_vol(...) or 0.0``, which turned the solver's ``None`` into a
+    confident zero -- and then wrote ``vega_known=True`` beside it, because a
+    float zero is not falsy enough for anyone to notice.
+
+    It is currently True on exactly the rows ``vega_known`` is True on, because
+    every parser in this tree that fails to solve a volatility also fails to
+    derive a vega from it. That is a fact about today's parsers, not a reason to
+    read one flag off the other: Cboe publishes an implied volatility on rows
+    whose vega it omits, and "safety by coincidence of two assignments is not
+    safety" is a lesson this file already records elsewhere. Each flag states
+    its own column's provenance.
+    """
+
     vega_known: bool = True
     """Whether ``vega`` is a number anybody computed.
 
@@ -478,6 +496,28 @@ class ChainSnapshot:
     It is a label, not a safety device. Nothing in the trading path branches on
     it; :mod:`tbot.storage.option_book` writes it beside every recorded row so
     that a modelled delta can never be read back as a recorded one.
+    """
+
+    greeks_solved_at: dt.datetime | None = None
+    """The instant the modelled greeks on these rows were priced at.
+
+    ``None`` means nobody here solved anything -- Cboe publishes its own -- or
+    that the row predates this field. It is **not** :attr:`snapshot_ts` and must
+    never be merged with it: ``snapshot_ts`` is where :attr:`data_age_s` starts
+    measuring and already has :attr:`assumed_delay_s` added to it, so writing
+    the pricing instant there would subtract the 900-second delay once and add
+    it back once, reporting a 900-second-old book as half an hour old.
+
+    It exists because ``greeks_source`` can say *whose* the numbers are and
+    cannot say *when* they were true, and until 2026-09-20 the answer was "at
+    the instant the file arrived" on a book the same module declares a quarter
+    of an hour old -- and a whole weekend old out of session, which is
+    **78.6%** of the 1,521,410 Nasdaq rows recorded so far. Those rows read back
+    NULL here, which is the point: a study can tell them from the corrected ones
+    rather than averaging the two tiers together.
+
+    Timezone-aware or absent. See :func:`tbot.data.nasdaq_chain.quotes_struck_at`
+    for how it is derived and for what the correction was measured to be worth.
     """
 
     underlying_realtime: bool | None = None

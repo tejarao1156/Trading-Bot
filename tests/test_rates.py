@@ -9,6 +9,7 @@ import pytest
 import respx
 from freezegun import freeze_time
 
+from tbot.data.nasdaq_chain import quotes_struck_at
 from tbot.data.rates import DEFAULT_RATE, TreasuryRates
 
 CSV = (
@@ -667,8 +668,16 @@ def test_the_nasdaq_book_was_solved_at_four_percent_and_priced_at_the_curve():
 
     call = next(q for q in snap.quotes if q.right == "C")
     surface = build_surface(snap, NASDAQ_ASOF)
+    # Repriced at the instant the parser SOLVED at, not at the instant the file
+    # arrived. This test is about the RATE, and holding the tenor fixed is what
+    # keeps it about the rate: `NASDAQ_INGEST` is 00:31 Eastern, so the book it
+    # describes was struck at the previous session's close and the parser now
+    # prices it there (`nasdaq_chain.quotes_struck_at`). Repricing 8.5 hours
+    # later than the solve moves the theoretical value by 5.4 cents of ordinary
+    # overnight decay, which has nothing to do with 4.00% against 3.81%.
+    struck = quotes_struck_at(NASDAQ_INGEST)
     rp = reprice(call, surface=surface, live_spot=NASDAQ_SPOT,
-                 asof=NASDAQ_ASOF, staleness_s=900.0, now=NASDAQ_INGEST)
+                 asof=NASDAQ_ASOF, staleness_s=900.0, now=struck)
 
     assert rp.rate_used == pytest.approx(0.0381)
     assert rp.rate_source == "treasury"
@@ -678,7 +687,7 @@ def test_the_nasdaq_book_was_solved_at_four_percent_and_priced_at_the_curve():
     # And what it cost when they disagreed, on this contract.
     mismatched = reprice(call, surface=surface, live_spot=NASDAQ_SPOT,
                          asof=NASDAQ_ASOF, staleness_s=900.0,
-                         now=NASDAQ_INGEST, r=DEFAULT_RATE)
+                         now=struck, r=DEFAULT_RATE)
     assert abs(mismatched.theo - call.mid) * 100 == pytest.approx(3.5, abs=0.5)
 
 
@@ -740,7 +749,10 @@ def _solved_at(r: float) -> float:
     from tbot.compute.greeks import implied_vol
     from tbot.compute.timeto import years_to_expiry
 
-    t = years_to_expiry(NASDAQ_INGEST, NASDAQ_EXPIRY)
+    # At the instant the quotes were struck, which is what the parser solves
+    # at. `NASDAQ_INGEST` is 00:31 Eastern -- outside any session -- so that is
+    # the previous session's 16:00 close, not 900 seconds before midnight.
+    t = years_to_expiry(quotes_struck_at(NASDAQ_INGEST), NASDAQ_EXPIRY)
     return implied_vol(9.70, NASDAQ_SPOT, 370.0, t, "C", r)
 
 

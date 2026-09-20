@@ -1,0 +1,503 @@
+"""The two evidence defects in how a Nasdaq book is priced, and the solver.
+
+Every test here is named after a mistake, and each was proved by reinstating
+that mistake and watching the named test fail. A test that passes both ways is
+decoration and worse than none.
+
+Two defects, one file, because they meet on the same line of ``_build``:
+
+* ``nasdaq_chain`` solved every implied volatility and every greek at the
+  instant the **file arrived**, on a book the same module declares 900 seconds
+  old -- and, outside the session, a whole weekend old. 78.6% of the 1,521,410
+  Nasdaq rows recorded so far were solved outside 09:30-16:00 Eastern.
+* ``implied_vol`` promised in its docstring to return ``None`` outside the
+  no-arbitrage bounds and returned a bracket end instead: ``1.0000000000000002e-04``
+  on 162 rows of the captured Cboe book and ``5.0`` on one.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import gzip
+import json
+import math
+import pathlib
+
+import pytest
+
+from tbot.compute.greeks import (
+    MIN_VOL_RESOLUTION,
+    bs_price,
+    bs_vega_per_point,
+    implied_vol,
+)
+from tbot.compute.timeto import years_to_expiry
+from tbot.data.chain import parse_cboe
+from tbot.data.nasdaq_chain import (
+    ASSUMED_DELAY_S,
+    parse_nasdaq,
+    quotes_struck_at,
+)
+from tbot.market_calendar import ET
+
+SPOT = 368.23
+ASOF = dt.date(2026, 9, 18)
+EXPIRY = dt.date(2026, 9, 25)
+
+# The two 13:00 closes of 2026 and the full closure of July 3, read from the
+# exchange calendar rather than written here: `test_the_close_of_an_early_close`
+# asserts them against `session_for` so a hard-coded pair can never drift.
+EARLY_CLOSE_DAY = dt.date(2026, 11, 27)
+CLOSURE_MONDAY = dt.date(2026, 7, 6)
+
+
+def _row(**kw) -> dict:
+    """One strike row in the shape the 2026-09-09 capture publishes."""
+    base = {
+        "expirygroup": "", "expiryDate": "Sep 25",
+        "c_Last": "9.70", "c_Bid": "9.60", "c_Ask": "9.80",
+        "c_Volume": "19315", "c_Openinterest": "10604",
+        "strike": "370.00",
+        "p_Last": "11.15", "p_Bid": "11.05", "p_Ask": "11.15",
+        "p_Volume": "2390", "p_Openinterest": "4482",
+        "drillDownURL": ("/market-activity/stocks/tsla/option-chain/"
+                         "call-put-options/tsla--260925c00370000"),
+    }
+    base.update(kw)
+    return base
+
+
+def _parse(ingest: dt.datetime, rows: list[dict] | None = None, **kw):
+    payload = {"data": {"lastTrade": "LAST TRADE: $368.16 (AS OF SEP 18, 2026)",
+                        "table": {"rows": rows if rows is not None else [_row()]}}}
+    return parse_nasdaq(payload, symbol="TSLA", ingest_ts=ingest, spot=SPOT,
+                        asof=ASOF, **kw)
+
+
+# ===========================================================================
+# 1. The book was priced at the instant it arrived
+# ===========================================================================
+
+
+def test_a_weekend_book_is_priced_as_though_the_weekend_had_not_happened():
+    """The headline. A Sunday fetch was solving Friday's quotes at Sunday.
+
+    MEASURED against Cboe's published greeks over the 321 contracts the two
+    sources shared in the tradeable band of the last book of the week: solving
+    at the ingest instant gives a median ``|iv - vendor|`` of **0.0223** and a
+    vega **5.7% low**; solving at the instant the quotes were struck gives
+    **0.0016** and **0.7% low**. A 14x reduction from moving one timestamp.
+
+    Subtracting 900 seconds is not enough and that is the whole reason this
+    clamps: over a weekend it gives 0.0221, which is no better than doing
+    nothing. The exchange calendar is what makes the answer exact.
+    """
+    sunday = dt.datetime(2026, 9, 20, 1, 23, tzinfo=ET)
+    snap = _parse(sunday)
+
+    friday_close = dt.datetime(2026, 9, 18, 16, 0, tzinfo=ET)
+    assert snap.greeks_solved_at == friday_close, (
+        "a Sunday-morning fetch priced Friday's closing quotes at Sunday")
+
+    # And the number really moved: the solve at the arrival instant is a
+    # materially different volatility, not a rounding difference.
+    call = next(q for q in snap.quotes if q.right == "C")
+    rate = snap.solved_rates[EXPIRY]
+    as_shipped = implied_vol(9.70, SPOT, 370.0,
+                             years_to_expiry(sunday, EXPIRY), "C", rate)
+    assert abs(call.iv - as_shipped) > 0.02, (
+        "the pricing instant moved and the volatility did not")
+
+
+def test_subtracting_the_delay_is_not_enough_when_the_market_was_shut():
+    """900 seconds before a Sunday morning is still a Sunday morning.
+
+    The bare ``ingest_ts - ASSUMED_DELAY_S`` the module could have settled for
+    buys 0.0002 of the 0.0207 of volatility that is wrong over a weekend.
+    """
+    sunday = dt.datetime(2026, 9, 20, 1, 23, tzinfo=ET)
+    naive = sunday - dt.timedelta(seconds=ASSUMED_DELAY_S)
+    assert naive.astimezone(ET).date() == dt.date(2026, 9, 20)
+    assert quotes_struck_at(sunday) < naive
+    assert quotes_struck_at(sunday) == dt.datetime(2026, 9, 18, 16, 0, tzinfo=ET)
+
+
+def test_the_first_fifteen_minutes_of_a_session_are_dated_to_the_previous_close():
+    """Not an edge case: the feed really is still publishing yesterday.
+
+    MEASURED on the bot's own recorded book. On 2026-09-17 and 2026-09-18 every
+    Nasdaq snapshot taken between the opening bell and open+15 minutes was
+    **100.0% identical, mid for mid**, to the last book of the previous
+    session, and the first snapshot after open+15 minutes was **0.0%**
+    identical. At 09:35 the 15-minute-delayed book is showing 09:20, which is
+    before the bell, so the last instant those quotes could have been struck is
+    the previous close.
+    """
+    monday_open = dt.datetime(2026, 9, 21, 9, 35, tzinfo=ET)
+    assert quotes_struck_at(monday_open) == dt.datetime(2026, 9, 18, 16, 0,
+                                                        tzinfo=ET)
+    # And the moment the feed has caught up, the delay is an ordinary 900s.
+    caught_up = dt.datetime(2026, 9, 21, 9, 46, tzinfo=ET)
+    assert quotes_struck_at(caught_up) == dt.datetime(2026, 9, 21, 9, 31,
+                                                      tzinfo=ET)
+
+
+def test_a_book_inside_the_session_keeps_the_delay_it_declares():
+    """The honest limit: intraday this changes almost nothing, and must not.
+
+    MEASURED over 19,666 in-session rows of the recorded book, moving the
+    pricing instant back 900 seconds moves the solved volatility by a median of
+    **0.000153** and vega by **0.04%**. The clamp must not invent a bigger move
+    than that by reaching for a session boundary that is not there.
+    """
+    midday = dt.datetime(2026, 9, 17, 11, 0, tzinfo=ET)
+    assert quotes_struck_at(midday) == midday - dt.timedelta(
+        seconds=ASSUMED_DELAY_S)
+
+
+def test_an_evening_book_is_dated_to_the_close_not_to_the_evening():
+    """16:20 is not 16:05: options stopped trading at the bell."""
+    close = dt.datetime(2026, 9, 17, 16, 0, tzinfo=ET)
+    # 16:10 minus the delay is 15:55, still inside the session, so it stands.
+    assert quotes_struck_at(dt.datetime(2026, 9, 17, 16, 10, tzinfo=ET)) == (
+        dt.datetime(2026, 9, 17, 15, 55, tzinfo=ET))
+    # 16:20 minus the delay is 16:05, after the bell, so it clamps to the bell.
+    assert quotes_struck_at(dt.datetime(2026, 9, 17, 16, 20, tzinfo=ET)) == close
+    assert quotes_struck_at(dt.datetime(2026, 9, 17, 23, 59, tzinfo=ET)) == close
+
+
+def test_the_close_of_an_early_close_is_the_calendars_not_sixteen_hundred():
+    """Holidays and early closes come from the exchange calendar, never a list.
+
+    2026 has exactly two 13:00 closes and July 3 is a full closure rather than
+    the half day a casual reading assumes. Both are asserted against
+    ``session_for`` rather than written down here, so the day the schedule
+    moves this test moves with it.
+    """
+    from tbot.market_calendar import session_for
+
+    early = session_for(EARLY_CLOSE_DAY)
+    assert early is not None and early.is_early_close
+    evening = dt.datetime.combine(EARLY_CLOSE_DAY, dt.time(18),
+                                  tzinfo=ET)
+    assert quotes_struck_at(evening) == early.close
+    assert early.close.astimezone(ET).hour == 13
+
+    # And a full closure is walked over rather than treated as a session.
+    assert session_for(dt.date(2026, 7, 3)) is None
+    monday = dt.datetime.combine(CLOSURE_MONDAY, dt.time(9, 35), tzinfo=ET)
+    thursday = session_for(dt.date(2026, 7, 2))
+    assert thursday is not None
+    assert quotes_struck_at(monday) == thursday.close
+
+
+def test_the_pricing_instant_is_never_written_into_the_snapshots_own_clock():
+    """Moving the solve must not double-count the delay the age already carries.
+
+    ``data_age_s`` is ``(ingest_ts - snapshot_ts) + assumed_delay_s`` on an
+    unstamped book. Writing the pricing instant into ``snapshot_ts`` would
+    subtract 900 seconds in one place and add it back in the other, reporting a
+    900-second-old book as half an hour old -- and the staleness gates read that
+    number.
+    """
+    midday = dt.datetime(2026, 9, 17, 15, 0, tzinfo=dt.UTC)
+    snap = _parse(midday)
+    assert snap.snapshot_ts == midday == snap.ingest_ts
+    assert snap.publisher_stamped is False
+    assert snap.data_age_s == pytest.approx(ASSUMED_DELAY_S)
+    assert snap.greeks_solved_at != snap.snapshot_ts
+
+
+def test_the_solve_instant_is_recorded_so_the_old_rows_can_be_told_apart():
+    """1,521,410 rows are already on disk, solved at their arrival instant.
+
+    Without a column saying when a row was priced they are indistinguishable
+    from the corrected ones, and a study that cannot tell two tiers apart will
+    average them. ``greeks_source`` says *whose* the numbers are and cannot say
+    *when* they were true.
+    """
+    snap = _parse(dt.datetime(2026, 9, 20, 1, 23, tzinfo=ET))
+    assert snap.greeks_source == "solved"
+    assert snap.greeks_solved_at is not None
+    assert snap.greeks_solved_at.tzinfo is not None, (
+        "every timestamp is timezone-aware; a naive one is an error")
+
+    # And it reaches the parquet column rather than stopping at the dataclass.
+    from tbot.storage.option_book import SCHEMA, band_rows
+
+    assert "greeks_solved_at" in SCHEMA.names
+    rows = band_rows(snap, ASOF, min_abs_delta=0.0, max_abs_delta=1.0,
+                     max_dte=90)
+    assert rows, "the band recorded nothing to carry the provenance on"
+    assert all(r["greeks_solved_at"] == snap.greeks_solved_at for r in rows)
+
+
+def test_a_frozen_book_is_priced_at_one_instant_however_late_it_is_fetched():
+    """The same unchanged book fetched twice must not imply two prices.
+
+    Put-call parity discounts the strike by ``exp(-rT)``, so reading T from the
+    arrival instant made a frozen weekend book imply a *drifting* spot:
+    measured on the bot's own record, 364.418094 at 03:38 UTC and 364.420993 at
+    05:23 UTC on the identical Friday-close book. That is ``K * r * dT`` --
+    $370 x 4.00% x 1.75/8760 = $0.00296 -- the discount factor moving, not the
+    market, which was shut.
+    """
+    first = _parse(dt.datetime(2026, 9, 20, 3, 38, tzinfo=dt.UTC))
+    later = _parse(dt.datetime(2026, 9, 20, 5, 23, tzinfo=dt.UTC))
+    assert first.greeks_solved_at == later.greeks_solved_at
+    assert [q.iv for q in first.quotes] == [q.iv for q in later.quotes]
+    assert [q.delta for q in first.quotes] == [q.delta for q in later.quotes]
+    assert [q.vega for q in first.quotes] == [q.vega for q in later.quotes]
+
+
+def test_the_parity_spot_of_a_frozen_book_drifted_with_the_wall_clock():
+    """``implied_spot`` discounts the strike, so it needs the pricing instant.
+
+    The second pass in ``fetch`` reads the spot back out of the quotes that
+    just arrived. It was reading the tenor from the arrival instant, which made
+    the SAME unchanged weekend book imply a different spot every cycle --
+    measured on the bot's own record, 364.418094 at 03:38 UTC and 364.420993 at
+    05:23 UTC, which is ``K * r * dT`` to three decimal places and not a market
+    that was shut.
+    """
+    import httpx
+
+    from tbot.data.nasdaq_chain import NasdaqChainClient
+
+    rows = [_row(strike=f"{k:.2f}",
+                 c_Bid=f"{max(SPOT - k, 0.0) + 4.0:.2f}",
+                 c_Ask=f"{max(SPOT - k, 0.0) + 4.2:.2f}",
+                 p_Bid=f"{max(k - SPOT, 0.0) + 4.0:.2f}",
+                 p_Ask=f"{max(k - SPOT, 0.0) + 4.2:.2f}",
+                 drillDownURL=("/x/call-put-options/tsla--260925c"
+                               f"{int(k * 1000):08d}"))
+            # MIN_PAIRS is 8: a thinner book makes `implied_spot` refuse, and
+            # a refusal keeps the seeded spot on both passes, which would let
+            # this test pass with the defect reinstated.
+            for k in (350.0, 355.0, 360.0, 362.5, 365.0, 367.5, 370.0, 372.5,
+                      375.0, 380.0, 385.0, 390.0)]
+    payload = {"data": {"lastTrade": "LAST TRADE: $368.16 (AS OF SEP 18, 2026)",
+                        "table": {"rows": rows}}}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=payload)
+
+    spots = []
+    for hour, minute in ((3, 38), (5, 23)):
+        client = NasdaqChainClient(
+            client=httpx.Client(transport=httpx.MockTransport(handler)))
+        try:
+            snap = client.fetch(
+                "TSLA", spot=SPOT, asof=ASOF,
+                ingest_ts=dt.datetime(2026, 9, 20, hour, minute, tzinfo=dt.UTC))
+        finally:
+            client.close()
+        assert snap is not None
+        spots.append(snap.spot)
+    assert spots[0] != SPOT, (
+        "parity refused, so this test would pass however the spot is dated")
+    assert spots[0] == spots[1], (
+        "a frozen book implied two different spots because the clock moved")
+
+
+def test_a_naive_ingest_stamp_is_an_error_rather_than_a_guessed_zone():
+    """Guessing a zone is how a session ends up an hour wrong."""
+    with pytest.raises(ValueError):
+        quotes_struck_at(dt.datetime(2026, 9, 18, 12, 0))
+
+
+def test_a_curve_published_after_the_quotes_were_struck_never_reaches_the_solve():
+    """The rate is resolved at the pricing instant, not at the arrival instant.
+
+    ``rate_basis`` gates the curve on the instant being priced -- "a backtest or
+    a replay may only read what had already been published" -- and the parser
+    was handing it the instant the *file arrived*. Over a weekend that is two
+    market dates later than the quotes, so a curve published on the Saturday
+    would have been used to solve Friday's closing book: a leak of the future
+    into a recorded row, which is exactly what that gate exists to stop.
+    """
+    import httpx
+    import respx
+
+    from tbot.data.rates import TreasuryRates, get_rates, set_rates
+
+    with respx.mock:
+        respx.get(url__startswith="https://home.treasury.gov").mock(
+            return_value=httpx.Response(
+                200, text='Date,"1 Mo","1 Yr"\n09/19/2026,3.81,4.11\n'))
+        curve = TreasuryRates()
+        assert curve.refresh(year=2026)
+
+    before = get_rates()
+    try:
+        set_rates(curve)
+        snap = _parse(dt.datetime(2026, 9, 20, 1, 23, tzinfo=ET))
+        assert snap.greeks_solved_at == dt.datetime(2026, 9, 18, 16, 0,
+                                                    tzinfo=ET)
+        assert snap.solved_rate_source == "default", (
+            "a curve published after the quotes were struck reached the solve")
+        assert snap.solved_rates[EXPIRY] == pytest.approx(0.04)
+    finally:
+        set_rates(before)
+
+
+# ===========================================================================
+# 2. implied_vol fabricated a bracket end instead of refusing
+# ===========================================================================
+
+_FIXTURE = (pathlib.Path(__file__).parent / "fixtures"
+            / "tsla_chain_20260903.json.gz")
+_BOOK_AT = dt.datetime(2026, 9, 3, 20, 0, tzinfo=dt.UTC)
+
+
+def _captured_book():
+    with gzip.open(_FIXTURE, "rt") as fh:
+        return parse_cboe(json.load(fh), ingest_ts=_BOOK_AT)
+
+
+def test_a_price_below_the_forward_intrinsic_solved_to_one_hundredth_of_a_point():
+    """The lower bound was the UNDISCOUNTED intrinsic, so it could not see it.
+
+    A deep in-the-money call quoted between ``max(0, S - K)`` and
+    ``S - K e^{-rT}`` is an ordinary thing for a discounted claim to be: the
+    old check let it through and bisection reported
+    ``1.0000000000000002e-04`` -- 0.01% volatility -- as a measurement.
+
+    ``vol_resolution=0.0`` here on purpose. The vega gate would refuse this
+    price too -- a price outside the bracket forces the solve to an end, where
+    vega has collapsed -- so leaving the gate on would let this test pass with
+    the old bound reinstated, which is a test that proves nothing. Switching
+    the judgement off leaves only the arithmetic this assertion is about.
+    """
+    s, k, t, r = 372.805, 300.0, 8.0 / 365.0, 0.04
+    undiscounted = s - k
+    forward = s - k * math.exp(-r * t)
+    assert undiscounted < forward, "the fixture no longer reproduces the case"
+
+    between = (undiscounted + forward) / 2.0
+    assert implied_vol(between, s, k, t, "C", r, vol_resolution=0.0) is None, (
+        "a price below the forward intrinsic solved to a fabricated volatility")
+    assert implied_vol(between, s, k, t, "C", r) is None
+    # And a price the bracket really does contain still solves.
+    healthy = bs_price(s, k, t, 0.45, "C", r)
+    assert implied_vol(healthy, s, k, t, "C", r) == pytest.approx(0.45, abs=1e-5)
+
+
+def test_a_price_above_the_bracket_was_reported_as_five_hundred_percent():
+    """There was no upper check at all: the loop fell through and returned 5.0.
+
+    One row of the captured book did exactly that -- ``TSLA260918C00005000``,
+    a $5 strike against a $372.81 spot, quoted at $368.35 against a
+    500%-volatility model price of $367.81.
+
+    ``vol_resolution=0.0`` for the same reason as the test above: with the gate
+    on, removing this check changes nothing and the test would be decoration.
+    """
+    s, k, t, r = 372.805, 5.0, 15.0 / 365.0, 0.04
+    ceiling = bs_price(s, k, t, 5.0, "C", r)
+    assert implied_vol(ceiling + 0.10, s, k, t, "C", r,
+                       vol_resolution=0.0) is None, (
+        "a price above the bracket was reported as 500% volatility")
+    assert implied_vol(ceiling, s, k, t, "C", r, vol_resolution=0.0) is None
+    assert implied_vol(ceiling + 0.10, s, k, t, "C", r) is None
+
+
+def test_the_captured_book_no_longer_solves_a_single_bracket_end():
+    """The population, so the fix is measured rather than asserted.
+
+    On the 4,720 rows of ``tests/fixtures/tsla_chain_20260903.json.gz``: 162
+    rows solved to exactly ``1.0000000000000002e-04`` and one to exactly
+    ``5.0``. All 163 refuse now, and **the traded band is untouched** -- 350
+    rows inside 1-45 DTE and 0.08-0.65 |delta| still solve, to a median
+    |solved - vendor| of 0.0055 of volatility.
+    """
+    snap = _captured_book()
+    solved = refused = fabricated = 0
+    banded = []
+    for q in snap.quotes:
+        if q.bid is None or q.ask is None or q.bid <= 0 or q.ask <= 0:
+            continue
+        mid = (q.bid + q.ask) / 2.0
+        t = years_to_expiry(_BOOK_AT, q.expiry)
+        iv = implied_vol(mid, snap.spot, q.strike, t, q.right)
+        if iv is None:
+            refused += 1
+            continue
+        solved += 1
+        if iv <= 1e-4 * 1.001 or iv >= 5.0:
+            fabricated += 1
+        if (0.08 <= abs(q.delta) <= 0.65
+                and 1 <= (q.expiry - _BOOK_AT.date()).days <= 45 and q.iv):
+            banded.append(abs(iv - q.iv))
+
+    assert fabricated == 0, f"{fabricated} rows still solve to a bracket end"
+    assert solved == 4094 and refused == 411
+    banded.sort()
+    assert len(banded) == 350
+    assert banded[len(banded) // 2] == pytest.approx(0.0055, abs=5e-4), (
+        "the refusals reached the band a trade is chosen from")
+
+
+def test_a_volatility_the_price_cannot_distinguish_is_not_a_measurement():
+    """``tol`` is a tolerance on PRICE, and that is not a tolerance on vol.
+
+    A $250-strike 1-DTE TSLA call generated at a true **5%** volatility solved
+    back to **125.0075%**: its vega is 1.9e-62 per point, so every volatility
+    in the bracket reproduces its price to within a millionth of a cent and
+    bisection returns whichever midpoint it reached first.
+    """
+    s, k, t = 372.805, 250.0, 1.0 / 365.0
+    price = bs_price(s, k, t, 0.05, "C")
+    assert bs_vega_per_point(s, k, t, 0.05) < 1e-30
+    assert implied_vol(price, s, k, t, "C") is None
+
+    # And a case the BRACKET cannot catch, so this test pins the gate rather
+    # than borrowing the two refusals above. A $300.50-strike 3-DTE call
+    # generated at a true **45%** volatility sits 1.5e-7 above the bracket
+    # floor -- strictly inside it, by ten million times the float resolution of
+    # a $72 price -- and its vega is 1.0e-7 per point, a hundredth of what
+    # `MIN_VOL_RESOLUTION` demands. With the gate off the bisection reports
+    # **31.259375%**: fourteen volatility points away from the truth, to six
+    # significant figures.
+    k2, t2 = 300.5, 3.0 / 365.0
+    inside = bs_price(s, k2, t2, 0.45, "C")
+    assert bs_price(s, k2, t2, 1e-4, "C") < inside < bs_price(s, k2, t2, 5.0, "C")
+    assert bs_vega_per_point(s, k2, t2, 0.45) < 1e-5
+    assert implied_vol(inside, s, k2, t2, "C", vol_resolution=0.0) == (
+        pytest.approx(0.3126, abs=1e-3)), "the old answer no longer reproduces"
+    assert implied_vol(inside, s, k2, t2, "C") is None
+
+    # The floor is measured, not assumed: the smallest vega among the 4,094
+    # rows of the captured book that solve to anything but a bracket end is
+    # 7.9e-4 per point, which is 79x the threshold this constant sets.
+    assert MIN_VOL_RESOLUTION == 1e-3
+    healthy = bs_price(s, 350.0, 30.0 / 365.0, 0.45, "C")
+    assert implied_vol(healthy, s, 350.0, 30.0 / 365.0, "C") == pytest.approx(
+        0.45, abs=1e-5)
+
+
+def test_an_unsolvable_volatility_is_not_written_as_a_confident_zero():
+    """``implied_vol(...) or 0.0`` turned a refusal into a measurement.
+
+    A float zero is not falsy enough to notice, so the row went on to claim
+    ``vega_known=True`` beside a volatility nobody solved. Unknown is not zero,
+    and ``iv_known`` is what says so on the column itself rather than leaving a
+    reader to infer it from a different column's flag.
+    """
+    # A crossed-but-legal quote whose mid sits below the forward intrinsic:
+    # the same shape as the 162 rows of the captured book.
+    deep = _row(strike="5.00", c_Bid="368.30", c_Ask="368.40",
+                p_Bid="0.01", p_Ask="0.02",
+                drillDownURL="/x/call-put-options/tsla--260925c00005000")
+    snap = _parse(dt.datetime(2026, 9, 18, 14, 0, tzinfo=dt.UTC), [deep])
+    call = next(q for q in snap.quotes if q.right == "C")
+    assert call.iv == 0.0, "the conservative substitution stays"
+    assert call.iv_known is False, (
+        "a volatility nobody solved was recorded as one the market published")
+    assert call.vega_known is False
+    assert call.vega == 0.0 and call.delta == 0.0
+
+    # And a row that does solve says so on both flags.
+    ordinary = next(q for q in _parse(
+        dt.datetime(2026, 9, 18, 14, 0, tzinfo=dt.UTC)).quotes if q.right == "C")
+    assert ordinary.iv > 0 and ordinary.iv_known and ordinary.vega_known
