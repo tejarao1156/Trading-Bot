@@ -33,7 +33,7 @@ __all__ = [
     "write_lock",
 ]
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 _SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
 
@@ -733,6 +733,35 @@ def _migrate_v6(conn: sqlite3.Connection) -> None:
     _add_column(conn, "gex_levels", "oi_asof", "TEXT")
 
 
+def _migrate_v7(conn: sqlite3.Connection) -> None:
+    """Shadow predictions stamped in Eastern, and the verdicts that cost.
+
+    No column change: this one is data. ``pending_predictions`` compared
+    ``resolve_after`` as TEXT, and 9 of the live store's 115 rows were written
+    with an Eastern offset before ``record_shadow_candidate`` began normalising
+    to UTC. An ISO string does not sort by instant across offsets -- the hour
+    field is reached long before the offset is -- so every one of those rows
+    read as due four hours early, and **7 of the 9 were written down as
+    UNKNOWN after being asked for an option-book snapshot that had not been
+    taken yet**. That is every UNKNOWN in the table.
+
+    The comparison itself is fixed in ``storage.shadow.pending_predictions``,
+    which is what makes a wrong stamp harmless. This repairs the rows that
+    were already written and withdraws the seven verdicts, because a period
+    when the system was degraded is excluded rather than learned from.
+
+    Idempotent like the six above it: it selects on "this stamp carries an
+    offset that is not UTC" and the repair removes that condition.
+    """
+    from tbot.storage.shadow import normalise_prediction_timestamps
+
+    # The return value is USED. A repair nobody reads is a repair nobody can
+    # check ran, which is the defect `reconcile()`'s discarded result was.
+    repair = normalise_prediction_timestamps(conn)
+    if repair.normalised or repair.reopened:
+        log.warning("schema v7: %s", repair.describe())
+
+
 def migrate(conn: sqlite3.Connection) -> int:
     """Apply the schema. Idempotent: safe to call on every start.
 
@@ -744,6 +773,7 @@ def migrate(conn: sqlite3.Connection) -> int:
     _migrate_v4(conn)
     _migrate_v5(conn)
     _migrate_v6(conn)
+    _migrate_v7(conn)
     # Every version that has been applied is recorded, not just the first. The
     # previous form only ever inserted into an empty table, so a store carrying
     # version 1 would have gone on reporting 1 after this migration ran.
