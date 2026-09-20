@@ -65,38 +65,40 @@ The last row is **Saturday** — open interest did not move at all, which is
 exactly what T-1 data should look like on a non-trading day, and is a check on
 the method.
 
-### Does 15 minutes change the VALUE? **Yes — and by more than a whole trade.**
+### Does 15 minutes change the VALUE? **Yes — about one whole spread.**
 
-Computed from the live spot and the repo's measured 44.5% at-the-money implied
-volatility. **A one-sigma TSLA move over 15 minutes is $2.00** — which
-independently reproduces the $2.05 in `compute/repricer.py`'s docstring, so the
-repo's own figure checks out.
+**This corrects an earlier figure of mine.** I first computed this as
+`delta × a one-sigma move`, giving $35–68/contract, and called it 129–247% of an
+average loss. **That was wrong** — it priced a contract far more expensive than
+this bot is allowed to buy. The measured number, over 191,341 real
+minute-to-minute pairs, is smaller and better-founded:
 
-An option's price error is `delta × that move × 100`:
-
-| delta | error on a 1σ move (≈32% of the time) | error on a **median** move |
+| statistic | $/contract | as a multiple of the whole spread |
 |---|---|---|
-| 0.10 | $20.03 | $13.51 |
-| **0.26** — a typical buy | **$52.09** | **$35.13** |
-| 0.50 — at the money | $100.17 | $67.56 |
-| 0.65 | $130.22 | $87.83 |
+| **median** | **$3.50** | **1.00×** |
+| p75 | $8.00 | 2.33× |
+| p90 | $16.50 | 4.83× |
+| p99 | $49.50 | 18.17× |
 
-Against the measured bid-ask cost of **$15–46 per round trip** (~$30 typical):
+MEASURED across three full OPRA sessions, on the universe the bot's own hard
+constraints admit (mid ≥ $0.50, cost ≤ $250, spread ≤ 5% of mid, both sizes ≥ 1).
+**46.6% of the time the 15-minute move exceeds the entire bid-ask spread.**
 
-* a typical 0.26-delta contract: median error **1.2× the spread**, 1σ error **1.7×**
-* at the money: median error **2.2× the spread**, 1σ error **3.3×**
+Corroborated on the bot's **own** recorded book — a different vendor, different
+sessions, 249,168 contract-minutes: **$17.50 against a $15.00 spread = 1.17×**.
+The dollar figures differ 5× because the two universes are priced differently
+($39 median mid versus $1.28). **The ratio is the invariant, and both put it at
+about one whole spread at the median.**
 
-**And here is the number that settles it.** Measured across our 13 real round
-trips, the average **loss** is **−$27.30** and the average **win** is **+$87.42**.
+All three OPRA sessions are the **quietest quartile** of the trailing 501, so
+every figure above is a **lower bound**.
 
-* a median 15-minute error on a 0.26-delta contract is **$35 — 129% of an
-  average losing trade**
-* at the money it is **$68 — 247%**
+### And the finding that saves you $199 a month
 
-**So the staleness error is larger than the entire average loss.** Every exit
-fires on that mark: the ratcheting stop and the profit target both trigger off
-it, and live exits fired at 22, 25, 33, 39 and 67 minutes. A 15-minute-stale
-price inside a 22-minute hold is most of the trade.
+**~89% of the variance is `delta × underlying move` — and `freshmark` already
+corrects that, for free, on the exit path.** Measured: median error $7.50 →
+**$3.08**. What $199/month would buy is the residual, on the days the existing
+correction switches itself off at its `MAX_MOVE` $4.00 cliff.
 
 ### But note which staleness this is
 
