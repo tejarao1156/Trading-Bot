@@ -9,6 +9,7 @@ loop is a second instance of the same shape of feature.
 from __future__ import annotations
 
 import ast
+import dataclasses
 import datetime as dt
 import pathlib
 
@@ -462,8 +463,23 @@ def test_the_sweep_agrees_with_independent_windows_on_a_regular_grid():
     That helper is ``bars // hold_bars`` and is exact on a REGULAR contiguous
     grid, which is the one case where the sweep has a known right answer from
     an independent implementation. 600 one-minute cycles under a 120-minute
-    hold are 5 independent observations by both routes; a sweep that is off by
-    one, or one that counts rows instead of windows, disagrees here.
+    hold are 5 independent observations by both routes, so a sweep that counts
+    ROWS rather than windows -- the defect this whole function replaced --
+    reads 600 here and fails.
+
+    **It does NOT catch an off-by-one at the frontier, and an earlier version
+    of this docstring claimed it did.** MEASURED: changing
+    ``r.cycle_at >= frontier`` to ``> frontier`` still yields 5 on this grid
+    and this test still PASSES. It cannot bite, and not by accident -- the
+    oracle ``bars // hold_bars`` only agrees with the sweep when the row count
+    is an exact multiple of the hold, which is precisely the grid on which the
+    strict comparison lands one minute short and picks up the next row anyway.
+    A grid where the two diverge is a grid where the oracle is wrong, so no
+    choice of grid can make this test do that job.
+
+    The frontier is guarded by
+    `test_a_window_that_starts_exactly_when_the_last_one_ended_is_a_new_observation`
+    instead, which is named after that mistake and fails under it.
     """
     from tbot.learning.evidence import independent_windows
 
@@ -484,3 +500,93 @@ def test_independent_n_of_simultaneous_instants_is_not_zero():
     at = dt.datetime(2026, 9, 17, 14, 0, tzinfo=dt.UTC)
     rows = [_graded(at, hold_h=0.0, i=k) for k in range(2)]
     assert shadow_loop.independent_n(rows) == 2
+
+
+def test_a_window_that_starts_exactly_when_the_last_one_ended_is_a_new_observation():
+    """Touching is not overlapping, and `>` drops half the evidence.
+
+    The sweep keeps a row when its window starts at or after the frontier.
+    With a strict `>` a window beginning at the exact instant the previous one
+    ended is discarded as correlated with it -- and on a regular cycle grid
+    under a fixed hold, "exactly at the frontier" is the COMMON case, not an
+    edge: every clean hold boundary lands there. MEASURED on the 600-row grid,
+    the count is 5 either way, so that test cannot see this.
+
+    Two two-hour holds, back to back, sharing one instant. They overlap on a
+    set of measure zero and are two observations, not one.
+    """
+    at = dt.datetime(2026, 9, 17, 14, 0, tzinfo=dt.UTC)
+    rows = [_graded(at, hold_h=2.0, i=0),
+            _graded(at + dt.timedelta(hours=2), hold_h=2.0, i=1)]
+    assert shadow_loop.independent_n(rows) == 2, (
+        "a hold that begins exactly when the previous one ended was counted "
+        "as correlated with it; the frontier is inclusive")
+    kept = shadow_loop.independent_rows(rows)
+    assert [r.id for r in kept] == [0, 1]
+
+    # And one that starts a second EARLIER really does overlap, so the same
+    # comparison must still exclude it.
+    overlapping = [_graded(at, hold_h=2.0, i=0),
+                   _graded(at + dt.timedelta(hours=2, seconds=-1),
+                           hold_h=2.0, i=1)]
+    assert shadow_loop.independent_n(overlapping) == 1
+
+
+def test_one_naive_timestamp_does_not_take_the_whole_report_down():
+    """`sorted` on mixed naive/aware datetimes raises, and nothing caught it.
+
+    `record_forward_cycle` normalises to UTC only `if tzinfo is not None`, so
+    a naive datetime handed in is stored naive and read back naive. One of
+    those among aware rows made `independent_rows`'s sort raise
+    `TypeError: can't compare offset-naive and offset-aware datetimes`, which
+    takes `scripts/shadow_report.py` down entirely.
+
+    A naive datetime is an error here, not a default-to-UTC: guessing a zone
+    would invent the provenance of the one thing the window is measured in.
+    The row is excluded and counted.
+
+    MEASURED on the live store, read-only 2026-09-20: 115 shadow rows, 230
+    timestamps, **0 naive and 0 unparseable**. This changes nothing on the
+    real record; it stops one bad row taking the report with it.
+    """
+    at = dt.datetime(2026, 9, 17, 14, 0, tzinfo=dt.UTC)
+    good = _graded(at, hold_h=2.0, i=0)
+    naive = _graded(at + dt.timedelta(hours=4), hold_h=2.0, i=1)
+    naive = dataclasses.replace(
+        naive, cycle_at=naive.cycle_at.replace(tzinfo=None),
+        resolve_after=naive.resolve_after.replace(tzinfo=None))
+
+    assert shadow_loop.independent_n([good, naive]) == 1, (
+        "a naive row was either counted as an observation or took the sort "
+        "down with it")
+    stats = shadow_loop.stats_for([good, naive])
+    assert stats.independent_n == 1
+    # The correlated count still sees both: excluding it from the TIMELINE is
+    # not the same as pretending the prediction never happened.
+    assert stats.wins + stats.losses == 2
+
+
+def test_an_unplaceable_window_reports_unknown_rather_than_crashing_the_report():
+    """`ilo, ihi = stats.ci95_independent` unpacked `None` and raised.
+
+    When no graded row can be placed on the timeline the independent interval
+    is `None` -- correctly, because nothing is known -- and the report
+    unpacked it as a pair. That is a crash at the exact moment the report's
+    job is to say the evidence is unusable.
+    """
+    at = dt.datetime(2026, 9, 17, 14, 0, tzinfo=dt.UTC)
+    rows = [dataclasses.replace(_graded(at, hold_h=2.0, i=k, res="WIN"),
+                                cycle_at=None)
+            for k in range(3)]
+    stats = shadow_loop.stats_for(rows)
+    assert stats.independent_n == 0
+    assert stats.ci95_independent is None, (
+        "an interval was published over windows that could not be placed")
+    assert stats.win_rate is not None, "the correlated stream is still graded"
+
+    body = (pathlib.Path(__file__).resolve().parents[1]
+            / "scripts/shadow_report.py").read_text()
+    assert "if stats.ci95_independent is None:" in body, (
+        "the report still unpacks the independent interval without checking "
+        "it, so a store whose windows cannot be placed crashes the report "
+        "instead of being told about")

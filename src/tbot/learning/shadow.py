@@ -367,9 +367,37 @@ def independent_rows(rows) -> list:
     ``(resolve_after, cycle_at)`` -- values, never the rows -- and Python's
     sort is stable, so one input always yields one subset.
     """
-    ordered = [r for r in rows
-               if getattr(r, "cycle_at", None) is not None
-               and getattr(r, "resolve_after", None) is not None]
+    ordered = []
+    naive = 0
+    for r in rows:
+        start = getattr(r, "cycle_at", None)
+        end = getattr(r, "resolve_after", None)
+        if start is None or end is None:
+            # `_parse_dt` returns None for a column it cannot read. A window
+            # with no measured end is not a window; it is not a zero-length
+            # one either.
+            continue
+        if start.tzinfo is None or end.tzinfo is None:
+            # A naive datetime is an error here, not a default-to-UTC. The
+            # column is written tz-aware by `record_forward_cycle` -- but only
+            # `if tzinfo is not None`, so a naive value handed in is stored
+            # naive and read back naive, and ONE of those among aware ones
+            # makes this sort raise `TypeError: can't compare offset-naive and
+            # offset-aware datetimes`, which would take `scripts/
+            # shadow_report.py` down entirely. Guessing a zone to rescue it
+            # would invent the provenance; the row is excluded and counted.
+            #
+            # MEASURED on the live store, read-only 2026-09-20: 115 rows, 230
+            # timestamps, **0 naive and 0 unparseable**. This changes no
+            # number on the real record; it stops one bad row taking the
+            # report with it.
+            naive += 1
+            continue
+        ordered.append(r)
+    if naive:
+        log.warning("%d shadow row(s) carry a naive timestamp and cannot be "
+                    "placed on the timeline; they are excluded from the "
+                    "independent count rather than assigned a zone", naive)
     ordered.sort(key=lambda r: (r.resolve_after, r.cycle_at))
     kept: list = []
     frontier = None
