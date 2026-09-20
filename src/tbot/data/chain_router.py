@@ -394,15 +394,33 @@ class ChainRouter:
     *trade*, and the two cannot drift apart without a test failing.
 
     **The age compared against it is the calendar-floored one**, not the raw
-    ``data_age_s``, and that is the same half-sentence as above rather than a
-    new rule. ``data_age_s`` is a stamped constant -- 900 on every row of every
-    source the live store holds -- so out of session it is not an age at all,
-    it is a vendor policy: at 22:21 ET the header read "15m old" beside a price
-    frozen since the 16:00 close, 6.4 hours, understated 25x. The floor comes
-    from ``market_calendar.age_at_least_s``, which is the *same function* R9 and
-    the dashboard header read, so "the figure the risk engine refuses to trade"
-    stays one figure. In session the floor is inert by construction and this
-    behaves exactly as it did.
+    ``data_age_s``. ``data_age_s`` is a stamped constant -- 900 on every row of
+    every source the live store holds -- so out of session it is not an age at
+    all, it is a vendor policy: at 22:21 ET the header read "15m old" beside a
+    price frozen since the 16:00 close, 6.4 hours, understated 25x. The floor
+    comes from ``market_calendar.age_at_least_s``, the same function
+    ``web.api._age_at_least_s`` reads. In session the floor is inert by
+    construction and this behaves exactly as it did: measured over the live
+    store, 0 of 1,902 in-session rows change under it.
+
+    **R9 does not read that floor yet, so the mirror above is not whole
+    today.** An earlier draft of this docstring asserted that it did, in the
+    present tense, and that was simply false: ``grep -n age_at_least_s
+    src/tbot/risk/rules.py`` returns nothing. ``r9_quote_freshness`` reads
+    ``OrderIntent.quote_age_s``, which is ``ChainSnapshot.quote_age_for(quote)``
+    -- and that returns ``data_age_s`` unchanged for an unstamped row, which
+    today is every row in the store. So out of session this ceiling is
+    **stricter** than the gate it claims to mirror: the router refuses to
+    prefer a book that R9 would still let through on the vendor's 900.
+
+    Stricter is the safe direction, and it is still a drift. It is written here
+    rather than left to be discovered. PRD 4.3 puts the R9 half in this same
+    block, and it is being done on the risk branch, which owns
+    ``risk/rules.py``; a second branch editing that file is how a clean night
+    becomes a bad merge.
+    ``test_the_ceiling_does_not_claim_a_mirror_that_r9_has_not_got`` fails the
+    build the moment R9 starts reading the floor, so this paragraph cannot
+    outlive the divergence it describes.
 
     It also has a floor it must clear. Both live sources sit at 900s by
     construction -- Cboe's free feed is delayed exactly fifteen minutes, and

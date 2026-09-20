@@ -15,11 +15,24 @@ read-only at 2026-09-19T19:35Z: ``age_is_measured`` is 0 on all 6,080 rows of
 shut. At 22:21 ET on 2026-09-18 that made the header read "15m old" beside a
 price frozen since the 16:00 close: 6.4 hours, understated by a factor of 25.
 
-Three readers, one function, and this file asserts it:
+Three readers were named for one function. **Two of them read it.**
 
-    risk.rules.r9_quote_freshness       what may be traded
-    data.chain_router.ChainRouter       what may be preferred
-    web.api._age_at_least_s             what the operator is told
+    data.chain_router.ChainRouter       what may be preferred   READS IT
+    web.api._age_at_least_s             what the operator is told  READS IT
+    risk.rules.r9_quote_freshness       what may be traded      DOES NOT
+
+That last line is the point of this file rather than a footnote to it. An
+earlier draft asserted on the first two and *claimed* the third in prose, so it
+passed while the drift it exists to prevent was live --
+``grep -n age_at_least_s src/tbot/risk/rules.py`` returns nothing, and
+``r9_quote_freshness`` gates on ``data_age_s`` unfloored. The ceiling is
+therefore STRICTER than the gate out of session, which is the safe direction and
+is still a divergence.
+
+``test_the_ceiling_does_not_claim_a_mirror_that_r9_has_not_got`` holds the
+docstring and the code to each other: it fails if the prose claims a mirror R9
+has not got, and it fails again when R9 gains it and the prose is not updated.
+A test that can only go red in one direction would have let this through twice.
 """
 import datetime as dt
 
@@ -293,3 +306,93 @@ def test_app_derives_the_content_timestamp_from_the_recorded_age_not_the_floor()
         "publisher content timestamp -- a derived number quoted as a recorded "
         "one, and it makes cboe_delayed's served staleness jump to hours "
         "out of session")
+
+
+# --------------------------------------- the third reader, and the drift itself
+def _field_docstring(module_path: str, cls: str, field: str) -> str:
+    """The prose written under a dataclass field, read out of the source.
+
+    A field docstring is a bare string expression: Python evaluates and discards
+    it, so there is no attribute to read at runtime and it has to come off the
+    AST. Parsed rather than grepped, for the reason the rest of this file exists.
+    """
+    import ast
+    from pathlib import Path
+
+    tree = ast.parse(Path(module_path).read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.ClassDef) and node.name == cls):
+            continue
+        body = node.body
+        for i, stmt in enumerate(body[:-1]):
+            named = (isinstance(stmt, ast.AnnAssign)
+                     and isinstance(stmt.target, ast.Name)
+                     and stmt.target.id == field)
+            if not named:
+                continue
+            nxt = body[i + 1]
+            if (isinstance(nxt, ast.Expr) and isinstance(nxt.value, ast.Constant)
+                    and isinstance(nxt.value.value, str)):
+                return nxt.value.value
+            raise AssertionError(f"{cls}.{field} has no docstring under it")
+    raise AssertionError(f"{cls}.{field} not found in {module_path}")
+
+
+NO_MIRROR_YET = "R9 does not read that floor yet"
+
+
+def test_the_ceiling_does_not_claim_a_mirror_that_r9_has_not_got():
+    """The claim and the code, held to each other in BOTH directions.
+
+    ``max_age_s`` asserted in the present tense that the floor "is the *same
+    function* R9 and the dashboard header read, so 'the figure the risk engine
+    refuses to trade' stays one figure". R9 did not read it and does not today:
+    ``r9_quote_freshness`` gates on ``OrderIntent.quote_age_s``, which is
+    ``ChainSnapshot.quote_age_for(quote)``, which returns ``data_age_s``
+    unchanged for an unstamped row -- every row in the live store.
+
+    So the docstring must say so. And when R9 *does* gain the floor -- PRD 4.3,
+    on the risk branch that owns ``risk/rules.py`` -- this fails, because a
+    paragraph explaining a divergence that no longer exists is the next version
+    of the same lie. One line to update, and the build tells you rather than
+    trusting anyone to remember.
+    """
+    from tbot.risk.rules import r9_quote_freshness
+
+    doc = _field_docstring("src/tbot/data/chain_router.py",
+                           "ChainRouter", "max_age_s")
+    r9_floors = "age_at_least_s" in _calls_in(r9_quote_freshness)
+
+    if r9_floors:
+        assert NO_MIRROR_YET not in doc, (
+            "R9 now reads the calendar floor, so the ceiling and the gate DO "
+            "mirror each other -- and max_age_s still carries the paragraph "
+            "saying they do not. Delete it; the divergence it describes is "
+            "over. (This failure is the handover from PRD 4.3's R9 half.)")
+    else:
+        assert NO_MIRROR_YET in doc, (
+            "max_age_s claims a mirror R9 has not got. r9_quote_freshness does "
+            "not call age_at_least_s, so out of session the ceiling and the "
+            "gate read different numbers and nothing says so")
+
+
+def test_the_ceiling_is_never_looser_than_the_gate_it_claims_to_mirror():
+    """Stricter is survivable; looser is the ceiling failing at its one job.
+
+    ``max_age_s`` exists so the router "refuses to *prefer* precisely what the
+    risk engine refuses to *trade*". While R9 reads the raw ``data_age_s`` and
+    the router reads the floor, the two differ -- but the floor only ever
+    *raises* an age, so the router stays at least as strict. This is the
+    invariant that must survive whichever of the two moves next.
+
+    Checked for an unstamped book, which is every row of the live store, at both
+    an in-session and an after-hours instant.
+    """
+    for now in (IN_SESSION, AFTER_HOURS):
+        snap = _snap("nasdaq_chain", now, age_s=900.0)
+        ceiling_age = ChainRouter._ceiling_age(snap, now)
+        gate_age = snap.quote_age_for(*snap.quotes)
+        assert ceiling_age >= gate_age, (
+            f"at {now:%a %H:%M} the router would prefer a book R9 refuses: "
+            f"ceiling reads {ceiling_age:,.0f}s, the gate reads "
+            f"{gate_age:,.0f}s")
