@@ -421,6 +421,15 @@ def test_the_observability_writers_are_reached_from_run_once():
               and isinstance(n.func, ast.Attribute | ast.Name)}
     assert "record_exchange_session" in called
     assert "record_source_health" in called
+    # PRD T10. `record_account_snapshot` was written, tested, mirrored to
+    # Postgres and called from NOWHERE: `grep -rn` over `src/` returned the
+    # definition and the export and nothing else, and `account_snapshot` held
+    # 0 rows on the live ledger beside 6,088 chain summaries -- faithfully
+    # mirrored empty. `_record_account` is the caller, and this line is what
+    # fails the build if it quietly loses it again.
+    assert "_record_account" in called, (
+        "the account snapshot has lost its caller: a component that is built, "
+        "tested and never called is not a feature")
     assert "market_date" in called, (
         "the trading date must be Eastern; a UTC date() files an evening "
         "cycle's session under a day the exchange was shut")
@@ -593,3 +602,242 @@ def test_an_early_close_is_also_printed_in_eastern():
     row = ExchangeSession(day, real.open.astimezone(dt.UTC),
                           real.close.astimezone(dt.UTC), True, 42, "x")
     assert f"{real.close:%H:%M} ET" in row.describe()
+
+
+
+# --------------------------------------------------- PRD T10: the account row
+def test_the_account_snapshot_writer_is_reached_from_a_real_cycle(tmp_path):
+    """The AST test above proves the call is written down; this proves it runs.
+
+    `account_snapshot` had a schema from the first commit, a writer, a passing
+    unit test and a Postgres mirror, and 0 rows for the life of the project.
+    That is the state no unit test can see, which is why this drives
+    `run_once` from the entry point the operator's process starts at.
+    """
+    app = app_mod.build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true"})
+    try:
+        app.engine.fetch_chain = lambda now: None
+        app.engine.fetch_news = lambda now: []
+        app.engine.marks = lambda: {}
+        app.engine.reconciled = True
+        app.quote_reader = None
+        app.spot_rotation = None
+        if app.dashboard is not None:
+            app.dashboard.regime_reader = None
+
+        app.run_once(NOW)
+
+        rows = app.conn.execute(
+            "SELECT as_of, cash, equity, buying_power, realized_pnl, "
+            "unrealized_pnl, friction_spent_today FROM account_snapshot"
+        ).fetchall()
+        assert len(rows) == 1, "the equity curve is still empty"
+        row = dict(rows[0])
+        assert row["cash"] == float(app.config["capital"])
+        assert row["equity"] == row["cash"], "no position, so equity is cash"
+        assert row["unrealized_pnl"] == 0.0, (
+            "nothing is open, so a zero unrealised total is a MEASUREMENT "
+            "rather than a substitution")
+        assert row["realized_pnl"] == 0.0
+        assert row["friction_spent_today"] == 0.0
+    finally:
+        app.close()
+
+
+def test_a_replayed_cycle_does_not_append_a_second_account_row(tmp_path):
+    """Every write is idempotent on a deterministic natural key.
+
+    `now()` is not one. A retry, or a restart part way through a cycle,
+    produces a new microsecond and would therefore append a second equity for
+    a single observation -- the failure `chain_summary` already paid for, with
+    22 pairs of rows written inside one 60-second cycle on the live ledger.
+    The key is the cycle bucket, so the second write rewrites the first.
+    """
+    app = app_mod.build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true"})
+    try:
+        app.engine.fetch_chain = lambda now: None
+        app.engine.fetch_news = lambda now: []
+        app.engine.marks = lambda: {}
+        app.engine.reconciled = True
+        app.quote_reader = None
+        app.spot_rotation = None
+        if app.dashboard is not None:
+            app.dashboard.regime_reader = None
+
+        app.run_once(NOW)
+        # The same cycle, replayed 12 seconds later inside its own 60s bucket,
+        # which is exactly what a restart mid-cycle looks like.
+        app.run_once(NOW + dt.timedelta(seconds=12))
+        assert len(app.conn.execute(
+            "SELECT 1 FROM account_snapshot").fetchall()) == 1
+
+        # A genuinely later cycle is a genuinely different observation.
+        app.run_once(NOW + dt.timedelta(seconds=120))
+        assert len(app.conn.execute(
+            "SELECT 1 FROM account_snapshot").fetchall()) == 2
+    finally:
+        app.close()
+
+
+def test_a_position_nobody_can_price_writes_no_row_rather_than_a_guess(tmp_path):
+    """`Book.equity` prices an unmarked position at what was PAID for it.
+
+    That is a stand-in, and `unrealised` is None for it. The column is NOT
+    NULL, so the only two honest answers are a complete row or no row --
+    missing data must never become invented data. A gap in the equity curve
+    where the bot could not price its own book is the truthful record of
+    exactly that, and it is the same condition the capability ladder freezes
+    on.
+    """
+    from tbot.broker.base import Fill
+
+    app = app_mod.build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true"})
+    try:
+        app.engine.marks = lambda: {}
+        app.engine.portfolio.apply_fill(
+            Fill(occ_symbol="TSLA260925C00370000", quantity=1,
+                 price=1.25, fees=0.65, filled_at=NOW), fill_key="t10-a")
+        assert app.engine.portfolio.book.open_positions
+
+        assert app._record_account(NOW) is False
+        assert app.conn.execute(
+            "SELECT COUNT(*) FROM account_snapshot").fetchone()[0] == 0
+
+        # Priced, and the row appears -- with the unrealised leg measured.
+        app.engine.marks = lambda: {"TSLA260925C00370000": 1.75}
+        assert app._record_account(NOW) is True
+        row = dict(app.conn.execute(
+            "SELECT equity, cash, unrealized_pnl, realized_pnl "
+            "FROM account_snapshot").fetchone())
+        assert row["unrealized_pnl"] == pytest.approx(50.0)
+        assert row["equity"] == pytest.approx(row["cash"] + 175.0)
+        # Commission is subtracted from realised; the spread is NOT, because
+        # it is already inside the fill price.
+        assert row["realized_pnl"] == pytest.approx(-0.65)
+    finally:
+        app.close()
+
+
+def test_the_account_writer_can_never_stop_a_cycle(tmp_path):
+    """A cycle never raises. A failing stage is recorded and the loop continues."""
+    app = app_mod.build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true"})
+    try:
+        app.engine.fetch_chain = lambda now: None
+        app.engine.fetch_news = lambda now: []
+        app.engine.reconciled = True
+        app.quote_reader = None
+        app.spot_rotation = None
+        if app.dashboard is not None:
+            app.dashboard.regime_reader = None
+
+        def boom():
+            raise RuntimeError("the held book could not be priced")
+
+        app.engine.marks = boom
+        from tbot.broker.base import Fill
+
+        app.engine.portfolio.apply_fill(
+            Fill(occ_symbol="TSLA260925C00370000", quantity=1,
+                 price=1.25, fees=0.65, filled_at=NOW), fill_key="t10-b")
+
+        app.run_once(NOW)          # must not raise
+
+        assert app.conn.execute(
+            "SELECT COUNT(*) FROM account_snapshot").fetchone()[0] == 0
+    finally:
+        app.close()
+
+
+def test_the_account_reading_is_visible_to_an_operator(tmp_path, capsys):
+    """A writer with a caller and no reader is the old defect one step along.
+
+    `tbot --status` prints the last reading and the span, off the ledger rather
+    than off this process's memory -- which is empty in a `--status` run that
+    has polled nothing, and is the whole reason the row is written down.
+    """
+    app = app_mod.build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true"})
+    try:
+        app.engine.fetch_chain = lambda now: None
+        app.engine.fetch_news = lambda now: []
+        app.engine.marks = lambda: {}
+        app.engine.reconciled = True
+        app.quote_reader = None
+        app.spot_rotation = None
+        if app.dashboard is not None:
+            app.dashboard.regime_reader = None
+
+        app_mod._print_status(app)
+        assert "equity on file    nothing recorded yet" in capsys.readouterr().out
+
+        app.run_once(NOW)
+        app_mod._print_status(app)
+        printed = capsys.readouterr().out
+        assert "equity on file    1 reading(s)" in printed
+        assert f"equity ${app.config['capital']:,.2f}" in printed
+    finally:
+        app.close()
+
+
+def test_the_account_curve_orders_its_rows_in_python_not_in_sql(tmp_path):
+    """ISO timestamps are never compared as TEXT in SQL here. Three bugs' worth.
+
+    `' '` is 0x20 and `'T'` is 0x54, so under TEXT ordering EVERY
+    space-separated row sorts BEFORE every `T`-separated row, whatever its
+    date. Every row this writer produces uses one format -- which is exactly
+    the reasoning that was wrong the previous three times -- so the ordering
+    is done on parsed values.
+
+    **This test was decoration and is named after that, not only after the
+    SQL.** Its first fixture put the space-separated row at 13:00, which is
+    chronologically FIRST, and its docstring asserted that such a row "sorts
+    last" lexically -- the byte comparison backwards. Because 0x20 < 0x54 the
+    row sorted first under BOTH orderings, so `first["equity"] == 1.0` and
+    `last["equity"] == 530.0` were satisfied either way: the Python sort could
+    be deleted and `ORDER BY as_of` substituted and this test still passed.
+    A test that passes both ways is worse than none, because it is also
+    teaching the next reader the comparison backwards.
+
+    The discriminating fixture is the opposite one: a space-separated row that
+    is chronologically LATEST. Lexically it sorts before every `T` row, so SQL
+    ordering reports it as `first` and reports a `T` row as `last` -- both ends
+    wrong, both asserted here.
+    """
+    from tbot.storage.db import connect, migrate
+    from tbot.storage.trades import account_curve, record_account_snapshot
+
+    conn = connect(tmp_path / "curve.sqlite3")
+    try:
+        migrate(conn)
+        assert account_curve(conn) == (0, None, None)
+
+        for minute in (30, 0, 15):
+            record_account_snapshot(
+                conn, as_of=dt.datetime(2026, 9, 18, 14, minute, tzinfo=dt.UTC),
+                cash=500.0, equity=500.0 + minute, buying_power=500.0,
+                realized_pnl=0.0, unrealized_pnl=0.0)
+        # A row stored with a space separator rather than a `T`, one hour
+        # AFTER the newest `T` row: chronologically last, lexically first.
+        conn.execute(
+            "INSERT INTO account_snapshot (as_of, cash, equity, buying_power, "
+            "realized_pnl, unrealized_pnl, friction_spent_today, recorded_at) "
+            "VALUES ('2026-09-18 15:00:00+00:00', 500.0, 999.0, 500.0, 0, 0, 0, 'x')")
+
+        # The premise, asserted rather than asserted-about: TEXT ordering really
+        # does put the space-separated row first, so the two ends below are the
+        # two answers SQL would get wrong.
+        as_text = [r[0] for r in conn.execute(
+            "SELECT as_of FROM account_snapshot ORDER BY as_of")]
+        assert as_text[0] == "2026-09-18 15:00:00+00:00", (
+            "the fixture stopped discriminating: TEXT ordering must sort the "
+            "space-separated row first, or this test passes both ways again")
+
+        count, first, last = account_curve(conn)
+        assert count == 4
+        assert first["equity"] == 500.0, (
+            "the chronologically-latest row sorted as first -- that is the "
+            "TEXT comparison, not a parsed one")
+        assert last["equity"] == 999.0, (
+            "the space-separated row is one hour later than every T row and "
+            "must be the last reading")
+    finally:
+        conn.close()

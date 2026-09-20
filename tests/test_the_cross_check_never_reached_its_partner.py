@@ -310,7 +310,15 @@ def test_the_missing_cross_check_cost_three_points_of_every_rating(fetcher):
                           sources_agreeing=selection.sources_agreeing)
     assert alone.sources_agreeing == 1
     assert "only one source; no cross-check available" in alone.notes
-    assert checked.notes == [], "two books agreeing to 0.03% is not a complaint"
+    # `notes` carries provenance as well as complaints since PRD T6: the greek
+    # term is measured over the tradeable band, and a coverage figure with no
+    # "of what" beside it is how 350 rows get read as 4,720. So the assertion
+    # is that no COMPLAINT survives the cross-check, which is what this test is
+    # about; it used to be `notes == []` and that stopped meaning the same
+    # thing the moment the list gained a line that is always true.
+    complaints = [n for n in checked.notes if not n.startswith("greek coverage")]
+    assert complaints == [], "two books agreeing to 0.03% is not a complaint"
+    assert any(n.startswith("greek coverage") for n in checked.notes)
     assert checked.score - alone.score == pytest.approx(0.030, abs=0.002)
 
     # And the comparison is a real one rather than a book against itself.

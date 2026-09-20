@@ -29,6 +29,7 @@ from tbot.agents.panel import AgentPanel
 from tbot.broker.base import Broker
 from tbot.broker.simulator import SimulatedBroker
 from tbot.broker.webull import WebullBroker, webull_armed, webull_credentials
+from tbot.compute.confidence import TradeableBand
 from tbot.compute.conviction import (
     CHART_CAP_WHEN_LIVE,
     effective_chart_cap,
@@ -136,7 +137,7 @@ from tbot.risk.rules import passes_liquidity
 from tbot.storage import news_store, signal_reading
 from tbot.storage.config_sync import apply_overlay
 from tbot.storage.config_table import ConfigTable
-from tbot.storage.db import connect, migrate, utcnow_iso
+from tbot.storage.db import connect, cycle_bucket, migrate, utcnow_iso
 from tbot.storage.health_log import outages, record_source_health
 from tbot.storage.history import record_snapshot
 from tbot.storage.option_book import OptionBookRecorder
@@ -144,9 +145,11 @@ from tbot.storage.option_book import inventory as option_book_inventory
 from tbot.storage.postgres import PostgresMirror, load_dotenv, to_postgres_schema
 from tbot.storage.sessions import record_exchange_session, recorded_session
 from tbot.storage.trades import (
+    account_curve,
     load_fills,
     order_key_for,
     rebuild_portfolio,
+    record_account_snapshot,
     record_decision,
     record_order,
     record_rejection,
@@ -900,6 +903,92 @@ class Application:
             record_source_health(self.conn, self.registry, now)
         except Exception:
             log.exception("source health not recorded; cycle unaffected")
+        # What the account was worth, this cycle. `account_snapshot` is the
+        # third table with a schema, a writer, a Postgres mirror, a passing
+        # test and **zero callers**: 0 rows on the live ledger beside 6,088
+        # chain summaries, measured 2026-09-19. So the equity curve, the
+        # realised total and the day's friction existed only inside a process
+        # that has been replaced many times -- the fills can be replayed, but
+        # what the account was worth at 10:31 on a given morning cannot be.
+        try:
+            self._record_account(now)
+        except Exception:
+            log.exception("account snapshot not recorded; cycle unaffected")
+
+    def _record_account(self, now: dt.datetime) -> bool:
+        """One durable reading of the account, per cycle, or none at all.
+
+        **Where.** Here, beside the other display-only writers, after `tick`
+        has returned. Nothing reads this table in the decision path, and
+        `test_nothing_in_the_trading_path_reads_the_observability_tables`
+        keeps it that way.
+
+        **Cadence and the key.** Once per cycle, keyed on the *cycle bucket*
+        rather than on `now()`. `now()` is not a deterministic natural key: a
+        retried cycle or a restart part way through one produces a new
+        microsecond and therefore a second row for a single observation. The
+        bucket is what `chain_snapshot_key` already uses for the same reason,
+        and `record_account_snapshot` upserts on `as_of`, so a replay rewrites
+        its row rather than appending. At the declared 60-second cadence that
+        is ~390 rows a session, the same order as `chain_summary`.
+
+        **The marks are asked for only when something is open.** With no open
+        position, equity is cash and the unrealised total is a measured zero,
+        so there is nothing to price and `engine.marks()` -- which re-derives
+        the held book and logs about contracts it cannot price -- is not
+        called at all. That is the live case today: the ledger holds 26 fills
+        and no open position.
+
+        **A position nobody can price means NO ROW, not a guessed one.**
+        `Book.equity` prices an unmarked position at what was paid for it,
+        which is a stand-in, and `unrealised` is `None` for it. The column is
+        `NOT NULL`, so the only two honest options are a complete row or no
+        row, and inventing the missing leg is the one thing forbidden --
+        "missing data must never become invented data". A gap in the curve
+        where the bot could not price its own book is the truthful record of
+        exactly that, and `unpriceable` is what the capability ladder freezes
+        on anyway.
+
+        Returns whether a row was written, so the caller and the tests can
+        tell "wrote" from "refused to invent" without reading the log.
+        """
+        if self.conn is None:
+            return False
+        book = self.engine.portfolio.book
+        # An in-memory re-derivation, not a fetch -- but it warns about held
+        # contracts it cannot price, and repeating that once a cycle for a
+        # book with nothing in it is noise for no reading.
+        marks = self.engine.marks() if book.open_positions else {}
+        unpriceable = book.unpriceable(marks)
+        if unpriceable:
+            log.warning("account snapshot skipped: no mark for %s, so equity "
+                        "and the unrealised total would both be stand-ins "
+                        "rather than measurements", ", ".join(unpriceable))
+            return False
+        unrealised = sum(
+            p.unrealised(marks.get(p.occ_symbol)) or 0.0
+            for p in book.open_positions)
+        return record_account_snapshot(
+            self.conn,
+            # Eastern is the market's day, and `friction_spent` is keyed by it.
+            as_of=cycle_bucket(now),
+            cash=book.cash,
+            equity=book.equity(marks),
+            # What the risk rules may actually size against: `float_equity`,
+            # the same number `affordable_cap` and R2 read. NOT a broker's
+            # margin figure, which this account does not have. `equity` is
+            # stored beside it, so the swept reserve is `equity - buying_power`
+            # and nothing is lost by naming the number the desk uses.
+            buying_power=book.float_equity(marks),
+            # Money kept, not money made: commission is subtracted and the
+            # spread is NOT, because the spread is already inside the fill
+            # prices `realised_pnl` is built from. Subtracting `friction` here
+            # too is the double-count that made every daily-loss figure
+            # roughly double the real one.
+            realized_pnl=book.realised_pnl - book.fees_paid,
+            unrealized_pnl=unrealised,
+            friction_spent_today=book.friction_spent(market_date(now)),
+        )
 
     def _record_signal_readings(self, result: CycleResult | None,
                                 snap) -> None:
@@ -1495,6 +1584,12 @@ def publish_view(state, snapshot, clusters, *, config: dict,
         sources_agreeing=selection.sources_agreeing if selection else 1,
         spot_disagreement=disagreement,
         correction_now=now_,
+        # The band the engine may actually buy, read from the SAME config keys
+        # `_candidate_universe` passes to the funnel rather than copied as
+        # literals. The data score's greek term is measured over it (PRD T6);
+        # without this the panel and the engine would score two different
+        # books the moment an operator tuned a delta floor.
+        band=TradeableBand.from_config(config),
     )
     state.market_view = view
     return view
@@ -2047,8 +2142,14 @@ def _opening_drive_intents(
               "agreement": "single",
               "headline": reading.describe(),
               "repriced": {quote.occ_symbol: rp.theo},
+              # `vega_known`, not a bare `quote.vega`. `attribution.attribute`
+              # guards on `None` and only on `None`, so a placeholder zero is
+              # attributed as a confident $0.00 volatility leg -- and that term
+              # selects `primary_cause` and writes the lesson the calibrator
+              # reads. Unknown is not zero.
               "greeks": {"delta": quote.delta, "theta": quote.theta,
-                         "vega": quote.vega, "iv": quote.iv},
+                         "vega": quote.vega if quote.vega_known else None,
+                         "iv": quote.iv},
               "drive": {"direction": reading.direction, "move": reading.move,
                         "session_open": reading.session_open,
                         "last": reading.last},
@@ -2865,8 +2966,15 @@ def _make_proposer(config: dict, state: DashboardState,
                       # spread -- three times the friction -- so "right and
                       # eaten by theta" is the common loss, and it implies a
                       # completely different correction from "wrong".
+                      # `vega_known`, not a bare `quote.vega`. `attribution.attribute`
+                      # guards on `None` and only on `None`, so a placeholder zero is
+                      # attributed as a confident $0.00 volatility leg -- and that term
+                      # selects `primary_cause` and writes the lesson the calibrator
+                      # reads. Unknown is not zero.
                       "greeks": {"delta": quote.delta, "theta": quote.theta,
-                                 "vega": quote.vega, "iv": quote.iv},
+                                 "vega": (quote.vega if quote.vega_known
+                                          else None),
+                                 "iv": quote.iv},
                       # There may be no cluster at all: the structural thesis
                       # exists precisely for the quiet-news case. Dereferencing
                       # it unconditionally raised AttributeError, which the
@@ -4356,6 +4464,27 @@ def _print_status(app: Application) -> None:
             print("  exchange on file  not yet recorded for today")
     except Exception as exc:                          # pragma: no cover - guard
         print(f"  exchange on file  could not be read: {type(exc).__name__}")
+    # The equity curve, from the ledger rather than from this process. Until
+    # PRD T10 `account_snapshot` had a writer with no caller and 0 rows; a
+    # writer with a caller and no reader is the same defect one step along, so
+    # the rows are on the panel beside everything else the store holds.
+    try:
+        count, first, last = (account_curve(app.conn)
+                              if app.conn is not None else (0, None, None))
+        if last is not None:
+            span = (f" since {first['as_of'][:16]}Z" if first is not None
+                    and first is not last else "")
+            print(f"  equity on file    {count} reading(s){span}; latest "
+                  f"{last['as_of'][:16]}Z equity ${last['equity']:,.2f}, "
+                  f"cash ${last['cash']:,.2f}, unrealised "
+                  f"${last['unrealized_pnl']:,.2f}, friction today "
+                  f"${last['friction_spent_today']:,.2f}")
+        else:
+            print("  equity on file    nothing recorded yet -- a cycle with a "
+                  "position it cannot price writes no reading rather than a "
+                  "guessed one")
+    except Exception as exc:                          # pragma: no cover - guard
+        print(f"  equity on file    could not be read: {type(exc).__name__}")
     print("\nSources")
     for spec in NEWS_SOURCES + CHAIN_SOURCES:
         state = "enabled " if spec.enabled else "disabled"

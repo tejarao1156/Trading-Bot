@@ -39,7 +39,28 @@ class ContractRow:
     volume: float
     open_interest: float
     vol_oi: float | None
-    gex: float
+    gex: float | None
+    """Dollars of dealer hedging flow per 1% move, or ``None`` when unknown.
+
+    ``None``, never ``0.0``. A zero here means "this contract carries no
+    exposure", which is a measurement; the two inputs it is built from are
+    routinely absent, and reading either as zero publishes a confident dollar
+    figure for something nobody computed (PRD T8):
+
+    * **gamma.** Deep-in-the-money and illiquid rows carry ``gamma = 0``
+      because the vendor published none. MEASURED on the captured Cboe book of
+      2026-09-03: 916 of 4,720 rows, 19.41%.
+    * **open interest.** Nasdaq publishes ``--`` on 28.9% of quoted rows, which
+      :func:`tbot.data.chain._f` substitutes as ``0.0`` and
+      ``open_interest_known`` records as a substitution. Exposure is
+      proportional to open interest, so an unpublished one makes the product
+      unknown rather than zero -- 35% of what this book reports as a missing
+      greek is open interest wearing a greek's name.
+
+    ``index.html`` renders it with ``mm()``, which already prints an em dash
+    for null, so nothing downstream had to change to stop printing ``$0.0M``
+    for an unknown.
+    """
     delta: float
     iv: float
     friction: float | None
@@ -124,7 +145,28 @@ def _row(q: OptionQuote, spot: float, asof: dt.date) -> ContractRow:
         volume=q.volume,
         open_interest=q.open_interest,
         vol_oi=vol_oi,
-        gex=contract_gex(q, spot) if q.gamma > 0 else 0.0,
+        # `contract_gex` already returns None for a row it cannot price; the
+        # `else 0.0` threw that away and published the substitute as a figure.
+        # The open-interest guard is the same rule one field over: `_dollars`
+        # multiplies by open interest, so an unpublished one yields exactly
+        # $0.00 of exposure, which is indistinguishable from a contract nobody
+        # holds. A published zero still prices to zero, and correctly.
+        #
+        # **`now=` is deliberately NOT passed**, against the letter of PRD T8.
+        # Both call sites in this module pass the book's own spot, which is
+        # the one basis on which the vendor's gamma is valid -- `contract_gex`
+        # says so in its own docstring -- so there are not two prices in this
+        # number. Passing `now=` would instead recompute gamma from each row's
+        # implied volatility and thereby price rows the vendor left blank:
+        # MEASURED on the 2026-09-03 Cboe book, 655 of the 916 gamma-less rows
+        # carry an implied volatility, and they are the far wings, at 696% to
+        # 817%. That would put a MODELLED gamma in a column that otherwise
+        # carries the vendor's, in a table with no per-row provenance to say
+        # which is which -- tiers blended, on the dashboard, to replace an
+        # honest em dash with an invented dollar figure. The GEX panel, which
+        # does recompute, carries `basis` and `Coverage` for exactly that
+        # reason; this table carries neither.
+        gex=contract_gex(q, spot) if q.open_interest_known else None,
         delta=q.delta,
         iv=q.iv,
         friction=q.round_trip_friction(),

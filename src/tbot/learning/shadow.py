@@ -134,7 +134,21 @@ def record_forward_cycle(conn: sqlite3.Connection, result: CycleResult, *,
             strike=q.strike, expiry=q.expiry, dte=q.dte(asof),
             entry_price=intent.limit_price,
             bid=q.bid, ask=q.ask, mid=q.mid,
-            delta=q.delta, gamma=q.gamma, theta=q.theta, vega=q.vega,
+            delta=q.delta, gamma=q.gamma, theta=q.theta,
+            # Unknown is not zero, at the FOURTH site. `shadow_prediction.vega`
+            # is a nullable REAL with no `vega_known` beside it, so the
+            # substitution is unrecoverable once stored -- and T12 made that
+            # strictly worse, not better: before it, every `nasdaq_chain` and
+            # `yahoo_chain` row wrote 0.0 and the column was uniformly and
+            # obviously a placeholder; after it the solved rows carry real
+            # per-point numbers and the unsolved rows still carried 0.0, now
+            # indistinguishable from a contract the market priced at no
+            # volatility exposure. NULL is the only thing this column can say
+            # "nobody computed this" with. Live ledger, read-only 2026-09-19:
+            # 115 rows, 81 with vega exactly 0.0, 0 NULL -- every one of those
+            # 81 predates this line and stays ambiguous; `cycle_at` is the only
+            # thing that dates them, and it is not a substitute for the flag.
+            vega=q.vega if q.vega_known else None,
             iv=q.iv, spot=spot, spot_source=spot_source,
             signal=str(meta.get("strategy") or meta.get("carried_by") or ""),
             confidence=meta.get("confidence"),

@@ -23,6 +23,7 @@ __all__ = [
     "SCHEMA_VERSION",
     "chain_snapshot_key",
     "connect",
+    "cycle_bucket",
     "cycle_seconds",
     "declare_cycle_seconds",
     "has_column",
@@ -32,7 +33,7 @@ __all__ = [
     "write_lock",
 ]
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 _SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
 
@@ -264,11 +265,20 @@ def chain_snapshot_key(source: str, snapshot_ts: dt.datetime, *,
     ts = snapshot_ts.astimezone(dt.UTC)
     if source_stamped:
         return f"{source}@{ts.isoformat()}"
-    return f"{source}~{_cycle_bucket(ts, cycle_s).isoformat()}"
+    return f"{source}~{cycle_bucket(ts, cycle_s).isoformat()}"
 
 
-def _cycle_bucket(ts: dt.datetime, cycle_s: float | None = None) -> dt.datetime:
-    """The start of the cycle `ts` fell in, in UTC."""
+def cycle_bucket(ts: dt.datetime, cycle_s: float | None = None) -> dt.datetime:
+    """The start of the cycle `ts` fell in, in UTC.
+
+    Public because it is the natural key of anything written once a cycle off
+    the wall clock, not only of a chain snapshot. `now()` is not a
+    deterministic key: a retry, or a restart part way through a cycle, produces
+    a new microsecond and therefore a second row for one observation. The
+    bucket is the coarsest thing a restart still reproduces and the finest
+    thing that still tells two cycles apart, which is the whole argument in
+    `chain_snapshot_key` above.
+    """
     width = int(cycle_seconds() if cycle_s is None else cycle_s)
     if width < 1:
         width = 1
@@ -537,7 +547,7 @@ def _legacy_chain_keys(conn: sqlite3.Connection
             # they were ingested in; those buckets differ by construction,
             # because consecutive clusters are more than one cycle apart.
             key = candidate if i == len(clusters) - 1 else (
-                f"{candidate}#{_cycle_bucket(dt.datetime.fromisoformat(cluster[0]['recorded_at']), width).isoformat()}")
+                f"{candidate}#{cycle_bucket(dt.datetime.fromisoformat(cluster[0]['recorded_at']), width).isoformat()}")
             last = cluster[-1]
             survivor[last["snapshot_ts"]] = (last["rid"], key)
             collapsed += len(cluster) - 1
@@ -693,6 +703,36 @@ def _migrate_v5(conn: sqlite3.Connection) -> None:
     _add_column(conn, "fill", "spread_estimated", "INTEGER")
 
 
+def _migrate_v6(conn: sqlite3.Connection) -> None:
+    """Which session's open interest a stored gamma reading was computed from.
+
+    `gex_levels` held ten columns and none of them could answer it, so none of
+    the 6,085 rows on the live ledger can say whose positions they describe --
+    while `/api/gex` served `oi_asof` and the page rendered it. A provenance
+    field that exists only in the process that computed it is a provenance
+    field that does not survive a restart, which is the one thing a history
+    table exists to do.
+
+    Open interest genuinely IS T-1: OPRA publishes it once a day, ~06:30 ET,
+    and no vendor and no amount of money changes that (PRD red #5, confirmed by
+    a free price probe). What CAN be told truthfully is which session's close
+    it describes, and that is what this column is for.
+
+    Additive and **defaultless**, like `gex_levels.source` and `fill.venue`
+    before it. Existing rows read NULL. A backfill would have to compute the
+    date from the row's timestamp with today's arithmetic, which is precisely
+    the invention -- and the arithmetic itself was wrong for every reading
+    taken before 06:30 Eastern or on a non-trading day, so a backfill would
+    write the defect into the record permanently.
+
+    Runs after `_migrate_v3`, which recreates `gex_levels` from a frozen
+    ten-column definition when an old store is re-keyed. That definition is
+    left alone on purpose: it is what the table was, and this adds what the
+    table now is.
+    """
+    _add_column(conn, "gex_levels", "oi_asof", "TEXT")
+
+
 def migrate(conn: sqlite3.Connection) -> int:
     """Apply the schema. Idempotent: safe to call on every start.
 
@@ -703,6 +743,7 @@ def migrate(conn: sqlite3.Connection) -> int:
     _migrate_v3(conn)
     _migrate_v4(conn)
     _migrate_v5(conn)
+    _migrate_v6(conn)
     # Every version that has been applied is recorded, not just the first. The
     # previous form only ever inserted into an empty table, so a store carrying
     # version 1 would have gone on reporting 1 after this migration ran.

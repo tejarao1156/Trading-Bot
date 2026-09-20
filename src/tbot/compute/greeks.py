@@ -36,8 +36,9 @@ from __future__ import annotations
 
 import math
 
-__all__ = ["DEFAULT_RATE", "MIN_T", "binomial_put", "bs_delta", "bs_gamma",
-           "bs_price", "d1_d2", "implied_vol"]
+__all__ = ["DEFAULT_RATE", "MIN_T", "VEGA_POINT", "binomial_put", "bs_delta",
+           "bs_gamma", "bs_price", "bs_vega", "bs_vega_per_point", "d1_d2",
+           "implied_vol"]
 
 DEFAULT_RATE = 0.04
 """The rate to price at when no measured curve is available. Stated, not silent.
@@ -121,6 +122,93 @@ def bs_gamma(s: float, k: float, t: float, sigma: float, r: float = DEFAULT_RATE
     t = max(t, MIN_T)
     d1, _ = d1_d2(s, k, t, sigma, r)
     return _npdf(d1) / (s * sigma * math.sqrt(t))
+
+
+VEGA_POINT = 0.01
+"""One volatility *point*, as a fraction of volatility.
+
+The scale factor between the two vega conventions, written once rather than as
+a ``/ 100`` typed at each call site. Which convention a number is on cannot be
+recovered from the float, and getting it wrong is a 100x error in a figure
+nothing downstream range-checks.
+"""
+
+
+def bs_vega(s: float, k: float, t: float, sigma: float, r: float = DEFAULT_RATE) -> float:
+    """Vega per share, per **1.00** of volatility. Identical for calls and puts.
+
+    The textbook closed form, ``S * sqrt(T) * phi(d1)``: the derivative of the
+    Black-Scholes price with respect to sigma, in the units sigma is actually
+    carried in everywhere in this tree -- a fraction, ``0.4325`` for 43.25%.
+    Nothing here is scaled, because a derivative that has been quietly divided
+    by a hundred is no longer a derivative.
+
+    **Use :func:`bs_vega_per_point` to fill an ``OptionQuote.vega``.** That
+    field is the vendor's convention -- per *one volatility point*, a hundredth
+    of this -- and the two are indistinguishable once written to a float
+    column. Measured against the captured Cboe book of 2026-09-03
+    (``tests/fixtures/tsla_chain_20260903.json.gz``, 4,720 rows): across the
+    **188** rows within 3% of the $372.805 spot carrying a positive vendor
+    vega, from 1 to 834 days to expiry, ``bs_vega`` divided by the published
+    figure runs **97.9x to 100.8x, median 99.9x**. The vendor publishes per
+    point.
+
+    **The tenor treatment is part of that measurement, not a detail.** Those
+    figures are on ``compute.timeto.years_to_expiry`` -- continuous, to the
+    16:00 Eastern expiration moment -- which is what this tree prices with.
+    Re-measured on WHOLE-DAY tenors the same 188 rows give 82.3x to 100.8x,
+    median 99.4x: the conclusion is unchanged, but the low tail is four times
+    wider, because a 1-DTE row's vega is acutely tenor-sensitive and a
+    whole-day tenor overstates its remaining life by most of a session. An
+    earlier revision of this docstring said "98.5x to 100.8x", which is
+    neither figure and reproduces from neither treatment; it is corrected
+    here and the range is now pinned by
+    ``test_a_computed_vega_is_on_the_vendors_per_point_scale``.
+
+    That measurement is the whole reason this function exists in two forms.
+    ``docs/PRD-databento-realtime-and-today.md`` T12 specifies "the
+    per-1.00-of-vol convention (``attribution.py:148`` multiplies by
+    ``iv_out - iv_in`` directly)", and **both halves of that are wrong**:
+    ``learning/attribution.py`` multiplies by ``(iv_out - iv_in) * 100.0``,
+    which converts a fractional move in implied volatility into points, and is
+    therefore correct only for a per-point vega. Building to the PRD as written
+    would have put every Nasdaq row's volatility attribution out by 100x, and
+    would have stood it in the ``option_book`` parquet beside Cboe's per-point
+    column -- two scales in one field, which is the one thing a recorded book
+    promises never to be.
+    """
+    t = max(t, MIN_T)
+    d1, _ = d1_d2(s, k, t, sigma, r)
+    return s * math.sqrt(t) * _npdf(d1)
+
+
+def bs_vega_per_point(s: float, k: float, t: float, sigma: float,
+                      r: float = DEFAULT_RATE) -> float:
+    """Vega per share, per **one volatility point** (0.01 of sigma).
+
+    The convention :attr:`tbot.data.chain.OptionQuote.vega` carries, MEASURED
+    against the vendor rather than recalled -- see :func:`bs_vega` -- and the
+    convention :func:`tbot.learning.attribution.attribute` consumes, where the
+    volatility leg is ``vega * (iv_out - iv_in) * 100.0 * shares``.
+
+    This is the function a chain parser wants. It is separate from
+    :func:`bs_vega` rather than a flag on it because a boolean argument with a
+    default is exactly how a scale silently becomes whichever one the caller
+    forgot to think about.
+
+    **What it returns on a real TSLA book, with the population named.** A
+    median vega quoted without an "of what" beside it is the T6 mistake in
+    miniature, so: replayed over the bot's own recorded ``option_book`` rows
+    for 2026-09-19 (read-only, solved at 4.00%), on the LAST nasdaq snapshot of
+    the session it is a median **0.1493** over the 533 RECORDED rows
+    (``option_book_min_abs_delta`` 0.02 to 0.70) and a median **0.2245** over
+    the 316 rows inside the TRADEABLE band (1-45 DTE, 0.08-0.65 |delta|). Those
+    are different numbers for different books, and the second is the one that
+    reaches a candidate. Across the session's 38 nasdaq snapshots the traded-
+    band median runs 0.2245 to 0.2318 and the recorded-band median 0.1493 to
+    0.1601, so neither figure is an artefact of one instant.
+    """
+    return bs_vega(s, k, t, sigma, r) * VEGA_POINT
 
 
 def implied_vol(
