@@ -290,3 +290,31 @@ def test_no_parser_reports_an_absent_figure_as_a_published_one(
         f"{parser} dropped the whole row when {key} was missing")
     assert getattr(absent, flag) is False, (
         f"{parser} stored an absent {key} as a figure the vendor published")
+
+
+# ------------------------------- the two builders that are not parsers
+def test_a_quote_rebuilt_with_no_market_data_does_not_claim_a_volatility():
+    """Two constructors are not chain parsers and the guard above cannot see them.
+
+    ``intraday_exit_replay._recorded_quote`` builds a quote from a cbbo-1m
+    minute, which publishes no greeks at all, and ``webull._legs_from_order``
+    rebuilds a leg from a venue order, which carries no market data whatever.
+    Both already said ``volume_known=False``; both left ``iv_known`` -- and one
+    of them ``vega_known`` -- riding the True default beside a NaN. A NaN that
+    reads as a measurement is the same defect as a zero that does.
+    """
+    import math
+
+    from tbot.research.intraday_exit_replay import _recorded_quote
+    from tbot.research.opra_cache import MinuteQuote
+    from tbot.research.opra_symbols import ContractIdentity
+
+    identity = ContractIdentity.from_symbol(
+        1, "TSLA260925C00370000", provenance="fixture")
+    minute = MinuteQuote(instrument_id=1, minute_close=INGEST, bid=9.6,
+                         ask=9.8, bid_size=10, ask_size=12,
+                         last_trade_price=9.7)
+    q = _recorded_quote(minute, identity)
+    assert math.isnan(q.iv)
+    assert q.iv_known is False and q.vega_known is False, (
+        "a recorded minute with no greeks claimed a volatility it never had")
