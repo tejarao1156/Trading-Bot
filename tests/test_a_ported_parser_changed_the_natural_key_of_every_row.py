@@ -132,3 +132,64 @@ def test_the_recall_key_names_a_publisher_that_is_not_a_spec_name():
     # The spec that fetched it is still carried, because data.news.TIER1 and
     # RELIABILITY are keyed on the three spec names.
     assert item.source == "nhtsa_model_y"
+
+
+def test_three_feeds_returning_one_campaign_produce_one_item_not_three():
+    """One key, one row -- and one item in the list a person reads.
+
+    MEASURED live 2026-09-21, the three recall feeds in one pass: 8 + 11 + 12
+    = 31 items for 29 distinct campaigns, 2 of them returned by more than one
+    feed. Without the collapse a cluster holding one recall reports
+    ``item_count`` 2 or 3: three announcements where NHTSA made one. The scorer
+    is not inflated by it -- a tier-one item forces ``C`` to 1.0 from a single
+    origin however many copies there are -- but the count is read by a person.
+    """
+    import datetime as dt
+
+    import httpx
+    import respx
+
+    from tbot.data.fetch import Fetcher
+    from tbot.data.sources import (
+        _EMPTY_STREAK,
+        _LAST_ITEMS,
+        _PENDING,
+        _SLOTS_TAKEN,
+        SourceSpec,
+        fetch_news,
+    )
+    from tbot.ops.health import SourceRegistry
+
+    for store in (_LAST_ITEMS, _PENDING, _EMPTY_STREAK, _SLOTS_TAKEN):
+        store.clear()
+    # Distinct hosts, so every feed answers on this stage and the collapse is
+    # the only thing that can reduce the count.
+    specs = [SourceSpec(name, f"https://{name}.test/recalls",
+                        parse_nhtsa_recalls, expected_gap_s=19_094_400,
+                        sparse=True, min_interval_s=0.0)
+             for name in NHTSA_VEHICLES]
+    registry = SourceRegistry()
+    for spec in specs:
+        registry.register(spec.name, expected_gap_s=spec.expected_gap_s,
+                          sparse=True)
+    fetcher = Fetcher(registry=registry, max_retries=0)
+    try:
+        with respx.mock:
+            for spec in specs:
+                respx.get(spec.url).mock(
+                    return_value=httpx.Response(200, content=RECALL))
+            items, _ = fetch_news(
+                fetcher, specs,
+                now=dt.datetime(2026, 9, 21, 14, 0, tzinfo=dt.UTC),
+                stage_deadline_s=5.0)
+    finally:
+        fetcher.close()
+        for store in (_LAST_ITEMS, _PENDING, _EMPTY_STREAK, _SLOTS_TAKEN):
+            store.clear()
+
+    assert [i.news_id for i in items] == ["nhtsa:26V123000"], (
+        f"three queries of one API produced {len(items)} items for one recall; "
+        f"the dashboard would read that as {len(items)} recalls")
+    # Deterministic, and it is the first in `enabled` order rather than
+    # whichever feed answered first.
+    assert items[0].source == next(iter(NHTSA_VEHICLES))

@@ -793,6 +793,26 @@ def parse_nhtsa_recalls(body: bytes, source: str = "nhtsa") -> list[NewsItem]:
     ``Summary`` is a paragraph. Every title names Tesla and the component, so
     it clusters with the press coverage of the same recall and the relevance
     filter passes it on its own content.
+
+    **This is unbounded where ``parse_sec_submissions`` caps at 40, and that is
+    a choice with a measured cost.** The API returns a vehicle's whole recall
+    history, not a recent window. Measured live 2026-09-21:
+
+        nhtsa_model_y      8 campaigns
+        nhtsa_cybertruck  11
+        nhtsa_model_3     12   (back to 2021)
+        ----------------------------------------
+        31 items a cycle, 29 distinct campaigns
+
+    against the 10 campaigns Tesla received in the 365 days to 2026-09-20. So
+    roughly twenty near-zero-recency archive items enter the corpus every
+    cycle. They are **not** capped, deliberately: a cap would have to sort by
+    recency and drop the oldest, and a recall from 2021 that is still open is
+    still a fact about the vehicle. They cost nothing they should not --
+    ``D`` decays them to nothing long before the 0.40 bar, as
+    ``_nhtsa_day`` explains -- and 31 items against a corpus of ~486 a cycle
+    is not a volume problem. Recorded so the next reader knows it is a decision
+    rather than an oversight.
     """
     try:
         payload = json.loads(body)
@@ -855,11 +875,10 @@ def parse_nhtsa_recalls(body: bytes, source: str = "nhtsa") -> list[NewsItem]:
                 # `NewsItem.source` still carries the spec that fetched it,
                 # because `data.news.TIER1` and `RELIABILITY` are keyed on the
                 # three spec names -- a single `nhtsa` name is exactly what
-                # that module removed for having no fetcher. The stored row's
-                # `source` column therefore names whichever of the three the
-                # reduction saw last, which is deterministic while the spec
-                # list is: `fetch_news` walks `enabled` in list order and
-                # `record_cycle` keeps the last item under a given key.
+                # that module removed for having no fetcher. Which of the three
+                # is credited with a campaign that several of them return is
+                # settled by `_one_row_per_story`: first in `enabled` order,
+                # the same answer every cycle and after a restart.
                 news_id=f"nhtsa:{campaign}",
                 source=source,
                 title=title,
@@ -908,9 +927,16 @@ class SourceSpec:
     same thing and the parser's own output is the signal.
 
     It is not an exemption. A `nasdaq_halts` body that will not parse, or that
-    carries no items at all, still counts as a failure -- which is the case
-    that matters, because one request in 35 on 2026-09-20 answered HTTP 200
-    with 212 bytes.
+    carries no items at all, still counts as a failure.
+
+    **The measurement that motivated it has NOT been reproduced, and saying so
+    is part of it.** "One request in 35 on 2026-09-20 answered HTTP 200 with
+    212 bytes" is a single author's count. Two independent attempts have failed
+    to see it since: one request on 2026-09-20 returned 200 with 17,475 bytes
+    and 13 items, and 8 of 8 polls on 2026-09-21 carried items. Neither
+    repeated the run 35 times, so the figure is neither confirmed nor refuted.
+    The exemption is still right on its own reasoning -- a body that will not
+    parse is not a filter result -- and it no longer rests on that number.
     """
 
 
@@ -1081,9 +1107,13 @@ NEWS_SOURCES: list[SourceSpec] = [
                      "this repo could not extract text from, so nothing has "
                      "been read that either permits or forbids this. Recorded "
                      "rather than assumed, and polled once a minute at most. "
-                     "Measured live: 35 requests, 34 of them 200 with 17,475 "
-                     "bytes and 13 items, 0.10-0.95s; one 200 carried 212 "
-                     "bytes and could not be reproduced. expected_gap_s is a "
+                     "Measured live 2026-09-20: 35 requests, 34 of them 200 "
+                     "with 17,475 bytes and 13 items, 0.10-0.95s. The 35th, a "
+                     "200 carrying 212 bytes, is ONE AUTHOR'S COUNT AND HAS "
+                     "NOT BEEN REPRODUCED -- two later attempts saw items on "
+                     "every poll (1 of 1 on 2026-09-20, 8 of 8 on 2026-09-21) "
+                     "and neither repeated the run 35 times, so it is neither "
+                     "confirmed nor refuted. expected_gap_s is a "
                      "placeholder -- sparse=True means content age is not read "
                      "-- because a TSLA halt is rare enough that no p90 of "
                      "them exists to measure."),
@@ -1687,7 +1717,38 @@ def fetch_news(
             "news stage cap of %.1fs reached; %d of %d feeds replayed their last "
             "parse instead of answering: %s", cap, len(capped), len(enabled),
             ", ".join(capped))
-    return items, results
+    return _one_row_per_story(items), results
+
+
+def _one_row_per_story(items: list[NewsItem]) -> list[NewsItem]:
+    """Collapse items that are the same story under the same key.
+
+    Ordinarily a no-op: `news_id` is `{feed}:{guid}` for every RSS source, so
+    two feeds cannot collide. It exists for the one family that keys on the
+    publisher rather than on the feed -- the three NHTSA specs, which are three
+    QUERIES against one API and legitimately return the same campaign.
+
+    MEASURED live 2026-09-21, all three recall feeds in one pass:
+
+        nhtsa_model_y  8 + nhtsa_cybertruck 11 + nhtsa_model_3 12  =  31 items
+        distinct campaigns                                            29
+        campaigns returned by more than one feed                       2
+
+    Without this the news list carries 31 items for 29 recalls, and a cluster
+    holding one recall reports ``item_count`` 2 or 3 -- three announcements
+    where NHTSA made one. The scorer is not inflated by it (a tier-one item
+    forces ``C`` to 1.0 from a single origin whether there are one or three of
+    them, which is why this was not urgent), but the count is read by a person
+    and it was wrong.
+
+    First occurrence wins, and the order is `enabled`'s, so which of the three
+    feeds is credited with a shared campaign is deterministic across cycles and
+    across restarts rather than depending on which answered first.
+    """
+    seen: dict[str, NewsItem] = {}
+    for item in items:
+        seen.setdefault(str(item.news_id), item)
+    return list(seen.values())
 
 
 @dataclass
