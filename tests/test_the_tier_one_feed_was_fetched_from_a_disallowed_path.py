@@ -33,6 +33,7 @@ from tbot.data.sources import (
     SEC_RECENT_FILINGS,
     parse_rss,
     parse_sec_submissions,
+    sec_news_id,
 )
 
 SPECS = {spec.name: spec for spec in NEWS_SOURCES}
@@ -86,9 +87,14 @@ def test_the_filing_instant_is_acceptance_and_survives_the_port():
     Accession 0001628280-26-049213 is ``2026-07-22T20:35:52+00:00`` in the 40
     rows already on disk, written by the Atom parser, and must be the same
     instant here or the archive and the new rows describe different moments.
+
+    The KEY is the other half of "the same row", and this file asserted the
+    wrong one until 2026-09-20 -- see
+    tests/test_a_ported_parser_changed_the_natural_key_of_every_row.py, which
+    is where that mistake is written down and guarded.
     """
     by_id = {i.news_id: i for i in parse_sec_submissions(SUBMISSIONS)}
-    filing = by_id["sec_edgar:0001628280-26-049213"]
+    filing = by_id[sec_news_id("sec_edgar", "0001628280-26-049213")]
     assert filing.published_ts == dt.datetime(
         2026, 7, 22, 20, 35, 52, tzinfo=dt.UTC)
     assert filing.published_ts.tzinfo is not None, "a naive datetime is an error"
@@ -120,7 +126,8 @@ def test_a_filing_with_no_acceptance_time_is_dropped_not_stamped_now():
     """
     broken = SUBMISSIONS.replace(b'"2026-07-22T20:35:52.000Z"', b'""')
     items = parse_sec_submissions(broken)
-    assert [i.news_id for i in items] == ["sec_edgar:0001628280-26-049270"]
+    assert [i.news_id for i in items] == [
+        sec_news_id("sec_edgar", "0001628280-26-049270")]
 
 
 def test_a_fresh_filing_still_clears_the_bar_through_the_new_parser():

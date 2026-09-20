@@ -142,8 +142,19 @@ CREATE TABLE IF NOT EXISTS flow_interval (
 -- the tick has returned. Every feed is re-read every 60 seconds and carries
 -- mostly the same items, which is exactly why `news_id` is deterministic:
 -- ~486 items a cycle collapse onto the few hundred distinct stories a day.
+--
+-- `news_id` is `<publisher>:<native id>`, and the publisher is USUALLY the feed
+-- name. Two parsers state, in their own code, why theirs is not:
+--   * `parse_nhtsa_recalls` prefixes `nhtsa`, because three specs are three
+--     QUERIES against one API and one recall must be one row, not three;
+--   * `parse_sec_submissions` keeps the Atom `urn:tag:` spelling the rows
+--     already on disk use, because changing a primary key duplicates every row
+--     it names rather than updating it.
+-- Whatever the spelling, it is derived from the publisher's own identifier for
+-- the thing and it does not change between runs. That is the property the
+-- upsert depends on; the shape is a convention.
 CREATE TABLE IF NOT EXISTS news_item (
-    news_id        TEXT PRIMARY KEY,          -- source:native_id, deterministic
+    news_id        TEXT PRIMARY KEY,          -- publisher:native_id, deterministic
     source         TEXT NOT NULL,
     origin_domain  TEXT,                      -- origination, distinct from delivery (EC-93)
     url            TEXT,

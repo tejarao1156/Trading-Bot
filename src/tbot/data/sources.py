@@ -65,6 +65,7 @@ __all__ = [
     "parse_sec_submissions",
     "parse_stocktwits",
     "records_in_feed",
+    "sec_news_id",
 ]
 
 
@@ -313,6 +314,42 @@ _SEC_8K_ITEMS: dict[str, str] = {
 }
 
 
+def sec_news_id(source: str, accession: str) -> str:
+    """The `news_item` key for one filing -- the one the store already holds.
+
+    **The port from the Atom feed to data.sec.gov silently changed this, and
+    changing it duplicates the whole archive on the first run.** `news_id` is
+    `news_item`'s TEXT PRIMARY KEY and `record_cycle` upserts
+    `ON CONFLICT(news_id)`, so a new key does not update the old row -- it adds
+    a second one beside it, for every filing, for ever, and no test that
+    compares the new code against itself can see it. Two `run_once` cycles
+    landing 495 rows rather than 990 proves the code is idempotent against
+    *itself*; it says nothing about the 40 rows written before the port.
+
+    Read out of the live store read-only on 2026-09-20: 40 `sec_edgar` rows,
+    **40 of 40** of the form
+
+        sec_edgar:urn:tag:sec.gov,2008:accession-number=0001628280-26-049213
+
+    and all 40 referenced by a `news_cluster_member` row. The accession inside
+    that string is byte-identical to `accessionNumber` in the JSON this parser
+    now reads -- verified live the same day against
+    `data.sec.gov/submissions/CIK0001318605.json`, which returns that filing as
+    `'0001628280-26-049213'` -- so the key can be rebuilt exactly without the
+    feed it came from.
+
+    The `urn:tag:` wrapper is the Atom feed's own `<id>`, and it is kept
+    deliberately rather than cleaned up. The alternative is a migration that
+    rewrites a primary key with a foreign key pointing at it, and
+    `storage/db.py` is being changed by another block in the same round, which
+    already holds `SCHEMA_VERSION = 7`. Two writers on one migration chain is a
+    worse bug than a verbose key. **The accession number is still the natural
+    key**; this function is only the spelling of it that the disk already
+    agrees with.
+    """
+    return f"{source}:urn:tag:sec.gov,2008:accession-number={accession}"
+
+
 def _sec_items_phrase(items: str) -> str:
     """The 8-K's item codes, named where this repo has verified the name."""
     codes = [c.strip() for c in (items or "").split(",") if c.strip()]
@@ -353,6 +390,12 @@ def parse_sec_submissions(body: bytes, source: str = "sec_edgar") -> list[NewsIt
     feed this replaces and agrees exactly -- accession 0001628280-26-049213 is
     ``2026-07-22T20:35:52Z`` in both -- so the 40 rows already in the store and
     the rows this writes are on the same clock.
+
+    **And on the same key.** Agreeing on the clock is not agreeing on the row.
+    The first version of this parser wrote ``sec_edgar:{accession}`` where the
+    store holds ``sec_edgar:urn:tag:sec.gov,2008:accession-number={accession}``,
+    which would have added a second copy of all 40 filings on the first cycle
+    and gone on adding one per new filing for ever. See ``sec_news_id``.
 
     Only `SEC_FORMS` survives. See that table for why the rest must not.
     """
@@ -416,8 +459,10 @@ def parse_sec_submissions(body: bytes, source: str = "sec_edgar") -> list[NewsIt
             NewsItem(
                 # The accession number is the SEC's own natural key for a
                 # filing, so a restart or a retry writes the same row rather
-                # than a second copy of the same 8-K.
-                news_id=f"{source}:{accession}",
+                # than a second copy of the same 8-K -- and `sec_news_id`
+                # spells it the way the 40 rows already on disk spell it, which
+                # is the half of that sentence this port nearly broke.
+                news_id=sec_news_id(source, accession),
                 source=source,
                 title=title,
                 published_ts=published,
@@ -728,6 +773,25 @@ def parse_nhtsa_recalls(body: bytes, source: str = "nhtsa") -> list[NewsItem]:
             NewsItem(
                 # The campaign number is NHTSA's own key, and the same campaign
                 # appears under several vehicle queries -- one row, not three.
+                #
+                # **The prefix is the publisher, not the feed, and that is a
+                # deliberate departure from the `source:native_id` shape the
+                # schema otherwise describes.** `schema.sql` now says so at the
+                # column. One recall is one event; `nhtsa_model_y`,
+                # `nhtsa_cybertruck` and `nhtsa_model_3` are three QUERIES
+                # against one API, forced apart only because it answers to
+                # make + model + modelYear together. Keying by spec name would
+                # write campaign 26V-123 three times and tell the dashboard
+                # three recalls had been announced.
+                #
+                # `NewsItem.source` still carries the spec that fetched it,
+                # because `data.news.TIER1` and `RELIABILITY` are keyed on the
+                # three spec names -- a single `nhtsa` name is exactly what
+                # that module removed for having no fetcher. The stored row's
+                # `source` column therefore names whichever of the three the
+                # reduction saw last, which is deterministic while the spec
+                # list is: `fetch_news` walks `enabled` in list order and
+                # `record_cycle` keeps the last item under a given key.
                 news_id=f"nhtsa:{campaign}",
                 source=source,
                 title=title,
