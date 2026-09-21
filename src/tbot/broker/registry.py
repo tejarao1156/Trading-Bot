@@ -106,6 +106,7 @@ def _webull_sandbox(env: Mapping[str, str]) -> Broker | None:
     """
     try:
         from tbot.broker.webull import (
+            PROTECTIVE_ORDERS_KEY,
             WebullBroker,
             webull_credentials,
         )
@@ -119,8 +120,20 @@ def _webull_sandbox(env: Mapping[str, str]) -> Broker | None:
                   "WEBULL_ACCOUNT_ID are not all present. The simulator "
                   "trades; nothing reaches a venue.", VENUE_KEY)
         return None
+    # **The standing-sell switch travels with the broker, or it does not
+    # exist.** This factory has no config dict, so it reads the same key off
+    # the environment that `config.load_config` maps it from -- `TBOT_` plus
+    # the upper-cased key, exactly the mapping in `config.py`. Omitting it
+    # leaves the adapter on its `False` default, and `protect()` then returns
+    # NONE *without asking the venue* while `/api/protection` reports
+    # `armed: true`. Measured on the live process 2026-09-21: 18 cycles, one
+    # unprotected position, and no log line anywhere, because the disarmed
+    # return is silent by design.
+    protective = str(
+        env.get(f"TBOT_{PROTECTIVE_ORDERS_KEY.upper()}", "")
+    ).strip().lower() in ("1", "true", "yes")
     try:
-        return WebullBroker(**creds)
+        return WebullBroker(**creds, protective_orders_enabled=protective)
     except Exception as exc:
         log.error("the Webull adapter could not be constructed (%s: %s); the "
                   "simulator trades", type(exc).__name__, exc)

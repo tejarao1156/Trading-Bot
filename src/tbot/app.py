@@ -28,7 +28,12 @@ from urllib.parse import urlsplit
 from tbot.agents.panel import AgentPanel
 from tbot.broker.base import Broker
 from tbot.broker.simulator import SimulatedBroker
-from tbot.broker.webull import WebullBroker, webull_armed, webull_credentials
+from tbot.broker.webull import (
+    WebullBroker,
+    protective_orders_armed,
+    webull_armed,
+    webull_credentials,
+)
 from tbot.compute.confidence import TradeableBand
 from tbot.compute.conviction import (
     CHART_CAP_WHEN_LIVE,
@@ -220,7 +225,8 @@ already in ``os.environ``; a later read would see what an earlier build wrote.
 """
 
 
-def _live_broker(env: Mapping[str, str], *, armed: bool) -> Broker | None:
+def _live_broker(env: Mapping[str, str], *, armed: bool,
+                 protective: bool = False) -> Broker | None:
     """The Webull adapter, or ``None`` -- and a line saying which, and why.
 
     ``None`` is the answer unless the host asked for the venue *and* every
@@ -247,7 +253,18 @@ def _live_broker(env: Mapping[str, str], *, armed: bool) -> Broker | None:
                   "The simulator trades; nothing reaches a venue.")
         return None
     try:
-        broker = WebullBroker(**creds)
+        # **The standing-sell switch travels with the broker, or it does not
+        # exist.** `protective_orders_armed(config)` was read by the engine and
+        # published by `/api/protection` as `armed: true`, while this line
+        # constructed the adapter on its `protective_orders_enabled=False`
+        # default -- so `protect()` returned NONE without asking the venue, the
+        # engine reported "the venue answered none to a placement", and the
+        # venue had never been asked. Measured on the live process 2026-09-21
+        # 09:49-10:07 ET: 18 consecutive cycles, one open position, no standing
+        # sell, and not one `webull:` line in the log because the disarmed
+        # return is silent by design. `protective_orders_enabled=` appeared in
+        # zero callers anywhere in `src`.
+        broker = WebullBroker(**creds, protective_orders_enabled=protective)
     except Exception as exc:
         log.error("the Webull adapter could not be constructed (%s: %s); the "
                   "simulator trades", type(exc).__name__, exc)
@@ -4016,7 +4033,8 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         drawdown_halt=drawdown,
         consecutive_loss_halt=streak_halt,
         broker=broker or _live_broker(
-            os.environ, armed=_WEBULL_ARMED_AT_START) or SimulatedBroker(
+            os.environ, armed=_WEBULL_ARMED_AT_START,
+            protective=protective_orders_armed(config)) or SimulatedBroker(
             # The decision may act on a corrected mark, so the fill is priced
             # against the same view -- the worse of the two, never the better.
             # Without this the error is one-sided: an exit triggers exactly when
