@@ -138,23 +138,21 @@ SOURCE_RELIABILITY: dict[str, float] = {
     "nhtsa_model_y": 0.95,
     "nhtsa_cybertruck": 0.95,
     "nhtsa_model_3": 0.95,
-    "alpaca_news": 0.80,
+    # Tesla speaking in its own voice on its own host, which is why this is
+    # 1.00 and tier one. See `TIER1` for what that grant costs and
+    # `data.sources.parse_ir_tesla` for the filter that makes it honest.
+    "ir_tesla": 1.00,
     "cnbc": 0.75,
     "marketwatch": 0.75,
-    "x_syndication": 0.70,
     "yahoo_finance": 0.65,
-    "nasdaq_rss": 0.65,
-    "gdelt": 0.55,
     "electrek": 0.60,
     "teslarati": 0.60,
     "seeking_alpha": 0.50,
-    "polymarket": 0.50,
     "google_news": 0.65,
     # Primary wires carry the company's own words, so they rank above outlets
     # that rewrite them. Aggregators rank low because they add no independent
     # confirmation, and corroboration already counts originating domains.
     "pr_newswire": 0.85,
-    "business_wire": 0.85,
     "globe_newswire": 0.85,
     "inside_evs": 0.60,
     "cleantechnica": 0.55,
@@ -162,8 +160,43 @@ SOURCE_RELIABILITY: dict[str, float] = {
     "motley_fool": 0.45,
     "bing_news": 0.50,
     "stocktwits": 0.20,
-    "reddit": 0.20,
 }
+"""What each source has earned, before any outcome is observed.
+
+**Every name here must have a fetcher, and seven of them did not.** A prior in
+this table is read by `learned_reliability`, multiplied into `R` and into every
+origin's contribution to `C`, and shown to the operator. A name with no spec in
+`data.sources.NEWS_SOURCES` is therefore the same defect as a tier-one source
+with no fetcher, one level down: evidence advertised that cannot arrive.
+
+Removed 2026-09-20, after checking each against the live store -- 24,497 news
+items, and **zero rows from any of the seven**:
+
+    x_syndication  0.70   the source Half 1 proved is prohibited.
+                          cdn.syndication.twimg.com/robots.txt is 26 bytes:
+                          "User-agent: *" / "Disallow: /". A 0.70 prior for a
+                          source that can never legally exist is the worst
+                          kind of advertisement, because it reads like a plan.
+    gdelt          0.55   researched and declined; an aggregator on a
+                          15-minute batch. See the research record above
+                          `data.sources.NEWS_SOURCES`.
+    alpaca_news    0.80   no spec. `config.source_alpaca_enabled` is a switch
+                          for it, which is a second orphan pointing at the
+                          first.
+    business_wire  0.85   no spec, though pr_newswire and globe_newswire have
+                          one. Adding the feed is the fix if it is wanted;
+                          carrying the weight without it is not.
+    nasdaq_rss     0.65   no spec. `nasdaq_tsla` is the Nasdaq feed that has
+                          one, and it is disabled for read timeouts.
+    polymarket     0.50   no spec.
+    reddit         0.20   no spec; also removed from `SOCIAL_SOURCES`. The
+                          module docstring used to claim Reddit was "declared
+                          here but disabled until credentials arrive", and it
+                          never was.
+
+`tests/test_a_reliability_prior_for_a_source_with_no_fetcher.py` fails the
+build rather than asking anyone to remember.
+"""
 
 NHTSA_SOURCES = frozenset({"nhtsa_model_y", "nhtsa_cybertruck", "nhtsa_model_3"})
 """The NHTSA recall feeds, as a family, because the API forces one per vehicle.
@@ -172,7 +205,7 @@ Every one of them is `make=tesla`, so each item is a Tesla recall whatever the
 headline says, and they share a single reliability prior.
 """
 
-TIER1 = frozenset({"sec_edgar", "nasdaq_halts"}) | NHTSA_SOURCES
+TIER1 = frozenset({"sec_edgar", "nasdaq_halts", "ir_tesla"}) | NHTSA_SOURCES
 """Sources that reach corroboration 1.0 from a single origin.
 
 `score_cluster` short-circuits `C` to 1.0 for any cluster holding a tier-one
@@ -200,6 +233,33 @@ than a URL; the three names above are the fetchers that actually exist.
 
 `tests/test_a_tier_one_source_without_a_fetcher_is_an_advertisement.py` fails
 the build if either mistake returns.
+
+**One name was added on 2026-09-20, and the test it had to pass is the `fred`
+test.** `ir_tesla` is Tesla's own investor-relations feed. Tier one is granted
+only where both halves hold: the source is a *primary publisher*, and *every
+item it emits is necessarily about this underlying*. Tesla's IR site is the
+first by definition. The second is not true of the raw feed -- five of the ten
+items on it were Drupal node pages, two titled "2026" and "Q2 2026" -- so
+`data.sources.parse_ir_tesla` keeps only ``/press-release/`` items, and the
+second half becomes true by construction rather than by hope.
+
+What that grant actually does has to be said plainly, because it is the whole
+point and also the whole risk. A Tesla press release now reaches
+`R x C x D = 1.00 x 1.0 x ~1.0` from one origin, so news confidence goes from
+the 0.119 the live system last measured to ~1.0, and the composite
+`news x flow x chart x data` clears the 0.40 bar on Tesla's own words alone.
+That is the structural block removed: until now the bot could not act on a
+Tesla announcement until a second outlet rewrote it, a median 1,046 seconds
+later, by which time it was confirming a move that had already happened.
+
+It is **not** a promise of profit, and the honest reading cuts the other way.
+Measured on the live feed, this source carries 20.1 items a year, 3 of 5
+inside a session, and every one of those dates is published weeks ahead -- so
+it fires fast on events the market has had a quarter to price. This
+repository's own shock research measured buying fast moves at 42-46% against a
+~53% break-even, in every bucket. The sources that would carry an *unscheduled*
+Tesla shock are X and Truth Social, and both prohibit automated access
+outright.
 """
 
 FILING_SOURCES = frozenset({"sec_edgar"})
@@ -228,8 +288,20 @@ name stays and this paragraph is the correction. Nothing reads the difference:
 measured over 8.2 years of Tesla's filings, no 10-Q, 10-K or 10-K/A has ever
 been accepted inside a trading session, so the periodic filings decay to
 nothing before the next open whatever clock they are given.
+
+**`ir_tesla` is deliberately NOT here**, though it is tier one and it is the
+registrant speaking. `classify(is_filing=True)` returns `FILING_8K`
+unconditionally, before any pattern runs, so adding it would stamp "Tesla
+Second Quarter 2026 Production, Deliveries & Deployments" as a filing on disk
+and throw away the `DELIVERIES` class the title earns on its own. The gain
+would have been the 90-minute half-life; the cost is a class string that lies
+about what the row is, in the one table the precedent book reads back. A
+press release keeps the 6-hour default instead, which is what the other
+non-filing tier-one source -- an NHTSA recall -- already carries.
 """
-SOCIAL_SOURCES = frozenset({"stocktwits", "reddit"})
+# `reddit` was removed on 2026-09-20 with its orphan prior: there is no Reddit
+# spec, no poller and no row in the store, so naming it here capped nothing.
+SOCIAL_SOURCES = frozenset({"stocktwits"})
 SOCIAL_CONFIDENCE_CAP = 0.30
 
 # Feeds that only ever re-publish other outlets' work. They add reach, never
@@ -238,7 +310,12 @@ SOCIAL_CONFIDENCE_CAP = 0.30
 # Measured live 2026-09-09: bing_news was the sole origin key of 5 of the 18
 # clusters the bot held, scoring C = 0.30 on the strength of its own name, and
 # every one of its links resolved to somebody else's article.
-AGGREGATOR_SOURCES = frozenset({"bing_news", "google_news", "gdelt"})
+# `gdelt` was removed on 2026-09-20 with its orphan prior. It was researched as
+# a candidate and declined -- the terms permit it, but it is a 15-minute batch
+# aggregator whose contribution would be extra *origins* weighted by its own
+# prior, so two low-quality domains it surfaced would score as two independent
+# outlets. See the research record above `data.sources.NEWS_SOURCES`.
+AGGREGATOR_SOURCES = frozenset({"bing_news", "google_news"})
 
 # The hosts those aggregators redirect through. Bing's RSS wraps every link as
 # ``bing.com/news/apiclick.aspx?...&url=<the real article>``, so the naive
@@ -329,9 +406,17 @@ _RELEVANCE = re.compile(r"\b(tesla|tsla|musk|cybercab|robotaxi|optimus|"
 # titles that parser writes name TSLA so the relevance filter passes them on
 # their own content. Guarded by
 # `tests/test_a_halt_in_another_company_is_never_a_tesla_signal.py`.
+#
+# `ir_tesla` IS here, and has to be. Two of the five press releases the live
+# feed carried are titled "Q2 2026 Delivery Consensus" and "Q2 2026 Earnings
+# Consensus" -- Tesla's own words, on Tesla's own host, with the word Tesla
+# nowhere in the headline. `_RELEVANCE` would have dropped both. The exemption
+# is safe here for the reason it is not safe for `nasdaq_halts`: every item
+# reaching this filter has already been through `parse_ir_tesla`, which keeps
+# only ``ir.tesla.com/press-release/`` links.
 SYMBOL_SPECIFIC_SOURCES = frozenset({
     "yahoo_finance", "yahoo_topstories", "seeking_alpha", "electrek",
-    "teslarati", "stocktwits", "sec_edgar", "nasdaq_tsla",
+    "teslarati", "stocktwits", "sec_edgar", "nasdaq_tsla", "ir_tesla",
 }) | NHTSA_SOURCES
 
 _WORD_RE = re.compile(r"[a-z0-9]+")
