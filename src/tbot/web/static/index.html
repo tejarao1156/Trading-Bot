@@ -2743,11 +2743,18 @@ async function refresh(){
     if(a){
       chip($("c-acc"),"data "+a.label,a.score>=.85?"live":a.score>=.6?"warn":"dead");
       // The age, and whether anybody measured it. The book-level flag is 0 on
-      // all 6,080 rows of the live chain_summary (queried read-only
-      // 2026-09-19T19:35Z) and the page drew the assumed 900s as though it
-      // were a reading. A
-      // measurement over a sample of contracts says how many, because twenty
-      // stamped rows and four hundred are not the same evidence.
+      // all 6,155 rows of the live chain_summary (queried read-only
+      // 2026-09-21T01:07Z) and the page drew the assumed 900s as though it
+      // were a reading. A measurement over a sample of contracts says how
+      // many, because twenty stamped rows and four hundred are not the same
+      // evidence.
+      //
+      // This read 6,080 at 2026-09-19T19:35Z while `chainChip` above was
+      // quoting a different total for the same table, which is how one file
+      // comes to hold two answers to one question. Both were true when
+      // written; neither stays true, and 0-of-all-of-them is the part that
+      // does. Guarded by
+      // test_a_figure_from_the_live_store_carries_the_instant_it_was_measured.
       //
       // `staleness_is_measured`, not `age_is_measured`: /api/market serves
       // that key for a DIFFERENT question (did the publisher stamp the book),

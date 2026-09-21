@@ -126,6 +126,60 @@ def test_every_whole_store_count_names_the_instant_it_was_read_at():
         "share instead, which does not move.\n  " + "\n  ".join(offenders))
 
 
+# Every way these files spell "the total number of rows in chain_summary".
+# Comment markers and line wrapping are stripped before matching, because the
+# phrase crosses a line break in two of the three files.
+CHAIN_SUMMARY_TOTAL = (
+    re.compile(r"of \**([\d,]+)\** chain_summary rows"),
+    re.compile(r"all \**([\d,]+)\** rows of (?:the live )?`*chain_summary`*"),
+    re.compile(r"`*chain_summary`* rows +\**([\d,]+)\**"),
+)
+
+
+def _flat(text: str) -> str:
+    """One long line, comment markers gone, so a wrapped phrase still matches."""
+    out = []
+    for line in text.splitlines():
+        line = line.strip()
+        for marker in ("// ", "//", "# ", "#"):
+            if line.startswith(marker):
+                line = line[len(marker):]
+                break
+        out.append(line)
+    return " ".join(" ".join(out).split())
+
+
+def test_one_store_does_not_have_two_totals_across_these_files():
+    """nasdaq_chain held 1,521,410 and 1,526,207 for one quantity, in one file.
+
+    index.html did the same with ``chain_summary``: ``chainChip`` said 6,120
+    and the data-accuracy panel 1,800 lines below said 6,080, both stamped,
+    both true when written, neither true together. A count with an instant is
+    honest; two counts of one table inside one codebase is a reader having to
+    guess which paragraph was written last.
+
+    So stamping is necessary and not sufficient. The totals must also agree
+    with each other -- and when one is refreshed, this says which others move.
+    """
+    found: dict[str, list[str]] = {}
+    for path in WATCHED:
+        flat = _flat(path.read_text())
+        for pattern in CHAIN_SUMMARY_TOTAL:
+            for m in pattern.finditer(flat):
+                found.setdefault(m.group(1), []).append(path.name)
+
+    assert found, (
+        "no file states how many rows chain_summary holds. That count is the "
+        "denominator of 'age_is_measured is 0 on all of them', which is why "
+        "the calendar floor exists at all")
+    assert len(found) == 1, (
+        "these files quote more than one total for chain_summary: "
+        + "; ".join(f"{n} in {', '.join(sorted(set(w)))}" for n, w in sorted(found.items()))
+        + ". They cannot all be current. Re-measure with "
+          "scripts/measure_struck_at_drift.py, update every one, and stamp "
+          "them with the same instant")
+
+
 def test_the_re_derivation_exists_and_the_docstring_points_at_it():
     """A figure nobody can recompute is a figure nobody can correct.
 
