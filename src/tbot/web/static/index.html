@@ -1990,12 +1990,28 @@ function renderQuote(q){
   }
   const up=(q.extended_change||0)>=0;
   const pct=q.extended_change_pct==null?"":` ${up?"+":""}${q.extended_change_pct.toFixed(2)}%`;
-  const age=q.age_s==null?"":`, ${Math.round(q.age_s/60)}m ago`;
-  el.textContent=`${q.session} $${q.extended.toFixed(2)}${pct}`;
-  // Stale is always visibly stale. A price with no print behind it for an hour
-  // is context, not a quote.
-  el.className="chip "+(q.is_stale?"warn":(up?"live":"dead"));
-  el.title=`last extended trade${age}; regular close $${q.close.toFixed(2)}`;
+  // Stale is always visibly stale, and the age belongs ON THE CHIP, not in a
+  // tooltip nobody hovers.
+  //
+  // The vendor is the reason this matters. stockanalysis.com does not cover the
+  // overnight session (Blue Ocean ATS, 20:00-04:00 ET) and yet keeps answering
+  // `e: true, es: "After-hours"` with FRIDAY's last print. Measured
+  // 2026-09-21T04:12Z: ep 364.18, ets 2026-09-18T23:59:58Z -- 52.2 hours old,
+  // still labelled a live after-hours session. The operator read the chip as a
+  // current price and asked why Tesla had stopped updating; the real-time spot
+  // beside it said $366.33 against Yahoo's overnight $366.35 at that moment.
+  // An amber tint and a hover title were not enough to say so.
+  const stale=!!q.is_stale;
+  el.textContent=stale
+    ? `${q.session} $${q.extended.toFixed(2)} · ${ago(q.age_s)} old`
+    : `${q.session} $${q.extended.toFixed(2)}${pct}`;
+  el.className="chip "+(stale?"warn":(up?"live":"dead"));
+  el.title=(stale
+      ? `NOT a current price. Last extended print ${ago(q.age_s)} ago`
+        +`; this vendor does not quote the overnight session. `
+        +`The live price is the TSLA chip to the left. `
+      : `last extended trade, ${ago(q.age_s)} ago; `)
+    +`regular close $${q.close.toFixed(2)}`;
 }
 
 
