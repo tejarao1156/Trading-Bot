@@ -118,6 +118,77 @@ def _functions_calling(name: str):
                 yield path, node
 
 
+def _calls_the_floor(node: ast.AST) -> bool:
+    """Is this node a call to :data:`FUNC`, plain or attribute-qualified."""
+    return (isinstance(node, ast.Call)
+            and (getattr(node.func, "id", None) == FUNC
+                 or getattr(node.func, "attr", None) == FUNC))
+
+
+def _assignment_targets(node: ast.AST) -> list[ast.expr]:
+    """The targets of every spelling of assignment, not only ``ast.Assign``.
+
+    The first version of this walked ``ast.Assign`` alone, so an annotated
+    binding -- ``since: float | None = seconds_since_last_close(now)``, which is
+    an ``ast.AnnAssign`` and is how a typed codebase actually writes this --
+    never entered the set, and ``if not since:`` two lines below went unseen.
+    """
+    if isinstance(node, ast.Assign):
+        return list(node.targets)
+    if isinstance(node, ast.AnnAssign | ast.NamedExpr | ast.AugAssign):
+        return [node.target]
+    if isinstance(node, ast.For | ast.AsyncFor):
+        return [node.target]
+    return []
+
+
+def _names_the_floor_reaches(fn: ast.AST) -> set[str]:
+    """Every local name the floor's result is bound to, in ANY spelling.
+
+    The value is searched rather than pattern-matched: ``x = f()``,
+    ``x: T = f()``, ``x = f() or 0.0`` and ``x = float(f() or 0)`` all put the
+    floor into ``x``, and a truthiness test on ``x`` is the same conflation in
+    each. Matching only ``node.value`` being an ``ast.Call`` missed three of
+    those four.
+    """
+    bound: set[str] = set()
+    for node in ast.walk(fn):
+        targets = _assignment_targets(node)
+        value = getattr(node, "value", None) if targets else None
+        if value is None or not any(
+                _calls_the_floor(c) for c in ast.walk(value)):
+            continue
+        for target in targets:
+            for sub in ast.walk(target):
+                if isinstance(sub, ast.Name):
+                    bound.add(sub.id)
+    return bound
+
+
+def _floor_defused_at_the_call_site(fn: ast.AST) -> list[str]:
+    """``seconds_since_last_close(...) or 0.0`` -- the conflation with no name.
+
+    This is the spelling that actually converts "the calendar could not answer"
+    into a zero floor, and it never binds a plain ``Name`` to an ``ast.Call``,
+    so a check that only looked at assignment targets walked straight past it.
+    The unknown sentinel is swallowed at the call, before anything could test
+    it.
+    """
+    out: list[str] = []
+    for node in ast.walk(fn):
+        if isinstance(node, ast.BoolOp):
+            for v in node.values[:-1]:
+                if _calls_the_floor(v):
+                    out.append(f"`{FUNC}(...) or ...` short-circuits the "
+                               f"unknown sentinel into the right-hand default")
+        elif isinstance(node, ast.IfExp) and _calls_the_floor(node.test):
+            out.append(f"`... if {FUNC}(...) else ...` tests the call itself "
+                       f"for truthiness")
+        elif isinstance(node, ast.If | ast.While) and _calls_the_floor(node.test):
+            out.append(f"`if {FUNC}(...)` tests the call itself for truthiness")
+    return out
+
+
 def _truthiness_tested_names(fn: ast.AST) -> set[str]:
     """Names this function tests for truthiness rather than against a sentinel."""
     bad: set[str] = set()
@@ -148,6 +219,12 @@ def test_no_caller_reads_the_floor_with_a_truthiness_test():
     starting. It is written against the AST rather than against a string so
     that it keeps working when Block B's ``r9_quote_freshness`` arrives as the
     second caller -- which is the merge this test exists for.
+
+    Both spellings are checked, because the first draft of this test caught
+    neither: ``since: float | None = f(now)`` is an ``ast.AnnAssign`` and
+    ``since = f(now) or 0.0`` binds an ``ast.BoolOp``, and the draft only
+    walked ``ast.Assign`` nodes whose value was an ``ast.Call``. See
+    ``test_the_guard_catches_both_spellings_of_the_conflation_not_only_the_plain_one``.
     """
     callers = list(_functions_calling(FUNC))
     assert callers, (
@@ -157,18 +234,12 @@ def test_no_caller_reads_the_floor_with_a_truthiness_test():
 
     offenders = []
     for path, fn in callers:
-        # The name the result is bound to, in each `x = seconds_since_last_close(...)`.
-        bound = {
-            t.id
-            for node in ast.walk(fn) if isinstance(node, ast.Assign)
-            for t in node.targets if isinstance(t, ast.Name)
-            if isinstance(node.value, ast.Call)
-            and (getattr(node.value.func, "id", None) == FUNC
-                 or getattr(node.value.func, "attr", None) == FUNC)
-        }
-        for name in sorted(bound & _truthiness_tested_names(fn)):
-            offenders.append(f"{path.relative_to(SRC)}:{fn.lineno} {fn.name}() "
-                             f"tests `{name}` for truthiness")
+        where = f"{path.relative_to(SRC)}:{fn.lineno} {fn.name}()"
+        for name in sorted(_names_the_floor_reaches(fn)
+                           & _truthiness_tested_names(fn)):
+            offenders.append(f"{where} tests `{name}` for truthiness")
+        for note in _floor_defused_at_the_call_site(fn):
+            offenders.append(f"{where} {note}")
 
     assert not offenders, (
         "a caller of seconds_since_last_close tests its result for truthiness. "
@@ -176,6 +247,74 @@ def test_no_caller_reads_the_floor_with_a_truthiness_test():
         "answer) are BOTH falsy, so this merges the two states again inside "
         "the caller -- the exact defect the function was just fixed for, moved "
         "one level out. Use `is None`.\n  " + "\n  ".join(offenders))
+
+
+# The two spellings that walked past the first draft of the guard above, as
+# source text. They are compiled and inspected here rather than written into
+# `src`, so the proof that the guard bites does not depend on anyone
+# remembering to reinstate a defect by hand.
+SPELLINGS = {
+    "annotated assignment (ast.AnnAssign, not ast.Assign)": f"""
+def age_at_least_s(claimed, now):
+    since: float | None = {FUNC}(now)
+    if not since:
+        return claimed
+    return max(claimed, since)
+""",
+    "short-circuit default (ast.BoolOp, not ast.Call)": f"""
+def age_at_least_s(claimed, now):
+    since = {FUNC}(now) or 0.0
+    return max(claimed, since)
+""",
+    "plain assignment, the spelling the first draft did catch": f"""
+def age_at_least_s(claimed, now):
+    since = {FUNC}(now)
+    if not since:
+        return claimed
+    return max(claimed, since)
+""",
+    "tested at the call site, never bound at all": f"""
+def age_at_least_s(claimed, now):
+    if {FUNC}(now):
+        return max(claimed, {FUNC}(now))
+    return claimed
+""",
+}
+
+
+@pytest.mark.parametrize("spelling", sorted(SPELLINGS))
+def test_the_guard_catches_both_spellings_of_the_conflation_not_only_the_plain_one(
+        spelling):
+    """THE MISTAKE: the guard passed with the defect it is named for, twice.
+
+    ``test_no_caller_reads_the_floor_with_a_truthiness_test`` walked
+    ``ast.Assign`` nodes whose ``value`` was an ``ast.Call``. An annotated
+    binding is an ``ast.AnnAssign``; ``f(now) or 0.0`` binds an ``ast.BoolOp``.
+    Neither name entered the set, so both re-created the conflation with the
+    suite at exit 0 -- and the second is the one that actually turns "the
+    calendar could not answer" into a zero floor.
+    """
+    fn = ast.parse(SPELLINGS[spelling]).body[0]
+    offenders = sorted(_names_the_floor_reaches(fn)
+                       & _truthiness_tested_names(fn))
+    offenders += _floor_defused_at_the_call_site(fn)
+    assert offenders, (
+        f"the guard does not see the conflation spelled as a {spelling}. "
+        f"A test that passes with its own defect reinstated is decoration:\n"
+        + SPELLINGS[spelling])
+
+
+def test_the_guard_does_not_fire_on_the_correct_spelling():
+    """The counterpart: `is None` must stay clean, or the guard is unusable."""
+    fn = ast.parse(f"""
+def age_at_least_s(claimed, now):
+    since: float | None = {FUNC}(now)
+    if since is None:
+        return claimed
+    return max(claimed, float(since))
+""").body[0]
+    assert not (_names_the_floor_reaches(fn) & _truthiness_tested_names(fn))
+    assert not _floor_defused_at_the_call_site(fn)
 
 
 def test_the_docstring_states_the_contract_it_is_now_held_to():
