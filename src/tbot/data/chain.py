@@ -510,7 +510,7 @@ class ChainSnapshot:
 
     **That reason is correct and it only ever covered the 900 seconds.** Out of
     session the gap is not a delay to be double-counted, it is a closed market,
-    and leaving it out of the age silently dropped it: 77.6% of the recorded
+    and leaving it out of the age silently dropped it: 78.9% of the recorded
     Nasdaq rows are struck before their own ``data_age_s`` claims, by up to
     35.6 hours. :attr:`priced_age_s` is what reads this field, and
     :meth:`quote_age_for` takes the worse of the two so a gate cannot read the
@@ -520,7 +520,8 @@ class ChainSnapshot:
     cannot say *when* they were true, and until 2026-09-20 the answer was "at
     the instant the file arrived" on a book the same module declares a quarter
     of an hour old -- and a whole weekend old out of session, which is
-    **78.6%** of the 1,521,410 Nasdaq rows recorded so far. Those rows read back
+    **78.9%** of the 1,542,182 Nasdaq rows recorded so far, read-only at 2026-09-21T02:26Z.
+    Those rows read back
     NULL here, which is the point: a study can tell them from the corrected ones
     rather than averaging the two tiers together.
 
@@ -683,10 +684,10 @@ class ChainSnapshot:
         **The two disagreed, and the one that gates trading was the wrong
         one.** ``data_age_s`` is ``(ingest_ts - snapshot_ts) +
         assumed_delay_s``, which on a Nasdaq book nobody stamps is a flat
-        900.0 -- exactly 900.0 on all 1,526,207 ``nasdaq_chain`` rows of the
-        recorded option book, read-only 2026-09-20, no other value present --
+        900.0 -- exactly 900.0 on all 1,542,182 ``nasdaq_chain`` rows of the
+        recorded option book, read-only 2026-09-21T02:26Z, no other value present --
         while ``quotes_struck_at`` had just established on the same rows that
-        **77.6%** of them were struck at a session close hours or days before
+        **78.9%** of them were struck at a session close hours or days before
         ingest, the widest measured gap being **35.6 hours**. Two fields of one
         snapshot, disagreeing about the same book by a day and a half.
 
@@ -751,8 +752,8 @@ class ChainSnapshot:
         """The age a **per-order** risk gate should read for these contracts.
 
         ``data_age_s`` is what the source declares about the *book*: on the
-        live store it is exactly 900 on all 5,339 ``nasdaq_chain`` rows, with
-        ``age_is_measured`` 0 on all 6,080 of its snapshots (queried read-only
+        live store it is exactly 900 on all 5,417 ``nasdaq_chain`` rows, with
+        ``age_is_measured`` 0 on all 6,159 of its snapshots (queried read-only
         2026-09-19T19:35Z; the census and its scope are written out in full at
         :attr:`tbot.compute.confidence.DataAccuracy.staleness_is_measured`).
         ``r9_quote_freshness`` gates on exactly
@@ -779,8 +780,9 @@ class ChainSnapshot:
         statement about when the quotes were struck, and a snapshot must not
         say "priced at Thursday's close" and "900 seconds old" at once.
 
-        **Measured blast radius**, replayed over 1,526,207 recorded Nasdaq
-        rows: 1,184,001 of them (77.6%) get an older age, up to 35.6 hours.
+        **Measured blast radius**, replayed over 1,542,182 recorded Nasdaq
+        rows read-only at 2026-09-21T02:26Z: 1,217,326 of them (78.9%) get an older age,
+        up to 35.6 hours.
         Almost none of that reaches a decision -- ``r13_session_gate`` already
         refuses every order outside 09:30-16:00, so of the 324,856 rows in a
         snapshot R13 would pass at all, exactly **238** change, across **9

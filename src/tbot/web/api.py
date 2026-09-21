@@ -3110,8 +3110,8 @@ def _age_at_least_s(snap, now: dt.datetime) -> float | None:
 
     `data_age_s` is `ASSUMED_DELAY_S` on every source that publishes no
     timestamp -- a hardcoded 900.0, stamped unconditionally. Measured on the
-    live store: `age_is_measured` is 0 on all 6,080 rows of `chain_summary` and
-    `nasdaq_chain.data_age_s` is exactly 900 on all 5,339 of its own, queried
+    live store: `age_is_measured` is 0 on all 6,159 rows of `chain_summary` and
+    `nasdaq_chain.data_age_s` is exactly 900 on all 5,417 of its own, queried
     read-only 2026-09-19T19:35Z. "All of the live store", not "ever taken": see
     `DataAccuracy.staleness_is_measured` for what the archive holds.
 
@@ -4914,7 +4914,7 @@ def create_app(state: DashboardState) -> FastAPI:
                 {"score": accuracy.score, "label": accuracy.label,
                  "staleness_s": accuracy.staleness_s,
                  # Whether that staleness was measured or assumed. It has been
-                 # assumed on all 6,080 rows of the live `chain_summary`
+                 # assumed on all 6,159 rows of the live `chain_summary`
                  # (queried read-only 2026-09-19T19:35Z), while the page printed
                  # it as a fact. "Stale data is always visibly stale" cuts both ways:
                  # a number nobody measured must not be drawn as one somebody

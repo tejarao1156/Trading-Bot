@@ -4,8 +4,8 @@ Every cycle this bot downloads and parses the whole TSLA chain -- 4,720 rows on
 the captured 2026-09-03 book, each with a bid, an ask, *real* displayed sizes,
 the vendor's greeks and its own last-trade stamp -- writes **twelve aggregate
 numbers** into ``chain_summary`` and drops the rest on the floor. Measured on
-the live ledger: 2,983 snapshots recorded, which is 7,746,876 contract quotes
-that existed, were paid for with a request, were parsed into objects, and then
+the live ledger, read-only at 2026-09-21T02:35Z: 6,159 snapshots recorded, which is
+15,750,783 contract quotes that existed, were paid for with a request, were parsed into objects, and then
 were garbage collected. The per-contract price record this project holds is
 **zero rows** -- there is no such table -- so no option-level strategy has ever
 been backtested here, and none can be until something writes the rows down.
@@ -54,8 +54,12 @@ the row, so a modelled delta can never be read back as a recorded one and a
 900-second-old book can never be read back as a live one. Tiers are never
 blended: a file holds whatever the cycle's chosen source said, labelled with
 that source's name -- and, since 2026-09-20, with the instant its modelled
-greeks were priced at, which is what tells the 1,521,410 rows solved at their
-arrival instant from the ones solved at the instant their quotes were struck.
+greeks were priced at, which is what tells the rows solved at their arrival
+instant from the ones solved at the instant their quotes were struck. Counted
+per file at 2026-09-21T02:26Z -- never from a unified dataset schema, which is inferred
+from the first fragment and cannot see a column the newest files added --
+4,264 of 1,542,182 Nasdaq rows carry a `greeks_solved_at`, 0.28%. See
+`column_coverage` below.
 
 What it records, and what it costs
 ----------------------------------
@@ -258,7 +262,8 @@ SCHEMA = pa.schema([
     # WHEN the modelled greeks were priced, which `greeks_source` cannot say.
     # Until 2026-09-20 `nasdaq_chain` solved every row at the instant the file
     # arrived, on a book it declares 900 seconds old -- and a whole weekend old
-    # out of session, which is 78.6% of the 1,521,410 Nasdaq rows on disk.
+    # out of session, which is 78.9% of the 1,542,182 Nasdaq rows on disk,
+    # read-only at 2026-09-21T02:26Z.
     # Those rows read back NULL, so a study can tell them from the corrected
     # ones instead of averaging two tiers. NULL is also the right answer for
     # Cboe, which publishes its own greeks and priced nothing here.
@@ -281,8 +286,8 @@ SCHEMA = pa.schema([
     #
     # When the venue says this contract's overlaid fields were true. The one
     # thing no free chain in this tree publishes: `age_is_measured` is 0 on
-    # every row of the live `chain_summary` (6,080 of them, queried read-only
-    # 2026-09-19T19:35Z).
+    # every row of the live `chain_summary` (6,159 of them, queried read-only
+    # 2026-09-21T02:32Z).
     ("quoted_at", pa.timestamp("us", tz="UTC")),
     # That stamp as an age, against the snapshot's own ingest time, so a reader
     # need not carry two clocks to compare it with `data_age_s` beside it.
@@ -823,6 +828,103 @@ def load_option_book(root: str | Path,
                                    keep="last"))
     return (frame.sort_values(["snapshot_ts", "occ_symbol"], kind="stable")
                  .reset_index(drop=True))
+
+
+def book_files(root: str | Path) -> list[Path]:
+    """Every parquet file of the recorded book, oldest partition first.
+
+    The public way to walk the tree file by file, which is the only honest way
+    to ask what it contains: ``pyarrow.dataset`` infers ONE schema for the
+    whole tree from the FIRST fragment, so a column added after the oldest
+    partition was written is silently absent from ``d.schema.names``.
+    """
+    root = Path(root)
+    out: list[Path] = []
+    for day in _dates_on_disk(root):
+        directory = _day_dir(root, day)
+        out.extend(sorted([*_books(directory), *_parts(directory)]))
+    return out
+
+
+@dataclass(frozen=True)
+class ColumnCoverage:
+    """How much of the recorded book actually carries one column.
+
+    ``rows`` is every row on disk under the filter; ``carried`` is the rows in
+    files whose own schema has the column; ``present`` is the rows where it is
+    non-null. ``first_file`` is the earliest file carrying a non-null value,
+    which is what dates the change that introduced it.
+    """
+
+    column: str
+    rows: int
+    carried: int
+    present: int
+    first_file: str | None
+
+    @property
+    def absent(self) -> int:
+        return self.rows - self.present
+
+    def describe(self) -> str:
+        if not self.rows:
+            return f"{self.column}: nothing recorded"
+        pct = 100.0 * self.present / self.rows
+        return (f"{self.column}: {self.present:,} of {self.rows:,} rows "
+                f"({pct:.2f}%) carry a value; earliest file {self.first_file}")
+
+
+def column_coverage(root: str | Path, column: str, *,
+                    source: str | None = None) -> ColumnCoverage:
+    """Count a column's coverage **per file**, never from a unified schema.
+
+    THE MISTAKE THIS EXISTS FOR, which reached a shipped comment.
+        ``pyarrow.dataset`` infers one schema for the whole tree from the
+        FIRST fragment it opens. A column that only later files carry is
+        therefore missing from ``ds.dataset(root).schema.names`` -- silently,
+        with no warning and no error. A verification run that way concluded
+        "the column is absent from all five date partitions", and
+        ``src/tbot/data/nasdaq_chain.py`` carried that as "EVERY Nasdaq row
+        already on disk ... reads back absent here. The share is 100%".
+
+        Read file by file, 3,731 Nasdaq rows carried a non-null
+        ``greeks_solved_at`` at the moment that sentence was written
+        (2026-09-21T01:5xZ) and 4,264 at 2026-09-21T02:26Z, the
+        earliest in a file written twelve hours BEFORE the stated verification
+        instant. A schema-level absence is not a measurement; a row count is.
+
+    Never raises: an unreadable file is skipped with a warning, the same way
+    :func:`load_option_book` treats one, because a cycle never raises and a
+    single bad file must not become "there is no record".
+    """
+    rows = carried = present = 0
+    first_file: str | None = None
+    for path in book_files(root):
+        try:
+            names = pq.read_schema(path).names
+            wanted = [c for c in (column, "source") if c in names]
+            if source is not None and "source" not in names:
+                continue                  # cannot tell whose rows these are
+            table = pq.read_table(path, columns=wanted) if wanted else None
+            if source is not None:
+                keep = [s == source for s in table.column("source").to_pylist()]
+            else:
+                keep = [True] * pq.read_metadata(path).num_rows
+            rows += sum(keep)
+            if column not in names:
+                continue
+            carried += sum(keep)
+            hits = sum(1 for value, k in zip(table.column(column).to_pylist(),
+                                             keep, strict=True)
+                       if k and value is not None)
+            present += hits
+            if hits and first_file is None:
+                first_file = path.name
+        except Exception as exc:
+            log.warning("option book: skipping unreadable %s (%s: %s)",
+                        path, type(exc).__name__, exc)
+    return ColumnCoverage(column=column, rows=rows, carried=carried,
+                          present=present, first_file=first_file)
 
 
 @dataclass(frozen=True)

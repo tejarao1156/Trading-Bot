@@ -124,6 +124,18 @@ def _yahoo_allowed() -> bool:
     return os.environ.get("TBOT_ALLOW_YAHOO", "").strip().lower() in ("1", "true", "yes")
 
 
+def _nasdaq_allowed() -> bool:
+    """Whether the operator has accepted the Nasdaq terms risk for the chain.
+
+    The one definition lives in :func:`tbot.data.nasdaq_chain.nasdaq_allowed`;
+    this forwards to it so the source list and the client can never disagree
+    about whether the host may be called.
+    """
+    from tbot.data.nasdaq_chain import nasdaq_allowed
+
+    return nasdaq_allowed()
+
+
 def parse_rss(body: bytes, source: str) -> list[NewsItem]:
     """Parse RSS or Atom into news items.
 
@@ -1176,14 +1188,27 @@ CHAIN_SOURCES: list[SourceSpec] = [
         url="https://api.nasdaq.com/api/quote/TSLA/option-chain",
         parser="nasdaq_chain",
         expected_gap_s=900,
-        enabled=True,
+        enabled=_nasdaq_allowed(),
         critical=False,
-        note=("Third chain source, added 2026-09-04 after Yahoo began returning "
-              "429 on every request and left Cboe as a single point of failure. "
-              "No greeks or implied volatility published; both are solved "
-              "locally. Cross-checked against Cboe over 2,348 shared contracts: "
-              "median mid difference $0.000, implied volatility within 0.3 "
-              "points on contracts five or more days out."),
+        note=("DISABLED by the terms-of-service rule. www.nasdaq.com/legal "
+              "(fetched 2026-09-21, HTTP 200) forbids 'any process, whether "
+              "automated or manual, to capture data or content from the "
+              "Service' and separately forbids extraction for 'development "
+              "of artificial intelligence systems, machine learning models, "
+              "or any other form of data analysis software'. And "
+              "api.nasdaq.com/robots.txt "
+              "is a blanket User-agent: * / Disallow: / , re-fetched "
+              "2026-09-21 (HTTP 200, last modified 2026-02-25). Set "
+              "TBOT_ALLOW_NASDAQ=true to override. The mitigating citation this "
+              "list used to rely on -- www.nasdaq.com/robots.txt disallowing "
+              "only /api/v1/* -- governs a DIFFERENT HOST and omits that the "
+              "same file sets Crawl-delay: 30. Cost of leaving it off, stated: "
+              "the chain drops to Cboe alone. Third chain source, added "
+              "2026-09-04 after Yahoo began returning 429 on every request. No "
+              "greeks or implied volatility published; both are solved locally. "
+              "Cross-checked against Cboe over 2,348 shared contracts: median "
+              "mid difference $0.000, implied volatility within 0.3 points on "
+              "contracts five or more days out."),
     ),
 ]
 

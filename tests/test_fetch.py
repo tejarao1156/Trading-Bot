@@ -3,6 +3,7 @@
 All offline. Network calls are mocked, so the suite runs anywhere and cannot be
 made flaky by a third party.
 """
+import dataclasses
 import datetime as dt
 import logging
 
@@ -269,7 +270,14 @@ def test_cboe_is_polled_at_most_once_a_minute():
 # CHAIN_SOURCES picked yahoo_chain and only passed because fetch_chain called
 # parse_cboe on whatever it was given, which is the defect below.
 CBOE = next(s for s in CHAIN_SOURCES if s.name == "cboe_delayed")
-NASDAQ = next(s for s in CHAIN_SOURCES if s.name == "nasdaq_chain")
+# `nasdaq_chain` is disabled by default under the terms rule
+# (api.nasdaq.com/robots.txt is User-agent: * / Disallow: /), and
+# `fetch_chain` returns None for a disabled spec before it reaches the
+# dispatch this test is about. Armed here deliberately: the subject is
+# parser dispatch, not policy, and the policy has its own test in
+# test_a_source_that_answers_is_not_a_source_we_are_permitted_to_call.py.
+NASDAQ = dataclasses.replace(
+    next(s for s in CHAIN_SOURCES if s.name == "nasdaq_chain"), enabled=True)
 
 
 @respx.mock

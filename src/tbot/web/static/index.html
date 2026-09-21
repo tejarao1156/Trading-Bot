@@ -940,17 +940,43 @@ function sessionChip(s,open){
 // age is a vendor-policy assumption rather than a published timestamp — while
 // the header printed the spot off it with no mark at all. Stale data is always
 // visibly stale, and an assumed age never renders as a measured one.
-// `age_at_least_s`, not `data_age_s`, and the two disagree by up to 238x. The
-// chip beside the header already reads the floor; this one did not, so the
+// `age_at_least_s`, not `data_age_s`, and the two disagree by up to 261.8x.
+// The chip beside the header already reads the floor; this one did not, so the
 // page told two different stories about the same book in the same row of
-// chips: "TSLA $364.37 (≥6.4h old)" next to "chain 15m". Measured over all
-// 6,120 rows of the live chain_summary, 4,064 of the 6,054 that cleared the
-// 1,200s ceiling on the vendor's claim were really past it -- one of them
-// (2026-09-14T07:35:49Z, nasdaq_chain) claiming 900s about a 59.6-hour book.
+// chips: "TSLA $364.37 (≥6.4h old)" next to "chain 15m".
 //
-// The floor is inert inside a session, measured: 0 of the 1,902 in-session
+// MEASURED, read-only against the live store at 2026-09-21T02:32Z, evaluating
+// each row's floor at that row's own `snapshot_ts`: of 6,159 chain_summary
+// rows, 6,091 cleared the 1,200s ceiling on the vendor's claim and 4,101 of
+// those were really past it. The worst is 2026-09-14T13:27:25Z, nasdaq_chain,
+// claiming 900s about a 65.5-hour book -- 09:27 Eastern on the Monday, the
+// minute before the bell, with Friday's close 235,646 seconds behind it.
+//
+// THIS COMMENT USED TO SAY 238x AND NAME 07:35:49Z. That row is real and its
+// ratio is 238.4x, but it is not the worst; the author's own re-pass found
+// 261.8x and it reached a doc and never reached this file. Both figures, and
+// a reviewer's third (258.5x at 13:29:45Z on cboe_delayed, 912s against
+// 235,785s), are the same measurement at different instants and on different
+// rows -- and the reconciliation is that a floor is only a measurement with
+// the instant it was evaluated at attached. 13:27:25Z is the row's
+// `snapshot_ts`; the doc quotes 13:27:31Z, which is the same row's
+// `recorded_at`, 5 seconds later and 235,651s. Same row, same conclusion,
+// two clocks. `nasdaq_chain.quotes_struck_at` learned this once already
+// ("14x" against "13.6x"); it is the same lesson.
+// Guarded by tests/test_a_correction_that_lived_only_in_a_doc_never_reached_the_page.py
+//
+// The floor is inert inside a session, measured: 0 of the 1,901 in-session
 // rows change. So this is only ever different out of hours, which is exactly
 // when "stale data is always visibly stale" is load-bearing.
+//
+// The four counts above are a running total of a live store and grow with
+// every cycle; the ratio and the named row do not, because that weekend is
+// closed. Re-derive all four with
+//   ./.venv/bin/python scripts/measure_struck_at_drift.py --quick --check
+// which recomputes each one and prints it beside the literal above. It will
+// report a part on the first three after the next cycle writes a row, and
+// that is the point: they are a running total and the fourth, 1,901, is a
+// closed window only while the market is shut.
 function chainChip(mk){
   if(!mk||!mk.available)
     return {text:"chain —", cls:"", title:"no chain snapshot yet"};
@@ -2722,11 +2748,18 @@ async function refresh(){
     if(a){
       chip($("c-acc"),"data "+a.label,a.score>=.85?"live":a.score>=.6?"warn":"dead");
       // The age, and whether anybody measured it. The book-level flag is 0 on
-      // all 6,080 rows of the live chain_summary (queried read-only
-      // 2026-09-19T19:35Z) and the page drew the assumed 900s as though it
-      // were a reading. A
-      // measurement over a sample of contracts says how many, because twenty
-      // stamped rows and four hundred are not the same evidence.
+      // all 6,159 rows of the live chain_summary (queried read-only
+      // 2026-09-21T02:32Z) and the page drew the assumed 900s as though it
+      // were a reading. A measurement over a sample of contracts says how
+      // many, because twenty stamped rows and four hundred are not the same
+      // evidence.
+      //
+      // This read 6,080 at 2026-09-19T19:35Z while `chainChip` above was
+      // quoting a different total for the same table, which is how one file
+      // comes to hold two answers to one question. Both were true when
+      // written; neither stays true, and 0-of-all-of-them is the part that
+      // does. Guarded by
+      // test_a_figure_from_the_live_store_carries_the_instant_it_was_measured.
       //
       // `staleness_is_measured`, not `age_is_measured`: /api/market serves
       // that key for a DIFFERENT question (did the publisher stamp the book),

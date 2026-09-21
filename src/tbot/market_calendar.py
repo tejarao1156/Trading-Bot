@@ -198,12 +198,42 @@ def _session_bounds(day: dt.date) -> tuple[dt.datetime, dt.datetime] | None:
 def seconds_since_last_close(
         now: dt.datetime,
         *, lookback_days: int = _MAX_CLOSED_LOOKBACK_DAYS) -> float | None:
-    """How long the market has been shut, or ``None`` if it is open.
+    """How long the market has been shut. ``0.0`` in session, ``None`` if unknown.
 
-    ``None`` has two meanings and both are "there is no floor to apply here":
-    the market is open right now, so nothing about the calendar says a quote
-    must be old; or no close could be found within ``lookback_days``, in which
-    case the honest answer is that this function does not know.
+    **One meaning per return value, and this function used to have two in one.**
+    It returned ``None`` both for "the market is open right now, so the
+    calendar imposes no floor" and for "no close could be found within
+    ``lookback_days``, so I do not know". Those are opposite facts -- a
+    measured zero and an absence of measurement -- and the sentinel could not
+    tell them apart.
+
+    That was survivable only because the single caller below collapses them
+    deliberately. It is not survivable at the next caller. PRD 4.3 gives
+    ``risk.rules.r9_quote_freshness`` this same floor, and a gate that reads
+    ``None`` as "nothing to add" would wave through exactly the case where the
+    calendar failed -- the one case where the honest answer is that the age is
+    unknown and unknown is not zero. **Two meanings in one sentinel is how a
+    gate silently changes meaning**, and the change is invisible because both
+    readings return the claim unchanged today.
+
+    So the contract is now:
+
+    ==========================  ========  ====================================
+    state                       returns   what a caller must do
+    ==========================  ========  ====================================
+    inside a regular session    ``0.0``   nothing; the floor is a measured zero
+    market shut                 seconds   floor the claimed age at this
+    calendar cannot answer      ``None``  **do not estimate**; the floor is
+                                          unknown, and a caller that needs one
+                                          must say so rather than assume zero
+    ==========================  ========  ====================================
+
+    Test ``test_two_meanings_in_one_sentinel_is_how_a_gate_silently_changes_meaning``
+    fails the build if the in-session branch returns ``None`` again, and fails
+    it again if any caller in ``src`` tests this result for truthiness rather
+    than with ``is None`` -- because ``0.0`` and ``None`` are both falsy, and a
+    bare ``if since:`` re-creates the conflation in the caller after the
+    function stopped having it.
 
     ``now`` must be timezone-aware. A naive value is an error rather than a
     default-to-UTC, because guessing the zone is how sessions end up an hour
@@ -215,13 +245,17 @@ def seconds_since_last_close(
     local = now.astimezone(ET)
     today = _session_bounds(local.date())
     if today is not None and today[0] <= local <= today[1]:
-        return None
+        # A measured zero, not an absence: the market is open, so the calendar
+        # says nothing about this quote being old, and that IS the answer.
+        return 0.0
     probe = local
     for _ in range(max(1, int(lookback_days))):
         bounds = _session_bounds(probe.date())
         if bounds is not None and bounds[1] <= local:
             return (local - bounds[1]).total_seconds()
         probe -= dt.timedelta(days=1)
+    # The calendar could not reach a close inside the lookback. Unknown, and
+    # the only value in this function's range that means unknown.
     return None
 
 
@@ -299,12 +333,21 @@ def age_at_least_s(claimed_age_s: float | None, now: dt.datetime,
     there is nothing to reason about.
 
     It exists because ``data_age_s`` is a stamped constant on every source this
-    bot has. Measured on the live store, read-only at 2026-09-19T19:35Z:
-    ``age_is_measured`` is 0 on all 6,080 rows of ``chain_summary`` and
-    ``nasdaq_chain.data_age_s`` is exactly 900 on all 5,339 of its own. At 22:21
-    ET on 2026-09-18 that made the dashboard read "TSLA $364.37 (15m old)" while
-    the price had been frozen since the 16:00 close -- **6.4 hours**,
-    understated by a factor of 25.
+    bot has. Measured on the live store, read-only **at 2026-09-21T02:32Z**:
+    ``age_is_measured`` is 0 on all **6,159** rows of ``chain_summary`` and
+    ``nasdaq_chain.data_age_s`` is exactly 900 on all **5,417** of its own. At
+    22:21 ET on 2026-09-18 that made the dashboard read "TSLA $364.37 (15m
+    old)" while the price had been frozen since the 16:00 close -- **6.4
+    hours**, understated by a factor of 25.
+
+    **Those two counts are a running total of a live store and they are stamped
+    for that reason.** They read 6,080 and 5,339 when this paragraph was
+    written at 2026-09-19T19:35Z and they will read higher than 6,159 and
+    5,417 after Monday's first cycle. What is load-bearing is the *share* -- 0 measured
+    ages out of all of them, 900 seconds claimed on every Nasdaq row -- and
+    that is invariant. A count from an open-ended record is only a measurement
+    with the instant attached; see
+    ``test_a_figure_from_the_live_store_carries_the_instant_it_was_measured``.
 
     Three callers must read the same number or they are not the same gate:
     ``risk.rules.r9_quote_freshness`` (what may be traded),
@@ -330,8 +373,11 @@ def age_at_least_s(claimed_age_s: float | None, now: dt.datetime,
     except Exception:
         return claimed
     if since is None:
-        # In session, or no close within the lookback. Either way the calendar
-        # has nothing to add and the vendor's assumption stands alone.
+        # The calendar could not answer. NOT the in-session case -- that
+        # returns a measured 0.0 and falls through to the `max` below, where it
+        # is inert by construction rather than by a branch that also catches
+        # "unknown". `is None` and not a truthiness test, because 0.0 is falsy
+        # too and `if not since` would silently merge the two again.
         return claimed
     return max(claimed, float(since))
 

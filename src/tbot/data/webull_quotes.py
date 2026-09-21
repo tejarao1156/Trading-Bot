@@ -19,8 +19,8 @@ until that line changes.
 assumes, and OPRA licenses real-time, so nothing here is real-time and nothing
 here may be described that way. What it adds is that the number is MEASURED
 rather than asserted: queried read-only 2026-09-19T19:35Z, `age_is_measured` is
-0 on all 6,080 rows of the live `chain_summary` and Nasdaq's `data_age_s` is
-exactly 900 on all 5,339 of its own. R9's freshness gate has never fired: 0 of
+0 on all 6,159 rows of the live `chain_summary` and Nasdaq's `data_age_s` is
+exactly 900 on all 5,417 of its own. R9's freshness gate has never fired: 0 of
 the 5,025 rejections in that store carry `R9`, across 2,202 distinct cycle
 stamps. It could not, because it was comparing one constant against another.
 

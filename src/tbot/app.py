@@ -866,9 +866,11 @@ class Application:
     def _record_observability(self, now: dt.datetime) -> None:
         """Write the two tables that had a schema and no writer.
 
-        Measured on the operator's live ledger on 2026-09-19: `market_session`
-        0 rows, `source_health` 0 rows, against 6,058 in `chain_summary`, which
-        has a writer. Both had been declared since the first commit. This is
+        Measured on the operator's live ledger, read-only at 2026-09-21T02:35Z:
+        `market_session` 0 rows, `source_health` 22, against 6,159 rows of
+        `chain_summary`, which has a writer. (This said `source_health` 0 on
+        2026-09-19; it has a writer now and 22 rows, and the point stands for
+        `market_session` alone.) Both had been declared since the first commit. This is
         the "built, tested and never called" rule applied to storage, and the
         call path is the point of it -- a writer reached from nowhere is the
         same defect as the empty table it was meant to fill.
@@ -905,8 +907,8 @@ class Application:
             log.exception("source health not recorded; cycle unaffected")
         # What the account was worth, this cycle. `account_snapshot` is the
         # third table with a schema, a writer, a Postgres mirror, a passing
-        # test and **zero callers**: 0 rows on the live ledger beside 6,088
-        # chain summaries, measured 2026-09-19. So the equity curve, the
+        # test and **zero callers**: 0 rows on the live ledger beside 6,159
+        # rows of chain_summary, measured 2026-09-21T02:32Z. So the equity curve, the
         # realised total and the day's friction existed only inside a process
         # that has been replaced many times -- the fills can be replayed, but
         # what the account was worth at 10:31 on a given morning cannot be.
@@ -3139,6 +3141,14 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     yahoo = YahooChainClient()
     nasdaq = NasdaqChainClient()
     yahoo_enabled = any(s.name == "yahoo_chain" and s.enabled for s in CHAIN_SOURCES)
+    # Read off the SAME spec the health layer and `fetch_chain` read, exactly
+    # as `yahoo_enabled` above is. Calling `nasdaq_allowed()` here instead
+    # would read `os.environ` AFTER `load_dotenv()` ran at the top of `build`,
+    # so a `TBOT_ALLOW_NASDAQ` in `.env` would arm this call site while leaving
+    # the source list disabled -- one decision, two answers, and the permissive
+    # one winning.
+    nasdaq_enabled = any(s.name == "nasdaq_chain" and s.enabled
+                         for s in CHAIN_SOURCES)
 
     # The news stage: every enabled feed at once, under one wall clock.
     #
@@ -3640,6 +3650,20 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         # better than what it replaces, because the prior snapshot's spot came
         # from Cboe, whose *own* prices are fifteen minutes delayed.
         #
+        # Switched off, this RAISES rather than returning None -- the same
+        # distinction `_yahoo` above is written for, and for the same measured
+        # reason. A None makes the router record "no data", `get_chain` turns
+        # that into a health failure for a source nothing asked, any impaired
+        # source caps the ladder at L3_REDUCED, and the bot runs at half size
+        # under a 0.75 confidence ceiling. That happened once already, for 21
+        # consecutive fake failures on 2026-09-09. A source we chose not to
+        # call is not evidence that the system is degraded.
+        if not nasdaq_enabled:
+            raise SourceNotDue(
+                "switched off: api.nasdaq.com/robots.txt is User-agent: * / "
+                "Disallow: / , so it is never asked. TBOT_ALLOW_NASDAQ=true "
+                "to override")
+
         # Still not a guess: if neither a bar nor a prior chain is available the
         # source stays unavailable, because inventing a spot would mis-solve the
         # implied volatility of every contract in the book.
@@ -3851,7 +3875,8 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
                 #
                 # STATED, because it is an assumption and not a measurement:
                 # where `attempt.age_measured` is False -- which is every row of
-                # the live store, all 6,120 of them -- this timestamp is the
+                # the live store, all 6,159 of them, read-only at 2026-09-21T02:35Z -- this
+                # timestamp is the
                 # source's declared delay subtracted from now, not something the
                 # source published. `liveness_ts` above is the real stamp and is
                 # preferred whenever it exists.
