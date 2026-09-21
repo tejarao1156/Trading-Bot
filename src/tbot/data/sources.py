@@ -42,7 +42,13 @@ from tbot.data.fetch import (
     Fetcher,
     FetchResult,
 )
-from tbot.data.news import NewsItem, TimestampKind, TimestampPrecision, origin_from_url
+from tbot.data.news import (
+    NewsItem,
+    TimestampKind,
+    TimestampPrecision,
+    ir_tesla_allowed,
+    origin_from_url,
+)
 from tbot.market_calendar import ET as EASTERN
 
 log = logging.getLogger(__name__)
@@ -127,6 +133,70 @@ def _yahoo_allowed() -> bool:
     import os
 
     return os.environ.get("TBOT_ALLOW_YAHOO", "").strip().lower() in ("1", "true", "yes")
+
+
+def _ir_tesla_allowed() -> bool:
+    """Whether the operator has accepted that Tesla's terms could not be read.
+
+    **robots.txt is clean and the terms are unread, which are two different
+    findings.** ``ir.tesla.com/robots.txt`` answers 200 with 2,129 bytes of
+    stock Drupal, ``/rss.xml`` is not among the disallowed paths and there is
+    no ``Crawl-delay`` (re-verified 2026-09-21). That is the repo's stated bar
+    for adding a source and this source clears it.
+
+    What could not be cleared is the other half. ``ir.tesla.com`` publishes no
+    terms of its own, and the only legal link anywhere in its own page chrome
+    is ``https://www.tesla.com/about/legal``. Every route to a terms document
+    was tried on 2026-09-21 and every one failed::
+
+        https://www.tesla.com/about/legal    403  Akamai, three user agents
+        https://www.tesla.com/robots.txt     403  Akamai -- the file itself
+        https://ir.tesla.com                 403  Akamai
+        https://ir.tesla.com/terms-of-use    404
+        https://ir.tesla.com/legal           404
+        https://ir.tesla.com/privacy         404
+        archived copy of /legal/terms             a bot challenge, not terms
+
+    The archive route is worth spelling out: the Internet Archive holds a 2025
+    capture of ``https://www.tesla.com/legal/terms``, and what it captured is
+    the Akamai challenge script, not the document. There is no copy to read.
+
+    So nobody has read what this feed is served under. That is not the same as
+    a prohibition and it is not the same as permission, and the repo rule is
+    explicit about which way an unknown falls: a source that is not clearly
+    permitted ships **off**, with the reason in the code, and the operator --
+    who can open a browser and read the page this bot cannot -- decides.
+
+    ``TBOT_ALLOW_IR_TESLA=true`` turns it on. What that costs and buys is
+    small and is stated on the spec: about 20 items a year, 3 of 5 inside
+    regular trading hours, every date announced weeks ahead.
+
+    **What is NOT the reason for this switch:** the 403 that forced
+    `IR_TESLA_USER_AGENT` is not an anti-automation control. Measured on
+    ``/rss.xml``, 2026-09-21::
+
+        curl/8.7.1                                       200
+        python-requests/2.32.3                           200
+        TSLA-PaperBot/0.1 (research; aiteam@wybe.ai)     200
+        ...(research; +https://example.com/x/y)          200
+        ...(research; +https://github.com/x/y)           403
+        ...(research; +https://gitlab.com/x/y)           403
+        Googlebot/2.1 (+http://www.google.com/bot.html)  403
+
+    The two most obviously automated strings on the internet are served the
+    feed in full. What is refused is a user agent naming particular domains,
+    Google's own crawler included. An edge that meant to stop automation would
+    stop ``curl`` first.
+
+    **The switch moves two things, which is why it lives in one place.** The
+    read is `data.news.ir_tesla_allowed`, and `data.news.TIER1` reads it too:
+    a source that is off is not a source that could resolve a story, and
+    `/api/blockers` shows `TIER1` to the operator by name. Leaving the
+    tier-one grant standing over a spec with `enabled=False` would have put
+    `ir_tesla` back in the company of `fred` -- a name advertised as evidence
+    that nothing was ever going to fetch.
+    """
+    return ir_tesla_allowed()
 
 
 def parse_rss(body: bytes, source: str) -> list[NewsItem]:
@@ -752,12 +822,21 @@ build if it is removed.
 def parse_ir_tesla(body: bytes, source: str = "ir_tesla") -> list[NewsItem]:
     """Tesla's own press releases, from Tesla's own investor-relations feed.
 
-    **This is the only first-party channel the terms of service leave open.**
-    The sources that would carry an *unscheduled* Tesla shock -- X and Truth
-    Social -- are both shut: ``cdn.syndication.twimg.com/robots.txt`` is
-    exactly ``User-agent: *`` / ``Disallow: /``, ``x.com/robots.txt`` ends in
-    the same catch-all, and Truth Social's terms prohibit "any automated use of
-    the system". See the research record above `NEWS_SOURCES`.
+    **This is the only first-party channel any published policy leaves open,
+    and it ships DISABLED anyway.** The sources that would carry an
+    *unscheduled* Tesla shock -- X and Truth Social -- are both shut:
+    ``cdn.syndication.twimg.com/robots.txt`` is exactly ``User-agent: *`` /
+    ``Disallow: /``, ``x.com/robots.txt`` ends in the same catch-all, and Truth
+    Social's terms prohibit "any automated use of the system". See the research
+    record above ``NEWS_SOURCES``.
+
+    What is left is this feed, and robots.txt is the only policy that was ever
+    readable for it. Tesla's website terms could not be read from any route
+    tried, so the spec is ``enabled=_ir_tesla_allowed()`` and is polled by
+    nothing until the operator sets ``TBOT_ALLOW_IR_TESLA=true``.
+    `_ir_tesla_allowed` carries the four routes and their status codes.
+    **Everything measured below was measured; none of it is reached with the
+    switch off**, which is the honest reading of what this adds today.
 
     So what is left is what Tesla schedules. Measured on the live feed
     2026-09-20, five press releases across 91 days:
@@ -796,7 +875,11 @@ def parse_ir_tesla(body: bytes, source: str = "ir_tesla") -> list[NewsItem]:
     ``origin_domain`` comes from the article link, which `parse_rss` already
     resolves to ``ir.tesla.com`` -- a domain no press outlet can share, so a
     Reuters rewrite of the same release is a second origin rather than the same
-    one counted twice.
+    one counted twice. That sentence is an *argument* for the tier-one
+    grant, and the filter below is what makes it true: the host is compared
+    for equality, not searched for, because a wire distributor's copy carries
+    ``globenewswire.com/press-release/...`` and a substring test on the path
+    admitted it at R=1.00 with the other host written into ``origin_domain``.
     """
     return [item for item in parse_rss(body, source)
             if item.url
@@ -1386,47 +1469,74 @@ NEWS_SOURCES: list[SourceSpec] = [
                "https://ir.tesla.com/rss.xml",
                parse_ir_tesla, expected_gap_s=5_620_053, sparse=True,
                min_interval_s=60.0, records_in=records_in_feed,
+               enabled=_ir_tesla_allowed(),
                headers={"User-Agent": IR_TESLA_USER_AGENT},
-               note=("tier 1, and the ONLY first-party channel the terms leave "
-                     "open -- X and Truth Social both prohibit automated "
-                     "access outright, so Tesla's own site is what is left. "
-                     "ir.tesla.com/robots.txt is allow-all apart from Drupal's "
-                     "admin, search and user paths, and carries no "
-                     "Crawl-delay; /rss.xml is not among the disallowed paths "
-                     "(verified 2026-09-20). `parse_ir_tesla` keeps only "
-                     "/press-release/ items, so `records_in` is set and health "
-                     "reads the body rather than the filter -- 5 of the 10 "
-                     "items on that body were node pages, two of them titled "
-                     "'2026' and 'Q2 2026'. Measured live: 200, 251,793 bytes "
-                     "(11,992 gzipped). CONDITIONAL REQUESTS HALF WORK and "
-                     "this bot gets the half that does not: a matching "
-                     "If-Modified-Since returns 304 with an empty body, while "
-                     "a matching If-None-Match on the weak ETag returns 200 "
-                     "with the whole feed. `Fetcher` prefers the ETag when it "
-                     "has one, so every poll pays 12 KB and the 60s floor "
-                     "costs 17.3 MB a day. Sending If-Modified-Since as well, "
-                     "or instead where an ETag keeps answering 200, would make "
-                     "that free; it is a change in `data.fetch` and is NOT "
-                     "made here. 60s rather "
-                     "than 120s because this is the other tier-one route that "
-                     "can fire inside a session. Cache-Control is "
-                     "max-age=3600; Last-Modified did not move across twelve "
-                     "requests two minutes apart, so the feed's regeneration "
-                     "cadence is NOT measured and how quickly a new release "
-                     "reaches it is NOT verified -- that needs watching a live "
-                     "publication. No Age header appeared on any of the "
-                     "twelve requests made two minutes apart, so no shared "
-                     "cache was observed holding it, but an hour of edge "
-                     "staleness is NOT ruled out and has not been tested "
-                     "against a live publication. SPARSE, and it has to be: "
-                     "expected_gap_s is the measured MAXIMUM inter-release gap "
-                     "(65.0 days, Q1 results to the Q2 consensus), not the p90 "
-                     "of 15.2 days, because five times the p90 is 76 days and "
-                     "the observed quiet spell is 65 -- a staleness limit "
-                     "built on the p90 would call this dead every quarter. "
-                     "sparse=True means nothing reads it for health anyway; it "
-                     "is here as the honest number. 20.1 items a year, 3 of 5 "
-                     "inside RTH."),
+               note=("tier 1, and the ONLY first-party channel any published "
+                     "policy leaves open -- X and Truth Social both prohibit "
+                     "automated access outright, so Tesla's own site is what "
+                     "is left. DISABLED BY DEFAULT, and the reason is the "
+                     "terms and NOT robots.txt: ir.tesla.com/robots.txt is "
+                     "200, 2,129 bytes of stock Drupal, allow-all apart from "
+                     "admin, search and user paths, /rss.xml is not among "
+                     "them and there is no Crawl-delay (re-verified "
+                     "2026-09-21) -- but ir.tesla.com publishes no terms of "
+                     "its own (/terms-of-use, /legal, /privacy all 404) and "
+                     "the only legal link in its own chrome, "
+                     "www.tesla.com/about/legal, answers 403 to every "
+                     "non-browser agent tried, as does www.tesla.com/robots"
+                     ".txt itself and as does the archived copy of "
+                     "/legal/terms, which captured a bot challenge rather "
+                     "than the document. So the terms are UNREAD, which is "
+                     "neither permission nor prohibition, and an unknown "
+                     "ships off. TBOT_ALLOW_IR_TESLA=true to accept it. See "
+                     "`_ir_tesla_allowed`. `parse_ir_tesla` keeps only "
+                     "ir.tesla.com /press-release/ items -- host AND path, "
+                     "because the tier-one grant rests on the host -- so "
+                     "`records_in` is set and health reads the body rather "
+                     "than the filter: 5 of the 10 items on that body were "
+                     "node pages, two of them titled '2026' and 'Q2 2026'. "
+                     "Measured live: 200, 251,793 bytes (11,992 gzipped). "
+                     "CONDITIONAL REQUESTS WORK AND THIS BOT GETS THEM: "
+                     "`Fetcher` sends If-None-Match AND If-Modified-Since "
+                     "together whenever it holds both, so no change in "
+                     "`data.fetch` is needed or wanted. Measured 2026-09-21 "
+                     "-- If-None-Match alone 200 with 251,793 bytes (the weak "
+                     "ETag is ignored), If-Modified-Since alone 304 with an "
+                     "empty body, BOTH 304 with an empty body. A poll in "
+                     "production therefore costs one request and no body, not "
+                     "12 KB, and the 60s floor does not cost 17.3 MB a day. "
+                     "60s rather than 120s because this is the other "
+                     "tier-one route that can fire inside a session -- but "
+                     "see the next sentence before believing 60s buys 60s. "
+                     "A SHARED CACHE SITS IN FRONT OF THIS FEED. There is no "
+                     "standard Age header, which is why an earlier reading of "
+                     "these measurements recorded no shared cache; the vendor "
+                     "headers carry the same fact and were there all along -- "
+                     "X-TZLA-EDGE-Cache-Hit: Hit, X-TZLA-EDGE-Cache-Hits: 1, "
+                     "X-TZLA-EDGE-Age: 3600.000, X-Drupal-Cache: HIT, "
+                     "X-Varnish, Cache-Control: max-age=3600, public. The "
+                     "vendor age read 3600.000 unchanged across five requests "
+                     "twelve seconds apart, so it is a configured number and "
+                     "NOT the object's live age; it cannot be used to date "
+                     "the body. One of those five landed on a second edge "
+                     "node as a miss, and X-TZLA-EDGE-WAS-304: true on the "
+                     "hits says the edge does revalidate upstream rather than "
+                     "serving blind for an hour. What is still NOT measured "
+                     "is the only number that matters here: how long a new "
+                     "press release takes to cross that edge. Last-Modified "
+                     "did not move across any measurement, so the feed's "
+                     "regeneration cadence is unknown, and against a "
+                     "max-age=3600 cache a 60s poll may buy nothing at all. "
+                     "That needs watching a live publication -- the next is "
+                     "the Q3 production and deliveries release. SPARSE, and "
+                     "it has to be: expected_gap_s is the measured MAXIMUM "
+                     "inter-release gap (65.0 days, Q1 results to the Q2 "
+                     "consensus), not the p90 of 15.2 days, because five "
+                     "times the p90 is 76 days and the observed quiet spell "
+                     "is 65 -- a staleness limit built on the p90 would call "
+                     "this dead every quarter. sparse=True means nothing "
+                     "reads it for health anyway; it is here as the honest "
+                     "number. 20.1 items a year, 3 of 5 inside RTH."),
                ),
 ]
 

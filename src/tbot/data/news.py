@@ -24,6 +24,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import math
+import os
 import re
 from collections import Counter
 from collections.abc import Iterable
@@ -47,6 +48,7 @@ __all__ = [
     "TimestampPrecision",
     "classify",
     "cluster_items",
+    "ir_tesla_allowed",
     "normalise_title",
     "origin_from_url",
     "score_cluster",
@@ -205,7 +207,32 @@ Every one of them is `make=tesla`, so each item is a Tesla recall whatever the
 headline says, and they share a single reliability prior.
 """
 
-TIER1 = frozenset({"sec_edgar", "nasdaq_halts", "ir_tesla"}) | NHTSA_SOURCES
+def ir_tesla_allowed() -> bool:
+    """Whether Tesla's IR feed is polled at all, and therefore whether it is tier one.
+
+    One switch, read in one place, because two things hang off it and they must
+    never disagree. `data.sources._ir_tesla_allowed` carries the reason the
+    switch exists -- robots.txt permits the path, Tesla's terms could not be
+    read from any of six routes, and an unknown ships off.
+
+    The consequence *here* is the one that would otherwise be silent. `TIER1`
+    is what `/api/blockers` reads back to the operator as "the sources that
+    could resolve this story", and a name in that list with no live fetcher is
+    an advertisement -- the exact defect
+    ``test_a_tier_one_source_without_a_fetcher_is_an_advertisement`` is named
+    after, and the reason `fred` and the bare `nhtsa` were removed. A source
+    that is switched off is not a source that could resolve anything, so the
+    grant follows the switch rather than sitting above it.
+
+    Read once at import, like every other spec flag: exporting the variable
+    after the process is up changes nothing and must not look as if it did.
+    """
+    return os.environ.get("TBOT_ALLOW_IR_TESLA", "").strip().lower() in (
+        "1", "true", "yes")
+
+
+TIER1 = (frozenset({"sec_edgar", "nasdaq_halts"}) | NHTSA_SOURCES
+         | (frozenset({"ir_tesla"}) if ir_tesla_allowed() else frozenset()))
 """Sources that reach corroboration 1.0 from a single origin.
 
 `score_cluster` short-circuits `C` to 1.0 for any cluster holding a tier-one

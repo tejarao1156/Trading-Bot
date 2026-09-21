@@ -127,7 +127,12 @@ def test_ir_tesla_is_tier_one_and_exempt_from_relevance_together():
     say Tesla. A source with both and no content filter turns any page it
     publishes into a tradeable story.
     """
-    assert "ir_tesla" in TIER1
+    from tbot.data.news import ir_tesla_allowed
+
+    assert ("ir_tesla" in TIER1) == ir_tesla_allowed(), (
+        "the tier-one grant follows the operator switch -- Tesla's terms "
+        "could not be read, so the source ships off and TIER1 drops the name "
+        "with it")
     assert "ir_tesla" in SYMBOL_SPECIFIC_SOURCES
 
 
@@ -143,13 +148,21 @@ def test_a_press_release_with_no_tesla_in_the_title_still_scores():
     assert consensus.origin == "ir.tesla.com"
 
 
-def test_one_origin_is_enough_because_that_is_the_whole_point():
+def test_one_origin_is_enough_because_that_is_the_whole_point(monkeypatch):
     """The structural block this source was added to remove.
 
     A non-tier-one origin caps corroboration at 0.45. Tesla's own announcement
     reaches 1.0 alone, so the bot no longer has to wait a median 1,046 seconds
     for a second outlet to rewrite what Tesla already said.
     """
+    import tbot.data.news as news_mod
+
+    # The grant is gated on TBOT_ALLOW_IR_TESLA, because Tesla's terms could
+    # not be read and an unread source is not polled. What is under test here
+    # is what the grant DOES once the operator turns it on, so it is granted
+    # explicitly rather than inherited from this process's environment.
+    monkeypatch.setattr(news_mod, "TIER1", news_mod.TIER1 | {"ir_tesla"})
+
     release = next(i for i in parse_ir_tesla(FEED)
                    if i.title.startswith("Tesla Releases Second Quarter"))
     cluster = NewsCluster(cluster_id="c", items=[release])

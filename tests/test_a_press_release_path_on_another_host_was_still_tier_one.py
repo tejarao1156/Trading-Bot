@@ -48,8 +48,19 @@ OFF_HOST = b"""<?xml version="1.0"?><rss version="2.0"><channel>
 
 
 def test_the_grant_that_makes_this_matter_is_still_in_force():
-    """If any of these three stops being true the test below is not a bug."""
-    assert "ir_tesla" in TIER1
+    """If any of these three stops being true the test below is not a bug.
+
+    The tier-one grant now follows the operator switch: Tesla's terms could
+    not be read, so `ir_tesla` ships disabled and `TIER1` drops the name with
+    it rather than advertising a source nothing polls. What must stay true is
+    the *rule*, which is what is asserted here -- flip the switch and the
+    grant is back, filter and all.
+    """
+    from tbot.data.news import ir_tesla_allowed
+
+    assert ("ir_tesla" in TIER1) == ir_tesla_allowed(), (
+        "TIER1 and the ir_tesla switch disagree. One of them is lying to "
+        "/api/blockers about what could resolve a story.")
     assert SOURCE_RELIABILITY["ir_tesla"] == 1.00
     assert "ir_tesla" in SYMBOL_SPECIFIC_SOURCES
 
