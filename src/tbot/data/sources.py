@@ -24,6 +24,7 @@ import datetime as dt
 import email.utils
 import json
 import logging
+import os
 import threading
 import time
 import xml.etree.ElementTree as ET
@@ -41,7 +42,13 @@ from tbot.data.fetch import (
     Fetcher,
     FetchResult,
 )
-from tbot.data.news import NewsItem, TimestampKind, TimestampPrecision, origin_from_url
+from tbot.data.news import (
+    NewsItem,
+    TimestampKind,
+    TimestampPrecision,
+    ir_tesla_allowed,
+    origin_from_url,
+)
 from tbot.market_calendar import ET as EASTERN
 
 log = logging.getLogger(__name__)
@@ -69,6 +76,9 @@ __all__ = [
     "DEFAULT_NEWS_MAX_CONCURRENCY",
     "DEFAULT_NEWS_STAGE_DEADLINE_S",
     "HALT_SYMBOLS",
+    "IR_TESLA_HOST",
+    "IR_TESLA_RELEASE_PATH",
+    "IR_TESLA_USER_AGENT",
     "NEWS_SOURCES",
     "NHTSA_VEHICLES",
     "SEC_FORMS",
@@ -77,6 +87,7 @@ __all__ = [
     "close_news_pool",
     "fetch_chain",
     "fetch_news",
+    "parse_ir_tesla",
     "parse_nasdaq_halts",
     "parse_nhtsa_recalls",
     "parse_rss",
@@ -134,6 +145,70 @@ def _nasdaq_allowed() -> bool:
     from tbot.data.nasdaq_chain import nasdaq_allowed
 
     return nasdaq_allowed()
+
+
+def _ir_tesla_allowed() -> bool:
+    """Whether the operator has accepted that Tesla's terms could not be read.
+
+    **robots.txt is clean and the terms are unread, which are two different
+    findings.** ``ir.tesla.com/robots.txt`` answers 200 with 2,129 bytes of
+    stock Drupal, ``/rss.xml`` is not among the disallowed paths and there is
+    no ``Crawl-delay`` (re-verified 2026-09-21). That is the repo's stated bar
+    for adding a source and this source clears it.
+
+    What could not be cleared is the other half. ``ir.tesla.com`` publishes no
+    terms of its own, and the only legal link anywhere in its own page chrome
+    is ``https://www.tesla.com/about/legal``. Every route to a terms document
+    was tried on 2026-09-21 and every one failed::
+
+        https://www.tesla.com/about/legal    403  Akamai, three user agents
+        https://www.tesla.com/robots.txt     403  Akamai -- the file itself
+        https://ir.tesla.com                 403  Akamai
+        https://ir.tesla.com/terms-of-use    404
+        https://ir.tesla.com/legal           404
+        https://ir.tesla.com/privacy         404
+        archived copy of /legal/terms             a bot challenge, not terms
+
+    The archive route is worth spelling out: the Internet Archive holds a 2025
+    capture of ``https://www.tesla.com/legal/terms``, and what it captured is
+    the Akamai challenge script, not the document. There is no copy to read.
+
+    So nobody has read what this feed is served under. That is not the same as
+    a prohibition and it is not the same as permission, and the repo rule is
+    explicit about which way an unknown falls: a source that is not clearly
+    permitted ships **off**, with the reason in the code, and the operator --
+    who can open a browser and read the page this bot cannot -- decides.
+
+    ``TBOT_ALLOW_IR_TESLA=true`` turns it on. What that costs and buys is
+    small and is stated on the spec: about 20 items a year, 3 of 5 inside
+    regular trading hours, every date announced weeks ahead.
+
+    **What is NOT the reason for this switch:** the 403 that forced
+    `IR_TESLA_USER_AGENT` is not an anti-automation control. Measured on
+    ``/rss.xml``, 2026-09-21::
+
+        curl/8.7.1                                       200
+        python-requests/2.32.3                           200
+        TSLA-PaperBot/0.1 (research; aiteam@wybe.ai)     200
+        ...(research; +https://example.com/x/y)          200
+        ...(research; +https://github.com/x/y)           403
+        ...(research; +https://gitlab.com/x/y)           403
+        Googlebot/2.1 (+http://www.google.com/bot.html)  403
+
+    The two most obviously automated strings on the internet are served the
+    feed in full. What is refused is a user agent naming particular domains,
+    Google's own crawler included. An edge that meant to stop automation would
+    stop ``curl`` first.
+
+    **The switch moves two things, which is why it lives in one place.** The
+    read is `data.news.ir_tesla_allowed`, and `data.news.TIER1` reads it too:
+    a source that is off is not a source that could resolve a story, and
+    `/api/blockers` shows `TIER1` to the operator by name. Leaving the
+    tier-one grant standing over a spec with `enabled=False` would have put
+    `ir_tesla` back in the company of `fred` -- a name advertised as evidence
+    that nothing was ever going to fetch.
+    """
+    return ir_tesla_allowed()
 
 
 def parse_rss(body: bytes, source: str) -> list[NewsItem]:
@@ -684,6 +759,156 @@ def parse_nasdaq_halts(body: bytes, source: str = "nasdaq_halts", *,
     return items
 
 
+# --------------------------------------------------- Tesla Investor Relations
+IR_TESLA_USER_AGENT = "TSLA-PaperBot/0.1 (research; aiteam@wybe.ai)"
+"""Declared name and contact, with no code-hosting domain in it.
+
+**Found by running it, not by reading it.** The spec, the parser and eight
+tests were green and the first live call returned HTTP 403 from AkamaiGHost:
+``DEFAULT_USER_AGENT`` is ``TSLA-PaperBot/0.1 (research;
++https://github.com/tejarao1156/Trading-Bot)`` and ir.tesla.com's edge refuses
+it. Narrowed by substitution over eight strings on 2026-09-20 -- the rule is
+the *domain*, nothing else about the format:
+
+    ...(research; +https://github.com/tejarao1156/Trading-Bot)   403
+    ...(research; +https://github.com/x/y)                       403
+    ...(research; +https://gitlab.com/tejarao1156/Trading-Bot)   403
+    ...(research; +https://example.com/tejarao1156/Trading-Bot)  200
+    "github.com"                                                 403
+    "TSLA-PaperBot/0.1"                                          200
+    "TSLA-PaperBot research aiteam@wybe.ai"                      200
+
+So any user agent naming github.com or gitlab.com is blocked and everything
+else is served. **This is not a browser disguise and must never become one.**
+The bot still declares its name and a contact address, exactly as it does for
+sec.gov; what was removed is a substring an edge rule rejects. robots.txt
+permits this path, and a WAF heuristic on a URL inside a header is not a
+statement of policy -- the 403 body is Akamai's generic "Access Denied", with
+no reference to terms, crawling or permission.
+
+This lives on the spec rather than in `fetch.DEFAULT_USER_AGENT` because it is
+one host's rule: changing the default would quietly change the identity this
+bot presents to sixteen other publishers to work around one of them.
+"""
+
+IR_TESLA_HOST = "ir.tesla.com"
+"""The host the tier-one grant is actually about.
+
+Checked as well as the path, because the path alone is what the grant was
+argued on and is not what it rests on. `parse_ir_tesla` used to test only
+``"/press-release/" in path``, so an item in this feed linking anywhere else
+-- a wire distributor's copy, whose URLs are literally
+``globenewswire.com/press-release/...`` -- was admitted at R=1.00 with C forced
+to 1.0, with the relevance filter switched off for this source, and with the
+OTHER host written into ``origin_domain``. See
+`tests/test_a_press_release_path_on_another_host_was_still_tier_one.py`.
+"""
+
+IR_TESLA_RELEASE_PATH = "/press-release/"
+"""The one path on ``ir.tesla.com`` whose items are Tesla announcements.
+
+This is not tidying. ``ir_tesla`` is **tier one**, which forces corroboration
+to 1.0 from a single origin, and the rule for granting that is explicit: a
+source is tier one only if it is a primary publisher **and** every item it
+emits is necessarily about this underlying. Tesla's own investor-relations site
+is plainly the first, and the second is true only after this filter.
+
+``ir.tesla.com/rss.xml`` is a Drupal *node* feed, and a node is not an
+announcement. Measured over the ten items it carried on 2026-09-20:
+
+    /press-release/...   5   the registrant announcing something
+    /webcast-2026-07-22  1   a scheduled call
+    /webcast-2026-04-22  1   the previous quarter's, re-published as a replay
+    /node/2570           1   the same webcast again, before it had a slug
+    /node/2569           1   titled "2026"
+    /node/2566           1   titled "Q2 2026"
+
+Five of the ten carry no content beyond a heading. At reliability 1.00 with
+corroboration forced to 1.0, a page titled "2026" is a full-confidence news
+signal about a page title. This filter is what makes the tier-one grant
+honest, and `tests/test_a_page_title_is_not_a_tesla_announcement.py` fails the
+build if it is removed.
+"""
+
+
+def parse_ir_tesla(body: bytes, source: str = "ir_tesla") -> list[NewsItem]:
+    """Tesla's own press releases, from Tesla's own investor-relations feed.
+
+    **This is the only first-party channel any published policy leaves open,
+    and it ships DISABLED anyway.** The sources that would carry an
+    *unscheduled* Tesla shock -- X and Truth Social -- are both shut:
+    ``cdn.syndication.twimg.com/robots.txt`` is exactly ``User-agent: *`` /
+    ``Disallow: /``, ``x.com/robots.txt`` ends in the same catch-all, and Truth
+    Social's terms prohibit "any automated use of the system". See the research
+    record above ``NEWS_SOURCES``.
+
+    What is left is this feed, and robots.txt is the only policy that was ever
+    readable for it. Tesla's website terms could not be read from any route
+    tried, so the spec is ``enabled=_ir_tesla_allowed()`` and is polled by
+    nothing until the operator sets ``TBOT_ALLOW_IR_TESLA=true``.
+    `_ir_tesla_allowed` carries the four routes and their status codes.
+    **Everything measured below was measured; none of it is reached with the
+    switch off**, which is the honest reading of what this adds today.
+
+    So what is left is what Tesla schedules. Measured on the live feed
+    2026-09-20, five press releases across 91 days:
+
+        2026-04-22 15:39 ET  Tesla Releases First Quarter 2026 Financial Results
+        2026-06-26 16:47 ET  Q2 2026 Delivery Consensus
+        2026-07-02 08:51 ET  Tesla Second Quarter 2026 Production, Deliveries
+        2026-07-17 13:45 ET  Q2 2026 Earnings Consensus
+        2026-07-22 15:57 ET  Tesla Releases Second Quarter 2026 Financial Results
+
+    **20.1 items a year, and between 4.0 and 12.0 of them inside
+    09:30-16:00 Eastern.** Five observations is the whole sample, below the
+    thirty this repository requires before a statistic is a finding, so both
+    numbers are reported as insufficient rather than as measurements. The
+    range is not hedging: three of the five carry an in-session timestamp,
+    but two of those are the "Financial Results" releases stamped 15:39 and
+    15:57 ET, and Tesla reports after the close -- see the paragraph below on
+    what that stamp probably is. Take the stamps at face value and it is 12 a
+    year; read them as node creation and it is 4.
+
+    None of it must be sold as more: every one of those dates is announced
+    weeks ahead, so this source is fast on events the market has already had a
+    quarter to price, and a shared cache with ``max-age=3600`` sits in front
+    of the feed, so how fast is itself unmeasured. The shock research in this repository
+    measured buying fast moves at 42-46% against a ~53% break-even, in every
+    bucket. What this buys is not an edge. It is the removal of a structural
+    block: without a first-party origin the bot cannot reach the 0.40 bar on
+    Tesla's own words until a second outlet rewrites them, a median 1,046
+    seconds later.
+
+    **The two timestamps that look in-session may not be.** Tesla reports after
+    the close, yet both "Financial Results" items carry a pubDate three and
+    twenty-one minutes *before* 16:00 ET. The consistent reading is that Drupal
+    stamps the node's creation, so the page is built shortly before it goes
+    live. That discrepancy is minutes, and it runs in the direction that makes
+    an item look *older* than it is, which costs recency rather than inventing
+    it. It is recorded rather than corrected because it has NOT been verified:
+    doing so needs watching a live publication, and the next one is the Q3
+    production and deliveries release.
+
+    The ``guid`` is the Drupal node id (``"2572 at https://ir.tesla.com"``),
+    which is stable across an edit. That is what stops a re-saved page becoming
+    a second story: it keeps its ``news_id`` and lands on the row it already
+    holds. The pubDate of an edited node may move; the key does not.
+
+    ``origin_domain`` comes from the article link, which `parse_rss` already
+    resolves to ``ir.tesla.com`` -- a domain no press outlet can share, so a
+    Reuters rewrite of the same release is a second origin rather than the same
+    one counted twice. That sentence is an *argument* for the tier-one
+    grant, and the filter below is what makes it true: the host is compared
+    for equality, not searched for, because a wire distributor's copy carries
+    ``globenewswire.com/press-release/...`` and a substring test on the path
+    admitted it at R=1.00 with the other host written into ``origin_domain``.
+    """
+    return [item for item in parse_rss(body, source)
+            if item.url
+            and urlsplit(item.url).netloc == IR_TESLA_HOST
+            and urlsplit(item.url).path.startswith(IR_TESLA_RELEASE_PATH)]
+
+
 # ------------------------------------------------------------------ recalls
 NHTSA_VEHICLES: dict[str, tuple[str, int]] = {
     "nhtsa_model_y": ("model y", 2026),
@@ -952,6 +1177,115 @@ class SourceSpec:
     """
 
 
+# ===================== FIRST-PARTY SOURCES: WHAT IS PERMITTED ================
+#
+# The operator's observation, and it is structurally correct: "whenever Trump
+# says it, it will not directly come in all these major platforms. First it
+# comes, then it pumps and dumps, then later it comes in all the major
+# platforms." Corroboration is `1 - prod(1 - 0.6 * R)` over distinct origins,
+# so one non-tier-one origin caps at C = 0.45 and scores 0.238 against a 0.40
+# bar; two origins give C = 0.714 and 0.403, and it trades. Median detection
+# latency across the feeds below is 1,046 s. The scoring can therefore only
+# confirm what is already priced, unless a *tier-one* item arrives, because
+# that is the one thing that reaches C = 1.0 from a single origin.
+#
+# Every candidate for such a source was checked before a line of it was
+# written. robots.txt was fetched with a declared user agent on 2026-09-20 and
+# the verbatim clause is recorded here, because this repository has already
+# shipped a standing robots violation on its only working tier-one source.
+#
+#   PROHIBITED -- NOT BUILT, and the reason is the point
+#
+#   * cdn.syndication.twimg.com   HTTP 200, 26 bytes, in full:
+#         User-agent: *
+#         Disallow: /
+#     The X syndication endpoint is the fastest published route to a Musk post
+#     and it is a blanket disallow with no exception for anyone. x.com and
+#     twitter.com serve the same 2,678-byte file, which names Googlebot,
+#     Bingbot and facebookexternalhit and then ends "# Every bot that might
+#     possibly read and respect this file" / "User-agent: *" / "Disallow: /".
+#     This bot is in that last group. NOT BUILT. `x_syndication` carried a 0.70
+#     reliability prior in `data.news` for a source that has never existed and
+#     now never can; it is removed.
+#
+#   * truthsocial.com             robots.txt is HTTP 200 and EMPTY -- zero
+#     bytes -- and an absent or empty robots.txt is not permission, it is
+#     silence. The terms answer instead. Section 7, Prohibited Activities,
+#     item 9: "engage in any automated use of the system, such as using scripts
+#     to send comments or messages, or using any data mining, robots, or
+#     similar data gathering and extraction tools"; item 22 prohibits "any
+#     automated system, including without limitation, any spider, robot ...
+#     scraper". The Mastodon-compatible JSON API answers HTTP 403 from
+#     Cloudflare in any case. NOT BUILT.
+#
+#   CANNOT BE CLEARED -- robots.txt could not be read, which is not permission
+#
+#   * www.nhtsa.gov, www.tesla.com, www.fcc.gov, www.faa.gov   HTTP 403
+#     "Access Denied" from Akamai on /robots.txt itself.
+#   * www.courtlistener.com   HTTP 403 from CloudFront on /robots.txt, with a
+#     browser user agent as well as ours. PACER/RECAP litigation is therefore
+#     unavailable to this bot on terms grounds before the API token question
+#     is even reached.
+#   Nothing has been read that either permits or forbids these, so none is
+#   built. That is the same treatment `nasdaq_halts` already carries.
+#
+#   PERMITTED BUT MEASURED AND NOT WORTH BUILDING
+#
+#   * federalregister.gov   robots.txt allows everything except /documents/
+#     current, the four search paths, /my/ and /auth/; the JSON API at
+#     /api/v1/documents.json is not among them and answered 200. It fails the
+#     tier-one test outright: of the newest 100 documents matching the term
+#     "Tesla", 90 have no Tesla in the title -- "Self-Regulatory
+#     Organizations; NYSE Arca", "Hazardous Materials: Notice of
+#     Applications". It emits items that are not about this underlying, which
+#     is the `fred` rule exactly. And it is not fast: the 10 that ARE about
+#     Tesla span 2023-11-24 to 2026-09-21, **3.5 a year**, every one of them a
+#     foreign-trade-zone notice or an NHTSA inconsequential-noncompliance
+#     petition, published on a daily schedule days to weeks after the agency
+#     acted. NOT BUILT: 3.5 non-market-moving items a year, later than the
+#     press, and ineligible for the only privilege that would make them count.
+#
+#   * GDELT   terms are an explicit grant -- "available for unlimited and
+#     unrestricted use for any academic, commercial, or governmental use of
+#     any kind without fee", requiring a citation. gdeltproject.org/robots.txt
+#     is `Disallow: /data/`; api.gdeltproject.org serves none. It is an
+#     aggregator, already named in `AGGREGATOR_SOURCES`, and it updates in
+#     15-minute batches, so it cannot beat the 1,046 s median it would be
+#     bought to beat. What it would add is *origins* -- and that is the reason
+#     not to build it. Corroboration weights an origin by the delivering
+#     source's prior, so two unrelated low-quality domains surfaced by GDELT
+#     would score exactly as two independent outlets. NOT BUILT, and the
+#     orphan `gdelt` prior in `data.news` is removed with it.
+#
+#   * California DMV   robots.txt is allow-all apart from /portal/wp-admin/
+#     and /portal/wp-content/uploads/. There is nothing left to fetch: the
+#     disengagement-reports and collision-reports pages both answer 404, and
+#     the surviving autonomous-vehicle incident-reporting page now links out
+#     to nhtsa.gov/report-a-safety-problem. NOT BUILT -- no machine feed
+#     exists at the documented paths, and the underlying reports are annual.
+#
+#   * NHTSA, anything faster than recallsByVehicle   there is nothing.
+#     api.nhtsa.gov/investigations/investigationsByVehicle answers 403, as
+#     does the SafetyRatings path. The ODI investigation flat file at
+#     static.nhtsa.gov/odi/ffdd/inv/FLAT_INV.zip answers 200 with 4.3 MB,
+#     which is a daily bulk archive, not a feed. complaintsByVehicle exists
+#     but publishes individual consumer complaints in daily batches.
+#
+#   * SEC, polling faster   permitted and deliberately declined. Fair access
+#     on sec.gov reads "Current guidelines limit each user to a total of no
+#     more than 10 requests per second" and "Please declare your user agent in
+#     request headers", so the 120 s floor below is four orders of magnitude
+#     inside the limit. The reason not to close that gap is measured:
+#     data.sec.gov sends **no ETag and no Last-Modified**, so no conditional
+#     request is possible and every poll pays 27,429 gzipped bytes in full.
+#     120 s costs 19.7 MB a day. Halving it to 60 s costs 39.5 MB a day and
+#     buys 0.77% of the recency term against a 90-minute half-life, for a
+#     source that delivered 3.17 tier-one items a year over 8.21 years.
+#     www.sec.gov/robots.txt does explicitly carry `Allow: /Archives/edgar/
+#     data`, which is where the filing URLs this parser assembles point.
+#
+#   PERMITTED AND BUILT: ir.tesla.com -- see the spec at the end of this list.
+#
 # Cadences are the measured **90th-percentile** inter-item gap, not the median.
 # Using the median marked Electrek dead during a normal 33-hour quiet spell,
 # because its p90 gap is eight times its median. The staleness limit is five
@@ -1152,6 +1486,87 @@ NEWS_SOURCES: list[SourceSpec] = [
                        f"0.12-0.26s over ten consecutive requests."),
                  )
       for name, (model, year) in NHTSA_VEHICLES.items()),
+    # --- the first-party source, added 2026-09-20 ---------------------------
+    SourceSpec("ir_tesla",
+               "https://ir.tesla.com/rss.xml",
+               parse_ir_tesla, expected_gap_s=5_620_053, sparse=True,
+               min_interval_s=60.0, records_in=records_in_feed,
+               enabled=_ir_tesla_allowed(),
+               headers={"User-Agent": IR_TESLA_USER_AGENT},
+               note=("tier 1, and the ONLY first-party channel any published "
+                     "policy leaves open -- X and Truth Social both prohibit "
+                     "automated access outright, so Tesla's own site is what "
+                     "is left. DISABLED BY DEFAULT, and the reason is the "
+                     "terms and NOT robots.txt: ir.tesla.com/robots.txt is "
+                     "200, 2,129 bytes of stock Drupal, allow-all apart from "
+                     "admin, search and user paths, /rss.xml is not among "
+                     "them and there is no Crawl-delay (re-verified "
+                     "2026-09-21) -- but ir.tesla.com publishes no terms of "
+                     "its own (/terms-of-use, /legal, /privacy all 404) and "
+                     "the only legal link in its own chrome, "
+                     "www.tesla.com/about/legal, answers 403 to every "
+                     "non-browser agent tried, as does www.tesla.com/robots"
+                     ".txt itself and as does the archived copy of "
+                     "/legal/terms, which captured a bot challenge rather "
+                     "than the document. So the terms are UNREAD, which is "
+                     "neither permission nor prohibition, and an unknown "
+                     "ships off. TBOT_ALLOW_IR_TESLA=true to accept it. See "
+                     "`_ir_tesla_allowed`. `parse_ir_tesla` keeps only "
+                     "ir.tesla.com /press-release/ items -- host AND path, "
+                     "because the tier-one grant rests on the host -- so "
+                     "`records_in` is set and health reads the body rather "
+                     "than the filter: 5 of the 10 items on that body were "
+                     "node pages, two of them titled '2026' and 'Q2 2026'. "
+                     "Measured live: 200, 251,793 bytes (11,992 gzipped). "
+                     "CONDITIONAL REQUESTS WORK AND THIS BOT GETS THEM: "
+                     "`Fetcher` sends If-None-Match AND If-Modified-Since "
+                     "together whenever it holds both, so no change in "
+                     "`data.fetch` is needed or wanted. Measured 2026-09-21 "
+                     "-- If-None-Match alone 200 with 251,793 bytes (the weak "
+                     "ETag is ignored), If-Modified-Since alone 304 with an "
+                     "empty body, BOTH 304 with an empty body. A poll in "
+                     "production therefore costs one request and no body, not "
+                     "12 KB, and the 60s floor does not cost 17.3 MB a day. "
+                     "60s rather than 120s because this is the other "
+                     "tier-one route that can fire inside a session -- but "
+                     "see the next sentence before believing 60s buys 60s. "
+                     "A SHARED CACHE SITS IN FRONT OF THIS FEED. There is no "
+                     "standard Age header, which is why an earlier reading of "
+                     "these measurements recorded no shared cache; the vendor "
+                     "headers carry the same fact and were there all along -- "
+                     "X-TZLA-EDGE-Cache-Hit: Hit, X-TZLA-EDGE-Cache-Hits: 1, "
+                     "X-TZLA-EDGE-Age: 3600.000, X-Drupal-Cache: HIT, "
+                     "X-Varnish, Cache-Control: max-age=3600, public. The "
+                     "vendor age read 3600.000 unchanged across five requests "
+                     "twelve seconds apart, so it is a configured number and "
+                     "NOT the object's live age; it cannot be used to date "
+                     "the body. One of those five landed on a second edge "
+                     "node as a miss, and X-TZLA-EDGE-WAS-304: true on the "
+                     "hits says the edge does revalidate upstream rather than "
+                     "serving blind for an hour. What is still NOT measured "
+                     "is the only number that matters here: how long a new "
+                     "press release takes to cross that edge. Last-Modified "
+                     "did not move across any measurement, so the feed's "
+                     "regeneration cadence is unknown, and against a "
+                     "max-age=3600 cache a 60s poll may buy nothing at all. "
+                     "That needs watching a live publication -- the next is "
+                     "the Q3 production and deliveries release. SPARSE, and "
+                     "it has to be: expected_gap_s is the measured MAXIMUM "
+                     "inter-release gap (65.0 days, Q1 results to the Q2 "
+                     "consensus), not the p90 of 15.2 days, because five "
+                     "times the p90 is 76 days and the observed quiet spell "
+                     "is 65 -- a staleness limit built on the p90 would call "
+                     "this dead every quarter. sparse=True means nothing "
+                     "reads it for health anyway; it is here as the honest "
+                     "number. 20.1 items a year from a sample of FIVE, which "
+                     "is below the thirty-observation floor and is reported "
+                     "as insufficient, not as a finding; 3 of the 5 carry an "
+                     "in-session stamp, but two of those three are the "
+                     "after-the-close Financial Results releases stamped "
+                     "15:39 and 15:57 ET, so the in-RTH rate is somewhere "
+                     "between 4.0 and 12.0 a year and nobody has watched a "
+                     "live publication to settle it."),
+               ),
 ]
 
 CHAIN_SOURCES: list[SourceSpec] = [
@@ -1425,7 +1840,109 @@ _PENDING: dict[str, cf.Future] = {}
 # * A stage where the host is not due consumes no slot, so the turn does not
 #   move. The holder keeps asking until it gets through; otherwise a group
 #   would rotate freely between openings and land on an arbitrary member.
+#
+# **And it survives a restart, because for a while it did not.** This was a
+# plain module-level dict, so every restart put every contended host back to
+# slot 0 -- which is member 0, always the same one. Two things follow, and only
+# the second is an outage:
+#
+# * Warm-up. Member i of n gets its first turn `i * min_interval_s` after the
+#   restart, so the three api.nhtsa.gov feeds take 0s, 900s and 1800s. For
+#   1,800 seconds the last of them has neither answered nor failed, so its
+#   health is `Status.UNKNOWN` -- which the capability ladder deliberately
+#   exempts, so nothing looks wrong while a third of the recall coverage is
+#   silent. This bound is real and remains: see
+#   `tests/test_a_restart_put_every_contended_host_back_to_member_zero.py`.
+# * Starvation. Restart more often than `(n - 1) * min_interval_s` and members
+#   1..n-1 are never asked AT ALL -- not slowly, never -- because the counter
+#   is back at 0 before the second slot ever opens. At the shipped numbers any
+#   restart loop faster than 30 minutes does it. `ai.wybe.tbot.morning-restart`
+#   is a daily restart and is safely outside that; a crash loop is not.
+#
+# The counter is therefore written to disk each time it moves and read back
+# once per process. Writes are whole-file and atomic (`os.replace`), and the
+# natural key is the netloc, so a restart or a retry rewrites the same row
+# rather than adding one. Every path through the I/O swallows its own
+# exception: a cycle never raises, and losing this file costs the warm-up
+# above, not the stage.
 _SLOTS_TAKEN: dict[str, int] = {}
+
+_SLOT_STATE_FILENAME = "news_slot_turns.json"
+
+
+def _default_slot_state_path() -> str:
+    """Where the rotation is kept between restarts.
+
+    Mirrors `config.DEFAULTS["data_dir"]` and its `TBOT_DATA_DIR` override
+    without importing config, because this module is imported by the fetch
+    layer and has no other reason to read the whole configuration.
+    `tests/test_a_restart_put_every_contended_host_back_to_member_zero.py`
+    asserts the two still agree, so moving the data directory cannot silently
+    strand this file.
+    """
+    data_dir = os.environ.get("TBOT_DATA_DIR", "").strip() or "~/.trading-bot"
+    return os.path.join(os.path.expanduser(data_dir), _SLOT_STATE_FILENAME)
+
+
+_SLOT_STATE_PATH: str | None = _default_slot_state_path()
+"""The file, or ``None`` to keep the rotation in memory only.
+
+``None`` is what the suite sets, in ``tests/conftest.py``: a test run must not
+read or write the operator's own rotation, and a test that asserts a rotation
+must be asserting its own.
+"""
+
+_SLOT_STATE_LOADED = False
+_SLOT_STATE_LOCK = threading.Lock()
+
+
+def _load_slot_turns() -> None:
+    """Read the rotation back, once per process. Never raises.
+
+    A missing file is the ordinary first run and is not logged as a problem. A
+    file that will not parse is logged and ignored rather than deleted: it is
+    evidence, and the cost of ignoring it is one warm-up.
+    """
+    global _SLOT_STATE_LOADED
+    with _SLOT_STATE_LOCK:
+        if _SLOT_STATE_LOADED or not _SLOT_STATE_PATH:
+            return
+        _SLOT_STATE_LOADED = True
+        try:
+            with open(_SLOT_STATE_PATH, encoding="utf-8") as handle:
+                stored = json.load(handle)
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError) as exc:
+            log.warning("news: slot rotation at %s is unreadable (%s); every "
+                        "shared host starts at its first member",
+                        _SLOT_STATE_PATH, exc)
+            return
+        if not isinstance(stored, dict):
+            return
+        for host, taken in stored.items():
+            # A count that is not a whole number is not a count. Unknown is not
+            # zero, and here the honest answer to "how many slots has this host
+            # granted" is to leave the entry out and take the warm-up.
+            if isinstance(taken, int) and not isinstance(taken, bool) and taken >= 0:
+                _SLOTS_TAKEN.setdefault(str(host), taken)
+
+
+def _save_slot_turns() -> None:
+    """Write the rotation out. Never raises, and never leaves a half file."""
+    if not _SLOT_STATE_PATH:
+        return
+    with _SLOT_STATE_LOCK:
+        tmp = f"{_SLOT_STATE_PATH}.tmp"
+        try:
+            os.makedirs(os.path.dirname(_SLOT_STATE_PATH), exist_ok=True)
+            with open(tmp, "w", encoding="utf-8") as handle:
+                json.dump(_SLOTS_TAKEN, handle)
+            os.replace(tmp, _SLOT_STATE_PATH)
+        except OSError as exc:
+            log.warning("news: could not persist the slot rotation to %s (%s); "
+                        "the next restart replays the warm-up",
+                        _SLOT_STATE_PATH, exc)
 
 
 def _contended_hosts(enabled: list[SourceSpec]) -> dict[str, list[SourceSpec]]:
@@ -1466,8 +1983,13 @@ def _turn_moves_on(host: str) -> None:
     form let a test assert the fix while the defect was reinstated. What this
     number means is "slots this host has actually granted", which is a fact
     about the host and is worth being able to read.
+
+    Persisted on every move, because a restart used to put every host back to
+    member 0 and a restart loop faster than `(n - 1) * min_interval_s` then
+    meant members 1..n-1 were never asked at all.
     """
     _SLOTS_TAKEN[host] = _SLOTS_TAKEN.get(host, 0) + 1
+    _save_slot_turns()
 
 
 def _deferred(spec: SourceSpec, host: str, holder: str) -> cf.Future:
@@ -1612,6 +2134,12 @@ def fetch_news(
     workers = max(1, int(max_workers))
     cap = max(0.0, float(stage_deadline_s))
     deadline = time.monotonic() + cap
+
+    # Once per process, and it has to happen here rather than at import: the
+    # rotation is only meaningful next to the stage that consumes it, and a
+    # module that read a file on import would do it inside every test that
+    # imports it.
+    _load_slot_turns()
 
     enabled = [spec for spec in specs if spec.enabled]
     futures: dict[str, cf.Future] = {}
