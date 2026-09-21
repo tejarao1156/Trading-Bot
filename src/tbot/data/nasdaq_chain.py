@@ -14,8 +14,10 @@ rate, dividend and day-count conventions it happened to use, and computing them
 keeps one convention across every source, so two sources can actually be
 compared.
 
-**Open terms question, recorded 2026-09-08 while checking sources for intraday
-bars.** ``api.nasdaq.com/robots.txt`` -- the host this module calls -- answers::
+**DISABLED BY DEFAULT under the terms-of-service rule.** Re-fetched and
+re-read 2026-09-21T02:4xZ. ``api.nasdaq.com/robots.txt`` -- the host this
+module calls -- answers HTTP/2 200, ``last-modified: Wed, 25 Feb 2026
+15:13:26 GMT``, in full::
 
     # This robots.txt file disallows all web crawlers from indexing any pages
     # in this API application to prevent search engine indexing of API endpoints
@@ -24,13 +26,33 @@ bars.** ``api.nasdaq.com/robots.txt`` -- the host this module calls -- answers::
     Disallow: /
 
 That is the same blanket prohibition that disables every Yahoo source here, and
-this source was added on the strength of a 200 response without the check. Its
-own comment says the intent is to stop *search-engine indexing* rather than API
-use, and ``www.nasdaq.com/robots.txt`` separately disallows ``/api/v1/*`` while
-permitting the rest of the site, so the position is arguable. It is not resolved,
-and it is recorded here rather than left in a chat log. Deciding it is an
-operator call: the standing rule says disable by default, and doing so would
-drop the chain back to two sources.
+this source was added on the strength of a 200 response without the check.
+
+**The two mitigating arguments, and why neither settles it.**
+
+* *"The comment says the intent is to stop search-engine indexing, not API
+  use."* An intent stated in a comment is not the directive. The directive is
+  ``User-agent: * / Disallow: /``, and reading a comment as a carve-out is
+  reading the half that suits us.
+* *"``www.nasdaq.com/robots.txt`` disallows only ``/api/v1/*`` and permits the
+  rest of the site."* True -- line 77 is ``Disallow: /api/v1/*`` -- and it was
+  quoted here without the rest of that file, which also sets ``User-agent: *``
+  / ``Crawl-delay: 30``. A mitigating citation that quotes the permissive half
+  and drops the rate limit is not a complete reading. And it governs
+  ``www.nasdaq.com``, a **different host** from the one this module calls, so
+  it does not bind ``api.nasdaq.com`` either way -- which cuts against using it
+  as a defence at all.
+
+So this source is off unless the operator turns it on, which is what the
+standing rule requires of a source that is not clearly permitted. It is a real
+cost and it is stated rather than hidden: the chain drops to Cboe alone, and
+"no single point of failure" is not satisfied for the data every trade is
+priced from. Recording an unresolved question in a docstring while continuing
+to call the host is not a neutral position -- it is the call, made silently.
+
+Set ``TBOT_ALLOW_NASDAQ=true`` to override, as was done for Cboe. The parser,
+the clamp and the recorded book are unaffected: this gate is on the network
+call and on the source list, never on reading what is already on disk.
 
 Three things this source demands care about:
 
@@ -72,8 +94,8 @@ from tbot.market_calendar import ET, session_for
 
 log = logging.getLogger(__name__)
 
-__all__ = ["ASSUMED_DELAY_S", "NasdaqChainClient", "parse_nasdaq",
-           "quotes_struck_at"]
+__all__ = ["ASSUMED_DELAY_S", "NasdaqChainClient", "nasdaq_allowed",
+           "parse_nasdaq", "quotes_struck_at"]
 
 _URL = "https://api.nasdaq.com/api/quote/{symbol}/option-chain"
 
@@ -831,8 +853,47 @@ def parse_nasdaq(payload: dict, *, symbol: str, ingest_ts: dt.datetime,
     )
 
 
+def nasdaq_allowed(env: dict | None = None) -> bool:
+    """Whether the operator has accepted the Nasdaq terms risk for the chain.
+
+    ``api.nasdaq.com/robots.txt`` is a blanket ``User-agent: *`` /
+    ``Disallow: /`` -- re-fetched 2026-09-21, HTTP/2 200, last modified
+    2026-02-25. The standing rule is that such a source is disabled by default
+    with the reason stated in code, so this returns False unless the operator
+    sets ``TBOT_ALLOW_NASDAQ``.
+
+    **What turning it off costs, stated rather than discovered.** This is the
+    third chain source, added after Yahoo began returning 429 on every request.
+    Without it the chain is Cboe alone, so a Cboe outage is a chain outage and
+    the router has nothing to choose between. That is a real regression against
+    "no single point of failure" -- and it is the operator's call to make
+    knowingly, not one made silently by leaving an unresolved terms question in
+    a docstring while the code kept calling the host every cycle.
+
+    Reading the recorded book is NOT gated: the parquet on disk was lawfully
+    obtained under the operator's own earlier decision, and refusing to read it
+    would destroy a record rather than stop a request.
+    """
+    import os
+
+    source = os.environ if env is None else env
+    return source.get("TBOT_ALLOW_NASDAQ", "").strip().lower() in (
+        "1", "true", "yes")
+
+
 class NasdaqChainClient:
-    """Fetches the whole chain in one request."""
+    """Fetches the whole chain in one request.
+
+    Refuses to make the request at all unless :func:`nasdaq_allowed`. The gate
+    is here as well as in ``CHAIN_SOURCES`` because a source list is a policy
+    statement and this is the only place the socket is actually opened: a
+    caller that constructs this client directly -- ``app.py`` does -- would
+    otherwise walk straight past the policy.
+    """
+
+    # Logged once per process, not once per cycle: a 60-second loop would
+    # otherwise write 1,440 identical lines a day.
+    _refusal_logged = False
 
     def __init__(self, *, timeout_s: float = 40.0,
                  client: httpx.Client | None = None):
@@ -851,6 +912,17 @@ class NasdaqChainClient:
         that was only consulting it for redundancy.
         """
         now = ingest_ts or dt.datetime.now(dt.UTC)
+        if not nasdaq_allowed():
+            # Not an error and not a health event: a source the operator has
+            # not armed simply does not answer, exactly as a disabled
+            # `SourceSpec` does. A cycle never raises.
+            if not NasdaqChainClient._refusal_logged:
+                NasdaqChainClient._refusal_logged = True
+                log.info("nasdaq_chain not fetched: api.nasdaq.com/robots.txt "
+                         "is User-agent: * / Disallow: / , so this source is "
+                         "disabled by default. Set TBOT_ALLOW_NASDAQ=true to "
+                         "override.")
+            return None
         try:
             resp = self._client.get(
                 _URL.format(symbol=symbol),

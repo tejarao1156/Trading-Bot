@@ -55,6 +55,21 @@ EARLY_CLOSE_DAY = dt.date(2026, 11, 27)
 CLOSURE_MONDAY = dt.date(2026, 7, 6)
 
 
+
+@pytest.fixture
+def nasdaq_armed(monkeypatch):
+    """Arm the Nasdaq client for tests about PARSING rather than about policy.
+
+    ``api.nasdaq.com/robots.txt`` is a blanket ``User-agent: *`` /
+    ``Disallow: /``, so ``NasdaqChainClient.fetch`` refuses before the socket
+    unless ``TBOT_ALLOW_NASDAQ`` is set. Nothing here reaches a network -- the
+    transport is a mock -- but the gate is on the call and not on the response,
+    which is the whole point of it. The policy has its own test in
+    ``test_a_source_that_answers_is_not_a_source_we_are_permitted_to_call.py``.
+    """
+    monkeypatch.setenv("TBOT_ALLOW_NASDAQ", "true")
+
+
 def _row(**kw) -> dict:
     """One strike row in the shape the 2026-09-09 capture publishes."""
     base = {
@@ -272,6 +287,7 @@ def test_a_frozen_book_is_priced_at_one_instant_however_late_it_is_fetched():
     assert [q.vega for q in first.quotes] == [q.vega for q in later.quotes]
 
 
+@pytest.mark.usefixtures("nasdaq_armed")
 def test_the_parity_spot_of_a_frozen_book_drifted_with_the_wall_clock():
     """``implied_spot`` discounts the strike, so it needs the pricing instant.
 

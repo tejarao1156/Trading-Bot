@@ -77,7 +77,7 @@ from tbot.data.bars import (
 from tbot.data.chain import ChainSnapshot
 from tbot.data.chain_router import ChainRouter, SourceNotDue
 from tbot.data.fetch import Fetcher
-from tbot.data.nasdaq_chain import NasdaqChainClient
+from tbot.data.nasdaq_chain import NasdaqChainClient, nasdaq_allowed
 from tbot.data.news import NewsCluster, NewsItem
 from tbot.data.quote import StockAnalysisQuoteClient
 from tbot.data.quote_overlay import apply_overlay as apply_quote_overlay
@@ -3642,6 +3642,20 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         # better than what it replaces, because the prior snapshot's spot came
         # from Cboe, whose *own* prices are fifteen minutes delayed.
         #
+        # Switched off, this RAISES rather than returning None -- the same
+        # distinction `_yahoo` above is written for, and for the same measured
+        # reason. A None makes the router record "no data", `get_chain` turns
+        # that into a health failure for a source nothing asked, any impaired
+        # source caps the ladder at L3_REDUCED, and the bot runs at half size
+        # under a 0.75 confidence ceiling. That happened once already, for 21
+        # consecutive fake failures on 2026-09-09. A source we chose not to
+        # call is not evidence that the system is degraded.
+        if not nasdaq_allowed():
+            raise SourceNotDue(
+                "switched off: api.nasdaq.com/robots.txt is User-agent: * / "
+                "Disallow: / , so it is never asked. TBOT_ALLOW_NASDAQ=true "
+                "to override")
+
         # Still not a guess: if neither a bar nor a prior chain is available the
         # source stays unavailable, because inventing a spot would mis-solve the
         # implied volatility of every contract in the book.
