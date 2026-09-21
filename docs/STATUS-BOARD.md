@@ -128,12 +128,18 @@ is frozen at import, so a `.env` read after startup cannot arm it.
 | contracts **usable** | 2,269 | **4,715** — 2.08× more |
 | vendor publish cadence, median | **60s** | 171s |
 | same, p90 | **120s** | 480s |
-| assumed delay | 900s | 945s |
+| effective age the gate sees, median | **912s** | 988s |
+| same, p90 | **922s** | 1,042s |
+| **over the 1,200s freshness ceiling** | **0.6%** | 2.5% |
 
-**Coverage is not the cost — cadence is.** Cboe publishes **2.08× the usable
-contracts** and carries bid/ask sizes on all 4,674 (Yahoo publishes none), but
-its file advances every ~3 minutes against Nasdaq's ~1. All six unexpired
-contracts this bot has ever traded are present in tonight's Cboe chain.
+**Coverage is not the cost — freshness is, and it is small.** Cboe publishes
+**2.08× the usable contracts** and carries bid/ask sizes on all 4,674 (Yahoo
+publishes none). Its file advances every ~3 minutes against Nasdaq's ~1, which
+lands as a median effective age of 988s against 912s. Measured against
+`assess_data`'s own 1,200s ceiling over 556 recorded RTH snapshots, **2.5% of
+Cboe cycles are refused on freshness against 0.6% of Nasdaq's** — so 97.5% of
+cycles still price normally. All six unexpired contracts this bot has ever
+traded are present in tonight's Cboe chain.
 
 **The real cost is redundancy.** With Yahoo and Nasdaq both off on terms
 grounds, Cboe is the *only* chain source, and CLAUDE.md §6's "no single point of
