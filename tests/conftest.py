@@ -158,14 +158,31 @@ def _empty_news_replay_cache():
     cycle harvests them rather than asking twice; one left behind by an earlier
     test would make the next test's poll reuse a stale answer, or skip the
     request the test is about.
-    """
-    from tbot.data.sources import _LAST_ITEMS, _PENDING
 
+    ``_SLOTS_TAKEN`` joins them, and with it the file it is now written to.
+    The shared-host rotation is persisted so that a restart cannot put every
+    contended host back to its first member, which means an unguarded suite
+    run would both *read* the operator's live rotation -- making a test about
+    whose turn it is a test about what the bot did this morning -- and *write*
+    to ``~/.trading-bot`` from a test. ``_SLOT_STATE_PATH`` is set to ``None``,
+    which is the module's own "memory only" setting; a test that is about
+    persistence points it at ``tmp_path`` itself.
+    """
+    from tbot.data import sources
+    from tbot.data.sources import _LAST_ITEMS, _PENDING, _SLOTS_TAKEN
+
+    live_path = sources._SLOT_STATE_PATH
+    sources._SLOT_STATE_PATH = None
+    sources._SLOT_STATE_LOADED = False
     _LAST_ITEMS.clear()
     _PENDING.clear()
+    _SLOTS_TAKEN.clear()
     yield
     _LAST_ITEMS.clear()
     _PENDING.clear()
+    _SLOTS_TAKEN.clear()
+    sources._SLOT_STATE_LOADED = False
+    sources._SLOT_STATE_PATH = live_path
 
 
 @pytest.fixture(autouse=True)
