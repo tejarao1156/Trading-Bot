@@ -342,8 +342,8 @@ def age_at_least_s(claimed_age_s: float | None, now: dt.datetime,
 
     **Those two counts are a running total of a live store and they are stamped
     for that reason.** They read 6,080 and 5,339 when this paragraph was
-    written on 2026-09-19 and they will read higher than 6,155 and 5,413 after
-    Monday's first cycle. What is load-bearing is the *share* -- 0 measured
+    written at 2026-09-19T19:35Z and they will read higher than 6,155 and
+    5,413 after Monday's first cycle. What is load-bearing is the *share* -- 0 measured
     ages out of all of them, 900 seconds claimed on every Nasdaq row -- and
     that is invariant. A count from an open-ended record is only a measurement
     with the instant attached; see

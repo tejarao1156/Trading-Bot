@@ -207,50 +207,92 @@ def quotes_struck_at(ingest_ts: dt.datetime,
     though it had been struck the moment it arrived.
 
     Outside the session the gap is not 900 seconds. It is a whole evening, or a
-    whole weekend: **78.6% of the 1,521,410 Nasdaq rows** in the bot's own
-    recorded option book were solved outside 09:30-16:00 Eastern.
+    whole weekend: **78.9% of the 1,540,583 Nasdaq rows** in the bot's own
+    recorded option book were solved outside 09:30-16:00 Eastern, measured at
+    2026-09-21T01:14Z. (That share is stable; the total is not -- it read
+    1,521,410 on 2026-09-19 and grows with every cycle. See the note on
+    open-ended counts at the end of this docstring.)
 
-    MEASURED against Cboe's published greeks, on the 321 contracts the two
-    sources shared in the tradeable band (1-45 DTE, ``|delta|`` 0.08-0.65).
+    MEASURED against Cboe's published greeks (``greeks_source='vendor'``), on
+    the contracts the two sources shared in the tradeable band -- 1-45 DTE,
+    ``|delta|`` 0.08-0.65 -- replayed from the recorded option book against
+    ``cboe_delayed@2026-09-20T01:47:15``. Reproducible with
+    ``scripts/measure_struck_at_drift.py``.
 
     **The instant is part of the measurement and an earlier draft omitted it**,
     which is why this docstring once said "14x" while the report of the same
     work said "13.6x". Both were real; neither said when. The shipped instant
     drifts away from a book that is frozen at Friday's close, so the ratio
-    grows all weekend. The whole curve, each row a named snapshot replayed from
-    the recorded option book against ``cboe_delayed@2026-09-20T01:47:15``:
+    grows all weekend.
+
+    **And so is the population, which the same draft also omitted.** "The 321
+    contracts the two sources shared in the tradeable band" does not say
+    *whose* delta puts a contract in the band, and the two sources disagree
+    about five of them. Judged on the Nasdaq row's own delta the shared band is
+    **316** contracts; judged on Cboe's published delta it is **321**. The five
+    in dispute are wing contracts sitting on the 0.08 edge -- Nasdaq solves
+    them at 0.0778-0.0798 and Cboe publishes 0.0802-0.0823 -- so each source
+    has them on its own side of the same boundary.
+
+    The band that reaches a candidate is the one the engine applies to the
+    snapshot it is pricing, which is the Nasdaq row's own delta. That is the
+    table:
 
     ======================  =====  ============  ============  ==========
     nasdaq book ingested    n      ``|iv|`` as   ``|iv|``      ratio
     (Eastern)                      shipped       clamped
     ======================  =====  ============  ============  ==========
-    2026-09-19 16:03:49     321    0.0154        0.0016        9.8x
-    2026-09-19 19:49:31     321    0.0182        0.0016        11.5x
-    2026-09-19 23:53:11     321    0.0212        0.0016        13.1x
-    2026-09-20 03:38:34     321    0.0239        0.0017        14.1x
+    2026-09-19 16:03:49     316    0.0154        0.0016        9.8x
+    2026-09-19 19:49:31     316    0.0183        0.0016        11.2x
+    2026-09-19 23:53:11     316    0.0212        0.0017        12.5x
+    2026-09-20 03:38:34     316    0.0240        0.0017        13.8x
     ======================  =====  ============  ============  ==========
+
+    On the Cboe-delta band the same four books read 9.8x / 11.5x / 13.1x /
+    14.1x on n=321, and **that is the table this docstring used to carry**. It
+    is not withdrawn -- it reproduces exactly, to every published decimal --
+    it is relabelled. The ``|iv|`` columns of the two agree to 1e-4 at every
+    instant; five wing contracts out of 321 move only the denominator, and the
+    denominator is 0.0016. That is the whole disagreement: **a ratio whose
+    divisor is a sixteen-thousandth is a lever, and five rows are enough to
+    swing it by 2%.** Neither number was wrong; one of them was unlabelled,
+    and a number without its population is not a measurement.
+
+    Selection was checked rather than assumed: all 316 stay inside the band
+    when repriced at the clamped instant, and so do the same 316 of the 321, so
+    the defect under test is not choosing its own sample.
 
     The clamped column barely moves because the clamp resolves all four of
     those books to the same instant, Friday 2026-09-18 16:00 Eastern. Quote one
-    ratio from this and you are quoting a clock, so: **9.8x to 14.1x across one
+    ratio from this and you are quoting a clock, so: **9.8x to 13.8x across one
     weekend**, and the honest summary is that the error IS the distance between
     ingest and the close, which the clamp removes.
 
-    At the last of those instants, the three candidate pricings side by side:
+    At the last of those instants, the three candidate pricings side by side,
+    on the n=316 band:
 
     ===========================  ===============  ============  ==============
     priced at                    ``|iv|`` median  ``|iv|`` p90  vega / vendor
     ===========================  ===============  ============  ==============
-    ``ingest_ts`` (as shipped)   0.0239           0.0641        0.9394
-    ``ingest_ts`` - 900s         0.0238           0.0635        0.9398
-    the clamp below              **0.0017**       **0.0053**    **0.9931**
+    ``ingest_ts`` (as shipped)   0.0240           0.0644        0.9394
+    ``ingest_ts`` - 900s         0.0238           0.0638        0.9399
+    the clamp below              **0.0017**       **0.0054**    **0.9934**
     ===========================  ===============  ============  ==============
+
+    **The vega column is recomputed at each pricing instant and never read off
+    the recorded book, and that is not a stylistic choice.** ``option_book``'s
+    ``vega`` is exactly 0.0 on all 1,488,364 Nasdaq rows recorded before
+    2026-09-19 -- 96.6% of the book -- because this module wrote a flat
+    ``0.0, vega_known=False`` until the solve was added. Read the column
+    instead and the first two rows of the weekend table above come back as
+    0.0000, which reads as "vega collapsed" rather than "nobody had computed
+    one yet". Unknown is not zero, and the flag is the only thing that says so.
 
     The middle row is why the clamp exists rather than a bare subtraction: over
     a weekend 900 seconds buys nothing. By tenor bucket the worst of it is at
     the front, where this bot trades: at 1-2 DTE (n=14) ``|iv|`` runs 0.0633 to
     0.1133 as shipped across that weekend against 0.0058-0.0062 clamped, and
-    vega is **19.2% to 29.7% low** against 1.0% low. The single "27.5% low"
+    vega is **19.2% to 29.6% low** against 1.0% low. The single "27.5% low"
     this docstring used to carry, and the report's "28.7%", are two points on
     that one drift and neither was labelled with its instant.
 
@@ -273,17 +315,45 @@ def quotes_struck_at(ingest_ts: dt.datetime,
 
     What the recorded book actually contains, recounted: that window holds
     **238 rows across 9 snapshots on 2 days** -- 145 of them in the traded band
-    -- out of 1,526,207 Nasdaq rows. **0.0156% of the record.** "Every Nasdaq
-    book" is nine books, and each of the nine shares only **20 to 41** contracts
-    with the previous session's, because the feed publishes a stub during the
-    opening and a full book afterwards. The "0.0% identical" contrast is the
-    comparison of two books.
+    -- out of the 1,540,583 Nasdaq rows in the book at 2026-09-21T01:14Z.
+    **0.0154% of the record.** "Every Nasdaq book" is nine books, because the
+    feed publishes a stub during the opening and a full book afterwards.
+
+    **Two different counts, and an earlier draft quoted one as the other.** It
+    said each of the nine "shares only 20 to 41 contracts with the previous
+    session's". 20-41 is not the shared range; it is the range of the
+    snapshots' OWN row counts. Re-measured over the recorded book, per
+    snapshot, in time order:
+
+    ==========================  =====  ======  ====================
+    nasdaq book (Eastern)       rows   shared  identical, mid for mid
+    ==========================  =====  ======  ====================
+    2026-09-17 09:37:35            41      33  100.0%
+    2026-09-17 09:43:36            37      34  100.0%
+    2026-09-17 09:44:36            37      34  100.0%
+    2026-09-18 09:30:55            21      21  100.0%
+    2026-09-18 09:33:56            20      20  100.0%
+    2026-09-18 09:41:58            20      20  100.0%
+    2026-09-18 09:42:58            20      20  100.0%
+    2026-09-18 09:43:58            21      20  100.0%
+    2026-09-18 09:44:58            21      20  100.0%
+    ==========================  =====  ======  ====================
+
+    So: **20 to 34 shared** contracts, out of books of **20 to 41 rows**
+    totalling 238. The two quantities coincide on six of the nine rows, which
+    is why conflating them survived a reading. On 2026-09-17 they differ by up
+    to 8 -- those books carry rows the previous session's last book did not,
+    and a "shared" count can never include one. The "0.0% identical" contrast
+    is the comparison of two books.
 
     Nine snapshots is below this repository's sample floor of thirty, so it is
     reported as insufficient and **not** as a finding. The direction is
-    striking and is recorded as such -- 100.0% identical on 20-41 shared
+    striking and is recorded as such -- 100.0% identical on **20-34 shared**
     contracts in all nine, then 0.0% on 538-558 shared contracts in the very
     next book, with the spot having moved $9.61 meanwhile -- but nine is nine.
+    (That $9.61 is 2026-09-17's first post-window book against the previous
+    session's last, $367.89 against $358.28; the 2026-09-18 pair moved $3.42.
+    Both re-measured.)
 
     The clamp applies in that window anyway, and this is why: if the window is
     unresolved, the two available readings are "the book may be last session's"
@@ -324,17 +394,37 @@ def quotes_struck_at(ingest_ts: dt.datetime,
 
     Since 2026-09-20 the same 9 snapshots also drive a refusal rather than only
     a lower theo: :attr:`tbot.data.chain.ChainSnapshot.priced_age_s` reports
-    that window as 17.5-17.8 hours old and ``r9_quote_freshness`` refuses it
+    that window as 17.5-17.8 hours old (63,056 s to 63,899 s, re-measured over
+    all nine) and ``r9_quote_freshness`` refuses it
     against a 1,200-second ceiling. That is a consequence of the clamp rather
     than a second judgement -- a book cannot be priced at Thursday's close and
     gated as 900 seconds old -- but it rests on the same nine snapshots and is
     named here so nobody has to find that out from the diff.
 
     **The honest limit.** Intraday this changes almost nothing, and the reason
-    to do it is the record rather than the cycle: over 19,666 in-session rows
-    the solved volatility moves by a median of **0.000153** and vega by
-    **0.04%**. The cost was confined to out-of-session solves and the shortest
-    tenors, and that is where the whole of the 9.8x-14.1x lives.
+    to do it is the record rather than the cycle: over the **196,616**
+    in-session rows of the first bullet above the solved volatility moves by a
+    median of **0.000153** and vega by **0.04%**. (This paragraph said "19,666
+    in-session rows" and the medians beside it are the 196,616 population's,
+    reproduced to the last digit. A dropped digit, not a second measurement --
+    but a reader had no way to tell those apart, and 19,666 is not a population
+    this module ever computed anything over; re-measured 2026-09-21T01:14Z.)
+    The cost was confined to
+    out-of-session solves and the shortest tenors, and that is where the whole
+    of the 9.8x-13.8x lives.
+
+    **On the counts in this docstring, because they are not all the same kind
+    of number.** The populations scoped to a closed window -- 238 rows, 9
+    snapshots, 145 banded rows, 196,616, 196,761, 561 snapshots, n=316, the
+    medians and worst cases over each -- all reproduce exactly, because those
+    days are over and nothing new lands in them. The counts scoped to "the
+    record" do not: this file has carried 1,521,410 and 1,526,207 as the Nasdaq
+    row total in two paragraphs written days apart, and at 2026-09-21T01:14Z it
+    is 1,540,583. A count from an open-ended store is a measurement only with
+    the instant attached, and the share it supports is usually the durable
+    thing. ``scripts/measure_struck_at_drift.py`` recomputes every figure here;
+    ``test_a_figure_from_the_live_store_carries_the_instant_it_was_measured``
+    fails the build if a new one arrives without its instant.
 
     A calendar that cannot answer returns the unclamped instant rather than
     raising: a cycle never raises, and ``ingest_ts - delay_s`` is still strictly
@@ -512,8 +602,10 @@ def _build(root: str, expiry: dt.date, right: str, strike: float, bid: float | N
         # field and stopped being harmless twice over: the per-contract record
         # stores the column, and `app.py` hands it to the learning loop, where
         # a float zero is attributed as a confident $0.00 volatility leg on
-        # every trade this feed ever carried. Nasdaq supplies 5,344 of the
-        # 6,085 chain snapshots in the live store.
+        # every trade this feed ever carried. Nasdaq supplies 5,413 of the
+        # 6,155 chain snapshots in the live store -- 87.9%, read-only at
+        # 2026-09-21T01:07Z; it read 5,344 of 6,085 two days earlier, and the
+        # share is the part that does not move.
         vega=vega, vega_known=vega_known,
     )
 
@@ -683,11 +775,17 @@ def parse_nasdaq(payload: dict, *, symbol: str, ingest_ts: dt.datetime,
         # `solved_rates`. Labelled so a recorded row can never be mistaken for
         # a vendor measurement.
         greeks_source="solved",
-        # And WHEN they were solved, which `greeks_source` cannot say. Every
-        # one of the 1,521,410 Nasdaq rows already on disk was solved at its
-        # own `ingest_ts` and reads back NULL here, so a study can tell the
-        # corrected rows from the ones that need re-deriving instead of
-        # averaging the two.
+        # And WHEN they were solved, which `greeks_source` cannot say. EVERY
+        # Nasdaq row already on disk was solved at its own `ingest_ts` and
+        # reads back absent here, so a study can tell the corrected rows from
+        # the ones that need re-deriving instead of averaging the two.
+        #
+        # "Every" rather than a count, deliberately: this comment said
+        # "1,521,410 Nasdaq rows" and the book held 1,540,583 two days later.
+        # The share is 100% and stays 100% until this code next writes a row,
+        # which it has not yet done -- verified 2026-09-21T01:14Z, the column
+        # is absent from all five date partitions of the recorded book, so no
+        # snapshot has been written since `quotes_struck_at` landed.
         greeks_solved_at=priced_at,
     )
 

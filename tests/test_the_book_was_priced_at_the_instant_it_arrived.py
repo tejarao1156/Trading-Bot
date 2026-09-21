@@ -8,8 +8,9 @@ Two defects, one file, because they meet on the same line of ``_build``:
 
 * ``nasdaq_chain`` solved every implied volatility and every greek at the
   instant the **file arrived**, on a book the same module declares 900 seconds
-  old -- and, outside the session, a whole weekend old. 78.6% of the 1,521,410
-  Nasdaq rows recorded so far were solved outside 09:30-16:00 Eastern.
+  old -- and, outside the session, a whole weekend old. 78.9% of the 1,540,583
+  Nasdaq rows recorded so far were solved outside 09:30-16:00 Eastern
+  (re-measured 2026-09-21T01:14Z; the share holds, the total grows).
 * ``implied_vol`` promised in its docstring to return ``None`` outside the
   no-arbitrage bounds and returned a bracket end instead: ``1.0000000000000002e-04``
   on 162 rows of the captured Cboe book and ``5.0`` on one.
@@ -22,6 +23,7 @@ import gzip
 import json
 import math
 import pathlib
+import re
 
 import pytest
 
@@ -90,6 +92,18 @@ def test_a_weekend_book_is_priced_as_though_the_weekend_had_not_happened():
     vega **5.7% low**; solving at the instant the quotes were struck gives
     **0.0016** and **0.7% low**. A 14x reduction from moving one timestamp.
 
+    **That paragraph is superseded and is kept only because the assertions
+    below are the ones it was written for.** It names neither the instant it
+    was taken at nor whose delta defines its band, and both turn out to move
+    the answer: the labelled replay in
+    :func:`tbot.data.nasdaq_chain.quotes_struck_at` runs 9.8x to 13.8x across
+    the same weekend on the Nasdaq-delta band of 316, and 9.8x to 14.1x on the
+    Cboe-delta band of 321. "14x" is a point on that curve; which point was not
+    recorded, and it is **not verified here**. Read the table, not this
+    sentence. What this test actually checks -- that a Sunday fetch prices at
+    Friday's close, and that the volatility really moves -- does not depend on
+    any of those figures.
+
     Subtracting 900 seconds is not enough and that is the whole reason this
     clamps: over a weekend it gives 0.0221, which is no better than doing
     nothing. The exchange calendar is what makes the answer exact.
@@ -147,10 +161,16 @@ def test_the_first_fifteen_minutes_of_a_session_are_dated_to_the_previous_close(
 def test_a_book_inside_the_session_keeps_the_delay_it_declares():
     """The honest limit: intraday this changes almost nothing, and must not.
 
-    MEASURED over 19,666 in-session rows of the recorded book, moving the
-    pricing instant back 900 seconds moves the solved volatility by a median of
-    **0.000153** and vega by **0.04%**. The clamp must not invent a bigger move
-    than that by reaching for a session boundary that is not there.
+    MEASURED over the 196,616 in-session traded-band rows of the recorded
+    book, moving the pricing instant back 900 seconds moves the solved
+    volatility by a median of **0.000153** and vega by **0.04%**. The clamp
+    must not invent a bigger move than that by reaching for a session boundary
+    that is not there.
+
+    (This said "19,666 in-session rows". The two medians beside it reproduce
+    exactly over 196,616 and over no other population this module computes, so
+    the count was a dropped digit rather than a second measurement. Re-measured
+    2026-09-21T01:14Z.)
     """
     midday = dt.datetime(2026, 9, 17, 11, 0, tzinfo=ET)
     assert quotes_struck_at(midday) == midday - dt.timedelta(
@@ -704,11 +724,37 @@ def test_nine_snapshots_were_reported_as_every_nasdaq_book():
         assert "What the recorded book actually contains" in after, (
             "the withdrawn claim is not followed by the recount")
     for figure in ("238 rows across 9 snapshots on 2 days",
-                   "0.0156% of the record",
                    "below this repository's sample floor of thirty",
-                   "20 to 41",
                    "not** as a finding"):
         assert figure in doc, f"the docstring no longer states {figure!r}"
+
+    # THE SHARED COUNT AND THE ROW COUNT ARE TWO DIFFERENT QUANTITIES, and this
+    # test used to pin the wrong one. It required the string "20 to 41" as the
+    # range each opening-window book "shares ... with the previous session's".
+    # 20-41 is the range of the snapshots' OWN row counts (41, 37, 37, 21, 20,
+    # 20, 20, 21, 21 -- which is where the 238 above comes from). The SHARED
+    # counts are 33, 34, 34, 21, 20, 20, 20, 20, 20: **20 to 34**. Six of the
+    # nine coincide, which is how one range was read as the other, and the test
+    # then froze the mistake in place -- a docstring cannot be corrected while
+    # a test demands the retracted wording.
+    assert "20 to 34 shared" in doc, (
+        "the SHARED range is 20 to 34, re-measured over the recorded option "
+        "book. If this now reads 20 to 41 again, that is the snapshots' own "
+        "row counts, which is a different quantity")
+    assert "20 to 41 rows" in doc, (
+        "the own-row range must be stated beside the shared range, named as "
+        "rows, so the two cannot be read as one number again")
+
+    # The record-wide share is NOT pinned here, on purpose. It read 0.0156% of
+    # 1,526,207 rows when this test was written and 0.0154% of 1,540,583 two
+    # days later, because the denominator grows with every cycle. Pinning it
+    # made the docstring un-correctable and the test a liar the next morning.
+    # What is checked is that whatever share is quoted carries its instant.
+    share = re.search(r"\*\*0\.0\d+% of the record\.\*\*", doc)
+    assert share, "the opening window's share of the record is no longer stated"
+    assert re.search(r"at 2026-\d\d-\d\dT\d\d:\d\dZ", doc), (
+        "a count taken from an open-ended store must name the instant it was "
+        "read at, or it is not a measurement")
 
     # The two populations must be distinguished, not quoted as one.
     assert "196,616" in doc, "the out-of-window population lost its count"
