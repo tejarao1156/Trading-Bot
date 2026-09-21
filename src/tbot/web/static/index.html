@@ -2324,6 +2324,14 @@ function renderDrawdown(d){
   }
   const level=d.halt_level, fe=d.realised_float_equity, mfe=d.float_equity;
   const near=d.distance_to_halt!=null&&d.float!=null&&d.distance_to_halt<=d.float*0.15;
+  // The SECOND latch, served here on purpose. `/api/drawdown` ships it under
+  // `consecutive_losses` because the operator's question is one question --
+  // "may the bot open a position, and if not, what do I run" -- and it was
+  // served for days with zero readers on this page. A latched streak halt
+  // rendered as "Not halted", which is the dashboard asserting a safety
+  // property that had in fact stopped the desk.
+  const s=d.consecutive_losses||null;
+  const sDays=s?(s.days||[]).length:0;
   const rows=[
     ["Float — the only money that trades", money(d.float), ""],
     ["Reserve — swept out, never comes back", money(d.reserve), d.reserve>0?"pos":""],
@@ -2335,6 +2343,14 @@ function renderDrawdown(d){
     ["Further realised loss before the halt", money(d.distance_to_halt),
      d.breached?"bad":near?"warn":""],
   ];
+  if(s){
+    // Shown even at zero, which is the point: "one losing day, and one is not
+    // two" is what an operator needs BEFORE the second day, not after it.
+    rows.push(["Losing days in a row", `${sDays} of ${s.required}`,
+               s.armed?"bad":(sDays>0?"warn":"")]);
+    rows.push([`A losing day is a loss over ${(s.fraction*100).toFixed(0)}% of the float`,
+               money(s.day_threshold_dollars), ""]);
+  }
   kv.innerHTML=rows.map(([a,b,c])=>
     `<dt>${a}</dt><dd${c?` class="${c}"`:""}>${b}</dd>`).join("");
 
@@ -2343,23 +2359,31 @@ function renderDrawdown(d){
   // `d.armed` colours it, not `d.breached`: a latch stands until an operator
   // lifts it, so a book that has since recovered is still a stopped desk. A
   // green bar under a red banner would invite exactly the wrong reading.
+  // Either latch colours it -- a streak halt stops buying just as hard.
   const span=d.float-level;
   const left=span>0?Math.max(0,Math.min(1,(fe-level)/span)):0;
   bar.style.width=(left*100).toFixed(1)+"%";
-  bar.style.background=(d.breached||d.armed)?"var(--bad)":near?"var(--warn)":"var(--good)";
+  bar.style.background=(d.breached||d.armed||(s&&s.armed))?"var(--bad)":near?"var(--warn)":"var(--good)";
 
+  // Two latches, each with its OWN clear command, and running the wrong one
+  // lifts nothing. They are rendered together rather than one returning early,
+  // because when both stand an operator who sees one and runs its command will
+  // believe the desk is free and it will not be.
+  //
+  // Each branch is told whether the OTHER latch stands, because the phrase
+  // "Not halted" beside a standing streak banner is the same false reading in
+  // a different place: it is true of this latch and false of the desk.
+  const ddArmed=d.latched!==null&&!!d.armed;
+  const stArmed=!!(s&&s.latched!==null&&s.armed);
+  const banners=[], notes=[];
   if(d.latched===null){
     // An engine with the numbers and no latch cannot halt. Saying "not halted"
     // would be this page asserting a safety property nobody built.
-    banner.className="halt"; banner.innerHTML="";
-    note.textContent=(d.why||"no drawdown latch is wired")
-      +" — these numbers are a reading, not a control.";
-    return;
-  }
-  if(d.armed){
-    banner.className="halt on";
+    notes.push((d.why||"no drawdown latch is wired")
+      +" — these numbers are a reading, not a control.");
+  } else if(d.armed){
     const armed=d.armed_state||{};
-    banner.innerHTML=`<b>⚠ DRAWDOWN HALT — NO NEW POSITION WILL BE OPENED</b><br>`
+    banners.push(`<b>⚠ DRAWDOWN HALT — NO NEW POSITION WILL BE OPENED</b><br>`
       +`This is <b>not</b> a venue outage. The venue is reachable and `
       +`<b>exits still run</b>: everything held can still be closed. `
       +`What has stopped is buying.`
@@ -2371,26 +2395,67 @@ function renderDrawdown(d){
       +`</span>`
       +`<span class="why">Armed ${esc(String(d.armed_at||"").slice(0,19).replace("T"," "))} UTC. `
       +`It survives restarts and the turn of the trading day, and only you can lift it:`
-      +`<br><b>${esc(d.clear_command||"")}</b></span>`;
-    note.textContent="Read-only, like the rest of this page. There is no button "
-      +"here that lifts a halt — an interface that could act on the bot would be "
-      +"a second path into the market.";
-    return;
+      +`<br><b>${esc(d.clear_command||"")}</b></span>`);
+  } else {
+    // A cleared halt acknowledged ONE drawdown. It arms again below the level
+    // it was cleared at, so "not halted" without that level would describe a
+    // desk as free when it is one loss away from stopping.
+    notes.push((d.cleared_at
+        ? `Last halt cleared ${String(d.cleared_at).slice(0,19).replace("T"," ")} UTC`
+          +`${d.cleared_by?" by "+d.cleared_by:""}`
+          +`${d.resume_below!=null
+              ? `, which acknowledged that drawdown only — it arms again below `
+                +`${money(d.resume_below)}. `
+              : ". "}`
+        : "")
+      +(stArmed
+        ? `The drawdown halt is not the one standing — the banner above is the `
+          +`losing-streak latch, and ${d.clear_command} will not lift it. `
+          +`${money(d.distance_to_halt)} of further realised loss would arm `
+          +`this one as well.`
+        : `Not halted. ${money(d.distance_to_halt)} of further realised loss `
+          +`reaches the halt, which would stop new positions until you run: `
+          +`${d.clear_command}`));
   }
-  banner.className="halt"; banner.innerHTML="";
-  // A cleared halt acknowledged ONE drawdown. It arms again below the level it
-  // was cleared at, so "not halted" without that level would describe a desk as
-  // free when it is one loss away from stopping.
-  note.textContent=(d.cleared_at
-      ? `Last halt cleared ${String(d.cleared_at).slice(0,19).replace("T"," ")} UTC`
-        +`${d.cleared_by?" by "+d.cleared_by:""}`
-        +`${d.resume_below!=null
-            ? `, which acknowledged that drawdown only — it arms again below `
-              +`${money(d.resume_below)}. `
-            : ". "}`
-      : "")
-    +`Not halted. ${money(d.distance_to_halt)} of further realised loss reaches `
-    +`the halt, which would stop new positions until you run: ${d.clear_command}`;
+  if(!s){
+    notes.push("The consecutive-losing-days latch is not being served at all, "
+      +"so this page cannot say whether a streak has stopped the desk.");
+  } else if(s.latched===null){
+    notes.push((s.why||"no losing-streak latch is wired")
+      +" — the day count above is a reading, not a control.");
+  } else if(s.armed){
+    banners.push(`<b>⚠ LOSING-STREAK HALT — NO NEW POSITION WILL BE OPENED</b><br>`
+      +`${sDays} losing days in a row against a limit of ${s.required}. `
+      +`This is a <b>separate latch</b> from the drawdown halt above and `
+      +`<b>clearing that one does not lift this one</b>. Exits still run.`
+      +`<span class="held">lost ${money(s.total_lost)} over `
+      +`${sDays} day${sDays===1?"":"s"} · `
+      +`${(s.total_fraction*100).toFixed(1)}% of the float · a losing day is `
+      +`more than ${money(s.day_threshold_dollars)}`
+      +(s.acknowledged_days&&s.acknowledged_days.length
+        ? ` · ${s.acknowledged_days.length} day(s) already acknowledged` : "")
+      +`</span>`
+      +`<span class="why">Armed ${esc(String(s.armed_at||"").slice(0,19).replace("T"," "))} UTC. `
+      +`${esc(s.reason||"")}`
+      +`<br><b>${esc(s.clear_command||"")}</b></span>`);
+  } else {
+    notes.push(sDays>0
+      ? `${sDays} losing day${sDays===1?"":"s"} of the ${s.required} that arm `
+        +`the streak halt${s.acknowledged_days&&s.acknowledged_days.length
+            ? ` (${s.acknowledged_days.length} already acknowledged)` : ""}.`
+      : (ddArmed
+        ? `The losing-streak latch is not the one standing — ${s.required} `
+          +`losing days in a row would arm it, and none are running.`
+        : `No losing streak running. ${s.required} losing days in a row would `
+          +`stop new positions until you run: ${s.clear_command}`));
+  }
+  banner.className=banners.length?"halt on":"halt";
+  banner.innerHTML=banners.join('<hr style="border:0;border-top:1px solid currentColor;opacity:.3;margin:8px 0">');
+  note.textContent=banners.length
+    ? "Read-only, like the rest of this page. There is no button here that "
+      +"lifts a halt — an interface that could act on the bot would be a "
+      +"second path into the market. "+notes.join(" ")
+    : notes.join(" ");
 }
 
 // How far, never which way. A direction call was measured at 0.5019 against a
