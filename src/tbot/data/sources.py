@@ -847,10 +847,20 @@ def parse_ir_tesla(body: bytes, source: str = "ir_tesla") -> list[NewsItem]:
         2026-07-17 13:45 ET  Q2 2026 Earnings Consensus
         2026-07-22 15:57 ET  Tesla Releases Second Quarter 2026 Financial Results
 
-    **20.1 items a year, 3 of 5 of them inside 09:30-16:00 Eastern.** That is
-    the whole of it and it must not be sold as more: every one of those dates
-    is announced weeks ahead, so this source is fast on events the market has
-    already had a quarter to price. The shock research in this repository
+    **20.1 items a year, and between 4.0 and 12.0 of them inside
+    09:30-16:00 Eastern.** Five observations is the whole sample, below the
+    thirty this repository requires before a statistic is a finding, so both
+    numbers are reported as insufficient rather than as measurements. The
+    range is not hedging: three of the five carry an in-session timestamp,
+    but two of those are the "Financial Results" releases stamped 15:39 and
+    15:57 ET, and Tesla reports after the close -- see the paragraph below on
+    what that stamp probably is. Take the stamps at face value and it is 12 a
+    year; read them as node creation and it is 4.
+
+    None of it must be sold as more: every one of those dates is announced
+    weeks ahead, so this source is fast on events the market has already had a
+    quarter to price, and a shared cache with ``max-age=3600`` sits in front
+    of the feed, so how fast is itself unmeasured. The shock research in this repository
     measured buying fast moves at 42-46% against a ~53% break-even, in every
     bucket. What this buys is not an edge. It is the removal of a structural
     block: without a first-party origin the bot cannot reach the 0.40 bar on
@@ -1536,7 +1546,14 @@ NEWS_SOURCES: list[SourceSpec] = [
                      "is 65 -- a staleness limit built on the p90 would call "
                      "this dead every quarter. sparse=True means nothing "
                      "reads it for health anyway; it is here as the honest "
-                     "number. 20.1 items a year, 3 of 5 inside RTH."),
+                     "number. 20.1 items a year from a sample of FIVE, which "
+                     "is below the thirty-observation floor and is reported "
+                     "as insufficient, not as a finding; 3 of the 5 carry an "
+                     "in-session stamp, but two of those three are the "
+                     "after-the-close Financial Results releases stamped "
+                     "15:39 and 15:57 ET, so the in-RTH rate is somewhere "
+                     "between 4.0 and 12.0 a year and nobody has watched a "
+                     "live publication to settle it."),
                ),
 ]
 

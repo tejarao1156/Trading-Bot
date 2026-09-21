@@ -280,13 +280,32 @@ Tesla announcement until a second outlet rewrote it, a median 1,046 seconds
 later, by which time it was confirming a move that had already happened.
 
 It is **not** a promise of profit, and the honest reading cuts the other way.
-Measured on the live feed, this source carries 20.1 items a year, 3 of 5
-inside a session, and every one of those dates is published weeks ahead -- so
-it fires fast on events the market has had a quarter to price. This
-repository's own shock research measured buying fast moves at 42-46% against a
-~53% break-even, in every bucket. The sources that would carry an *unscheduled*
-Tesla shock are X and Truth Social, and both prohibit automated access
-outright.
+Measured on the live feed 2026-09-21, this source carried five press releases
+across 91 days -- **20.1 items a year** -- and the whole sample is those five,
+which is below this repository's sample floor of thirty and is reported as
+insufficient rather than as a finding.
+
+Of the five, three carry a timestamp inside 09:30-16:00 Eastern, which reads as
+**12.0 in-session items a year**. That number should not be used without the
+caveat beside it: two of the three are "Tesla Releases ... Financial Results",
+stamped 15:39 and 15:57 ET, and Tesla reports *after* the close. The consistent
+reading is that Drupal stamps node creation, so the page is built minutes
+before it goes live -- which would make the honest in-session count **one of
+five, about 4.0 a year**. Somewhere between 4 and 12; nobody here has watched a
+live publication, and until someone does, that range is the answer.
+
+Every one of those dates is announced weeks ahead, so this fires fast on events
+the market has had a quarter to price, and a shared cache with
+``Cache-Control: max-age=3600`` sits in front of the feed, so even the "fast"
+is unmeasured. This repository's own shock research measured buying fast moves
+at 42-46% against a ~53% break-even, in every bucket. **A faster source that
+fires on moves already made is worse than a slow one**, and nothing measured
+here rules that out. The sources that would carry an *unscheduled* Tesla shock
+are X and Truth Social, and both prohibit automated access outright.
+
+**And as shipped it carries nothing at all**: Tesla's terms could not be read,
+so `ir_tesla_allowed` is false unless the operator sets it, and this set drops
+the name with it.
 """
 
 FILING_SOURCES = frozenset({"sec_edgar"})
