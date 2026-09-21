@@ -72,23 +72,42 @@ class _Refuses:
         pass
 
 
-def test_the_default_is_off(monkeypatch):
+def test_the_default_is_off():
     """Not clearly permitted means off, without the operator doing anything."""
-    monkeypatch.delenv("TBOT_ALLOW_NASDAQ", raising=False)
-    assert nasdaq_allowed() is False
+    assert nasdaq_allowed({}) is False
+    assert nasdaq_allowed() is False, (
+        "the suite must run with TBOT_ALLOW_NASDAQ unset, and the frozen "
+        "import-time value must be False there")
 
 
 @pytest.mark.parametrize("value", ["1", "true", "TRUE", "yes", " true "])
-def test_the_operator_can_still_turn_it_on(value, monkeypatch):
+def test_the_operator_can_still_turn_it_on(value):
     """A disabled source is a decision the operator may reverse knowingly."""
-    monkeypatch.setenv("TBOT_ALLOW_NASDAQ", value)
-    assert nasdaq_allowed() is True
+    assert nasdaq_allowed({"TBOT_ALLOW_NASDAQ": value}) is True
 
 
 @pytest.mark.parametrize("value", ["", "0", "false", "no", "maybe"])
-def test_nothing_but_an_explicit_yes_arms_it(value, monkeypatch):
-    monkeypatch.setenv("TBOT_ALLOW_NASDAQ", value)
-    assert nasdaq_allowed() is False
+def test_nothing_but_an_explicit_yes_arms_it(value):
+    assert nasdaq_allowed({"TBOT_ALLOW_NASDAQ": value}) is False
+
+
+def test_setting_it_after_import_does_not_arm_it(monkeypatch):
+    """THE SPLIT THIS CLOSES, and it was in my own first draft of this gate.
+
+    ``CHAIN_SOURCES`` is built at import and freezes its ``enabled`` flag
+    there. ``app.build`` calls ``load_dotenv()`` and only then constructs the
+    client. So a client that read ``os.environ`` live would be armed by a
+    ``TBOT_ALLOW_NASDAQ`` in ``.env`` while the source list stayed disabled --
+    one decision with two answers, and the permissive one winning: the host
+    called while the policy said it must not be.
+
+    The same ordering is the stated safety property behind
+    ``app._WEBULL_ARMED_AT_START``. One frozen value, read by both.
+    """
+    monkeypatch.setenv("TBOT_ALLOW_NASDAQ", "true")
+    assert nasdaq_allowed() is False, (
+        "arming must be a HOST decision taken before import, not a file read "
+        "afterwards. Set it in the launchd plist or the shell, not only .env")
 
 
 def test_the_client_makes_no_request_when_it_is_not_armed(monkeypatch):
@@ -97,7 +116,6 @@ def test_the_client_makes_no_request_when_it_is_not_armed(monkeypatch):
     ``app.py`` builds ``NasdaqChainClient()`` directly, so a gate that lived
     only in ``CHAIN_SOURCES`` would be a policy nobody enforced.
     """
-    monkeypatch.delenv("TBOT_ALLOW_NASDAQ", raising=False)
     monkeypatch.setattr(NasdaqChainClient, "_refusal_logged", False)
     transport = _Refuses()
 
@@ -108,9 +126,8 @@ def test_the_client_makes_no_request_when_it_is_not_armed(monkeypatch):
     assert transport.calls == 0
 
 
-def test_the_source_list_agrees_with_the_client(monkeypatch):
+def test_the_source_list_agrees_with_the_client():
     """One decision, not two that can drift apart."""
-    monkeypatch.delenv("TBOT_ALLOW_NASDAQ", raising=False)
     from tbot.data.sources import CHAIN_SOURCES
 
     spec = next(s for s in CHAIN_SOURCES if s.name == "nasdaq_chain")
@@ -212,7 +229,9 @@ def test_the_router_is_told_not_asked_rather_than_failed():
         "return None. None is recorded as a failure, an impaired source caps "
         "the ladder at L3_REDUCED, and the bot halves its size over a source "
         "nothing asked")
-    assert "nasdaq_allowed()" in body
+    assert "nasdaq_enabled" in body, (
+        "_nasdaq must read the SAME frozen spec the health layer reads, the "
+        "way _yahoo does -- not os.environ after load_dotenv has run")
     at_none = body.index("return None")
     at_raise = body.index("raise SourceNotDue")
     assert at_raise < at_none, (

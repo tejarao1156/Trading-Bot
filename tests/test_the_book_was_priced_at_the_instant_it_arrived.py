@@ -66,8 +66,14 @@ def nasdaq_armed(monkeypatch):
     transport is a mock -- but the gate is on the call and not on the response,
     which is the whole point of it. The policy has its own test in
     ``test_a_source_that_answers_is_not_a_source_we_are_permitted_to_call.py``.
+
+    The flag is frozen at import -- deliberately, so a ``.env`` read after
+    startup cannot arm a forbidden host -- so this patches the module
+    attribute rather than the environment.
     """
-    monkeypatch.setenv("TBOT_ALLOW_NASDAQ", "true")
+    from tbot.data import nasdaq_chain as module
+
+    monkeypatch.setattr(module, "_ARMED_AT_IMPORT", True)
 
 
 def _row(**kw) -> dict:

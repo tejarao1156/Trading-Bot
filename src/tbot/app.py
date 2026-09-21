@@ -77,7 +77,7 @@ from tbot.data.bars import (
 from tbot.data.chain import ChainSnapshot
 from tbot.data.chain_router import ChainRouter, SourceNotDue
 from tbot.data.fetch import Fetcher
-from tbot.data.nasdaq_chain import NasdaqChainClient, nasdaq_allowed
+from tbot.data.nasdaq_chain import NasdaqChainClient
 from tbot.data.news import NewsCluster, NewsItem
 from tbot.data.quote import StockAnalysisQuoteClient
 from tbot.data.quote_overlay import apply_overlay as apply_quote_overlay
@@ -3141,6 +3141,14 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     yahoo = YahooChainClient()
     nasdaq = NasdaqChainClient()
     yahoo_enabled = any(s.name == "yahoo_chain" and s.enabled for s in CHAIN_SOURCES)
+    # Read off the SAME spec the health layer and `fetch_chain` read, exactly
+    # as `yahoo_enabled` above is. Calling `nasdaq_allowed()` here instead
+    # would read `os.environ` AFTER `load_dotenv()` ran at the top of `build`,
+    # so a `TBOT_ALLOW_NASDAQ` in `.env` would arm this call site while leaving
+    # the source list disabled -- one decision, two answers, and the permissive
+    # one winning.
+    nasdaq_enabled = any(s.name == "nasdaq_chain" and s.enabled
+                         for s in CHAIN_SOURCES)
 
     # The news stage: every enabled feed at once, under one wall clock.
     #
@@ -3650,7 +3658,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         # under a 0.75 confidence ceiling. That happened once already, for 21
         # consecutive fake failures on 2026-09-09. A source we chose not to
         # call is not evidence that the system is degraded.
-        if not nasdaq_allowed():
+        if not nasdaq_enabled:
             raise SourceNotDue(
                 "switched off: api.nasdaq.com/robots.txt is User-agent: * / "
                 "Disallow: / , so it is never asked. TBOT_ALLOW_NASDAQ=true "

@@ -75,6 +75,7 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import os
 import re
 
 import httpx
@@ -853,14 +854,41 @@ def parse_nasdaq(payload: dict, *, symbol: str, ingest_ts: dt.datetime,
     )
 
 
+def _truthy(raw: str) -> bool:
+    return raw.strip().lower() in ("1", "true", "yes")
+
+
+#: Was this source armed by the HOST, before anything read a file?
+#:
+#: Read at import, which is before ``app.build`` calls ``load_dotenv()`` and
+#: therefore before ``.env`` has been merged into ``os.environ``. That ordering
+#: is the safety property, and it is the same one ``_WEBULL_ARMED_AT_START``
+#: exists for: a switch read after the merge would let a ``.env`` file point
+#: this bot at a host whose robots.txt forbids it, on the next unattended
+#: restart, with nobody having decided anything.
+#:
+#: It also makes the two gates agree BY CONSTRUCTION. ``CHAIN_SOURCES`` is
+#: built at import and freezes its ``enabled`` flag there; if the client read
+#: the live environment instead, a ``TBOT_ALLOW_NASDAQ`` in ``.env`` would arm
+#: the client while leaving the source list disabled -- the host called while
+#: the policy said otherwise, which is the permissive half of a split decision
+#: winning. One frozen value, read by both.
+_ARMED_AT_IMPORT: bool = _truthy(os.environ.get("TBOT_ALLOW_NASDAQ", ""))
+
+
 def nasdaq_allowed(env: dict | None = None) -> bool:
     """Whether the operator has accepted the Nasdaq terms risk for the chain.
 
     ``api.nasdaq.com/robots.txt`` is a blanket ``User-agent: *`` /
     ``Disallow: /`` -- re-fetched 2026-09-21, HTTP/2 200, last modified
     2026-02-25. The standing rule is that such a source is disabled by default
-    with the reason stated in code, so this returns False unless the operator
-    sets ``TBOT_ALLOW_NASDAQ``.
+    with the reason stated in code, so this is False unless the operator sets
+    ``TBOT_ALLOW_NASDAQ`` **in the process environment**, not only in ``.env``:
+    see :data:`_ARMED_AT_IMPORT` for why that distinction is the safety
+    property rather than an inconvenience.
+
+    ``env`` is for tests and for callers that hold their own mapping; with it
+    the answer is computed fresh from that mapping.
 
     **What turning it off costs, stated rather than discovered.** This is the
     third chain source, added after Yahoo began returning 429 on every request.
@@ -874,11 +902,9 @@ def nasdaq_allowed(env: dict | None = None) -> bool:
     obtained under the operator's own earlier decision, and refusing to read it
     would destroy a record rather than stop a request.
     """
-    import os
-
-    source = os.environ if env is None else env
-    return source.get("TBOT_ALLOW_NASDAQ", "").strip().lower() in (
-        "1", "true", "yes")
+    if env is not None:
+        return _truthy(env.get("TBOT_ALLOW_NASDAQ", ""))
+    return _ARMED_AT_IMPORT
 
 
 class NasdaqChainClient:
