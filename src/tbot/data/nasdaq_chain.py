@@ -43,6 +43,30 @@ this source was added on the strength of a 200 response without the check.
   it does not bind ``api.nasdaq.com`` either way -- which cuts against using it
   as a defence at all.
 
+**And robots.txt turns out to be the weaker of the two prohibitions.**
+``https://www.nasdaq.com/legal`` -- fetched 2026-09-21T03:13Z, HTTP/2 200, the
+site's own Terms of Service -- says, verbatim, that you agree to::
+
+    Not access or use the Service, or any process, whether automated or
+    manual, to capture data or content from the Service [...]
+
+and, separately::
+
+    You agree not to use, copy, or extract any part of the Content, including
+    but not limited to text, images, data, code, databases, [...] for the
+    purpose of training, coding or development of artificial intelligence
+    systems, machine learning models, or any other form of data analysis
+    software without Nasdaq's express written permission, including, but not
+    limited to, scraping, data mining, and the use of any automated or manual
+    process to capture or compile content for the purposes mentioned above.
+
+That is not an arguable position. It names automated capture, it names data
+analysis software, and this module is a program that captures the option chain
+every sixty seconds to feed a trading model. The robots.txt debate above is
+moot beside it, and is kept only because the debate itself is the lesson: a
+source that answers is not a source you are permitted to use, and the check
+costs one request.
+
 So this source is off unless the operator turns it on, which is what the
 standing rule requires of a source that is not clearly permitted. It is a real
 cost and it is stated rather than hidden: the chain drops to Cboe alone, and

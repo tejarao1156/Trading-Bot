@@ -1190,7 +1190,13 @@ CHAIN_SOURCES: list[SourceSpec] = [
         expected_gap_s=900,
         enabled=_nasdaq_allowed(),
         critical=False,
-        note=("DISABLED by the terms-of-service rule: api.nasdaq.com/robots.txt "
+        note=("DISABLED by the terms-of-service rule. www.nasdaq.com/legal "
+              "(fetched 2026-09-21, HTTP 200) forbids 'any process, whether "
+              "automated or manual, to capture data or content from the "
+              "Service' and separately forbids extraction for 'development "
+              "of artificial intelligence systems, machine learning models, "
+              "or any other form of data analysis software'. And "
+              "api.nasdaq.com/robots.txt "
               "is a blanket User-agent: * / Disallow: / , re-fetched "
               "2026-09-21 (HTTP 200, last modified 2026-02-25). Set "
               "TBOT_ALLOW_NASDAQ=true to override. The mitigating citation this "

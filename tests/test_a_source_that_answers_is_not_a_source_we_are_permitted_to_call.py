@@ -136,6 +136,9 @@ def test_the_source_list_agrees_with_the_client():
         "a disabled source must say in its own note how to turn it on and why "
         "it is off, or the next reader finds a dead source and no reason")
     assert "robots.txt" in spec.note
+    assert "nasdaq.com/legal" in spec.note, (
+        "the source list must carry the stronger prohibition too, or a reader "
+        "who only ever sees this list thinks the question is about robots.txt")
 
 
 def test_arming_it_enables_the_source_list_too():
@@ -183,6 +186,18 @@ def test_the_docstring_states_the_decision_and_not_an_open_question():
         "www.nasdaq.com is not api.nasdaq.com, and that is the reason the "
         "citation cannot be a defence at all")
     assert "TBOT_ALLOW_NASDAQ" in doc
+    assert "www.nasdaq.com/legal" in doc, (
+        "robots.txt is the weaker of the two prohibitions and the module must "
+        "say so. Nasdaq's own Terms forbid 'any process, whether automated or "
+        "manual, to capture data or content from the Service', and separately "
+        "forbid extraction for 'development of artificial intelligence "
+        "systems, machine learning models, or any other form of data analysis "
+        "software'. That is not an arguable position and it must not be "
+        "reduced back to a robots.txt debate")
+    flat = " ".join(doc.split())
+    assert "whether automated or manual, to capture data or content" in flat, (
+        "quote the operative sentence, not a paraphrase of it")
+    assert "machine learning models" in flat
 
 
 def test_reading_the_recorded_book_is_not_gated():
