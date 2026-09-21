@@ -2,8 +2,14 @@
 
 Everything that already works is in [`DONE.md`](DONE.md). This file is gaps only.
 
-Verified live 2026-09-19 21:3x ET. `main` green, ruff clean, suite exit 0,
-service live, equity **$1,103.9507**.
+Verified live **2026-09-21 00:1x ET**. `main` green, ruff clean, suite exit 0
+on **3,673 tests**, service live, equity **$1,103.95**.
+
+**Merged since the last board:** Block R (every figure carries the instant it
+was measured; the Nasdaq terms gate), Block N (Tesla's own IR feed, shipped
+off because its terms could not be read), and three wiring fixes — the opening
+drive's seven unbounded numbers, a latched streak halt that rendered as "Not
+halted", and an endpoint guard a `//` comment could satisfy.
 
 **Jump to what fixes it:** [🅆 Webull](#-webull) · [🅳 Databento](#-databento) ·
 [📰 News sources](#-news-sources--the-binding-constraint) ·
@@ -85,6 +91,73 @@ in the number. No dollar error to quantify.
 
 It says 13 trades / 4 days / Wilson 12.68% / breakeven 25.30%. Live: **12 / 3 /
 13.81% / 19.50%**. This board matches the live system; PENDING.md does not.
+
+---
+
+# 🟥 ONE DECISION IS YOURS, AND IT TAKES EFFECT AT **07:00 ET** BY ITSELF
+
+`ai.wybe.tbot.morning-restart` kickstarts the service at **06:00 CDT / 07:00 ET**.
+That restart loads the merged code, and the merged code **does not call Nasdaq**.
+
+**Why.** An audit read Nasdaq's own documents rather than trusting this repo's
+account of them. `https://api.nasdaq.com/robots.txt` — the host the chain client
+actually calls — is `User-agent: *` / `Disallow: /`, a blanket prohibition. The
+mitigation in our code cited `www.nasdaq.com/robots.txt`, which is **a different
+host** and therefore binds neither way, and it omitted that file's own
+`Crawl-delay: 30`. Decisive and not previously on the table:
+`https://www.nasdaq.com/legal`, fetched 2026-09-21T03:13Z, forbids
+
+> "any process, whether automated or manual, to capture data or content from the
+> Service"
+
+and separately forbids extraction "for the purpose of training, coding or
+development of artificial intelligence systems, machine learning models, or any
+other form of data analysis software". This bot captures the option chain every
+sixty seconds to feed a trading model. It is named twice.
+
+CLAUDE.md §8 says a source that prohibits automated access ships **off by
+default with the reason in code**, and that is what merged. `TBOT_ALLOW_NASDAQ`
+is frozen at import, so a `.env` read after startup cannot arm it.
+
+### What Cboe-only actually costs — measured, not assumed
+
+| per RTH snapshot | `nasdaq_chain` | `cboe_delayed` |
+|---|---|---|
+| snapshots recorded | 1,353 | 556 |
+| contracts seen | 2,269 | **4,931** |
+| contracts **usable** | 2,269 | **4,715** — 2.08× more |
+| vendor publish cadence, median | **60s** | 171s |
+| same, p90 | **120s** | 480s |
+| assumed delay | 900s | 945s |
+
+**Coverage is not the cost — cadence is.** Cboe publishes **2.08× the usable
+contracts** and carries bid/ask sizes on all 4,674 (Yahoo publishes none), but
+its file advances every ~3 minutes against Nasdaq's ~1. All six unexpired
+contracts this bot has ever traded are present in tonight's Cboe chain.
+
+**The real cost is redundancy.** With Yahoo and Nasdaq both off on terms
+grounds, Cboe is the *only* chain source, and CLAUDE.md §6's "no single point of
+failure" is no longer satisfied for the data every trade is priced from.
+
+**Proven in a live process, not only in tests.** A blue-green boot on port 8799
+with its own `TBOT_DATA_DIR` and a copy of the ledger came up clean:
+**0 calls to `api.nasdaq.com`, 1 to `cdn.cboe.com`.**
+
+### If you want Nasdaq back, this is the whole change
+
+Add to `EnvironmentVariables` in `~/Library/LaunchAgents/ai.wybe.tbot.plist`:
+
+```xml
+<key>TBOT_ALLOW_NASDAQ</key>
+<string>true</string>
+```
+
+then `launchctl kickstart -k gui/501/ai.wybe.tbot`. **`.env` alone will not do
+it, deliberately** — the value is frozen at import so a file read after startup
+cannot arm a host the policy forbids, which is the same safety property
+`_WEBULL_ARMED_AT_START` exists for.
+
+**I did not set it.** It is a terms decision and the repo rule puts it with you.
 
 ---
 
