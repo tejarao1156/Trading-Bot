@@ -61,3 +61,6 @@ htmlcov/
 # Rotated copies of the same file. `webull_*.log` does not match
 # `webull_trade_sdk.log.2026-09-14_00`, so one appeared untracked.
 webull_*.log.*
+
+# Rewritten every 60s by the status loop; a churning file is not history.
+docs/LIVE-STATUS.md
