@@ -78,8 +78,8 @@ def the_guard_is_scoped_to_the_files_it_was_written_beside() -> int:
     spec.loader.exec_module(guard)
 
     watched = {p.name for p in guard.WATCHED}
-    wide = sorted((ROOT / "src").rglob("*.py")) + [
-        ROOT / "src" / "tbot" / "web" / "static" / "index.html"]
+    wide = [*sorted((ROOT / "src").rglob("*.py")),
+            ROOT / "src" / "tbot" / "web" / "static" / "index.html"]
 
     totals: dict[str, list[str]] = collections.defaultdict(list)
     for path in wide:
