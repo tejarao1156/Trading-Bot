@@ -2,8 +2,13 @@
 
 Everything that already works is in [`DONE.md`](DONE.md). This file is gaps only.
 
-Verified live **2026-09-21 00:1x ET**. `main` green, ruff clean, suite exit 0
-on **3,673 tests**, service live, equity **$1,103.95**.
+Verified live **2026-09-21 00:1x ET**. `main` green, service live, equity
+**$1,103.95** (`/api/account`, read 2026-09-21T05:15Z).
+**Re-run at 2026-09-21T05:14:08Z** in this block's worktree:
+`ruff check src tests scripts` → *All checks passed*, and `pytest` → **exit 0,
+3,677 collected: 3,670 passed, 6 skipped, 1 xfailed**. The board said
+**3,673**; a suite size is a figure like any other, so it now carries the
+instant and the tree it was counted in rather than standing bare.
 
 **Merged since the last board:** Block R (every figure carries the instant it
 was measured; the Nasdaq terms gate), Block N (Tesla's own IR feed, shipped
@@ -18,11 +23,14 @@ halted", and an endpoint guard a `//` comment could satisfy.
 
 ---
 
-# ⚠️ CORRECTIONS — 2026-09-20, after 165 audit agents
+# ⚠️ CORRECTIONS — 2026-09-20/21, after 165 audit agents
 
-**Nine things on this board were wrong. They are corrected here rather than
+**Eleven things on this board were wrong. They are corrected here rather than
 quietly edited, because a board that misreports is the defect it exists to
-prevent.**
+prevent.** Items 10 and 11 were added at 01:2x ET on 2026-09-21 and are
+corrections to figures **this board published a few hours earlier** — the
+freshness table below, and a spot-agreement figure I was asked to change and
+could not verify.
 
 ### 1. 🚨 The Webull HTTP 401 was never a valid test — and the route is closed
 
@@ -92,6 +100,95 @@ in the number. No dollar error to quantify.
 It says 13 trades / 4 days / Wilson 12.68% / breakeven 25.30%. Live: **12 / 3 /
 13.81% / 19.50%**. This board matches the live system; PENDING.md does not.
 
+### 10. The Cboe-vs-Nasdaq freshness table was wrong in twelve of its sixteen cells
+
+I published it at 00:1x ET tonight. Four audit agents independently called one
+cell "arithmetically impossible". They were right, and the cause was a method I
+never wrote down, which is the whole reason this repository requires a figure to
+carry its instant and its population.
+
+**The method I actually used, recovered by reproducing it exactly:** effective
+age = `data_age_s + (recorded_at − snapshot_ts)`. That adds the **SQLite write
+latency** — the gap between building a snapshot and writing its summary row —
+to an age that the risk engine never sees, because the decision is taken in the
+same cycle from the in-memory snapshot. Worse, for Cboe it **double-counts**:
+`data_age_s` is already `(ingest_ts − snapshot_ts) + assumed_delay_s`
+(`src/tbot/data/chain.py:670-671`, the implementation, not the docstring), so the
+vendor-file gap goes in twice.
+
+| cell | published 00:1x ET | re-derived 05:07:57Z | why |
+|---|---|---|---|
+| snapshots, Nasdaq | 1,353 | **1,343** | reproduced the mistake exactly: a 13:30–20:00 **UTC** clock window with no trading-day test returns 1,353 = 1,344 in-session **+ 9 weekend rows** (5 on Sat 09-19, 4 on Sun 09-20). CLAUDE.md §1: the session comes from the exchange calendar, never a clock. Under the calendar: 1,343 by `recorded_at`, 1,344 by `snapshot_ts` |
+| snapshots, Cboe | 556 | **559** | 556 is the `snapshot_ts` population and reproduces exactly; 559 is the `recorded_at` population, which is the one a gate runs on |
+| contracts seen, Nasdaq | 2,269 | **2,268** | it was a mean (2,268.35), rounded the wrong way and never labelled a mean |
+| contracts seen, Cboe | 4,931 | **4,931** | correct — mean 4,931.26 |
+| contracts usable, Cboe | 4,715 | **4,714** | mean 4,714.67 on the `snapshot_ts` population, 4,713.94 on the `recorded_at` one |
+| cadence p90, Nasdaq | 120s | **130s** | and it is our poll interval, not a vendor cadence |
+| cadence median/p90, Cboe | 171s / 480s | **170s / 421s** | 171 was the poll gap; p90 is 420–421s by either definition, 540s only at p95 |
+| effective age median | 912s / 988s | **900s / 935s** | 912 and 988 reproduce **only** under the double-counting formula above |
+| effective age p90 | 922s / 1,042s | **900s / 963s** | same |
+| over the ceiling, Cboe | 2.5% | **1.61%** (9/559) | 2.52% (14/556) reproduces under the wrong formula; 1.44% (8/556) is the right formula on the same population |
+| **over the ceiling, Nasdaq** | **0.6%** | **0.00% (0 of 1,343)** | **impossible by construction.** `data_age_s` is exactly 900.0 on **all 5,421** Nasdaq rows — one distinct value. Nothing can be over 1,200. Even under my own wrong formula the Nasdaq maximum is **969s** |
+| bid/ask sizes on "all 4,674" | 4,674 | **not reproducible** | `chain_summary` records no size columns, and the recorded option book holds 539–573 Cboe rows per snapshot, not 4,674. Sizes are on 100% of rows in all three uncompacted Cboe writes, so the *property* holds and the *count* does not |
+
+**The board argued with itself and I did not notice.** Correction 7 on this same
+page says `r9_quote_freshness` "has never bound" because `quote_age_s` returns
+the 900.0 constant for every unstamped row. A page cannot say that and also
+report 0.6% of Nasdaq cycles refused on freshness. Two figures, one page,
+contradicting each other in the same scroll.
+
+**The test that should guard this does not exist yet**, and this block may only
+touch this file, so it is named here instead of written:
+`test_a_freshness_figure_cannot_be_over_a_ceiling_its_column_cannot_reach` —
+assert that for any source whose `data_age_s` has a single distinct value, the
+published over-ceiling rate is 0 or 1 and nothing between. It must be proved by
+reinstating the defect: restore `data_age_s + (recorded_at − snapshot_ts)` and
+confirm the named test goes red.
+
+### 11. "Pyth and Yahoo two cents apart" — what I can and cannot verify
+
+I was asked to correct this to **34 cents** ($366.69 vs $366.35), on the ground
+that a $0.34 spot error drops the delta correction's win rate to 64-69% from
+82.5%. **I checked, and I am not publishing that correction, because I cannot
+reproduce any part of it.**
+
+- The only "two cents apart" in this tree is
+  `tests/test_a_fifty_two_hour_old_print_was_labelled_a_live_after_hours_session.py:15-16`,
+  and it reads **$366.33 against Yahoo's $366.35** — which genuinely *is* two
+  cents. It appears **once**, not twice, and **not on this board at all**.
+- **`366.69` occurs nowhere in this repository** — not in the working tree and
+  not in `git log --all -S"366.69"` (0 commits). Searched
+  **2026-09-21T05:16:33Z**; the only occurrences now are the two lines you are
+  reading.
+- **`82.5%` occurs nowhere either**, same search, same instant. The
+  repository's own measured in-band win rate is **84.1%**
+  (`src/tbot/compute/freshmark.py:59-60`), against **46.3%** across the whole
+  book.
+- The injected-spot-error curve that *is* measured and merged reads: **$0.50
+  still beats the stale mid, $1.00 is worse than doing nothing, $2.00 is four
+  times worse, break-even ≈ $0.75**
+  (`src/tbot/compute/freshmark.py:233-240`, `MAX_SPOT_DISAGREEMENT = 0.75`).
+  A $0.34 disagreement is **inside that tolerance**: the guard does not refuse
+  it, and the nearest measured point above it ($0.50) still beats the stale
+  mid. That the correction therefore still wins at $0.34 is an **inference
+  between two measured points, not a measurement** — but it is the opposite
+  direction from the conclusion I was asked to publish, and nothing measured
+  supports that one.
+- I tried to re-measure the $0.34 point myself and **could not**. The recorded
+  option book (`~/.trading-bot/parquet/option_book`, 202 files) holds **13
+  in-session snapshots on 09-17 and 12 on 09-18, spaced ~30 minutes**, and
+  **not one in-session `nasdaq_chain` snapshot** — so the 900s stale/true
+  pairing the experiment needs does not exist on this disk. Refusing to
+  conclude, per §8, rather than pairing at a different horizon and calling the
+  answer the same.
+
+So: the $0.34 figure is **recorded here as unverified**, not adopted. If it came
+from a live measurement tonight, it needs its instant, its population and its
+method attached before it belongs on this board. That is correction 10's own
+lesson, applied to the figure that was offered as its companion — and applying
+it to a figure I was told to publish is the only version of the rule that is
+worth anything.
+
 ---
 
 # 🟥 ONE DECISION IS YOURS, AND IT TAKES EFFECT AT **07:00 ET** BY ITSELF
@@ -119,27 +216,90 @@ CLAUDE.md §8 says a source that prohibits automated access ships **off by
 default with the reason in code**, and that is what merged. `TBOT_ALLOW_NASDAQ`
 is frozen at import, so a `.env` read after startup cannot arm it.
 
-### What Cboe-only actually costs — measured, not assumed
+### What Cboe-only actually costs — re-derived **2026-09-21T05:07:57Z**
 
-| per RTH snapshot | `nasdaq_chain` | `cboe_delayed` |
+> **The table that stood here until 01:2x ET was wrong, and one cell of it was
+> impossible.** It is corrected in place and the old figures are kept below
+> rather than deleted. See [correction 10](#10-the-cboe-vs-nasdaq-freshness-table-was-wrong-in-twelve-of-its-sixteen-cells).
+
+**Method, stated so it can be attacked.** Read-only from
+`~/.trading-bot/tbot.sqlite3` (`sqlite3.connect("file:…?mode=ro", uri=True)`),
+table `chain_summary`, **at 2026-09-21T05:07:57Z = 01:07:57 ET**. Every
+timestamp is parsed with `datetime.fromisoformat` in Python and compared as a
+datetime — never as SQL text. A row counts as *in session* when its
+`recorded_at` — the instant the bot actually held the book and a gate could have
+run on it — falls inside a regular session by the exchange calendar
+(`market_calendar.session_for(day).contains(ts)`, which honours early closes).
+Population: **the five sessions 2026-09-14 … 2026-09-18**, 1,343 Nasdaq rows and
+559 Cboe rows. That population is frozen — Nasdaq's last write of any kind was
+2026-09-20T23:40 ET and no session has opened since Friday's close — so these
+numbers are reproducible by anyone who runs the same query tonight.
+
+| per in-session snapshot, 2026-09-14 … 09-18 | `nasdaq_chain` | `cboe_delayed` |
 |---|---|---|
-| snapshots recorded | 1,353 | 556 |
-| contracts seen | 2,269 | **4,931** |
-| contracts **usable** | 2,269 | **4,715** — 2.08× more |
-| vendor publish cadence, median | **60s** | 171s |
-| same, p90 | **120s** | 480s |
-| effective age the gate sees, median | **912s** | 988s |
-| same, p90 | **922s** | 1,042s |
-| **over the 1,200s freshness ceiling** | **0.6%** | 2.5% |
+| snapshots recorded in session | 1,343 | 559 |
+| contracts seen, mean / median | 2,268 / 2,336 | **4,931 / 4,958** |
+| contracts **usable**, mean / median | 2,268 / 2,336 | **4,714 / 4,705** — 2.08× on the means |
+| **our own poll interval**, median / p90 | 60s / 130s | 170s / 421s |
+| vendor stamp advance, median / p90 | **none published** | 180s / 420s |
+| `data_age_s` — the age R9 reads — median | **900s exactly** | 935s |
+| same, p90 | **900s exactly** | 963s |
+| same, max | **900s exactly** | 1,460s |
+| **snapshots whose age exceeds R9's 1,200s ceiling** | **0 of 1,343 = 0.00%** | **9 of 559 = 1.61%** |
 
-**Coverage is not the cost — freshness is, and it is small.** Cboe publishes
-**2.08× the usable contracts** and carries bid/ask sizes on all 4,674 (Yahoo
-publishes none). Its file advances every ~3 minutes against Nasdaq's ~1, which
-lands as a median effective age of 988s against 912s. Measured against
-`assess_data`'s own 1,200s ceiling over 556 recorded RTH snapshots, **2.5% of
-Cboe cycles are refused on freshness against 0.6% of Nasdaq's** — so 97.5% of
-cycles still price normally. All six unexpired contracts this bot has ever
-traded are present in tonight's Cboe chain.
+**Nasdaq has no age distribution, because Nasdaq publishes no timestamp.**
+`data_age_s` is `(ingest_ts − snapshot_ts) + assumed_delay_s`, and on every one
+of the **5,421** `nasdaq_chain` rows in the store `snapshot_ts` *is* the ingest
+instant, so the column is **exactly 900.0 on all 5,421 rows — one distinct
+value, `age_is_measured` 0 on every row**. A constant has no median but itself
+and cannot be over any ceiling above it. The "60s cadence" in the old table was
+never a vendor publish cadence either: it is **this bot's own poll interval**,
+and it is renamed above rather than kept.
+
+**Cboe does publish a stamp, and that is why it has a distribution at all.**
+Its `snapshot_ts` is the vendor file's own instant, a median 35s before our
+ingest; the age column therefore moves, from 896s to 1,460s, and **9 of 559
+in-session snapshots (1.61%) carry an age above the 1,200s ceiling** — so
+**98.4% are inside it**. That is a count of snapshots, not of refused orders:
+per correction 7 the gate has never actually bound, and the two are not the
+same claim. Yahoo publishes no bid/ask sizes at all; on all three uncompacted
+Cboe writes in the recorded book, sizes are present on **100% of rows**. The
+"all 4,674" in the old sentence is **not reproducible** — see correction 10.
+
+**Coverage is not the cost — freshness is, and it is smaller than I published.**
+Cboe carries 2.08× the usable contracts on the means, its file advances every
+~3 minutes against our ~1-minute poll of Nasdaq, and the age the risk engine
+reads runs 935s median against a flat 900s. *(The "all six unexpired contracts
+this bot has ever traded are present in tonight's Cboe chain" line is carried
+over from the earlier board and was **not re-verified in this pass** — it needs
+its own instant before it is trusted.)*
+
+### Which gate actually refuses an entry — one, and it is not `assess_data`
+
+Three things were being called "the freshness gate" on this board. Only one of
+them can stop an order.
+
+| candidate | file:line | what it does |
+|---|---|---|
+| **`r9_quote_freshness`** | **`src/tbot/risk/rules.py:397`** | **`if intent.quote_age_s > max_c: return Verdict.fail(...)`. This is the refusal.** |
+| `max_chain_staleness_s` | `src/tbot/config.py:365` | the number R9 reads (`rules.py:391`), default **1200**. Not a gate; the gate's argument |
+| `assess_data(max_staleness_s=1200.0)` | `src/tbot/compute/confidence.py:388` | **refuses nothing.** At `:495` it zeroes a freshness *term* and at `:496-497` appends a note. Its only callers are `web/api.py`, `compute/marketview.py` and `data/chain_router.py` — a dashboard, a view and a source *preference*. None writes an order |
+
+`r9_quote_freshness` is in `RULES` at `rules.py:774`, and a `Verdict.fail` from
+any rule in that list is what refuses the trade. The old table named
+`assess_data`'s ceiling; that was the wrong one, even though both numbers happen
+to be 1200.
+
+**One caveat, stated rather than left to be found.** R9 does not read
+`data_age_s` directly — it reads `ChainSnapshot.quote_age_for(...)`
+(`src/tbot/data/chain.py:802-810`), a worse-of over `data_age_s`,
+`priced_age_s` and any per-contract vendor stamp. `chain_summary` records
+`data_age_s` and not `greeks_solved_at`, so the table above measures the
+**floor** of what R9 sees, not the whole of it. Every stamp field in the store
+is empty (`age_is_measured` is 0 on all 6,164 rows), so today the floor and the
+value coincide on every row except inside open+0-15m, where `priced_age_s` can
+raise a Nasdaq age to 17.5 hours — see correction 7, which says the same thing
+from the other side: **R9 has never bound.**
 
 **The real cost is redundancy.** With Yahoo and Nasdaq both off on terms
 grounds, Cboe is the *only* chain source, and CLAUDE.md §6's "no single point of

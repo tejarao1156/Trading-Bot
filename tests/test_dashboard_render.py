@@ -16,60 +16,206 @@ def script_source() -> str:
     return "\n".join(blocks)
 
 
-def script_code() -> str:
-    """The served script with its comments removed.
+# A `/` after one of these words opens a regular expression; after any other
+# word it divides. This is the whole of the regex-versus-division ambiguity
+# that a scanner with no notion of regex literals gets wrong.
+_REGEX_AFTER = frozenset({
+    "return", "typeof", "instanceof", "in", "of", "new", "delete", "void",
+    "throw", "case", "do", "else", "yield", "await",
+})
+
+# `)` and `]` end a value, so a `/` after them divides. Everything else that is
+# punctuation -- `(`, `=`, `,`, `:`, `{`, `}`, `;`, an operator -- ends an
+# operator position, where a `/` can only open a regex.
+_DIVIDES_AFTER = frozenset(")]")
+
+_WORD = re.compile(r"[A-Za-z0-9_$]+")
+
+
+def _regex_allowed(prev: str) -> bool:
+    """Whether a `/` at this point opens a regex literal rather than dividing.
+
+    `prev` is the last significant token: `""` at the start of the program,
+    `"\\0"` for a string, template or regex literal that has just closed, a
+    word, or a single punctuation character.
+    """
+    if prev == "":
+        return True
+    if prev == "\0":
+        return False
+    if _WORD.fullmatch(prev):
+        return prev in _REGEX_AFTER
+    return prev not in _DIVIDES_AFTER
+
+
+def strip_comments(js: str) -> str:
+    """JavaScript with its comments removed and nothing else touched.
 
     `test_every_endpoint_the_api_serves_has_a_reader_in_the_page` used to ask
     `path in script_source()`, which a `//` comment satisfies. Measured on the
     shipped page: delete every `get("/api/...")` call and **17 of 33 routes
     still passed**, 12 of them on comment text alone. A guard that a comment
     can satisfy is documentation, not a guard.
+
+    The scanner that replaced it treated ``' " ` `` as the only literals, with
+    **no notion of a regular expression**, and desynchronised on the first one
+    that contains a quote or a `//`. Measured on the shipped page: `esc()` at
+    index.html:1709 is
+
+        return String(t==null?"":t).replace(/[&<>"']/g, c=>({...}))
+
+    and the `"` inside that character class opened a string that never closed,
+    so from there to the end of the file every comment was "inside a string"
+    and survived. 35 line comments came out the other side, the first at
+    index.html:1719 and the last at 1849 -- everything before `esc()` stripped
+    correctly, which is why the guard-the-guard test, aimed at a comment
+    earlier in the file, saw nothing wrong.
+
+    It fails in both directions, and both are proven by test below:
+
+    * ``const x=s.replace(/"/g,"");`` then a `// get("/api/ghost")` comment --
+      the comment survives and the guard counts a route nobody fetches;
+    * ``const u=/https?:\\/\\//;`` -- the `//` inside the regex is read as a
+      comment and the **rest of the line is deleted**, so a real call site on
+      that line disappears and the guard fails a route that is wired.
+
+    So this one knows the four literal forms JavaScript actually has: strings,
+    template literals (including nested `${ }` substitutions), regular
+    expressions with their character classes, and comments. Removing comments
+    from a valid program leaves a valid program, which is a property a test can
+    check with `node --check` on the real 140KB page rather than on a fixture.
     """
-    js = script_source()
     out: list[str] = []
     i, n = 0, len(js)
-    state: str | None = None  # None | "line" | "block" | the quote character
+    prev = ""
+    # One entry per open template literal: `None` while inside its text, or the
+    # `{` nesting depth while inside a `${ ... }` substitution. A list because
+    # a substitution may contain another template.
+    tmpl: list[int | None] = []
     while i < n:
         c = js[i]
         nxt = js[i + 1] if i + 1 < n else ""
-        if state is None:
-            if c == "/" and nxt == "/":
-                state = "line"
+
+        if tmpl and tmpl[-1] is None:          # template text, not code
+            if c == "\\":
+                out.append(js[i:i + 2])
                 i += 2
                 continue
-            if c == "/" and nxt == "*":
-                state = "block"
-                i += 2
+            if c == "`":
+                out.append(c)
+                i += 1
+                tmpl.pop()
+                prev = "\0"
                 continue
-            if c in "'\"`":
-                state = c
+            if c == "$" and nxt == "{":
+                out.append("${")
+                i += 2
+                tmpl[-1] = 0
+                prev = "{"
+                continue
             out.append(c)
             i += 1
             continue
-        if state == "line":
-            if c == "\n":
-                state = None
-                out.append(c)
-            i += 1
+
+        if c == "/" and nxt == "/":
+            while i < n and js[i] != "\n":     # the newline itself stays, so
+                i += 1                         # ASI cannot change
             continue
-        if state == "block":
-            if c == "*" and nxt == "/":
-                state = None
-                i += 2
+        if c == "/" and nxt == "*":
+            end = js.find("*/", i + 2)
+            end = n if end < 0 else end + 2
+            out.append("\n" * js.count("\n", i, end))
+            i = end
+            continue
+        if c == "/" and _regex_allowed(prev):
+            end = _scan_regex(js, i)
+            if end is not None:
+                out.append(js[i:end])
+                i = end
+                prev = "\0"
                 continue
+            # No close before the line ended, so it was never a regex. Fall
+            # through and treat it as the operator it is.
+        if c in "'\"":
+            end = _scan_string(js, i, c)
+            out.append(js[i:end])
+            i = end
+            prev = "\0"
+            continue
+        if c == "`":
+            out.append(c)
+            i += 1
+            tmpl.append(None)
+            continue
+        if c.isspace():
+            out.append(c)
             i += 1
             continue
-        # Inside a string literal. Keep it, and do not let an escaped quote
-        # close it -- a dropped literal would hide the very calls this finds.
-        if c == "\\":
-            out.append(js[i:i + 2])
-            i += 2
+        word = _WORD.match(js, i)
+        if word:
+            out.append(word.group(0))
+            prev = word.group(0)
+            i = word.end()
             continue
-        if c == state:
-            state = None
+        if c == "{" and tmpl:
+            tmpl[-1] += 1
+        elif c == "}" and tmpl:
+            if tmpl[-1] == 0:                  # closes the `${ ... }`
+                out.append(c)
+                i += 1
+                tmpl[-1] = None
+                continue
+            tmpl[-1] -= 1
         out.append(c)
+        prev = c
         i += 1
     return "".join(out)
+
+
+def _scan_string(js: str, i: int, quote: str) -> int:
+    """The index just past the string literal opening at `i`."""
+    n = i + 1
+    while n < len(js):
+        if js[n] == "\\":
+            n += 2
+            continue
+        if js[n] == quote:
+            return n + 1
+        n += 1
+    return len(js)
+
+
+def _scan_regex(js: str, i: int) -> int | None:
+    """The index just past the regex literal opening at `i`, or `None`.
+
+    `None` means this `/` did not open one: a regex literal cannot span a line,
+    so a `/` with no unescaped close before the newline is an operator.
+    """
+    n = i + 1
+    in_class = False
+    while n < len(js):
+        c = js[n]
+        if c == "\n":
+            return None
+        if c == "\\":
+            n += 2
+            continue
+        if c == "[":
+            in_class = True
+        elif c == "]":
+            in_class = False
+        elif c == "/" and not in_class:
+            n += 1
+            while n < len(js) and js[n].isalpha():   # flags
+                n += 1
+            return n
+        n += 1
+    return None
+
+
+def script_code() -> str:
+    """The served script with its comments removed."""
+    return strip_comments(script_source())
 
 
 FETCH_CALL = re.compile(r"""(?:get|fetch)\(\s*["'`]([^"'`$]*)""")
@@ -522,6 +668,15 @@ def test_the_reader_check_is_not_satisfied_by_a_comment():
     17 of 33 routes survived deleting every `get()` call on the page, 12 of
     them on `//` comments. Both halves are asserted: a path in a comment must
     not count, and a path in a real call must.
+
+    **The comment it asserts on sits after `esc()`, and that is this version's
+    whole point.** The one before aimed at a comment early in the file, in the
+    region the broken scanner still stripped correctly, and so it passed at
+    full green while 35 comments -- index.html:1719 through 1849, everything
+    downstream of `esc()`'s regex at 1709 -- came through untouched. A
+    guard-the-guard aimed at the half that works is decoration. This one pins
+    the position rather than assuming it, and then checks the whole file
+    instead of one line, so the next desync cannot hide behind a lucky offset.
     """
     from tbot.web.api import DashboardState, create_app
 
@@ -531,12 +686,113 @@ def test_the_reader_check_is_not_satisfied_by_a_comment():
     assert "/api/drawdown" in fetched_paths(), \
         "the real call site is no longer visible to the guard"
 
+    raw = script_source()
     code = script_code()
-    assert "// `errors` and `notes` arrive already split by /api/cycles"\
-        not in code, "a line comment survived the stripper"
+
+    # `esc()`'s own regex is what desynchronised the old scanner: the `"` in
+    # its character class opened a string state that never closed.
+    esc = raw.find('replace(/[&<>"\']/g')
+    assert esc != -1, "esc()'s regex is gone, so this test is aimed at nothing"
+
+    marker = "// Provenance in the heading, not in a field nobody opens."
+    assert raw.count(marker) == 1, \
+        "the comment this checks against is gone from index.html"
+    assert raw.find(marker) > esc, \
+        "the comment this checks against no longer sits after esc()"
+    assert marker not in code, \
+        "a line comment after esc() survived the stripper"
+
+    # Not one comment: none of them. 35 survived and the old assertion saw
+    # none of it, because it named a single line.
+    survivors = [ln for ln in code.splitlines() if ln.strip().startswith("//")]
+    assert not survivors, (
+        f"{len(survivors)} line comments survived the stripper, the first "
+        f"being {survivors[0].strip()[:70]!r}")
+    assert "/*" not in code and "*/" not in code, \
+        "a block comment survived the stripper"
+
     # A string literal is not a comment and must survive intact, or the guard
     # would stop seeing the very calls it exists to find.
     assert '/api/drawdown did not answer' in code
+
+
+def test_a_regex_literal_is_not_a_string_and_does_not_desync_the_stripper():
+    """The scanner treated ``' " `` ` `` as the only literals. JavaScript has a
+    fourth, and `esc()` at index.html:1709 is one:
+
+        return String(t==null?"":t).replace(/[&<>"']/g, c=>({...}))
+
+    The `"` inside that character class opened a string state that never
+    closed, and the parity never recovered -- so every comment after it was
+    "inside a string" and survived. It fails in **both** directions, and both
+    are asserted here because only one of them is visible as a survivor:
+
+    * a `"` or `'` in a regex makes the rest of the file one long string, and a
+      comment that then survives can satisfy the endpoint guard with a route
+      nobody fetches;
+    * a `//` inside a regex -- `/https?:\\/\\//` -- is read as a comment, and
+      **the rest of that line is deleted**, taking any real call site on it
+      with it and failing a route that is properly wired.
+    """
+    ghost = 'const x=s.replace(/"/g,"");\n// get("/api/ghost") only a comment\n'
+    stripped = strip_comments(ghost)
+    assert "/api/ghost" not in stripped, \
+        'the `"` in a regex character class opened a string that never closed'
+    assert not FETCH_CALL.findall(stripped), \
+        "a comment satisfied the call-shape regex the endpoint guard uses"
+    assert 'const x=s.replace(/"/g,"");' in stripped, \
+        "the regex literal itself was mangled"
+
+    divided = 'const u=/https?:\\/\\//;\nget("/api/real");\n'
+    kept = strip_comments(divided)
+    assert "/api/real" in FETCH_CALL.findall(kept), \
+        "the `//` inside a regex ate the rest of the line, call site and all"
+    assert kept.startswith("const u=/https?:\\/\\//;"), \
+        "the regex literal was truncated at its own `//`"
+
+    # The shipped page's own regex, not a fixture of it.
+    assert 'replace(/[&<>"\']/g' in script_code(), \
+        "esc()'s regex did not survive the stripper"
+
+    # Division still divides. A `/` that is an operator must not be read as a
+    # literal that swallows everything up to the next one.
+    assert strip_comments("const h=(a.ask-a.bid)/2; // x\n") \
+        == "const h=(a.ask-a.bid)/2; \n"
+
+    # A template literal, its `${ }` substitution and a comment after it.
+    tmpl = 'get(`/api/closed?limit=${n}`); // get("/api/ghost2")\n'
+    out = strip_comments(tmpl)
+    assert "/api/ghost2" not in out
+    assert "/api/closed?limit=" in FETCH_CALL.findall(out)
+
+
+def test_the_comment_stripper_leaves_the_page_still_parsing(tmp_path):
+    """Removing comments from a valid program leaves a valid program.
+
+    **What this does and does not catch, measured rather than assumed.** It is
+    the only check here that can see the *eating* direction -- a `/` misread as
+    opening a regex swallows code until the next one, and the deletion is
+    silent, arbitrarily large and invisible to every assertion above, which all
+    ask what survived rather than what vanished. Reinstating the old scanner
+    does **not** fail this test, and that is not a gap: on this page that
+    scanner only ever failed to *remove* comments, and a file with comments
+    left in it still parses. The 35 survivors are caught by the assertions in
+    `test_the_reader_check_is_not_satisfied_by_a_comment`; this catches the
+    half they cannot, on the real 140,413-character page rather than a fixture.
+    """
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not on PATH; the stripped script cannot be parsed")
+
+    js = tmp_path / "stripped.js"
+    js.write_text(script_code(), encoding="utf-8")
+    proc = subprocess.run([node, "--check", str(js)], capture_output=True,
+                          text=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+
+    # Line for line, so every line-oriented check in this file still lines up
+    # and a stripped block comment cannot move where a statement ends.
+    assert script_code().count("\n") == script_source().count("\n")
 
 
 # --------------------------------------------------------- unknown is not 0
@@ -827,3 +1083,104 @@ def test_every_shared_connection_read_in_the_request_path_is_under_the_write_loc
         + " -- each one can be torn by the trading loop mid-statement and 500 "
           "the panel it serves"
     )
+
+
+# ------------------------------------------- the fill basis names the broker
+def _freshness(venue: str | None) -> dict:
+    """`/api/freshness` with a venue published and a book to describe."""
+    from fastapi.testclient import TestClient
+
+    from tbot.web.api import DashboardState, VenueStatus, create_app
+
+    class Snap:
+        spot = 368.00
+        underlying_last = 371.00
+        data_age_s = 900.0
+        age_is_measured = False
+
+    state = DashboardState()
+    state.snapshot = Snap()
+    if venue is not None:
+        state.venue_status = VenueStatus(venue=venue, connected=True)
+    body = TestClient(create_app(state)).get("/api/freshness").json()
+    assert body["available"] is True, "the fixture did not reach the panel"
+    return body
+
+
+def test_the_published_fill_basis_is_computed_from_the_broker_not_printed():
+    """`fill_basis` was the constant "worse of recorded and corrected".
+
+    That sentence describes `SimulatedBroker._fill_price` and nothing else.
+    `app.build` constructs `broker or _live_broker(os.environ, armed=...) or
+    SimulatedBroker(...)`, and Python's `or` short-circuits: with Webull armed
+    the simulator is never constructed, so the worse-of rule never runs.
+    Measured on the live process at 01:10 ET on 2026-09-21 -- `/api/webull`
+    answering `venue: "webull", connected: true, "the venue named itself to the
+    trading loop"`, and `/api/freshness` answering `fill_basis: "worse of
+    recorded and corrected"` on the same page, in the same second. The panel
+    exists to stop a hardcoded field becoming a lie; this was the field lying,
+    and the test that guarded it pinned the string.
+    """
+    from tbot.web.api import SIMULATOR_FILL_BASIS
+
+    sim = _freshness("simulator")["fill_basis"]
+    assert sim == SIMULATOR_FILL_BASIS, \
+        "the simulator's own pessimism is no longer reported for the simulator"
+
+    live = _freshness("webull")["fill_basis"]
+    assert SIMULATOR_FILL_BASIS not in live, (
+        "the dashboard still publishes the simulator's worse-of rule while a "
+        "live venue prices the fill")
+    assert "webull" in live, "the basis does not name the venue pricing the fill"
+    # Words an operator can act on, not just the absence of the false claim.
+    assert "not in the path" in live or "does not run" in live
+
+    # Unknown is not the optimistic answer.
+    none_ = _freshness(None)["fill_basis"]
+    assert SIMULATOR_FILL_BASIS not in none_, (
+        "a venue nobody has named was credited with the simulator's pessimism")
+    assert "not established" in none_
+
+    # `VENUE_UNKNOWN` is a missing label, not a venue with that name.
+    from tbot.broker.base import VENUE_UNKNOWN
+
+    assert _freshness(VENUE_UNKNOWN)["fill_basis"] == none_, \
+        "an unrecorded venue label was rendered as a venue"
+
+    # A book whose halves were filled in different places does not have one
+    # basis, and saying it does would be the same lie in miniature.
+    both = _freshness("simulator+webull")["fill_basis"]
+    assert SIMULATOR_FILL_BASIS not in both, \
+        "a book filled in two places was given one basis"
+    assert "simulator" in both and "webull" in both
+
+
+def test_the_fill_basis_and_the_constructed_broker_cannot_disagree():
+    """The tie is to the broker's behaviour, not to a string.
+
+    A test that asserts `body["fill_basis"] == "worse of recorded and
+    corrected"` passes whether or not the simulator is in the path -- it pins
+    the sentence, which is exactly what let the false one ship. This asks the
+    brokers `app.build`'s `or` chain can actually produce which of them prices
+    its own fills, and fails if the dashboard's published basis disagrees with
+    the answer.
+    """
+    from tbot.broker.simulator import SimulatedBroker
+    from tbot.broker.webull import WebullBroker
+    from tbot.web.api import SIMULATOR_FILL_BASIS
+
+    for broker in (SimulatedBroker, WebullBroker):
+        # `_fill_price` is the worse-of rule. The simulator defines it; a real
+        # venue cannot, because the venue prices its own fills.
+        prices_its_own_fills = hasattr(broker, "_fill_price")
+        published = _freshness(broker.venue)["fill_basis"]
+        claimed = SIMULATOR_FILL_BASIS in published
+        assert claimed == prices_its_own_fills, (
+            f"{broker.__name__} (venue {broker.venue!r}) "
+            f"{'does' if prices_its_own_fills else 'does not'} price its own "
+            f"fills, but the dashboard publishes {published!r}")
+
+    assert hasattr(SimulatedBroker, "_fill_price"), \
+        "the worse-of rule is gone from the simulator; this test is vacuous"
+    assert not hasattr(WebullBroker, "_fill_price"), \
+        "Webull grew a _fill_price; the two halves above no longer differ"

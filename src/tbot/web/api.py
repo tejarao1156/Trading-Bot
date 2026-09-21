@@ -2399,6 +2399,75 @@ def _venue_in_play(state: DashboardState) -> tuple[str | None, str]:
             "broker has named itself to the dashboard")
 
 
+SIMULATOR_FILL_BASIS = "worse of recorded and corrected"
+"""What ``SimulatedBroker._fill_price`` does, in the words the panel prints.
+
+The leg is priced twice -- off the book's recorded mid and off the freshness
+correction -- and the worse of the two is taken, so neither view can improve a
+fill and a decision may act on a modelled price without the money booked ever
+being better than the recorded book allows.
+"""
+
+
+def _fill_basis(venue: str | None) -> str:
+    """What actually prices a fill at the venue in the path. **Computed.**
+
+    This field was the constant ``"worse of recorded and corrected"``, printed
+    on every request. That sentence describes ``SimulatedBroker._fill_price``
+    and nothing else. ``app.build`` constructs
+
+        broker or _live_broker(os.environ, armed=...) or SimulatedBroker(...)
+
+    and Python's ``or`` short-circuits, so the moment the host arms Webull the
+    simulator is **never constructed** and that pessimism never runs. Measured
+    on the live process at 01:10 ET on 2026-09-21: ``/api/webull`` answered
+    ``venue: "webull", connected: true, "the venue named itself to the trading
+    loop"`` while ``/api/freshness`` answered ``fill_basis: "worse of recorded
+    and corrected"`` in the same breath. The comment on ``acting_on``, the
+    field immediately above this one in that payload, says the panel exists to
+    stop a hardcoded field becoming a lie. This was the field lying.
+
+    The venue is the only honest handle the dashboard has on the broker: it
+    holds no broker itself, and reaching into the engine for one is the
+    coupling ``_serve`` forbids. So this reads ``_venue_in_play`` -- the loop's
+    own publication first, the book's recorded labels second -- and says what
+    that venue means for a fill.
+
+    **Unknown stays unknown.** A venue nobody has named is reported as
+    unestablished rather than assumed to be the simulator: assuming the
+    simulator is assuming the pessimism, which is the flattering direction, and
+    an operator reading "worse of recorded and corrected" would believe a
+    safety property nothing in the path provides.
+
+    ``SIMULATED_VENUES`` is the one definition of which venue names are this
+    process rather than a market, imported rather than respelled. It is the
+    wider of the two sets that used to exist, which for *this* field is the
+    less conservative direction -- a real venue mistaken for a simulator would
+    be credited with pessimism it has not got. That is not a live risk here:
+    the five names in it are all in-process simulators and
+    ``test_the_simulator_venue_name_matches_the_broker`` pins the one the
+    broker actually uses. A second, narrower spelling of the same idea is the
+    defect that set was created to end.
+    """
+    parts = [p for p in _venue_parts(venue) if p != VENUE_UNKNOWN]
+    if not parts:
+        return ("not established -- no broker has named itself to this "
+                "dashboard and no open position carries a venue, so what "
+                "prices a fill here is unknown, not assumed")
+    live = [p for p in parts if p not in SIMULATED_VENUES]
+    if not live:
+        return SIMULATOR_FILL_BASIS
+    named = " and ".join(sorted(live))
+    if len(live) == len(parts):
+        return (f"{named} prices the fill and the simulator is not in the "
+                f"path, so its worse-of-the-two-marks pessimism does not run: "
+                f"a fill here is the venue's own price, and nothing in this "
+                f"process makes it more conservative than the venue does")
+    return (f"{named} prices its own fills at the venue's price and only the "
+            f"simulator's are the worse of the two marks, so this book's "
+            f"fills do not share one basis")
+
+
 def _webull_mandate(state: DashboardState, positions: list[dict]) -> dict[str, Any]:
     """The operator's $1,000, and what is left of it.
 
@@ -3756,7 +3825,13 @@ def create_app(state: DashboardState) -> FastAPI:
             # moment it was switched on -- which is the class of defect the
             # whole panel exists to prevent.
             "acting_on": ("corrected" if shifted else "recorded"),
-            "fill_basis": "worse of recorded and corrected",
+            # The same treatment, one field along, and it was the field still
+            # getting the old one. This described `SimulatedBroker._fill_price`
+            # as a constant while the live venue was armed and the simulator
+            # was never constructed -- a safety property published about a path
+            # it is not in. Computed from the venue actually in play; see
+            # `_fill_basis`.
+            "fill_basis": _fill_basis(_venue_in_play(state)[0]),
             "marks": rows,
             "shifted_count": len(shifted),
             "largest_divergence_dollars": (

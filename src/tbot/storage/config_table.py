@@ -24,6 +24,14 @@ around, and a row that exceeds one is rejected and logged rather than clamped.
 Clamping would let a request for 100% of the account read, in the log, as
 though 25% had been asked for.
 
+**Orderings.** A range speaks about one key alone, and some rules need two keys
+to stand in an order. ``opening_drive_start_min`` at 60 with
+``opening_drive_end_min`` at 17 satisfies both ranges and leaves a window the
+drive can never be inside, firing nothing and logging nothing. Those live in
+``RELATIONS`` and are checked against the configuration the row is about to
+join, because a range cannot express them and a *comment* claiming it does is
+worse than nothing.
+
 **Unknown keys are refused.** A key that no built-in default declares cannot
 change any behaviour -- nothing reads it -- so accepting one would create a table
 full of settings that appear to work and do nothing. That is the failure this
@@ -48,8 +56,8 @@ from tbot.storage.db import declare_cycle_seconds
 
 log = logging.getLogger(__name__)
 
-__all__ = ["BOUNDS", "NEVER_SHARED", "NOT_YET_READ", "ConfigTable",
-           "validate_overlay"]
+__all__ = ["BOUNDS", "NEVER_SHARED", "NOT_YET_READ", "RELATIONS",
+           "ConfigTable", "validate_overlay"]
 
 NOT_YET_READ: frozenset[str] = frozenset({
     # Fees. The schedule is declared and the simulator charges its own numbers;
@@ -176,8 +184,84 @@ BOUNDS: dict[str, tuple[float, float]] = {
     "chart_cap": (0.05, 0.95),
     "min_premium": (0.05, 50.0),
     "max_spread_fraction": (0.005, 0.50),
+    # R3's third half (`risk/rules.py:136` and `:164`, both
+    # `open_interest >= min_oi`), and the floor is the part that matters.
+    #
+    # An open interest nobody published arrives here as **0.0**, not as absent.
+    # Nasdaq writes ``--`` on 24.6% of 2,293 quoted rows measured 2026-09-19
+    # (28.9% on the 2026-09-09 capture); `tbot.data.chain._f` substitutes 0.0
+    # and `open_interest_known` records that it did. Measured on the live
+    # option-book record of 2026-09-20, 36 of the 533 contracts in the band
+    # carry exactly that pair. So a floor of 0 does not merely switch the gate
+    # off, it admits the contracts whose liquidity nobody measured -- unknown
+    # read as zero and then treated as a pass. 1 is the floor for that reason
+    # and no other.
+    #
+    # The ceiling is measured rather than chosen. Of the 310 contracts on that
+    # same book that already clear R3's premium and spread halves, 247 survive
+    # at the built-in 200, 17 at 5,000 and 5 at 10,000. Past 5,000 the gate has
+    # stopped filtering the chain and started refusing it, which is a halt
+    # wearing the name of a rule.
+    "min_open_interest": (1, 5_000),
     "max_dte": (0, 365),
     "single_leg_delta_min": (0.01, 0.95),
+    # R4's upper edge (`risk/rules.py:199`, `lo <= |delta| <= hi`).
+    #
+    # It is an absolute delta, so 1.0 is the units' own ceiling and a row above
+    # it is not a delta at all. Raising it only ever admits deeper
+    # in-the-money contracts, which `max_cost_per_contract` refuses on price
+    # long before R4 is asked: of the 533 contracts in the live record of
+    # 2026-09-20, 74 clear R3 inside the $250 per-contract cap and the dearest
+    # of those is |delta| **0.368**. This ceiling therefore guards the units,
+    # not the money.
+    #
+    # The floor does the work. The cheapest of those 74 sits at |delta| 0.039,
+    # so a ceiling under that refuses every single leg the account can buy --
+    # and the `single_leg_delta_min` entry in `RELATIONS` cannot catch it,
+    # because a row that lowers both keys together keeps `min <= max` true
+    # while emptying the band.
+    "single_leg_delta_max": (0.05, 1.0),
+    # R5's band (`risk/rules.py:215-216`, `lo <= width <= hi` on the strike gap).
+    #
+    # Both keys floor at 15.0, which is where the measurement stops. What this
+    # project has measured is the two ends -- a $2-3 wide spread loses 66% of
+    # its maximum profit to bid-ask, a $16-30 wide one loses 4% -- and there is
+    # nothing at all between $3 and $16. A row may tighten this band and may
+    # not move it into the region where the only evidence is the 66%.
+    #
+    # The ceilings are the chain's own, measured on the live record of
+    # 2026-09-20: the widest vertical whose legs both clear R3 is **110.0**
+    # points (the 2026-10-09 and 2026-10-16 calls), against 10.0 on the
+    # narrowest expiry. `spread_width_min` ceilings at 110.0 because above it
+    # no spread that exists can clear the lower edge and the spread path is
+    # silenced by arithmetic; `spread_width_max` ceilings a little above, at
+    # 120.0, where the upper edge is inert rather than gating.
+    "spread_width_min": (15.0, 110.0),
+    "spread_width_max": (15.0, 120.0),
+    # **The cost gate, which gates everything.** `required = per_contract *
+    # mult` at `risk/rules.py:242`, and the house rule is "a trade whose
+    # friction exceeds a tenth of its target is rejected before any other
+    # consideration". A tenth is the rule, so 10.0 is the floor and a row may
+    # only ask for more.
+    #
+    # The floor is load-bearing in a way R6 itself cannot see. All three
+    # producers of a profit target set it from this same key -- `app.py:2124`,
+    # `app.py:2961` and `compute/signal_desk.py:287`, each
+    # `friction * target_friction_multiple` -- so lowering the multiple lowers
+    # the target and the threshold it is checked against **together**, and R6
+    # goes on passing. Nothing is refused; the trade simply aims at less than
+    # ten times its own friction, and at 1.0 it aims at exactly the friction, so
+    # a position that reaches its target has broken even.
+    #
+    # The ceiling is where a target stops being a target. Measured on the live
+    # record of 2026-09-20, the 74 contracts clearing R3 inside the $250 cap
+    # have a median price of **29.2x** their own bid-ask, so at a multiple of 30
+    # the target asks the median affordable contract to more than double before
+    # the exit ladder's profit rung can fire. That is not a measured claim about
+    # what is reachable -- thirteen recorded round trips is no sample for one --
+    # it is the point at which the target exceeds the contract's own price and
+    # the position can only ever exit on the clock or the stop.
+    "target_friction_multiple": (10.0, 30.0),
     # The opening drive, which is the proposer that actually trades. Eight of
     # the thirteen round trips in the recorded book came from it and none came
     # from the news path, so these seven keys were the only editable numbers on
@@ -202,22 +286,42 @@ BOUNDS: dict[str, tuple[float, float]] = {
     "opening_drive_start_min": (15.0, 60.0),
     # The end of the window, in minutes after the same official open. 390 is
     # 16:00 ET, the close itself, past which the window cannot mean anything.
-    # The floor is 16.0 so a row cannot put the end at or below the start's own
-    # floor and silence the strategy by arithmetic -- `start <= local < end` on
-    # an empty interval never fires and logs nothing anyone would read as a
-    # fault.
+    # The floor is 16.0, one minute above `opening_drive_start_min`'s own
+    # floor, which is the narrowest non-empty window those two floors can form.
+    #
+    # **That is the whole of what this scalar range says.** It was written here
+    # as "so a row cannot put the end at or below the start", and it cannot do
+    # that: two independent ranges have no way to express a relation between
+    # their keys. `{"opening_drive_start_min": 60.0, "opening_drive_end_min":
+    # 17.0}` satisfies both bounds, and `read_drive` then tests
+    # `start <= local < end` on an empty interval that never fires and logs
+    # nothing anyone would read as a fault. :data:`RELATIONS` is the mechanism
+    # that actually refuses it; this bound is only the two endpoints.
     "opening_drive_end_min": (16.0, 390.0),
     # How old the bar the entry is measured from may be. 900 is the same
     # delay again: a bar older than the chain's own lag is not a reading of
     # this session. One minute is the floor because that is one bar, and a
     # threshold below the sampling interval refuses every cycle.
     "opening_drive_max_bar_age_s": (60.0, 900.0),
-    # The share of the desk's per-contract budget this proposer may spend.
-    # 1.0 is the ceiling and means "all of it" -- the risk engine's own caps
-    # still apply above this, so a row here can tighten and never loosen. The
-    # floor keeps a row from silencing the strategy with a budget no contract
-    # can fit inside.
-    "opening_drive_max_cost_fraction": (0.05, 1.0),
+    # The share of the desk's per-contract budget this proposer may spend. The
+    # risk engine's own caps still apply above this, so a row here can tighten
+    # and never loosen, and the floor keeps a row from silencing the strategy
+    # with a budget no contract can fit inside.
+    #
+    # **The ceiling is 0.99, and the missing hundredth is the whole of it.**
+    # `lab_budget` is `desk * this`, and two tests rest on the STRICT
+    # inequality that makes this a lab strategy rather than the desk itself:
+    # `test_the_lab_budget_cannot_reach_full_size` asserts
+    # `lab_budget(config) < desk`, and `test_app.py`'s live-path assertion says
+    # "a lab strategy cannot reach the desk's full size". The check below is
+    # inclusive (`lo <= value <= hi`), so a ceiling of 1.0 admitted the one
+    # value at which that invariant is FALSE -- the bound excluded everything
+    # except the case it existed to exclude.
+    #
+    # 0.99 is not a judgement about how much of the desk the drive should get.
+    # 0.50 in `DEFAULTS` is that judgement. This is the bound made to agree with
+    # the invariant its own comment appealed to.
+    "opening_drive_max_cost_fraction": (0.05, 0.99),
     # Entries per session. One is the strategy as designed and measured; the
     # ceiling is the operator's own all-day paper setting with room above it,
     # and zero is outside the range because a row that means "off" should say
@@ -229,6 +333,30 @@ BOUNDS: dict[str, tuple[float, float]] = {
     # the threshold exists to reject -- and 0.05 is a 5% gap, past which the
     # day is a news event and not an opening-range breakout.
     "opening_drive_move_threshold": (0.0005, 0.05),
+    # The TIME half of the re-fire guard (`opening_drive.py:656` into
+    # `OpeningDriveLog.blocked`), and **zero switches it off rather than
+    # loosening it**. `blocked` tests `min_gap_min > 0` before it measures
+    # anything, so a row of 0.0 deletes the condition instead of shortening it
+    # and leaves only the MOVE half to tell a new signal from the same one
+    # re-read. That is the 2026-09-15 defect with its guard removed:
+    # consecutive one-minute cycles firing on a single reading, which is the
+    # first trade in double size and not a second observation.
+    #
+    # It was also the key a name prefix could not see. Six `opening_drive_*`
+    # keys were bounded together and this one was not, because it is spelled
+    # `drive_`; it is read on the same line of the same function as two of
+    # them.
+    #
+    # 1.0 is the floor because the drive is measured from a one-minute bar --
+    # `opening_drive_max_bar_age_s` floors at 60.0 "because that is one bar" --
+    # so below a minute two fires can come from the same bar. 375.0 is the
+    # ceiling: `opening_drive_end_min`'s own ceiling of 390 less
+    # `opening_drive_start_min`'s floor of 15 is the widest window these bounds
+    # permit, and above that a second fire is arithmetically impossible, so the
+    # key would silently mean `opening_drive_max_fires_per_day = 1` written
+    # where nobody would look for it. A longer gap is the safer direction, so
+    # that ceiling guards meaning rather than money.
+    "drive_refire_min_gap_min": (1.0, 375.0),
     # Freshness. Beyond these the data is not what the gates assume it is.
     "max_chain_staleness_s": (30, 7_200),
     "max_underlying_staleness_s": (5, 3_600),
@@ -263,6 +391,50 @@ BOUNDS: dict[str, tuple[float, float]] = {
     "llm_cycle_budget_s": (1.0, 45.0),
     "llm_daily_call_cap": (0, 1_000),
     "llm_spend_ceiling_usd": (0.0, 50.0),
+    # The grading horizon (`app.py:1013` into
+    # `signal_reading.record_reading`). Zero is not a short horizon, it is no
+    # grading at all: `due_readings` wants `resolve_after <= now` AND
+    # `resolve_after > now - horizon` (`stale_cutoff`, with
+    # `GRADE_TOLERANCE_MULTIPLE = 1.0`), so the window in which a reading may
+    # be graded is exactly `horizon` wide and at 0.0 the two halves cannot both
+    # hold. Every reading would then be closed out unscored by
+    # `expire_stale_readings`, which is the whole measurement apparatus
+    # switched off by an arithmetic accident. 1.0 is one cycle at the shipped
+    # 60-second cadence, and a window narrower than a cycle can close between
+    # two of them.
+    #
+    # 390.0 is the regular session. A reading whose `resolve_after` falls after
+    # the bot has stopped for the day is expired unscored, so a horizon past
+    # the session grades nothing at all; and `score_by_tag` counts only
+    # readings a horizon apart as independent, so at 390 a tag earns one
+    # independent observation a session against this project's floor of thirty.
+    "signal_grading_horizon_min": (1.0, 390.0),
+    # The per-contract research record (`option_book._in_band`). It writes
+    # nothing the trading loop reads, so these three are bounded for a smaller
+    # reason than everything above: a row that poisons the record or floods the
+    # disk is obeyed in exactly the same silence as one that moves money.
+    #
+    # The delta floor is the reader's own requirement rather than a preference.
+    # `nasdaq_chain.py:633` and `yahoo_chain.py:121` both write
+    # `delta = gamma = theta = vega = 0.0` when the implied-vol solve fails, so
+    # `lo <= abs(delta)` at lo = 0 fills the record with rows whose delta
+    # nobody computed. 0.01 is the smallest bound that excludes exactly 0.0.
+    # 1.0 is delta's own ceiling on both keys: a row above it is not a delta.
+    #
+    # Narrowing the band deliberately stays allowed -- the record is measured
+    # at 6.34 MB a session and `config.py` tells an operator who wants a
+    # smaller file that these three keys are how -- so nothing here ties the
+    # record to the traded band. `RELATIONS` only keeps the pair in order.
+    "option_book_min_abs_delta": (0.01, 1.0),
+    "option_book_max_abs_delta": (0.01, 1.0),
+    # Days to expiry, inclusive (`days < 0 or days > max_dte`). 0 is legal and
+    # means a record of same-day expiries only, which TSLA lists on most
+    # sessions; a negative row would reject every contract and leave an empty
+    # record that looks like a working one, and that is what the floor
+    # excludes. 365 is `max_dte`'s own ceiling: the record exists to surround
+    # the traded universe, and recording beyond where the rules could ever
+    # reach answers no question the record will be asked.
+    "option_book_max_dte": (0, 365),
 }
 """Hard ranges no configuration row may leave.
 
@@ -270,7 +442,100 @@ A value outside one is refused and logged, never clamped: clamping would let a
 request for half the account appear in the log as though a quarter had been
 asked for, which is the sort of quiet accommodation that makes a limit
 meaningless.
+
+Every entry here is a range on **one** key considered alone. Where a rule needs
+two keys to stand in an order, that lives in :data:`RELATIONS`; a comment here
+claiming otherwise has been wrong once already.
 """
+
+RELATIONS: tuple[tuple[str, str, bool, str], ...] = (
+    # (lower key, upper key, must the order be STRICT, what breaks if it is not)
+    ("opening_drive_start_min", "opening_drive_end_min", True,
+     "`read_drive` tests `start <= local < end`, so an end at or below the "
+     "start is an empty window: the drive never fires and logs nothing anyone "
+     "would read as a fault"),
+    ("single_leg_delta_min", "single_leg_delta_max", False,
+     "R4 tests `lo <= |delta| <= hi`, so a maximum below the minimum refuses "
+     "every single leg and silences the only path that has traded"),
+    ("spread_width_min", "spread_width_max", False,
+     "R5 tests `lo <= width <= hi`, so a maximum below the minimum refuses "
+     "every debit spread"),
+    ("option_book_min_abs_delta", "option_book_max_abs_delta", False,
+     "`option_book._in_band` tests `lo <= |delta| <= hi`, so a maximum below "
+     "the minimum records nothing while reporting that recording is on"),
+)
+"""Pairs of keys whose ORDER is part of the rule, which a range cannot say.
+
+:data:`BOUNDS` holds one independent range per key, and independent ranges
+cannot express a relation between two of them. The comment on
+``opening_drive_end_min`` claimed for a while that its floor of 16.0 stopped a
+row putting the end at or below the start; it did not, and could not.
+``{"opening_drive_start_min": 60.0, "opening_drive_end_min": 17.0}`` satisfies
+both ranges, is accepted by every type and bound check, and yields a window
+``read_drive`` can never be inside -- a strategy switched off by arithmetic,
+with nothing in any log to say so.
+
+Each row is ``(lower, upper, strict, why)``. ``strict`` is ``True`` only where
+the reader's own comparison makes equality empty: ``start <= local < end`` is
+empty at ``start == end``, while ``lo <= x <= hi`` at ``lo == hi`` is a band of
+exactly one value, which is degenerate but not silent.
+
+Checked against the configuration the row is about to join, so a row that moves
+only one half is judged against the value standing for the other. Only keys the
+overlay actually offered are refused -- the built-in configuration is not this
+function's to reject -- and when a row is offered for both halves both are
+refused, because nothing here can tell which of the two was the mistake.
+
+The scope is a settings row, the same as every bound above. A ``TBOT_*``
+variable on this host does not pass through here, by design: that is this host
+speaking about this host, and ``config_sync.apply_overlay`` lets it win.
+"""
+
+
+def _is_number(value: Any) -> bool:
+    """A real number. ``bool`` is a subclass of ``int`` and is not one."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _check_relations(accepted: dict[str, Any], defaults: dict[str, Any],
+                     complaints: list[str]) -> None:
+    """Refuse rows that pass every range and still break an ordering.
+
+    ``accepted`` is mutated: a key that loses is removed from it, so the value
+    standing before the table spoke is what the bot goes on using. Runs after
+    the per-key checks, because a value already refused for its type or its
+    range must not then be compared with anything.
+    """
+    for lower, upper, strict, why in RELATIONS:
+        lo = accepted.get(lower, defaults.get(lower))
+        hi = accepted.get(upper, defaults.get(upper))
+        if not _is_number(lo) or not _is_number(hi):
+            continue
+        if (lo < hi) if strict else (lo <= hi):
+            continue
+        values = {lower: lo, upper: hi}
+        offered = [k for k in (lower, upper) if k in accepted]
+        standing = [k for k in (lower, upper) if k not in accepted]
+        if not offered:
+            # Both halves come from the configuration already in hand. That is
+            # a fault, but not one a settings row caused and not one this
+            # function may fix by discarding the operator's configuration.
+            continue
+        for key in offered:
+            del accepted[key]
+        # A strict relation is broken by equality too, so the two cases do not
+        # describe the same thing and the complaint must not say they do.
+        order = "at or below" if strict else "below"
+        # Said only when it happened. A warning that explains a thing the
+        # reader is not looking at is how a warning stops being read.
+        both = ("; both halves are refused because nothing here can tell "
+                "which of the two was the mistake" if standing == [] else
+                f"; {standing[0]}={values[standing[0]]} is the value already "
+                f"standing, which no row offered")
+        complaints.append(
+            f"{', '.join(offered)}: refused because {lower}={lo} leaves "
+            f"{upper}={hi} {order} it -- {why}. Refused rather than "
+            f"clamped{both}")
 
 
 def validate_overlay(overlay: dict[str, Any], defaults: dict[str, Any],
@@ -279,6 +544,12 @@ def validate_overlay(overlay: dict[str, Any], defaults: dict[str, Any],
 
     Returns ``(accepted, complaints)``. Nothing raises: a malformed settings
     table must degrade to the previous configuration, not stop the bot.
+
+    Three checks in order -- type, then the key's own range in :data:`BOUNDS`,
+    then the orderings in :data:`RELATIONS` that no single range can state.
+    The last one runs over what survived the first two and is judged against
+    ``defaults``, so a row that moves only one half of a pair is compared with
+    the value standing for the other.
     """
     accepted: dict[str, Any] = {}
     complaints: list[str] = []
@@ -332,6 +603,7 @@ def validate_overlay(overlay: dict[str, Any], defaults: dict[str, Any],
 
         accepted[key] = value
 
+    _check_relations(accepted, defaults, complaints)
     return accepted, complaints
 
 
