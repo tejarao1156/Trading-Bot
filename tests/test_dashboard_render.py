@@ -16,6 +16,74 @@ def script_source() -> str:
     return "\n".join(blocks)
 
 
+def script_code() -> str:
+    """The served script with its comments removed.
+
+    `test_every_endpoint_the_api_serves_has_a_reader_in_the_page` used to ask
+    `path in script_source()`, which a `//` comment satisfies. Measured on the
+    shipped page: delete every `get("/api/...")` call and **17 of 33 routes
+    still passed**, 12 of them on comment text alone. A guard that a comment
+    can satisfy is documentation, not a guard.
+    """
+    js = script_source()
+    out: list[str] = []
+    i, n = 0, len(js)
+    state: str | None = None  # None | "line" | "block" | the quote character
+    while i < n:
+        c = js[i]
+        nxt = js[i + 1] if i + 1 < n else ""
+        if state is None:
+            if c == "/" and nxt == "/":
+                state = "line"
+                i += 2
+                continue
+            if c == "/" and nxt == "*":
+                state = "block"
+                i += 2
+                continue
+            if c in "'\"`":
+                state = c
+            out.append(c)
+            i += 1
+            continue
+        if state == "line":
+            if c == "\n":
+                state = None
+                out.append(c)
+            i += 1
+            continue
+        if state == "block":
+            if c == "*" and nxt == "/":
+                state = None
+                i += 2
+                continue
+            i += 1
+            continue
+        # Inside a string literal. Keep it, and do not let an escaped quote
+        # close it -- a dropped literal would hide the very calls this finds.
+        if c == "\\":
+            out.append(js[i:i + 2])
+            i += 2
+            continue
+        if c == state:
+            state = None
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+FETCH_CALL = re.compile(r"""(?:get|fetch)\(\s*["'`]([^"'`$]*)""")
+
+
+def fetched_paths() -> set[str]:
+    """Every URL the page actually asks for, from the call site, not from prose.
+
+    The capture stops at a `$` so a template literal like
+    `get(`/api/closed?limit=${n}`)` still yields its literal prefix.
+    """
+    return set(FETCH_CALL.findall(script_code()))
+
+
 # ------------------------------------------------------------------ parsing
 def test_the_dashboard_script_parses_so_a_syntax_error_cannot_ship_blank(tmp_path):
     """A duplicate `const rs` — the resilience payload and the run-state string
@@ -433,15 +501,42 @@ def test_every_endpoint_the_api_serves_has_a_reader_in_the_page():
     from tbot.web.api import DashboardState, create_app
 
     app = create_app(DashboardState())
-    src = script_source()
-    orphans = []
+    asked = fetched_paths()
+    served, orphans = [], []
     for route in app.routes:
         path = getattr(route, "path", "")
         if not path.startswith("/api/") or path in {"/api/docs"}:
             continue
-        if path not in src:
+        served.append(path)
+        # The call site, not the file. A route named only in a comment is a
+        # route nobody fetches, and that is what this used to accept.
+        if not any(url.startswith(path) for url in asked):
             orphans.append(path)
+    assert served, "no /api routes were enumerated at all"
     assert not orphans, f"served and never fetched by the page: {orphans}"
+
+
+def test_the_reader_check_is_not_satisfied_by_a_comment():
+    """The guard above passed on prose, so this one guards the guard.
+
+    17 of 33 routes survived deleting every `get()` call on the page, 12 of
+    them on `//` comments. Both halves are asserted: a path in a comment must
+    not count, and a path in a real call must.
+    """
+    from tbot.web.api import DashboardState, create_app
+
+    app = create_app(DashboardState())
+    paths = {getattr(r, "path", "") for r in app.routes}
+    assert "/api/drawdown" in paths, "the route this checks against is gone"
+    assert "/api/drawdown" in fetched_paths(), \
+        "the real call site is no longer visible to the guard"
+
+    code = script_code()
+    assert "// `errors` and `notes` arrive already split by /api/cycles"\
+        not in code, "a line comment survived the stripper"
+    # A string literal is not a comment and must survive intact, or the guard
+    # would stop seeing the very calls it exists to find.
+    assert '/api/drawdown did not answer' in code
 
 
 # --------------------------------------------------------- unknown is not 0
