@@ -178,6 +178,57 @@ BOUNDS: dict[str, tuple[float, float]] = {
     "max_spread_fraction": (0.005, 0.50),
     "max_dte": (0, 365),
     "single_leg_delta_min": (0.01, 0.95),
+    # The opening drive, which is the proposer that actually trades. Eight of
+    # the thirteen round trips in the recorded book came from it and none came
+    # from the news path, so these seven keys were the only editable numbers on
+    # the live money path with no bound at all: `apply_overlay` accepts any
+    # number for a key that is not listed here, and a settings row is obeyed
+    # silently.
+    #
+    # **`opening_drive_start_min` floors at 15.0 because it is coupled to
+    # `ASSUMED_DELAY_S` by arithmetic and by nothing else.** The chain the
+    # proposal is priced from is 900s behind, so at open+16 the freshest
+    # content is stamped one minute after the bell; at open+14 it is stamped
+    # one minute *before* it, which is the previous session's book wearing
+    # today's timestamp. Measured, not argued: all nine opening-window Nasdaq
+    # books in the recorded store are 100.0% identical -- mid for mid, on 20-34
+    # shared contracts -- to the previous session's last book, while the very
+    # next book after open+15m is 0.0% identical on 538-558. The default sits
+    # one minute above the floor, and that minute is the whole margin.
+    #
+    # The ceiling is 60.0 because a "drive" that starts an hour after the open
+    # is not the strategy this was measured as; the operator wanting a later
+    # entry wants a different proposer.
+    "opening_drive_start_min": (15.0, 60.0),
+    # The end of the window, in minutes after the same official open. 390 is
+    # 16:00 ET, the close itself, past which the window cannot mean anything.
+    # The floor is 16.0 so a row cannot put the end at or below the start's own
+    # floor and silence the strategy by arithmetic -- `start <= local < end` on
+    # an empty interval never fires and logs nothing anyone would read as a
+    # fault.
+    "opening_drive_end_min": (16.0, 390.0),
+    # How old the bar the entry is measured from may be. 900 is the same
+    # delay again: a bar older than the chain's own lag is not a reading of
+    # this session. One minute is the floor because that is one bar, and a
+    # threshold below the sampling interval refuses every cycle.
+    "opening_drive_max_bar_age_s": (60.0, 900.0),
+    # The share of the desk's per-contract budget this proposer may spend.
+    # 1.0 is the ceiling and means "all of it" -- the risk engine's own caps
+    # still apply above this, so a row here can tighten and never loosen. The
+    # floor keeps a row from silencing the strategy with a budget no contract
+    # can fit inside.
+    "opening_drive_max_cost_fraction": (0.05, 1.0),
+    # Entries per session. One is the strategy as designed and measured; the
+    # ceiling is the operator's own all-day paper setting with room above it,
+    # and zero is outside the range because a row that means "off" should say
+    # so in `opening_drive_enabled`, where it is visible as a switch rather
+    # than as an arithmetic accident.
+    "opening_drive_max_fires_per_day": (1, 20),
+    # The move that counts as a drive, as a fraction of the official open.
+    # 0.0005 is about $0.18 on a $360 underlying -- below the tick-level noise
+    # the threshold exists to reject -- and 0.05 is a 5% gap, past which the
+    # day is a news event and not an opening-range breakout.
+    "opening_drive_move_threshold": (0.0005, 0.05),
     # Freshness. Beyond these the data is not what the gates assume it is.
     "max_chain_staleness_s": (30, 7_200),
     "max_underlying_staleness_s": (5, 3_600),
