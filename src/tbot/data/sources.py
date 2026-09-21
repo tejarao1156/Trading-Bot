@@ -70,6 +70,7 @@ __all__ = [
     "DEFAULT_NEWS_MAX_CONCURRENCY",
     "DEFAULT_NEWS_STAGE_DEADLINE_S",
     "HALT_SYMBOLS",
+    "IR_TESLA_HOST",
     "IR_TESLA_RELEASE_PATH",
     "IR_TESLA_USER_AGENT",
     "NEWS_SOURCES",
@@ -708,6 +709,19 @@ one host's rule: changing the default would quietly change the identity this
 bot presents to sixteen other publishers to work around one of them.
 """
 
+IR_TESLA_HOST = "ir.tesla.com"
+"""The host the tier-one grant is actually about.
+
+Checked as well as the path, because the path alone is what the grant was
+argued on and is not what it rests on. `parse_ir_tesla` used to test only
+``"/press-release/" in path``, so an item in this feed linking anywhere else
+-- a wire distributor's copy, whose URLs are literally
+``globenewswire.com/press-release/...`` -- was admitted at R=1.00 with C forced
+to 1.0, with the relevance filter switched off for this source, and with the
+OTHER host written into ``origin_domain``. See
+`tests/test_a_press_release_path_on_another_host_was_still_tier_one.py`.
+"""
+
 IR_TESLA_RELEASE_PATH = "/press-release/"
 """The one path on ``ir.tesla.com`` whose items are Tesla announcements.
 
@@ -785,7 +799,9 @@ def parse_ir_tesla(body: bytes, source: str = "ir_tesla") -> list[NewsItem]:
     one counted twice.
     """
     return [item for item in parse_rss(body, source)
-            if item.url and IR_TESLA_RELEASE_PATH in urlsplit(item.url).path]
+            if item.url
+            and urlsplit(item.url).netloc == IR_TESLA_HOST
+            and urlsplit(item.url).path.startswith(IR_TESLA_RELEASE_PATH)]
 
 
 # ------------------------------------------------------------------ recalls
