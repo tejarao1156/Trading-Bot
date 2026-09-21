@@ -775,17 +775,40 @@ def parse_nasdaq(payload: dict, *, symbol: str, ingest_ts: dt.datetime,
         # `solved_rates`. Labelled so a recorded row can never be mistaken for
         # a vendor measurement.
         greeks_source="solved",
-        # And WHEN they were solved, which `greeks_source` cannot say. EVERY
-        # Nasdaq row already on disk was solved at its own `ingest_ts` and
-        # reads back absent here, so a study can tell the corrected rows from
-        # the ones that need re-deriving instead of averaging the two.
+        # And WHEN they were solved, which `greeks_source` cannot say. A row
+        # written before this column existed reads back NULL, so a study can
+        # tell the corrected rows from the ones that need re-deriving instead
+        # of averaging the two.
         #
-        # "Every" rather than a count, deliberately: this comment said
-        # "1,521,410 Nasdaq rows" and the book held 1,540,583 two days later.
-        # The share is 100% and stays 100% until this code next writes a row,
-        # which it has not yet done -- verified 2026-09-21T01:14Z, the column
-        # is absent from all five date partitions of the recorded book, so no
-        # snapshot has been written since `quotes_struck_at` landed.
+        # THE SHARE, AND HOW IT MUST BE COUNTED. An earlier draft of this
+        # comment said "EVERY Nasdaq row already on disk ... reads back absent
+        # here. The share is 100% and stays 100% until this code next writes a
+        # row, which it has not yet done -- verified 2026-09-21T01:14Z, the
+        # column is absent from all five date partitions of the recorded
+        # book". Every clause of that was false, and the verification behind it
+        # is the reason:
+        #
+        #   `pyarrow.dataset(root).schema` is a UNIFIED schema inferred from
+        #   the FIRST fragment only. The book is partitioned by date, so the
+        #   first fragment is the oldest file, written before this column
+        #   existed -- and a column only the newest files carry therefore never
+        #   appears in `d.schema.names`. No warning, no error. A silent false
+        #   negative, and a claim of 100% resting on it.
+        #
+        # Counted per file with `tbot.storage.option_book.column_coverage`,
+        # which reads every file's own schema: 4,264 of 1,542,182 Nasdaq rows
+        # on disk carry a non-null value -- 0.28% present, 99.72% absent,
+        # read-only at 2026-09-21T02:20Z. Both counts are a running total of a
+        # store the bot appends to and are stamped for that reason; the durable
+        # statement is that a NULL means "solved at ingest_ts, before the clamp"
+        # and a value means "solved at the instant recorded".
+        #
+        # The earliest file carrying one is
+        # part-nasdaq_chain-2026-09-20T13-15-...parquet, written twelve hours
+        # BEFORE that draft's stated verification instant, and its rows read
+        # greeks_solved_at 2026-09-18T20:00Z (Friday 16:00 ET) against an
+        # ingest_ts of 2026-09-20T13:15Z -- the clamp working exactly as
+        # designed, in the rows the draft said did not exist.
         greeks_solved_at=priced_at,
     )
 

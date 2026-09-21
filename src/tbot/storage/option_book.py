@@ -826,6 +826,93 @@ def load_option_book(root: str | Path,
 
 
 @dataclass(frozen=True)
+class ColumnCoverage:
+    """How much of the recorded book actually carries one column.
+
+    ``rows`` is every row on disk under the filter; ``carried`` is the rows in
+    files whose own schema has the column; ``present`` is the rows where it is
+    non-null. ``first_file`` is the earliest file carrying a non-null value,
+    which is what dates the change that introduced it.
+    """
+
+    column: str
+    rows: int
+    carried: int
+    present: int
+    first_file: str | None
+
+    @property
+    def absent(self) -> int:
+        return self.rows - self.present
+
+    def describe(self) -> str:
+        if not self.rows:
+            return f"{self.column}: nothing recorded"
+        pct = 100.0 * self.present / self.rows
+        return (f"{self.column}: {self.present:,} of {self.rows:,} rows "
+                f"({pct:.2f}%) carry a value; earliest file {self.first_file}")
+
+
+def column_coverage(root: str | Path, column: str, *,
+                    source: str | None = None) -> ColumnCoverage:
+    """Count a column's coverage **per file**, never from a unified schema.
+
+    THE MISTAKE THIS EXISTS FOR, which reached a shipped comment.
+        ``pyarrow.dataset`` infers one schema for the whole tree from the
+        FIRST fragment it opens. A column that only later files carry is
+        therefore missing from ``ds.dataset(root).schema.names`` -- silently,
+        with no warning and no error. A verification run that way concluded
+        "the column is absent from all five date partitions", and
+        ``src/tbot/data/nasdaq_chain.py`` carried that as "EVERY Nasdaq row
+        already on disk ... reads back absent here. The share is 100%".
+
+        Read file by file, 3,731 Nasdaq rows carried a non-null
+        ``greeks_solved_at`` at the moment that sentence was written, the
+        earliest in a file written twelve hours BEFORE the stated verification
+        instant. A schema-level absence is not a measurement; a row count is.
+
+    Never raises: an unreadable file is skipped with a warning, the same way
+    :func:`load_option_book` treats one, because a cycle never raises and a
+    single bad file must not become "there is no record".
+    """
+    root = Path(root)
+    rows = carried = present = 0
+    first_file: str | None = None
+    for day in _dates_on_disk(root):
+        directory = _day_dir(root, day)
+        for path in sorted([*_books(directory), *_parts(directory)]):
+            try:
+                names = pq.read_schema(path).names
+                wanted = [c for c in (column, "source") if c in names]
+                if "source" in names and source is not None:
+                    table = pq.read_table(path, columns=wanted)
+                    keep = [s == source
+                            for s in table.column("source").to_pylist()]
+                elif source is not None:
+                    continue          # cannot tell whose rows these are
+                else:
+                    table = (pq.read_table(path, columns=wanted) if wanted
+                             else None)
+                    keep = [True] * pq.read_metadata(path).num_rows
+                n = sum(keep)
+                rows += n
+                if column not in names:
+                    continue
+                carried += n
+                values = table.column(column).to_pylist()
+                hits = sum(1 for v, k in zip(values, keep, strict=True)
+                           if k and v is not None)
+                present += hits
+                if hits and first_file is None:
+                    first_file = path.name
+            except Exception as exc:
+                log.warning("option book: skipping unreadable %s (%s: %s)",
+                            path, type(exc).__name__, exc)
+    return ColumnCoverage(column=column, rows=rows, carried=carried,
+                          present=present, first_file=first_file)
+
+
+@dataclass(frozen=True)
 class BookInventory:
     """What is on disk, for an operator who wants a number rather than a file tree."""
 
