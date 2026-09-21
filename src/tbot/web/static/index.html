@@ -945,9 +945,9 @@ function sessionChip(s,open){
 // page told two different stories about the same book in the same row of
 // chips: "TSLA $364.37 (≥6.4h old)" next to "chain 15m".
 //
-// MEASURED, read-only against the live store at 2026-09-21T01:07Z, evaluating
-// each row's floor at that row's own `snapshot_ts`: of 6,155 chain_summary
-// rows, 6,088 cleared the 1,200s ceiling on the vendor's claim and 4,098 of
+// MEASURED, read-only against the live store at 2026-09-21T02:32Z, evaluating
+// each row's floor at that row's own `snapshot_ts`: of 6,159 chain_summary
+// rows, 6,091 cleared the 1,200s ceiling on the vendor's claim and 4,101 of
 // those were really past it. The worst is 2026-09-14T13:27:25Z, nasdaq_chain,
 // claiming 900s about a 65.5-hour book -- 09:27 Eastern on the Monday, the
 // minute before the bell, with Friday's close 235,646 seconds behind it.
@@ -971,7 +971,12 @@ function sessionChip(s,open){
 //
 // The four counts above are a running total of a live store and grow with
 // every cycle; the ratio and the named row do not, because that weekend is
-// closed. Re-derive the counts with scripts/measure_struck_at_drift.py.
+// closed. Re-derive all four with
+//   ./.venv/bin/python scripts/measure_struck_at_drift.py --quick --check
+// which recomputes each one and prints it beside the literal above. It will
+// report a part on the first three after the next cycle writes a row, and
+// that is the point: they are a running total and the fourth, 1,901, is a
+// closed window only while the market is shut.
 function chainChip(mk){
   if(!mk||!mk.available)
     return {text:"chain —", cls:"", title:"no chain snapshot yet"};
@@ -2743,8 +2748,8 @@ async function refresh(){
     if(a){
       chip($("c-acc"),"data "+a.label,a.score>=.85?"live":a.score>=.6?"warn":"dead");
       // The age, and whether anybody measured it. The book-level flag is 0 on
-      // all 6,155 rows of the live chain_summary (queried read-only
-      // 2026-09-21T01:07Z) and the page drew the assumed 900s as though it
+      // all 6,159 rows of the live chain_summary (queried read-only
+      // 2026-09-21T02:32Z) and the page drew the assumed 900s as though it
       // were a reading. A measurement over a sample of contracts says how
       // many, because twenty stamped rows and four hundred are not the same
       // evidence.

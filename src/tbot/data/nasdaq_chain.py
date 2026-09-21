@@ -207,7 +207,7 @@ def quotes_struck_at(ingest_ts: dt.datetime,
     though it had been struck the moment it arrived.
 
     Outside the session the gap is not 900 seconds. It is a whole evening, or a
-    whole weekend: **78.9% of the 1,540,583 Nasdaq rows** in the bot's own
+    whole weekend: **78.9% of the 1,542,182 Nasdaq rows** in the bot's own
     recorded option book were solved outside 09:30-16:00 Eastern, measured at
     2026-09-21T01:14Z. (That share is stable; the total is not -- it read
     1,521,410 on 2026-09-19 and grows with every cycle. See the note on
@@ -282,7 +282,7 @@ def quotes_struck_at(ingest_ts: dt.datetime,
     **The vega column is recomputed at each pricing instant and never read off
     the recorded book, and that is not a stylistic choice.** ``option_book``'s
     ``vega`` is exactly 0.0 on all 1,488,364 Nasdaq rows recorded before
-    2026-09-19 -- 96.6% of the book -- because this module wrote a flat
+    2026-09-19 -- 96.5% of the book at 2026-09-21T02:26Z -- because this module wrote a flat
     ``0.0, vega_known=False`` until the solve was added. Read the column
     instead and the first two rows of the weekend table above come back as
     0.0000, which reads as "vega collapsed" rather than "nobody had computed
@@ -315,7 +315,7 @@ def quotes_struck_at(ingest_ts: dt.datetime,
 
     What the recorded book actually contains, recounted: that window holds
     **238 rows across 9 snapshots on 2 days** -- 145 of them in the traded band
-    -- out of the 1,540,583 Nasdaq rows in the book at 2026-09-21T01:14Z.
+    -- out of the 1,542,182 Nasdaq rows in the book at 2026-09-21T02:26Z.
     **0.0154% of the record.** "Every Nasdaq book" is nine books, because the
     feed publishes a stub during the opening and a full book afterwards.
 
@@ -394,7 +394,7 @@ def quotes_struck_at(ingest_ts: dt.datetime,
 
     Since 2026-09-20 the same 9 snapshots also drive a refusal rather than only
     a lower theo: :attr:`tbot.data.chain.ChainSnapshot.priced_age_s` reports
-    that window as 17.5-17.8 hours old (63,056 s to 63,899 s, re-measured over
+    that window as 17.5-17.7 hours old (63,056 s to 63,899 s, re-measured over
     all nine) and ``r9_quote_freshness`` refuses it
     against a 1,200-second ceiling. That is a consequence of the clamp rather
     than a second judgement -- a book cannot be priced at Thursday's close and
@@ -420,11 +420,29 @@ def quotes_struck_at(ingest_ts: dt.datetime,
     days are over and nothing new lands in them. The counts scoped to "the
     record" do not: this file has carried 1,521,410 and 1,526,207 as the Nasdaq
     row total in two paragraphs written days apart, and at 2026-09-21T01:14Z it
-    is 1,540,583. A count from an open-ended store is a measurement only with
+    is 1,542,182 (2026-09-21T02:26Z). A count from an open-ended store is a measurement only with
     the instant attached, and the share it supports is usually the durable
-    thing. ``scripts/measure_struck_at_drift.py`` recomputes every figure here;
+    thing. ``scripts/measure_struck_at_drift.py`` recomputes the figures in
+    this docstring -- the store counts, the nine opening-window snapshots and
+    their ``priced_age`` range, the first book after the window with its
+    shared-contract count and spot move, the weekend curve on both bands, the
+    three-way pricing table INCLUDING the ``ingest_ts - 900s`` row, the
+    selection-stability check, the per-tenor buckets, and the repricing cost
+    over both populations -- and ``--check`` compares each quoted literal
+    against its own recomputation and exits non-zero on a mismatch.
+
+    **That sentence used to read "recomputes every figure here", and it was
+    false.** The script printed four store counts and nothing else: not the
+    ``priced_age`` range, not the spot moves, not the 538-558 shared
+    contracts, not the 1-2 DTE bucket, not the middle row of the table above,
+    not the stability check, and none of the dashboard's four figures. Every
+    one of those numbers is correct -- they were re-derived by hand -- but a
+    pointer to a re-derivation that does not exist is worse than no pointer,
+    because it reads as though someone had checked.
     ``test_a_figure_from_the_live_store_carries_the_instant_it_was_measured``
-    fails the build if a new one arrives without its instant.
+    fails the build if a new figure arrives without its instant, and
+    ``test_the_re_derivation_recomputes_what_the_prose_sends_a_reader_to_it_for``
+    fails it if the claim above is widened past what the script does.
 
     A calendar that cannot answer returns the unclamped instant rather than
     raising: a cycle never raises, and ``ingest_ts - delay_s`` is still strictly
@@ -602,9 +620,9 @@ def _build(root: str, expiry: dt.date, right: str, strike: float, bid: float | N
         # field and stopped being harmless twice over: the per-contract record
         # stores the column, and `app.py` hands it to the learning loop, where
         # a float zero is attributed as a confident $0.00 volatility leg on
-        # every trade this feed ever carried. Nasdaq supplies 5,413 of the
-        # 6,155 chain snapshots in the live store -- 87.9%, read-only at
-        # 2026-09-21T01:07Z; it read 5,344 of 6,085 two days earlier, and the
+        # every trade this feed ever carried. Nasdaq supplies 5,417 of the
+        # 6,159 chain snapshots in the live store -- 88.0%, read-only at
+        # 2026-09-21T02:32Z; it read 5,344 of 6,085 two days earlier, and the
         # share is the part that does not move.
         vega=vega, vega_known=vega_known,
     )

@@ -116,8 +116,9 @@ class ChainAttempt:
     it is the wrong figure for a content timestamp, because no publisher said
     it.
 
-    In session the two are equal by construction: measured over all 6,120 rows
-    of the live ``chain_summary``, 0 in-session rows change under the floor.
+    In session the two are equal by construction: measured over all 6,159 rows
+    of the live ``chain_summary`` read-only at 2026-09-21T02:32Z, 0 of its 1,901
+    in-session rows change under the floor.
     """
 
     age_measured: bool = False
@@ -367,7 +368,8 @@ class ChainRouter:
     max_age_s: float = 1200.0
     """The age past which a snapshot cannot win the selection at all.
 
-    Measured on the live store, 6,058 recorded selections over two weeks. The
+    Measured on the live store read-only at 2026-09-21T02:35Z: 6,159 rows of
+    `chain_summary`, one per recorded selection, over two weeks. The
     router had no ceiling: it scored sources and preferred the best, and age
     entered only through ``assess_data``'s freshness term, which is the *last*
     tiebreaker and is clamped at zero past 1,200s. Past that clamp quality
@@ -401,7 +403,11 @@ class ChainRouter:
     comes from ``market_calendar.age_at_least_s``, the same function
     ``web.api._age_at_least_s`` reads. In session the floor is inert by
     construction and this behaves exactly as it did: measured over the live
-    store, 0 of 1,902 in-session rows change under it.
+    store read-only at 2026-09-21T02:32Z, 0 of its 1,901 in-session rows change
+    under it. (This said 1,902. The in-session count is 1,901 on that read
+    and on the page's, and one site was refreshed without the other --
+    which is the defect `test_a_figure_from_the_live_store_carries_the_
+    instant_it_was_measured` now fails the build for.)
 
     **R9 does not read that floor yet, so the mirror above is not whole
     today.** An earlier draft of this docstring asserted that it did, in the

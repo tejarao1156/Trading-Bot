@@ -14,7 +14,10 @@ is a quarter of ``assess_data``.
 
 Two populations, and any figure has to say which: the whole-book rate above,
 and the delta-banded, ``max_dte``-capped subset ``storage/option_book`` keeps,
-where the same rates are 3.8% and 4.1% over its 1,499,557 recorded Nasdaq rows.
+where the same rates are 3.8% and 4.1% over its 1,542,182 recorded Nasdaq
+rows (read-only at 2026-09-21T02:26Z; the recorder writes only the banded subset, so that
+subset IS the whole recorded Nasdaq population and the two must never be
+quoted as different sizes).
 Dashes concentrate in the far strikes the band excludes. Neither rate predicts
 what the overlay fills, because the asked sample is not drawn at random from
 either: ``measured_quote_candidates`` interleaves a group that is *by
@@ -22,9 +25,9 @@ definition* rows with an unpublished open interest, so the nine fills out of
 twenty measured below are a property of that selection, not a sample rate.
 
 Separately, and more importantly, no free chain in this tree stamps a quote.
-Queried read-only on 2026-09-19: ``age_is_measured`` is 0 on all 6,080 rows of
+Queried read-only at 2026-09-21T02:32Z: ``age_is_measured`` is 0 on all 6,159 rows of
 the live ``chain_summary`` and ``nasdaq_chain``'s ``data_age_s`` is exactly 900
-on all 5,339 of its own -- an assumption the system then reads back as a
+on all 5,417 of its own -- an assumption the system then reads back as a
 measurement. See :attr:`tbot.compute.confidence.DataAccuracy.
 staleness_is_measured` for the scope of that claim and the one archived era
 where the flag was set, which was a bug rather than a measurement.

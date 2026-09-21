@@ -257,8 +257,8 @@ class DataAccuracy:
     census is written down in full; everywhere else in the tree points here.
 
     Queried read-only 2026-09-19T19:35Z: ``age_is_measured`` is 0 on **all
-    6,080 rows** of ``chain_summary``, and ``nasdaq_chain``'s ``data_age_s`` is
-    exactly 900 on **all 5,339** of its own. The zero is the load-bearing part;
+    6,159 rows** of ``chain_summary``, and ``nasdaq_chain``'s ``data_age_s`` is
+    exactly 900 on **all 5,417** of its own. The zero is the load-bearing part;
     the totals move every cycle the bot runs and are dated for that reason, not
     for decoration. (``cboe_delayed`` is 900 on *none* of its 741: Cboe's own
     header lag is added to the assumed delay, so its age varies without any of
@@ -406,8 +406,8 @@ def assess_data(snap: ChainSnapshot, *, max_staleness_s: float = 1200.0,
 
     **"Measured rather than assumed" was not true of the first of the four**,
     and had never been true. ``data_age_s`` is the source's declared delay --
-    exactly 900 on all 5,339 Nasdaq rows of the live store, with
-    ``age_is_measured`` 0 on all 6,080 of its snapshots (queried read-only
+    exactly 900 on all 5,417 Nasdaq rows of the live store, with
+    ``age_is_measured`` 0 on all 6,159 of its snapshots (queried read-only
     2026-09-19T19:35Z; see :attr:`DataAccuracy.staleness_is_measured` for the
     scope of that census). A second source that stamps its rows can now supply a real
     number for the contracts under consideration, and this function takes **the

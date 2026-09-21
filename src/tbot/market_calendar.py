@@ -333,17 +333,17 @@ def age_at_least_s(claimed_age_s: float | None, now: dt.datetime,
     there is nothing to reason about.
 
     It exists because ``data_age_s`` is a stamped constant on every source this
-    bot has. Measured on the live store, read-only **at 2026-09-21T01:07Z**:
-    ``age_is_measured`` is 0 on all **6,155** rows of ``chain_summary`` and
-    ``nasdaq_chain.data_age_s`` is exactly 900 on all **5,413** of its own. At
+    bot has. Measured on the live store, read-only **at 2026-09-21T02:32Z**:
+    ``age_is_measured`` is 0 on all **6,159** rows of ``chain_summary`` and
+    ``nasdaq_chain.data_age_s`` is exactly 900 on all **5,417** of its own. At
     22:21 ET on 2026-09-18 that made the dashboard read "TSLA $364.37 (15m
     old)" while the price had been frozen since the 16:00 close -- **6.4
     hours**, understated by a factor of 25.
 
     **Those two counts are a running total of a live store and they are stamped
     for that reason.** They read 6,080 and 5,339 when this paragraph was
-    written at 2026-09-19T19:35Z and they will read higher than 6,155 and
-    5,413 after Monday's first cycle. What is load-bearing is the *share* -- 0 measured
+    written at 2026-09-19T19:35Z and they will read higher than 6,159 and
+    5,417 after Monday's first cycle. What is load-bearing is the *share* -- 0 measured
     ages out of all of them, 900 seconds claimed on every Nasdaq row -- and
     that is invariant. A count from an open-ended record is only a measurement
     with the instant attached; see
