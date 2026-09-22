@@ -3691,21 +3691,44 @@ class Engine:
         # nothing can be bought with a negative balance, and no power is not
         # negative power. Maintenance excess keeps its sign, because a deficit
         # reported as zero is a deficit nobody can see.
+        #
+        # Read **once**. `Portfolio.open_positions` is a fresh read of the
+        # published book on every access, so two calls are two instants; the
+        # three figures below have to describe the same one or the count, the
+        # maintenance excess and the per-contract basis can disagree about a
+        # fill that landed between them.
+        open_positions = self.portfolio.open_positions
         held_at_market = sum(
             (p.avg_cost if marks.get(p.occ_symbol) is None else marks[p.occ_symbol])
             * 100.0 * p.quantity
-            for p in self.portfolio.open_positions
+            for p in open_positions
         )
+        # What R2 needs to cap a *position* rather than an order. The count
+        # beside it cannot do this job: positions are keyed on the contract, so
+        # a sixth lot of one symbol is still one position, and R2 with nothing
+        # but the count let a single contract reach 3.41x its own cap.
+        #
+        # `cost_basis()` is what the account paid, not the mark -- the same
+        # unit as `intent.net_debit`, which is what R2 adds it to. Marking it
+        # would let an unrealised loss hand back room to buy more of the thing
+        # that is losing, which is the opposite of what a concentration cap is
+        # for.
+        #
+        # This is inside `_account_state`, which the entry loop calls once per
+        # candidate and never once per tick, so a lot that fills mid-cycle is
+        # in this mapping before the next candidate is judged.
+        held_cost_by_occ = {p.occ_symbol: p.cost_basis() for p in open_positions}
         return AccountState(
             equity=equity,
             cash=cash,
             buying_power=max(cash, 0.0),
             account_type=self.config.get("account_type", "margin"),
             friction_spent_today=self.portfolio.friction_spent(day),
-            open_positions=len(self.portfolio.open_positions),
+            open_positions=len(open_positions),
             maintenance_excess=equity - held_at_market,
             trades_today=self.trades_today(now),
             spent_today=self.spent_today(now),
+            held_cost_by_occ=held_cost_by_occ,
         )
 
     # ---------------------------------------------------------- the day's spend

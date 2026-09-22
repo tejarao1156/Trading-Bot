@@ -93,17 +93,93 @@ def r1_capital_floor(intent: OrderIntent, ctx: RuleContext) -> Verdict:
     return Verdict.ok("R1")
 
 
+def _already_held_by_this_order(intent: OrderIntent,
+                                account: AccountState) -> float | None:
+    """Cost basis the book already carries in the contracts this order buys.
+
+    Short legs are deliberately excluded. Selling a contract the book is long
+    *reduces* the holding, so adding its basis to the order about to reduce it
+    would refuse the one order that makes the position smaller. Only the legs
+    that add to a holding are counted, which is the case the cap is about.
+
+    ``None`` when the account did not supply the mapping -- see
+    :attr:`AccountState.held_cost_by_occ`. Not zero: the two are different
+    facts and the caller has to be able to say which it had.
+    """
+    if account.held_cost_by_occ is None:
+        return None
+    total = 0.0
+    counted: set[str] = set()
+    for leg in intent.legs:
+        if leg.is_short:
+            continue
+        occ = leg.quote.occ_symbol
+        if occ in counted:
+            continue
+        counted.add(occ)
+        total += account.held_cost(occ) or 0.0
+    return total
+
+
 def r2_max_position(intent: OrderIntent, ctx: RuleContext) -> Verdict:
-    """No position exceeds 25% of capital.
+    """No **position** exceeds 25% of capital -- the holding, not the order.
 
     Below that fraction no contract clears the liquidity gate, and above it a
     single trade can end the account.
+
+    **The cap is on what the account ends up holding.** Until 2026-09-21 this
+    rule read ``intent.net_debit`` and nothing else about the book, so it capped
+    an *order* rather than a position, and the account's only other view of what
+    it already held was ``AccountState.open_positions`` -- a bare count, which
+    cannot see concentration at all because ``Portfolio.positions`` is keyed on
+    the contract and three lots of one symbol are one position. So three
+    separate one-lot orders for the same contract each passed independently,
+    and passed all eighteen rules with it.
+
+    Reproduced by execution twice, independently. On a $1,000 float with the
+    $142 contract the suite uses, lots 1 through 6 were every one of them
+    ALLOWED and a single contract reached **$852.00 -- 3.41x the $250 cap, 85.2%
+    of the float** -- before anything refused; what refused was R15's
+    *portfolio* ceiling at 95%, not this rule. On the live book two lots had
+    already done it: ``TSLA260925C00397500`` at a $294.00 basis was 31.5% of the
+    $932.07 float equity this rule reads, 126% of the $233.02 cap then in force,
+    and ``TSLA260928C00390000`` at $466.00 was 50.7% of $919.36, 200% of the
+    cap.
+
+    Nothing else caught it, and it is worth naming why, because each looks as
+    though it should have. R16's ``max_cost_per_contract`` tests one contract's
+    *sticker price* (``ask x 100``), which is $142 on the seventh lot exactly as
+    it was on the first. R15's ``max_concurrent_positions`` counts positions,
+    and stacking one symbol never increments it. R15's exposure test does see
+    the money, but at ``max_total_exposure_fraction`` 0.95 it is a whole-float
+    backstop and not a per-position cap.
+
+    When ``held_cost_by_occ`` was not supplied this measures the arriving order
+    alone -- the old behaviour -- and says so in its verdict. A silent fallback
+    would make "the book was never consulted" indistinguishable from "the book
+    was consulted and is flat".
     """
     frac = ctx.config["max_position_fraction"]
     cap = ctx.account.equity * frac
-    if intent.net_debit > cap:
+    held = _already_held_by_this_order(intent, ctx.account)
+    if held is None:
+        if intent.net_debit > cap:
+            return Verdict.fail(
+                "R2",
+                f"cost ${intent.net_debit:,.0f} exceeds {frac:.0%} of equity "
+                f"(${cap:,.0f}) -- measured on this order alone; what the book "
+                f"already holds in these contracts was not supplied",
+            )
+        return Verdict.ok(
+            "R2", "this order alone is inside the cap; holdings in the same "
+                  "contracts were not supplied and were not measured")
+    total = held + intent.net_debit
+    if total > cap:
         return Verdict.fail(
-            "R2", f"cost ${intent.net_debit:,.0f} exceeds {frac:.0%} of equity (${cap:,.0f})"
+            "R2",
+            f"would hold ${total:,.0f} of this contract (${held:,.0f} already "
+            f"plus ${intent.net_debit:,.0f} now), over {frac:.0%} of equity "
+            f"(${cap:,.0f})",
         )
     return Verdict.ok("R2")
 

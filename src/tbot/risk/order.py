@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 
@@ -155,3 +156,54 @@ class AccountState:
     R16 keeps enforcing the exposure figure and says in its rejection that that
     is what it measured.
     """
+
+    held_cost_by_occ: Mapping[str, float] | None = None
+    """Cost basis already committed to each held contract, in dollars, by OCC.
+
+    **What ``open_positions`` above cannot say.** That field is a bare count,
+    and a count cannot see concentration: ``Portfolio.positions`` is keyed on
+    the contract, so buying the same OCC symbol three times is *one* position
+    and the count stays at one. R2 read nothing else about the book, so it
+    tested each arriving order's ``net_debit`` against ``equity x 0.25`` in
+    isolation and three separate one-lot orders for the same contract each
+    passed it, and passed all eighteen rules with it.
+
+    Measured by execution on a $1,000 float with the $142 contract the suite
+    uses: lots 1-6 were all ALLOWED and one contract reached **$852.00 = 3.41x
+    the $250 cap = 85.2% of the float** before anything refused -- and what
+    refused was R15's portfolio ceiling, not the per-position cap that exists
+    for exactly this. Two lots on the live book had already done it for real:
+    ``TSLA260925C00397500`` at a $294.00 basis was 126% of the cap then in
+    force, and ``TSLA260928C00390000`` at $466.00 was 200% of it.
+
+    ``None`` means **not supplied**, never "holds nothing". Unknown is not zero,
+    and a zero here would be the optimistic reading -- it says the account is
+    flat in every contract, which is precisely the false belief the defect was
+    made of. R2 falls back to measuring the arriving order alone when it is
+    ``None`` and says so in its verdict rather than implying it checked the
+    book. A *supplied* mapping is complete, so a symbol absent from it really is
+    held at zero.
+
+    Producers. :meth:`tbot.engine.Engine._account_state` -- the only one on the
+    trading path -- supplies it from ``Position.cost_basis()`` over
+    ``Portfolio.open_positions``, read from the same single list its
+    ``maintenance_excess`` and ``open_positions`` come from so the three cannot
+    describe different instants. ``LabRunner._account_state``
+    (``tbot/research/lab.py``) and ``ExitReplay.account_state``
+    (``tbot/research/intraday_exit_replay.py``) do not supply it and so keep the
+    old per-order reading; both are research paths that cannot reach a venue.
+
+    Guarded by
+    ``test_no_account_state_producer_on_the_trading_path_leaves_r2_blind``.
+    """
+
+    def held_cost(self, occ: str) -> float | None:
+        """Dollars of cost basis already committed to ``occ``.
+
+        ``None`` when the producer did not supply the mapping at all -- which is
+        a different fact from holding none of it, and the caller has to tell
+        them apart.
+        """
+        if self.held_cost_by_occ is None:
+            return None
+        return float(self.held_cost_by_occ.get(occ, 0.0))
