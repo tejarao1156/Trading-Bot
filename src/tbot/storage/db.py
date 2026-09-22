@@ -33,7 +33,7 @@ __all__ = [
     "write_lock",
 ]
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 _SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
 
@@ -762,8 +762,100 @@ def _migrate_v7(conn: sqlite3.Connection) -> None:
         log.warning("schema v7: %s", repair.describe())
 
 
-def migrate(conn: sqlite3.Connection) -> int:
+def _migrate_v8(conn: sqlite3.Connection, *,
+                parquet_dir: str | Path | None = None) -> None:
+    """What was offered, what executed, and the difference between them.
+
+    Every order this desk sends carries a limit and comes back with a fill, and
+    nothing anywhere subtracted one from the other. The two numbers were in the
+    store the whole time -- the limit on ``order_events.payload_json``, the
+    price on ``fill`` -- in two tables, never joined, so the question "how did
+    our executions actually go" could not be asked without writing a script.
+    Re-derived on the live ledger 2026-09-21: across its 32 recorded fills, 27
+    filled better than the limit that was placed, **5 filled exactly at it**
+    (fill_id 1, 2, 4, 25, 32) and none filled worse, for $784.00 in total.
+
+    **Eight columns rather than one, because one number cannot answer it.**
+
+    ``limit_price`` / ``limit_residual`` -- what this desk offered, and how much
+    better than it the fill was. Favourable-positive on both sides, computed by
+    ``trades.residual_of`` and by nothing else.
+
+    ``touch_price`` / ``touch_residual`` -- the ask for a buy and the bid for a
+    sell, from the recorded option book. This is the pair that stops the first
+    one being read as slippage. ``risk.exits.exit_limit`` says it in its own
+    docstring: *"A marketable sell fills at the best bid, not at the limit: on a
+    venue the limit only decides whether the order executes ... this changes
+    nothing about the money that comes back"* -- and ``entry.entry_limit`` takes
+    the **worse**, the higher, of the recorded and the corrected ask. So the
+    limit is placed away from the touch deliberately, and limit-minus-fill
+    measures two things at once: where this code chose to put the limit, and
+    what the venue gave us. Only the second is execution quality, and only the
+    touch can separate them.
+
+    ``touch_asof`` / ``touch_source`` / ``touch_gap_s`` -- which snapshot the
+    touch came from, which feed wrote it, and how far from the fill instant it
+    sits. Provenance travels with every result, tiers are never blended, and a
+    touch 49 seconds from the fill is not a touch 1 second from it.
+
+    ``touch_lookup_at`` -- *that the book was asked*, which is a different fact
+    from what it said. Four of the live fills predate the option-book recorder
+    entirely and can never be covered; without this column they would be
+    rescanned at every start forever, and "asked, not covered" would be
+    indistinguishable from "not yet asked".
+
+    **Additive and defaultless**, like ``fill.venue`` (v4) and
+    ``fill.spread_estimated`` (v5) before it -- and here the rule bites harder
+    than usual. An auditor named the defect before a line of this existed: *"the
+    residual column is added with a numeric default"*. A venue-discovered fill
+    has no limit of ours at all -- ``WebullBroker._describe`` builds its intent
+    with ``limit_price`` falling back to ``or 0.01`` purely so the dataclass can
+    exist, and says *"nothing may price off the intent of a discovered order"* --
+    so ``0.0`` in that column would be a measurement, indistinguishable from the
+    five real fills that did land exactly on their limit, and it would drag
+    every mean toward itself.
+
+    **The backfill is idempotent on the ledger's own natural key.** The store is
+    live and holds 32 real fills; ``trades.backfill_fill_limits`` recovers each
+    one's limit from the ``order_events`` row it was submitted under, joined on
+    ``fill.order_id`` -- the same string ``record_order`` wrote to both tables in
+    one transaction. It is a pure function of ``order_events``, so a second run
+    writes what the first did, and it only ever fills a NULL.
+    """
+    _add_column(conn, "fill", "limit_price", "REAL")
+    _add_column(conn, "fill", "limit_residual", "REAL")
+    _add_column(conn, "fill", "touch_price", "REAL")
+    _add_column(conn, "fill", "touch_residual", "REAL")
+    _add_column(conn, "fill", "touch_asof", "TEXT")
+    _add_column(conn, "fill", "touch_source", "TEXT")
+    _add_column(conn, "fill", "touch_gap_s", "REAL")
+    _add_column(conn, "fill", "touch_lookup_at", "TEXT")
+
+    # Imported here rather than at module scope: `storage.trades` imports this
+    # module, and `_migrate_v7` already takes the same route into
+    # `storage.shadow` for the same reason.
+    from tbot.storage.trades import backfill_fill_limits, settle_fill_touch
+
+    # Both return values are USED. A repair nobody reads is a repair nobody can
+    # check ran -- the defect `reconcile()`'s discarded result was.
+    filled = backfill_fill_limits(conn)
+    if filled:
+        log.warning("schema v8: recovered the placed limit for %d fills that "
+                    "were recorded before the column existed", filled)
+    settled = settle_fill_touch(conn, parquet_dir=parquet_dir)
+    if settled.looked_up:
+        log.warning("schema v8: %s", settled.describe())
+
+
+def migrate(conn: sqlite3.Connection, *,
+            parquet_dir: str | Path | None = None) -> int:
     """Apply the schema. Idempotent: safe to call on every start.
+
+    ``parquet_dir`` overrides where the recorded option book is read from when
+    v8 settles each fill's touch. ``None``, the default, makes
+    ``trades.settle_fill_touch`` resolve it from configuration *and* check that
+    it belongs to this very ledger, so a test database or an archived copy
+    settles nothing rather than borrowing another store's book.
 
     Returns the schema version now in force.
     """
@@ -774,6 +866,7 @@ def migrate(conn: sqlite3.Connection) -> int:
     _migrate_v5(conn)
     _migrate_v6(conn)
     _migrate_v7(conn)
+    _migrate_v8(conn, parquet_dir=parquet_dir)
     # Every version that has been applied is recorded, not just the first. The
     # previous form only ever inserted into an empty table, so a store carrying
     # version 1 would have gone on reporting 1 after this migration ran.

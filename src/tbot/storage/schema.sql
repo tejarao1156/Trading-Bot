@@ -295,6 +295,46 @@ CREATE TABLE IF NOT EXISTS fill (
     -- unrecoverable. NULL on rows written before v5, which reads as 0 -- not a
     -- default but a proof: no producer of an estimated spread existed then.
     spread_estimated INTEGER,
+    -- v8: what was offered, and the two references a fill can be measured
+    -- against. Declared here as well as in `_migrate_v8` because the Postgres
+    -- mirror learns its columns from THIS file (`postgres.declared_columns`),
+    -- and a column it has never heard of is dropped from the copy -- so the
+    -- one table the mirror exists to protect would arrive without the record
+    -- of how its executions went.
+    --
+    -- The limit THIS desk placed. NULL on a venue-discovered fill, where there
+    -- is no limit of ours at all: `WebullBroker._describe` builds such an
+    -- order's intent with `limit_price` falling back to `or 0.01` purely so
+    -- the dataclass can exist, and nothing may price off it. NULL, never 0.0 --
+    -- 0.0 in `limit_residual` reads as "filled exactly at the limit", which
+    -- five of the live ledger's 32 fills genuinely did.
+    limit_price     REAL,
+    -- Favourable-positive on both sides: limit minus fill on a buy, fill minus
+    -- limit on a sell. Written by `trades.residual_of` and by nothing else.
+    -- NULL exactly when `limit_price` is NULL.
+    limit_residual  REAL,
+    -- The touch the recorded option book shows at the fill instant: the ask for
+    -- a buy, the bid for a sell. NOT the limit, and the distinction is the
+    -- point -- `exits.exit_limit` offers the worse of the printed and the
+    -- corrected bid and `entry.entry_limit` takes the higher of the recorded
+    -- and the corrected ask, so the limit is placed away from the touch on
+    -- purpose. Limit-minus-fill says where the code put the limit; only this
+    -- says what the venue gave us. NULL when the book does not cover the
+    -- instant, or when the quote was one-sided or zero.
+    touch_price     REAL,
+    touch_residual  REAL,
+    -- Provenance of that touch: the snapshot it came from, the feed that wrote
+    -- it, and how far the snapshot sits from the fill (signed; negative is
+    -- before). Tiers are never blended, and a touch 49 seconds away is not a
+    -- touch 1 second away.
+    touch_asof      TEXT,
+    touch_source    TEXT,
+    touch_gap_s     REAL,
+    -- That the book was ASKED, which is a different fact from what it said.
+    -- Four live fills predate the option-book recorder and can never be
+    -- covered; without this they would be rescanned at every start forever and
+    -- "asked, nothing there" would be indistinguishable from "not yet asked".
+    touch_lookup_at TEXT,
     FOREIGN KEY (contract_id) REFERENCES option_contract(contract_id)
 );
 

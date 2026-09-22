@@ -36,13 +36,18 @@ from __future__ import annotations
 import datetime as dt
 import json
 import logging
+import math
 import sqlite3
+from dataclasses import dataclass
+from pathlib import Path
 
 from tbot.broker.base import VENUE_UNKNOWN, Fill, PlacedOrder
+from tbot.compute.timeto import market_date
 from tbot.storage.db import (
     NO_CANDIDATE,
     REJECTION_KEY,
     STAGE_ERROR,
+    cycle_seconds,
     has_column,
     looks_like_a_raised_stage,
     utcnow_iso,
@@ -52,7 +57,12 @@ from tbot.storage.db import (
 log = logging.getLogger(__name__)
 
 __all__ = [
+    "RESIDUAL_COLUMNS",
+    "TouchSettlement",
     "account_curve",
+    "backfill_fill_limits",
+    "fill_residuals",
+    "limit_placed_by_us",
     "load_fills",
     "order_key_for",
     "rebuild_portfolio",
@@ -60,7 +70,29 @@ __all__ = [
     "record_decision",
     "record_order",
     "record_rejection",
+    "residual_of",
+    "residual_summary",
+    "settle_fill_touch",
 ]
+
+RESIDUAL_COLUMNS: tuple[str, ...] = (
+    "limit_price",
+    "limit_residual",
+    "touch_price",
+    "touch_residual",
+    "touch_asof",
+    "touch_source",
+    "touch_gap_s",
+    "touch_lookup_at",
+)
+"""The columns :func:`tbot.storage.db._migrate_v8` adds to ``fill``.
+
+Named once because four readers need the list -- the writer, the backfill, the
+settlement and the API -- and four spellings of it is four places for one of
+them to be forgotten. That is not hypothetical here: ``fill.venue`` was written
+by ``record_order`` and not selected by ``load_fills``, so every replayed fill
+came off disk claiming the simulator had executed it.
+"""
 
 
 def _parse_occ(occ: str) -> tuple[str, dt.date, str, float]:
@@ -106,6 +138,89 @@ def _contract_id(conn: sqlite3.Connection, occ: str, underlying: str,
     return int(row["contract_id"]) if row else None
 
 
+# ------------------------------------------- the limit-versus-fill residual
+#
+# Every order this desk sends carries a limit and comes back with a fill, and
+# until now nothing anywhere subtracted one from the other. Re-derived on the
+# live ledger 2026-09-21 across its 32 recorded fills: 27 filled better than the
+# limit that was placed, 5 filled exactly at it (fill_id 1, 2, 4, 25, 32) and
+# none filled worse, for $784.00 in total. It is 27 of 32, not 32 of 32, and the
+# five that landed at the limit are the reason a mean computed over "favourable
+# fills" and a mean computed over "all fills" are different numbers.
+#
+# **The residual is not slippage, and this is the correction that matters.**
+# `risk.exits.exit_limit`'s own docstring says it: *"A marketable sell fills at
+# the best bid, not at the limit: on a venue the limit only decides whether the
+# order executes ... this changes nothing about the money that comes back."*
+# `entry.entry_limit` takes the worse -- the higher -- of the recorded and the
+# corrected ask. So the limit is put deliberately *away* from the touch, and
+# limit-minus-fill conflates two different things: where this code chose to put
+# the limit, and what the venue actually gave us. Only the second is execution
+# quality.
+#
+# That is why the touch is stored beside the limit. Measured on the same
+# ledger, re-priced at the touch the recorded book actually shows -- ask for a
+# buy, bid for a sell -- the 28 fills the book covers come to +$405.00 against
+# the $729.00 those same fills show against their limits. Two populations, two
+# references, two different numbers, and neither is the other.
+
+
+def residual_of(quantity: int, reference: float | None,
+                fill_price: float) -> float | None:
+    """How much better than ``reference`` this fill was, per contract.
+
+    The **one** definition of the sign, so the writer, the backfill, the
+    settlement and every reader cannot disagree about it. Favourable is
+    positive on both sides: a buy that filled *below* the reference and a sell
+    that filled *above* it both come back positive, which is what makes the two
+    sides summable at all.
+
+    ``None`` when the reference is unknown, and that is the whole of rule 2
+    here. An auditor named this exact defect before a line was written -- *"the
+    residual column is added with a numeric default"* -- because a fill the
+    venue discovered has no limit of ours at all, and `0.0` in that column
+    reads as "filled exactly at the limit", which is a measurement. Five of the
+    live ledger's 32 fills genuinely did fill exactly at the limit; a zero that
+    means "we never placed one" is indistinguishable from them, and it drags
+    every mean toward it.
+
+    ``None`` also for ``quantity == 0``, which has no side and therefore no
+    direction to be better in.
+    """
+    if reference is None or quantity == 0:
+        return None
+    return (reference - fill_price) if quantity > 0 else (fill_price - reference)
+
+
+def limit_placed_by_us(order: PlacedOrder) -> float | None:
+    """The limit **this desk** put on the venue, or ``None`` if there was none.
+
+    ``PlacedOrder.intent.limit_price`` is not that number on every order, and
+    reading it as though it were is the bug this function exists to stop.
+    `WebullBroker._describe`, the only producer of ``discovered=True``, says so
+    in its own docstring: *"What is invented on this path is the intent: the
+    limit price falls back to a cent and the quantity to one, purely so the
+    dataclass can be built ... Nothing may price off the intent of a discovered
+    order."* The fallback is literally ``or 0.01``.
+
+    So a discovered fill stores ``NULL``. Not the placeholder, and not the
+    venue's own limit either where the row happens to carry one: the rule is
+    categorical because the two cases are indistinguishable downstream, and a
+    cent-priced buy would report a residual the size of the whole premium.
+
+    A non-numeric or non-finite limit is ``None`` for the same reason -- a
+    reference that cannot be subtracted is unknown, not zero.
+    """
+    if getattr(order, "discovered", False):
+        return None
+    limit = getattr(order.intent, "limit_price", None)
+    try:
+        value = float(limit)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
+
+
 def record_order(conn: sqlite3.Connection, order: PlacedOrder, *,
                  underlying: str = "TSLA") -> bool:
     """Write one order and its fills. Idempotent; never raises.
@@ -142,6 +257,7 @@ def record_order(conn: sqlite3.Connection, order: PlacedOrder, *,
                  order.submitted_at.isoformat(), now, order.idempotency_key,
                  order.venue),
             )
+            limit_price = limit_placed_by_us(order)
             for i, fill in enumerate(order.fills):
                 cid = _contract_id(conn, fill.occ_symbol, underlying, now)
                 if cid is None:
@@ -150,8 +266,8 @@ def record_order(conn: sqlite3.Connection, order: PlacedOrder, *,
                     """INSERT INTO fill
                          (order_id, contract_id, qty, price, fees, spread_at_fill,
                           repriced_estimate, filled_at, idempotency_key, venue,
-                          spread_estimated)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                          spread_estimated, limit_price, limit_residual)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
                        ON CONFLICT(idempotency_key) DO NOTHING""",
                     (order.order_id, cid, fill.quantity, fill.price, fill.fees,
                      fill.spread_at_fill, fill.repriced_estimate,
@@ -161,7 +277,18 @@ def record_order(conn: sqlite3.Connection, order: PlacedOrder, *,
                      # measurement. The column may not exist on an archived
                      # ledger opened by a script that never migrated, which is
                      # why the read side asks for it rather than assuming it.
-                     int(bool(fill.spread_estimated))),
+                     int(bool(fill.spread_estimated)),
+                     # What was offered, and how much better than it this fill
+                     # was, written at the same instant as the fill rather than
+                     # re-joined later. `None` on a venue-discovered order,
+                     # where there is no limit of ours -- never 0.0. The touch
+                     # is deliberately absent here: the option book for this
+                     # cycle has not been written yet when this runs (the
+                     # recorder is in `_record_history`, after `engine.tick`
+                     # returns), so it is settled afterwards by
+                     # `settle_fill_touch`.
+                     limit_price, residual_of(fill.quantity, limit_price,
+                                              fill.price)),
                 )
         return True
     except sqlite3.Error as exc:
@@ -470,3 +597,539 @@ def rebuild_portfolio(conn: sqlite3.Connection, starting_cash: float):
         log.info("replayed %d fills from the ledger: cash $%.2f, %d open",
                  applied, pf.cash, len(pf.open_positions))
     return pf
+
+
+# --------------------------------------------- filling in what was recorded
+# before the columns existed, and what the book can still be asked about
+
+
+def _residual_columns_present(conn: sqlite3.Connection) -> bool:
+    """Whether this ledger has been migrated to v8. Asked, never assumed.
+
+    Every function below is reached from a boot path and from a web request,
+    and both of those are pointed at archived ledgers by real scripts. A
+    missing column raises ``sqlite3.Error``, which the guards here turn into
+    "nothing to report" -- so the question is asked once, out loud, instead of
+    being inferred from a swallowed exception.
+    """
+    return all(has_column(conn, "fill", c) for c in RESIDUAL_COLUMNS)
+
+
+def backfill_fill_limits(conn: sqlite3.Connection) -> int:
+    """Give every already-recorded fill the limit its order was placed at.
+
+    The live ledger held 32 real fills when this column was added and every one
+    of them has a matching ``order_events`` row carrying the limit in its
+    payload, so the number is *recovered*, never invented: this reads what the
+    submit path already wrote down and joins it on ``fill.order_id``, which is
+    the same string ``record_order`` put on both tables in the same
+    transaction.
+
+    **Idempotent, and by construction rather than by a flag.** It is a pure
+    function of ``order_events``: run it twice, or on every start for the life
+    of the store, and the second pass writes the value the first one did. It
+    touches only rows whose ``limit_price`` is still NULL and only where the
+    join actually yields a number, so a value already written -- by
+    :func:`record_order` at fill time, or by an earlier pass -- is never
+    overwritten, and a row that genuinely has no limit is never given one.
+
+    **A reconciled order is left NULL.** ``record_order`` writes the intent's
+    ``meta`` into the payload, and ``WebullBroker._describe`` stamps
+    ``reconciled: True`` on exactly the orders it marks ``discovered`` -- the
+    ones whose limit is the ``or 0.01`` placeholder. That marker is what
+    survives into the ledger, so it is what this reads. Backfilling those from
+    the payload would write the placeholder into the record permanently, which
+    is what `_migrate_v6` refused to do for ``oi_asof`` and for the same
+    reason.
+
+    Returns the number of rows given a limit. Never raises: a ledger that
+    cannot be read is reported as zero rows filled and the caller goes on.
+    """
+    if not _residual_columns_present(conn):
+        return 0
+    try:
+        with write_lock():
+            events = conn.execute(
+                "SELECT order_id, payload_json FROM order_events ORDER BY event_id"
+            ).fetchall()
+            pending = conn.execute(
+                "SELECT fill_id, order_id, qty, price FROM fill "
+                "WHERE limit_price IS NULL"
+            ).fetchall()
+    except sqlite3.Error as exc:
+        log.warning("could not read the ledger to backfill fill limits: %s", exc)
+        return 0
+
+    # Newest event per order wins, exactly as `roundtrips.order_details` reads
+    # it: an order that was accepted and later filled has two rows and the
+    # later one describes what happened.
+    offered: dict[str, float | None] = {}
+    for row in events:
+        if len(row) != 2:
+            log.warning("order_events row has %d columns, expected 2; skipped",
+                        len(row))
+            continue
+        order_id, payload = row[0], row[1]
+        try:
+            data = json.loads(payload) or {}
+        except (TypeError, ValueError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        meta = data.get("meta")
+        if isinstance(meta, dict) and meta.get("reconciled"):
+            offered[order_id] = None
+            continue
+        try:
+            value = float(data.get("limit_price"))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            offered[order_id] = None
+            continue
+        offered[order_id] = value if math.isfinite(value) else None
+
+    updates = []
+    for row in pending:
+        limit = offered.get(row["order_id"])
+        if limit is None:
+            continue
+        qty = int(row["qty"])
+        updates.append((limit, residual_of(qty, limit, float(row["price"])),
+                        int(row["fill_id"])))
+    if not updates:
+        return 0
+    try:
+        with write_lock():
+            conn.executemany(
+                "UPDATE fill SET limit_price = ?, limit_residual = ? "
+                "WHERE fill_id = ? AND limit_price IS NULL", updates)
+    except sqlite3.Error as exc:
+        log.warning("could not backfill fill limits: %s", exc)
+        return 0
+    log.info("recovered the placed limit for %d recorded fills from the order "
+             "events they were submitted under", len(updates))
+    return len(updates)
+
+
+TOUCH_GAP_CYCLES = 2.0
+"""How far a book snapshot may sit from a fill and still be its touch.
+
+Not a literal in seconds, for the reason ``DEFAULT_CYCLE_S`` is not one: the
+option book is written once per cycle by ``OptionBookRecorder``, so "how close
+can the nearest snapshot be" is a function of the cadence and of nothing else,
+and a ``120`` typed here would go on meaning two cycles only while the cadence
+stayed at sixty seconds. ``cycle_seconds()`` is what the loop actually
+declared.
+
+Two rather than one because the recorder runs *after* ``engine.tick`` returns,
+so the snapshot nearest a fill may be the previous cycle's on one side and this
+cycle's on the other. Measured on the live ledger's 28 covered fills the gaps
+run 1 to 49 seconds, comfortably inside one cycle; the second is headroom for a
+cycle that overran, and the gap itself is stored so no reader has to trust this
+constant.
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class TouchSettlement:
+    """What one pass of :func:`settle_fill_touch` actually did."""
+
+    looked_up: int = 0
+    resolved: int = 0
+    uncovered: int = 0
+    still_pending: int = 0
+    reason: str = ""
+
+    def describe(self) -> str:
+        if self.reason:
+            return self.reason
+        return (f"asked the recorded book about {self.looked_up} fills: "
+                f"{self.resolved} matched a snapshot, {self.uncovered} are not "
+                f"covered by it, {self.still_pending} left for the next start")
+
+
+def _book_dir_for_ledger(conn: sqlite3.Connection) -> str | None:
+    """The recorded option book belonging to **this** ledger, or ``None``.
+
+    Not a guess at a sibling directory. ``load_config`` derives both
+    ``sqlite_path`` and ``parquet_dir`` from the same ``data_dir``, so the two
+    are tied together by asking the connection which file it is actually on
+    (``PRAGMA database_list``) and comparing that with the ledger configuration
+    names. They match: this is that store, and that is its book. They do not:
+    this is a test database, an archived ledger, or a copy taken for analysis,
+    and reading a *different* store's book into it would mix two sources inside
+    one row -- which rule 2 forbids outright.
+
+    ``None`` is therefore a real answer rather than a failure, and every caller
+    treats it as "the touch stays unknown".
+    """
+    try:
+        rows = conn.execute("PRAGMA database_list").fetchall()
+    except sqlite3.Error:
+        return None
+    main = ""
+    for row in rows:
+        # Indexed by position for the reason `has_column` is: this is called on
+        # connections opened elsewhere, and a plain tuple row raises TypeError
+        # on a string subscript -- which is not a `sqlite3.Error` and so would
+        # not be caught above.
+        if len(row) > 2 and row[1] == "main":
+            main = str(row[2] or "")
+    if not main:
+        # ":memory:" and a temporary database both answer with an empty file.
+        return None
+    from tbot.config import load_config
+
+    cfg = load_config()
+    try:
+        if Path(main).resolve() != Path(str(cfg.get("sqlite_path") or "")).resolve():
+            return None
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return str(cfg.get("parquet_dir") or "") or None
+
+
+def settle_fill_touch(conn: sqlite3.Connection, *,
+                      parquet_dir: str | Path | None = None,
+                      now: dt.datetime | None = None,
+                      max_gap_s: float | None = None) -> TouchSettlement:
+    """Stamp each fill with the touch the recorded book shows at that instant.
+
+    The touch is the price a marketable order of that side actually reaches:
+    the **ask** for a buy, the **bid** for a sell. It is the reference that
+    answers *what did the venue give us*, which is the question
+    limit-minus-fill does not answer. ``exits.exit_limit`` puts a sell limit at
+    the worse of the printed and the corrected bid and ``entry.entry_limit``
+    takes the higher of the recorded and the corrected ask, so both limits sit
+    away from the touch **on purpose**; storing both references is the only way
+    the two can be told apart afterwards.
+
+    **Why this is not done in :func:`record_order`.** The book for the cycle a
+    fill happens in has not been written when the fill is recorded:
+    ``OptionBookRecorder.record`` is called from ``Application._record_history``,
+    which runs after ``engine.tick`` has returned. Asking at fill time would
+    read the previous cycle's snapshot and call it the touch.
+
+    **Its cadence is the restart.** ``db.migrate`` calls this and ``migrate``
+    runs once per start, so a fill settles on the first start after the session
+    that produced it. That is stated rather than hidden: the API reports how
+    many fills have not been asked about, so a book that has not caught up
+    reads as *unasked* rather than as *uncovered*.
+
+    **Asked once, ever.** ``touch_lookup_at`` records that the book *was
+    asked*, which is a different fact from ``touch_price``, which records what
+    it said. Without the first, the fills the book will never cover -- the four
+    live ones from 2026-09-14 and 2026-09-15, before the recorder existed --
+    would be rescanned on every start for the life of the store, and, worse,
+    "we asked and there is nothing" would be indistinguishable from "we have
+    not asked yet". A fill from *today* whose day's book holds no snapshot past
+    it is deliberately left unasked, so a restart seconds after a fill cannot
+    freeze in a worse answer than tomorrow's would be.
+
+    Never raises. Returns what it did.
+    """
+    if not _residual_columns_present(conn):
+        return TouchSettlement(reason="this ledger has no residual columns")
+    root = parquet_dir if parquet_dir is not None else _book_dir_for_ledger(conn)
+    if not root or not Path(root).exists():
+        return TouchSettlement(
+            reason="no recorded option book belongs to this ledger, so every "
+                   "touch stays unknown")
+    gap_ceiling = (float(max_gap_s) if max_gap_s is not None
+                   else TOUCH_GAP_CYCLES * cycle_seconds())
+    now = now or dt.datetime.now(dt.UTC)
+    today = market_date(now)
+
+    try:
+        with write_lock():
+            rows = conn.execute(
+                """SELECT f.fill_id, f.qty, f.price, f.filled_at, c.occ_symbol
+                     FROM fill f
+                     JOIN option_contract c ON c.contract_id = f.contract_id
+                    WHERE f.touch_lookup_at IS NULL"""
+            ).fetchall()
+    except sqlite3.Error as exc:
+        log.warning("could not read the fills awaiting a touch: %s", exc)
+        return TouchSettlement(reason=f"the ledger could not be read: {exc}")
+    if not rows:
+        return TouchSettlement(
+            reason="every recorded fill has already been asked about")
+
+    pending: list[tuple[int, int, float, dt.datetime, str, dt.date]] = []
+    for row in rows:
+        try:
+            stamp = dt.datetime.fromisoformat(row["filled_at"])
+        except (TypeError, ValueError):
+            log.warning("fill %s has an unreadable filled_at; the book cannot "
+                        "be asked about it", row["fill_id"])
+            continue
+        if stamp.tzinfo is None:
+            # A naive stamp is an error, not a default to UTC. It belongs to no
+            # session, so no snapshot can be said to cover it.
+            log.warning("fill %s carries a naive filled_at; skipped",
+                        row["fill_id"])
+            continue
+        pending.append((int(row["fill_id"]), int(row["qty"]), float(row["price"]),
+                        stamp, str(row["occ_symbol"]), market_date(stamp)))
+    if not pending:
+        return TouchSettlement(reason="no fill carries a usable fill instant")
+
+    import pandas as pd
+
+    from tbot.storage.option_book import load_option_book
+
+    updates: list[tuple] = []
+    left = 0
+    stamped_now = utcnow_iso()
+    for day in sorted({p[5] for p in pending}):
+        try:
+            book = load_option_book(root, start=day, end=day,
+                                    columns=["occ_symbol", "bid", "ask",
+                                             "snapshot_ts", "source"])
+        except Exception as exc:
+            # A book that cannot be read is a book that says nothing. It must
+            # not take the boot down, and it must not be recorded as "asked".
+            log.warning("the recorded book for %s could not be read (%s: %s); "
+                        "those fills stay unasked", day, type(exc).__name__, exc)
+            left += sum(1 for p in pending if p[5] == day)
+            continue
+        for fill_id, qty, price, stamp, occ, market_day in pending:
+            if market_day != day:
+                continue
+            same = book[book["occ_symbol"] == occ] if len(book) else book
+            moment = pd.Timestamp(stamp)
+            after = bool(len(same)) and bool((same["snapshot_ts"] > moment).any())
+            if day >= today and not after:
+                # Today's session, and the book has recorded nothing past this
+                # fill yet. Asking now would freeze in a snapshot from before
+                # the fill while a nearer one is a cycle away.
+                left += 1
+                continue
+            touch = residual = asof = source = signed_gap = None
+            if len(same):
+                delta = same["snapshot_ts"] - moment
+                nearest = same.loc[delta.abs().idxmin()]
+                seconds = (nearest["snapshot_ts"] - moment).total_seconds()
+                if abs(seconds) <= gap_ceiling:
+                    side = nearest["ask"] if qty > 0 else nearest["bid"]
+                    try:
+                        value = float(side)
+                    except (TypeError, ValueError):
+                        value = float("nan")
+                    if math.isfinite(value) and value > 0:
+                        # A one-sided or zero quote is not a touch, it is the
+                        # absence of one -- and `0.0` there would make a fill
+                        # look like it handed over the whole premium.
+                        touch = value
+                        residual = residual_of(qty, value, price)
+                        asof = nearest["snapshot_ts"].to_pydatetime().isoformat()
+                        source = str(nearest["source"] or "") or None
+                        signed_gap = float(seconds)
+            updates.append((touch, residual, asof, source, signed_gap,
+                            stamped_now, fill_id))
+
+    if not updates:
+        return TouchSettlement(still_pending=left,
+                               reason="no fill could be asked about yet")
+    try:
+        with write_lock():
+            conn.executemany(
+                """UPDATE fill
+                      SET touch_price = ?, touch_residual = ?, touch_asof = ?,
+                          touch_source = ?, touch_gap_s = ?, touch_lookup_at = ?
+                    WHERE fill_id = ? AND touch_lookup_at IS NULL""", updates)
+    except sqlite3.Error as exc:
+        log.warning("could not record the touch on %d fills: %s",
+                    len(updates), exc)
+        return TouchSettlement(reason=f"the touch could not be written: {exc}")
+    resolved = sum(1 for u in updates if u[0] is not None)
+    out = TouchSettlement(looked_up=len(updates), resolved=resolved,
+                          uncovered=len(updates) - resolved, still_pending=left)
+    log.info("fill touch: %s", out.describe())
+    return out
+
+
+# ------------------------------------------------------ reading it back out
+
+
+def fill_residuals(conn: sqlite3.Connection) -> list[dict]:
+    """Every recorded fill with both references it can be measured against.
+
+    The read half of everything above, and the only one. ``limit_residual`` and
+    ``touch_residual`` are read as stored rather than recomputed here, because
+    two implementations of one subtraction is two answers -- and they are
+    written by :func:`residual_of` and by nothing else, which is what makes
+    reading them safe.
+
+    Oldest first, on ``filled_at`` then ``fill_id``, matching
+    :func:`load_fills` so the two orderings cannot drift.
+
+    Every residual column is *asked for*. An archived ledger opened by a script
+    that never migrated is a real case, and this reader is reached from a web
+    request: selecting a column that is not there would 500 the venue panel.
+    """
+    if not _residual_columns_present(conn):
+        return []
+    try:
+        with write_lock():
+            rows = conn.execute(
+                """SELECT f.fill_id, f.order_id, f.qty, f.price, f.fees,
+                          f.filled_at, f.idempotency_key, f.venue,
+                          f.limit_price, f.limit_residual, f.touch_price,
+                          f.touch_residual, f.touch_asof, f.touch_source,
+                          f.touch_gap_s, f.touch_lookup_at, c.occ_symbol
+                     FROM fill f
+                     JOIN option_contract c ON c.contract_id = f.contract_id
+                 ORDER BY f.filled_at, f.fill_id"""
+            ).fetchall()
+    except sqlite3.Error as exc:
+        log.warning("could not read the fill residuals: %s", exc)
+        return []
+    out = []
+    for r in rows:
+        qty = int(r["qty"])
+        out.append({
+            "fill_id": int(r["fill_id"]),
+            "order_id": r["order_id"],
+            "fill_key": r["idempotency_key"],
+            "occ_symbol": r["occ_symbol"],
+            "side": "buy" if qty > 0 else "sell" if qty < 0 else "none",
+            "quantity": qty,
+            "fill": float(r["price"]),
+            "fees": float(r["fees"]),
+            "filled_at": r["filled_at"],
+            "venue": r["venue"] or VENUE_UNKNOWN,
+            # `None` throughout, never 0.0. A discovered fill has no limit of
+            # ours and a fill the book does not cover has no touch, and both
+            # have to stay tellable from a fill that landed exactly on one.
+            "limit": r["limit_price"],
+            "limit_residual": r["limit_residual"],
+            "touch": r["touch_price"],
+            "touch_residual": r["touch_residual"],
+            "touch_asof": r["touch_asof"],
+            "touch_source": r["touch_source"],
+            "touch_gap_s": r["touch_gap_s"],
+            # Whether the book has been asked at all, which is a different fact
+            # from what it said.
+            "touch_asked": r["touch_lookup_at"] is not None,
+        })
+    return out
+
+
+def _usd(value: float | None, quantity: int) -> float | None:
+    """One residual in dollars: price units times the 100-share multiplier."""
+    if value is None:
+        return None
+    return value * 100.0 * abs(quantity)
+
+
+def residual_summary(rows: list[dict], *,
+                     paired_contracts: dict[str, int] | None = None) -> dict:
+    """Count and total the residuals, with every population named.
+
+    **Three separations, each of which has already been got wrong here.**
+
+    *Favourable is not "all".* On the live ledger 27 of 32 fills bettered their
+    limit, 5 landed exactly on it and none landed worse. "32 of 32" is the
+    reading that counts a zero residual as an improvement, so ``at_limit`` is
+    its own count and cannot be folded into either side.
+
+    *A mean over fills is not a total over a pairing.* The $729.00 separating
+    the recorded net from the net re-priced at the limits covers the **26
+    paired** fills of the 13 closed round trips. The per-side means -- $21.05
+    over the buys, $29.54 over the sells -- cover all **32**, totalling
+    $784.00. Two populations; quoting one beside the other without saying so is
+    how a ratio gets published without its denominator.
+
+    ``paired_contracts`` maps an order id to how many **contracts** of it a
+    round trip consumed, and is spent oldest fill first. Contracts rather than
+    orders because that is the granularity ``load_round_trips`` pairs at: it
+    explodes a multi-contract fill into one lot per contract and matches each
+    separately, so an order can be half closed and half open, and counting it
+    as wholly one or the other would misattribute the money. Oldest first
+    because that is the order the same function consumes the lots in.
+
+    *Unknown is excluded, not averaged in.* ``limit_unknown`` counts the fills
+    with no limit of ours; they are in no total and in no mean. The same for
+    the touch, which additionally separates "the book was never asked" from
+    "the book was asked and does not cover this".
+    """
+    unspent = dict(paired_contracts or {})
+    out: dict = {
+        "fills": len(rows),
+        "limit_known": 0, "limit_unknown": 0,
+        "favourable": 0, "at_limit": 0, "adverse": 0,
+        "limit_residual_usd": 0.0,
+        "paired_contracts": 0, "paired_residual_usd": 0.0,
+        "unpaired_contracts": 0, "unpaired_residual_usd": 0.0,
+        "buys": 0, "buy_residual_usd": 0.0,
+        "sells": 0, "sell_residual_usd": 0.0,
+        "touch_known": 0, "touch_uncovered": 0, "touch_unasked": 0,
+        "touch_residual_usd": 0.0,
+        "touch_sources": {},
+    }
+    for row in rows:
+        qty = int(row.get("quantity") or 0)
+        size = abs(qty)
+        order_id = row.get("order_id")
+        # Spent oldest fill first, which is the order `load_round_trips`
+        # consumes the lots in. A contract can be paired once and once only.
+        closed = min(int(unspent.get(order_id, 0)), size)
+        if closed:
+            unspent[order_id] = int(unspent.get(order_id, 0)) - closed
+        # Counted whether or not the limit is known: a contract that a round
+        # trip consumed is paired, and hiding the ones whose reference is
+        # missing would make the two populations stop adding up to the book.
+        out["paired_contracts"] += closed
+        out["unpaired_contracts"] += size - closed
+        resid = row.get("limit_residual")
+        if row.get("limit") is None or resid is None:
+            out["limit_unknown"] += 1
+        else:
+            out["limit_known"] += 1
+            usd = _usd(float(resid), qty) or 0.0
+            out["limit_residual_usd"] += usd
+            if abs(float(resid)) < 1e-9:
+                out["at_limit"] += 1
+            elif float(resid) > 0:
+                out["favourable"] += 1
+            else:
+                out["adverse"] += 1
+            if size:
+                out["paired_residual_usd"] += usd * closed / size
+                out["unpaired_residual_usd"] += usd * (size - closed) / size
+            if qty > 0:
+                out["buys"] += 1
+                out["buy_residual_usd"] += usd
+            elif qty < 0:
+                out["sells"] += 1
+                out["sell_residual_usd"] += usd
+        if row.get("touch") is None:
+            if row.get("touch_asked"):
+                out["touch_uncovered"] += 1
+            else:
+                out["touch_unasked"] += 1
+        else:
+            out["touch_known"] += 1
+            out["touch_residual_usd"] += _usd(
+                float(row.get("touch_residual") or 0.0), qty) or 0.0
+            src = row.get("touch_source") or "unnamed"
+            out["touch_sources"][src] = out["touch_sources"].get(src, 0) + 1
+
+    for key in ("limit_residual_usd", "paired_residual_usd",
+                "unpaired_residual_usd", "buy_residual_usd",
+                "sell_residual_usd", "touch_residual_usd"):
+        out[key] = round(out[key], 2)
+    # A mean over an empty population is not zero: it does not exist, and
+    # `None` is what says so. `money()` on the page already draws null as a
+    # dash, while "$0.00 mean improvement" would read as a measurement.
+    out["buy_residual_mean_usd"] = (
+        round(out["buy_residual_usd"] / out["buys"], 2) if out["buys"] else None)
+    out["sell_residual_mean_usd"] = (
+        round(out["sell_residual_usd"] / out["sells"], 2) if out["sells"] else None)
+    out["limit_residual_mean_usd"] = (
+        round(out["limit_residual_usd"] / out["limit_known"], 2)
+        if out["limit_known"] else None)
+    out["touch_residual_mean_usd"] = (
+        round(out["touch_residual_usd"] / out["touch_known"], 2)
+        if out["touch_known"] else None)
+    return out

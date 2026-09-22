@@ -74,6 +74,7 @@ from tbot.storage.ledger_join import (
     tier_of,
 )
 from tbot.storage.roundtrips import load_round_trips, order_details, pnl_summary
+from tbot.storage.trades import fill_residuals, residual_summary
 from tbot.web.buystate import (
     CONSIDERED,
     ORDER,
@@ -2887,6 +2888,75 @@ def _protection_payload(state: DashboardState) -> dict[str, Any]:
     }
 
 
+def _slippage_sentence(s: dict[str, Any]) -> str:
+    """The residual summary as the sentence the page actually prints.
+
+    **This is the reader.** `/api/webull` serves the numbers under
+    ``slippage``; the page renders ``trades_note`` verbatim into
+    ``#webullnote``, the muted block directly beneath the trades table whose
+    own *Limit* and *Fill* columns are the two numbers each residual is the
+    difference of. A block served and rendered by nobody is not a feature, and
+    ``web/static/index.html`` belongs to another group tonight, so the figure
+    goes where the page already reads rather than into a panel that does not
+    exist yet.
+
+    Every number is taken from the measured summary. Nothing here is a
+    constant, because a constant in a sentence is a figure that goes on being
+    printed after the ledger has moved past it -- which is exactly how "32 of
+    32" survived into a report while the store said 27.
+    """
+    if not s or not s.get("fills"):
+        return "No fill has been recorded, so there is no limit-versus-fill residual to measure."
+    bits = [
+        f"Limit vs fill: {s['favourable']} of {s['fills']} recorded fills "
+        f"bettered the limit this desk placed, {s['at_limit']} filled exactly "
+        f"at it and {s['adverse']} filled worse, for "
+        f"${s['limit_residual_usd']:,.2f} in total."
+    ]
+    if s["limit_unknown"]:
+        # Said out loud and kept out of every mean. A venue-discovered fill has
+        # no limit of ours at all, and averaging it in at zero would be an
+        # invented measurement.
+        bits.append(f"{s['limit_unknown']} fill(s) carry no limit of ours -- "
+                    f"venue-discovered -- and are in no total and no mean here.")
+    if s["paired_contracts"] and s["unpaired_contracts"]:
+        bits.append(
+            f"${s['paired_residual_usd']:,.2f} of that belongs to the "
+            f"{s['paired_contracts']} contracts closed into round trips and "
+            f"${s['unpaired_residual_usd']:,.2f} to the "
+            f"{s['unpaired_contracts']} still open -- a different population "
+            f"from the per-side means below, which is why they do not add up.")
+    if s["buy_residual_mean_usd"] is not None and s["sell_residual_mean_usd"] is not None:
+        bits.append(
+            f"Per side: ${s['buy_residual_mean_usd']:,.2f} mean over "
+            f"{s['buys']} buys and ${s['sell_residual_mean_usd']:,.2f} over "
+            f"{s['sells']} sells.")
+    # Stated whether or not the book could price it, and that is deliberate.
+    # The caveat is what stops the figure above being read as execution
+    # quality, so a session with no recorded book must not quietly drop it and
+    # publish the bare residual.
+    bits.append(
+        "This is NOT slippage: exit_limit offers the worse of the printed and "
+        "the corrected bid and entry_limit takes the higher of the recorded "
+        "and the corrected ask, so the limit sits away from the touch on "
+        "purpose. Limit-minus-fill says where this code put the limit; only "
+        "the touch -- ask for a buy, bid for a sell -- says what the venue "
+        "gave us.")
+    if s["touch_known"]:
+        sources = ", ".join(f"{n}x {src}" for src, n
+                            in sorted(s["touch_sources"].items()))
+        bits.append(
+            f"Measured against that touch, the {s['touch_known']} fills the "
+            f"recorded book covers come to ${s['touch_residual_usd']:,.2f} "
+            f"({sources}).")
+    if s["touch_uncovered"] or s["touch_unasked"]:
+        bits.append(
+            f"{s['touch_uncovered']} fill(s) are outside the recorded book and "
+            f"{s['touch_unasked']} have not been asked about yet (the touch "
+            f"settles on the next start); neither is counted as zero.")
+    return " ".join(bits)
+
+
 def _webull_trades(state: DashboardState, limit: int) -> dict[str, Any]:
     """Round trips with a Webull half, newest first, with the order behind each.
 
@@ -2904,13 +2974,42 @@ def _webull_trades(state: DashboardState, limit: int) -> dict[str, Any]:
     """
     if state.conn is None:
         return {"available": False, "trades": [],
-                "note": "no ledger is attached to this dashboard"}
+                "note": "no ledger is attached to this dashboard",
+                "slippage": None}
     trips, orphans = load_round_trips(state.conn)
     orders = order_details(state.conn)
+    # Read as stored, per fill, rather than subtracted here. `residual_of` is
+    # the one place the sign of a residual is decided, and a second subtraction
+    # in the presentation layer is a second answer -- the defect this panel
+    # already avoided by not re-pairing the fills.
+    residual_rows = fill_residuals(state.conn)
+    by_order: dict[str, list[dict[str, Any]]] = {}
+    for row in residual_rows:
+        by_order.setdefault(str(row["order_id"]), []).append(row)
+
+    def _residual_usd(order_id: str | None, field: str) -> float | None:
+        """This order's residual in dollars, or ``None`` if any fill is unknown.
+
+        Summed over the order's fills because an order can fill in pieces, and
+        ``None`` the moment one of those pieces has no reference: a partially
+        known total silently treats the unknown piece as zero, which is the one
+        answer that is certainly wrong.
+        """
+        fills = by_order.get(order_id or "")
+        if not fills:
+            return None
+        total = 0.0
+        for row in fills:
+            value = row.get(field)
+            if value is None:
+                return None
+            total += float(value) * 100.0 * abs(int(row["quantity"]))
+        return round(total, 2)
 
     def leg(side: str, order_id: str | None, venue: str | None,
             price: float, fees: float, quantity: int) -> dict[str, Any]:
         rec = orders.get(order_id or "", {})
+        fills = by_order.get(order_id or "") or []
         return {
             "side": side,
             "quantity": quantity,
@@ -2928,6 +3027,19 @@ def _webull_trades(state: DashboardState, limit: int) -> dict[str, Any]:
             "venue_order_id": rec.get("venue_order_id"),
             "order_id": order_id,
             "venue": venue,
+            # How much better than the limit, and how much better than the
+            # touch the recorded book shows. Two different questions: the
+            # limits here are placed away from the touch on purpose
+            # (`exits.exit_limit`, `entry.entry_limit`), so the first measures
+            # where this code put the limit and only the second is anything
+            # like execution quality. `None` on either is unknown, never zero.
+            "residual_usd": _residual_usd(order_id, "limit_residual"),
+            "touch_residual_usd": _residual_usd(order_id, "touch_residual"),
+            "touch": (fills[0].get("touch") if len(fills) == 1 else None),
+            "touch_source": (fills[0].get("touch_source")
+                             if len(fills) == 1 else None),
+            "touch_gap_s": (fills[0].get("touch_gap_s")
+                            if len(fills) == 1 else None),
         }
 
     rows = []
@@ -2957,6 +3069,17 @@ def _webull_trades(state: DashboardState, limit: int) -> dict[str, Any]:
         })
         if len(rows) >= limit:
             break
+
+    # How many CONTRACTS of each order a round trip consumed, which is the
+    # granularity `load_round_trips` pairs at -- it explodes a multi-contract
+    # fill into one lot per contract. Counting whole orders would put a
+    # half-closed order wholly in one population.
+    paired: dict[str, int] = {}
+    for trip in trips:
+        for oid in (trip.entry_order_id, trip.exit_order_id):
+            if oid:
+                paired[oid] = paired.get(oid, 0) + int(trip.quantity)
+    summary = residual_summary(residual_rows, paired_contracts=paired)
     return {
         "available": True,
         "trades": rows,
@@ -2964,9 +3087,10 @@ def _webull_trades(state: DashboardState, limit: int) -> dict[str, Any]:
         # A sell with no recorded buy means the ledger and the venue disagree
         # about what was open. Surfaced rather than dropped, as everywhere else.
         "unmatched_sells": [o for o in orphans if _is_webull(o.get("venue"))],
+        "slippage": summary,
         "note": ("closed round trips only. The buy that opened a position "
                  "still held is in the positions table above, and appears "
-                 "here when that position closes."),
+                 "here when that position closes. " + _slippage_sentence(summary)),
     }
 
 
@@ -4051,6 +4175,12 @@ def create_app(state: DashboardState) -> FastAPI:
             "trades": trades["trades"],
             "trades_available": trades["available"],
             "trades_note": trades["note"],
+            # What was offered against what executed, per population. The page
+            # reads the sentence this was turned into, inside `trades_note`
+            # directly under the table whose Limit and Fill columns it is the
+            # difference of; the block itself is here so the figure can be
+            # checked rather than only read.
+            "slippage": trades.get("slippage"),
             "unmatched_sells": trades.get("unmatched_sells", []),
             # The VENUE's own money, kept apart from every figure above it.
             # `None` is "the venue has not told us", never zero -- an account
