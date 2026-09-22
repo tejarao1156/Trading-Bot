@@ -83,7 +83,14 @@ class _AcceptsButNeverFills:
     the next cycle, for ever.
     """
 
-    venue = "resting"
+    # The venue that holds the book this double is used against. It used to
+    # name itself "resting", which describes its *behaviour* and made it, to
+    # the engine's venue interlock, a second venue -- so every exit in this
+    # file was refused as cross-venue. That refusal is correct and the fixture
+    # was wrong: a stand-in for "the venue that takes the order and leaves it
+    # resting" is a stand-in for the venue holding the position, not another
+    # one. `_book` opens at the `Fill.venue` default, which is this.
+    venue = "simulator"
     last_health = None
 
     def __init__(self):

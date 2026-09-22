@@ -16,7 +16,7 @@ import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 
-from tbot.broker.base import Fill, PlacedOrder
+from tbot.broker.base import VENUE_UNKNOWN, Fill, PlacedOrder
 from tbot.compute.timeto import market_date
 
 log = logging.getLogger(__name__)
@@ -25,8 +25,98 @@ __all__ = [
     "Book",
     "Portfolio",
     "Position",
+    "VenueMismatch",
     "affordable_cap",
+    "venue_parts",
+    "venues_disagree",
 ]
+
+
+class VenueMismatch(RuntimeError):
+    """A fill from one venue applied to a position held at another.
+
+    Raised rather than returned, and that asymmetry is deliberate.
+    :meth:`Portfolio.apply_fill` says "already applied" and "refused" with the
+    same ``False``, so a third meaning cannot be carried in the return value
+    without every caller having to learn the difference -- and the one caller
+    that mattered on 2026-09-22 would not have. This is the failure that must
+    stop a stage rather than be counted by it.
+
+    **What it is for.** On 2026-09-22 a launchd edit dropped ``TBOT_ALLOW_WEBULL``
+    from the environment, so from 19:17 the process ran the in-process
+    ``SimulatedBroker`` while the book held three positions opened at Webull.
+    At 09:32:41 the theta exit fired and the simulator filled all three. The
+    book went flat; the venue never received a sell; six contracts were left
+    orphaned at Webull with nothing watching them, and every cap afterwards
+    sized against a book that was $586 light.
+
+    Nothing raised, because nothing looked. ``apply_fill`` compared venues only
+    on the *adding* branch and only to build a ``"webull+simulator"`` label; the
+    closing branch did not look at the venue at all.
+
+    The attributes are carried rather than only formatted into the message,
+    because the engine renders both numbers into a cycle error and a caller
+    that had to parse the sentence back out would be a second spelling of it.
+    """
+
+    def __init__(self, occ_symbol: str, held_at: str | None,
+                 fill_venue: str | None, held: int, quantity: int) -> None:
+        self.occ_symbol = occ_symbol
+        self.held_at = held_at or VENUE_UNKNOWN
+        self.fill_venue = fill_venue or VENUE_UNKNOWN
+        self.held = held
+        self.quantity = quantity
+        super().__init__(
+            f"refused a fill of {quantity:+g} {occ_symbol} reported by "
+            f"{self.fill_venue} against a position of {held} held at "
+            f"{self.held_at}. The venue is authoritative about what exists, "
+            f"so the book is left describing {self.held_at} and the fill is "
+            f"not absorbed into a hyphenated label. Reconcile by hand.")
+
+
+def venue_parts(venue: str | None) -> list[str]:
+    """Every venue named by a label, lower-cased, in the order written.
+
+    A label is normally one name. It can be ``"a+b"`` on a book replayed off a
+    ledger written before this refusal existed, when ``apply_fill`` still
+    merged two venues into one string rather than refusing the second.
+
+    ``tbot.web.api._venue_parts`` is the display-side twin of this and is
+    deliberately not imported: ``tbot.web`` depends on ``tbot.risk`` and the
+    dependency may not run the other way. The two agree on the separators, and
+    ``test_the_two_spellings_of_a_venue_label_agree`` fails the build if they
+    ever stop agreeing.
+    """
+    if not venue:
+        return []
+    return [part.strip().lower()
+            for part in venue.replace("->", "+").split("+") if part.strip()]
+
+
+def venues_disagree(held: str | None, other: str | None) -> bool:
+    """Do these two labels name **different, known** venues?
+
+    ``False`` whenever either side is absent or ``VENUE_UNKNOWN``, which is the
+    rule this repository already settled on elsewhere: "``VENUE_UNKNOWN`` is not
+    a disagreement: it is a reading that never recorded where it came from"
+    (``web/api.py``), and "the alternative -- defaulting an unlabelled row to
+    'simulator' -- is a positive claim about where money moved, made on no
+    evidence" (``broker/base.py``). Unknown provenance is stated by the caller,
+    never converted into a refusal here: a position replayed off a pre-venue
+    ledger would otherwise become permanently unsellable, which is the failure
+    this whole interlock exists to prevent, arriving by the other door.
+
+    ``True`` only when both sides name something and the sets are disjoint. A
+    legacy ``"webull+simulator"`` label overlaps both, so it disagrees with
+    neither -- the label is already a recorded contradiction and re-refusing it
+    would strand the position rather than surface it.
+    """
+    left, right = set(venue_parts(held)), set(venue_parts(other))
+    left.discard(VENUE_UNKNOWN)
+    right.discard(VENUE_UNKNOWN)
+    if not left or not right:
+        return False
+    return left.isdisjoint(right)
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,14 +145,20 @@ class Position:
     as the simulator, because that would be a claim about where money moved made
     on no evidence.
 
-    Set by the fill that takes the quantity off zero and not overwritten by the
-    fills that add to it. If a later fill on the same open position reports a
-    different venue that is a real disagreement rather than a tie to break, and
-    :meth:`Portfolio.apply_fill` records it as `"<first>+<other>"` -- a label
-    that cannot be mistaken for a venue name -- and logs it at ERROR. Keeping
-    the first silently would file half the position under a venue that never saw
-    it; taking the last would file the other half. A position closed and opened
-    again is a new position, and its venue is that of its own opening fill.
+    Set by the fill that takes the quantity off zero and **never overwritten
+    while the position is open**. A later fill naming a different known venue
+    is refused by :meth:`Portfolio.apply_fill`, which raises
+    :class:`VenueMismatch`. A position closed and opened again is a new
+    position, and its venue is that of its own opening fill.
+
+    It used to be recorded as `"<first>+<other>"` -- a label that cannot be
+    mistaken for a venue name -- on the theory that naming both was more honest
+    than choosing one. It was more honest and it was not enough: the label was
+    only ever built on the branch that *adds* to a position, so the branch that
+    *closes* one compared nothing at all. On 2026-09-22 the in-process
+    simulator closed three positions held at Webull and the book recorded them
+    under `venue="webull"`, because the closing branch never looked. A label is
+    a description; what was needed was a refusal.
     """
 
     last_round_trip: float | None = None
@@ -463,6 +559,12 @@ class Portfolio:
 
         Idempotency is on the key, so replaying the log after a crash cannot
         double-count a position (EC-71, EC-86).
+
+        Raises :class:`VenueMismatch` when the fill names a venue the open
+        position is not held at. Nothing is mutated and the key is not
+        retained, so the refusal is not a silent drop and a retry after the
+        environment is repaired still books. See that class for the morning
+        that bought it.
         """
         if fill.filled_at.tzinfo is None:
             # A naive timestamp has no day. `astimezone` on one assumes the
@@ -499,6 +601,29 @@ class Portfolio:
             self._seen_fills.discard(key)
             return False
 
+        if pos.quantity != 0 and venues_disagree(pos.venue, fill.venue):
+            # **The second line, and on 2026-09-22 there was no first.**
+            #
+            # A fill reported by one venue against a position held at another.
+            # Every branch below is wrong for it: the adding branch would
+            # weighted-average a cost across two books and file the result
+            # under a hyphenated label, and the closing branch -- which is the
+            # one that actually ran that morning -- would realise a gain, empty
+            # the position and leave the contract sitting at the venue that
+            # still holds it, with the book believing it is flat.
+            #
+            # Refused before anything is mutated, and **raised** rather than
+            # returned: `False` here already means "already applied", which is
+            # silence by design, and a caller that could not tell the two apart
+            # is exactly how three phantom closes were written at 09:32:41 with
+            # nothing in the cycle record saying so.
+            #
+            # The key is discarded first, so a retry after the environment is
+            # repaired is not swallowed as a duplicate.
+            self._seen_fills.discard(key)
+            raise VenueMismatch(fill.occ_symbol, pos.venue, fill.venue,
+                                pos.quantity, qty)
+
         # Every branch below computes **locals**. Nothing the account holds is
         # touched until the single rebind at the end of the method, which is
         # what stops a dashboard read landing inside here from seeing a state
@@ -529,18 +654,12 @@ class Portfolio:
             avg_cost = (
                 (avg_cost * pos.quantity + price * qty) / (pos.quantity + qty)
             )
-            if venue is not None and fill.venue != venue:
-                # Two venues inside one position. It should not happen -- the
-                # bot runs against one venue at a time -- but a price can be
-                # averaged and a provenance cannot, and a silent choice between
-                # the two would put half the position under a venue that never
-                # saw it. Named rather than picked, and logged because the thing
-                # to repair is upstream of the book.
-                log.error("position %s now holds fills from two venues, %s and "
-                          "%s; the label names both rather than choosing",
-                          fill.occ_symbol, venue, fill.venue)
-                if fill.venue not in venue.split("+"):
-                    venue = f"{venue}+{fill.venue}"
+            # The venue is not re-derived here. A fill naming a different known
+            # venue never reaches this branch -- the interlock above refused it
+            # -- and one naming the same venue, or naming none, leaves the
+            # label exactly as the opening fill wrote it. This used to build
+            # `"<first>+<other>"`, which described the contradiction instead of
+            # stopping it; see `Position.venue`.
         else:
             # Reducing or closing: realise the part that closes.
             closing = min(abs(qty), abs(pos.quantity))
@@ -679,6 +798,22 @@ class Portfolio:
         return self._book.float_equity(marks)
 
     def apply_order(self, order: PlacedOrder) -> int:
+        """Apply every fill on an order. All of them, or none of them.
+
+        Raises :class:`VenueMismatch` **before applying anything** when any
+        fill names a venue one of the positions it touches is not held at. The
+        check is a separate pass on purpose: raising from inside the loop would
+        leave an order half-booked, and "a partially booked order would leave
+        the ledger and the book disagreeing about an order that is one row in
+        ``order_events``" is a rule this repository already holds on the
+        discovery path.
+        """
+        for fill in order.fills:
+            pos = self._book.positions.get(fill.occ_symbol)
+            if (pos is not None and pos.quantity != 0
+                    and venues_disagree(pos.venue, fill.venue)):
+                raise VenueMismatch(fill.occ_symbol, pos.venue, fill.venue,
+                                    pos.quantity, fill.quantity)
         applied = 0
         for i, fill in enumerate(order.fills):
             # The idempotency key, not the order id. The order id came from a

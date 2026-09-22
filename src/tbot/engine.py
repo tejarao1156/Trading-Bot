@@ -68,7 +68,12 @@ from tbot.risk.losing_streak import (
     losing_streak,
 )
 from tbot.risk.order import AccountState, Leg, OrderIntent, Side
-from tbot.risk.portfolio import Portfolio, Position
+from tbot.risk.portfolio import (
+    Portfolio,
+    Position,
+    VenueMismatch,
+    venues_disagree,
+)
 from tbot.risk.rules import RiskDecision, RuleContext, Verdict, evaluate
 
 log = logging.getLogger(__name__)
@@ -275,6 +280,28 @@ class CycleResult:
     ``app._record_refusals`` writes to the rejection table, so a discovery is
     durable rather than living in a list that dies with the process.
     """
+    venue_mismatches: list[str] = field(default_factory=list)
+    """Open positions this process's broker is not the venue for, one line each.
+
+    The record of 2026-09-22, written while it is happening instead of
+    reconstructed afterwards. A launchd edit dropped ``TBOT_ALLOW_WEBULL``, the
+    process fell back to the in-process ``SimulatedBroker``, and for fourteen
+    hours it held a book of Webull positions with nothing anywhere saying the
+    two did not match. At 09:32:41 the theta exit fired and the simulator
+    filled three sells the venue never saw.
+
+    Every line is **also** appended to :attr:`errors`, exactly as
+    :attr:`discovered` is and for the same reason: ``app._record_refusals``
+    writes ``errors`` to the rejection table, so the finding is durable and
+    reaches ``/api/blockers`` rather than living in a list that dies with the
+    process. This field exists on top of that so :meth:`summary` can render it
+    in capitals beside ``VENUE HALTED`` -- it is the same class of fact, a
+    position that cannot be closed by the thing holding the book.
+
+    Written once a cycle by :meth:`Engine._check_venue_interlock`, immediately
+    after ``reconcile`` and before any exit or entry, because "reconcile with
+    the venue before any new decision" is what it enforces.
+    """
     errors: list[str] = field(default_factory=list)
     truncated: bool = False
     elapsed_s: float = 0.0
@@ -394,6 +421,12 @@ class CycleResult:
             # First among the trailing flags and in capitals, because it is the
             # only one that means an open position cannot be closed.
             bits.append("VENUE HALTED")
+        if self.venue_mismatches:
+            # Beside it, and for the same reason: a position whose venue is not
+            # this broker's cannot be closed by this process either, and the
+            # failure is quieter -- the venue answers, the book looks healthy,
+            # and the sell goes to the wrong place.
+            bits.append(f"VENUE MISMATCH {len(self.venue_mismatches)}")
         if self.drawdown_halt:
             bits.append("DRAWDOWN HALT")
         if self.consecutive_loss_halt:
@@ -685,6 +718,22 @@ class Engine:
     otherwise.
     """
 
+    _late_venue_findings: list[str] = field(default_factory=list)
+    """Venue mismatches that surfaced **after** an order had been submitted.
+
+    ``_run_exits`` is handed no ``CycleResult`` -- it returns the exit lines and
+    nothing else -- so a refusal raised from inside it has nowhere durable to
+    go. This is the queue, and :meth:`exit_findings` is the drain: ``tick``
+    already extends ``result.errors`` with what that method returns, which is
+    what puts a sentence in the rejection table and on ``/api/blockers``.
+
+    It should always be empty. Reaching it means ``broker.venue`` said one
+    thing and the fills it produced said another, so the pre-submit interlock
+    passed and ``Portfolio.apply_order`` still refused -- an order placed
+    somewhere this book cannot account for. Drained on read, because it is a
+    report of one event rather than a condition that persists.
+    """
+
     _deferred_exit_cycles: dict[str, int] = field(default_factory=dict)
     """Consecutive cycles an exit was held back by the protective interlock.
 
@@ -859,6 +908,28 @@ class Engine:
                 score_cluster(c, now, ceiling=level.confidence_ceiling).confidence
                 for c in clusters
             )
+
+        # 3a. Does this process's broker actually hold what the book says?
+        #
+        #     **Before the halt return, deliberately, and before any decision.**
+        #     Every gate below this line stops the desk trading; none of them
+        #     changes where a position is. On 2026-09-21 the process swapped
+        #     brokers at 19:17, and of the fourteen hours that followed all but
+        #     the last three minutes were a shut market or a pre-bell cycle --
+        #     exactly the cycles that return above. A check placed after them
+        #     would have said nothing until 09:32:41, which is the moment the
+        #     sale went out.
+        #
+        #     It needs nothing from the venue: it compares the book's own
+        #     labels against `broker.venue`, which is a local attribute of the
+        #     object this process is about to place orders through. So it costs
+        #     no round trip and is correct on a cycle where reconcile never ran.
+        #
+        #     It reports. It does not repair: re-booking a position is a new
+        #     decision the risk engine never approved, and a stage that
+        #     silently re-created positions would be a second path to a book
+        #     the risk rules never sized.
+        self._check_venue_interlock(result)
 
         if not market_open or level.is_halted:
             # A halted desk says so, loudly, and names what is stranded by it.
@@ -1227,6 +1298,20 @@ class Engine:
                     f"this cycle already asked for the identical contract, "
                     f"size and limit; not submitted a second time")
                 continue
+            # An entry, too. A new position opens wherever it fills, so this
+            # can only bite when the book *already* holds the contract
+            # somewhere else -- buying 2 more at the simulator against 3 held
+            # at Webull. That is the branch `apply_fill` used to answer with a
+            # `"webull+simulator"` label and a weighted-average cost struck
+            # across two books, and there is no price that is true of both.
+            entry_mismatch = next(
+                (why for leg in intent.legs
+                 if (why := self._venue_refusal(leg.quote.occ_symbol))
+                 is not None), None)
+            if entry_mismatch is not None:
+                result.errors.append(entry_mismatch)
+                log.error("%s", entry_mismatch)
+                continue
             # Marked before the attempt, not after: the outcome of the
             # attempt below is unknown until it returns (a timeout may have
             # reached the venue despite raising), and a second candidate on
@@ -1478,23 +1563,41 @@ class Engine:
         if fill.quantity == 0 or not (fill.price > 0):
             return (f"{where} reports a fill of {fill.occ_symbol} with quantity "
                     f"{fill.quantity} at {fill.price!r}; it is not booked")
-        if fill.quantity > 0:
-            return None
         pos = self.portfolio.positions.get(fill.occ_symbol)
         held = pos.quantity if pos is not None else 0
-        if held <= 0:
-            return (f"{where} reports a SELL of {abs(fill.quantity)} "
-                    f"{fill.occ_symbol} at ${fill.price:.2f} and this book "
-                    f"holds {held}. It is NOT booked and it is NOT dropped: "
-                    f"applying it would invent an uncovered short, and "
-                    f"discarding it would hide a real execution. Reconcile the "
-                    f"position by hand.")
-        if abs(fill.quantity) > held:
-            return (f"{where} reports a SELL of {abs(fill.quantity)} "
-                    f"{fill.occ_symbol} at ${fill.price:.2f} against a position "
-                    f"of {held}. It is NOT booked: the excess would close the "
-                    f"position and open a short with the remainder. Reconcile "
-                    f"by hand.")
+        if fill.quantity < 0:
+            if held <= 0:
+                return (f"{where} reports a SELL of {abs(fill.quantity)} "
+                        f"{fill.occ_symbol} at ${fill.price:.2f} and this book "
+                        f"holds {held}. It is NOT booked and it is NOT dropped: "
+                        f"applying it would invent an uncovered short, and "
+                        f"discarding it would hide a real execution. Reconcile "
+                        f"the position by hand.")
+            if abs(fill.quantity) > held:
+                return (f"{where} reports a SELL of {abs(fill.quantity)} "
+                        f"{fill.occ_symbol} at ${fill.price:.2f} against a "
+                        f"position of {held}. It is NOT booked: the excess "
+                        f"would close the position and open a short with the "
+                        f"remainder. Reconcile by hand.")
+        # Last, and on purpose. A fill that is oversized *and* from the wrong
+        # venue is both, and the size is the more specific finding -- it names
+        # a quantity an operator can act on, where this names a configuration.
+        # Ordering it after also keeps the two refusals above saying exactly
+        # what they said before, so a book whose provenance was never recorded
+        # reads no differently than it did.
+        #
+        # Reported here rather than caught from `apply_fill`, which raises: a
+        # raise mid-batch would take the discovery stage down and leave the
+        # remaining orders unexamined. Same reasoning as the two above.
+        if held != 0 and pos is not None and venues_disagree(pos.venue,
+                                                             fill.venue):
+            return (f"{where} reports a fill of {fill.quantity:+g} "
+                    f"{fill.occ_symbol} at ${fill.price:.2f} against a "
+                    f"position of {held} this book holds at "
+                    f"{pos.venue or VENUE_UNKNOWN}. It is NOT booked: two "
+                    f"venues cannot both be where one position is, and "
+                    f"averaging a cost across them would be true of neither. "
+                    f"Reconcile by hand.")
         return None
 
     def _discovery_quotes(self, snapshot: ChainSnapshot | None,
@@ -1592,6 +1695,135 @@ class Engine:
         result.discovered.append(line)
         result.errors.append(line)
         log.error("%s", line)
+
+    # ------------------------------------------------- the venue interlock
+    #
+    # **The rule: this process may only sell what the venue it is wired to is
+    # actually holding.** Not "should", not "normally" -- structurally, on
+    # every path that can reach a broker, before anything is submitted and
+    # again before anything is booked.
+    #
+    # It exists because on 2026-09-22 nothing did. A launchd plist edit at
+    # 18:16 the previous evening removed `TBOT_PROTECTIVE_ORDERS_ENABLED`, and
+    # the bootout/bootstrap that applied it also dropped `TBOT_ALLOW_WEBULL`,
+    # which had never been in the plist and had been living in the environment
+    # the old process inherited. From 19:17 the process ran the in-process
+    # `SimulatedBroker` while the book held positions opened at Webull. The
+    # ladder read L4. Reconcile ran and found nothing, because the simulator
+    # has nothing to find. The dashboard was green.
+    #
+    # At 09:32:41 the theta exit fired on three positions and
+    # `SimulatedBroker.submit` filled all three -- it has no holding check of
+    # any kind, and correctly so: it is a market model, not a custodian. The
+    # book went flat, the venue never received a sell, and six contracts
+    # expiring 2026-09-25 were left at Webull with nothing watching them while
+    # every cap afterwards sized against a book that was $586 light.
+    #
+    # A grep of this file for `pos.venue|position.venue|.venue !=|.venue ==`
+    # returned no matches before this section existed. The only comparison
+    # anywhere was in `Portfolio.apply_fill`, it ran on the *adding* branch
+    # only, and all it did was build a `"webull+simulator"` label.
+    #
+    # Three gates, because one is a single point of failure:
+    #
+    # * :meth:`_check_venue_interlock`, once a cycle after reconcile, names
+    #   every stranded position whether or not anything wants to trade it.
+    # * :meth:`_venue_refusal`, on the entry and exit paths, refuses before
+    #   `broker.submit` is reached at all.
+    # * `Portfolio.apply_fill`, which raises rather than book a fill whose
+    #   venue is not the position's, so a broker that lies about its own name
+    #   still cannot write a phantom close.
+    def _venue_refusal(self, occ_symbol: str) -> str | None:
+        """Why this process may not trade this contract, or ``None``.
+
+        ``None`` is the ordinary answer and the fast one: nothing held, or the
+        position's venue and this broker's agree, or either is unknown.
+        Unknown is not a mismatch -- see :func:`tbot.risk.portfolio.venues_disagree`
+        for why a position replayed off a pre-venue ledger must not become
+        unsellable -- but it is not silent either: the sentence `_log_exit`
+        writes already names ``unknown`` wherever that is what the provenance
+        is.
+
+        **Which venue is asking** is `self.broker.venue`, read at the moment of
+        asking rather than from anything cached, because the whole failure is
+        that the broker changed underneath a book that did not.
+        """
+        pos = self.portfolio.positions.get(occ_symbol)
+        if pos is None or pos.quantity == 0:
+            return None
+        mine = getattr(self.broker, "venue", None)
+        if not venues_disagree(pos.venue, mine):
+            return None
+        return self._mismatch_sentence(pos, mine)
+
+    @staticmethod
+    def _mismatch_sentence(pos: Position, mine: str | None) -> str:
+        """The finding, with **both** numbers and **both** venue names in it.
+
+        The venue is authoritative about what exists, so the sentence says what
+        the book claims and what this process is wired to, and does not
+        pretend to settle it: re-booking a position is a new decision the risk
+        engine never approved, and this code does not take it.
+        """
+        return (
+            f"VENUE MISMATCH: the book holds {pos.quantity} {pos.occ_symbol} "
+            f"stamped at {pos.venue or VENUE_UNKNOWN}, and the broker this "
+            f"process is wired to is {mine or VENUE_UNKNOWN}. No order for "
+            f"this contract is submitted and no fill for it is booked while "
+            f"the two disagree: a sell placed at {mine or VENUE_UNKNOWN} would "
+            f"empty the book and leave the contract at "
+            f"{pos.venue or VENUE_UNKNOWN} with nothing watching it. The venue "
+            f"is authoritative about what exists; the book is not corrected "
+            f"here, because re-booking a position is a decision the risk "
+            f"engine never approved. Repair the broker this process runs "
+            f"against, or close the position at "
+            f"{pos.venue or VENUE_UNKNOWN} by hand.")
+
+    def _check_venue_interlock(self, result: CycleResult) -> None:
+        """Name every open position this broker is not the venue for.
+
+        Run **once a cycle, after reconcile and before any exit or entry**,
+        which is where "reconcile with the venue before any new decision"
+        puts it. Not only where an exit fires: the fourteen hours between the
+        plist edit and 09:32:41 were fourteen hours in which nothing wanted to
+        trade and the book and the broker had already parted company. A check
+        that only runs at the moment of the sale reports the disaster; this one
+        reports the condition.
+
+        The four things this repository asks be named:
+
+        * **Writer and its cadence.** This method, once per :meth:`tick`, on
+          every cycle, gated by nothing.
+        * **Reader, and where it is visible.** ``CycleResult.errors``, which
+          ``app._record_refusals`` writes to the rejection table and
+          ``/api/blockers`` renders; ``CycleResult.venue_mismatches``, which
+          :meth:`CycleResult.summary` prints in capitals into the cycle log
+          line beside ``VENUE HALTED``.
+        * **Across a restart.** Nothing is kept. It is recomputed from the
+          book and from ``broker.venue`` on the first cycle of the new process,
+          which is the only honest cadence for it -- the failure being caught
+          *is* a restart with a different broker, so a remembered answer would
+          be the previous process's.
+        * **Which venue is asking.** ``self.broker.venue``, read here rather
+          than passed in, and named in the sentence next to the book's own
+          label so the two can be compared by eye.
+
+        Never raises. A cycle never raises, and the stage whose job is to
+        report that something is wrong is the last one that may take the loop
+        down with it.
+        """
+        try:
+            for pos in self.portfolio.open_positions:
+                why = self._venue_refusal(pos.occ_symbol)
+                if why is None:
+                    continue
+                result.venue_mismatches.append(why)
+                result.errors.append(why)
+                log.error("%s", why)
+        except Exception as exc:
+            log.exception("the venue interlock could not be evaluated")
+            result.errors.append(
+                f"venue interlock: {type(exc).__name__}: {exc}")
 
     # ---------------------------------------------------------------- venue
     def _venue_halt(self, now: dt.datetime) -> str | None:
@@ -1871,6 +2103,33 @@ class Engine:
                 if self.dry_run:
                     self._log_exit(closed, pos, decision, "dry run")
                     continue
+                # **This process may not sell what its broker is not holding.**
+                #
+                # Before the protective release, before the budget, before
+                # `submit`: the order is never offered to anything. At 09:32:41
+                # on 2026-09-22 this branch did not exist, `SimulatedBroker`
+                # filled three sells of contracts resting at Webull, and
+                # `apply_fill` recorded the closes under `venue="webull"`
+                # because its only venue comparison ran on the other branch.
+                #
+                # Refusing leaves the position open, which is the recoverable
+                # outcome: it is still at the venue that holds it, it is still
+                # covered by whatever is standing there, and the reason is in
+                # the rejection table and in the cycle line every sixty seconds
+                # until an operator fixes the broker. Selling it here is the
+                # unrecoverable one -- the book goes flat and the contract is
+                # orphaned with nothing watching it.
+                mismatch = self._venue_refusal(pos.occ_symbol)
+                if mismatch is not None:
+                    self.last_exit_look[pos.occ_symbol] = (
+                        "VENUE MISMATCH", mismatch)
+                    self._log_exit(
+                        closed, pos, decision,
+                        f"REFUSED: held at {pos.venue or VENUE_UNKNOWN}, this "
+                        f"process is wired to "
+                        f"{getattr(self.broker, 'venue', None) or VENUE_UNKNOWN}",
+                        venue=pos.venue)
+                    continue
                 # **The standing sell comes off before ours goes on.**
                 #
                 # A venue-resident STOP_LOSS_LIMIT and this exit are two sells
@@ -1910,6 +2169,24 @@ class Engine:
                     self._log_exit(closed, pos, decision,
                                    self._exit_outcome(order),
                                    venue=order.venue)
+                except VenueMismatch as exc:
+                    # The third gate, and the only one that can fire after an
+                    # order has actually been placed. `broker.venue` passed the
+                    # pre-submit check and the fills it returned named a
+                    # different venue, which means this process has just sent an
+                    # order somewhere its book cannot account for. Nothing is
+                    # booked -- `apply_order` refuses the whole order rather
+                    # than half of it -- and the sentence goes somewhere durable
+                    # rather than into a log line nobody reads.
+                    self._late_venue_findings.append(f"VENUE MISMATCH: {exc}")
+                    self.last_exit_look[pos.occ_symbol] = (
+                        "VENUE MISMATCH", str(exc))
+                    log.error("%s", exc)
+                    self._log_exit(closed, pos, decision,
+                                   "submitted and NOT booked: the fill named "
+                                   f"{exc.fill_venue} and the position is held "
+                                   f"at {exc.held_at}",
+                                   venue=getattr(self.broker, "venue", None))
                 except Exception as exc:
                     # The venue the submission was *attempted* at, which is the
                     # one that refused it. The position's own venue answers a
@@ -1970,7 +2247,11 @@ class Engine:
         self._unfilled_exit_cycles[occ] = self._unfilled_exit_cycles.get(occ, 0) + 1
 
     def exit_findings(self) -> list[str]:
-        """Positions whose exit has been placed and unfilled for too long.
+        """What the exit stage found that ``result.exits`` cannot carry.
+
+        Two conditions -- an exit placed and unfilled for too long, and one
+        held back by the protective interlock -- plus the drain for any venue
+        mismatch that surfaced after a submit (:attr:`_late_venue_findings`).
 
         Read once a cycle by :meth:`tick` into ``result.errors``, which is what
         puts a sentence in the rejection table and on the dashboard. A count
@@ -1978,6 +2259,10 @@ class Engine:
         -- ``result.exits`` already had no reader beyond a length.
         """
         out: list[str] = []
+        # Drained, not copied: see `_late_venue_findings`. One event, reported
+        # once, on the cycle it happened.
+        out.extend(self._late_venue_findings)
+        self._late_venue_findings.clear()
         for occ, n in sorted(self._unfilled_exit_cycles.items()):
             if n < UNFILLED_EXIT_CYCLES:
                 continue
