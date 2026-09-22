@@ -21,7 +21,7 @@ from tbot.engine import CycleResult, Engine
 from tbot.market_calendar import ET
 from tbot.ops.health import Level
 from tbot.risk.order import Leg, OrderIntent, Side
-from tbot.risk.portfolio import Portfolio, Position
+from tbot.risk.portfolio import Portfolio, Position, VenueMismatch
 from tbot.storage.db import connect, migrate
 from tbot.storage.roundtrips import load_round_trips
 from tbot.storage.trades import load_fills, rebuild_portfolio, record_order
@@ -265,25 +265,32 @@ def test_a_position_does_not_say_which_venue_opened_it():
     assert pos.venue == "webull"
 
 
-def test_a_position_whose_fills_disagree_on_venue_picks_one_in_silence(caplog):
+def test_a_position_whose_fills_disagree_on_venue_picks_one_in_silence():
     """Two venues in one position is a real disagreement, not a tie to break.
 
-    Keeping the opening venue silently would file half the position under a
-    venue that never saw it; overwriting would file the other half. The label
-    names both and the disagreement is logged at ERROR, because the thing to
-    repair is upstream.
+    This used to record `"simulator+webull"` and log at ERROR, on the theory
+    that naming both was more honest than choosing one. It was more honest and
+    it was not enough: the label only ever described the contradiction, and it
+    was only ever built on the branch that *adds* to a position -- so the
+    branch that *closes* one compared nothing at all, and on 2026-09-22 the
+    in-process simulator closed three positions held at Webull and the book
+    recorded the closes under `venue="webull"`. The fill is now refused, and
+    :class:`VenueMismatch` says so with both venues in it. See
+    ``test_the_simulator_sold_three_positions_the_venue_was_holding``.
     """
     pf = Portfolio(starting_cash=5000.0)
     occ = "TSLA260918C00380000"
     pf.apply_fill(Fill(occ_symbol=occ, quantity=1, price=1.0, fees=0.05,
                        filled_at=NOW, venue="simulator"), fill_key="a")
-    with caplog.at_level(logging.ERROR):
+    with pytest.raises(VenueMismatch) as caught:
         pf.apply_fill(Fill(occ_symbol=occ, quantity=1, price=1.2, fees=0.05,
                            filled_at=NOW, venue="webull"), fill_key="b")
 
+    assert caught.value.held_at == "simulator"
+    assert caught.value.fill_venue == "webull"
     (pos,) = pf.open_positions
-    assert pos.venue == "simulator+webull"
-    assert any("venue" in r.message.lower() for r in caplog.records)
+    assert pos.venue == "simulator", "the label named both instead of refusing"
+    assert pos.quantity == 1 and pos.avg_cost == 1.0
 
 
 def test_a_reopened_position_keeps_the_closed_positions_venue():
