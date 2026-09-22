@@ -221,6 +221,7 @@ from tbot.broker.base import (
     Protection,
     ProtectionState,
     VenueHealth,
+    order_records,
     protection_from_rows,
     protective_client_order_id,
     resting_sell_on,
@@ -590,6 +591,75 @@ def _number(row: Mapping[str, Any], fields: Iterable[str]) -> float | None:
     return None
 
 
+def _deep_text(row: Mapping[str, Any], fields: Iterable[str]) -> str | None:
+    """:func:`_text`, reaching into the records this row nests.
+
+    The walk is ``base.order_records`` -- deliberately the **same** walker the
+    protective readers use, rather than a second copy of it in this file. The
+    shape it descends is this venue's, and the comment beside ``base._text``
+    already says what two parsers for one venue's rows cost: the bug shows up
+    only on the row nobody tested, which is exactly how the nesting went unread
+    for a day while every test passed.
+
+    Outermost first, so a field the venue puts on the row wins over the same
+    field on a leg. See :func:`base.order_records` for why that matters.
+    """
+    names = tuple(fields)
+    for rec in order_records(row):
+        value = _text(rec, names)
+        if value is not None:
+            return value
+    return None
+
+
+def _deep_number(row: Mapping[str, Any],
+                 fields: Iterable[str]) -> float | None:
+    """:func:`_number`, reaching into the records this row nests.
+
+    Not ``base.number_of_row``: that one refuses zero and negatives because a
+    stop price of nothing is a claim about money. This one keeps ``_number``'s
+    rule -- any finite value, ``None`` for unreadable -- because a
+    ``filled_quantity`` of ``"0"`` is a measurement and must stay one.
+    """
+    names = tuple(fields)
+    for rec in order_records(row):
+        value = _number(rec, names)
+        if value is not None:
+            return value
+    return None
+
+
+def _status_of_row(row: Mapping[str, Any]) -> tuple[OrderStatus | None, str]:
+    """This row's order status, and the venue word it was read from.
+
+    ``(None, "")`` when no record anywhere in the row carries a status word at
+    all, and ``(None, word)`` when a word was found that neither status table
+    knows -- the caller distinguishes them in its log line and treats both as
+    non-terminal.
+
+    **Terminal only when every word found is terminal.** One order should carry
+    one status, so a row with several is a combo or a venue this code has not
+    met; and the direction the existing tables already point is the one that
+    holds here too -- "a status this map does not hold is treated as working,
+    which costs one cancel and never books a fill that did not happen". A row
+    whose sub-order says CANCELLED beside one that says SUBMITTED is not a
+    finished order, and reading it as one would leave a live sell at the venue
+    with nothing in this process watching it.
+    """
+    words: list[str] = []
+    for rec in order_records(row):
+        word = _text(rec, _STATUS_FIELDS)
+        if word:
+            words.append(word.upper().replace("-", "_"))
+    if not words:
+        return None, ""
+    working = [w for w in words if w not in _TERMINAL_STATUS]
+    if working:
+        word = working[0]
+        return _WORKING_STATUS.get(word), word
+    return _TERMINAL_STATUS[words[0]], words[0]
+
+
 def _order_shape(row: Mapping[str, Any]) -> dict[str, Any]:
     """The venue's own order type and stop price, read back off one row.
 
@@ -615,9 +685,9 @@ def _order_shape(row: Mapping[str, Any]) -> dict[str, Any]:
     it was, so the one order in this system that is supposed to be resting at
     the venue looked exactly like the one kind of order that should never be.
     """
-    word = (_text(row, _ORDER_TYPE_FIELDS) or "").upper()
+    word = (_deep_text(row, _ORDER_TYPE_FIELDS) or "").upper()
     word = word.replace("-", "_").replace(" ", "_")
-    stop = _number(row, _STOP_PRICE_FIELDS)
+    stop = _deep_number(row, _STOP_PRICE_FIELDS)
     if stop is not None and (not math.isfinite(stop) or stop <= 0):
         stop = None
     return {
@@ -1255,8 +1325,7 @@ class WebullBroker(Broker):
 
     def _placed_from_row(self, row: Mapping[str, Any], intent: OrderIntent,
                          key: str, coid: str, ts: dt.datetime) -> PlacedOrder:
-        word = (_text(row, _STATUS_FIELDS) or "").upper().replace("-", "_")
-        status = _TERMINAL_STATUS.get(word) or _WORKING_STATUS.get(word)
+        status, word = _status_of_row(row)
         if status is None:
             if word:
                 # Said out loud rather than guessed. A status this code does not
@@ -1294,11 +1363,11 @@ class WebullBroker(Broker):
             intent=intent,
             submitted_at=ts,
             fills=fills,
-            reject_reason=_text(row, ("failure_reason", "reject_reason", "msg",
-                                      "message")) if status is OrderStatus.REJECTED
-            else None,
+            reject_reason=_deep_text(row, ("failure_reason", "reject_reason",
+                                           "msg", "message"))
+            if status is OrderStatus.REJECTED else None,
             venue=self.venue,
-            venue_order_id=_text(row, _ORDER_ID_FIELDS),
+            venue_order_id=_deep_text(row, _ORDER_ID_FIELDS),
         )
 
     def _fills_from_row(self, row: Mapping[str, Any], intent: OrderIntent,
@@ -1343,8 +1412,8 @@ class WebullBroker(Broker):
         divergence is measured from the first live fill rather than discovered
         at graduation.
         """
-        quantity = _number(row, _FILLED_QTY_FIELDS)
-        price = _number(row, _FILLED_PRICE_FIELDS)
+        quantity = _deep_number(row, _FILLED_QTY_FIELDS)
+        price = _deep_number(row, _FILLED_PRICE_FIELDS)
         if quantity is None or price is None or quantity <= 0 or price <= 0:
             # Unknown is not zero, and it is certainly not a fill. An order the
             # venue says is working but whose numbers cannot be read has no
@@ -1386,7 +1455,7 @@ class WebullBroker(Broker):
         under tomorrow. Anything that cannot be read as an aware instant falls
         back to the engine's own clock, which is authoritative and known.
         """
-        raw = _text(row, _FILLED_TIME_FIELDS)
+        raw = _deep_text(row, _FILLED_TIME_FIELDS)
         if not raw:
             return fallback
         text = raw.replace("Z", "+00:00")
@@ -2001,7 +2070,7 @@ class WebullBroker(Broker):
                         "book is read", what, coid, len(rows))
             return unknown
         row = rows[0]
-        named = _text(row, _CLIENT_ID_FIELDS)
+        named = _deep_text(row, _CLIENT_ID_FIELDS)
         if named is not None and named.strip().lower() != coid.lower():
             log.error("webull: the %s of %s answered about order %s instead; "
                       "nothing is claimed about ours", what, coid, named)
@@ -2192,7 +2261,7 @@ class WebullBroker(Broker):
         out: list[PlacedOrder] = []
         seen: set[str] = set()
         for row in rows:
-            coid = _text(row, ("client_order_id", "clientOrderId"))
+            coid = _deep_text(row, _CLIENT_ID_FIELDS)
             if coid is None or coid in seen:
                 continue
             seen.add(coid)
@@ -2260,8 +2329,13 @@ class WebullBroker(Broker):
             log.warning("webull reports order %s in a shape this adapter cannot "
                         "read; it is counted as existing but not described", coid)
             return None
-        limit = _number(row, ("limit_price", "limitPrice", "price")) or 0.01
-        quantity = _number(row, ("quantity", "total_quantity", "qty")) or 1
+        limit = _deep_number(row, ("limit_price", "limitPrice", "price")) or 0.01
+        # `total_quantity` leads `quantity` here, and the order matters now that
+        # the read descends: the order record carries `total_quantity` and the
+        # leg under it carries `quantity`, which on a combo is a ratio and not
+        # the size of anything. `_deep_number` prefers the outer record, so the
+        # order's own number wins whichever spelling it used.
+        quantity = _deep_number(row, ("total_quantity", "quantity", "qty")) or 1
         shape = _order_shape(row)
         if shape["protective"]:
             # Said out loud, at INFO, because after a restart this is the line
@@ -2292,8 +2366,36 @@ class WebullBroker(Broker):
         return replace(described, discovered=True)
 
     def _legs_from_row(self, row: Mapping[str, Any]) -> list[Leg]:
-        raw = row.get("legs")
-        if not isinstance(raw, list):
+        """The contracts a venue row describes, or ``[]`` for unreadable.
+
+        **The legs are two levels down, not at the top.** Measured against the
+        live account on 2026-09-21: ``list_order_open`` and
+        ``list_order_history`` answer ``row -> row["orders"][0] ->
+        ...["legs"][0]``, so ``row.get("legs")`` was ``None`` on every real row
+        and this returned ``[]`` for all 71 of them. ``_describe_foreign`` then
+        returned ``None`` for each, and ``reconcile`` logged "the venue reports
+        0 order(s)" over a book with 71 in it -- so **a fill this process did
+        not submit could not be discovered at all**, 614 cycles of it in one
+        day's log.
+
+        Only a record's ``legs`` list is a candidate, never a record that merely
+        looks leg-shaped. That distinction is the whole of the second half of
+        the defect: the intermediate ``orders`` record carries ``symbol:
+        "TSLA"`` -- the bare root -- and no option field whatever, so a reader
+        that asked "does this record name part of a contract" got yes from the
+        root and then failed the entire row on the missing strike, which is the
+        very rule below. The rule is right; feeding it a wrapper was not.
+
+        ``[]`` stays the answer for a row this code genuinely cannot read, and
+        the caller still logs it and describes nothing. A half-read contract
+        must never become an order.
+        """
+        raw: list[Any] = []
+        for rec in order_records(row):
+            found = rec.get("legs")
+            if isinstance(found, list):
+                raw.extend(found)
+        if not raw:
             return []
         legs: list[Leg] = []
         for item in raw:
