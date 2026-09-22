@@ -29,8 +29,20 @@ cancelled order is *supposed* to be absent from the open book. Absence from the
 open book is what a finished order looks like, which is why declaring one dead
 on that evidence is the mistake ``UNSETTLED_ABSENT_CONFIRMATIONS`` guards.
 
+**And the way a fix for it goes wrong.** The first draft settled an order into
+``_orders`` under the *engine's* key with ``discovered=False``, which changed
+the identity ``reconcile`` had already emitted it under. One order, two cycles,
+two key families: ``Engine._fill_key_base`` short-circuits on ``not
+order.discovered`` before the ledger join runs, ``_unbooked_deltas`` finds
+nothing to collide with, and the venue's 2 contracts became 3 in the book --
+after which ``_arm_protection`` rests a standing sell for a quantity the account
+does not hold. That is the second half of this file, and the rule it leaves
+behind is one line: **the key an order's fills are booked under never changes
+over that order's life.**
+
 Nothing here touches the network. The venue is a scripted fake whose row shape
-is copied from the live ``list_order_history`` response recorded above.
+is copied from the live ``list_order_history`` response recorded above, and the
+book is a real ``Portfolio`` moved by the real ``Engine._book_discovered``.
 """
 import datetime as dt
 import logging
@@ -40,18 +52,25 @@ import pytest
 from tbot.broker.base import BrokerError, OrderStatus
 from tbot.broker.webull import (
     CLEAR_ABSENT_UNSETTLED_ENV,
+    RECONCILED_KEY_PREFIX,
     UNSETTLED_ABSENT_CONFIRMATIONS,
     UNSETTLED_REPEAT_EVERY,
     WebullBroker,
     client_order_id,
 )
-from tbot.data.chain import OptionQuote
+from tbot.compute.timeto import market_date
+from tbot.config import load_config
+from tbot.data.chain import ChainSnapshot, OptionQuote
+from tbot.engine import CycleResult, Engine
 from tbot.market_calendar import ET
+from tbot.ops.health import CapabilityLadder, Level, SourceRegistry
 from tbot.risk.order import Leg, OrderIntent, Side
+from tbot.risk.portfolio import Portfolio
 
 TRADING_TS = dt.datetime(2026, 9, 22, 11, 4, tzinfo=ET)
 KEY = "entry|2026-09-22|TSLA260925P00360000:sell:1|1|0.99#0"
 COID = client_order_id(KEY)
+OCC = "TSLA260925P00360000"
 CREDS = dict(app_key="k", app_secret="s", account_id="ACC",
              endpoint="api.sandbox.webull.com")
 
@@ -89,7 +108,8 @@ class Resp:
 
 
 def history_row(status: str, *, filled: str = "0", coid: str = COID,
-                id_field: str = "client_order_id") -> dict:
+                id_field: str = "client_order_id", total: str = "1",
+                filled_time: str | None = "1790094090") -> dict:
     """One row in the shape the live venue actually answers with.
 
     Copied from the ``list_order_history`` response for
@@ -100,23 +120,30 @@ def history_row(status: str, *, filled: str = "0", coid: str = COID,
     (commit 62a0501), and the register must be read through the same descent
     rather than through a second, flatter reader.
     """
+    record = {
+        "symbol": "TSLA",
+        "side": "BUY",
+        "status": status,
+        id_field: coid,
+        "order_type": "LIMIT",
+        "instrument_type": "OPTION",
+        "order_id": "10G034004RB5EAM970D834C088",
+        "total_quantity": total,
+        "filled_quantity": filled,
+        "avg_filled_price": "0.99" if filled != "0" else "",
+        "filled_time": filled_time,
+        "limit_price": "1.01",
+    }
+    if filled_time is None:
+        # A venue that reports a fill and does not say when. Observed nowhere
+        # yet, which is exactly why the adapter must not date it off the clock.
+        record.pop("filled_time")
     return {
         id_field: coid,
         "combo_type": "NORMAL",
         "combo_order_id": "10G034004RB5EAM970D834C088",
         "orders": [{
-            "symbol": "TSLA",
-            "side": "BUY",
-            "status": status,
-            id_field: coid,
-            "order_type": "LIMIT",
-            "instrument_type": "OPTION",
-            "order_id": "10G034004RB5EAM970D834C088",
-            "total_quantity": "1",
-            "filled_quantity": filled,
-            "avg_filled_price": "0.99" if filled != "0" else "",
-            "filled_time": "1790094090",
-            "limit_price": "1.01",
+            **record,
             "legs": [{
                 "id": "10G034004RB5EAM970D834C088",
                 "quantity": "1",
@@ -180,7 +207,8 @@ def broker(venue: FakeVenue, **kw) -> WebullBroker:
     return WebullBroker(**CREDS, **base)
 
 
-def lost_order(venue: FakeVenue) -> WebullBroker:
+def lost_order(venue: FakeVenue, *, decision: OrderIntent | None = None,
+               key: str = KEY) -> WebullBroker:
     """An adapter holding exactly one id it could not settle.
 
     Built the way the live one was: the place reached the venue, every poll
@@ -190,8 +218,9 @@ def lost_order(venue: FakeVenue) -> WebullBroker:
     venue._cancel = RuntimeError("502 Bad Gateway")
     b = broker(venue)
     with pytest.raises(BrokerError):
-        b.submit(intent(), KEY)
-    assert b._unsettled == {COID}, "the fixture did not reach the register"
+        b.submit(decision if decision is not None else intent(), key)
+    assert b._unsettled == {client_order_id(key)}, \
+        "the fixture did not reach the register"
     venue._details = None
     venue._cancel = None
     return b
@@ -205,6 +234,58 @@ def errors(caplog) -> list[str]:
 def warnings(caplog) -> list[str]:
     return [r.getMessage() for r in caplog.records
             if r.levelno == logging.WARNING and "webull" in r.getMessage()]
+
+
+# ------------------------------------------- the book, not just the adapter
+def _ladder_at_full() -> CapabilityLadder:
+    registry = SourceRegistry()
+    registry.register("chain", critical=True, expected_gap_s=120)
+    registry.register("news", expected_gap_s=1080)
+    for name in registry.sources:
+        registry.get(name).record_success(TRADING_TS.astimezone(dt.UTC),
+                                          content_ts=TRADING_TS.astimezone(dt.UTC))
+    ladder = CapabilityLadder(registry)
+    ladder.evaluate(TRADING_TS, market_open=True)
+    ladder.evaluate(TRADING_TS, market_open=True)
+    return ladder
+
+
+class Book:
+    """The real ``Engine._book_discovered`` over a real ``Portfolio``.
+
+    The adapter's own assertions cannot see the defect this file's blocking
+    finding is about: reconcile returned a perfectly well-formed order on both
+    cycles and the damage was done one layer up, where
+    ``Engine._fill_key_base`` turns the order's identity into the key its fills
+    are booked under. So the money question -- *how many contracts does the book
+    hold* -- is asked of the engine that answers it live, with nothing stubbed
+    between the adapter and ``Portfolio.apply_fill``.
+
+    ``propose`` returns nothing and there are no exit rules, so discovery is the
+    only thing that can move this book.
+    """
+
+    def __init__(self, broker_: WebullBroker, *, cash: float = 5000.0):
+        self.portfolio = Portfolio(starting_cash=cash)
+        self.snapshot = ChainSnapshot(
+            source="cboe_delayed", snapshot_ts=TRADING_TS, ingest_ts=TRADING_TS,
+            spot=360.0, quotes=[quote()])
+        self.engine = Engine(
+            ladder=_ladder_at_full(), portfolio=self.portfolio, broker=broker_,
+            config=load_config(env={}), fetch_news=lambda now: [],
+            fetch_chain=lambda now: self.snapshot,
+            propose=lambda snap, clusters, result: [], marks=lambda: {},
+            dry_run=False, exit_rules=None)
+        self.broker = broker_
+
+    def reconcile(self) -> float:
+        """One cycle's reconcile, booked. Returns the contracts now held."""
+        result = CycleResult(at=TRADING_TS, level=Level.L4_FULL,
+                             market_open=True)
+        self.engine._book_discovered(list(self.broker.reconcile() or []),
+                                     result, TRADING_TS, self.snapshot)
+        held = self.portfolio.positions.get(OCC)
+        return float(held.quantity) if held is not None else 0.0
 
 
 # --------------------------------------------------- the alarm that never ended
@@ -251,19 +332,34 @@ def test_the_alarm_repeated_every_sixty_seconds_until_nobody_read_it(caplog):
     ``submit`` keeps the first sighting at ERROR, because that is the moment it
     matters. What follows is one WARNING every
     :data:`UNSETTLED_REPEAT_EVERY` reconciles.
+
+    **Written free of the constant it guards, and that is not fussiness.** The
+    first draft looped ``range(3 * UNSETTLED_REPEAT_EVERY)`` and asserted
+    exactly three lines, so dropping the constant to 1 -- which is the very
+    defect this test is named after, a line on every single cycle -- moved the
+    loop and the expectation together and the test stayed green. A reviewer
+    mutated it and got 16 passed, 0 failed. A guard that travels with the thing
+    it guards is decoration, and this is the sixth one found in this repository.
+
+    Twelve reconciles is a fixed number: at any sane cadence that is one
+    reminder, or two if the window happens to straddle. At a cadence of one it
+    is twelve, which is the defect, in one session's worth of 390 cycles.
     """
     venue = FakeVenue()
     b = lost_order(venue)
     caplog.clear()
 
     with caplog.at_level(logging.INFO):
-        for _ in range(3 * UNSETTLED_REPEAT_EVERY):
+        for _ in range(12):
             b.reconcile()
 
     assert not errors(caplog), \
         "the flat repeating ERROR is back; severity that cries wolf is a defect"
     outstanding = [m for m in warnings(caplog) if "still unsettled" in m]
-    assert len(outstanding) == 3, outstanding
+    assert 1 <= len(outstanding) <= 2, \
+        f"12 reconciles produced {len(outstanding)} reminders: {outstanding}"
+    assert UNSETTLED_REPEAT_EVERY >= 5, \
+        "the cadence is what makes this a reminder rather than an alarm"
     assert b._unsettled == {COID}, "silence is not evidence; the id must stay"
 
 
@@ -272,14 +368,21 @@ def test_a_settled_ghost_left_the_register_and_took_the_duplicate_guard_with_it(
         caplog):
     """Clearing the id without recording the order is a second live order.
 
-    ``_unsettled`` is not what stops a duplicate -- ``_by_key`` is. A settlement
-    that merely discarded the id would let the next submit of the same decision
-    place a *second* order under the same client order id, which is precisely
-    the duplicate the whole idempotency scheme exists to refuse and strictly
-    worse than the stale alarm being cured.
+    ``_unsettled`` is not what stops a duplicate -- the record of the decision
+    is. A settlement that merely discarded the id would let the next submit of
+    the same decision place a *second* order under the same client order id,
+    which is precisely the duplicate the whole idempotency scheme exists to
+    refuse and strictly worse than the stale alarm being cured.
 
-    So the settled order goes through ``_record``, and the proof is that the
-    next submit of that decision reaches the venue's ``place_order`` not at all.
+    So the settled order goes through ``_recover``, which files the decision in
+    ``_recovered``, and the proof is that the next submit of that decision
+    reaches the venue's ``place_order`` not at all. Nothing executed here, so
+    the order itself is what comes back, under the engine's own key: there are
+    no fills to book, ``_attempt_settled`` retires the key, and the next
+    proposal of that decision goes through under ``#n+1``. When something *has*
+    executed the answer is different and
+    ``test_a_filled_order_recovered_from_the_register_was_handed_back_to_submit``
+    is why.
     """
     venue = FakeVenue(history=Resp({"data": [history_row("CANCELLED")]}))
     b = lost_order(venue)
@@ -496,21 +599,292 @@ def test_a_row_naming_our_order_under_an_unread_field_read_as_no_record(
         "the venue was talking about this order and it was declared gone"
 
 
+def test_an_id_that_is_a_prefix_of_another_manufactured_a_mention(monkeypatch):
+    """``_mentions`` compares whole values, and nothing checked that it does.
+
+    The crude question -- "does this id appear anywhere in the answer, under any
+    field name" -- is asked against whole string values rather than as a
+    substring search of the serialised body, and the docstring says so. A
+    reviewer turned that comparison into ``in`` and killed none of the sixteen
+    tests, because no fixture had ever put a *longer* string carrying the id
+    into a row.
+
+    The direction is conservative -- a manufactured mention keeps an id rather
+    than clearing one -- so this is not the money case its neighbours are. It is
+    here because a property stated in a docstring and guarded by nothing is the
+    thing this repository keeps finding out about the hard way. The venue here
+    is talking about somebody else's order that happens to start with our id.
+    """
+    monkeypatch.setenv(CLEAR_ABSENT_UNSETTLED_ENV, "1")
+    venue = FakeVenue()
+    b = lost_order(venue)
+    venue.open_orders = Resp({"data": [history_row("SUBMITTED",
+                                                   coid=COID + "ff")]})
+
+    for _ in range(UNSETTLED_ABSENT_CONFIRMATIONS):
+        b.reconcile()
+
+    assert b._unsettled == set(), \
+        "a longer id that merely starts with ours was read as the venue " \
+        "naming our order, so it can never be retired"
+
+
+def _silently(b: WebullBroker, times: int) -> None:
+    """``times`` conclusive reads in which the venue answers and says nothing."""
+    for _ in range(times):
+        b.reconcile()
+
+
+@pytest.mark.parametrize("inconclusive", ["history unreadable",
+                                          "history skipped for budget",
+                                          "named under an unread field",
+                                          "still working at the venue"])
+def test_three_non_consecutive_silences_declared_a_live_order_dead(
+        monkeypatch, inconclusive):
+    """Consecutive means consecutive. The count resets; it does not merely pause.
+
+    The three tests above this one assert that an inconclusive cycle does not
+    *advance* the count. A reviewer mutated each ``context.absences = 0`` to
+    ``pass`` and all sixteen tests in this file still passed, because every one
+    of those fixtures is **permanently** inconclusive -- the counter never holds
+    a non-zero value for a reset to clear. The reset was real in the code and
+    guarded by nothing.
+
+    So this interleaves. Silent conclusive reads up to one short of the bound,
+    then one cycle that is not conclusive, then that many silent reads again.
+    The order must survive every one of them, because they were never
+    :data:`UNSETTLED_ABSENT_CONFIRMATIONS` in a row.
+
+    What it costs to get wrong, with the switch armed: a real working order is
+    forgotten during an intermittent window, the refusal in ``submit`` lifts,
+    and the engine places a **second** order for a decision the venue is already
+    holding. A duplicate is strictly worse than the alarm this whole change
+    cures, which is why the asymmetry points this way.
+
+    Reached four different ways, because the reset lives in four branches and a
+    test that only ever exercises one of them is three quarters decoration.
+    """
+    monkeypatch.setenv(CLEAR_ABSENT_UNSETTLED_ENV, "1")
+    venue = FakeVenue()
+    b = lost_order(venue)
+    quiet = Resp({"data": []})
+
+    _silently(b, UNSETTLED_ABSENT_CONFIRMATIONS - 1)
+    assert b._unsettled == {COID}, "cleared before the interleaving began"
+
+    if inconclusive == "history unreadable":
+        venue.history = RuntimeError("502 Bad Gateway")
+        b.reconcile()
+        venue.history = quiet
+    elif inconclusive == "history skipped for budget":
+        b.set_cycle_budget(0.5)
+        b.reconcile()
+        b.set_cycle_budget(30.0)
+    elif inconclusive == "named under an unread field":
+        venue.open_orders = Resp(
+            {"data": [history_row("SUBMITTED", id_field="clientOrderIdV4")]})
+        b.reconcile()
+        venue.open_orders = quiet
+    else:
+        venue.open_orders = Resp({"data": [history_row("SUBMITTED")]})
+        b.reconcile()
+        venue.open_orders = quiet
+
+    _silently(b, UNSETTLED_ABSENT_CONFIRMATIONS - 1)
+
+    assert b._unsettled == {COID}, (
+        f"a cycle that was {inconclusive} left the absence count standing, so "
+        f"{UNSETTLED_ABSENT_CONFIRMATIONS} non-consecutive silences declared a "
+        f"live order dead")
+
+
+def test_an_id_with_no_decision_beside_it_took_the_cycle_down(caplog,
+                                                              monkeypatch):
+    """The defensive branch, exercised rather than asserted about.
+
+    ``_remember_unsettled`` is the only writer of ``_unsettled``, and it always
+    writes the decision beside the id -- so an id without one should not exist.
+    "Should not exist" is not a reason to leave a branch unrun: if it is ever
+    reached, ``_settle_one`` would otherwise hand ``None`` to
+    ``_placed_from_row`` as an intent, the register's whole resolution would
+    raise into ``_settle_unsettled``'s catch, and every id in it would stay held
+    for the rest of the session with one exception line to say why.
+
+    It also carries the count reset its three siblings carry, and that half is
+    interleaved for the same reason
+    ``test_three_non_consecutive_silences_declared_a_live_order_dead`` is: a
+    fixture where the venue *always* answers can never hold a non-zero count for
+    the reset to clear, so it proves nothing about the reset. Silences up to one
+    short of the bound, one cycle in which the venue names the order, then that
+    many silences again -- and the id has to survive all of them.
+    """
+    monkeypatch.setenv(CLEAR_ABSENT_UNSETTLED_ENV, "1")
+    venue = FakeVenue()
+    b = broker(venue)
+    b._unsettled.add(COID)          # no `_unsettled_context` entry, by design
+
+    _silently(b, UNSETTLED_ABSENT_CONFIRMATIONS - 1)
+    assert b._unsettled_context[COID].absences == \
+        UNSETTLED_ABSENT_CONFIRMATIONS - 1, "the fixture never counted"
+
+    venue.history = Resp({"data": [history_row("CANCELLED")]})
+    with caplog.at_level(logging.INFO):
+        for _ in range(UNSETTLED_REPEAT_EVERY):
+            b.reconcile()
+    venue.history = Resp({"data": []})
+
+    _silently(b, UNSETTLED_ABSENT_CONFIRMATIONS - 1)
+
+    messages = [r.getMessage() for r in caplog.records]
+    assert b._unsettled == {COID}, \
+        "an id with no decision beside it cannot be recorded, so it is kept"
+    assert not any("could not be resolved" in m for m in messages), \
+        "the register raised on a row it could not rebuild an order from"
+    assert any("no longer holds the decision it was placed under" in m
+               for m in messages), messages
+
+
+# ================================= the key a fill is booked under never moves
+KEY_2X = "entry|2026-09-22|TSLA260925P00360000:sell:2|2|0.99#0"
+COID_2X = client_order_id(KEY_2X)
+
+
+def test_a_partial_fill_booked_as_a_stranger_was_booked_again_as_ours():
+    """One order, two cycles, two key families -- and three contracts booked.
+
+    The first draft of this register settled an order into ``_orders`` under the
+    **engine's** key with ``discovered=False``, so the identity reconcile
+    emitted it under changed the moment the venue said FILLED. That is the one
+    thing about a discovered order that may never change.
+
+    The sequence, and it needs no partial-fill exotica -- ``PENDING_CANCEL``
+    maps to ACCEPTED in this very adapter, so a cancel that lands after a fill
+    reaches it on a quantity-1 order too:
+
+    * cycle 1, the venue reports the order PARTIAL_FILLED 1 of 2. Not terminal,
+      so not settled; ``_describe_foreign`` emits it and ``_book_discovered``
+      books 1 contract under ``venue-fill|webull|<coid>:0:1``.
+    * cycle 2, the venue reports it FILLED 2 of 2. It settles. Emitted as
+      *ours*, ``Engine._fill_key_base`` short-circuits on ``not
+      order.discovered`` before the ledger join ever runs, ``_unbooked_deltas``
+      finds nothing already booked under the new base, and the full cumulative
+      2 goes in again.
+
+    Measured, real ``Engine._book_discovered``, real ``Portfolio``: the venue
+    executed 2 and the book held **3**. ``_arm_protection`` and ``_run_exits``
+    both size the sell off the book, so a standing sell for 3 rests against 2
+    held -- a naked short of 1 with unbounded loss, which is the R12 position
+    that comment block exists to prevent.
+    """
+    venue = FakeVenue()
+    b = lost_order(venue, decision=intent(quantity=2), key=KEY_2X)
+    book = Book(b)
+
+    venue.open_orders = Resp({"data": [
+        history_row("PARTIAL_FILLED", filled="1", total="2", coid=COID_2X)]})
+    assert book.reconcile() == 1.0, "the stranded partial fill was not booked"
+
+    venue.open_orders = Resp({"data": []})
+    venue.history = Resp({"data": [
+        history_row("FILLED", filled="2", total="2", coid=COID_2X)]})
+    held = book.reconcile()
+
+    assert held == 2.0, (
+        f"the venue executed 2 contracts and the book holds {held}; the "
+        f"settlement changed the key its fills are booked under")
+    assert sorted(book.portfolio._seen_fills) == [
+        f"venue-fill|webull|{COID_2X}:0:1",
+        f"venue-fill|webull|{COID_2X}:0:2",
+    ], "two key families for one venue order"
+
+
+def test_a_settled_order_changed_the_identity_reconcile_reported_it_under():
+    """The adapter-level statement of the same rule, with no engine in it.
+
+    ``Engine._fill_key_base`` reads exactly two things off a discovered order --
+    ``discovered`` and, through the ledger, ``order_id`` -- and derives the book
+    key from them. So the adapter's contract is that those never move over an
+    order's life, whatever the venue says on a later cycle. Asserted here
+    directly, because the booking test above can only fail once the damage is
+    already a number.
+    """
+    venue = FakeVenue(open_orders=Resp(
+        {"data": [history_row("PARTIAL_FILLED", filled="1", total="2",
+                              coid=COID_2X)]}))
+    b = lost_order(venue, decision=intent(quantity=2), key=KEY_2X)
+
+    first = next(o for o in b.reconcile() if o.order_id == COID_2X)
+    assert first.discovered and first.idempotency_key.startswith(
+        RECONCILED_KEY_PREFIX), first.idempotency_key
+
+    venue.open_orders = Resp({"data": []})
+    venue.history = Resp({"data": [
+        history_row("FILLED", filled="2", total="2", coid=COID_2X)]})
+    second = next(o for o in b.reconcile() if o.order_id == COID_2X)
+
+    assert (second.discovered, second.idempotency_key) == \
+        (first.discovered, first.idempotency_key), \
+        "the settlement renamed an order the book had already taken fills from"
+    assert second.status is OrderStatus.FILLED, \
+        "the identity is pinned, not the contents: the row is re-read each cycle"
+
+
+def test_a_filled_order_recovered_from_the_register_was_handed_back_to_submit():
+    """``_by_key`` is a promise about who books the fills, not a place to park.
+
+    An order recovered from the register has had its fills booked through
+    ``Engine._book_discovered``, under the venue's key. ``submit`` returns from
+    ``_by_key``, and what ``submit`` returns the engine runs
+    ``Portfolio.apply_order`` over -- under the **engine's** key. Putting a
+    recovered order that filled into ``_by_key`` therefore books every contract
+    on it twice, one route each, with nothing raising.
+
+    So the decision is refused instead, and the refusal says what actually
+    happened rather than the old "may still be live at the venue and its state
+    cannot be read", which stopped being true the moment the venue answered.
+    What must never happen either way is a second placement.
+    """
+    venue = FakeVenue(history=Resp(
+        {"data": [history_row("FILLED", filled="1")]}))
+    b = lost_order(venue)
+    placed_before = len(venue.placed)
+
+    b.reconcile()
+    with pytest.raises(BrokerError) as raised:
+        b.submit(intent(), KEY)
+
+    assert len(venue.placed) == placed_before, \
+        "the same decision was placed a second time"
+    assert "book them a second time" in str(raised.value), str(raised.value)
+    assert KEY not in b._by_key, \
+        "a recovered fill is booked by discovery; _by_key would book it again"
+
+
 # ------------------------------------------ what the settled order carries back
 def test_a_stranded_partial_fill_was_rediscovered_without_the_spread_it_crossed(
         caplog):
     """The second cost of a one-way register, and it is a money one.
 
-    An order that partially filled and then could not be cancelled strands its
-    id. The fill is real. Until now the only way it reached the book was
+    An order that filled and then could not be cancelled strands its id. The
+    fill is real. Until now the only way it reached the book was
     ``_describe_foreign``, whose intent is a placeholder with a one-cent limit
-    and NaN quotes -- so ``leg.quote.spread`` is ``None``, ``spread_at_fill`` is
-    ``None``, and ``Portfolio.apply_fill`` accumulates no friction for it. R7's
-    daily friction budget degenerates into a per-trade cap and the lesson
-    records a cost of zero.
+    and NaN quotes, so ``leg.quote.spread`` is ``None`` and ``spread_at_fill``
+    comes back ``None``.
 
-    Settling it as **ours** rebuilds it off the engine's own intent, so the fill
-    carries the spread of the book the decision was actually priced against.
+    **What that cost is not what the first draft of this docstring said.** It
+    claimed ``Portfolio.apply_fill`` accumulated no friction and the lesson
+    recorded a cost of zero; the engine refutes that. ``Engine._with_a_spread``
+    substitutes the current chain's spread and stamps
+    ``Fill.spread_estimated=True``, and only when no quote can be found at all
+    does it leave the number unset and raise a finding. The cost is therefore a
+    friction figure *estimated off a later book* rather than a missing one --
+    a modelled number where a measured one existed, which this repository's own
+    rule on provenance forbids, but not a leak to zero. Saying otherwise is the
+    reporting-bug-called-a-money-bug error, made about my own work.
+
+    Settling it off the engine's own intent rebuilds the fill against the book
+    the decision was actually priced against, so the spread is measured:
+    ``spread_estimated`` is False and the number is the decision's own $0.04.
     """
     venue = FakeVenue(history=Resp(
         {"data": [history_row("FILLED", filled="1")]}))
@@ -521,11 +895,49 @@ def test_a_stranded_partial_fill_was_rediscovered_without_the_spread_it_crossed(
     mine = [o for o in found if o.order_id == COID]
     assert len(mine) == 1, found
     order = mine[0]
-    assert not order.discovered, "recovered as a stranger's order"
-    assert order.idempotency_key == KEY
-    assert order.fills and order.fills[0].spread_at_fill == pytest.approx(0.04), \
+    fill = order.fills[0]
+    assert fill.spread_at_fill == pytest.approx(0.04), \
         "the recovered fill crossed a spread and reported none"
-    assert order.fills[0].venue == "webull"
+    assert not fill.spread_estimated, \
+        "a spread the decision measured was re-labelled as an estimate"
+    assert fill.venue == "webull"
+    # The identity is the venue's, because the engine never received this order
+    # from `submit` and so never booked it. See the three tests above.
+    assert order.discovered and order.idempotency_key.startswith(
+        RECONCILED_KEY_PREFIX), order.idempotency_key
+
+
+def test_a_recovered_fill_was_dated_by_the_cycle_that_found_it():
+    """A fill's day comes from the fill, never from the clock that read it.
+
+    ``Engine._charge_discovered_entry`` buckets the entry budget with
+    ``market_date(fill.filled_at)``. An order lost at 15:58 Eastern and settled
+    on the next morning's first reconcile would, if it were dated by the cycle,
+    spend a budget that belongs to a session already over -- CLAUDE.md section
+    1, and the reason ``_Unsettled.submitted_at`` is carried at all.
+
+    Two readings, because the venue's own stamp must win when it has one and the
+    decision's must be the fallback when it does not. Neither is ``self.now()``.
+    """
+    lost_at = dt.datetime(2026, 9, 21, 15, 58, tzinfo=ET)
+    venue = FakeVenue()
+    b = lost_order(venue, decision=intent(submitted_at=lost_at))
+
+    venue.history = Resp({"data": [history_row("FILLED", filled="1")]})
+    stamped = next(o for o in b.reconcile() if o.order_id == COID)
+    assert stamped.fills[0].filled_at == dt.datetime.fromtimestamp(
+        1790094090, dt.UTC), "the venue said when and was not believed"
+
+    venue = FakeVenue()
+    b = lost_order(venue, decision=intent(submitted_at=lost_at))
+    venue.history = Resp({"data": [
+        history_row("FILLED", filled="1", filled_time=None)]})
+    undated = next(o for o in b.reconcile() if o.order_id == COID)
+
+    assert undated.fills[0].filled_at == lost_at, \
+        "a fill with no venue stamp was dated by the cycle that found it"
+    assert market_date(undated.fills[0].filled_at) == dt.date(2026, 9, 21), \
+        "the previous session's entry was charged against today's budget"
 
 
 def test_the_unsettled_register_was_visible_only_in_a_log(caplog):
@@ -547,6 +959,56 @@ def test_the_unsettled_register_was_visible_only_in_a_log(caplog):
     b.reconcile()
     assert "unsettled" not in b.health().detail, \
         "the panel still reports an order the venue has finished with"
+    assert b._unsettled_context == {}, \
+        "the id left the register and its decision stayed behind"
+
+
+def test_the_register_reported_one_order_however_many_it_held():
+    """Every fixture in this file held exactly one id, so nothing read the count.
+
+    A reviewer replaced ``len(self._unsettled)`` with the literal ``1`` and
+    killed none of the sixteen tests. Two stuck orders and a panel that says one
+    is a dashboard lying quietly, which is the failure mode CLAUDE.md section 7
+    is about: a reader that looks fine while the thing behind it is not.
+    """
+    other_key = "entry|2026-09-22|TSLA260925P00360000:sell:1|1|1.03#0"
+    venue = FakeVenue()
+    b = lost_order(venue)
+    venue._details = RuntimeError("502 Bad Gateway")
+    venue._cancel = RuntimeError("502 Bad Gateway")
+    with pytest.raises(BrokerError):
+        b.submit(intent(limit_price=1.03), other_key)
+    venue._details = None
+    venue._cancel = None
+
+    assert len(b._unsettled) == 2, b._unsettled
+    assert "2 order(s) unsettled" in b.health().detail, b.health().detail
+
+
+def test_the_switch_was_armed_and_the_panel_looked_exactly_the_same(monkeypatch):
+    """A read path before a write path, and the switch had only half of one.
+
+    The register count reached ``/api/webull``; whether
+    ``TBOT_WEBULL_CLEAR_ABSENT_UNSETTLED`` was armed did not. Arming it means
+    editing the launchd plist and reloading it, and **a plist edited without a
+    reload is the exact failure that dropped ``TBOT_ALLOW_WEBULL`` on
+    2026-09-21** and was not noticed until the next session ran a simulator over
+    six real positions. Without this line an operator who armed the switch and
+    forgot the reload sees an identical panel, and has to grep ``tbot.err.log``
+    and wait up to ten reconciles to find out.
+    """
+    venue = FakeVenue()
+    b = lost_order(venue)
+
+    monkeypatch.delenv(CLEAR_ABSENT_UNSETTLED_ENV, raising=False)
+    off = b.health().detail
+    monkeypatch.setenv(CLEAR_ABSENT_UNSETTLED_ENV, "1")
+    on = b.health().detail
+
+    assert off != on, "the panel reads the same armed and disarmed"
+    assert "clearing off" in off, off
+    assert "clearing armed" in on, on
+    assert len(on) <= 180, "the read path pushed the line off the panel"
 
 
 def test_a_long_failure_string_pushed_the_register_off_the_panel():
