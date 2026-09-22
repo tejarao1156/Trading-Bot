@@ -143,7 +143,7 @@ from tbot.risk.losing_streak import (
     losing_streak,
 )
 from tbot.risk.order import Leg, OrderIntent, Side
-from tbot.risk.portfolio import affordable_cap
+from tbot.risk.portfolio import affordable_cap, venue_parts
 from tbot.risk.rules import passes_liquidity
 from tbot.storage import news_store, signal_reading
 from tbot.storage.config_sync import apply_overlay
@@ -154,6 +154,7 @@ from tbot.storage.history import record_snapshot
 from tbot.storage.option_book import OptionBookRecorder
 from tbot.storage.option_book import inventory as option_book_inventory
 from tbot.storage.postgres import PostgresMirror, load_dotenv, to_postgres_schema
+from tbot.storage.roundtrips import SIMULATED_VENUES
 from tbot.storage.sessions import record_exchange_session, recorded_session
 from tbot.storage.trades import (
     account_curve,
@@ -246,8 +247,10 @@ def _live_broker(env: Mapping[str, str], *, armed: bool,
         if webull_armed(env):
             log.warning(
                 "TBOT_ALLOW_WEBULL is set in .env but not in this process's own "
-                "environment, so the Webull adapter stays OFF and the simulator "
-                "trades. Arming a real venue is a host decision, not a file's: "
+                "environment, so the Webull adapter stays OFF. What trades "
+                "instead -- if anything does -- is decided by `_desk_broker`, "
+                "which refuses to substitute a simulator for a book held at a "
+                "venue. Arming a real venue is a host decision, not a file's: "
                 "`launchctl setenv TBOT_ALLOW_WEBULL 1`, an EnvironmentVariables "
                 "entry in the launchd plist, or an export in the shell that "
                 "starts the bot.")
@@ -309,12 +312,15 @@ def _live_broker(env: Mapping[str, str], *, armed: bool,
 # So: the venue is derived from the BOOK, never from the environment. The
 # environment is what failed.
 
-SIMULATOR_VENUE: str = SimulatedBroker.venue
-"""What this process's own simulator stamps on every fill it produces.
-
-Read off the class rather than spelled again here, so a rename cannot leave this
-guard comparing against a name that nothing writes any more.
-"""
+# Which names mean "was its own counterparty" is `SIMULATED_VENUES`, imported
+# above and never re-spelled here. The first draft of this guard held its own
+# one-name version, `SIMULATOR_VENUE = SimulatedBroker.venue`, which is the
+# exact duplication `roundtrips.SIMULATED_VENUES` was created to end -- its own
+# docstring says the rule "was once spelled out twice" -- and it was narrower:
+# a fill stamped `paper_sim`, `backtest` or `lab` would have read as a venue
+# this process cannot reach and halted a desk over a lot that was its own.
+# Splitting a compound label is `risk.portfolio.venue_parts`, the same function
+# `apply_fill`'s interlock splits with, for the same reason.
 
 ALLOW_SIMULATOR_ON_VENUE_BOOK_ENV = "TBOT_ALLOW_SIMULATOR_ON_VENUE_BOOK"
 """The one switch that disarms the guard below. Absent means ARMED.
@@ -364,27 +370,34 @@ later read would see what an earlier build wrote.
 def _held_away_venues(label: str | None) -> list[str]:
     """Which venues inside one ``Position.venue`` label are not this process.
 
-    Three shapes reach this and none of them is a plain name: ``"webull"``;
-    ``"simulator+webull"``, which ``Portfolio.apply_fill`` writes when the fills
-    that built one position disagreed; and ``"simulator->webull"``, a round trip
-    whose two halves executed in different places. Both compound forms exist so
-    a disagreement cannot be hidden, so both are split rather than matched
-    whole -- a label that merely *contains* a real venue is a book that has been
-    at a real venue.
+    A label is normally one name. It can still be ``"simulator+webull"`` or
+    ``"simulator->webull"`` on a book replayed off a ledger written before
+    ``apply_fill`` refused the second venue instead of merging it, and those are
+    split rather than matched whole -- a label that merely *contains* a real
+    venue is a book that has been at a real venue. The splitting is
+    :func:`tbot.risk.portfolio.venue_parts`, which is what the ``apply_fill``
+    interlock splits with; a second spelling of a separator here is the defect
+    ``venue_parts`` and ``SIMULATED_VENUES`` were both written to end.
 
-    **Unknown is not zero, and here it is not "simulator" either.** ``None`` is
-    what a position replayed off a ledger written before the venue column
-    existed carries, and a book that cannot say where a lot is held is not
-    evidence that it is held here. It is reported as ``VENUE_UNKNOWN`` and
-    counted as held away, which fails the safe way: the cost of being wrong is a
-    desk that refuses to trade until an operator looks at it, and the cost of
-    the other choice -- measured, on 2026-09-22 -- is a simulator selling six
-    contracts that live at a broker.
+    "Not this process" is :data:`~tbot.storage.roundtrips.SIMULATED_VENUES` --
+    all five names, not just ``SimulatedBroker.venue``. A narrower set would
+    read ``paper_sim`` or ``backtest`` as a venue this process cannot reach and
+    halt a desk over a lot that was its own counterparty.
+
+    **Unknown is not zero, and here it is not "simulator" either.** A position
+    replayed off a ledger written before the venue column existed carries
+    ``None`` from a hand-built ``Fill`` and the literal ``VENUE_UNKNOWN`` off
+    disk, because ``load_fills`` reads ``r["venue"] or VENUE_UNKNOWN``. Both
+    shapes are counted as held away: a book that cannot say where a lot is held
+    is not evidence that it is held here. That fails the safe way -- the cost of
+    being wrong is a desk that waits for an operator, and the cost of the other
+    choice, measured on 2026-09-22, is a simulator selling six contracts that
+    live at a broker.
     """
-    if label is None or not label.strip():
+    parts = venue_parts(label)
+    if not parts:
         return [VENUE_UNKNOWN]
-    parts = [p.strip() for chunk in label.split("+") for p in chunk.split("->")]
-    return [p for p in parts if p and p != SIMULATOR_VENUE]
+    return [p for p in parts if p not in SIMULATED_VENUES]
 
 
 @dataclass(frozen=True)
@@ -412,28 +425,107 @@ class StrandedBook:
     unreadable: bool = False
     """True when the book could not be read at all. See :func:`stranded_book`."""
 
+    traded_at: tuple[str, ...] = ()
+    """Real venues this ledger has ever recorded a fill at, when nothing is open.
+
+    Empty on a held-away book, where :attr:`lots` is the stronger statement.
+    Non-empty only on the other shape this guard refuses: a book that is flat
+    right now, in a store whose history says this desk's money has been at a
+    venue. See :func:`ledger_venues`.
+    """
+
+    # ------------------------------------------------------------------
+    # Every reason starts with the same clause, and that is deliberate.
+    #
+    # `/api/webull` appends a fixed `halt_note` to whatever reason it is given,
+    # and that note ends "The bot recovers by itself: the check is retaken every
+    # cycle." That sentence is TRUE for the halt it was written for -- a Webull
+    # adapter that stopped answering and may answer again -- and FALSE for this
+    # one: there is no adapter in this process to retake anything with, so the
+    # desk stays shut until it is restarted. `web/api.py` belongs to another
+    # group, so the contradiction is settled where this group can settle it --
+    # in the reason itself, which the panel renders immediately before the note
+    # it contradicts, and which `_venue_status` truncates at 200 characters.
+    #
+    # So the first 200 characters carry the remedy, not the inventory. The panel
+    # already renders WHAT is stranded from `w.stranded` -- symbol, quantity and
+    # cost, per lot, in its own block -- and "TRADING IS STOPPED ... not an
+    # entry, and not an exit" from its own banner. The one thing it gets wrong
+    # is how it ends, so that is the half that must survive the cut.
+    _NEVER_RECOVERS = (
+        "THIS DESK IS SHUT AND WILL NOT REOPEN BY ITSELF: no venue adapter "
+        "here can retake the check. Restart with the venue armed and its "
+        "credentials, or close any open lot by hand. ")
+    """174 characters, measured, against a 200-character cut -- 26 of margin.
+
+    It carries no venue name and no contract count precisely so that the margin
+    is a constant: the first draft ran to exactly 200/200 for ``webull`` and a
+    six-contract book, so a two-digit count or a ``webull+unknown`` label would
+    have pushed the operative clause past the cut with nothing failing.
+    ``test_the_reason_was_cut_before_the_part_that_was_true`` pins it for every
+    label shape this guard can produce.
+    """
+
+    def _venue_phrase(self, label: str | None = None) -> str:
+        """How to name the venue in prose, given it may not be a venue.
+
+        ``VENUE_UNKNOWN`` is "provenance that was never recorded", and
+        ``broker/base.py`` says of it in terms: "Not a venue and never to be
+        rendered as one." A pre-venue-column ledger made the first draft of this
+        sentence read "close the position by hand at unknown", which is the one
+        line the operator has to act on naming a venue that does not exist.
+        """
+        parts = [p for p in (self.venue if label is None else label).split("+")
+                 if p]
+        known = [p for p in parts if p != VENUE_UNKNOWN]
+        if not known:
+            return "a venue the ledger never recorded"
+        if len(known) == len(parts):
+            return "+".join(known)
+        return f"{'+'.join(known)} (and lots whose venue was never recorded)"
+
     def describe(self) -> str:
         """The sentence an operator reads, and the one the halt carries.
 
-        Front-loaded on purpose: ``VenueStatus.detail`` truncates at 200
-        characters, so the whole of what happened and what it costs has to fit
-        before the cut. The remedy and the stranded lots come after it, where
-        ``CycleResult.venue_halt`` carries them in full.
+        Front-loaded: ``_venue_status`` truncates ``VenueStatus.detail`` at 200
+        characters and the panel prints the fixed "recovers by itself" note
+        straight after it, so the correction comes first and everything else
+        follows. ``CycleResult.venue_halt`` carries the whole string untruncated
+        and so does the boot ERROR line.
         """
+        switch = (f" To let a simulator trade this book anyway -- it will stamp "
+                  f"fills 'simulator' against lots that are not here -- set "
+                  f"{ALLOW_SIMULATOR_ON_VENUE_BOOK_ENV}=1 in the host "
+                  f"environment.")
         if self.unreadable:
-            return ("the book could not be read, so whether it holds a position "
-                    "at a real venue is unknown -- and unknown is not zero, so "
-                    "this desk is shut rather than assumed flat. Nothing is "
-                    "placed: no entries, and no exits.")
+            return (self._NEVER_RECOVERS
+                    + "The book could not be read at all, so whether it holds a "
+                      "position at a real venue is unknown -- and unknown is not "
+                      "zero, so the desk is shut rather than assumed flat."
+                    + switch)
+        where = self._venue_phrase()
+        if not self.lots and self.traded_at:
+            return (self._NEVER_RECOVERS
+                    + f"The book is flat, and this ledger records fills at "
+                      f"{self._venue_phrase('+'.join(self.traded_at))}, so it "
+                      f"is a real desk's ledger. A simulator running against it "
+                      f"would write fills that never happened into the record "
+                      f"this system judges itself on." + switch)
+        if not self.lots:
+            return (self._NEVER_RECOVERS
+                    + f"The lots held at {where} have left the book since this "
+                      f"process started. Nothing here can open or close "
+                      f"anything there, so the desk does not reopen on a "
+                      f"simulator: it has never asked the venue anything."
+                    + switch)
         held = sum(abs(qty) for _occ, qty, _ven in self.lots)
         lots = ", ".join(f"{occ} x{qty} at {ven}" for occ, qty, ven in self.lots)
-        return (
-            f"no {self.venue} adapter in this process, and the book holds "
-            f"{held} open contract(s) opened at {self.venue}. A simulator must "
-            f"not sell a contract that lives at a venue, so this desk places "
-            f"nothing: no entries, no exits. Stranded: {lots}. To clear it, arm "
-            f"the venue in the host environment (with credentials) and restart, "
-            f"or close the position by hand at {self.venue}.")
+        return (self._NEVER_RECOVERS
+                + f"The book holds {held} open contract(s) at {where} and a "
+                  f"simulator must not sell a contract that lives at a venue, "
+                  f"so this desk places nothing: no entries, no exits. "
+                  f"Stranded: {lots}."
+                + switch)
 
 
 def stranded_book(portfolio: object) -> StrandedBook | None:
@@ -449,9 +541,19 @@ def stranded_book(portfolio: object) -> StrandedBook | None:
     unreadable book answers "stranded, venue unknown", which is the conservative
     reading and is stated rather than silent: not being able to see the book is
     not evidence that the book is empty.
+
+    **``getattr`` with a default is not how you read this.** The first draft
+    said ``list(getattr(portfolio, "open_positions", None) or ())``, and
+    ``getattr(obj, name, default)`` swallows ``AttributeError`` *raised by the
+    property* before any ``except`` can see it -- so a portfolio whose own read
+    path raised ``AttributeError``, and any object with no ``open_positions`` at
+    all, read as a flat book and got a plain ``SimulatedBroker``: fail-OPEN,
+    through the one door the docstring above promises is shut.
+    ``risk/portfolio.py`` reaches ``self._book.open_positions`` through two
+    layers, so an internal ``AttributeError`` here is a shape, not a hypothesis.
     """
     try:
-        positions = list(getattr(portfolio, "open_positions", None) or ())
+        positions = list(portfolio.open_positions)      # type: ignore[attr-defined]
     except Exception:
         log.exception("the book could not be read while deciding whether this "
                       "process may trade on a simulator; treating that as a "
@@ -474,12 +576,63 @@ def stranded_book(portfolio: object) -> StrandedBook | None:
     return StrandedBook(venue="+".join(venues), lots=tuple(lots))
 
 
+def ledger_venues(conn: object) -> tuple[str, ...]:
+    """Real venues this ledger has ever recorded a fill at, in first-seen order.
+
+    **The open book is not the whole question.** ``stranded_book`` answers "is
+    something held somewhere I cannot reach *right now*", and the review found
+    the shape it misses: an unarmed process that boots with a **flat** book gets
+    a ``SimulatedBroker`` and trades the session into the same store the real
+    fills live in. That is not hypothetical -- fill_id 1 and 2 in the live store
+    (a +1 buy at 13:47:29Z on 2026-09-14 and the -1 that closed it five minutes
+    later, both ``venue='simulator'``) were written by exactly that path -- and
+    it is the operator's requirement verbatim: "Only webull, no phantom or fake
+    buys". ``max_concurrent_positions`` is 1 and this desk closes intraday, so
+    flat-at-boot is the common state, not the rare one.
+
+    The ledger is the evidence, and it is already on disk: ``load_fills`` reads
+    ``fill.venue`` on every row. A store that has recorded a fill at a real
+    venue is a real desk's store, whatever it happens to hold this minute, and a
+    simulator writing into it manufactures the history the learning loop, the
+    P&L tiers and the operator all read back as fact.
+
+    A store that has never seen a real-venue fill answers ``()`` and nothing
+    changes: a fresh laptop, every tmp-path store in the suite, and the Strategy
+    Lab all stay on a plain ``SimulatedBroker``, byte for byte.
+
+    ``VENUE_UNKNOWN`` is **not** counted. Here that is the safe direction rather
+    than the timid one: a pre-venue-column archive is thousands of rows that
+    never recorded provenance, and halting every desk that can reach one would
+    be a permanent stop derived from an absence. The open-lot check above still
+    counts unknown as held away, because an *open* lot of unknown provenance is
+    a live contract that may be sitting at a venue; a *closed* one is history.
+
+    Never raises: ``load_fills`` already answers ``[]`` on an unreadable ledger,
+    and anything else it can throw is caught here, because the answer to "can I
+    read the ledger" must not be a traceback out of ``build``.
+    """
+    try:
+        rows = load_fills(conn)
+    except Exception:
+        log.exception("the trade ledger could not be read while deciding "
+                      "whether this process may trade on a simulator")
+        return ()
+    seen: list[str] = []
+    for _order_id, _key, fill in rows:
+        for name in venue_parts(getattr(fill, "venue", None)):
+            if (name not in SIMULATED_VENUES and name != VENUE_UNKNOWN
+                    and name not in seen):
+                seen.append(name)
+    return tuple(seen)
+
+
 class StrandedBookBroker(Broker):
     """A desk whose venue is not in this process, and that refuses to pretend.
 
     It is what ``build`` puts in the engine instead of a ``SimulatedBroker``
-    when ``_live_broker`` returned ``None`` **and** the book holds open lots
-    opened somewhere other than here. It is not a degraded venue: it is the
+    when ``_live_broker`` returned ``None`` **and** either the book holds open
+    lots opened somewhere other than here, or the ledger records that this
+    desk's money has been at a real venue. It is not a degraded venue: it is the
     absence of one, made visible.
 
     **It extends the halt that already exists rather than adding a new one.**
@@ -511,25 +664,32 @@ class StrandedBookBroker(Broker):
     happened being written into the book as though it had.
     """
 
-    def __init__(self, portfolio: object, *, venue: str):
+    def __init__(self, portfolio: object, *, venue: str,
+                 traded_at: tuple[str, ...] = ()):
         self.portfolio = portfolio
         self.venue = venue
+        self.traded_at = traded_at
+        """Real venues the ledger recorded at boot; see :func:`ledger_venues`.
+
+        Read once, unlike the book. A ledger only ever gains rows, and no row
+        can be un-recorded, so "this store has been at a venue" is a fact that
+        cannot become false while the process runs. The *book* is the half that
+        moves, and that half is re-read on every call below.
+        """
 
     def _reading(self) -> VenueHealth:
         stranded = stranded_book(self.portfolio)
         if stranded is None:
-            # The lots have gone from the book since boot. This process still
-            # has no adapter, so it still cannot open or close anything at the
-            # venue, and an unarmed process that started stranded stays shut
-            # until it is restarted. Saying `connected=True` here would be a
-            # claim made on no evidence -- the venue has never been asked.
-            detail = (
-                f"no {self.venue} adapter in this process. The book is flat of "
-                f"{self.venue} lots now, but nothing here can open or close "
-                f"anything there, so the desk stays shut until it is restarted "
-                f"with the venue armed.")
-        else:
-            detail = stranded.describe()
+            # The lots have gone from the book since boot -- or there were
+            # never any, and what shut this desk was the ledger. Either way
+            # this process still has no adapter, so it still cannot open or
+            # close anything at the venue, and an unarmed process that started
+            # stranded stays shut until it is restarted. Saying
+            # `connected=True` here would be a claim made on no evidence: the
+            # venue has never been asked.
+            stranded = StrandedBook(venue=self.venue,
+                                    traded_at=self.traded_at)
+        detail = stranded.describe()
         return VenueHealth(connected=False, detail=detail,
                            checked_at=dt.datetime.now(dt.UTC))
 
@@ -561,25 +721,37 @@ class StrandedBookBroker(Broker):
         raise self._refuse("a reconciliation")
 
 
-def _desk_broker(portfolio: object, *, allowed: bool,
-                 corrected_marks) -> Broker:
-    """The simulator, or a halt -- and never a simulator over a venue book.
+def _desk_broker(portfolio: object, *, allowed: bool, corrected_marks,
+                 traded_at: tuple[str, ...] = ()) -> Broker:
+    """The simulator, or a halt -- and never a simulator over a venue desk.
 
     Third and last in ``build``'s ``or`` chain, reached only when no broker was
-    injected and no live venue was armed. It asks one question the chain never
-    used to ask: *is this book already held somewhere this process cannot
-    reach?*
+    injected and no live venue was armed. It asks two questions the chain never
+    used to ask, and either one is enough to shut the desk:
+
+    * *is this book held somewhere this process cannot reach?* --
+      :func:`stranded_book`, off the open lots. This is the 2026-09-22 shape:
+      six Webull calls open, no adapter, a simulator that closed them.
+    * *has this desk's money ever been at a real venue?* -- :func:`ledger_venues`,
+      off the fill history, passed in as ``traded_at`` because only ``build``
+      holds the connection. This is the shape the review found the first draft
+      missing: a **flat** book at boot, which on this configuration is the
+      common state, and a simulator writing phantom buys and sells into the very
+      store the real fills live in. The operator's requirement is "only webull,
+      no phantom or fake buys", and open lots alone do not deliver it.
 
     Three answers:
 
-    * nothing held away -- an ordinary ``SimulatedBroker``, byte for byte what
-      shipped before this guard existed. A flat laptop, the suite and the
-      Strategy Lab all land here and none of them changes.
-    * held away, and the host disarmed the guard -- the simulator again, with
-      the decision recorded at ERROR naming the switch that made it, because a
-      dangerous configuration that is silent is indistinguishable from a bug.
-    * held away, guard armed -- :class:`StrandedBookBroker`, which halts the
-      desk every cycle and says why.
+    * neither -- an ordinary ``SimulatedBroker``, byte for byte what shipped
+      before this guard existed. A flat laptop, every tmp-path store in the
+      suite and the Strategy Lab all land here and none of them changes.
+    * either, and the host disarmed the guard -- the simulator again, with the
+      decision recorded at ERROR naming the switch that made it **and** written
+      onto the broker so ``Application._venue_status`` publishes it: a dangerous
+      configuration that is only in a log line has scrolled away by the third
+      restart, and requirement zero asks for a read path before a write path.
+    * either, guard armed -- :class:`StrandedBookBroker`, which halts the desk
+      every cycle and says why.
 
     **Once, or every cycle?** Both, and the split is deliberate. *Which broker
     object* is decided once, here, because a broker cannot be swapped under a
@@ -596,22 +768,37 @@ def _desk_broker(portfolio: object, *, allowed: bool,
     returns only its own orders, so the only fills that can enter a book whose
     broker is the simulator are the simulator's own. Change that and this
     reasoning has to change with it, which is why
-    ``test_a_simulator_desk_cannot_be_handed_a_venue_lot_mid_process`` asserts
-    it rather than leaving it to be remembered.
+    ``test_a_simulator_desk_was_handed_a_venue_lot_mid_process`` asserts it
+    rather than leaving it to be remembered.
     """
     stranded = stranded_book(portfolio)
+    if stranded is None and traded_at:
+        # Flat now, but this store is a real desk's record. `venue` is named
+        # after the ledger's own label so `/api/webull` still matches it and
+        # `is_webull` stays true -- the panel that has to alarm is the one
+        # keyed on the venue name.
+        stranded = StrandedBook(venue="+".join(traded_at), traded_at=traded_at)
     if stranded is None:
         return SimulatedBroker(corrected_marks=corrected_marks)
     if allowed:
         log.error(
-            "%s is set, so the simulator trades against a book held at %s. "
-            "Fills it produces will be stamped 'simulator' against lots opened "
-            "elsewhere, and the book will believe it is flat in contracts that "
-            "are not. %s", ALLOW_SIMULATOR_ON_VENUE_BOOK_ENV, stranded.venue,
+            "%s is set, so the simulator trades a desk whose money is at %s. "
+            "Fills it produces will be stamped 'simulator' against lots that "
+            "are not here, and the ledger this system judges itself on will "
+            "carry trades that never happened. %s",
+            ALLOW_SIMULATOR_ON_VENUE_BOOK_ENV, stranded.venue,
             stranded.describe())
-        return SimulatedBroker(corrected_marks=corrected_marks)
+        broker = SimulatedBroker(corrected_marks=corrected_marks)
+        # The read path for the switch, and the reason it is an attribute on
+        # the broker rather than a new field anywhere: `_venue_status` already
+        # asks the broker what it is every cycle, and `/api/webull` already
+        # serves that answer as `detail`, which `index.html` prints verbatim
+        # into the venue panel. One writer, one reader, both already running.
+        broker.disarmed_over = stranded            # type: ignore[attr-defined]
+        return broker
     log.error("DESK HALTED AT BOOT: %s", stranded.describe())
-    return StrandedBookBroker(portfolio, venue=stranded.venue)
+    return StrandedBookBroker(portfolio, venue=stranded.venue,
+                              traded_at=traded_at)
 
 
 @dataclass
@@ -1018,10 +1205,34 @@ class Application:
         # simulator, which is this process. Balance stays None because the
         # simulator has no venue-side balance -- and None is "not known", never
         # zero, and never the mandate.
+        #
+        # **Unless an operator disarmed the boot guard.** `_desk_broker` writes
+        # `disarmed_over` onto the simulator it hands back in that case, and it
+        # is read here because this is the one place the page asks the broker
+        # what it is. Without it the most dangerous configuration this system
+        # has is also its most invisible one: a simulator trading a desk whose
+        # money is at a venue publishes itself as a healthy in-process paper
+        # desk, halted=false, connected=true -- the exact 2026-09-22 picture,
+        # looking like a normal session. `connected` and `remote` are unchanged
+        # because they are both still true statements: this venue IS the bot and
+        # the bot IS reachable. What is wrong is not the connection, so the
+        # correction goes where the operator reads prose, and `/api/webull`
+        # serves it as `detail`, which `index.html` prints verbatim.
+        disarmed = getattr(broker, "disarmed_over", None)
         return VenueStatus(
             venue=venue, connected=True, checked_at=at,
-            detail="in-process simulator: this venue is the bot, so it is "
-                   "reachable exactly when the loop is running",
+            detail=("in-process simulator: this venue is the bot, so it is "
+                    "reachable exactly when the loop is running"
+                    if disarmed is None else
+                    # 193 characters before the venue is ever named, measured,
+                    # against `VenueStatus.detail`'s 200-character cut -- so the
+                    # switch's own name survives on a panel whose every other
+                    # field reads as a healthy paper desk. What is stranded, and
+                    # where, follows in the untruncated remainder.
+                    f"⚠ SIMULATOR TRADING A VENUE DESK: the boot guard is OFF "
+                    f"because {ALLOW_SIMULATOR_ON_VENUE_BOOK_ENV} is set, so "
+                    f"fills that never happened are being written for a real "
+                    f"desk. Unset it and restart. {disarmed.describe()}"),
             # Not remote, and therefore not haltable. A venue that is this
             # process cannot become unreachable while the process is asking.
             remote=False,
@@ -4370,6 +4581,15 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     # see. Rebuilding it twice would give the guard a snapshot.
     portfolio = rebuild_portfolio(conn, float(config["capital"]))
 
+    # And the half the open book cannot answer: has this store's money ever
+    # been at a real venue at all? Read once, here, because only `build` holds
+    # the connection and because a ledger can gain rows but never lose one.
+    # Without it the guard covers only the 2026-09-22 shape (lots open when the
+    # adapter vanished) and misses the commoner one -- a flat book at boot, and
+    # a simulator writing phantom buys and sells into the live store all
+    # session. See `ledger_venues`.
+    desk_traded_at = ledger_venues(conn)
+
     # Explicit `or` chain, and the order is the policy: an injected broker wins
     # (that is how the tests and the lab supply their own), then the live venue
     # if and only if the host armed it, and `_desk_broker` otherwise.
@@ -4390,6 +4610,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
             protective=protective_orders_armed(config)) or _desk_broker(
             portfolio,
             allowed=_SIMULATOR_ON_VENUE_BOOK_ALLOWED_AT_START,
+            traded_at=desk_traded_at,
             # The decision may act on a corrected mark, so the fill is priced
             # against the same view -- the worse of the two, never the better.
             # Without this the error is one-sided: an exit triggers exactly when
