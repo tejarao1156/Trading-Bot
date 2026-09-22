@@ -31,6 +31,7 @@ log = logging.getLogger(__name__)
 __all__ = [
     "DEGRADED_JOIN_S",
     "DESK_BLOCKED_MARKERS",
+    "DETECTS",
     "DegradedWindow",
     "GradedShadowRecord",
     "PredictionRow",
@@ -498,14 +499,65 @@ class DegradedWindow:
                 f"cycles, {'/'.join(self.markers)})")
 
 
+DETECTS = "the desk could not exit"
+"""EXACTLY the failure class `degraded_windows` can find. Narrower than
+"degraded", and the gap is not hypothetical.
+
+This detector finds spans where the engine wrote `EXIT NOT SENT` or
+`EXIT NOT FILLING` -- the desk wanted out and could not get out. It is
+**structurally blind to the opposite failure**, where the desk gets out
+instantly against the wrong counterparty.
+
+MEASURED on the live store, read-only 2026-09-22. From 19:17 ET on 09-21 to
+09:47 ET on 09-22 the process ran the in-process `SimulatedBroker` while the
+book held six calls opened at Webull, because a plist edit had dropped
+`TBOT_ALLOW_WEBULL`. `degraded_windows` finds **one** window that day --
+11:51-15:59 ET on 09-21, 249 blocked cycles -- and **nothing** in the
+venue-blind span. All 46 rejections inside it are benign `NO_CANDIDATE`
+("no news cluster above the 40% floor", "no strategy proposed"). Nothing was
+blocked. Everything filled, immediately, at a venue that was not the book's.
+
+WHY IT CANNOT BE FOUND HERE, and it is not a threshold to tune. A window is
+found FROM THE RECORD, and the record does not contain the fact. Only two
+columns in the whole store carry a venue -- `fill.venue` and
+`order_events.venue` -- and both are written only when an order happens. From
+19:17 until the 09:32:41 phantom sell, no order happened, so no row anywhere
+says which broker was armed. A per-cycle statement of the armed venue
+(`heartbeat` or `capability_event` carries none today) is what would make this
+detector able to find it; without one there is a start instant nothing can
+place.
+
+What the record DOES hold is the artifact rather than the window: a fill whose
+venue disagrees with the venue that opened the position. That is a point, not
+a span, and it is handled where the round trips are tiered -- see
+`tbot.storage.roundtrips.is_cross_venue` and
+`tbot.learning.loop.LearningLoop.withhold_cross_venue`. Inventing a span
+around a point here would exclude real observations on a guess.
+
+MEASURED exposure of that window on this record: **zero**. 0 shadow
+predictions entered inside it and 0 resolved inside it; 0 `signal_reading`
+rows either. The span is 14.5 hours of which 17 minutes are in session, and
+nothing graded landed in it. Reported rather than fixed, because building an
+exclusion that excludes nothing is machinery for a hypothesis.
+
+`test_a_desk_that_exited_into_the_wrong_venue_was_never_a_degraded_window`
+fails the build if anyone widens this name without widening the detector.
+"""
+
+
 def degraded_windows(conn: sqlite3.Connection, *,
                      join_s: float = DEGRADED_JOIN_S) -> list[DegradedWindow]:
-    """Every span in the record where the desk could not act, oldest first.
+    """Every span in the record where the desk could not EXIT, oldest first.
 
     *An outage is not a market condition.* A prediction that resolved while the
     bot was unable to place, amend or cancel anything is a fact about the
     plumbing, and counting it as evidence about a strategy is the mistake
     CLAUDE.md section 5 names.
+
+    **One failure class, named.** See :data:`DETECTS`. This finds a desk that
+    could not get out; it cannot find a desk that got out instantly at the
+    wrong venue, and on 2026-09-22 that is exactly what happened for 14.5
+    hours with not one row in this table to show for it.
 
     **Stamps are parsed, never compared as text.** ``rejection.as_of`` is an
     ISO string and SQLite compares strings byte by byte, so an Eastern
@@ -657,6 +709,14 @@ class GradedShadowRecord:
         lines = [f"{self.rows_read} recorded prediction(s); "
                  f"{self.excluded_degraded} excluded as degraded across "
                  f"{len(self.windows)} window(s)"]
+        # WHAT WAS LOOKED FOR, beside what was found. "0 excluded as
+        # degraded" reads as "the system was healthy" and it means "no
+        # window of the one kind this detector can see". On 2026-09-22 the
+        # difference was 14.5 hours of a mis-armed broker that left not one
+        # row in the table this searches. Stale data is always visibly
+        # stale, and so is a partial search.
+        lines.append(f"  searched for: {DETECTS} -- "
+                     f"{'/'.join(DESK_BLOCKED_MARKERS)}")
         lines += [f"  degraded: {w.describe()}" for w in self.windows]
         lines += [f"  {s.describe()}" for s in self.by_signal]
         return lines

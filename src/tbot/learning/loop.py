@@ -682,7 +682,13 @@ class LearningLoop:
             return None
         ledger = conn if conn is not None else self.conn
         cal = calibrate(
-            self.reflections.resolved,
+            # The ENTRY venue is withheld from a round trip the ledger says
+            # exited somewhere else, so the calibrator files it under
+            # `set_aside_split_venue` instead of grading a sell the venue
+            # never received. See :meth:`withhold_cross_venue` for the six
+            # this was measured on. The stored list is never mutated.
+            self.withhold_cross_venue(self.reflections.resolved,
+                                      self.cross_venue_artifacts(ledger)),
             prior_band_floors=band_floors,
             prior_source_weights=source_weights,
             prior_class_direction=class_direction,
@@ -756,21 +762,39 @@ class LearningLoop:
         """
 
         from tbot.storage.ledger_join import join_round_trips
+        from tbot.storage.roundtrips import cross_venue_note
 
         join = join_round_trips(conn)
         if not join.available:
             return {"available": False, "changed": [], "unjoinable": [],
                     "already_correct": 0, "pending_untouched": [],
-                    "applied": False}
+                    "cross_venue": [], "applied": False}
         net_by = join.by_decision
 
-        changed, unjoinable = [], []
+        changed, unjoinable, cross_venue = [], [], []
         replacements: dict[int, Reflection] = {}
         already = 0
         for i, refl in enumerate(self.reflections.resolved):
             trip = net_by.get(refl.decision_id)
             if trip is None:
                 unjoinable.append(refl.decision_id)
+                continue
+            # **A phantom exit price is not the ledger being authoritative.**
+            # This method's whole warrant is that the fill ledger knows what
+            # a trade made better than the lesson does. That holds only while
+            # both halves are fills a venue actually made. Six live round
+            # trips were closed on 2026-09-22 by an in-process
+            # `SimulatedBroker` against positions Webull still holds, so
+            # `trip.gross` for those is a sale price nobody paid -- and an
+            # `--apply` run would write it into `lessons.json` as though the
+            # venue had. Reported under its own name, never merged into
+            # `unjoinable`: the ledger joined it perfectly well, and the
+            # finding is what the join revealed.
+            note = cross_venue_note(trip)
+            if note is not None:
+                cross_venue.append({"decision_id": refl.decision_id,
+                                    "occ_symbol": trip.occ_symbol,
+                                    "venue": trip.venue, "why": note})
                 continue
             was = refl.outcome.realised_pnl - (refl.outcome.fees or 0.0)
             now_net = trip.net
@@ -838,6 +862,13 @@ class LearningLoop:
         return {"available": True, "changed": changed,
                 "unjoinable": unjoinable, "already_correct": already,
                 "pending_untouched": pending_untouched,
+                # Its own key, so the operator script can print WHICH lessons
+                # the ledger could price and this refused to price from, and
+                # why. A refusal folded into `unjoinable` would read as a
+                # missing fill, which is the one thing an operator can act on
+                # -- and acting on it here would mean supplying fills that
+                # already exist.
+                "cross_venue": cross_venue,
                 "applied": bool(apply)}
 
     @staticmethod
@@ -931,7 +962,21 @@ class LearningLoop:
             net_by = self.round_trip_net(ledger)
             venues = self.recorded_venues(ledger)
             tiers = self.ledger_tiers(ledger)
-            usable = [r for r in self.reflections.resolved
+            # The record AT REST is corrected by the SAME rule as the live
+            # one. Without this, a boot would stamp the simulator's money
+            # into `lessons.json` under `net_after_costs` and keep it there
+            # across every restart -- `restate_path_performance` runs from
+            # `load`, and it is the one thing in an ordinary session that
+            # writes that figure.
+            #
+            # Withheld ONCE, above the split, so `grade_paths` and
+            # `_correction_key` below digest the identical population. Two
+            # filters would be two answers, and a key that moves on evidence
+            # the measurement never saw cannot tell a replay from a new
+            # measurement -- the one property a key is for.
+            usable = [r for r in self.withhold_cross_venue(
+                          self.reflections.resolved,
+                          self.cross_venue_artifacts(ledger))
                       if r.usable_for_learning]
             fresh = grade_paths(usable, round_trip_net=net_by,
                                 venue_of=venues, ledger_tier_of=tiers)
@@ -1122,6 +1167,117 @@ class LearningLoop:
         return {did: str(trip.venue)
                 for did, trip in join.by_decision.items()
                 if tier_of(trip) == RECORDED and trip.venue}
+
+    # --------------------------------------------- the cross-venue artifact
+    @staticmethod
+    def cross_venue_artifacts(conn) -> dict[str, str] | None:
+        """``{decision_id: why}`` for round trips whose two halves disagree.
+
+        Read from the LEDGER, which is the only store that knows both halves.
+        `Reflection.venue` knows one: it records where the decision was filled
+        AT ENTRY, and it is silent about the exit.
+
+        WHY THIS EXISTS, and it is not a duplicate of :meth:`recorded_venues`.
+        That method withholds a cross-venue trip correctly, and withholding is
+        not enough, because `calibration._classify` only consults the ledger
+        when the LESSON carries no venue of its own::
+
+            venue = (getattr(r, "venue", None) or "").strip().lower()
+            ...
+            if venue and venue not in SIMULATED_VENUES:
+                return GRADED, ...              # <-- taken, every time
+            ...
+            tier = ledger_tier_of.get(r.decision_id)
+            return SET_ASIDE_SPLIT_VENUE, ...   # <-- never reached
+
+        So a lesson stamped ``webull`` at entry was graded as live evidence
+        while the ledger held the exit at ``simulator``. `recorded_venues`
+        returned nothing for it, which also meant the disagreement branch
+        above never fired: the lesson's own venue stood unchallenged.
+
+        MEASURED on the live record, read-only 2026-09-22. Six round trips
+        entered at Webull were closed at 09:32:41 by an in-process
+        `SimulatedBroker` that has no holding check of any kind; the venue
+        never received a sell and still holds the calls. Through `grade_paths`
+        on that record:
+
+            opening_drive              n=14 -> n=8,  wins 5 -> 2
+            net_after_costs         -121.36 -> -59.64
+            set_aside_split_venue         0 -> 6
+            mean_reversion           n=4, net 228.67, unchanged
+
+        -59.64 is the figure `test_a_lesson_the_ledger_can_tier_is_not_untiered`
+        recorded from the ledger on 2026-09-20, before any of this happened:
+        the six phantom trips were the whole of the difference.
+
+        ``None`` rather than ``{}`` with no store, on the same convention as
+        `recorded_venues` beside it: ``{}`` claims the ledger holds no
+        cross-venue trip, and no ledger makes no claim at all. Never raises --
+        a cycle never raises, and this is reached from `load`.
+        """
+        if conn is None:
+            return None
+        from tbot.storage.ledger_join import join_round_trips
+        from tbot.storage.roundtrips import cross_venue_note
+
+        try:
+            join = join_round_trips(conn)
+        except Exception:               # a cycle never raises
+            log.exception("could not read cross-venue artifacts from the "
+                          "trade ledger")
+            return None
+        if not join.available:
+            return None
+        found = {}
+        for did, trip in join.by_decision.items():
+            note = cross_venue_note(trip)
+            if note is not None:
+                found[did] = note
+        return found
+
+    @staticmethod
+    def withhold_cross_venue(rows: list, artifacts: dict | None) -> list:
+        """``rows`` with the ENTRY venue withheld from every cross-venue trip.
+
+        WITHHELD, not dropped, and the distinction is the whole point. Dropping
+        the six would have been silent: `set_aside_split_venue` is a per-path
+        counter that exists for exactly this finding, it is rendered beside
+        every path's record, and it read **0** through all six phantom grades.
+        A lesson handed on with ``venue=None`` falls through `_classify` to the
+        ledger tier, is filed under that bucket by name, and a reader can see
+        both that the sample is 8 and that 6 were set aside as split-venue.
+
+        Withholding is honest about what the field means. ``Reflection.venue``
+        is a true statement about the ENTRY and no statement at all about the
+        exit; when the ledger says the two halves disagree it is not a fact
+        about the round trip, and handing it to the calibrator as though it
+        were is how a sell that never reached a venue graded a real entry.
+
+        Returns a NEW list of NEW reflections. `Reflection` is frozen, and
+        `self.reflections.resolved` is what :meth:`save` writes back to
+        `lessons.json`: mutating it here would edit the record of what
+        happened, and the ledger is a record of the mistakes too. Exclusion is
+        a read-time decision.
+
+        ``artifacts`` of ``None`` -- no ledger -- withholds nothing. Unknown is
+        not a licence to exclude any more than it is a licence to admit: with
+        no ledger the lessons are exactly as tiered as they already were.
+        """
+        if not artifacts:
+            return list(rows)
+        out = []
+        for r in rows:
+            why = artifacts.get(getattr(r, "decision_id", None))
+            if why is None or getattr(r, "venue", None) is None:
+                out.append(r)
+                continue
+            log.warning(
+                "lesson %s is filed at venue %r, which is where it was "
+                "ENTERED; the ledger says %s, so the venue is withheld and "
+                "the lesson is set aside as split-venue rather than graded",
+                r.decision_id, r.venue, why)
+            out.append(replace(r, venue=None))
+        return out
 
     # ------------------------------------------------------------- durability
     @property
