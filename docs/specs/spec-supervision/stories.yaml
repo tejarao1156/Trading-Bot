@@ -1,0 +1,97 @@
+- id: "1"
+  title: A severity ladder that says what is worth interrupting a person for
+  description: >-
+    CAP-3. Declare the levels and classify every condition supervision can
+    report, so CAP-2 and CAP-4 have one vocabulary. Read path only — it
+    classifies and records, it delivers nothing.
+  spec_checkpoint: true
+  invoke_dev_with: >-
+    This is the read path and it ships FIRST, per requirement zero's "a read
+    path before a write path". It must not deliver anything anywhere.
+    The bar to clear: replaying a day that produced 347 ERROR lines and 56,669
+    warnings must yield a countable handful at the interrupt level, and both
+    2026-09-21 incidents must be among them. Measure that against the real
+    recorded history before choosing thresholds - a ladder tuned by taste is
+    the defect being fixed, not the fix. Do not re-grade the 347 existing
+    log.error call sites; that is an open question in SPEC.md, not this story.
+
+- id: "2"
+  title: The stuck-exit counter escalates instead of being counted
+  description: >-
+    CAP-2. Something finally reads `_deferred_exit_cycles` (engine.py:2152
+    writes it, :2008 clears it) and raises a ladder condition when a run is long
+    enough to be certainly not transient.
+  spec_checkpoint: true
+  invoke_dev_with: >-
+    BLOCKED until workflow wf_561d2796-d43 lands and is merged - it owns
+    engine.py. Do not start before then.
+    The threshold is an open question in SPEC.md: derive it from the recorded
+    history, do not pick it. The observed deadlock ran 244 cycles at ~60s; ten
+    minutes is the proposed bar. Guard BOTH directions with named tests: a run
+    past the threshold escalates, and a condition that clears on its own inside
+    it raises nothing. A cycle never raises - this stage is recorded and the
+    loop continues.
+
+- id: "3"
+  title: The dashboard shows a supervision condition on its face
+  description: >-
+    CAP-4, the pull half. A prominent state on the page the operator already
+    opens, naming the condition and its age. Renders what story 1 classifies.
+  spec_checkpoint: false
+  invoke_dev_with: >-
+    The dashboard is READ-ONLY by design and enforced by test - "an interface
+    that can act on the bot is a second path to trading that bypasses the risk
+    engine". This story must add NO control, and must extend that test rather
+    than work around it. Follow the existing stale-chip precedent in
+    web/static/index.html: a stale reading states its age on its own face.
+    Verify with the endpoint-has-a-reader guard
+    (test_every_endpoint_the_api_serves_has_a_reader_in_the_page) - a field
+    served and never drawn is the defect this repo has hit five times.
+
+- id: "4"
+  title: A macOS notification when a person must act now
+  description: >-
+    CAP-4, the push half. The interrupt level, and only that level, raises a
+    banner on this Mac. Off by default, one switch that reaches the notifier.
+  spec_checkpoint: true
+  invoke_dev_with: >-
+    The operator chose macOS + dashboard and DECLINED ntfy.sh and email - do
+    not add a channel. Off by default; the switch must reach the code that
+    delivers and be proven by a test that fails when the wire is cut
+    (protective_orders_enabled reached ZERO callers for four days while
+    /api/protection reported armed:true - do not repeat it).
+    Delivery is best-effort: a notification that fails must be recorded and the
+    cycle must continue. Rate-limit per condition - repeating the same banner
+    every 60s is the 347-unread-ERROR defect in a new costume.
+
+- id: "5"
+  title: Supervision proves it is alive
+  description: >-
+    CAP-5. The dashboard states whether the notifier is armed and working, so a
+    watcher that quietly dies cannot show a calm green.
+  spec_checkpoint: true
+  done_checkpoint: true
+  invoke_dev_with: >-
+    This is the story that stops the fix reproducing the bug one level up.
+    Mutation-prove it specifically: disarm the notifier, break it, and confirm
+    the page SAYS SO rather than looking healthy. A green light that survives a
+    dead notifier is exactly the "capability ladder read L4 for fourteen hours"
+    failure, and shipping it would be worse than shipping nothing.
+    done_checkpoint is set: stop here and let the operator look before anything
+    further runs.
+
+- id: "6"
+  title: A credential that disables a data path fails loudly at boot
+  description: >-
+    CAP-7. WEBULL_DATA_APP_KEY and _SECRET are still 21- and 24-char
+    placeholders and fail silently; the endpoint defect already reports itself.
+    Give the keys the same treatment.
+  spec_checkpoint: false
+  invoke_dev_with: >-
+    Follow the existing WEBULL_DATA_ENDPOINT boot error as the model - it names
+    the file, the key, and the correction, and it is the right shape already.
+    Do NOT edit .env: the operator manages credentials themselves. Do NOT
+    correct WEBULL_DATA_ENDPOINT's trailing '#' - SPEC.md records that its
+    VALUE may also be wrong (api.webull.com is the production trading host;
+    quotes are served by data-api.webull.com), so fixing the syntax alone would
+    arm a possibly-wrong host. That needs the operator's answer first.
