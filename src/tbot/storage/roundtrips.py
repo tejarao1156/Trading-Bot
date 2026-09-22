@@ -97,7 +97,96 @@ def tier_of(trip: RoundTrip) -> str:
     return SIMULATED if entry in SIMULATED_VENUES else RECORDED
 
 
-__all__ = ["RoundTrip", "load_round_trips", "order_details", "pnl_summary"]
+# ------------------------------------------------------- the cross-venue artifact
+CROSS_VENUE = "cross_venue"
+"""WHY a `MIXED` trip is held out, in a word a reader can act on.
+
+A tier name is not a reason. `MIXED` says the two halves disagree; it does not
+say that one of them is an artifact of a mis-armed process rather than
+something a market did, and an operator reading "mixed" on a panel has to go
+and find that out.
+
+MEASURED on the live store, read-only 2026-09-22. Yesterday 18:16 ET a launchd
+plist edit removed `TBOT_PROTECTIVE_ORDERS_ENABLED`, and the bootout that
+applied it also dropped `TBOT_ALLOW_WEBULL`, which had never been in the plist.
+From 19:17 the process ran the in-process `SimulatedBroker` while the book held
+six calls opened at Webull. At 09:32:41 the theta exit fired, `submit` filled
+all three orders instantly, and the book went flat. **The venue never received
+a sell and still holds the calls.** Six FIFO round trips carry
+``entry_venue="webull"``, ``exit_venue="simulator"`` and a sale price nobody
+paid.
+
+That is not a venue disagreement of the ordinary kind -- it is half a trade
+that did not happen. The word is on the round trip, on `/api/trades`'s row and
+on `/api/pnl`'s tier, so it reaches a reader rather than sitting in a tier
+filter nobody opens.
+"""
+
+HELD_APART_REASONS = {
+    CROSS_VENUE: (
+        "entered at one venue and exited at another, so one half of the trade "
+        "did not happen where the other did: an artifact of a mis-armed "
+        "process, not a price any market paid"),
+    SIMULATED: (
+        "the venue was its own counterparty, so nothing here is evidence "
+        "about whether a real fill was available"),
+    UNKNOWN: (
+        "the ledger recorded no venue for at least one half, and unknown is "
+        "never resolved to the favourable value"),
+}
+"""One sentence per tier that is NOT the headline, so the record says why.
+
+Keyed by the artifact name where there is one and by the tier name otherwise:
+`CROSS_VENUE` is the reason `MIXED` exists in practice, and naming the tier
+twice would be two places the sentence lives.
+"""
+
+
+def is_cross_venue(trip: RoundTrip) -> bool:
+    """Whether this round trip's two halves executed at different venues.
+
+    The ONE definition. `RoundTrip.venue` renders a mismatch as
+    ``"webull->simulator"``, and a caller matching that string would be a
+    second place the rule lives -- exactly the drift `SIMULATED_VENUES` was
+    created to end, where `web.api` held ``{"simulator"}`` and the calibrator
+    held five.
+
+    Asked through `tier_of` rather than by re-comparing the two fields, so a
+    trip with a MISSING venue on one half stays `UNKNOWN` and is never
+    reported as a disagreement nobody observed. Unknown is not this finding.
+    """
+    return tier_of(trip) == MIXED
+
+
+def cross_venue_note(trip: RoundTrip) -> str | None:
+    """Why this round trip is an artifact, naming both halves, or ``None``.
+
+    Both venues are in the sentence because naming one would be a false
+    statement about the other half of the trade -- the same reason
+    :attr:`RoundTrip.venue` refuses to collapse a mismatch to a single name.
+    """
+    if not is_cross_venue(trip):
+        return None
+    return (f"bought at {trip.entry_venue} and sold at {trip.exit_venue}: "
+            f"{HELD_APART_REASONS[CROSS_VENUE]}")
+
+
+def artifact_of(trip: RoundTrip) -> str | None:
+    """The named artifact on this round trip, or ``None`` when it is sound."""
+    return CROSS_VENUE if is_cross_venue(trip) else None
+
+
+__all__ = [
+    "CROSS_VENUE",
+    "HELD_APART_REASONS",
+    "RoundTrip",
+    "artifact_of",
+    "cross_venue_note",
+    "is_cross_venue",
+    "load_round_trips",
+    "order_details",
+    "pnl_summary",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -212,6 +301,12 @@ class RoundTrip:
             "exit_venue": self.exit_venue,
             "entry_order_id": self.entry_order_id,
             "exit_order_id": self.exit_order_id,
+            # NAMED on the row, because the row is where a human looks first.
+            # `venue` already rendered "webull->simulator" and a reader had to
+            # know what that meant; these two say it. `None` on a sound trip,
+            # never a reassuring empty string.
+            "artifact": artifact_of(self),
+            "why_held_apart": cross_venue_note(self),
         }
 
 
@@ -554,6 +649,16 @@ def pnl_summary(trips: list[RoundTrip], *, now: dt.datetime) -> dict:
         out["tiers"] = [
             {"tier": name,
              "venues": sorted({t.venue or VENUE_UNKNOWN for t in rows_in}),
+             # WHY it is held apart, beside the figures it is held apart
+             # from. `held_apart` below already named WHICH tiers; a tier
+             # name is not a reason, and `/api/pnl` serves this dict
+             # verbatim, so the sentence reaches the page with no change
+             # to the API layer. `None` on the tier that IS the headline:
+             # it is not accused of anything.
+             "artifact": CROSS_VENUE if name == MIXED else None,
+             "why_held_apart": (None if name == head
+                                else HELD_APART_REASONS.get(
+                                    CROSS_VENUE if name == MIXED else name)),
              **_totals(rows_in)}
             for name, rows_in in sorted(by_tier.items())
         ]
