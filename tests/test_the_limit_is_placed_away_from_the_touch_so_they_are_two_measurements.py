@@ -237,3 +237,55 @@ def test_a_fill_the_book_has_not_reached_yet_is_left_for_the_next_start(
     out = settle_fill_touch(ledger, parquet_dir=book, now=NEXT_DAY)
     assert (out.looked_up, out.resolved) == (1, 1), out.describe()
     assert fill_residuals(ledger)[0]["touch"] == pytest.approx(1.02)
+
+
+def test_a_touch_total_is_never_quoted_over_a_population_it_does_not_cover(
+        ledger, tmp_path):
+    """The mistake this file exists to stop, found in the brief that ordered it.
+
+    The figure handed to this group read: *"Measured at the touch (buy@ask,
+    sell@bid) the same book is -$163.89, not -$625.05."* Both numbers reproduce
+    exactly on the live ledger -- and they are **not the same book**. -$625.05
+    is all 13 closed round trips re-priced at the limits, against a recorded
+    +$103.95. -$163.89 is the **11** round trips whose *both* halves the
+    recorded option book covers, re-priced at the touch; the recorded net of
+    those same 11 is **+$208.11**. Two of the 13 predate the option-book
+    recorder, so the two re-pricings cannot be compared head to head: setting
+    them side by side reads as a $461 gap between two *methods* when $104 of
+    the baseline is a difference between two *populations*.
+
+    So a touch total is published with the count it covers, always. Here the
+    book covers one contract of two, and the summary has to say so.
+    """
+    other = "TSLA260928C00390000"
+    record_order(ledger, order("in", qty=1, price=1.00, limit=1.20,
+                               at=FILLED_AT))
+    record_order(ledger, order("out", qty=-1, price=1.30, limit=1.10,
+                               at=FILLED_AT + dt.timedelta(minutes=10)))
+    record_order(ledger, order("in2", qty=1, price=2.00, limit=2.20,
+                               at=FILLED_AT + dt.timedelta(minutes=20),
+                               occ=other))
+    record_order(ledger, order("out2", qty=-1, price=2.30, limit=2.10,
+                               at=FILLED_AT + dt.timedelta(minutes=30),
+                               occ=other))
+    # Only the first contract was ever recorded into the book.
+    book = write_book(tmp_path / "parquet",
+                      [snapshot("s1", bid=1.04, ask=1.06, at=FILLED_AT),
+                       snapshot("s2", bid=1.24, ask=1.26,
+                                at=FILLED_AT + dt.timedelta(minutes=10)),
+                       snapshot("s3", bid=1.24, ask=1.26,
+                                at=FILLED_AT + dt.timedelta(hours=1))])
+    settle_fill_touch(ledger, parquet_dir=book, now=NEXT_DAY)
+
+    summary = residual_summary(fill_residuals(ledger))
+    assert summary["fills"] == 4
+    assert summary["limit_known"] == 4
+    # Four fills carry a limit; two carry a touch. The two totals below are
+    # over different denominators, and both denominators are published.
+    assert summary["touch_known"] == 2
+    assert summary["touch_uncovered"] == 2
+    assert (summary["touch_known"] + summary["touch_uncovered"]
+            + summary["touch_unasked"] == summary["fills"])
+    assert summary["limit_residual_usd"] == 80.0
+    assert summary["touch_residual_usd"] == 12.0
+    assert summary["limit_residual_usd"] != summary["touch_residual_usd"]

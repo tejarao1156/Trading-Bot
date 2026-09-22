@@ -26,6 +26,7 @@ Both halves are asserted, because either alone is satisfiable by nothing:
   itself with its comments stripped, because this repository has already had a
   reader-guard that a ``//`` comment satisfied.
 """
+import datetime as dt
 
 import pytest
 from fastapi.testclient import TestClient
@@ -122,7 +123,14 @@ def test_the_printed_sentence_separates_the_limit_from_the_touch(client):
 
 
 def test_a_leg_with_an_unknown_reference_serves_none_and_not_zero(client):
-    """Every leg on the panel, and no invented zero among them."""
+    """Every leg on the panel, and no invented zero among them.
+
+    This ledger has a limit for all 32 fills and a touch for none of them --
+    it has no recorded option book of its own -- so the two halves of the
+    assertion cover both states at once: a known reference must be the
+    arithmetic the panel's own Limit and Fill columns imply, and an unknown one
+    must stay ``None`` all the way out to the wire.
+    """
     trades = client.get("/api/webull").json()["trades"]
     assert trades, "no round trip reached the panel"
     for trade in trades:
@@ -136,6 +144,52 @@ def test_a_leg_with_an_unknown_reference_serves_none_and_not_zero(client):
             expected = round(sign * (leg["limit"] - leg["fill"]) * 100.0
                              * leg["quantity"], 2)
             assert leg["residual_usd"] == pytest.approx(expected, abs=0.01)
+            # The book was never asked, so there is no touch and no residual
+            # against one. `0.0` here would say the fill landed exactly on the
+            # touch, which is a measurement nobody took.
+            assert leg["touch"] is None
+            assert leg["touch_residual_usd"] is None, (
+                "an unknown touch was summed into a dollar figure as zero")
+
+
+def test_a_round_trip_whose_sell_the_venue_discovered_has_no_limit_on_the_panel(
+        tmp_path):
+    """The unknown reference at the shape it actually arrives in.
+
+    A position closed by an order this process never placed -- found at the
+    venue after a restart -- pairs into a round trip like any other, and its
+    sell leg has no limit of ours. The panel must print a dash there and serve
+    ``None``, not a residual computed against ``WebullBroker._describe``'s
+    ``0.01`` placeholder, which on a $1.05 sell would read as $104 of
+    execution skill on an order nobody here decided.
+    """
+    from tbot.storage.trades import record_order
+    from tests.test_a_venue_discovered_fill_has_no_limit_so_its_residual_is_not_zero import (
+        order,
+    )
+
+    conn = connect(tmp_path / "tbot.sqlite3")
+    migrate(conn)
+    bought = dt.datetime(2026, 9, 18, 14, 0, tzinfo=dt.UTC)
+    record_order(conn, order("in", qty=1, price=1.00, limit=1.10, at=bought))
+    record_order(conn, order("out", qty=-1, price=1.05, limit=0.01,
+                             discovered=True, meta={"reconciled": True},
+                             at=bought + dt.timedelta(minutes=30)))
+    client = TestClient(create_app(DashboardState(
+        config={"symbol": "TSLA", "capital": 1000.0, "dry_run": True},
+        portfolio=rebuild_portfolio(conn, 1000.0), conn=conn)))
+
+    body = client.get("/api/webull").json()
+    trade = body["trades"][0]
+    assert trade["entry"]["residual_usd"] == pytest.approx(10.0)
+    assert trade["exit"]["limit"] == 0.01, (
+        "the ledger records what the order event said, placeholder and all")
+    assert trade["exit"]["residual_usd"] is None, (
+        "a discovered sell was credited with a residual against a placeholder")
+    s = body["slippage"]
+    assert s["limit_unknown"] == 1 and s["limit_known"] == 1
+    assert s["limit_residual_usd"] == 10.0
+    assert "carry no limit of ours" in body["trades_note"]
 
 
 def test_an_empty_ledger_says_so_instead_of_printing_a_zero(tmp_path):
