@@ -582,20 +582,50 @@ def rebuild_portfolio(conn: sqlite3.Connection, starting_cash: float):
     ledger that already contains a fill the portfolio has seen is a no-op rather
     than a double count.
     """
-    from tbot.risk.portfolio import Portfolio
+    from tbot.risk.portfolio import Portfolio, VenueMismatch
 
     pf = Portfolio(starting_cash=starting_cash)
     applied = 0
+    refused: list[str] = []
     for _order_id, key, fill in load_fills(conn):
         # The stored key itself, which is already "{idempotency_key}:{leg}".
         # Rebuilding it from the order id would reintroduce the per-process
         # counter the live path no longer uses, and the two sides would then
         # disagree about what has already been applied.
-        if pf.apply_fill(fill, fill_key=key):
-            applied += 1
+        #
+        # **A cross-venue fill is recorded and skipped, never raised.**
+        # `apply_fill` raises so a LIVE stage stops rather than booking a fill
+        # from a venue that does not hold the position. Boot is not a live
+        # stage. The ledger permanently contains 2026-09-22's three phantom
+        # sells -- a recorded fill cannot be un-recorded -- and this replays
+        # every fill ever written, so letting the raise escape turns one
+        # historical contradiction into a process that cannot start: a
+        # traceback out of `build()`, which is not inside any `try`, relaunched
+        # by launchd every ThrottleInterval seconds, forever, with the very
+        # positions the guard protects left unmanaged. Strictly worse than the
+        # defect it guards.
+        #
+        # Skipping is also the same answer the guard gives live: the book keeps
+        # describing the venue that holds the position and the foreign fill is
+        # not absorbed into it. Replaying 2026-09-22 this way reconstructs the
+        # contracts Webull is still holding, not the flat book the simulator
+        # invented. Replay stays pure, and the stage has a degraded mode.
+        try:
+            if pf.apply_fill(fill, fill_key=key):
+                applied += 1
+        except VenueMismatch as exc:
+            refused.append(str(exc))
     if applied:
         log.info("replayed %d fills from the ledger: cash $%.2f, %d open",
                  applied, pf.cash, len(pf.open_positions))
+    if refused:
+        # One line, not one per fill. This is permanent history: it prints on
+        # every boot for the life of the ledger, and a repeating wall of ERROR
+        # is how 56,669 warnings went unread here.
+        log.error(
+            "replay skipped %d cross-venue fill(s); the book describes the "
+            "venue holding each position and these were not absorbed into it "
+            "-- reconcile by hand: %s", len(refused), " | ".join(refused))
     return pf
 
 
