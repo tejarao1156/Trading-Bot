@@ -103,3 +103,70 @@ it, it is not.
 Requirement zero applies to every step: off by default, one switch, a measured
 before/after, and **a read path before a write path** — the rule whose absence
 cost four hours and −$53 on 2026-09-21.
+
+---
+
+# The operator's refinement, 2026-09-21 23:5x — a climbing stop, not a target
+
+> *"Whenever you're buying a $100 contract you put the sell for $1000 — but you
+> keep tracking the price and if you think it's an exit price you exit. Or else
+> you don't put a sell order, you put a stop price, so whenever you think it
+> reaches a maximum then you sell it."*
+
+Two designs. **The second is correct and the first is not.**
+
+## Why the far-away limit fails
+
+A $1,000 limit on a $100 contract insures against nothing. If this process
+dies, it never fills — and *surviving the process dying* was the whole reason
+to rest an order at the venue. It pays the complexity and collects none of the
+insurance.
+
+## The climbing stop
+
+| property | |
+|---|---|
+| Downside | capped — it is a stop |
+| **Upside** | **uncapped — there is no ceiling** |
+| Process dies | it still rests, still fires |
+| "When it reaches the maximum" | you never know the maximum in advance. **A trailing stop does not need to** — it follows the high and fills on the reversal |
+
+**The invariant that makes it safe: the stop moves UP only. Never down.**
+Raising it banks gains. Lowering it widens a loss after the fact, which is the
+one thing a stop must never do.
+
+## The measurement that settles it
+
+Every sell in the record, against the recorded book for the two hours after:
+
+| exit type | left on the table | and |
+|---|---|---|
+| the 4 **TARGET** exits | **+$42 total** | sold within pennies of the local top every time |
+| the **STOP** exits | **+$290** | *and lost $194.48 on top, 0 wins in 6* |
+
+Worst single case: `TSLA260921C00375000` stopped at **$0.75** and traded
+**$1.91** within two hours — sold at **39% of what it reached, 55 seconds after
+entry**. Runner-up: `P00355000` stopped at $0.64, reached $1.48.
+
+**The fixed target is not the leak. The stale stop is.** Those stops fired on a
+15-minute-old bid, at the bottom of dips that had already reversed on the live
+tape.
+
+## The design
+
+1. **On entry** — rest a stop at the venue. It survives everything.
+2. **Every cycle** — if the price makes a new high, **raise the stop**. Never lower.
+3. **It fills on a real reversal**, never a phantom one.
+
+`replace_order(account_id, modify_orders, client_combo_order_id)` exists and is
+the amend mechanism. **Webull has no native trailing stop for options** —
+probed: `417 invalid trailing_type` — so the trailing is ours to compute.
+
+## Why it waits for live data, in one measurement
+
+At **10:14** today the bot displayed **$1.14** while the real price was
+**$0.90**. A stop trailed against that mark would have ratcheted to a high that
+never existed, then fired on the way "down" from a phantom.
+
+**Live underlying → corrected mark → safe to trail.** In that order, and the
+order is not negotiable.
