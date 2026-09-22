@@ -41,7 +41,14 @@ all day and fill at 14:50 having passed through no gate at all. That is the
 ``engine._cancel_remainder`` exists to forbid. The cancel is therefore in a
 ``finally``, keyed off a client order id computed **before** the first request,
 and an order whose fate could not be established is remembered in
-:attr:`_unsettled` and refused a second placement for the rest of the session.
+:attr:`_unsettled` and refused a second placement **until the venue resolves
+it**. That last clause used to read "for the rest of the session", and it was
+literally true: nothing in this file could ever take an id out of the register,
+so ``reconcile`` logged the same ERROR once a minute for the rest of the day
+about an order the venue had already cancelled, and the decision it belonged to
+could not be re-proposed. :meth:`WebullBroker._settle_unsettled` is what closes
+that: every reconcile already reads the open book and the order history, and it
+now checks them against the register instead of only shouting about it.
 
 **3. It supplies no spread.** ``Portfolio.apply_fill`` accumulates the day's
 friction only ``if fill.spread_at_fill`` -- whose one and only producer was the
@@ -207,9 +214,10 @@ import datetime as dt
 import hashlib
 import logging
 import math
+import os
 import time
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any
 
 from tbot.broker.base import (
@@ -233,11 +241,15 @@ from tbot.data.chain import OptionQuote, occ_symbol, parse_occ_symbol
 from tbot.risk.order import Leg, OrderIntent, OrderType, Side
 
 __all__ = [
+    "CLEAR_ABSENT_UNSETTLED_ENV",
     "PROTECTIVE_ORDERS_KEY",
     "PROTECTIVE_ORDER_TYPE",
     "PROTECTIVE_TIME_IN_FORCE",
+    "UNSETTLED_ABSENT_CONFIRMATIONS",
+    "UNSETTLED_REPEAT_EVERY",
     "VENUE",
     "WebullBroker",
+    "clear_absent_unsettled_armed",
     "client_order_id",
     "protective_orders_armed",
     "webull_armed",
@@ -318,6 +330,151 @@ when there is not enough of the cycle left to pay for it. A cycle that skips it
 sees less and says so; a cycle that spends its whole budget here sees nothing at
 all, because the exits never run.
 """
+
+UNSETTLED_ABSENT_CONFIRMATIONS = 3
+"""How many conclusive reads in a row before an unsettled id is declared gone.
+
+An id enters :attr:`WebullBroker._unsettled` when the place, the poll *and* the
+cancel all failed, and until 2026-09-22 nothing could ever take one out again.
+This is the count that lets one out, and it is deliberately hard to satisfy.
+
+A **conclusive** read is one cycle in which ``list_order_open`` *and*
+``list_order_history`` both answered and neither mentioned the id -- under the
+client-order-id fields this adapter reads, and under any other field name too
+(:func:`_mentions`). Either endpoint alone is not evidence, and the live case
+proves it: ``ccb1f0c88676e11d445d341b92fdddd7`` was absent from the open book
+all morning on 2026-09-22 because it had been **cancelled**, and
+``get_order_detail`` answered HTTP 200 CANCELLED for it throughout. An
+open-book-only reading would have declared a settled order missing.
+
+Three of those, at one reconcile a cycle, is about three minutes of the venue
+saying nothing on two independent endpoints. The asymmetry is deliberate and it
+points away from money: declaring a *live* order dead makes the desk place a
+duplicate, which is strictly worse than the stale alarm this resolves. A venue
+that is briefly unreachable resets the count to zero rather than advancing it --
+unknown is not absent.
+"""
+
+UNSETTLED_REPEAT_EVERY = 10
+"""Reconciles between repeats of an unresolved order's reminder.
+
+The line this replaces was an ERROR on **every** reconcile, which is once a
+cycle, which is once a minute, for ever: 72 identical ERROR lines for one
+cancelled order between 11:04 and 12:16 on 2026-09-22, and 176 across the three
+ids that have ever been in the register. An ERROR that repeats every 60 seconds
+is how 56,669 warnings came to go unread in this repository. Severity that cries
+wolf is a defect in its own right, so the first sighting keeps its ERROR --
+``submit`` logs it at the moment it happens, which is the moment it matters --
+and what follows is a periodic WARNING.
+
+Ten reconciles is about ten minutes: often enough that an operator scrolling a
+session's log cannot miss it, rare enough that it does not train anyone to skip
+the word ERROR.
+"""
+
+CLEAR_ABSENT_UNSETTLED_ENV = "TBOT_WEBULL_CLEAR_ABSENT_UNSETTLED"
+"""The one switch this feature has, and it arms only the speculative half.
+
+Two halves, and they carry different risk, so only one of them is switched.
+
+**Settling against the venue's own terminal record is not switched and ships
+on.** When ``list_order_open`` or ``list_order_history`` returns the order and
+that row says FILLED, CANCELLED, REJECTED or EXPIRED, the venue has answered the
+question the register exists to hold open. Believing it is this repository's
+standing rule -- "reconcile with the venue before any new decision; the venue is
+authoritative about what exists" -- and it cannot produce a duplicate, because
+the settled order is written through :meth:`WebullBroker._recover`, which files
+the decision in ``_recovered``; a later ``submit`` under the same idempotency
+key therefore goes to :meth:`WebullBroker._recovered_answer` rather than placing
+anything. It is a guard against a fake state, not a new capability, so it is a
+safety default.
+
+The switch is published where the count is. ``_note_health`` appends
+``(clearing armed)`` or ``(clearing off)`` beside the register count, so
+``/api/webull`` and the venue panel say whether an edit to the plist reached the
+process -- a read path before a write path, and the failure it guards against is
+the one that dropped ``TBOT_ALLOW_WEBULL`` on 2026-09-21.
+
+**Declaring an order the venue never mentions DEAD is switched, and ships off.**
+That one is an inference from silence. If it is wrong the adapter forgets a real
+working order and the desk places a duplicate -- strictly worse than the alarm
+it cures. So it arrives disarmed, as the PRD requires of a new capability, and
+arming or rolling it back is an environment change rather than a code change.
+
+Read off ``os.environ`` at the point of use. Unlike :func:`webull_armed` this
+one may come from ``.env``: it is not a switch that points this system at a
+market -- the venue is already armed by the time it is consulted -- so it is an
+ordinary setting rather than a host action.
+"""
+
+
+def clear_absent_unsettled_armed(env: Mapping[str, str]) -> bool:
+    """Is the operator asking for absent orders to be declared dead?
+
+    Absent means off, and off means the register keeps the id and keeps saying
+    so. Truthiness follows :func:`webull_armed` exactly, so there is one
+    spelling of "on" in this system.
+    """
+    return env.get(CLEAR_ABSENT_UNSETTLED_ENV, "").strip().lower() in (
+        "1", "true", "yes")
+
+
+RECONCILED_KEY_PREFIX = "webull-reconciled"
+"""The idempotency key an order carries when the *venue* is what found it.
+
+One spelling, in one place, because two producers of this string is how the key
+a fill is booked under comes to change mid-flight. It is prefixed so it can
+never collide with an engine key -- those look like ``entry|2026-09-22|...#0``
+-- and ``Engine._fill_key_base`` only ever sees it on an order marked
+``discovered``, which is the flag that sends it through the ledger join.
+"""
+
+
+def _reconciled_key(coid: str) -> str:
+    """The venue-anchored key for a client order id."""
+    return f"{RECONCILED_KEY_PREFIX}:{coid}"
+
+
+@dataclass
+class _Unsettled:
+    """What this process remembers about an order whose fate it never learned.
+
+    ``_unsettled`` itself stays a ``set[str]`` of client order ids, because that
+    is what :meth:`WebullBroker.submit` consults and what
+    ``tests/test_protective_adapter.py`` asserts the protective path leaves
+    untouched. This carries what is needed to *resolve* one, and every field
+    exists because something below reads it.
+
+    ``intent`` and ``idempotency_key`` are the engine's own, captured at the
+    moment the order was lost, and they are what makes a settlement a real order
+    rather than a stranger's. Without them the venue's row can only be read
+    through :meth:`WebullBroker._describe_foreign`, whose intent is a
+    placeholder with a one-cent limit and NaN quotes -- so a partial fill
+    recovered that way carries no ``spread_at_fill`` and the engine has to
+    estimate the friction it crossed. With them the fill is priced against the
+    book the decision was actually made against, which is the only spread that
+    describes it.
+
+    ``submitted_at`` is the stamp the order was placed under, kept so a
+    recovered fill is dated by the decision rather than by the cycle that found
+    it.
+    """
+
+    intent: OrderIntent | None
+    idempotency_key: str | None
+    submitted_at: dt.datetime
+    reconciles: int = 0
+    """How many reconciles have looked at this id. Drives the periodic line."""
+
+    absences: int = 0
+    """Consecutive conclusive reads in which the venue did not mention it.
+
+    Reset to zero by anything short of conclusive -- a failed or skipped history
+    read, a row that names the id under a field this adapter cannot parse, or
+    the venue reporting the order at all. Counting up on an inconclusive cycle
+    is how an unreachable venue would come to look like an absent order.
+    """
+
 
 _HEALTH_DETAIL_CHARS = 180
 
@@ -629,6 +786,37 @@ def _deep_number(row: Mapping[str, Any],
     return None
 
 
+def _mentions(rows: Iterable[Any], coid: str) -> bool:
+    """Does this client order id appear anywhere in these rows, under any name?
+
+    The cruder question that no spelling can dodge, and it is here for the same
+    reason ``protect``'s backstop asks it: matching on
+    :data:`_CLIENT_ID_FIELDS` is matching on a *spelling*, and a row carrying
+    our id under a field name outside that list reads as no match at all.
+
+    Where the protective path pays for a false negative with a naked short,
+    this one pays for it by declaring a live order dead and letting the desk
+    place a duplicate. So the same asymmetry applies: a mention under any field
+    name, at any depth, counts as the venue knowing about this order, and the
+    absence counter is reset rather than advanced.
+
+    The comparison is against whole string values rather than a substring
+    search of the serialised body, so a client order id that happens to be a
+    prefix of some other identifier cannot manufacture a mention.
+    """
+    needle = coid.strip().lower()
+    stack: list[Any] = list(rows)
+    while stack:
+        item = stack.pop()
+        if isinstance(item, Mapping):
+            stack.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            stack.extend(item)
+        elif isinstance(item, str) and item.strip().lower() == needle:
+            return True
+    return False
+
+
 def _status_of_row(row: Mapping[str, Any]) -> tuple[OrderStatus | None, str]:
     """This row's order status, and the venue word it was read from.
 
@@ -813,8 +1001,45 @@ class WebullBroker(Broker):
         An order gets in here when the place, the poll *and* the cancel all
         failed, which is the only state in which something may be working at the
         venue with nobody watching it. It is swept at the top of every submit and
-        reported by :meth:`reconcile`, and while an id is in here a second
-        placement of that decision is refused outright.
+        while an id is in here a second placement of that decision is refused
+        outright (:meth:`submit`, the ``coid in self._unsettled`` branch).
+
+        **An entry can now leave.** It used to be a one-way door: nothing in
+        this file ever removed an id except a successful re-read on a later
+        submit of the identical decision, so :meth:`reconcile` logged the same
+        ERROR once a cycle for the rest of the session while holding, in its own
+        hand, the row that answered the question. See :meth:`_settle_unsettled`,
+        which is where the rows it already read are finally consulted.
+        """
+
+        self._unsettled_context: dict[str, _Unsettled] = {}
+        """What :meth:`_settle_unsettled` needs to resolve each id in the set.
+
+        Kept beside ``_unsettled`` rather than inside it because ``_unsettled``
+        is a ``set[str]`` that ``submit`` membership-tests and that
+        ``tests/test_protective_adapter.py`` asserts stays empty through the
+        protective path. Written only by :meth:`_remember_unsettled` and dropped
+        only by :meth:`_forget_unsettled`, so the two can never disagree about
+        what is outstanding.
+        """
+
+        self._recovered: dict[str, str] = {}
+        """Engine idempotency key -> client order id, for orders the *venue*
+        settled after this process had lost them.
+
+        Deliberately not ``_by_key``, and that distinction is a money one.
+        ``_by_key`` is the map :meth:`submit` hands an order back from, and the
+        engine books what ``submit`` returns through ``Portfolio.apply_order``
+        under **the engine's own key**. An order recovered here has already
+        reached the book the other way -- through ``reconcile`` and
+        ``Engine._book_discovered``, under the venue's key -- so handing it back
+        from ``submit`` would book the same contracts a second time. See
+        :meth:`_recovered_answer` for what is handed back instead, and
+        :meth:`_emit_known` for why the emitted identity never moves.
+
+        In memory, like the register it replaces an entry in, and it dies with
+        the process. A restart re-reads the venue and rediscovers the order
+        through the ledger, which is the durable half.
         """
 
         self._last_health: VenueHealth | None = None
@@ -1140,6 +1365,14 @@ class WebullBroker(Broker):
         coid = client_order_id(idempotency_key)
         ts = intent.submitted_at or self.now()
 
+        recovered = self._recovered.get(idempotency_key)
+        if recovered is not None:
+            # This decision was sent, lost, and then answered by the venue on a
+            # later reconcile. What may be handed back depends on whether
+            # anything executed, and `_recovered_answer` is where that is
+            # decided -- never a fresh placement, either way.
+            return self._recovered_answer(idempotency_key, recovered)
+
         if coid in self._unsettled:
             # This decision was already sent and its fate was never established.
             # Re-reading it is the only safe move: placing it again would be the
@@ -1189,11 +1422,12 @@ class WebullBroker(Broker):
             self._record(order)
             return order
 
-        self._unsettled.add(coid)
+        self._remember_unsettled(coid, intent, idempotency_key, ts)
         log.error(
             "webull order %s could not be settled: it was sent, it is not "
             "terminal, and the cancel did not confirm. It is NOT in the book. "
-            "No further order will be placed for this decision this session.",
+            "No further order will be placed for this decision until the venue "
+            "resolves it; every reconcile from here asks.",
             coid)
         raise BrokerError(
             f"webull: order {coid} was sent and its outcome is unknown"
@@ -1233,14 +1467,14 @@ class WebullBroker(Broker):
         """Try once more to find out what became of an order we lost track of."""
         order = self._poll(coid, intent, key, ts)
         if order is not None and order.is_terminal:
-            self._unsettled.discard(coid)
+            self._forget_unsettled(coid)
             self._record(order)
             return order
         deadline = self._monotonic() + max(
             MIN_SUBMIT_BUDGET_S, min(self._cycle_budget_s, self._submit_budget_s))
         order = self._cancel_and_confirm(coid, intent, key, ts, order, deadline)
         if order is not None and order.is_terminal:
-            self._unsettled.discard(coid)
+            self._forget_unsettled(coid)
             self._record(order)
             return order
         return None
@@ -2197,9 +2431,36 @@ class WebullBroker(Broker):
         is an SDK exception wrapping a urllib3 message wrapping a socket error
         and a hard cut lands in the middle of a hostname -- which reads as a
         mangled answer rather than as a long one.
+
+        **The unsettled register rides along, and that is its only reader.**
+        Until now the one place an outstanding order was visible was a log line,
+        and a log line is not a read path: an operator looking at the dashboard
+        while the bot silently refused to re-place a decision saw a green venue
+        chip and nothing else. ``VenueHealth.detail`` is served by
+        ``/api/webull`` and rendered beside that chip
+        (``static/index.html``, ``det.textContent=w.detail``), so the count
+        arrives where the question is asked. It is appended *after* the clip and
+        the clip makes room for it, so a long SDK failure string can never push
+        the register off the end of the line.
         """
-        if len(detail) > _HEALTH_DETAIL_CHARS:
-            detail = detail[:_HEALTH_DETAIL_CHARS - 1].rstrip() + "\u2026"
+        register = ""
+        if self._unsettled:
+            # The switch rides with the count, because the count alone cannot
+            # answer the question an operator actually asks of it. Arming
+            # `TBOT_WEBULL_CLEAR_ABSENT_UNSETTLED` means editing the launchd
+            # plist and reloading it, and a plist edited without a reload is
+            # precisely how `TBOT_ALLOW_WEBULL` went missing on 2026-09-21 and
+            # was not noticed until the next session. Without this the panel
+            # reads identically armed and disarmed, and the only place the
+            # switch state appeared was a WARNING emitted once every ten
+            # reconciles.
+            register = (f"; {len(self._unsettled)} order(s) unsettled"
+                        f" (clearing "
+                        f"{'armed' if clear_absent_unsettled_armed(os.environ) else 'off'})")
+        room = _HEALTH_DETAIL_CHARS - len(register)
+        if len(detail) > room:
+            detail = detail[:room - 1].rstrip() + "\u2026"
+        detail += register
         reading = VenueHealth(connected=connected, detail=detail,
                               checked_at=self.now(),
                               balance=self._balance,
@@ -2227,6 +2488,7 @@ class WebullBroker(Broker):
         """
         api = self._api()
         rows: list[Mapping[str, Any]] = []
+        history_ok = False
         try:
             rows.extend(self._order_rows(
                 self._body(api.list_order_open(self._account_id))))
@@ -2244,6 +2506,7 @@ class WebullBroker(Broker):
             try:
                 rows.extend(self._order_rows(
                     self._body(api.list_order_history(self._account_id))))
+                history_ok = True
             except Exception as exc:
                 # History is context, not the gate. Open orders are what decide
                 # whether something is working right now, and those were read.
@@ -2258,6 +2521,16 @@ class WebullBroker(Broker):
                         "did not submit will not be found on this cycle",
                         self._cycle_budget_s, RECONCILE_HISTORY_BUDGET_S)
 
+        # BEFORE the loop below, and that ordering is the whole of the fix.
+        # An id this settles is written into `self._orders`, so the loop reaches
+        # its row holding the engine's real intent -- a real limit, real quotes,
+        # a real spread -- instead of `_describe_foreign`'s one-cent
+        # placeholder. One reader builds the PlacedOrder, not two.
+        #
+        # What it must NOT change is the *identity* that order goes out under.
+        # See `_emit_known`.
+        self._settle_unsettled(rows, history_ok=history_ok)
+
         out: list[PlacedOrder] = []
         seen: set[str] = set()
         for row in rows:
@@ -2267,19 +2540,257 @@ class WebullBroker(Broker):
             seen.add(coid)
             mine = self._orders.get(coid)
             if mine is not None:
-                out.append(self._placed_from_row(
-                    row, mine.intent, mine.idempotency_key, coid,
-                    mine.submitted_at))
+                out.append(self._emit_known(row, mine, coid))
                 continue
             described = self._describe_foreign(row, coid)
             if described is not None:
                 out.append(described)
-        if self._unsettled:
-            log.error("webull: %d order(s) from this session were never "
-                      "settled and are not in the book: %s",
-                      len(self._unsettled), ", ".join(sorted(self._unsettled)))
         log.info("webull reconcile: the venue reports %d order(s)", len(out))
         return out
+
+    def _emit_known(self, row: Mapping[str, Any], mine: PlacedOrder,
+                    coid: str) -> PlacedOrder:
+        """This order, under the identity it was **first** recorded under.
+
+        **The key an order's fills are booked under must never change over that
+        order's life**, and the first draft of the register broke that rule in
+        the one place it is expensive. Measured, on this branch, against the
+        commit it was cut from:
+
+        * cycle 1, the venue reports the order PARTIAL_FILLED 1 of 2. It is not
+          terminal, so it is not settled; the loop falls to
+          :meth:`_describe_foreign` and the fill is booked under
+          ``venue-fill|webull|<coid>:0:1``.
+        * cycle 2, the venue reports it FILLED 2 of 2. It settles, and the loop
+          emitted it as *ours* -- ``discovered=False``, the engine's own key.
+          ``Engine._fill_key_base`` returns that key without consulting the
+          ledger (``engine.py``, ``if not order.discovered``), so
+          ``_unbooked_deltas`` has nothing to collide with and books the whole
+          cumulative again.
+
+        The venue executed 2 contracts; the book held 3. Then ``_run_exits`` and
+        ``_arm_protection`` both size off the book, so the standing sell goes
+        out for a quantity the account does not hold -- a naked short of the
+        difference the moment it fills.
+
+        So ``discovered`` and the key travel together and neither moves.
+        ``mine.discovered`` is the record of how this order first reached the
+        book: ``False`` for one ``submit`` placed and the engine already booked,
+        ``True`` for one only the venue ever told us about. A recovered order is
+        the second kind -- ``submit`` raised, so the engine never received it
+        and ``apply_order`` never ran for it -- and saying so is not a
+        compromise, it is the truth that makes the ledger join work across a
+        restart.
+
+        The *contents* are rebuilt from this cycle's row every time, which is
+        how a growing cumulative fill reaches the book as a delta.
+        """
+        placed = self._placed_from_row(row, mine.intent, mine.idempotency_key,
+                                       coid, mine.submitted_at)
+        return replace(placed, discovered=True) if mine.discovered else placed
+
+    # --------------------------------------------- the unsettled register
+    def _settle_unsettled(self, rows: list[Mapping[str, Any]], *,
+                          history_ok: bool) -> None:
+        """Resolve what the venue's own rows say about every unsettled id.
+
+        The gap this closes, stated plainly, because it cost a session:
+        ``reconcile`` read the open book and the order history on every cycle,
+        walked every row, and then logged
+
+            ``N order(s) from this session were never settled``
+
+        at ERROR -- **while holding the row that answered the question**. On
+        2026-09-22 that was ``ccb1f0c88676e11d445d341b92fdddd7``, which
+        ``get_order_detail`` reports as CANCELLED with 0 of 1 filled and which
+        ``list_order_history`` returns on every single cycle. 72 identical ERROR
+        lines in 72 minutes about an order the venue had finished with.
+
+        Three outcomes, and each is a different thing to say:
+
+        **The venue reports it, terminal.** It is settled. It is rebuilt from
+        the engine's own intent -- so the fill carries the spread the decision
+        was priced against -- under the *venue's* key and marked ``discovered``,
+        and goes through :meth:`_recover`, which takes it out of the register
+        and files the decision in ``_recovered``. The next submit of that
+        decision therefore reaches :meth:`_recovered_answer` rather than the
+        venue: it gets the terminal order back when nothing executed, so
+        ``_attempt_settled`` retires the key and a genuinely new proposal goes
+        through, and a refusal that says what filled when something did. Logged
+        once, at WARNING: clearing a settled order is information, not an
+        emergency.
+
+        **The venue reports it, still working.** This is what the register is
+        actually for -- a live order at the venue with nothing in this process
+        watching it -- and it keeps its ERROR, every cycle, because it is the
+        one case that deserves to shout.
+
+        **The venue does not mention it at all.** An inference, not a reading.
+        It is counted rather than acted on: see
+        :data:`UNSETTLED_ABSENT_CONFIRMATIONS` for what makes a cycle count and
+        :data:`CLEAR_ABSENT_UNSETTLED_ENV` for the switch that must be armed
+        before a count is allowed to clear anything. Disarmed -- the default --
+        the id stays and says so on the periodic line.
+
+        **Never raises.** It is called from ``reconcile``, whose failure returns
+        the cycle without trading; a bookkeeping error in here must not be able
+        to do that. A cycle never raises, and neither does a register.
+        """
+        if not self._unsettled:
+            return
+        try:
+            self._settle_unsettled_inner(rows, history_ok=history_ok)
+        except Exception:
+            log.exception("webull: the unsettled register could not be "
+                          "resolved this cycle; every id it holds stays held, "
+                          "which is the conservative direction")
+
+    def _settle_unsettled_inner(self, rows: list[Mapping[str, Any]], *,
+                                history_ok: bool) -> None:
+        by_id: dict[str, Mapping[str, Any]] = {}
+        for row in rows:
+            named = _deep_text(row, _CLIENT_ID_FIELDS)
+            if named:
+                # `setdefault`, and the open-book rows come first, so an order
+                # the venue lists as open *and* carries in history reads as the
+                # open one. That is the conservative reading: working beats
+                # finished, and a still-working order keeps its alarm.
+                by_id.setdefault(named.strip().lower(), row)
+        armed = clear_absent_unsettled_armed(os.environ)
+
+        for coid in sorted(self._unsettled):
+            context = self._unsettled_context.get(coid)
+            if context is None:
+                # Defensive, and it forgets nothing: an id with no decision
+                # beside it cannot be settled as ours, so it keeps its place in
+                # the register and says why.
+                context = _Unsettled(intent=None, idempotency_key=None,
+                                     submitted_at=self.now())
+                self._unsettled_context[coid] = context
+            context.reconciles += 1
+
+            row = by_id.get(coid)
+            if row is not None:
+                self._settle_one(coid, context, row)
+                continue
+            if _mentions(rows, coid):
+                context.absences = 0
+                self._still_unsettled(
+                    coid, context,
+                    "the venue's answer names it under a field this adapter "
+                    "does not read, so no status could be taken from the row")
+                continue
+            if not history_ok:
+                # Absence from the open book alone is not absence from the
+                # venue: a cancelled order is exactly that, and it is the live
+                # case. Unknown is not zero, so the count resets.
+                context.absences = 0
+                self._still_unsettled(
+                    coid, context,
+                    "the order history was not read on this cycle, and absence "
+                    "from the open book alone is what a finished order looks "
+                    "like")
+                continue
+            context.absences += 1
+            if context.absences < UNSETTLED_ABSENT_CONFIRMATIONS:
+                self._still_unsettled(
+                    coid, context,
+                    f"neither the open book nor the order history mentions it "
+                    f"({context.absences} of {UNSETTLED_ABSENT_CONFIRMATIONS} "
+                    f"conclusive reads)")
+                continue
+            if not armed:
+                self._still_unsettled(
+                    coid, context,
+                    f"the venue has had no record of it for "
+                    f"{context.absences} conclusive reads, which is enough to "
+                    f"call it dead -- but {CLEAR_ABSENT_UNSETTLED_ENV} is not "
+                    f"set, so it is kept")
+                continue
+            self._forget_unsettled(coid)
+            log.warning(
+                "webull: order %s is gone. Neither the open book nor the order "
+                "history has mentioned it on %d consecutive reads in which both "
+                "answered, so it never reached the venue or the venue has no "
+                "record of it. It is cleared from the unsettled register and "
+                "this decision may be proposed again. Nothing was booked: no "
+                "fill was ever read for it.",
+                coid, context.absences)
+
+    def _settle_one(self, coid: str, context: _Unsettled,
+                    row: Mapping[str, Any]) -> None:
+        """One unsettled id, against the row the venue just returned for it."""
+        status, word = _status_of_row(row)
+        if context.intent is None or context.idempotency_key is None:
+            # No decision to rebuild it from. Report what the venue says and
+            # keep the id: a settlement that cannot name the order's own
+            # idempotency key cannot say which decision is spent, and clearing
+            # without that is how a second order for one decision gets placed.
+            #
+            # The count resets like every other branch in which the venue said
+            # something. `_Unsettled.absences` documents that invariant and
+            # this was the one branch that did not honour it: two silent cycles,
+            # then the venue names the order, then one more silent cycle used to
+            # reach three and declare it gone one cycle after it was seen.
+            context.absences = 0
+            self._still_unsettled(
+                coid, context,
+                f"the venue reports it as {word or status or 'unreadable'}, "
+                f"but this process no longer holds the decision it was placed "
+                f"under, so it cannot be recorded")
+            return
+        # Built under the VENUE's key and marked discovered, not under the
+        # engine's. `submit` raised for this order, so the engine never received
+        # it and `Portfolio.apply_order` never ran for it: every contract on it
+        # reaches the book through `Engine._book_discovered`, which is the path
+        # with the ledger join that survives a restart. See `_emit_known` for
+        # the two-cycle sequence that made the alternative book a position twice.
+        #
+        # The engine's real *intent* is still what it is rebuilt from, and that
+        # is the whole point of keeping the decision beside the id: the fill
+        # carries `spread_at_fill` measured off the book the decision was priced
+        # against, instead of the None a NaN placeholder quote produces.
+        order = replace(
+            self._placed_from_row(row, context.intent, _reconciled_key(coid),
+                                  coid, context.submitted_at),
+            discovered=True)
+        if not order.is_terminal:
+            context.absences = 0
+            log.error(
+                "webull: order %s is STILL WORKING at the venue -- it reports "
+                "%s -- and this process lost track of it. Nothing here is "
+                "watching it and no further order will be placed for that "
+                "decision. This one needs a person.",
+                coid, word or order.status)
+            return
+        self._recover(coid, context.idempotency_key, order)
+        log.warning(
+            "webull: order %s is settled after %d reconcile(s) -- the venue's "
+            "own record says %s with %g of %d filled. It is out of the "
+            "unsettled register; %s",
+            coid, context.reconciles, word or order.status,
+            abs(order.filled_quantity), order.intent.quantity,
+            "its fills are booked from the venue's own row and that decision "
+            "is spent." if order.fills else
+            "nothing executed, so a re-proposal of that decision now gets this "
+            "order back rather than a refusal.")
+
+    def _still_unsettled(self, coid: str, context: _Unsettled,
+                         why: str) -> None:
+        """Say that an id is still outstanding, at a cadence a reader survives.
+
+        The first sighting is ``submit``'s own ERROR, logged at the moment the
+        order was lost, which is when it is worth interrupting someone. What
+        this adds is a periodic reminder at WARNING, once every
+        :data:`UNSETTLED_REPEAT_EVERY` reconciles. The line it replaced was an
+        ERROR on every one of them.
+        """
+        if context.reconciles % UNSETTLED_REPEAT_EVERY:
+            return
+        log.warning(
+            "webull: order %s is still unsettled after %d reconcile(s): %s. No "
+            "order will be placed for that decision while this stands.",
+            coid, context.reconciles, why)
 
     @staticmethod
     def _body(resp: Any) -> Any:
@@ -2358,7 +2869,7 @@ class WebullBroker(Broker):
             meta={"reconciled": True, "client_order_id": coid, **shape},
         )
         described = self._placed_from_row(
-            row, intent, f"webull-reconciled:{coid}", coid, self.now())
+            row, intent, _reconciled_key(coid), coid, self.now())
         # Marked structurally rather than sniffed out of the key's prefix by a
         # caller. The engine derives a discovered fill's book key differently
         # from a submitted one, and a mistake in that derivation is a
@@ -2448,4 +2959,86 @@ class WebullBroker(Broker):
     def _record(self, order: PlacedOrder) -> None:
         self._orders[order.order_id] = order
         self._by_key[order.idempotency_key] = order.order_id
-        self._unsettled.discard(order.order_id)
+        self._forget_unsettled(order.order_id)
+
+    def _recover(self, coid: str, key: str, order: PlacedOrder) -> None:
+        """File an order the venue settled after this process had lost it.
+
+        Not :meth:`_record`, and the difference is the whole of the correction
+        this fix makes. ``_record`` writes ``_by_key``, and ``_by_key`` is the
+        map :meth:`submit` returns an order from -- after which the engine runs
+        ``Portfolio.apply_order`` on it, booking its fills under **the engine's
+        key**. A recovered order's fills reach the book the other way, through
+        ``reconcile`` and ``Engine._book_discovered``, under the venue's key. A
+        settlement that populated ``_by_key`` would therefore have put every
+        contract on it into the book twice, one cycle apart, with nothing
+        raising.
+
+        So the order goes into ``_orders`` -- carrying the venue identity, which
+        is what :meth:`_emit_known` keeps stable from here on -- and the
+        *decision* it belongs to goes into ``_recovered``, which is what
+        :meth:`submit` consults so it can still refuse to place a second order
+        for it. Both halves of the old ``_record`` are kept; they are just kept
+        in the two places that can each hold only what is true.
+        """
+        self._orders[coid] = order
+        self._recovered[key] = coid
+        self._forget_unsettled(coid)
+
+    def _recovered_answer(self, key: str, coid: str) -> PlacedOrder:
+        """What ``submit`` may hand back for a decision the venue settled.
+
+        **Nothing executed** -- CANCELLED 0 of 1, which is the live case
+        (``ccb1f0c88676e11d445d341b92fdddd7`` on 2026-09-22) -- so the order is
+        handed back under the engine's own key. ``apply_order`` books nothing
+        from it, ``_attempt_settled`` retires the key because the venue finished
+        with it without filling, and the next proposal of that decision goes
+        through under ``#n+1``. That is the refusal this whole change was for.
+
+        **Something executed**, and the answer has to be a refusal, because
+        those contracts are already in the book: ``reconcile`` emitted the order
+        and ``Engine._book_discovered`` applied its fills under the venue's key.
+        Handing it back here would book them a second time under the engine's
+        key -- one decision, two positions, and an over-sized standing sell
+        against the difference. The decision is spent, which is exactly what
+        ``_attempt_settled`` says about an order that filled, so refusing is not
+        a gap in the fix; it is the fix.
+
+        The refusal is not the old "may still be live at the venue and its state
+        cannot be read" line. That one was true when nothing knew the outcome
+        and is a lie now that the venue has answered, so it says what happened.
+        """
+        order = self._orders[coid]
+        if order.fills:
+            raise BrokerError(
+                f"webull: order {coid} was lost by this process and the venue's "
+                f"own record settled it as {order.status} with "
+                f"{abs(order.filled_quantity):g} of {order.intent.quantity} "
+                f"filled. Those contracts are already in the book -- reconcile "
+                f"found them and they were booked under the venue's key -- so "
+                f"handing this order back would book them a second time. The "
+                f"decision is spent; no second order is placed for it")
+        return replace(order, idempotency_key=key, discovered=False)
+
+    def _remember_unsettled(self, coid: str, intent: OrderIntent, key: str,
+                            ts: dt.datetime) -> None:
+        """Register an order whose fate was never established, with its decision.
+
+        The decision travels with the id because that is what lets a later
+        reconcile settle it as *ours*: the engine's own intent and idempotency
+        key rebuild the real order off the venue's row, so a fill recovered that
+        way books under the key the submit path would have used and carries the
+        spread the decision was priced against.
+        """
+        self._unsettled.add(coid)
+        self._unsettled_context[coid] = _Unsettled(
+            intent=intent, idempotency_key=key, submitted_at=ts)
+
+    def _forget_unsettled(self, coid: str) -> None:
+        """Drop an id from the register and from everything that tracks it.
+
+        One remover for both structures. Two call sites removing from one and
+        forgetting the other is how a register comes to disagree with itself.
+        """
+        self._unsettled.discard(coid)
+        self._unsettled_context.pop(coid, None)
