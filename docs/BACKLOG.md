@@ -9,6 +9,72 @@ Nothing is listed here without an owner and a next action.
 
 ---
 
+## 0. 🔔 THE TRIGGER — what to build the moment real-time keys land
+
+**Operator, 2026-09-21:** *"Whenever I give you the real-time API keys for
+real-time data, then you have to implement this."*
+
+**This item does not start until a trustworthy live price exists.** Not "is
+scheduled after" — *does not start*. The gate is item 1 below, verified by
+measurement, not by a key being present in `.env`.
+
+### The gate, and how to know it has opened
+
+1. Keys in `.env`: `WEBULL_DATA_APP_KEY` / `WEBULL_DATA_APP_SECRET` are still
+   the 21- and 24-character placeholders beginning `<`. The trading key is real
+   (35 chars); the data key was never filled in.
+2. **Measure, do not trust the label.** Fetch an option snapshot and read BOTH
+   `delay_minutes` AND `quote_time` against the wall clock. A stamp beats a
+   label. If `quote_time` is seconds old, it is real-time; if ~900s, it is not.
+   The `delay_minutes: 15` already on record was measured on the **free tier,
+   against the sandbox**, and our own notes warn the sandbox may ignore account
+   entitlements — so it settles nothing about a paid production key.
+3. Confirm `/api/freshness` flips `correction_available` to **true** and
+   `shifted_count` above zero. Until it does, the mark is still ~$30 wrong and
+   nothing below may be built.
+
+### Then build, in this order — see `docs/SPEC-adaptive-resting-exit.md`
+
+| # | What | Why it is gated |
+|---|---|---|
+| **T1** | **The climbing stop.** Rest a stop at the venue on entry; every cycle, if the price makes a new high, **raise it. Never lower.** It fills on a real reversal. | Webull has **no native trailing stop for options** — probed: `417 invalid trailing_type` — so we compute the trail. A trail is only as good as the price behind it. |
+| **T2** | **Amend on a corrected mark** — raise the resting price when the evidence extends, move it nearer when momentum fades. `replace_order(account_id, modify_orders, client_combo_order_id)` exists and is the mechanism. | Same gate. |
+| **T3** | **Partial exits** — sell one lot at the target, let the rest run. Banks the certain gain, keeps the upside, and settles the either/or without a prediction. | Needs `quantity > 1` (C1), itself unblocked by tonight's per-contract cap merge. |
+
+### The measurement that decides the shape — and it inverted the obvious answer
+
+Every sell in the record, scored against the recorded book for the **two hours
+after** we sold:
+
+| exit type | left on the table | and |
+|---|---|---|
+| the 4 **TARGET** exits | **+$42 in total** | sold within pennies of the local top every time |
+| the **STOP** exits | **+$290** | *and lost $194.48 on top — 0 wins in 6* |
+
+Worst single case: `TSLA260921C00375000` stopped at **$0.75**, traded **$1.91**
+within two hours — **sold at 39% of what it reached, 55 seconds after entry.**
+Runner-up: `P00355000` stopped at $0.64, reached $1.48.
+
+**So the fixed +50% target is NOT the leak. The stale stop is.** Those stops
+fired on a 15-minute-old bid, at the bottom of dips that had already reversed on
+the live tape. Raising the target would have earned $42 and risked $349.
+
+### The one measurement that makes this non-negotiable
+
+At **10:14 on 2026-09-21** the bot displayed **$1.14** while the real price was
+**$0.90**. A stop trailed against that mark would have ratcheted to a high that
+never existed, then fired on the way "down" from a phantom — stopping you out of
+a position that had not moved.
+
+**Live underlying → corrected mark → safe to trail.** In that order, and the
+order is not negotiable.
+
+**Do not build T1-T3 early and ship them disarmed.** Code that waits to mislead
+someone is worse than no code; the standing-sell switch reached nothing for four
+days while the dashboard reported `armed: true`.
+
+---
+
 ## 1. Webull real-time option data — **scheduled, end of week commencing 2026-09-21**
 
 **Worth:** the largest correctable error in the system. The option book is 15
