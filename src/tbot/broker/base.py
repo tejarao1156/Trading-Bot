@@ -37,9 +37,14 @@ __all__ = [
     "Protection",
     "ProtectionState",
     "VenueHealth",
+    "number_of_row",
+    "order_records",
     "protection_from_rows",
     "protection_state_for_word",
     "protective_client_order_id",
+    "resting_sell_on",
+    "state_of_row",
+    "text_of_row",
 ]
 
 VENUE_UNKNOWN = "unknown"
@@ -623,8 +628,7 @@ def resting_sell_on(occ_symbol: str, rows: Any, *, ok: bool) -> bool | None:
     for row in rows:
         if not isinstance(row, Mapping):
             return True          # unparseable is a sell, by the rule above
-        state = protection_state_for_word(
-            _protection_text(row, _PROTECTION_STATUS_FIELDS))
+        state = state_of_row(row)
         if state is not None and state not in _OPEN_WORDS:
             continue             # filled, cancelled, rejected: not resting
         if not _row_touches(row, want):
@@ -635,37 +639,193 @@ def resting_sell_on(occ_symbol: str, rows: Any, *, ok: bool) -> bool | None:
 
 
 def _row_is_sell(row: Mapping[str, Any]) -> bool:
-    """Does this row sell? Anything unreadable counts as yes."""
-    word = (_protection_text(row, _PROTECTION_SIDE_FIELDS) or "").upper()
-    if "SELL" in word:
+    """Does this row sell? Anything unreadable counts as yes.
+
+    Every record the row nests is consulted, not the outermost one and its
+    immediate children, because this venue puts ``side`` one level down and the
+    contract two -- see :func:`order_records`. A row whose nesting was not
+    walked named no side at all, which this function already read as "cannot
+    rule it out"; the loss was upstream, in :func:`_row_touches`.
+    """
+    words = [(_protection_text(rec, _PROTECTION_SIDE_FIELDS) or "").upper()
+             for rec in order_records(row)]
+    if any("SELL" in w for w in words):
         return True
-    if "BUY" in word:
-        # A buy on the row itself is only the answer when no leg disagrees.
-        legs = _protection_legs(row)
-        return any("SELL" in (_protection_text(leg, _PROTECTION_SIDE_FIELDS)
-                              or "").upper() for leg in legs)
-    legs = _protection_legs(row)
-    if not legs:
-        return True              # no side anywhere: cannot rule it out
-    return any("SELL" in (_protection_text(leg, _PROTECTION_SIDE_FIELDS)
-                          or "").upper() for leg in legs)
+    # A buy wherever the side was named at all is a buy. A row that names no
+    # side anywhere cannot be ruled out, so it counts as a sell.
+    return not any("BUY" in w for w in words)
 
 
 def _protection_legs(row: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """The order records this one record nests directly beneath it.
+
+    Every leg-shaped field rather than the first list found, because a venue
+    row can carry both the sub-order list it wraps and the legs under it, and
+    stopping at the first container is how :func:`_row_touches` came to find no
+    contract on a row that named one perfectly well.
+    """
+    out: list[Mapping[str, Any]] = []
     for name in _PROTECTION_LEG_FIELDS:
         raw = row.get(name)
         if isinstance(raw, list):
-            return [x for x in raw if isinstance(x, Mapping)]
-    return []
+            out.extend(x for x in raw if isinstance(x, Mapping))
+        elif isinstance(raw, Mapping):
+            out.append(raw)
+    return out
+
+
+_PROTECTION_NEST_DEPTH = 3
+"""How far into a venue row this module will look for an order's own fields.
+
+Three levels of nesting below the row, because the shape measured against the
+live account on 2026-09-21 is two -- ``row`` -> ``row["orders"][0]`` ->
+``...["legs"][0]`` -- and one spare is the allowance for a venue that wraps a
+combo one deeper.
+
+**Bounded rather than walked to exhaustion.** A row is untrusted input off a
+socket. A self-referential or pathologically deep payload must cost a fixed
+number of dictionary lookups, not the cycle: this repository has already had
+one stage eat a 60-second budget, and "a cycle never raises" means a payload
+that hangs the walk is a stage that never records anything at all.
+"""
+
+_PROTECTION_MAX_RECORDS = 64
+"""And a ceiling on how many records one row may contribute, for the same
+reason. A single-leg option order produces three; a four-leg combo with two
+sub-orders produces eleven. Sixty-four is far past anything this venue sends
+and still a constant."""
+
+
+def order_records(row: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """The row, then every order record nested under it. Outermost first.
+
+    **This walker is the fix for the defect that blocked every exit on
+    2026-09-21.** Read off the live paper account at 19:13 ET that evening,
+    ``list_order_open``, ``list_order_history`` and ``get_order_detail`` all
+    answer rows shaped::
+
+        {"client_order_id": "2ed13b15e320720bb1151ee8980d6f54",
+         "combo_type": "NORMAL",
+         "orders": [{"symbol": "TSLA", "side": "SELL", "status": "SUBMITTED",
+                     "order_type": "STOP_LOSS_LIMIT",
+                     "limit_price": "0.38", "stop_price": "0.43",
+                     "total_quantity": "1",
+                     "legs": [{"symbol": "TSLA", "option_type": "CALL",
+                               "strike_price": "402.50",
+                               "option_expire_date": "2026-09-25",
+                               "quantity": "1"}]}]}
+
+    -- the client order id at the top and **every field that says what the order
+    is one level down, with the contract itself two.** Every reader in this
+    module and in the Webull adapter read the top level only. So
+    :func:`protection_from_rows` matched the id, found no status word beside it
+    and answered ``UNKNOWN`` for ever; :func:`resting_sell_on` found no
+    contract, answered ``False``, and that answer is the one that licenses a
+    second sell on a lot that can only be sold once.
+
+    Two details of the shape are what defeated the earlier readers and are why
+    this returns *records* rather than *legs*:
+
+    * the intermediate ``orders`` record carries ``symbol: "TSLA"`` -- the bare
+      root -- and **not one option field**. A reader that asked "does this
+      record name part of a contract" got yes from the root and then failed the
+      whole row on the missing strike.
+    * the leg carries ``quantity`` while the order carries ``total_quantity``,
+      so which level answers a question matters and cannot be flattened away.
+
+    Hence the ordering: **the row first, then what is nested, breadth first.** A
+    field the venue puts at the top level wins over the same field one level
+    down, because the top level is the order and the nesting is how this one
+    venue spells it. The walk is bounded by :data:`_PROTECTION_NEST_DEPTH` and
+    :data:`_PROTECTION_MAX_RECORDS`, and de-duplicated by identity so a row that
+    contains itself costs a fixed number of lookups.
+    """
+    out: list[Mapping[str, Any]] = [row]
+    seen = {id(row)}
+    frontier = [row]
+    for _ in range(_PROTECTION_NEST_DEPTH):
+        nxt: list[Mapping[str, Any]] = []
+        for rec in frontier:
+            for child in _protection_legs(rec):
+                if id(child) in seen:
+                    continue
+                seen.add(id(child))
+                out.append(child)
+                nxt.append(child)
+                if len(out) >= _PROTECTION_MAX_RECORDS:
+                    return out
+        if not nxt:
+            break
+        frontier = nxt
+    return out
+
+
+def text_of_row(row: Mapping[str, Any], fields: Iterable[str]) -> str | None:
+    """:func:`_protection_text`, reaching into the row's nested records."""
+    names = tuple(fields)
+    for rec in order_records(row):
+        value = _protection_text(rec, names)
+        if value is not None:
+            return value
+    return None
+
+
+def number_of_row(row: Mapping[str, Any],
+                  fields: Iterable[str]) -> float | None:
+    """:func:`_protection_number`, reaching into the row's nested records."""
+    names = tuple(fields)
+    for rec in order_records(row):
+        value = _protection_number(rec, names)
+        if value is not None:
+            return value
+    return None
+
+
+def state_of_row(row: Mapping[str, Any]) -> ProtectionState | None:
+    """This row's state, read from the row and everything nested inside it.
+
+    ``None`` only when **no** record anywhere in the row carries a status word
+    at all. A word that was found and not recognised is ``UNKNOWN``, never
+    ``None`` and never "working": a caller has to be able to tell "the venue
+    said nothing" from "the venue said something this code has not seen", and
+    neither of them may be read as "nothing is resting there".
+
+    When records disagree -- which one order should never produce -- the answer
+    is :data:`_PROTECTION_PRECEDENCE`, the same ordering
+    :func:`protection_from_rows` uses for duplicate rows and for the same
+    reason: the answer that must never come out of a structure containing a live
+    order is "it is finished".
+    """
+    seen: list[ProtectionState] = []
+    for rec in order_records(row):
+        word = _protection_text(rec, _PROTECTION_STATUS_FIELDS)
+        if word is None:
+            continue
+        seen.append(protection_state_for_word(word) or ProtectionState.UNKNOWN)
+    if not seen:
+        return None
+    for state in _PROTECTION_PRECEDENCE:
+        if state in seen:
+            return state
+    return ProtectionState.UNKNOWN
 
 
 def _row_touches(row: Mapping[str, Any], want: str) -> bool:
-    """Does this row name the contract ``want``, however it spells it?"""
-    for text in (_protection_text(row, ("occ_symbol", "occSymbol", "symbol")),):
+    """Does this row name the contract ``want``, however it spells it?
+
+    Every record the row nests, because the contract is two levels down in the
+    shape this venue actually sends. Measured before the walk existed: all three
+    live ``STOP_LOSS_LIMIT`` rows answered ``False`` here, so
+    :func:`resting_sell_on` reported no sell resting against contracts that had
+    one -- the false negative its own docstring calls a naked short.
+    """
+    for rec in order_records(row):
+        text = _protection_text(rec, ("occ_symbol", "occSymbol", "symbol"))
         if text and text.replace(" ", "").strip().upper() == want:
             return True
-    return any(_leg_occ(leg) == want
-               for leg in _protection_legs(row) or [row])
+        if _leg_occ(rec) == want:
+            return True
+    return False
 
 
 def _leg_occ(leg: Mapping[str, Any]) -> str | None:
@@ -726,12 +886,10 @@ def protection_from_rows(coid: str,
     wanted = coid.strip().lower()
     found: dict[ProtectionState, Mapping[str, Any]] = {}
     for row in rows:
-        row_id = _protection_text(row, _PROTECTION_ID_FIELDS)
+        row_id = text_of_row(row, _PROTECTION_ID_FIELDS)
         if row_id is None or row_id.strip().lower() != wanted:
             continue
-        state = protection_state_for_word(
-            _protection_text(row, _PROTECTION_STATUS_FIELDS))
-        found.setdefault(state or ProtectionState.UNKNOWN, row)
+        found.setdefault(state_of_row(row) or ProtectionState.UNKNOWN, row)
 
     for state in _PROTECTION_PRECEDENCE:
         row = found.get(state)
@@ -746,8 +904,8 @@ def protection_from_rows(coid: str,
         return Protection(
             client_order_id=coid,
             state=state,
-            stop_price=_protection_number(row, _PROTECTION_STOP_FIELDS),
-            limit_price=_protection_number(row, _PROTECTION_LIMIT_FIELDS),
+            stop_price=number_of_row(row, _PROTECTION_STOP_FIELDS),
+            limit_price=number_of_row(row, _PROTECTION_LIMIT_FIELDS),
             quantity=_protection_quantity(row),
             venue=venue,
             read_at=read_at,
@@ -763,8 +921,15 @@ def _protection_quantity(row: Mapping[str, Any]) -> int | None:
     contracts, so a row that reports 1.5 of them is a row this code does not
     understand, and rounding it would invent the size of a position's
     protection.
+
+    Read outermost-first through :func:`number_of_row`, which is what keeps the
+    *order's* ``total_quantity`` ahead of a *leg's* ``quantity``: on a combo the
+    leg number is a ratio, not the size of the order, and reading one as the
+    other would say a standing sell covers a different number of contracts than
+    it does -- the comparison the engine uses to decide whether a protection
+    still covers the whole position.
     """
-    n = _protection_number(row, _PROTECTION_QTY_FIELDS)
+    n = number_of_row(row, _PROTECTION_QTY_FIELDS)
     if n is None or abs(n - round(n)) > 1e-9:
         return None
     return round(n)
