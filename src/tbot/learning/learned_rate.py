@@ -37,13 +37,23 @@ from __future__ import annotations
 
 import datetime as dt
 import sqlite3
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from tbot.learning.earned import MIN_INDEPENDENT
 from tbot.learning.evidence import _wilson_lower, _z_for
 from tbot.storage.signal_reading import score_by_tag
 
-__all__ = ["LearnedRate", "learned_rates", "verdict_for"]
+__all__ = [
+    "DIRECTION_BASE_RATE",
+    "EVIDENCE",
+    "TAG_ELIGIBILITY_KEY",
+    "LearnedRate",
+    "TagEligibility",
+    "learned_rates",
+    "tag_eligibility",
+    "verdict_for",
+]
 
 CEILING = 0.95
 """No tag may report certainty. Matches `earned_confidence`'s own cap."""
@@ -73,6 +83,15 @@ class LearnedRate:
     """
     ready: bool
     """True only at or above the sample floor."""
+    upper: float | None = None
+    """Wilson UPPER bound -- the number that may REFUTE, and only refute.
+
+    The lower bound admits a claim; the upper bound is the other end of the
+    same interval and its only honest use is the opposite one: if even the
+    upper bound sits at or below a coin, this tag's record has *ruled out*
+    beating a coin. It is deliberately not capped at `CEILING` -- the ceiling
+    exists so nothing may CLAIM certainty, and nothing ever claims this.
+    """
 
     @property
     def needs(self) -> int:
@@ -107,7 +126,13 @@ def learned_rates(conn: sqlite3.Connection, *,
             # a rate: `ready` is what gates display, so a caller cannot show a
             # number the sample has not earned by reading `lower` directly.
             lower=(min(_wilson_lower(wins, n, z), CEILING) if n else None),
-            ready=ready)
+            ready=ready,
+            # The Wilson interval is symmetric under p -> 1-p, so the upper
+            # bound IS the lower bound of the mirrored sample. Written this way
+            # rather than as a second formula: two hand-written bounds are two
+            # things that can disagree, and this repository has already paid
+            # for one number computed in two places.
+            upper=(1.0 - _wilson_lower(n - wins, n, z) if n else None))
     return out
 
 
@@ -132,3 +157,257 @@ def verdict_for(rate: LearnedRate | None, break_even: float | None) -> str:
     if rate.lower > break_even:
         return f"clears — {rate.lower:.0%} learned vs {break_even:.0%} needed"
     return f"short — {rate.lower:.0%} learned vs {break_even:.0%} needed"
+
+
+# =========================================================================
+# The gate. One switch, per tag, and nothing else.
+# =========================================================================
+
+TAG_ELIGIBILITY_KEY = "learning_tag_eligibility_enabled"
+"""The config key this gate is armed by, and it is OFF.
+
+**It takes effect at boot only, and today it cannot be set at all.** Two
+separate facts, both checked rather than assumed:
+
+* ``settings.load(config)`` is called once, at ``src/tbot/app.py:3141``, inside
+  ``build_application`` and before the cycle loop starts. Nothing re-reads the
+  configuration per cycle. So even once this key exists, flipping it needs a
+  **restart** -- it is not a live switch, and saying otherwise would be exactly
+  the sort of "it is wired in" claim this repository keeps finding to be false.
+* The key is not in ``tbot.config.DEFAULTS``. ``config.py`` is outside this
+  change, :func:`tbot.storage.config_sync.apply_overlay` feeds off a settings
+  table that "refuses an unknown key on the way in", and ``ENV_OVERRIDES`` maps
+  only declared keys. So there is presently **no path by which this key can
+  become true** -- the gate is not merely defaulted off, it is unreachable.
+  Arming it is a deliberate, separate, reviewed step: declare the key in
+  ``DEFAULTS``, then give :func:`tag_eligibility` a caller.
+
+Until that step, calling this function is inert by construction, and that is
+the point. An order was placed today against a parser that could not read it
+back, because building and wiring happened in one move.
+"""
+
+DIRECTION_BASE_RATE = 0.50
+"""A coin. The bar this gate measures against, and it is NOT a break-even.
+
+A break-even is the hit rate at which an OPTION trade stops losing money after
+the spread and the decay. This gate reads a rate about the UNDERLYING's
+direction, so comparing it to a break-even would be precisely the tier blend
+CLAUDE.md section 5 forbids. The only question a direction rate can answer is
+"does this tag beat a coin", and that is the only question asked here.
+
+`verdict_for` above does compare this rate to a contract's break-even, and that
+pairing is argued for in this module's own docstring. It is a display verdict
+with a human reading it. This is a gate, and a gate gets the narrower bar.
+"""
+
+EVIDENCE = "underlying-direction"
+"""The tier every number this gate returns belongs to. Carried, never inferred."""
+
+
+def _measures(horizon_min: float | None, horizons: tuple[float, ...]) -> str:
+    """The provenance sentence that travels with every verdict."""
+    if horizon_min is None:
+        spans = ", ".join(f"{h:g}" for h in horizons) or "no"
+        return (f"{EVIDENCE} readings taken over more than one horizon "
+                f"({spans} min), which is more than one claim")
+    return (f"P(the UNDERLYING's direction is correct) over {horizon_min:g} "
+            f"minutes -- NOT P(an option trade on this tag made money)")
+
+
+@dataclass(frozen=True, slots=True)
+class TagEligibility:
+    """Whether one signal TAG may propose at all, and on what evidence.
+
+    **This is the only thing a learned rate is allowed to gate.** Not the
+    price, not the size, not the limit, not the exit, not the contract: those
+    are computed, and a rate about a few minutes of underlying direction has
+    nothing to say about any of them. This dataclass carries no field in which
+    such a thing could be expressed, which is structural rather than a
+    convention -- the same enforcement the model boundary uses.
+
+    Every numeric field is named for the tier it came from, because the whole
+    risk of this feature is a caller reading
+    ``underlying_direction_lower = 0.62`` as "this tag wins 62% of its trades".
+    It does not. It means: of the times this tag called the underlying's
+    direction, measured ``underlying_direction_horizon_min`` minutes later, at
+    least 62% were right at the stated confidence. A direction that was right
+    still loses money if it never clears the spread.
+    """
+
+    tag: str
+    verdict: str
+    """``disarmed`` | ``insufficient`` | ``unsettled`` | ``eligible`` | ``retired``."""
+    eligible: bool
+    """What a caller must act on. Equal to ``was_eligible`` unless the record
+    was allowed to decide, which is only ``eligible`` and ``retired``."""
+    was_eligible: bool
+    """The eligibility this tag already had when it was asked."""
+    underlying_direction_observations: int
+    """INDEPENDENT readings of the underlying's direction. Never a trade count."""
+    underlying_direction_horizon_min: float | None
+    """The horizon those readings were measured over, read from the rows
+    themselves. ``None`` when the graded rows do not agree on one."""
+    underlying_direction_lower: float | None
+    underlying_direction_upper: float | None
+    """Both ``None`` below the floor and while disarmed: a statistic below its
+    sample floor is reported as insufficient, never as a finding."""
+    evidence: str
+    measures: str
+    reason: str
+
+    @property
+    def changed(self) -> bool:
+        return self.eligible != self.was_eligible
+
+    @property
+    def spoke(self) -> bool:
+        """True only when the graded record itself decided this tag."""
+        return self.verdict in ("eligible", "retired")
+
+    def describe(self) -> str:
+        h = self.underlying_direction_horizon_min
+        at = f"at {h:g} min" if h is not None else "at no single horizon"
+        return (f"{self.tag}: {self.verdict} — "
+                f"{self.underlying_direction_observations} independent "
+                f"{EVIDENCE} readings {at}; {self.reason}")
+
+
+def _graded_horizons(conn: sqlite3.Connection,
+                     market_date: dt.date | None = None
+                     ) -> dict[str, tuple[float, ...]]:
+    """The horizons each tag's GRADED readings were measured over.
+
+    The filter is `score_by_tag`'s filter, deliberately clause for clause:
+    ``resolved = 1 AND correct IS NOT NULL``, plus the same optional market
+    date. Reading the horizon off a wider population would name a horizon no
+    counted row was measured on -- a five-minute rate labelled sixty-minute
+    because one *ungraded* sixty-minute reading happened to exist for the same
+    tag. `signal_reading.expire_stale_readings` leaves exactly that shape
+    behind: ``resolved = 1`` carrying a NULL verdict.
+    """
+    where, args = "WHERE resolved = 1 AND correct IS NOT NULL", []
+    if market_date is not None:
+        where += " AND market_date = ?"
+        args.append(market_date.isoformat())
+    seen: dict[str, set[float]] = {}
+    for r in conn.execute(
+            f"SELECT tag, horizon_min FROM signal_reading {where}", args):
+        seen.setdefault(str(r["tag"]), set()).add(float(r["horizon_min"]))
+    return {tag: tuple(sorted(hs)) for tag, hs in seen.items()}
+
+
+def _decide(rate: LearnedRate, *, was: bool, horizons: tuple[float, ...],
+            armed: bool, base_rate: float) -> TagEligibility:
+    """One tag's verdict, from that tag's rows and nothing else."""
+    one = horizons[0] if len(horizons) == 1 else None
+    measures = _measures(one, horizons)
+
+    def verdict(kind: str, eligible: bool, reason: str) -> TagEligibility:
+        # The bounds are surfaced only by the three verdicts that reached the
+        # floor. Below it, and while disarmed, they are absent rather than
+        # small: an insufficient statistic that is still printed is an
+        # insufficient statistic somebody will act on.
+        show = kind in ("unsettled", "eligible", "retired")
+        return TagEligibility(
+            tag=rate.tag, verdict=kind, eligible=eligible, was_eligible=was,
+            underlying_direction_observations=rate.independent,
+            underlying_direction_horizon_min=one,
+            underlying_direction_lower=rate.lower if show else None,
+            underlying_direction_upper=rate.upper if show else None,
+            evidence=EVIDENCE, measures=measures, reason=reason)
+
+    if not armed:
+        return verdict(
+            "disarmed", was,
+            f"{TAG_ELIGIBILITY_KEY} is not set, so this gate decides nothing "
+            f"and the tag keeps the eligibility it had")
+    if one is None:
+        return verdict(
+            "insufficient", was,
+            f"its graded readings span {len(horizons)} horizons, so there is "
+            f"no single claim to test and the tag keeps the eligibility it had")
+    if not rate.ready:
+        return verdict(
+            "insufficient", was,
+            f"{rate.independent} of {MIN_INDEPENDENT} independent readings, "
+            f"so nothing moves")
+    lower, upper = rate.lower, rate.upper
+    if lower is not None and lower > base_rate:
+        return verdict(
+            "eligible", True,
+            f"{lower:.0%} lower bound beats a {base_rate:.0%} coin over "
+            f"{one:g} minutes of underlying direction")
+    if upper is not None and upper <= base_rate:
+        return verdict(
+            "retired", False,
+            f"{upper:.0%} upper bound does not reach a {base_rate:.0%} coin "
+            f"over {one:g} minutes of underlying direction")
+    return verdict(
+        "unsettled", was,
+        f"[{lower:.0%}, {upper:.0%}] straddles a {base_rate:.0%} coin, so the "
+        f"record settles nothing and the tag keeps the eligibility it had")
+
+
+def tag_eligibility(conn: sqlite3.Connection, *,
+                    config: Mapping[str, object] | None = None,
+                    current: Mapping[str, bool] | None = None,
+                    default_eligible: bool = True,
+                    market_date: dt.date | None = None,
+                    hypotheses_tested: int = 1,
+                    base_rate: float = DIRECTION_BASE_RATE
+                    ) -> dict[str, TagEligibility]:
+    """Per-tag: may this signal propose at all, on its own graded record.
+
+    **Per strategy and never global.** Each tag is decided from its own rows
+    and nothing else, so one tag crossing the floor cannot move another. The
+    operator was explicit: a new strategy runs beside the existing one, it does
+    not overtake it.
+
+    ``current`` is the eligibility each tag already has. A tag absent from it
+    gets ``default_eligible``, which is ``True`` -- the status quo, since
+    nothing gates a tag today. This gate is only ever asked to CHANGE that.
+
+    Five verdicts, and three of them move nothing:
+
+    ``disarmed``
+        `TAG_ELIGIBILITY_KEY` is absent or false. No rate is surfaced and
+        nothing moves, whatever the record says.
+    ``insufficient``
+        Fewer than :data:`tbot.learning.earned.MIN_INDEPENDENT` independent
+        readings, or graded readings that do not agree on one horizon. The tag
+        keeps the eligibility it had -- **not nudged, not "conservatively"
+        disabled, unchanged.** A tag disabled below its floor could never
+        gather the evidence the floor demands, which is the deadlock
+        `earned_confidence` already names.
+    ``unsettled``
+        At the floor, but the interval straddles the coin: the record has
+        neither shown this tag beats a coin nor ruled it out. Refusing to
+        conclude is a valid outcome and usually the right one at this sample.
+    ``eligible``
+        The lower bound is above a coin. The tag may propose.
+    ``retired``
+        Even the upper bound is at or below a coin: the record has ruled out
+        this tag beating a coin at this horizon. It may not propose.
+
+    ``retired`` is a statement about DIRECTION AT THIS HORIZON and nothing
+    else. It does not mean the tag loses money -- no rate here has ever seen a
+    spread -- and ``eligible`` does not mean it makes any.
+
+    MEASURED on the live store read-only, 2026-09-21 20:20 ET: 92 readings
+    across 8 tags, every one on a 5-minute horizon, and the independent counts
+    are 2, 2, 2, 2, 2, 2, 6, 6. Armed today this gate would return
+    ``insufficient`` for all eight tags and change nothing at all, which is the
+    correct behaviour and worth stating plainly rather than discovering later.
+    """
+    armed = bool((config or {}).get(TAG_ELIGIBILITY_KEY, False))
+    have = dict(current or {})
+    horizons = _graded_horizons(conn, market_date)
+    rates = learned_rates(conn, market_date=market_date,
+                          hypotheses_tested=hypotheses_tested)
+    return {
+        tag: _decide(rate, was=bool(have.get(tag, default_eligible)),
+                     horizons=horizons.get(tag, ()), armed=armed,
+                     base_rate=base_rate)
+        for tag, rate in rates.items()
+    }

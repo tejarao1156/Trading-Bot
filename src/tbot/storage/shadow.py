@@ -29,8 +29,15 @@ from tbot.storage.db import utcnow_iso, write_lock
 log = logging.getLogger(__name__)
 
 __all__ = [
+    "DEGRADED_JOIN_S",
+    "DESK_BLOCKED_MARKERS",
+    "DegradedWindow",
+    "GradedShadowRecord",
     "PredictionRow",
+    "SignalRecord",
     "TimestampRepair",
+    "degraded_windows",
+    "graded_by_signal",
     "load_shadow_predictions",
     "normalise_prediction_timestamps",
     "pending_predictions",
@@ -77,6 +84,18 @@ class PredictionRow:
     exit_source: str | None
     pnl_dollars: float | None
     pnl_pct: float | None
+
+    @property
+    def outcome_at(self) -> dt.datetime | None:
+        """The instant this prediction's outcome was taken from the book.
+
+        ``exit_at`` when one was written, and the instant it was DUE when it
+        was not -- an unresolved row still has a place on the timeline, and
+        that place is what decides whether it landed inside a window where the
+        desk could not act. ``None`` only when neither stamp parses, which the
+        caller counts rather than guesses at.
+        """
+        return self.exit_at or self.resolve_after
 
 
 def _parse_dt(raw: str | None) -> dt.datetime | None:
@@ -411,3 +430,313 @@ def load_shadow_predictions(conn: sqlite3.Connection, *,
         params,
     ).fetchall()
     return [_row_to_prediction(r) for r in rows]
+
+
+# =========================================================================
+# The graded read: what this record actually says, with what it is not.
+# =========================================================================
+
+DESK_BLOCKED_MARKERS = ("EXIT NOT SENT", "EXIT NOT FILLING")
+"""The engine's own words for "the desk wanted out and could not get out".
+
+Both are written by ``Engine`` into ``rejection.detail`` (``engine.py``, the
+``EXIT NOT FILLING``/``EXIT NOT SENT`` pair). They are matched on text and not
+on ``rule_code`` because the code both arrive under is ``NO_CANDIDATE``, which
+carries 7,172 of the live table's 8,012 rows and is overwhelmingly benign --
+"inside the session-end flatten window", "no strategy proposed". The code
+cannot discriminate; the sentence can.
+
+Matching on a sentence another module writes is a coupling, so it is guarded
+the way this repository guards every other one:
+`test_the_marker_this_reads_is_still_the_marker_the_engine_writes` fails the
+build if the wording moves, rather than asking anybody to remember.
+"""
+
+DEGRADED_JOIN_S = 900.0
+"""How long a gap between blocked cycles before the desk counts as recovered.
+
+MEASURED on the live store read-only, 2026-09-21: 249 distinct blocked cycle
+instants, and **every** gap between consecutive ones is 60 or 61 seconds. So on
+today's record any threshold above 61s yields the same single window, and this
+constant only matters when a cycle overruns. This repository has measured a
+cycle at **601 seconds** (a ``Crawl-delay: 600`` honoured with ``time.sleep``),
+so 600 would split one outage in two on a night that has already happened here.
+Fifteen minutes is fifteen cycles of silence, which is a recovery rather than
+an overrun, and it matches `tbot.learning.shadow.DEFAULT_EXIT_TOLERANCE_S` in
+both value and reasoning.
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class DegradedWindow:
+    """A span during which the desk could not act, read off the record.
+
+    Found from the record and never from a date: a hard-coded "today" would
+    have to be edited after every outage, which means it would be wrong after
+    the first one nobody edited it for.
+    """
+
+    start: dt.datetime
+    end: dt.datetime
+    cycles: int
+    """Distinct cycle instants inside it that reported the desk blocked."""
+    markers: tuple[str, ...]
+    """Which of `DESK_BLOCKED_MARKERS` were seen. Provenance, not decoration:
+    "held back, never sent" and "sent and never filled" are different
+    failures and a reader is entitled to know which one this was."""
+
+    @property
+    def seconds(self) -> float:
+        return (self.end - self.start).total_seconds()
+
+    def covers(self, when: dt.datetime | None) -> bool:
+        return when is not None and self.start <= when <= self.end
+
+    def describe(self) -> str:
+        return (f"{self.start.isoformat()} -> {self.end.isoformat()} "
+                f"({self.seconds / 3600.0:.2f}h, {self.cycles} blocked "
+                f"cycles, {'/'.join(self.markers)})")
+
+
+def degraded_windows(conn: sqlite3.Connection, *,
+                     join_s: float = DEGRADED_JOIN_S) -> list[DegradedWindow]:
+    """Every span in the record where the desk could not act, oldest first.
+
+    *An outage is not a market condition.* A prediction that resolved while the
+    bot was unable to place, amend or cancel anything is a fact about the
+    plumbing, and counting it as evidence about a strategy is the mistake
+    CLAUDE.md section 5 names.
+
+    **Stamps are parsed, never compared as text.** ``rejection.as_of`` is an
+    ISO string and SQLite compares strings byte by byte, so an Eastern
+    ``2026-09-21T11:51:11-04:00`` sorts *before* a UTC
+    ``2026-09-21T15:00:00+00:00`` that it actually follows. That exact
+    comparison has cost this repository three separate defects, one of them in
+    this very module (`pending_predictions`). Every instant here is parsed and
+    converted to UTC in Python before anything is ordered or bounded.
+
+    The ``rejection`` table is read with a SELECT of its own rather than
+    through ``tbot.storage.trades``: this is a read, and the two tables are
+    joined only here.
+    """
+    rows = conn.execute(
+        "SELECT as_of, detail FROM rejection WHERE detail IS NOT NULL"
+    ).fetchall()
+    seen: dict[dt.datetime, set[str]] = {}
+    for r in rows:
+        detail = str(r["detail"])
+        hit = tuple(m for m in DESK_BLOCKED_MARKERS if m in detail)
+        if not hit:
+            continue
+        when = _parse_dt(r["as_of"])
+        if when is None:
+            # An unreadable stamp cannot be placed on the timeline, and a
+            # window invented around a guess would exclude real observations.
+            log.warning("rejection stamp %r is unreadable and cannot bound a "
+                        "degraded window", r["as_of"])
+            continue
+        # A naive stamp is never written by `record_rejection`; if one is here
+        # it was hand-edited or migrated, and UTC is the store's declared zone.
+        when = (when.replace(tzinfo=dt.UTC) if when.tzinfo is None
+                else when.astimezone(dt.UTC))
+        seen.setdefault(when, set()).update(hit)
+
+    out: list[DegradedWindow] = []
+    if not seen:
+        return out
+    instants = sorted(seen)
+    start = prev = instants[0]
+    marks: set[str] = set(seen[start])
+    cycles = 1
+    for when in instants[1:]:
+        if (when - prev).total_seconds() > join_s:
+            out.append(DegradedWindow(start, prev, cycles,
+                                      tuple(sorted(marks))))
+            start, marks, cycles = when, set(), 0
+        marks.update(seen[when])
+        cycles += 1
+        prev = when
+    out.append(DegradedWindow(start, prev, cycles, tuple(sorted(marks))))
+    return out
+
+
+def _placeable(when: dt.datetime | None) -> dt.datetime | None:
+    """The instant, if it can be put on a timeline at all.
+
+    A naive stamp is not placed by guessing UTC here. `record_shadow_candidate`
+    writes an offset on every row it stamps, so a naive value is hand-edited or
+    migrated, and assigning it a zone would invent the provenance of the one
+    thing this exclusion turns on. It is counted as `SignalRecord.undated`
+    instead -- the same policy `tbot.learning.shadow.independent_rows` already
+    applies to the same rows, so the two do not disagree about which rows sit
+    on the timeline. MEASURED read-only 2026-09-20: 115 rows, 230 timestamps,
+    0 naive and 0 unparseable, so this changes no number on the real record.
+    """
+    return when if when is not None and when.tzinfo is not None else None
+
+
+def _median(values: list[float]) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[mid]
+    return (ordered[mid - 1] + ordered[mid]) / 2.0
+
+
+@dataclass(frozen=True, slots=True)
+class SignalRecord:
+    """One proposing signal's graded shadow record, and its real sample size."""
+
+    signal: str
+    n: int
+    """Graded rows kept -- WIN or LOSS, after degraded rows are removed.
+
+    **This is a row count and it is not a sample size.** The loop records the
+    top ranked candidates every 60 seconds against a two-hour hold, so 113 of
+    the live record's 136 rows land on one day and describe the same handful of
+    contracts over almost the same window. Read `effective_n` and `sessions`
+    beside it; neither is optional.
+    """
+    wins: int
+    losses: int
+    unknown: int
+    """Resolved with no book snapshot near the exit. Counted, never folded into
+    a loss and never silently dropped."""
+    net_dollars: float | None
+    median_pnl_pct: float | None
+    sessions: int
+    """Distinct Eastern market dates the kept rows fall on. The blunt,
+    unarguable answer to "is 136 a sample size": on the live record it is 3."""
+    effective_n: int
+    """Non-overlapping hold windows among the kept graded rows.
+
+    Computed by `tbot.learning.shadow.independent_rows` -- the interval sweep
+    already in this repository, measured and tested there -- so there is one
+    definition of independence rather than two that can drift apart. It is
+    imported inside the function because `tbot.learning.shadow` imports this
+    module at module scope; a module-level import here would be a cycle.
+    """
+    resolved_from: dt.datetime | None
+    resolved_to: dt.datetime | None
+    """The span the kept outcomes were actually taken over."""
+    excluded_degraded: int
+    """Kept out because the outcome landed inside a `DegradedWindow`."""
+    undated: int
+    """Rows whose outcome instant will not parse, so they could not be tested
+    against the degraded windows. Kept in the counts and reported here rather
+    than dropped, which would be survivorship bias by another door."""
+
+    @property
+    def win_rate(self) -> float | None:
+        return (self.wins / self.n) if self.n else None
+
+    def describe(self) -> str:
+        rate = "—" if self.win_rate is None else f"{self.win_rate:.1%}"
+        net = "—" if self.net_dollars is None else f"${self.net_dollars:,.0f}"
+        med = ("—" if self.median_pnl_pct is None
+               else f"{self.median_pnl_pct:.1%}")
+        return (f"{self.signal}: {self.n} graded rows over {self.sessions} "
+                f"session(s) = {self.effective_n} independent window(s); "
+                f"{self.wins} win(s) {rate}, net {net}, median {med}; "
+                f"{self.unknown} unknown, {self.excluded_degraded} excluded "
+                f"as degraded")
+
+
+@dataclass(frozen=True, slots=True)
+class GradedShadowRecord:
+    """Every signal's graded record, plus what was taken out of it and why."""
+
+    by_signal: tuple[SignalRecord, ...]
+    windows: tuple[DegradedWindow, ...]
+    rows_read: int
+    excluded_degraded: int
+
+    def describe(self) -> list[str]:
+        lines = [f"{self.rows_read} recorded prediction(s); "
+                 f"{self.excluded_degraded} excluded as degraded across "
+                 f"{len(self.windows)} window(s)"]
+        lines += [f"  degraded: {w.describe()}" for w in self.windows]
+        lines += [f"  {s.describe()}" for s in self.by_signal]
+        return lines
+
+
+def graded_by_signal(conn: sqlite3.Connection, *,
+                     start: dt.date | None = None,
+                     end: dt.date | None = None,
+                     exclude_degraded: bool = True) -> GradedShadowRecord:
+    """The shadow record per signal, shaped so a reader cannot overstate it.
+
+    Three deliberate things, each of which is a rule in CLAUDE.md section 5.
+
+    **A row count is not a sample size.** `n` is rows; `sessions` is the
+    distinct market dates they fall on and `effective_n` is the number of
+    non-overlapping hold windows they describe. On the live record, read-only
+    2026-09-21: 136 rows, **3 sessions**, and 113 of the 136 on one day. No
+    caller can read 136 as 136 independent facts, because the two numbers that
+    say otherwise are returned beside it and neither is optional.
+
+    **An outage is not a market condition.** Any prediction whose outcome
+    instant lands inside a `DegradedWindow` -- a span the record itself shows
+    the desk could not act in -- is removed and counted. The windows are found
+    from the ``rejection`` table, never from a hard-coded date.
+
+    **UNKNOWN is kept and never folded.** A prediction resolved with no book
+    snapshot near its exit is counted in `SignalRecord.unknown` and enters
+    neither the wins nor the losses.
+
+    ``exclude_degraded=False`` returns the unfiltered record, which is what a
+    reader wants when the question is "how much did the outage cost us" rather
+    than "what does the market say". The windows are returned either way.
+    """
+    from tbot.learning.shadow import independent_rows
+
+    rows = load_shadow_predictions(conn, start=start, end=end)
+    windows = tuple(degraded_windows(conn)) if exclude_degraded else ()
+
+    by_signal: dict[str, list[PredictionRow]] = {}
+    dropped: dict[str, int] = {}
+    undated: dict[str, int] = {}
+    excluded = 0
+    for row in rows:
+        name = row.signal or "(unlabelled)"
+        when = _placeable(row.outcome_at)
+        if when is None:
+            undated[name] = undated.get(name, 0) + 1
+        elif any(w.covers(when) for w in windows):
+            dropped[name] = dropped.get(name, 0) + 1
+            excluded += 1
+            continue
+        by_signal.setdefault(name, []).append(row)
+
+    out: list[SignalRecord] = []
+    # The union, not just what survived. A signal whose every row was excluded
+    # must still appear, saying n=0 and why -- vanishing from the report is how
+    # an exclusion stops being visible and starts being silent.
+    for name in sorted(set(by_signal) | set(dropped)):
+        kept = by_signal.get(name, [])
+        graded = [r for r in kept if r.resolution in ("WIN", "LOSS")]
+        wins = sum(1 for r in graded if r.resolution == "WIN")
+        pnl = [r.pnl_dollars for r in graded if r.pnl_dollars is not None]
+        pct = [r.pnl_pct for r in graded if r.pnl_pct is not None]
+        stamps = [w for w in (_placeable(r.outcome_at) for r in graded)
+                  if w is not None]
+        out.append(SignalRecord(
+            signal=name,
+            n=len(graded),
+            wins=wins,
+            losses=len(graded) - wins,
+            unknown=sum(1 for r in kept if r.resolution == "UNKNOWN"),
+            # No graded row means no measured money, which is None rather than
+            # a $0.00 that reads like a flat result.
+            net_dollars=(sum(pnl) if pnl else None),
+            median_pnl_pct=_median(pct),
+            sessions=len({r.market_date for r in graded}),
+            effective_n=len(independent_rows(graded)),
+            resolved_from=(min(stamps) if stamps else None),
+            resolved_to=(max(stamps) if stamps else None),
+            excluded_degraded=dropped.get(name, 0),
+            undated=undated.get(name, 0)))
+    return GradedShadowRecord(by_signal=tuple(out), windows=windows,
+                              rows_read=len(rows), excluded_degraded=excluded)
