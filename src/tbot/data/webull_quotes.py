@@ -138,6 +138,8 @@ from __future__ import annotations
 import datetime as dt
 import logging
 import os
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -146,6 +148,8 @@ from tbot.data.quote_overlay import Overlay
 
 __all__ = [
     "ARM_KEY",
+    "BREAKER_COOLDOWN_S",
+    "BREAKER_THRESHOLD",
     "DEFAULT_DATA_ENDPOINT",
     "MAX_SYMBOLS_PER_REQUEST",
     "WebullQuotes",
@@ -273,6 +277,74 @@ Five seconds of total patience is 22x the worst of those, so a normal answer is
 nowhere near the limit and only a hanging host reaches it. A caller that wants
 to wait longer -- ``scripts/compare_webull_chain.py`` -- passes its own.
 """
+
+
+BREAKER_THRESHOLD = 3
+"""Consecutive failed requests after which this reader stops dialling.
+
+"Every network call has a timeout and a per-host breaker." This one had the
+timeout and not the breaker. On 2026-09-19 the armed reader failed 16 times in
+a row, fast, against a malformed production endpoint -- the host that also takes
+real-money orders -- and asked again on every chain fetch until it was disarmed
+by hand. The app's own overlay cooldown never fired, because it only trips on
+an answer that takes longer than ``QUOTE_OVERLAY_BUDGET_S``, and a DNS failure
+is quick.
+
+Three rather than one so that a single timeout on a working venue costs one
+cycle's supplement and nothing more. The chain the bot trusts is untouched
+either way: an open breaker means "no sizes this cycle", never "no chain".
+"""
+
+BREAKER_COOLDOWN_S = 900.0
+"""How long an open breaker leaves the host alone before one probe.
+
+Fifteen minutes. A probe that fails re-opens it at once rather than granting
+another ``BREAKER_THRESHOLD`` attempts, and a probe that succeeds closes it
+fully. The state is in memory only, so a restart closes it: the first cycle
+after boot asks once, which is the same one request a fresh arming would make.
+"""
+
+TOKEN_CHECK_DURATION_S = 1
+TOKEN_CHECK_INTERVAL_S = 1
+"""How long ``DataClient`` may poll the venue for a pending token. Seconds.
+
+The SDK defaults are **300** and 5 (``webull/core/client.py``), and the poll is
+a ``time.sleep`` loop inside ``DataClient.__init__`` that runs whenever the
+venue reports ``token_check_enabled`` and the data app's token is PENDING --
+2FA not yet approved. This reader is built on the cycle thread from
+``get_chain``, so the default would stand the whole loop still, exits
+included, for five minutes: the crawl-delay-by-sleeping failure, come back
+through a supplement. One second, the smallest the SDK accepts (it requires a
+positive integer), turns "wait for a human to approve" into "fail now and let
+the breaker decide when to ask again", which is the only answer a loop that
+must not wait can give.
+"""
+
+
+def _silence_sdk_logging(client: Any) -> None:
+    """Stop the SDK writing the data App Key to stdout and to the repository.
+
+    The same four lines as ``WebullBroker._silence_sdk_logging``, and for the
+    same measured reason, repeated here rather than imported so that this module
+    keeps its promise of importing nothing from the order path.
+    ``DataClient._init_logger`` attaches a stdout handler and a
+    ``./webull_data_sdk.log`` file handler to any client that has not set these
+    two flags, and ``webull.core.client`` then logs the whole request, headers
+    included, on every HTTP error. On 2026-09-19 that put 136 ``x-app-key``
+    lines into ``logs/tbot.out.log`` and a signed request into the repository
+    root -- and because a failed build was never cached, every retry attached
+    one more stdout handler, so the Nth failure wrote N copies.
+
+    The ``webull`` logger is silenced and detached from the root as well, so the
+    same ERROR line cannot reach the bot's own log by propagation. What the
+    operator loses is replaced by :meth:`WebullQuotes.snapshot`'s own warning,
+    which names the cause with the credentials cut out.
+    """
+    client._stream_logger_set = True
+    client._file_logger_set = True
+    sdk = logging.getLogger("webull")
+    sdk.setLevel(logging.CRITICAL)
+    sdk.propagate = False
 
 
 def _f(row: dict, key: str) -> float | None:
@@ -420,6 +492,17 @@ def overlay_from_snapshot(snap: Snapshot) -> Overlay:
         # quote carries: `_f` already returned None and `quote_from_snapshot`
         # substituted a zero with a `*_known` flag beside it. The overlay wants
         # the distinction back, because filling a gap with a zero is the gap.
+        #
+        # These guards are all that stands between an omitted greek and a
+        # vendor-attributed 0.0 in the book, and for a while nothing in the
+        # suite called this function, so dropping one stayed green.
+        # `test_an_omitted_greek_or_open_interest_reached_the_overlay_as_a_
+        # vendor_zero` now fails instead. A vendor-published 0 for iv, delta,
+        # gamma or theta is ALSO withheld by `or None` -- deliberately: an
+        # implied volatility of zero is not a market value, it is what an
+        # unsolved one looks like, and a set completed from it would be a
+        # measurement nobody made. Withholding costs only the fill; the book
+        # keeps the figure it already had.
         iv=q.iv or None,
         delta=q.delta or None,
         gamma=q.gamma or None,
@@ -462,6 +545,12 @@ class WebullQuotes:
         self._connect_timeout_s = float(connect_timeout_s)
         self._read_timeout_s = float(read_timeout_s)
         self._api: Any = None
+        # The per-host breaker. One instance reads one endpoint, so per
+        # instance is per host. `_clock` is monotonic: a wall-clock step must
+        # not open or close it.
+        self._clock: Callable[[], float] = time.monotonic
+        self._failures = 0
+        self._open_until: float | None = None
 
     # ------------------------------------------------------------------ arming
     @classmethod
@@ -541,8 +630,61 @@ class WebullQuotes:
                            connect_timeout=self._connect_timeout_s,
                            timeout=self._read_timeout_s)
         client.add_endpoint(self._region, self._endpoint)
+        # Set on the built client rather than passed to `ApiClient(...)`: the
+        # SDK's `TokenManager.check_token` reads them back through
+        # `get_token_check_*_seconds()`, which returns exactly these two
+        # attributes, and a constructor keyword would break every stand-in
+        # client the suite builds to watch which host is dialled. If the SDK
+        # ever renames them, `test_a_pending_data_token_held_the_cycle_for_
+        # three_hundred_seconds` runs the SDK's real loop and fails.
+        client._token_check_duration_seconds = TOKEN_CHECK_DURATION_S
+        client._token_check_interval_seconds = TOKEN_CHECK_INTERVAL_S
+        # Before `DataClient(...)`: its constructor is what attaches the
+        # handlers, and it makes a network call on the next line, so silencing
+        # afterwards would already be one request too late.
+        _silence_sdk_logging(client)
         self._api = DataClient(client).option_market_data
         return self._api
+
+    # ----------------------------------------------------------------- breaker
+    def _redacted(self, exc: BaseException) -> str:
+        """The exception's own words, without either credential, truncated.
+
+        The cause is what the 2026-09-19 log line was missing: it said
+        ``ClientException`` sixteen times and never ``Failed to resolve``.
+        The credentials are cut out in case a vendor ever echoes them.
+        """
+        text = " ".join(str(exc).split())
+        for secret in (self._app_key, self._app_secret):
+            # A string under eight characters is not a credential -- the data
+            # pair measured 21 and 24 -- and replacing every occurrence of one
+            # would erase the very cause this line exists to name.
+            if secret and len(secret) >= 8:
+                text = text.replace(secret, "<redacted>")
+        return text[:200]
+
+    def _breaker_open(self) -> bool:
+        return (self._open_until is not None
+                and self._clock() < self._open_until)
+
+    def _record_failure(self, exc: BaseException, n: int) -> None:
+        self._failures += 1
+        log.warning("webull quotes: snapshot failed for %d symbol(s) "
+                    "(%s: %s)", n, type(exc).__name__, self._redacted(exc))
+        if self._failures >= BREAKER_THRESHOLD:
+            self._open_until = self._clock() + BREAKER_COOLDOWN_S
+            log.warning(
+                "webull quotes: %d consecutive failures against %s; not asking "
+                "again for %.0fs. The chain is unaffected -- the contracts "
+                "under consideration simply carry no measured quote meanwhile.",
+                self._failures, self._endpoint, BREAKER_COOLDOWN_S)
+
+    def _record_success(self) -> None:
+        if self._open_until is not None:
+            log.info("webull quotes: %s answered again; breaker closed",
+                     self._endpoint)
+        self._failures = 0
+        self._open_until = None
 
     # ------------------------------------------------------------------- reads
     def snapshot(self, symbols: list[str]) -> dict[str, Snapshot]:
@@ -555,6 +697,10 @@ class WebullQuotes:
         Symbols the vendor did not answer for are simply absent from the result
         rather than present and empty, so a caller cannot mistake silence for a
         market with no bid.
+
+        After ``BREAKER_THRESHOLD`` consecutive failed requests the host is not
+        asked at all for ``BREAKER_COOLDOWN_S``, and this returns ``{}`` at
+        once. The log says so when it opens and names each failure's cause.
         """
         if not symbols:
             return {}
@@ -566,12 +712,18 @@ class WebullQuotes:
         # message about a parameter.
         for i in range(0, len(wanted), MAX_SYMBOLS_PER_REQUEST):
             batch = wanted[i:i + MAX_SYMBOLS_PER_REQUEST]
+            # Honour the breaker by not asking, never by waiting. Checked per
+            # request, so a breaker that opens mid-call spares the rest of it.
+            if self._breaker_open():
+                break
             try:
                 resp = self._client().get_option_snapshot(batch, _CATEGORY)
             except Exception as exc:
-                log.warning("webull quotes: snapshot failed for %d symbol(s) "
-                            "(%s)", len(batch), type(exc).__name__)
+                self._record_failure(exc, len(batch))
                 continue
+            # The venue answered. What it answered is judged below, row by
+            # row; a request that completes is a host that is reachable.
+            self._record_success()
             try:
                 body = resp.json() if hasattr(resp, "json") else resp
             except Exception:
