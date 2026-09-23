@@ -447,6 +447,36 @@ def test_a_non_positive_book_spot_cannot_manufacture_a_price():
         assert m.basis == "recorded", f"book_spot {bad} was corrected against"
 
 
+def test_a_non_positive_book_spot_cannot_bound_a_held_put_to_zero():
+    """The test above guards `spot > 0.0` on a call only, and on a call it is
+    decoration.
+
+    Since `MAX_MOVE`, a book spot of 0.0 against a live 371 is a +$371 move
+    that the ceiling refuses -- and past the ceiling, with nothing else wrong,
+    the *adverse* side is bounded rather than refused (`BOUND_PAST_MAX_MOVE`).
+    A call's slide on a rising move is favourable, so it stays recorded
+    whether or not `_usable` rejects the zero. Measured with the guard
+    removed: the call test and seven related files all passed, while a held
+    put at delta -0.50 came back `Mark(value=0.0, basis="shifted",
+    bound=True)` -- a mark `should_exit` reads as UNPRICEABLE at immediate
+    urgency, so a parse glitch in Cboe's `current_price` sells the put.
+
+    Both rights, both non-positive spots, and the assertion is on the value
+    and the bound as well as the basis: a recorded mark is the recorded mid,
+    unbounded, or it is not recorded.
+    """
+    for right, occ, delta in (("C", "TSLA260918C00380000", 0.50),
+                              ("P", "TSLA260918P00380000", -0.50)):
+        quote = dataclasses.replace(_q(occ, delta=delta), right=right)
+        for bad in (0.0, -1.0):
+            m = _shift([quote], book_spot=bad)[occ]
+            assert m.basis == "recorded", (
+                f"{right} at book_spot {bad} was corrected against: {m}")
+            assert not m.bound, f"{right} at book_spot {bad} was bounded: {m}"
+            assert m.value == m.recorded == quote.mid, (
+                f"{right} at book_spot {bad} moved off its mid: {m}")
+
+
 def test_a_non_finite_input_lands_on_the_refusing_side():
     """NaN defeats an ordinary comparison: `nan > 0.75` is False, so a guard
     written as a bare inequality lets it straight through.
