@@ -128,8 +128,18 @@ def _chain_summary_row(snap: ChainSnapshot, cycle_s: float | None) -> tuple:
     Measured: a full chain every minute is 221 MB a day, which fills the
     Postgres free tier in under two days. A summary row is a few hundred bytes.
     """
-    call_oi = sum(q.open_interest for q in snap.quotes if q.right == "C")
-    put_oi = sum(q.open_interest for q in snap.quotes if q.right == "P")
+    # Only open interest the source published. Nasdaq prints `--` on about 29%
+    # of rows and the parser substitutes 0.0 with `open_interest_known=False`
+    # beside it; summing the stand-in stored a ratio of 0.0 for a book whose
+    # every put was unpublished, byte-identical to one where the exchange
+    # printed zero. A side with no published row is unknown, so the ratio is
+    # NULL -- the same answer the call side already gave. A published zero
+    # still counts: that one is a measurement.
+    calls = [q.open_interest for q in snap.quotes
+             if q.right == "C" and q.open_interest_known]
+    puts = [q.open_interest for q in snap.quotes
+            if q.right == "P" and q.open_interest_known]
+    call_oi, put_oi = sum(calls), sum(puts)
     # How the age was arrived at, recorded beside the age. Every chain source
     # here stamps `publisher_stamped=False` at least sometimes — Cboe and Yahoo
     # always, Nasdaq whenever the payload carries no `lastTrade` — so the age is
@@ -142,7 +152,7 @@ def _chain_summary_row(snap: ChainSnapshot, cycle_s: float | None) -> tuple:
             snap.source,
             snap.spot,
             len(snap.quotes), len(snap.quotable()), _atm_iv(snap),
-            (put_oi / call_oi) if call_oi else None,
+            (put_oi / call_oi) if puts and call_oi else None,
             int(snap.data_age_s), int(snap.age_is_measured),
             None if snap.age_is_measured else float(snap.assumed_delay_s),
             utcnow_iso())
