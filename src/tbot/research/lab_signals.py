@@ -113,10 +113,22 @@ def invert_reading(reading: ConfidenceReading | None) -> ConfidenceReading | Non
 
 
 # ------------------------------------------------------------------ signals
-def conviction(view: MarketView, *, chart_cap: float = 1.0) -> ConfidenceReading | None:
-    """The desk's own reading, combined exactly as the desk combines it.
+def conviction(view: MarketView, *, chart_cap: float) -> ConfidenceReading | None:
+    """The desk's own reading, combined by the desk's rule under the caller's chart cap.
 
-    The control. It returns the **combined** conviction rather than the raw
+    The control -- and it is the desk's *rule*, not the desk's *number*. The
+    chart cap is whatever the caller passes, and the two callers pass different
+    ones. The signal desk passes `decision_levels`' cap, which with money at
+    risk is `effective_chart_cap(live_money=True)`, at most 0.35. The lab
+    passes its own, and `app.py` builds it with 1.0 whenever ``learning_mode``
+    is on, deliberately, because its broker is the internal simulator. So the
+    lab's control is "conviction, chart uncapped": on the live configuration
+    it clears chart-only cycles the desk refuses, and its record is evidence
+    about the rule with the chart unbounded, not about what the desk did.
+    ``chart_cap`` is required for that reason -- a caller that forgets it gets
+    a TypeError rather than an uncapped chart it never asked for.
+
+    It It returns the **combined** conviction rather than the raw
     `view.reading`, and that is the fix for the defect that made the whole lab
     read as one strategy.
 
@@ -158,7 +170,8 @@ def conviction(view: MarketView, *, chart_cap: float = 1.0) -> ConfidenceReading
     # LESS often, which is the direction a correctness fix should move in.
     # Written as the desk writes it (`decision.py:579`), character for
     # character in meaning, because the property under test is that this book
-    # combines *exactly* as the desk combines. A conservative variant here --
+    # builds its paths as the desk builds them (the chart cap is the caller's;
+    # see the docstring). A conservative variant here --
     # folding an unknown provenance onto "chart" rather than "news" -- would be
     # safer in isolation and would silently make the control book measure a
     # different rule than the one that trades, which is the failure
