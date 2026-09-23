@@ -92,6 +92,7 @@ import json
 import logging
 import os
 import re
+import socket
 import sqlite3
 import threading
 import time
@@ -379,6 +380,25 @@ class PostgresMirror:
     """Bounded well under the cycle. Measured from this machine, a live Supabase
     session opens in 0.59s; the previous 10 was sixteen times that and a sixth of
     the whole 60-second budget."""
+    statement_timeout_s: float = 10.0
+    """How long one statement may wait for Postgres before the socket is cut.
+
+    ``connect_timeout`` bounds the dial and nothing after it: psycopg 3.3.6
+    waits on every ``execute`` with ``timeout=None``, and this runs inline on
+    the trading loop. Against a peer that finished the handshake and went
+    silent, ``mirror_local`` was still blocked after 40 seconds with no return
+    and no exception, and this Mac's TCP keepalive would not have probed for two
+    hours. Ten seconds is a sixth of the 60-second cycle and some sixty times
+    the slowest statement measured against the live Supabase from here on
+    2026-09-23 (the catalogue probes, 0.054-0.165s; a 500-row insert was not
+    measured, because measuring it means writing), so a slow but working mirror
+    is not the thing that is cut. The same run cut a ``pg_sleep(4)`` over TLS
+    at 1.00s against a 1s bound.
+
+    Enforced on the client, not with ``SET statement_timeout``: a server-side
+    limit cannot bound a peer that has stopped answering, and a startup
+    ``options`` parameter is something a transaction pooler may refuse outright,
+    which would fail every dial to make a timeout."""
     retry_base_s: float = 60.0
     """One cycle. Dialling a dead endpoint more often than the loop runs cannot
     make the mirror catch up any sooner, and each attempt is paid for out of the
@@ -502,6 +522,68 @@ class PostgresMirror:
             self._conn = None
         self._pg_columns = self._pg_unique = None
 
+    def _execute(self, cur: Any, sql: str, params: Any = None) -> None:
+        """``cur.execute``, cut off after ``statement_timeout_s``.
+
+        A timer shuts the connection's socket down if the statement is still
+        waiting when it fires. ``shutdown`` rather than ``close``: the file
+        descriptor stays psycopg's, so it cannot be reused under it, and the
+        blocked wait sees end-of-file and raises ``OperationalError`` into the
+        ``except`` every caller here already has. The connection is then bad,
+        so ``connect`` holds off for a cycle rather than dialling the same
+        silent host again inside the cycle that just paid for it.
+
+        Every caller runs under ``self._lock``, so at most one statement is in
+        flight and one timer is armed.
+        """
+        try:
+            fd = self._conn.fileno()
+        except Exception:
+            fd = None             # a stub or a closed connection: nothing to cut
+        if fd is None or fd < 0:
+            cur.execute(sql, params)
+            return
+        guard = threading.Lock()
+        state = {"done": False, "cut": False}
+
+        def cut() -> None:
+            with guard:
+                if state["done"]:
+                    return        # finished in time; the fd may not be ours now
+                state["cut"] = True
+                with contextlib.suppress(OSError):
+                    s = socket.socket(fileno=os.dup(fd))
+                    try:
+                        s.shutdown(socket.SHUT_RDWR)
+                    finally:
+                        s.close()
+
+        timer = threading.Timer(self.statement_timeout_s, cut)
+        timer.daemon = True
+        timer.start()
+        try:
+            cur.execute(sql, params)
+        except Exception as exc:
+            if state["cut"]:
+                # Named, so the panel says "timed out" rather than a bare
+                # "server closed the connection" that reads as a Supabase fault.
+                raise TimeoutError(
+                    f"statement exceeded {self.statement_timeout_s:.0f}s; "
+                    "connection cut") from exc
+            raise
+        finally:
+            with guard:
+                state["done"] = True
+            timer.cancel()
+            if state["cut"]:
+                self._retry_at = self.clock() + self.retry_base_s
+                self._note_error(
+                    f"statement exceeded {self.statement_timeout_s:.0f}s; "
+                    "connection cut")
+                log.warning("Postgres mirror statement exceeded %.0fs; "
+                            "connection cut, holding off %.0fs",
+                            self.statement_timeout_s, self.retry_base_s)
+
     def _note_error(self, detail: str) -> None:
         """Remember the last thing that went wrong, for the panel.
 
@@ -544,7 +626,7 @@ class PostgresMirror:
         for statement in _statements(sql):
             try:
                 with self._lock, self._conn.cursor() as cur:
-                    cur.execute(statement)
+                    self._execute(cur, statement)
             except Exception as exc:
                 failed += 1
                 self._note_error(f"schema: {exc}")
@@ -580,7 +662,7 @@ class PostgresMirror:
                     continue
                 try:
                     with self._lock, self._conn.cursor() as cur:
-                        cur.execute(f'ALTER TABLE "{table}" ADD COLUMN IF NOT '
+                        self._execute(cur, f'ALTER TABLE "{table}" ADD COLUMN IF NOT '
                                     f'EXISTS "{name}" {kind}')
                     have[table].add(name)
                     added += 1
@@ -601,7 +683,7 @@ class PostgresMirror:
     def _query(self, sql: str) -> list | None:
         try:
             with self._lock, self._conn.cursor() as cur:
-                cur.execute(sql)
+                self._execute(cur, sql)
                 return list(cur.fetchall())
         except Exception as exc:
             self._note_error(f"probe: {type(exc).__name__}: {exc}")
@@ -663,7 +745,7 @@ class PostgresMirror:
         values = [json.dumps(v) if isinstance(v, (dict, list)) else v
                   for v in row.values()]
         with self._lock, self._conn.cursor() as cur:
-            cur.execute(sql, values)
+            self._execute(cur, sql, values)
 
     def _insert_many(self, table: str, rows: list[dict], key: str,
                      update: bool) -> None:
@@ -688,7 +770,7 @@ class PostgresMirror:
         values = [json.dumps(v) if isinstance(v, (dict, list)) else v
                   for row in rows for v in row.values()]
         with self._lock, self._conn.cursor() as cur:
-            cur.execute(sql, values)
+            self._execute(cur, sql, values)
 
     # ------------------------------------------------------- tailing the ledger
     def mirror_local(self, conn: Any, *,
@@ -723,6 +805,13 @@ class PostgresMirror:
                 continue
             key = self._key_for(spec)
             if key is None:
+                if getattr(self._conn, "closed", False):
+                    # The link went mid-probe. Nine more probes on a dead
+                    # connection would each overwrite the reason with "the
+                    # connection is closed", and the reason is what the panel
+                    # shows.
+                    self.close()
+                    break
                 continue
             # Cleared here rather than only on a successful send, so a table
             # that recovers and happens to have nothing new to copy stops being
@@ -760,8 +849,12 @@ class PostgresMirror:
         every replay is worse than one that admits it cannot copy the table.
         """
         columns = self._columns_in_postgres()
+        if columns is None:
+            # Not asked a second time on a link that just failed: the second
+            # refusal would replace the first reason with a vaguer one.
+            return None
         unique = self._unique_in_postgres()
-        if columns is None or unique is None:
+        if unique is None:
             return None
         if spec.table not in columns:
             self.unkeyed[spec.table] = "no such table in Postgres"
