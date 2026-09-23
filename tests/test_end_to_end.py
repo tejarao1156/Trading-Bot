@@ -153,8 +153,7 @@ def test_a_strong_story_produces_an_order_carrying_every_factor(app, monkeypatch
         EventClass.ANALYST_RATING,
         "Morgan Stanley upgrades Tesla, raises price target to $500"))
     result = app.run_once(NOW)
-    if not result.orders:
-        pytest.skip("no contract cleared the threshold on this fixture")
+    assert result.orders, "the tradeable_chain fixture is built to trade"
     meta = result.orders[0].intent.meta
     assert set(meta["factors"]) == {"news", "flow", "precedent", "chart", "data"}
     assert meta["confidence"] >= 0.75
@@ -177,8 +176,7 @@ def test_a_position_is_eventually_closed_rather_than_held_to_zero(app, monkeypat
         "Morgan Stanley upgrades Tesla, raises price target to $500"))
     app.run_once(NOW)
     opened = len(app.engine.portfolio.open_positions)
-    if opened == 0:
-        pytest.skip("nothing opened on this fixture")
+    assert opened, "the tradeable_chain fixture is built to open a position"
 
     import tbot.engine as engine_mod
     monkeypatch.setattr(engine_mod, "cluster_items", lambda items: [])
@@ -197,8 +195,8 @@ def test_exits_are_attempted_even_when_the_bot_may_not_open(app, monkeypatch):
         EventClass.ANALYST_RATING,
         "Morgan Stanley upgrades Tesla, raises price target to $500"))
     app.run_once(NOW)
-    if not app.engine.portfolio.open_positions:
-        pytest.skip("nothing opened on this fixture")
+    assert app.engine.portfolio.open_positions, \
+        "the tradeable_chain fixture is built to open a position"
 
     monkeypatch.setattr(app.engine.ladder, "evaluate",
                         lambda *a, **k: Level.L2_DEFENSIVE)
@@ -216,8 +214,7 @@ def test_a_fill_becomes_a_recorded_belief(app, monkeypatch):
         "Morgan Stanley upgrades Tesla, raises price target to $500"))
     result = app.run_once(NOW)
     filled = [o for o in result.orders if o.fills]
-    if not filled:
-        pytest.skip("nothing filled on this fixture")
+    assert filled, "the tradeable_chain fixture is built to fill"
     # A *fill* is the belief, not a submission. These counts were only ever
     # equal because the simulator filled every order it was handed; on this
     # fixture the 1.20/1.24 contract is proposed at 1.23 and rests, which is a
@@ -232,8 +229,7 @@ def test_lessons_survive_a_restart(app, monkeypatch, tmp_path):
     app.run_once(NOW)
     app.run_once(NOW + dt.timedelta(hours=3))
     resolved = len(app.learning.reflections.resolved)
-    if resolved == 0:
-        pytest.skip("nothing settled on this fixture")
+    assert resolved, "the tradeable_chain fixture is built to open and settle"
     app.close()
 
     revived = build({"TBOT_DATA_DIR": str(tmp_path)})
@@ -288,3 +284,51 @@ def test_the_dashboard_cannot_place_an_order(app):
         methods = getattr(r, "methods", set()) or set()
         assert methods <= {"GET", "HEAD", "OPTIONS"}, f"{r.path} accepts {methods}"
     assert client.post("/api/status").status_code in (404, 405)
+
+
+# ------------------------------------------- the seams cannot go silent
+# The exit, degraded-close, learning and restart seams above all start from a
+# position the tradeable fixture is built to open. They used to `pytest.skip`
+# when nothing opened, so any change that stopped *this fixture* from trading
+# turned five seam tests into five skips and a green file (measured: with the
+# risk evaluation forced to refuse every intent, 5 SKIPPED, exit code 0). The
+# one file that proves the pipeline is connected went silent exactly when the
+# pipeline stopped. A fixture that is built to trade and does not is a failure.
+_SEAMS_BUILT_ON_AN_OPEN_POSITION = (
+    "test_a_strong_story_produces_an_order_carrying_every_factor",
+    "test_a_position_is_eventually_closed_rather_than_held_to_zero",
+    "test_exits_are_attempted_even_when_the_bot_may_not_open",
+    "test_a_fill_becomes_a_recorded_belief",
+    "test_lessons_survive_a_restart",
+)
+
+
+@pytest.mark.parametrize("seam", _SEAMS_BUILT_ON_AN_OPEN_POSITION)
+def test_seam_tests_skip_instead_of_failing_when_the_fixture_opens_nothing(
+        seam, app, monkeypatch, tmp_path):
+    """Refuse every intent at the risk engine and each seam must FAIL.
+
+    `pytest.skip` raises an OutcomeException, a BaseException rather than an
+    AssertionError, so it is caught by name here: a seam that skips would
+    otherwise make this guard skip as well, which is the defect it guards.
+    """
+    import inspect
+
+    import tbot.engine as engine_mod
+    from tbot.risk.rules import RiskDecision, Verdict
+
+    monkeypatch.setattr(engine_mod, "evaluate", lambda intent, ctx, **k: RiskDecision(
+        allowed=False, verdicts=[Verdict.fail("TEST", "every intent refused")]))
+
+    fn = globals()[seam]
+    available = {"app": app, "monkeypatch": monkeypatch, "tmp_path": tmp_path}
+    kwargs = {p: available[p] for p in inspect.signature(fn).parameters}
+    try:
+        fn(**kwargs)
+    except AssertionError:
+        return
+    except pytest.skip.Exception as e:
+        pytest.fail(f"{seam} SKIPPED when the fixture opened nothing ({e.msg!r}); "
+                    "a fixture built to trade that does not trade is a failure")
+    pytest.fail(f"{seam} PASSED with every intent refused, so it is not "
+                "exercising the seam it names")
