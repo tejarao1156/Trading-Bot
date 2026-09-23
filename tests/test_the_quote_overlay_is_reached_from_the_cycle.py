@@ -246,17 +246,43 @@ def test_the_candidate_list_covers_both_what_is_ranked_and_what_is_blocked():
     already pass, and the greek-coverage half of this work would never be
     asked about once -- the "rank only what you can buy" mistake with the
     groups swapped.
+
+    Two books, because they catch different defects. The Nasdaq-shaped
+    ``_book()`` proves the row refused only on an unpublished ``--`` (open
+    interest and greeks both absent) lands in the blocked group at all. It
+    has one row per group, so every ordering of the two groups returns the
+    same set: alone it could not tell an interleave from a concatenation,
+    which is how this test once passed with ``a + b``, ``b + a`` and
+    ``sorted(a + b)`` in place of the interleave. The second book has two
+    ranked rows and one blocked row farther from spot, where each of those
+    orderings -- and a blocked-first interleave -- returns a different list;
+    and with a two-slot limit the concatenation leaves the blocked row out.
     """
     from tbot.app import measured_quote_candidates
 
     book = _book()
     picked = measured_quote_candidates(
-        book, config={"max_dte": 45, "min_premium": 0.5,
-                      "max_spread_fraction": 0.10, "min_open_interest": 200},
-        cap=800.0, asof=dt.date(2026, 9, 3))
+        book, config=_CANDIDATE_CONFIG, cap=800.0, asof=dt.date(2026, 9, 3))
     assert set(picked) == {"TSLA260911C00390000", "TSLA260911C00395000"}, (
         "the contract blocked only by an unpublished open interest was never "
         "asked about, so the gap it represents can never be filled")
+
+    near_ranked, far_ranked = "TSLA260911C00375000", "TSLA260911C00380000"
+    blocked = "TSLA260911C00700000"
+    crowded = _crowded_book(n_ranked=2, n_blocked=1)
+    in_order = measured_quote_candidates(
+        crowded, config=_CANDIDATE_CONFIG, cap=800.0, asof=dt.date(2026, 9, 3))
+    assert in_order == [near_ranked, blocked, far_ranked], (
+        "ranked and blocked rows must alternate, ranked first: concatenating "
+        "the groups, sorting them together by distance or putting the blocked "
+        f"group first each give a different list; got {in_order}")
+
+    two_slots = measured_quote_candidates(
+        crowded, config=_CANDIDATE_CONFIG, cap=800.0, asof=dt.date(2026, 9, 3),
+        limit=2)
+    assert two_slots == [near_ranked, blocked], (
+        "with the slots exhausted the blocked row must still be asked about; "
+        f"got {two_slots}")
 
 
 def test_an_open_position_is_asked_about_before_any_candidate():
