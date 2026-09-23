@@ -16,6 +16,17 @@ the sum R7 needs (``friction_committed``). ``friction_spent`` keeps meaning
 what was paid, because the venue-discovery, losing-streak and dashboard readers
 all state and test that meaning.
 
+**This file does not close the finding on the live path.** Nothing in
+production reads ``friction_committed`` yet: ``Engine._account_state``
+(engine.py:4312) still hands R7 ``friction_spent``, and so do
+``research/lab.py:2786`` and ``research/intraday_exit_replay.py:1084``. Those
+files belong to other fix groups. The test named after the mistake therefore
+drives the *live* path -- the engine's own ``_account_state`` into
+``r7_friction_budget`` -- and is a strict xfail: it fails today because the
+defect is live, and it XPASSes, failing the build, the moment the engine is
+wired, so the marker cannot outlive the gap. The book-level tests below prove
+only the arithmetic the wiring will read, and are named for that.
+
 **A second rebuild path nothing called.** ``Portfolio.replay`` rebuilt a book
 from ``PlacedOrder`` objects through ``apply_order``, which raises
 ``VenueMismatch`` on the live ledger's own shape (2026-09-22's simulator
@@ -91,13 +102,17 @@ def _two_open_entries() -> Portfolio:
 
 
 # ------------------------------------------------ R7 and the unpaid exit half
-def test_r7_charged_a_full_round_trip_against_a_counter_holding_only_the_entry_half():
-    """The finding itself, end to end through the rule.
+def test_the_book_counted_only_the_entry_half_of_each_open_round_trip():
+    """The book's half of the finding: the figure R7 needs now exists.
 
     The candidate's round trip is $20. Against the paid counter ($20) that is
     $40 of $50 and passes; against what the day is committed to ($40, because
     A and B still owe their exit halves to the same session's flatten) it is
     $60 and must not.
+
+    This proves the arithmetic, not the gate. The live gate reads whatever
+    ``Engine._account_state`` hands it, and that is still the paid counter --
+    see the strict xfail named after the mistake below.
     """
     pf = _two_open_entries()
     candidate = _intent(C, spread=0.20)
@@ -198,23 +213,38 @@ def test_the_reservation_survives_a_restart_because_it_is_a_projection(tmp_path)
 
 
 @pytest.mark.xfail(strict=True, reason=(
-    "engine.py:_account_state still feeds R7 `portfolio.friction_spent(day)`; "
-    "it must read `friction_committed(day)`. engine.py is outside fix group "
-    "W1-4's file set. strict: this XPASSes -- and fails the build -- the "
-    "moment the engine is wired, so the marker cannot outlive the gap."))
-def test_r7_on_the_live_path_reads_the_committed_friction_not_the_paid():
-    """The upstream half of the finding, stated as a test rather than a note.
+    "NOT CLOSED: engine.py:_account_state (4312) still feeds R7 "
+    "`portfolio.friction_spent(day)`; it must read `friction_committed(day)`. "
+    "engine.py is outside fix group W1-4's file set. strict: this XPASSes -- "
+    "and fails the build -- the moment the engine is wired, so the marker "
+    "cannot outlive the gap."))
+def test_r7_charged_a_full_round_trip_against_a_counter_holding_only_the_entry_half():
+    """The finding itself, on the path the running bot takes.
 
-    A component that is built, tested and never called is not a feature. The
-    book now knows what the day owes; until the engine hands R7 that figure the
-    live gate still admits the third entry above.
+    The engine that places live orders builds R7's account with its own
+    ``_account_state`` and R7 judges the candidate against it. Two $20 round
+    trips are open on a $50 day; a third $20 entry must be refused, because
+    the session-end flatten pays A's and B's exits and makes the day $60.
+
+    A component that is built, tested and never called is not a feature: until
+    the engine hands R7 the committed figure, this fails, and it is expected
+    to.
     """
     from tests.test_a_per_contract_cap_that_only_capped_one_order import _engine
 
     pf = _two_open_entries()
-    state = _engine(pf)._account_state(OPEN, {})
-    assert state.friction_spent_today == pytest.approx(
-        pf.friction_committed(DAY))
+    candidate = _intent(C, spread=0.20)
+    assert candidate.round_trip_friction() == pytest.approx(20.0)
+
+    state = _engine(pf, config=CFG)._account_state(OPEN, {})
+    v = r7_friction_budget(
+        candidate, RuleContext(account=state, config=CFG, now=TRADING_TS,
+                               asof=ASOF))
+    assert not v.passed, (
+        f"the live gate admitted a third $20 entry on a $50 day with two $20 "
+        f"round trips open (it read ${state.friction_spent_today:.2f} spent); "
+        f"the flatten makes that day $60")
+    assert "$60" in v.detail
 
 
 # ------------------------------------------- the rebuild path nobody called
@@ -231,9 +261,16 @@ def test_a_second_rebuild_path_that_raised_on_the_live_ledgers_shape_is_gone():
         "second path diverges from boot on exactly the fills that matter")
 
 
-def test_the_boot_path_replays_the_live_ledgers_cross_venue_shape(tmp_path):
-    """What the deleted method could not do: Webull buys 3, the simulator
-    'sells' 3, and the rebuilt book still holds Webull's 3."""
+def test_every_rebuild_path_agrees_with_boot_on_the_live_ledgers_cross_venue_shape(tmp_path):
+    """Webull buys 3, the simulator 'sells' 3 -- 2026-09-22's shape.
+
+    Boot (``rebuild_portfolio``) records and skips the cross-venue sell and
+    still holds Webull's 3. The defect was a second rebuild path on
+    ``Portfolio`` that raised ``VenueMismatch`` on exactly this ledger, and the
+    restart tests exercised it instead of boot. Any such path that exists must
+    give boot's answer on this shape; with ``Portfolio.replay`` reinstated it
+    raises here.
+    """
     conn = connect(tmp_path / "ledger.sqlite3")
     migrate(conn)
     try:
@@ -254,8 +291,19 @@ def test_the_boot_path_replays_the_live_ledgers_cross_venue_shape(tmp_path):
         record_order(conn, phantom)
         assert len(load_fills(conn)) == 2
 
-        pf = rebuild_portfolio(conn, FLOAT)
-        assert pf.positions[A].quantity == 3
-        assert pf.positions[A].venue == "webull"
+        boot = rebuild_portfolio(conn, FLOAT)
+        assert boot.positions[A].quantity == 3
+        assert boot.positions[A].venue == "webull"
+
+        # Every other rebuild-from-orders path on the class. There should be
+        # none; if one comes back it must give boot's answer, not raise.
+        others = [getattr(Portfolio, name)
+                  for name in ("replay", "rebuild", "from_orders", "from_ledger")
+                  if hasattr(Portfolio, name)]
+        for rebuild in others:
+            other = rebuild(FLOAT, [buy, phantom])
+            assert other.positions[A].quantity == boot.positions[A].quantity
+            assert other.positions[A].venue == boot.positions[A].venue
+            assert other.cash == pytest.approx(boot.cash)
     finally:
         conn.close()
