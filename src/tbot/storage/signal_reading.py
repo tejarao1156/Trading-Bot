@@ -74,6 +74,17 @@ class TagScore:
     independent: int
     """Non-overlapping readings only -- see :func:`score_by_tag`."""
     independent_wins: int
+    horizons: tuple[float, ...] = ()
+    """Every ``horizon_min`` the COUNTED rows were graded at, sorted.
+
+    Read off the same rows as the counts, in the same query, so it cannot name
+    a horizon no counted row was measured on. More than one entry means this
+    score pools more than one claim -- a 5-minute and a 60-minute direction
+    call are different questions -- and :mod:`tbot.learning.learned_rate`
+    refuses to call such a pool a learned rate. It exists because
+    ``signal_grading_horizon_min`` is an editable setting: move it and every
+    tag's record spans two horizons from that cycle on.
+    """
 
     @property
     def rate(self) -> float | None:
@@ -299,5 +310,6 @@ def score_by_tag(conn: sqlite3.Connection, *, market_date: dt.date | None = None
                 ind_w += correct
                 last = at
         out.append(TagScore(tag=tag, n=len(items), wins=wins,
-                            independent=ind_n, independent_wins=ind_w))
+                            independent=ind_n, independent_wins=ind_w,
+                            horizons=tuple(sorted({h for _, h, _ in items}))))
     return out
