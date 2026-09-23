@@ -95,6 +95,8 @@ from tbot.config import load_config
 from tbot.market_calendar import ET, session_for
 
 __all__ = [
+    "EXIT_CONCESSION_CAP",
+    "EXIT_CONCESSION_PER_UNFILLED",
     "MIN_TICK",
     "ExitDecision",
     "ExitReason",
@@ -787,8 +789,39 @@ def should_exit(
                         f"{change:+.0%}, held {held_h:.1f} trading hours")
 
 
+EXIT_CONCESSION_PER_UNFILLED = 0.05
+"""How far below the book an exit is offered, per cycle the venue declined it.
+
+The book is ``cboe_delayed``, measured at ``data_age_s`` 923.6 on 2026-09-22,
+and the only correction applied to it is delta x spot-move. When the contract's
+own bid drifts below the delayed print, the limit rests above the market, is
+cancelled, and was rebuilt next cycle from the same book as though the venue had
+not just declined it: 22 consecutive cancelled exits on TSLA260925C00397500
+(1.03 down to 0.95) before one filled at 0.93, $5.00 a contract.
+
+Five percent because the step has to outrun a contract that is falling. The
+2026-09-15 STOP on the same path was offered 0.54 and filled at 0.42 ten
+cycles later -- 2.2% a cycle -- so a step at or below that rate never catches
+the market, and 5% reaches the 2026-09-22 live bid (0.93 against a 1.03 book)
+on the second retry, inside :data:`tbot.engine.UNFILLED_EXIT_CYCLES`.
+"""
+
+EXIT_CONCESSION_CAP = 0.50
+"""The most an exit is ever conceded below the book, whatever the run length.
+
+Lowering a sell limit does not lower the price it executes at -- a marketable
+sell fills at the best bid, and 16 of the 22 exits Webull has filled did so
+*above* their limit, by up to $0.92 -- so the concession is a question of
+whether the exit executes, not of what it books. The cap bounds the one case
+where that is not so: a book with a transient lowball bid. Past half the book's
+own price the venue and the book disagree by more than fifteen minutes of
+staleness explains, and that is the ``EXIT NOT FILLING`` alarm's to report, not
+a reason to offer the contract for whatever is bid.
+"""
+
+
 def exit_limit(quote, urgency: str = "normal", *,
-               sellable: float | None = None) -> float:
+               sellable: float | None = None, unfilled: int = 0) -> float:
     """A sell limit that actually fills.
 
     **Three numbers, two clocks, and the exit fell into the gap.** This
@@ -850,6 +883,18 @@ def exit_limit(quote, urgency: str = "normal", *,
     prevent. ``urgency`` is kept because the caller still distinguishes the
     cases and a venue model may one day sweep below the bid to get out.
 
+    **A limit the venue just declined is not offered again.** ``unfilled`` is
+    the number of consecutive cycles this position's exit has been placed and
+    cancelled with nothing sold, and each one lowers the limit by
+    :data:`EXIT_CONCESSION_PER_UNFILLED` of the book's price, up to
+    :data:`EXIT_CONCESSION_CAP`, never below the tick. Without it the limit was
+    rebuilt every cycle from the same 900-second-old book as though the last
+    offer had not been refused: 22 consecutive cancelled exits on 2026-09-22
+    (PREMORTEM 2026-09-23 #3). The count is the only evidence this function
+    gets that the book is above the market, and it is evidence the venue gave.
+    Zero -- the default, and what the Strategy Lab passes -- is the limit above,
+    unchanged.
+
     **A bid that cannot be read is not a reason to stay in.** A non-finite bid
     is exactly what makes ``mid`` None, and ``mid`` being None is what fires
     ``UNPRICEABLE`` -- so the one decision written for a quote this bad handed
@@ -882,8 +927,16 @@ def exit_limit(quote, urgency: str = "normal", *,
     # been, on the book's own print. A correction that cannot be read must
     # never be the reason an exit is offered at a cent.
     if sellable is None or not math.isfinite(sellable) or sellable <= 0.0:
-        return printed
-    return min(printed, round_to_tick(max(sellable, MIN_TICK), "down"))
+        base = printed
+    else:
+        base = min(printed, round_to_tick(max(sellable, MIN_TICK), "down"))
+    # Nothing is conceded before the venue has declined anything, so every
+    # exit that fills first time is priced exactly as it always was. A count
+    # that is not a positive whole number is no history, never a discount.
+    if isinstance(unfilled, bool) or not isinstance(unfilled, int) or unfilled <= 0:
+        return base
+    concession = min(unfilled * EXIT_CONCESSION_PER_UNFILLED, EXIT_CONCESSION_CAP)
+    return max(MIN_TICK, round_to_tick(base * (1.0 - concession), "down"))
 
 
 def sellable_mark(mark: float | None, quote) -> float | None:

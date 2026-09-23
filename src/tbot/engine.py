@@ -2275,8 +2275,17 @@ class Engine:
                 intent = OrderIntent(
                     legs=[Leg(quote=quote, side=Side.SELL)],
                     quantity=abs(pos.quantity),
-                    limit_price=exit_limit(quote, decision.urgency,
-                                           sellable=sellable),
+                    # Lowered once per consecutive cycle the venue declined
+                    # this exit. The limit was rebuilt from the same 900s-old
+                    # book every cycle as though the last offer had not been
+                    # refused: 22 cancelled exits on 2026-09-22 before one
+                    # filled 10c lower (PREMORTEM 2026-09-23 #3). Zero until
+                    # the venue has declined one, so a first offer is priced
+                    # exactly as it always was.
+                    limit_price=exit_limit(
+                        quote, decision.urgency, sellable=sellable,
+                        unfilled=self._unfilled_exit_cycles.get(
+                            pos.occ_symbol, 0)),
                     submitted_at=now,
                     meta={"exit": True, "reason": str(decision.reason),
                           "detail": decision.detail},
