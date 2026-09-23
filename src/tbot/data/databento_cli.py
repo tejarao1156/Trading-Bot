@@ -23,6 +23,8 @@ import os
 import sys
 from typing import Any
 
+import httpx
+
 from tbot.config import load_config
 from tbot.data.databento import (
     DEFAULT_MARGIN,
@@ -37,6 +39,10 @@ from tbot.data.databento import (
 from tbot.storage.db import connect, migrate
 
 CACHE_DIRNAME = "databento_cache"
+
+# Exit codes: 2 unavailable (no key), 3 not armed, 4 refused at the ceiling,
+# 5 the vendor failed the request (a non-2xx status, a timeout, no connection).
+VENDOR_HTTP_ERROR = 5
 
 
 def _open(config: dict[str, Any]) -> tuple[Any, DatabentoClient]:
@@ -97,6 +103,9 @@ def _price(config: dict[str, Any], args: argparse.Namespace) -> int:
     except DatabentoUnavailable as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    except httpx.HTTPError as exc:
+        print(f"error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return VENDOR_HTTP_ERROR
     s = client.summary()
     reserved = cost * DEFAULT_MARGIN
     already = spent_usd(conn)
@@ -127,6 +136,13 @@ def _fetch(config: dict[str, Any], args: argparse.Namespace) -> int:
     except DatabentoUnavailable as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    except httpx.HTTPError as exc:
+        # If this came after the reservation, ``billable`` has already left the
+        # row RESERVED: the vendor may have served it, and unknown is not zero.
+        # The summary below counts it, so the operator sees what it holds.
+        print(f"error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        print(client.summary().describe(), file=sys.stderr)
+        return VENDOR_HTTP_ERROR
     if args.out:
         with open(args.out, "wb") as fh:
             fh.write(body)
