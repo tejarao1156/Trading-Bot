@@ -637,3 +637,261 @@ def test_the_top_level_stopped_winning_once_the_reader_descended():
     reading = protection_from_rows(coid, [row], READ_AT, True, venue="webull")
 
     assert reading.stop_price == pytest.approx(0.99)
+
+
+# ------------------------- 6. a contract this code could not spell (A2-1, #22)
+#
+# The backstop's own docstring: "When a row cannot be parsed at all it counts
+# as a sell." Only a row that was not a Mapping did. A Mapping whose contract
+# could not be rebuilt -- an expiry spelled any way but zero-padded ISO, a leg
+# with no strike, an ``orders`` that is not a list -- failed ``_row_touches``
+# and was skipped before its side was ever read. Probed on the recorded live
+# row on 2026-09-22: the unmodified row answered True, and every spelling below
+# answered False, the answer that licenses a second full-size sell on the lot.
+#
+# Two kinds of fix, and the tests hold them apart. A spelling that names one
+# date unambiguously is now READ, so it matches its own contract and no other.
+# A spelling that does not -- a slash date is MM/DD or DD/MM depending on who
+# wrote it, an epoch is an instant in some zone -- is not guessed at: the row
+# counts as a sell against any contract on its root, which is the asymmetry the
+# docstring promised and the code did not keep.
+
+_OCC_397 = "TSLA260925C00397500"
+
+
+def _row_with_leg(**leg_changes) -> dict:
+    row = live_row(LIVE_STOPS[0][0], "397.50", "0.56", "0.49")
+    leg = row["orders"][0]["legs"][0]
+    for key, value in leg_changes.items():
+        if value is None:
+            del leg[key]
+        else:
+            leg[key] = value
+    return row
+
+
+@pytest.mark.parametrize("spelling", [
+    "20260925",                  # compact
+    "2026-9-25",                 # unpadded -- rebuilt as TSLA26925C..., wrong
+    "2026-09-25 00:00:00",       # a date-time with a space, not a T
+])
+def test_an_expiry_the_parser_could_not_spell_was_read_as_no_sell_resting_on_the_lot(
+        spelling):
+    """Each of these names 25 September 2026 and nothing else.
+
+    ``_leg_occ`` split on ``T`` and then on ``-`` and trusted the pieces, so the
+    compact and the spaced forms rebuilt nothing and the unpadded one rebuilt
+    ``TSLA26925C00397500`` -- a symbol that is no contract at all. The sell on
+    the lot was invisible either way.
+    """
+    row = _row_with_leg(option_expire_date=spelling)
+
+    assert resting_sell_on(_OCC_397, [row], ok=True) is True, \
+        "a working SELL on this exact contract, with its date spelled " \
+        f"{spelling!r}, was read as nothing resting on the lot"
+    assert resting_sell_on("TSLA260925C00400000", [row], ok=True) is False, \
+        "an unambiguous date is read, not failed closed: the same row does " \
+        "not claim a contract it does not name"
+
+
+@pytest.mark.parametrize("change", [
+    {"option_expire_date": "09/25/2026"},      # MM/DD or DD/MM: not guessed
+    {"option_expire_date": "1790294400000"},   # an instant, in some zone
+    {"option_expire_date": "2026-02-30"},      # not a date at all
+    {"strike_price": None},                    # the leg names no strike
+    {"option_type": "STRADDLE"},               # neither a call nor a put
+])
+def test_a_contract_this_code_could_not_rebuild_was_read_as_no_sell_resting(
+        change):
+    """The rule the docstring states and the code only kept for non-Mappings.
+
+    A leg that is plainly an option leg -- it names an expiry, a strike or a
+    right -- and cannot be rebuilt into one contract is not evidence that the
+    sell is on some *other* contract. It is an open sell whose contract is
+    unknown, and on the lot it might be resting against, that is a sell.
+    """
+    row = _row_with_leg(**change)
+
+    assert resting_sell_on(_OCC_397, [row], ok=True) is True
+    assert resting_sell_on("TSLA260925C00400000", [row], ok=True) is True, \
+        "unknown is not 'a different contract'"
+
+
+def test_an_orders_field_that_is_not_a_list_was_read_as_no_sell_resting():
+    """Nothing beneath the row could be walked, so nothing ruled it out."""
+    row = live_row(LIVE_STOPS[0][0], "397.50", "0.56", "0.49")
+    row["orders"] = "garbage"
+
+    assert resting_sell_on(_OCC_397, [row], ok=True) is True
+
+
+def test_an_unpadded_expiry_was_rebuilt_as_a_contract_that_does_not_exist():
+    """The half of the defect that was not a skip: a WRONG symbol.
+
+    ``None`` means "could not rebuild"; a wrong symbol means "rebuilt, and it is
+    something else", which is the claim that then rules the row out.
+    """
+    from tbot.broker.base import _leg_occ
+
+    leg = live_row(LIVE_STOPS[0][0], "397.50", "0.56",
+                   "0.49")["orders"][0]["legs"][0]
+    for spelling in ("2026-09-25", "2026-9-25", "20260925",
+                     "2026-09-25T00:00:00Z", "2026-09-25 00:00:00"):
+        assert _leg_occ({**leg, "option_expire_date": spelling}) == _OCC_397, \
+            spelling
+    for spelling in ("09/25/2026", "1790294400000", "2026-13-01", "26-9-25",
+                     "2026-09", ""):
+        assert _leg_occ({**leg, "option_expire_date": spelling}) is None, \
+            spelling
+
+
+# The other direction. Requirement zero: failing closed must not refuse a
+# placement or hold an exit that nothing on the venue's book could collide with.
+def test_an_unreadable_buy_was_read_as_a_sell_on_the_lot():
+    """The side still decides. A buy cannot close anything, readable or not."""
+    row = _row_with_leg(option_expire_date="09/25/2026")
+    row["orders"][0]["side"] = "BUY"
+    row["orders"][0]["legs"][0]["side"] = "BUY"
+
+    assert resting_sell_on(_OCC_397, [row], ok=True) is False
+
+
+def test_an_unreadable_finished_sell_was_read_as_one_still_resting():
+    """A cancelled order rests on nothing, whatever its contract."""
+    row = live_row(LIVE_STOPS[0][0], "397.50", "0.56", "0.49",
+                   status="CANCELLED")
+    row["orders"][0]["legs"][0]["option_expire_date"] = "09/25/2026"
+
+    assert resting_sell_on(_OCC_397, [row], ok=True) is False
+
+
+def test_an_unreadable_sell_on_another_underlying_blocked_this_one():
+    """A row that names its root names what it cannot be resting on."""
+    row = _row_with_leg(option_expire_date="09/25/2026")
+    row["orders"][0]["symbol"] = "AAPL"
+    row["orders"][0]["legs"][0]["symbol"] = "AAPL"
+
+    assert resting_sell_on(_OCC_397, [row], ok=True) is False
+    assert resting_sell_on("AAPL260925C00397500", [row], ok=True) is True
+
+
+def test_a_stock_sell_on_the_same_underlying_blocked_every_option_exit():
+    """An equity order is not an option order, and it says so.
+
+    The paper account is the operator's as well as this process's. A resting
+    sell of TSLA *shares* names the root and not one option field; failing it
+    closed would hold every TSLA exit and refuse every standing sell for as long
+    as it rested, over an order that cannot touch an option lot.
+    """
+    row = live_row("stock-order-by-hand", "397.50", "0.56", "0.49")
+    wrapper = row["orders"][0]
+    wrapper["instrument_type"] = "EQUITY"
+    wrapper["order_type"] = "LIMIT"
+    del wrapper["legs"]
+
+    assert resting_sell_on(_OCC_397, [row], ok=True) is False
+
+    wrapper["instrument_type"] = "OPTION"
+    assert resting_sell_on(_OCC_397, [row], ok=True) is True, \
+        "an OPTION sell whose contract is missing is still failed closed"
+
+
+def test_the_live_book_still_claims_only_its_own_contracts():
+    """The recorded rows, unmodified: each contract sees its sell and no other."""
+    for *_, occ in LIVE_STOPS:
+        assert resting_sell_on(occ, open_book(), ok=True) is True
+    assert resting_sell_on("TSLA260925C00500000", open_book(), ok=True) is False
+    assert resting_sell_on("TSLA261016C00397500", open_book(), ok=True) is False
+    assert resting_sell_on("TSLA260925P00397500", open_book(), ok=True) is False
+
+
+# ------------------- 7. the numbers from a dead sub-order (A2-1, #24)
+def test_a_dead_sub_orders_prices_were_published_as_the_working_ones():
+    """The state came from one record and the numbers from another.
+
+    ``state_of_row`` resolves WORKING by precedence, correctly. The prices and
+    the size were then read by ``number_of_row`` from the first record that
+    carried them -- outermost first, whatever that record's own status said. A
+    CANCELLED sub-order listed before the SUBMITTED one handed its 0.60 stop,
+    0.55 limit and size 2 to a reading that says WORKING. The engine's ratchet
+    gate compares against that stop, so every target between 0.43 and 0.60 was
+    skipped; ``reprice_protection`` builds its replace from that size, so a
+    ratchet above 0.60 would have sent two contracts against one held.
+
+    The earlier test of this shape appended a dead record with no prices and
+    asserted only the state, which is why it passed.
+    """
+    coid = "2ed13b15e320720bb1151ee8980d6f54"
+    row = live_row(coid, "402.50", "0.43", "0.38", status="SUBMITTED")
+    row["orders"].insert(0, {
+        "status": "CANCELLED", "side": "SELL", "order_type": "STOP_LOSS_LIMIT",
+        "stop_price": "0.60", "limit_price": "0.55", "total_quantity": "2",
+        "legs": [{"symbol": "TSLA", "option_type": "CALL",
+                  "option_expire_date": "2026-09-25", "strike_price": "402.50",
+                  "quantity": "2"}]})
+
+    reading = protection_from_rows(coid, [row], READ_AT, True, venue="webull")
+
+    assert reading.state is ProtectionState.WORKING
+    assert reading.stop_price == pytest.approx(0.43), "the dead order's stop"
+    assert reading.limit_price == pytest.approx(0.38), "the dead order's limit"
+    assert reading.quantity == 1, "the dead order's size"
+
+
+def test_the_numbers_of_a_filled_reading_came_from_the_record_that_filled():
+    """The same rule for every published state, not only WORKING."""
+    coid = "2ed13b15e320720bb1151ee8980d6f54"
+    row = live_row(coid, "402.50", "0.43", "0.38", status="FILLED")
+    row["orders"].insert(0, {"status": "CANCELLED", "stop_price": "0.60",
+                             "limit_price": "0.55", "total_quantity": "2"})
+
+    reading = protection_from_rows(coid, [row], READ_AT, True, venue="webull")
+
+    assert reading.state is ProtectionState.FILLED
+    assert reading.stop_price == pytest.approx(0.43)
+    assert reading.limit_price == pytest.approx(0.38)
+    assert reading.quantity == 1
+
+
+def test_two_working_sub_orders_that_disagree_published_one_of_them():
+    """Two live records under one id and two different stops: which is it?
+
+    Neither, and saying so is the conservative reading downstream already
+    handles -- a WORKING protection with no stop is not repriced
+    (``Engine._maintain_one``), and one with no size is not replaced
+    (``WebullBroker.reprice_protection``). Picking the first would ratchet
+    against a guess.
+    """
+    coid = "2ed13b15e320720bb1151ee8980d6f54"
+    row = live_row(coid, "402.50", "0.43", "0.38", status="SUBMITTED")
+    row["orders"].append({"status": "SUBMITTED", "stop_price": "0.60",
+                          "limit_price": "0.38", "total_quantity": "1"})
+
+    reading = protection_from_rows(coid, [row], READ_AT, True, venue="webull")
+
+    assert reading.state is ProtectionState.WORKING
+    assert reading.stop_price is None, "two stops is not one stop"
+    assert reading.limit_price == pytest.approx(0.38), "they agree on this one"
+    assert reading.quantity is None, \
+        "two working sub-orders under one id do not rest for one size"
+
+
+def test_a_status_on_the_leg_lost_the_prices_on_the_order_above_it():
+    """The other direction: a record's own ancestors are its lineage.
+
+    A venue that stamps the status on the leg and the prices on the order
+    wrapping it describes one order. Reading only the winning record and what
+    is below it would lose the prices and publish a WORKING stop with nothing
+    to ratchet against.
+    """
+    coid = "2ed13b15e320720bb1151ee8980d6f54"
+    row = live_row(coid, "402.50", "0.43", "0.38")
+    del row["orders"][0]["status"]
+    row["orders"][0]["legs"][0]["status"] = "SUBMITTED"
+
+    reading = protection_from_rows(coid, [row], READ_AT, True, venue="webull")
+
+    assert reading.state is ProtectionState.WORKING
+    assert reading.stop_price == pytest.approx(0.43)
+    assert reading.limit_price == pytest.approx(0.38)
+    assert reading.quantity == 1
