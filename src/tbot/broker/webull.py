@@ -155,7 +155,8 @@ is ``False``, and every method is a no-op returning
 :attr:`~tbot.broker.base.ProtectionState.NONE` while it is off -- no request of
 any kind, not a cheaper one.
 
-Three gaps, stated rather than papered over:
+What is not done, and what this docstring once got wrong, stated rather than
+papered over:
 
 * **Single-leg orders only.** The venue reports one average price per order, and
   splitting a net across the legs of a spread would invent a cost basis. A
@@ -173,12 +174,17 @@ Three gaps, stated rather than papered over:
   through the same ``Portfolio.apply_fill`` and ``record_order`` a submitted
   fill goes through. What is still *not* recovered is the spread that order
   crossed -- see :meth:`_describe_foreign`.
-* **No order has ever been placed through this adapter.** Every fill-shaped path
-  below is exercised only against mocks. The field names the venue uses for a
-  working order's status and its fills are read through alias lists rather than
-  from an observed response, and anything unrecognised is treated as
-  non-terminal and unfilled -- never as a fill. The first live order is the
-  measurement that closes this, and it should be watched by a human.
+* **Orders have been placed through this adapter, and this paragraph said
+  they had not.** It read "No order has ever been placed" after six TSLA calls
+  were bought here on 2026-09-21 (``app.py``), after three ``STOP_LOSS_LIMIT``
+  standing sells rested at the venue that evening, and after FILLED and
+  CANCELLED rows were read back on 2026-09-22
+  (``tests/test_unsettled_ghost_clears.py``). The row shape is now measured,
+  not assumed: ``tests/test_the_venue_nests_the_order_one_level_below_the_row.py``
+  holds the venue's own bytes, and the first reading of them found every reader
+  looking one level too high. What is still read through alias lists is
+  anything no captured row has shown, and a status word or fill field outside
+  them is treated as non-terminal and unfilled -- never as a fill.
 * **The caller landed, and this paragraph used to say it had not.** It read
   "nothing calls the standing sell yet" long after ``Engine._place_protection``
   (``engine.py:2410``) began calling :meth:`protect`, from two sites in
@@ -192,12 +198,10 @@ Three gaps, stated rather than papered over:
   rule are one policy expressed twice. The reference RATCHETS and never falls,
   so a position that has run has its stop pulled up behind it.
 
-* **No order had ever been placed through this adapter when it was armed.**
-  Every fill-shaped path below is exercised against mocks; the venue's field
-  names for a working order's status are read through alias lists rather than
-  from an observed response, and anything unrecognised is treated as
-  non-terminal and unfilled, never as a fill. **The first live standing sell is
-  the measurement that closes this, and it should be watched.**
+  No order had been placed through this adapter when it was armed. The live
+  standing sells of 2026-09-21 are what closed that, and they are also what
+  showed ``protection_from_rows`` answering ``UNKNOWN`` for orders that were
+  resting -- the measurement mattered.
 
 One residual leak, stated rather than fixed. ``urllib3.connectionpool`` logs the
 request URL at DEBUG, and the account id is a query parameter, so an operator who
@@ -218,6 +222,7 @@ import os
 import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
+from decimal import Decimal
 from typing import Any
 
 from tbot.broker.base import (
@@ -234,7 +239,7 @@ from tbot.broker.base import (
     protective_client_order_id,
     resting_sell_on,
 )
-from tbot.broker.fees import schedule_for
+from tbot.broker.fees import SCHEDULES, schedule_for
 from tbot.compute.repricer import round_to_tick
 from tbot.compute.timeto import market_date
 from tbot.data.chain import OptionQuote, occ_symbol, parse_occ_symbol
@@ -242,6 +247,7 @@ from tbot.risk.order import Leg, OrderIntent, OrderType, Side
 
 __all__ = [
     "CLEAR_ABSENT_UNSETTLED_ENV",
+    "PAPER_ENDPOINTS",
     "PROTECTIVE_ORDERS_KEY",
     "PROTECTIVE_ORDER_TYPE",
     "PROTECTIVE_TIME_IN_FORCE",
@@ -262,6 +268,25 @@ VENUE = "webull"
 
 DEFAULT_ENDPOINT = "api.sandbox.webull.com"
 DEFAULT_REGION = "us"
+
+PAPER_ENDPOINTS = frozenset({DEFAULT_ENDPOINT})
+"""The only hosts this adapter will send an order to. Paper, and nothing else.
+
+``webull_armed`` is read before ``load_dotenv`` so that no file can point this
+system at a real market -- and ``WEBULL_ENDPOINT`` was read after it, off the
+merged environment, and passed to ``add_endpoint`` unchecked. One line in
+``.env`` moved a host-armed paper bot onto ``api.webull.com``; the registry row
+says ``real_money=False``, so ``TBOT_ALLOW_REAL_MONEY`` was never asked either.
+A real-money host belongs here only by a reviewed change to this line, never by
+a file.
+"""
+
+_EARLIEST_FEE_DATE = min(s.effective_from for s in SCHEDULES)
+"""The first day any fee schedule this system holds is in force.
+
+A fill time before it cannot be priced -- ``schedule_for`` raises -- so
+``_filled_at`` treats one as unreadable rather than letting it through.
+"""
 
 CONNECT_TIMEOUT_S = 2.0
 READ_TIMEOUT_S = 4.0
@@ -430,6 +455,18 @@ never collide with an engine key -- those look like ``entry|2026-09-22|...#0``
 """
 
 
+def _strike_text(strike: float) -> str:
+    """A strike as the venue's ``strike_price``: every digit, no exponent.
+
+    Not ``f"{strike:g}"``, which keeps six significant digits and sent 1037.125
+    as ``"1037.12"`` -- past a round-trip guard that checks the parsed float,
+    not this string. ``str`` of a float is its shortest exact repr, and an OCC
+    strike is whole thousandths, so nothing here rounds. 360.0 is still
+    ``"360"`` and 2.5 still ``"2.5"``, the shapes the venue has accepted.
+    """
+    return format(Decimal(str(strike)).normalize(), "f")
+
+
 def _reconciled_key(coid: str) -> str:
     """The venue-anchored key for a client order id."""
     return f"{RECONCILED_KEY_PREFIX}:{coid}"
@@ -477,6 +514,12 @@ class _Unsettled:
 
 
 _HEALTH_DETAIL_CHARS = 180
+"""How much of a liveness failure reaches the panel.
+
+`VenueStatus.detail` is clipped to 200 by `app._venue_status` and rendered on
+one line beside the chip, so anything past this is invisible anyway. 180 leaves
+room for the prefix `reconcile: ` that the other writer adds.
+"""
 
 _BALANCE_REFRESH_S = 300.0
 """How stale the venue's own balance may be before it is asked for again.
@@ -484,12 +527,6 @@ _BALANCE_REFRESH_S = 300.0
 Five minutes. It is display-only -- nothing decides on it -- and it moves only
 when we trade, so asking every cycle would put a second network round trip on
 the critical path before every tick to refresh a number no rule reads.
-"""
-"""How much of a liveness failure reaches the panel.
-
-`VenueStatus.detail` is clipped to 200 by `app._venue_status` and rendered on
-one line beside the chip, so anything past this is invisible anyway. 180 leaves
-room for the prefix `reconcile: ` that the other writer adds.
 """
 
 POLL_INTERVAL_S = 0.35
@@ -671,8 +708,10 @@ def webull_credentials(env: Mapping[str, str]) -> dict[str, str] | None:
         "app_key": key,
         "app_secret": secret,
         "account_id": account,
-        "endpoint": (env.get("WEBULL_ENDPOINT") or DEFAULT_ENDPOINT).strip(),
-        "region": (env.get("WEBULL_REGION") or DEFAULT_REGION).strip(),
+        # Strip *then* default: `or` ahead of `strip` turned a blank line into
+        # the host "".
+        "endpoint": (env.get("WEBULL_ENDPOINT") or "").strip() or DEFAULT_ENDPOINT,
+        "region": (env.get("WEBULL_REGION") or "").strip() or DEFAULT_REGION,
     }
 
 
@@ -934,6 +973,16 @@ class WebullBroker(Broker):
     ):
         if not (app_key and app_secret and account_id):
             raise BrokerError("webull: credentials are incomplete")
+        endpoint = (endpoint or "").strip().lower()
+        if endpoint not in PAPER_ENDPOINTS:
+            # Both constructors in `src` -- `app._live_broker` and
+            # `registry._webull_sandbox` -- catch this, log it and return None,
+            # so a refused host is a venue that stays off, not a failed boot.
+            raise BrokerError(
+                f"webull: endpoint {endpoint!r} is not a paper host "
+                f"({', '.join(sorted(PAPER_ENDPOINTS))}); this adapter is "
+                f"registered real_money=False and a file may not point it at "
+                f"a real market")
         self._app_key = app_key
         self._app_secret = app_secret
         self._account_id = account_id
@@ -1284,7 +1333,7 @@ class WebullBroker(Broker):
                 f"deliverable is not 100 shares")
         return {
             "symbol": root,
-            "strike_price": f"{strike:g}",
+            "strike_price": _strike_text(strike),
             "option_expire_date": expiry.isoformat(),
             "instrument_type": "OPTION",
             "option_type": "CALL" if right == "C" else "PUT",
@@ -1391,6 +1440,14 @@ class WebullBroker(Broker):
             # This decision was already sent and its fate was never established.
             # Re-reading it is the only safe move: placing it again would be the
             # duplicate the whole idempotency scheme exists to refuse.
+            #
+            # Dated by the decision that sent it, not by this retry: the engine
+            # restamps `intent.submitted_at` every cycle, and `_settle_one` --
+            # the reconcile road out of this same register -- already reads the
+            # context. A retry hours later filed the order under its own clock.
+            context = self._unsettled_context.get(coid)
+            if context is not None and context.submitted_at is not None:
+                ts = context.submitted_at
             settled = self._settle_unknown(coid, intent, idempotency_key, ts)
             if settled is not None:
                 return settled
@@ -1433,6 +1490,17 @@ class WebullBroker(Broker):
                     coid, intent, idempotency_key, ts, order, deadline)
 
         if order is not None and order.is_terminal:
+            if failure is not None:
+                # Handed back all the same: a timeout on the place is not proof
+                # nothing landed, and this adapter cannot tell a place that did
+                # from a venue refusing a repeated id -- an answer nobody has
+                # measured. The exception is the only evidence of which, and it
+                # was dropped here without a line.
+                log.warning(
+                    "webull: place of %s raised %s: %s, and the venue then "
+                    "reported a %s order under that id; it is taken as this "
+                    "placement's outcome", coid, type(failure).__name__,
+                    failure, order.status)
             self._record(order)
             return order
 
@@ -1546,6 +1614,13 @@ class WebullBroker(Broker):
             return self._read_response(resp, intent, key, coid, ts)
         except BrokerError as exc:
             log.debug("webull poll of %s unreadable: %s", coid, exc)
+            return None
+        except Exception as exc:
+            # Not a refusal this adapter wrote, so something in the row broke a
+            # reader -- the fill time above was one. It is still one missing
+            # observation, and it is said at WARNING because nobody listed it.
+            log.warning("webull poll of %s unreadable: %s: %s",
+                        coid, type(exc).__name__, exc)
             return None
 
     # ------------------------------------------------------------- responses
@@ -1752,10 +1827,37 @@ class WebullBroker(Broker):
             # Milliseconds if it is far too large to be seconds.
             if epoch > 1e11:
                 epoch /= 1000.0
-            return dt.datetime.fromtimestamp(epoch, dt.UTC)
+            # **A number is not an instant until the calendar can hold it.**
+            # "0" is 1970, a microsecond stamp is the year 58695, "nan" and
+            # "inf" are not years at all -- and each one raised a ValueError or
+            # OverflowError that no caller catches, out of `_poll` inside
+            # `submit`'s `finally` and out of `reconcile`, which gates every
+            # cycle after a restart. None has been seen live; the live stamp is
+            # milliseconds and is read above. Unreadable means the engine's
+            # clock, exactly as it already did for an unparseable string.
+            if not math.isfinite(epoch) or epoch <= 0:
+                return fallback
+            try:
+                parsed = dt.datetime.fromtimestamp(epoch, dt.UTC)
+            except (ValueError, OverflowError, OSError):
+                return fallback
         if parsed.tzinfo is None:
             log.warning("webull sent a fill time with no zone (%r); the "
                         "engine's own clock is used instead", raw)
+            return fallback
+        try:
+            # The market's date, not the UTC one: that is what
+            # `schedule_for(market_date(...))` is asked about next, and 02:00
+            # UTC on New Year's Day is still the old year in New York.
+            day: dt.date | None = market_date(parsed)
+        except (ValueError, OverflowError):
+            day = None
+        if day is None or day < _EARLIEST_FEE_DATE:
+            # A fill before the first fee schedule this system knows is a fill
+            # it has no price for -- and no account that could have made it.
+            log.warning("webull sent a fill time of %r, before any fee "
+                        "schedule this system holds; the engine's own clock "
+                        "is used instead", raw)
             return fallback
         return parsed
 
@@ -2255,7 +2357,7 @@ class WebullBroker(Broker):
                 f"deliverable is not 100 shares")
         contract = {
             "symbol": root,
-            "strike_price": f"{strike:g}",
+            "strike_price": _strike_text(strike),
             "option_expire_date": expiry.isoformat(),
             "instrument_type": "OPTION",
             "option_type": "CALL" if right == "C" else "PUT",
