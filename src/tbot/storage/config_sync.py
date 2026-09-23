@@ -52,6 +52,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from tbot.config import DEFAULTS, enforce_profile, env_set_keys, load_config
+from tbot.storage.config_table import _check_relations
 
 log = logging.getLogger(__name__)
 
@@ -142,6 +143,7 @@ def apply_overlay(config: Mapping[str, Any], overlay: Mapping[str, Any], *,
     if not overlay:
         return enforce_profile(merged, env)
 
+    offered: set[str] = set(overlay)
     try:
         pinned = env_set_keys(env)
         usable = {k: v for k, v in overlay.items() if k not in pinned}
@@ -153,11 +155,55 @@ def apply_overlay(config: Mapping[str, Any], overlay: Mapping[str, Any], *,
         for line in describe(drift(config, usable)):
             log.warning("%s", line)
         merged.update(usable)
+        offered = set(usable)
     except Exception as exc:                        # pragma: no cover - guard
         log.warning("could not reconcile the settings table (%s); using it "
                     "unchanged", type(exc).__name__)
         merged.update(overlay)
-    return enforce_profile(merged, env)
+    merged = enforce_profile(merged, env)
+    return _keep_orderings(merged, config, offered, env)
+
+
+def _keep_orderings(merged: dict[str, Any], config: Mapping[str, Any],
+                    offered: set[str],
+                    env: Mapping[str, str] | None) -> dict[str, Any]:
+    """Judge ``RELATIONS`` again, on what the bot will actually run with.
+
+    ``validate_overlay`` judged the rows before this module had spoken, and a
+    pair of rows in order with each other is accepted as a pair. Then two
+    things here can move ONE half of it: a row the environment pins is dropped,
+    and prod's ceiling clamps what is left. Measured 2026-09-23 through the
+    composition ``build`` runs: ``TBOT_OPENING_DRIVE_START_MIN=50`` over rows
+    20/40 ran a drive window of 50 to 40; ``TBOT_PROFILE=prod`` over rows
+    30/40 ran 30 to 28. Both empty, both accepted without a word -- the silent
+    failure ``RELATIONS`` exists to refuse.
+
+    A row that breaks an ordering here is refused with the same rule and the
+    same words as before, and the value standing before the table spoke stands
+    again. Only rows are refused: the environment and the profile are not this
+    function's to overrule. Never raises -- this runs inside ``build`` at every
+    start.
+    """
+    try:
+        probe = {k: merged[k] for k in offered if k in merged}
+        complaints: list[str] = []
+        _check_relations(probe, merged, complaints)
+        refused = sorted(k for k in offered if k in merged and k not in probe)
+        if not refused:
+            return merged
+        for line in complaints:
+            log.warning("settings row %s (judged after the environment and the "
+                        "profile had their say)", line)
+        for key in refused:
+            if key in config:
+                merged[key] = config[key]
+            else:
+                merged.pop(key, None)
+        return enforce_profile(merged, env)
+    except Exception as exc:                        # pragma: no cover - guard
+        log.warning("could not re-check the settings orderings (%s); the "
+                    "merged configuration stands", type(exc).__name__)
+        return merged
 
 
 # ----------------------------------------------------------------- clearing
