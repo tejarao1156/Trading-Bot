@@ -117,11 +117,36 @@ def test_r3_rejects_a_cheap_contract():
     assert "R3" in d.reason_codes
 
 
-def test_r3_premium_floor_does_not_apply_to_a_short_leg():
+def test_r3_premium_floor_on_the_short_leg_would_refuse_every_wide_debit_spread():
     """The short leg of a wide spread is always cheaper. A blanket floor would
-    make the very instrument the friction data recommends impossible."""
-    v = next(v for v in evaluate(debit_spread(), ctx()).verdicts if v.rule == "R3")
-    assert v.passed
+    make the very instrument the friction data recommends impossible.
+
+    This test used the ``debit_spread`` fixture, whose short leg is 0.60/0.62
+    -- mid $0.61, already above the $0.50 floor -- so it passed with the
+    exemption deleted (mutant ``if mid < min_prem:`` survived the full suite).
+    The short leg here is sized from config to sit *below* the premium floor
+    while staying inside the spread and open-interest limits, so the only thing
+    between it and an R3 refusal is the short-leg exemption.
+    """
+    cfg = load_config(env={})
+    mid = cfg["min_premium"] * 0.6
+    half = mid * cfg["max_spread_fraction"] * 0.25      # spread well inside the limit
+    cheap = dict(strike=400.0, occ_symbol="TSLA260918C00400000",
+                 bid=round(mid - half, 4), ask=round(mid + half, 4), last=mid,
+                 delta=0.04, open_interest=cfg["min_open_interest"] * 5)
+    assert quote(**cheap).mid < cfg["min_premium"], "fixture no longer below the floor"
+
+    lo = quote(strike=380.0, occ_symbol="TSLA260918C00380000", bid=1.38, ask=1.42)
+    spread = debit_spread(legs=[Leg(quote=lo, side=Side.BUY),
+                                Leg(quote=quote(**cheap), side=Side.SELL)],
+                          limit_price=round(1.42 - (mid - half), 2))
+    v = next(v for v in evaluate(spread, ctx()).verdicts if v.rule == "R3")
+    assert v.passed, f"R3 refused a spread whose only sub-floor leg is the short one: {v}"
+
+    # The other direction: the same contract bought outright is still refused,
+    # so the floor itself has not been switched off to make the above pass.
+    bought = single_leg(quote=quote(**cheap), limit_price=round(mid + half, 2))
+    assert "R3" in evaluate(bought, ctx()).reason_codes
 
 
 def test_r3_still_rejects_an_illiquid_short_leg():
@@ -399,6 +424,40 @@ def test_r15_caps_total_deployed_capital():
     assert "R15" in d.reason_codes, (
         f"R15 did not fire at {over:.0%} deployed against a "
         f"{cfg['max_total_exposure_fraction']:.0%} ceiling; got {d.reason_codes}")
+
+
+def test_r15_ignoring_the_arriving_orders_debit_lets_it_push_past_the_ceiling():
+    """The account sits *under* the ceiling and this order is what takes it over.
+
+    ``test_r15_caps_total_deployed_capital`` starts the account already over
+    the ceiling, so it cannot tell whether R15 counts the order it is judging:
+    mutant ``deployed + intent.net_debit > ...`` -> ``deployed > ...`` survived
+    the full suite. That is exactly the 88% case -- each order looked fine
+    against what was already deployed.
+    """
+    cfg = load_config(env={})
+    equity = 5000.0
+    ceiling = equity * cfg["max_total_exposure_fraction"]
+    order = single_leg()
+    assert order.net_debit > 100.0, "fixture order too small to cross a $100 gap"
+
+    def with_headroom(headroom: float) -> AccountState:
+        return account(equity=equity, cash=equity - (ceiling - headroom),
+                       buying_power=equity, maintenance_excess=equity,
+                       open_positions=1)
+
+    # $100 of room, $142 order: under the ceiling before, over it after.
+    tight = with_headroom(100.0)
+    assert tight.equity - tight.cash < ceiling
+    d = evaluate(order, ctx(account=tight))
+    assert "R15" in d.reason_codes, (
+        f"R15 let a ${order.net_debit:,.0f} order through ${100:,.0f} of headroom "
+        f"under a {cfg['max_total_exposure_fraction']:.0%} ceiling; got {d.reason_codes}")
+
+    # The other direction: with room for the order, R15 must not refuse it.
+    roomy = with_headroom(order.net_debit + 50.0)
+    v = next(v for v in evaluate(order, ctx(account=roomy)).verdicts if v.rule == "R15")
+    assert v.passed, f"R15 refused an order that fits under the ceiling: {v}"
 
 
 def test_r15_allows_an_empty_account():
