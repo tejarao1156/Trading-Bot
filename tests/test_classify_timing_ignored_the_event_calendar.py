@@ -70,14 +70,46 @@ def _cluster(event_class: EventClass, at: dt.datetime,
                        event_class=event_class)
 
 
-def test_the_instants_are_where_the_tests_say_they_are():
-    """Guards the fixtures: every claim below rests on these being right."""
+def test_timing_ignored_the_calendar_the_blackout_reads():
+    """The finding as an invariant: timing reads the calendar the engine does.
+
+    ``explain`` BLOCKS on ``is_in_event_window``; ``classify_timing`` is meant to
+    colour unplaceable news from the same calendar at the same instant. Swept
+    every 15 minutes across September and October 2026 -- two jobs reports, two
+    CPI pre-opens, two FOMC afternoons, the Q3 deliveries and the four-day
+    earnings window -- an UNCLASSIFIED story must be SCHEDULED exactly when the
+    blackout is open and UNKNOWN exactly when it is not. Before the fix every
+    in-window instant came back UNKNOWN; colouring without the window check, or
+    reading a narrower default calendar than the blackout does, fails the other
+    half.
+
+    The named instants the other tests use are checked first, because every
+    claim below rests on them being where their comments say.
+    """
     schedule = TSLA_SCHEDULE + MACRO_SCHEDULE
     assert is_in_event_window(IN_EARNINGS, schedule).name == "Q3 2026 earnings"
     assert is_in_event_window(IN_FOMC, schedule).kind == "macro"
     assert is_in_event_window(IN_CPI_PREOPEN, schedule).name.startswith("CPI")
     assert is_in_event_window(OUTSIDE, schedule) is None
     assert is_in_event_window(FOMC_DAY_AFTER_WINDOW, schedule) is None
+
+    start = dt.datetime(2026, 9, 1, tzinfo=dt.UTC)
+    inside = outside = 0
+    disagreements = []
+    for step in range(61 * 96):
+        at = start + dt.timedelta(minutes=15 * step)
+        window = is_in_event_window(at)
+        timing = classify_timing(_cluster(EventClass.UNCLASSIFIED, at), now=at)
+        expected = Timing.SCHEDULED if window else Timing.UNKNOWN
+        if window:
+            inside += 1
+        else:
+            outside += 1
+        if timing is not expected:
+            disagreements.append((at.isoformat(), window and window.name, timing))
+    # The sweep must actually cross both kinds of instant, or it proves nothing.
+    assert inside > 100 and outside > 100, (inside, outside)
+    assert not disagreements, disagreements[:5]
 
 
 @pytest.mark.parametrize("at", [IN_EARNINGS, IN_FOMC, IN_CPI_PREOPEN],
@@ -117,9 +149,26 @@ def test_a_window_does_not_make_a_surprise_scheduled(event_class):
 
 
 @pytest.mark.parametrize("event_class", sorted(SCHEDULED_CLASSES))
-def test_scheduled_classes_are_scheduled_with_or_without_a_window(event_class):
-    for at in (IN_EARNINGS, OUTSIDE):
-        assert classify_timing(_cluster(event_class, at), now=at) is Timing.SCHEDULED
+def test_window_gating_scheduled_classes_would_buy_into_priced_news(event_class):
+    """The dead branch has a second, wrong fix: make it live.
+
+    The branch this finding removed read ``SCHEDULED_CLASSES and a window``, as
+    if a deliveries or macro story were scheduled only inside its window. The
+    tempting repair of a dead branch is to delete the unconditional line after
+    it so the branch "does something". That turns every such story outside a
+    window into UNKNOWN -- and ``explain`` lets UNKNOWN trade, where SCHEDULED
+    is WATCH with an "already priced" blocker. A 0.90 story about deliveries
+    published the day after the window closes would then be bought. Class is
+    decided first, window or not, and the reading says why.
+    """
+    for at in (IN_EARNINGS, OUTSIDE, FOMC_DAY_AFTER_WINDOW):
+        timing = classify_timing(_cluster(event_class, at), now=at)
+        assert timing is Timing.SCHEDULED, (event_class, at)
+    reading = explain(0.9, direction="up", timing=classify_timing(
+        _cluster(event_class, OUTSIDE), now=OUTSIDE), components={},
+        sources=["x"], data=None, in_event_window=None)
+    assert reading.action not in (Action.SMALL, Action.NORMAL)
+    assert any("already priced" in b for b in reading.blockers)
 
 
 def _class_only_timing(event_class: EventClass) -> Timing:
