@@ -134,6 +134,74 @@ def _no_answer(deadline: float) -> Exception:
         f"no answer within {deadline:g}s; connection dropped")
 
 
+MAX_STATEMENT_BYTES = 512 * 1024
+"""The most one mirror statement may carry, on the wire.
+
+Every statement now has a deadline (``statement_deadline_s``), and the deadline
+counts the send as well as the wait: psycopg's ``wait`` bounds the whole
+generator. A batch too large to cross the uplink inside it would be cut off,
+the cursor would not move, and the next cycle would build the same batch and be
+cut off again -- a table stalled for ever by a guard meant to protect the loop.
+Row widths are data, not code, so the batch is bounded by bytes here rather
+than trusted to stay small.
+
+512 KiB crosses a 1 Mbit/s uplink in 4.2 s, a quarter of the deadline. Measured
+on the live ledger 2026-09-23: the widest 500 consecutive rows the tail can
+send are 145.6 KiB of values (``rejection``); the widest 500 rows of any table,
+consecutive or not, 193.8 KiB. So today's batches go as one statement, as
+before. A single row wider than this is still sent, alone.
+"""
+
+_STATEMENT_HEADER_RESERVE = 8 * 1024
+"""Kept back from ``MAX_STATEMENT_BYTES`` for the SQL around the values: the
+column list and the ``ON CONFLICT ... DO UPDATE SET`` clause, 1,108 bytes for
+the widest mirrored table (``fill``, 20 columns), measured 2026-09-23."""
+
+
+def _wire_bytes(row: dict) -> int:
+    """An upper estimate of what one row adds to a multi-row INSERT.
+
+    Each value costs its text, a 4-byte length in the Bind message and a
+    ``$nnnnn, `` placeholder; each row adds ``(``, ``)`` and ``, ``.
+
+    Never raises: it runs outside ``_send``'s error handling, on the loop
+    thread, so a value it cannot size is sized by its ``str``.
+    """
+    total = 4
+    for v in row.values():
+        if v is None:
+            size = 0
+        elif isinstance(v, (bytes, bytearray, memoryview)):
+            size = len(v)
+        else:
+            try:
+                text = json.dumps(v) if isinstance(v, (dict, list)) else str(v)
+            except (TypeError, ValueError):
+                text = str(v)
+            size = len(text.encode("utf-8", "replace"))
+        total += size + 12
+    return total
+
+
+def _batches(payload: list[dict], max_rows: int,
+             max_bytes: int) -> list[list[dict]]:
+    """Split ``payload`` into statements of at most ``max_rows`` rows and
+    ``max_bytes`` estimated bytes, in order. Never an empty batch."""
+    out: list[list[dict]] = []
+    batch: list[dict] = []
+    size = 0
+    for row in payload:
+        n = _wire_bytes(row)
+        if batch and (len(batch) >= max_rows or size + n > max_bytes):
+            out.append(batch)
+            batch, size = [], 0
+        batch.append(row)
+        size += n
+    if batch:
+        out.append(batch)
+    return out
+
+
 LEDGER_BUDGET_ROWS = 500
 """Rows copied per cycle, at most.
 
@@ -413,8 +481,11 @@ class PostgresMirror:
     ``SHOW statement_timeout`` still answers ``2min``.
 
     15 s against measured work: the schema probes take 0.06 s median and 0.19 s
-    worst, and the largest statement the tail builds from the live ledger is
-    about 343 KiB, under 3 s on a 1 Mbit/s uplink. A statement that misses it
+    worst. The largest statement the tail can build is bounded by
+    ``MAX_STATEMENT_BYTES`` (512 KiB, 4.2 s on a 1 Mbit/s uplink); from the live
+    ledger 2026-09-23 it is 145.6 KiB of values (``rejection``, 500
+    consecutive rows), about 183 KiB with framing by ``_wire_bytes``'s estimate
+    and 1.5 s at 1 Mbit/s. A statement that misses it
     drops the connection and trips the breaker, so a stall costs one deadline
     per outage rather than one per call site."""
     retry_base_s: float = 60.0
@@ -975,11 +1046,12 @@ class PostgresMirror:
         worse outcome than stopping and saying so.
         """
         # Bounded so one statement stays inside Postgres' 65,535-parameter
-        # limit with room to spare.
+        # limit with room to spare, and inside the statement deadline on a
+        # slow uplink (`MAX_STATEMENT_BYTES`).
         chunk = max(1, 5000 // max(1, len(payload[0])))
         sent = 0
-        for start in range(0, len(payload), chunk):
-            batch = payload[start:start + chunk]
+        for batch in _batches(payload, chunk,
+                              MAX_STATEMENT_BYTES - _STATEMENT_HEADER_RESERVE):
             try:
                 self._insert_many(spec.table, batch, key, spec.refresh)
                 self.stalled.pop(spec.table, None)

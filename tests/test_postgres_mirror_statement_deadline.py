@@ -40,12 +40,20 @@ class _FakePostgres:
 
     ``reply_after=None`` never answers a statement: the shape of a connection
     that went silent after the query left this machine.
+
+    ``uplink_bytes_per_s`` holds each reply back until the statement could have
+    crossed an uplink of that speed, so a large statement takes as long as it
+    would on the wire. ``statement_bytes`` records every statement's size as it
+    arrived, protocol framing included.
     """
 
-    def __init__(self, reply_after: float | None) -> None:
+    def __init__(self, reply_after: float | None,
+                 uplink_bytes_per_s: float | None = None) -> None:
         self.reply_after = reply_after
+        self.uplink_bytes_per_s = uplink_bytes_per_s
         self.connections = 0
         self.statements = 0
+        self.statement_bytes: list[int] = []
         self._clients: list[socket.socket] = []
         self._server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -115,6 +123,7 @@ class _FakePostgres:
             out += self._msg(b"Z", b"I")
             client.sendall(out)
             pending: list[bytes] = []
+            size = 0
             while True:
                 kind = self._read(client, 1)
                 (length,) = struct.unpack("!I", self._read(client, 4))
@@ -122,12 +131,17 @@ class _FakePostgres:
                 if kind == b"X":
                     return
                 pending.append(kind)
+                size += 1 + length
                 if kind not in (b"S", b"Q"):
                     continue
                 self.statements += 1
+                self.statement_bytes.append(size)
                 if self.reply_after is None:
                     continue                       # silent: never answers
                 time.sleep(self.reply_after)
+                if self.uplink_bytes_per_s:
+                    time.sleep(size / self.uplink_bytes_per_s)
+                size = 0
                 reply = b""
                 for k in pending:
                     reply += {b"P": self._msg(b"1"), b"B": self._msg(b"2"),
@@ -243,8 +257,8 @@ def test_a_statement_answered_inside_the_deadline_is_not_cut_off(tmp_path):
     """The deadline must not refuse a mirror write that is merely slow.
 
     Scaled: a reply after 0.3s against a 2s deadline. The live figures it
-    stands for are a 55 ms round trip and a largest statement of ~343 KiB,
-    against the 15 s default.
+    stands for are a 55 ms round trip and a largest statement of 145.6 KiB
+    (measured on the live ledger 2026-09-23), against the 15 s default.
     """
     server = _FakePostgres(reply_after=0.3)
     try:
@@ -266,15 +280,121 @@ def test_a_statement_answered_inside_the_deadline_is_not_cut_off(tmp_path):
         server.close()
 
 
-def test_the_default_deadline_clears_the_largest_measured_statement():
-    """15 s: well inside a 60 s cycle, and far above any statement measured.
+ASSUMED_WORST_UPLINK_BITS_S = 1_000_000
+"""The slowest uplink the deadline is sized for: 1 Mbit/s, a poor hotel Wi-Fi
+or a tethered phone on one bar. An assumption, stated, not a measurement."""
 
-    Measured 2026-09-23: schema probes 0.06 s median, 0.19 s worst; the largest
-    statement the tail can build from the live ledger is ~343 KiB
-    (``order_events``, 500 rows), under 3 s even on a 1 Mbit/s uplink.
+
+def _ledger_with_rejections(tmp_path, rows: int, row_bytes: int):
+    """A real ledger (``connect`` + ``migrate``) holding ``rows`` rejections,
+    each carrying about ``row_bytes`` bytes of values."""
+    from tbot.storage.db import connect, migrate
+
+    ledger = connect(tmp_path / "ledger.sqlite3")
+    migrate(ledger)
+    fixed = len(NOW) * 2 + len("R14") + 5             # as_of, recorded_at, id
+    pad = "x" * max(0, row_bytes - fixed - 5)
+    ledger.executemany(                    # distinct: the natural key is unique
+        "INSERT INTO rejection (as_of, rule_code, detail, contract_id, "
+        "recorded_at) VALUES (?, 'R14', ?, NULL, ?)",
+        [(NOW, f"{i:05d}{pad}", NOW) for i in range(rows)])
+    return ledger
+
+
+def _mirror_against(server, tmp_path, ledger, deadline_s: float):
+    """A mirror whose schema probes are answered from the local schema.
+
+    The fake server speaks only enough protocol to accept statements, so the
+    two catalogue probes are answered here: every mirrored table exists with
+    its local columns and a unique key on its own key. Everything after the
+    probes -- the tail, the batching, the INSERT on the wire -- is the real
+    path.
     """
-    m = PostgresMirror(dsn=None)
-    assert 10.0 <= m.statement_deadline_s <= 20.0
+    from tbot.storage.postgres import LEDGER_TABLES
+
+    m = PostgresMirror(dsn=server.dsn, queue_path=tmp_path / "q.db",
+                       statement_deadline_s=deadline_s)
+    columns = {spec.table: {r[1] for r in ledger.execute(
+        f"PRAGMA table_info({spec.table})")} for spec in LEDGER_TABLES}
+    m._columns_in_postgres = lambda: columns
+    m._unique_in_postgres = lambda: {spec.table: {spec.key}
+                                     for spec in LEDGER_TABLES}
+    m._ensure_schema = lambda: True
+    return m
+
+
+def test_a_batch_too_large_for_the_deadline_is_cut_off_every_cycle_for_ever(
+        tmp_path):
+    """The deadline counts the send, so the statement must fit inside it.
+
+    psycopg's ``wait`` bounds the whole statement, upload included. A batch too
+    large to cross the uplink inside the deadline is cut off, its cursor does
+    not move, and the next cycle builds the same batch and is cut off again: a
+    table stalled for ever by the guard meant to protect the loop. Row widths
+    are data, so nothing but the mirror itself can keep a batch small.
+
+    Measured here, not assumed: 500 rejections of 5 KiB each (about 2.6 MB)
+    are tailed through a local Postgres that holds each reply back until the
+    statement could have crossed a 1 Mbit/s uplink, scaled 16x in speed and
+    deadline alike so the test takes about a second. The live ledger's widest
+    500 consecutive rows were 145.6 KiB on 2026-09-23; this is eighteen times
+    that.
+    """
+    from tbot.storage.postgres import MAX_STATEMENT_BYTES
+
+    scale = 16.0
+    default = PostgresMirror(dsn=None).statement_deadline_s
+    server = _FakePostgres(
+        reply_after=0.0,
+        uplink_bytes_per_s=ASSUMED_WORST_UPLINK_BITS_S / 8 * scale)
+    ledger = _ledger_with_rejections(tmp_path, rows=500, row_bytes=5 * 1024)
+    try:
+        m = _mirror_against(server, tmp_path, ledger, default / scale)
+        finished, copied, took = _run_bounded(lambda: m.mirror_local(ledger),
+                                              30.0)
+        assert finished
+        largest = max(server.statement_bytes)
+        at_worst_uplink_s = largest * 8 / ASSUMED_WORST_UPLINK_BITS_S
+        assert largest <= MAX_STATEMENT_BYTES, (
+            f"a {largest / 1024:.0f} KiB statement went on the wire; the bound "
+            f"is {MAX_STATEMENT_BYTES / 1024:.0f} KiB")
+        assert at_worst_uplink_s < default, (
+            f"the largest statement ({largest / 1024:.0f} KiB) needs "
+            f"{at_worst_uplink_s:.1f}s at 1 Mbit/s against a {default:g}s "
+            f"deadline")
+        assert m.last_error is None, m.last_error
+        assert copied == 500, (
+            f"{copied} of 500 rows copied in {took:.2f}s; a statement the "
+            f"uplink could not carry inside the deadline was cut off")
+        assert m.status()["connected"] is True
+        assert not m.stalled, m.stalled
+    finally:
+        server.close()
+        ledger.close()
+
+
+def test_a_batch_as_wide_as_the_live_ledger_still_goes_as_one_statement(
+        tmp_path):
+    """Requirement zero, the other side: the byte bound must not shred today's
+    batches into many round trips to us-west-2.
+
+    500 rejections at 397 bytes, the widest rejection row in the live ledger on
+    2026-09-23 (500 of them is wider than any 500 the ledger holds). One
+    statement, as before the bound existed.
+    """
+    server = _FakePostgres(reply_after=0.0)
+    ledger = _ledger_with_rejections(tmp_path, rows=500, row_bytes=397)
+    try:
+        m = _mirror_against(server, tmp_path, ledger, 15.0)
+        finished, copied, _ = _run_bounded(lambda: m.mirror_local(ledger), 10.0)
+        assert finished and copied == 500
+        assert m.last_error is None, m.last_error
+        assert server.statements == 1, (
+            f"500 live-width rows went up in {server.statements} statements "
+            f"of {[round(b / 1024) for b in server.statement_bytes]} KiB")
+    finally:
+        server.close()
+        ledger.close()
 
 
 # ------------------------------------------------ a silent idle connection
