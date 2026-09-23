@@ -35,7 +35,7 @@ import math
 from dataclasses import replace
 
 from tbot.broker.base import Broker, BrokerError, Fill, OrderStatus, PlacedOrder
-from tbot.broker.fees import round_trip_fees, schedule_for
+from tbot.broker.fees import schedule_for
 from tbot.compute.timeto import market_date
 from tbot.risk.order import OrderIntent, Side
 
@@ -102,6 +102,26 @@ class SimulatedBroker(Broker):
         clock: dt.datetime | None = None,
         corrected_marks: object = None,
     ):
+        # Refused here, at construction, rather than at the first fill: a bad
+        # knob must stop the broker being built, not surface mid-order. No
+        # production caller passes any of these (``app.build`` and the lab
+        # construct with defaults), so the check can only ever refuse a value
+        # that would have made the simulator kinder than a venue or made cash
+        # NaN. ``schedule_for`` enforces the same rule on the costs at fill
+        # time, for every venue.
+        for name, cost in (("commission_per_contract", commission_per_contract),
+                           ("venue_fee_per_contract", venue_fee_per_contract)):
+            if cost is not None and not (math.isfinite(cost) and cost >= 0.0):
+                raise ValueError(
+                    f"{name} must be a finite, non-negative number, got {cost}")
+        # A ratio above one filled 6 contracts of a 3-lot order and left a
+        # remainder of -3; NaN compares False with everything and slips any
+        # range check written the other way round, so the range is stated as
+        # the thing that must hold.
+        if partial_fill_ratio is not None and not (
+                math.isfinite(partial_fill_ratio) and 0.0 < partial_fill_ratio <= 1.0):
+            raise ValueError(
+                f"partial_fill_ratio must be in (0, 1], got {partial_fill_ratio}")
         self.crossing = crossing
         self.corrected_marks = corrected_marks
         """Optional ``() -> dict[occ, price]`` of freshness-corrected mids.
@@ -140,9 +160,6 @@ class SimulatedBroker(Broker):
     # ------------------------------------------------------------------ time
     def now(self) -> dt.datetime:
         return self._clock or dt.datetime.now(dt.UTC)
-
-    def set_clock(self, ts: dt.datetime) -> None:
-        self._clock = ts
 
     # ----------------------------------------------------------------- fills
     def _fill_price(self, leg_quote, side: Side) -> float | None:
@@ -202,6 +219,18 @@ class SimulatedBroker(Broker):
         rather than unlimited. Unknown liquidity must never become assumed
         liquidity: that is precisely the optimism this simulator exists to
         avoid. The default of one contract is deliberately pessimistic.
+
+        A NaN or infinite size is as unknown as ``None`` and is treated the
+        same. It was not: ``max(nan, 0.0)`` is NaN and ``min([qty, nan])``
+        keeps ``qty``, so the value that most plainly means "unknown" filled the
+        whole order -- ask_size=nan on a 5-lot filled 5 where ``None`` filled 1.
+
+        The answer is in order units, and a displayed size is in contracts. A
+        unit of a ratio-2 leg is two contracts, so the leg absorbs
+        ``floor(size / ratio)`` units. Comparing units with contracts filled a
+        ratio-2 leg for 6 contracts against a 3-lot offer. The assumed size is
+        contracts too, so one assumed contract is no ratio-2 unit at all. Every
+        leg production builds is ratio 1, where this is exactly the old cap.
         """
         if not self.respect_quote_size:
             return intent.quantity
@@ -209,9 +238,9 @@ class SimulatedBroker(Broker):
         for leg in intent.legs:
             q = leg.quote
             size = q.ask_size if leg.side is Side.BUY else q.bid_size
-            sizes.append(
-                float(self.assumed_size_when_unknown) if size is None else max(size, 0.0)
-            )
+            if size is None or not math.isfinite(size):
+                size = float(self.assumed_size_when_unknown)
+            sizes.append(math.floor(max(size, 0.0) / max(leg.ratio, 1)))
         return int(min([float(intent.quantity), *sizes]))
 
     # ---------------------------------------------------------------- broker
@@ -287,6 +316,9 @@ class SimulatedBroker(Broker):
 
         if self.partial_fill_ratio is not None and qty > 1:
             qty = max(1, int(qty * self.partial_fill_ratio))
+        # A partial fill is never more than the order asked for, whatever the
+        # ratio became after construction.
+        qty = min(qty, intent.quantity)
 
         # `market_date`, never `ts.date()`. `ts` is UTC-aware and the UTC date
         # is already tomorrow from 20:00 Eastern, so an evening fill was priced
@@ -352,10 +384,3 @@ class SimulatedBroker(Broker):
             total -= f.price * 100.0 * f.quantity
             total -= f.fees
         return total
-
-    @staticmethod
-    def expected_round_trip_fees(intent: OrderIntent, trade_date: dt.date) -> float:
-        avg_premium = sum(
-            (leg.quote.mid or 0.0) for leg in intent.legs
-        ) / max(len(intent.legs), 1)
-        return round_trip_fees(intent.quantity, len(intent.legs), avg_premium, trade_date)
