@@ -17,7 +17,6 @@ BLIND-RUN-BCD-W5 survivors 52, 53, 54 and 55.
   lock every other reader of it holds (55).
 """
 import datetime as dt
-from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -72,21 +71,32 @@ def test_the_watchlist_ranked_at_the_module_default_not_the_bar_in_force(
     assert body["hold_horizon_hours"] == 3.0
 
 
-def _sig(news=0.3, others=1.0):
-    return SimpleNamespace(is_actionable=False, news_factor=news, flow_factor=others,
-                           precedent_factor=1.0, regime_factor=1.0, data_factor=1.0)
+def _news_bound_watch(**kw):
+    """One NEWS-bound contract through ``build_watchlist`` itself.
+
+    Through the public builder, not ``_binding_constraint``: the bar has to be
+    FORWARDED from the caller to the sentence, and a test that hands it to the
+    inner function directly passes with the forwarding deleted.
+    """
+    from tests.test_watchlist import ASOF, SPOT, signal
+    sig = signal(news_factor=0.30, flow_factor=1.0, precedent_factor=1.0,
+                 regime_factor=1.0, data_factor=1.0)
+    watches = wl.build_watchlist([sig], spot=SPOT, asof=ASOF, **kw)
+    assert len(watches) == 1, "the fixture contract did not survive the gates"
+    return watches[0]
 
 
 def test_the_news_sentence_named_a_bar_nearly_twice_the_real_one():
-    trig, detail = wl._binding_constraint(_sig(), None, "up", act_threshold=0.40)
-    assert trig is wl.Trigger.NEWS
-    assert detail.startswith("news at 40%"), detail
+    w = _news_bound_watch(act_threshold=0.40)
+    assert w.trigger is wl.Trigger.NEWS
+    assert w.detail.startswith("news at 40%"), (
+        f"the desk acts at 0.40 and the sentence said {w.detail!r}")
 
 
 def test_the_default_bar_is_unchanged_for_callers_that_pass_none():
     """The other direction: every existing caller keeps 0.75."""
-    _trig, detail = wl._binding_constraint(_sig(), None, "up")
-    assert detail.startswith("news at 75%"), detail
+    w = _news_bound_watch()
+    assert w.detail.startswith("news at 75%"), w.detail
 
 
 # ------------------------------------------------------------------ 53

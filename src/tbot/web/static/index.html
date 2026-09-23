@@ -2362,14 +2362,37 @@ function renderFeatures(f){
 // froze on its last render while the header still said "live"
 // (BLIND-RUN-BCD-W5, survivor 19). A timed-out read is `null`, which every
 // renderer draws as "did not answer".
-const READ_TIMEOUT_MS=8000;
+//
+// The bound ends a read that will never answer; it is NOT a latency target. It
+// was 8 s, and the live process on a loaded machine answered /api/status in
+// 7.3-23.5 s and several endpoints in over 60 s (the W5-1 reviewer's
+// read-only curl, 2026-09-23; re-measured the same morning on a quieter
+// machine, the same reads took 0.002-1.1 s -- latency here is the machine's
+// load, not the endpoint's). At 8 s every refresh
+// under load would have been thrown away and the header drawn "api
+// unreachable" over an API that was answering -- the page this replaced
+// rendered those answers late, and late is better than not at all. Aborting
+// a read does not lighten the server either: the handler runs to completion
+// in its threadpool whether or not anyone is still waiting.
+const READ_TIMEOUT_MS=120000;
+// Why the last read of each path failed: "timeout", "error" or "http NNN".
+// Cleared by a good read. The header uses it to say "slow" rather than
+// "unreachable" when the API did answer, only not in time.
+const readFail={};
 async function get(p){
   try{
     const signal=(typeof AbortSignal!=="undefined"&&AbortSignal.timeout)
       ? AbortSignal.timeout(READ_TIMEOUT_MS) : undefined;
     const r=await fetch(p,{signal});
-    return r.ok?await r.json():null;
-  }catch(e){return null}
+    if(!r.ok){ readFail[p]="http "+r.status; return null; }
+    const body=await r.json();
+    delete readFail[p];
+    return body;
+  }catch(e){
+    readFail[p]=(e&&(e.name==="TimeoutError"||e.name==="AbortError"))
+      ? "timeout" : "error";
+    return null;
+  }
 }
 function chip(el,t,c){el.textContent=t;el.className="chip"+(c?" "+c:"")}
 
@@ -2709,7 +2732,18 @@ async function refresh(){
   renderLab(lb); renderPnl(pl); renderTrades(tr); renderPotential(pt);
   renderQuote(qt); renderSignals(sg); renderPrecedent(pr); renderRefusals(rf);
   renderRouter(rt); renderDrive(od); renderFreshness(fr); renderWebull(wb);
-  if(!st){chip($("c-live"),"api unreachable","dead");return}
+  if(!st){
+    // Slow is not unreachable. A read that timed out reached an API that may
+    // well be answering, and saying "unreachable" sends the operator to look
+    // for a dead process that is alive.
+    const why=readFail["/api/status"];
+    lastFail=why==="timeout"
+      ? `api slow — /api/status gave no answer in ${READ_TIMEOUT_MS/1000}s`
+      : why&&why.startsWith("http") ? `api answered ${why} for /api/status`
+      : "api unreachable";
+    chip($("c-live"),lastFail,"dead");
+    return;
+  }
   // Three states, not two. "Bot not running" used to appear during an ordinary
   // startup, before the first cycle had finished, which is exactly when the
   // operator is most likely to be looking.
@@ -3442,20 +3476,39 @@ async function refresh(){
 // (BLIND-RUN-BCD-W5, survivor 19). `tick` starts a refresh only when none is
 // running and schedules the next one when it ends; `watchRefresh` runs every
 // second and says so when the last good refresh is too old.
-let refreshing=false, lastOk=0;
-const REFRESH_STALE_S=20;
+//
+// Slow and stopped are different states and the chip says which. A refresh
+// still inside its own bound (three sequential batches, each bounded by
+// READ_TIMEOUT_MS) is the API being slow: amber, with the age of what is on
+// screen. One that ended without a good header read says why. Only a loop
+// that is neither running nor recently ended -- a frozen page -- is "not
+// refreshing". Calling a slow API "not refreshing" was the 8-second timeout's
+// failure in another form.
+let refreshing=false, lastOk=0, refreshStarted=0, refreshEnded=0, lastFail=null;
+const REFRESH_STALE_S=20, REFRESH_EVERY_MS=5000;
+const REFRESH_BUDGET_S=3*READ_TIMEOUT_MS/1000+15;
 async function tick(){
   if(refreshing) return;
-  refreshing=true;
+  refreshing=true; refreshStarted=Date.now(); lastFail=null;
   try{ await refresh(); }
-  catch(e){ /* a render fault must not stop the loop; the watchdog shows it */ }
-  finally{ refreshing=false; setTimeout(tick,5000); }
+  catch(e){ lastFail="a panel failed to draw"; /* the loop must not stop */ }
+  finally{ refreshing=false; refreshEnded=Date.now(); setTimeout(tick,REFRESH_EVERY_MS); }
 }
 function watchRefresh(now){
   if(!lastOk) return;
   const age=(now-lastOk)/1000;
-  if(age>REFRESH_STALE_S)
-    chip($("c-live"),`page not refreshing — last good read ${ago(age)} ago`,"dead");
+  if(age<=REFRESH_STALE_S) return;
+  const since=`last good read ${ago(age)} ago`;
+  if(refreshing&&(now-refreshStarted)/1000<=REFRESH_BUDGET_S)
+    chip($("c-live"),`waiting on the API — ${since}`,"warn");
+  else if(!refreshing&&refreshEnded
+          &&(now-refreshEnded)<=REFRESH_EVERY_MS+REFRESH_STALE_S*1000)
+    chip($("c-live"),`${lastFail||"last refresh drew no header"} — ${since}`,"dead");
+  else
+    chip($("c-live"),`page not refreshing — ${since}`,"dead");
 }
+// The bootstrap. It is the only thing that puts the in-flight guard and the
+// watchdog into service, so it is pinned by running the page's own scheduled
+// timers (tests/test_a_panel_that_stopped_refreshing_kept_its_last_render.py).
 tick();setInterval(()=>watchRefresh(Date.now()),1000);
 </script></body></html>

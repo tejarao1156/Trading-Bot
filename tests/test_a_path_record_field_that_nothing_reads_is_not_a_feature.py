@@ -297,15 +297,52 @@ def test_a_restatement_that_never_ran_was_drawn_as_already_matching(ledger,
     assert "did not run" in out["restate"]
 
 
-def test_a_restatement_that_ran_and_found_nothing_still_says_it_matches(tmp_path):
+def test_a_restatement_that_ran_and_found_nothing_still_says_it_matches(
+        ledger, tmp_path):
     """The other direction: an empty report from a run that happened IS the
-    finding "the stored record already matches"."""
-    rep = {"restated": [], "unchanged": ["mean_reversion"], "unmeasurable": [],
-           "dropped_from_measurement": [], "saved": False, "ran": True,
-           "why": None}
+    finding "the stored record already matches".
+
+    The report is the one ``restate_path_performance`` actually returns on a
+    real run -- the second pass over a record the first pass already restated,
+    which is exactly what every restart after the first produces. A
+    hand-written ``ran: True`` passed with the loop never setting it.
+    """
+    did = f"entry|2026-09-18|{OCC}:buy:1|1|1.96#0"
+    _fill(ledger, occ=OCC, key=did, qty=1, price=1.96, at=BASE, venue="webull")
+    _fill(ledger, occ=OCC, key="exit|0", qty=-1, price=2.75,
+          at=BASE + dt.timedelta(hours=1), venue="webull")
+    path = tmp_path / "lessons.json"
+    path.write_text(json.dumps({
+        "resolved": [{"decision_id": did,
+                      "resolved_at": (BASE + dt.timedelta(hours=2)).isoformat(),
+                      "direction": "up", "event_class": "STRUCTURAL",
+                      "sources": ["chart"], "lesson": "", "impaired": False,
+                      "provisional": False, "carried_by": "mean_reversion",
+                      "venue": "webull",
+                      "outcome": {"realised_pnl": 710.17, "friction": 6.0,
+                                  "fees": FEES * 2, "holding_s": 3600.0,
+                                  "benchmark_move": 0.01}}],
+        "observations": [], "pending": [], "entry": {}, "attributed": {},
+        "calibration": {
+            "band_floors": {}, "source_weights": {}, "class_direction": {},
+            "path_performance": {
+                "mean_reversion": {"n": 1, "wins": 1,
+                                   "net_after_costs": 710.17, "priced": 1,
+                                   "verdict": "insufficient", "needs": 29}},
+            "model_error_abs": None, "adjustments": [],
+            "updated_at": BASE.isoformat(), "observations": 1,
+            "refused_sources": {}}}))
+    loop = LearningLoop(path=path, conn=ledger)
+    loop.load()                                  # the first pass restates
+    assert loop.last_restatement["restated"], "the fixture restated nothing"
+    rep = loop.restate_path_performance()        # the second finds it matching
+    assert not rep["restated"], rep
+    assert rep["ran"] is True, "a comparison that ran did not say it ran"
+
     out = _draw(tmp_path, {"available": True, "adjustments": [], "summary": "",
                            "restatement": rep})
     assert "already matches" in out["restate"]
+    assert "did not run" not in out["restate"]
 
 
 def test_the_restatement_renderer_was_guarded_by_a_substring_only(tmp_path):

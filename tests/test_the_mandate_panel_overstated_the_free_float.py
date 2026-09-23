@@ -60,9 +60,11 @@ class _TornPortfolio:
     """
 
     def __init__(self):
+        # The book's instant holds a simulator position the loop has since
+        # closed; the live property no longer shows it.
         self.book = SimpleNamespace(
             cash=900.0, reserve=10.0, realised_pnl=5.0, fees_paid=1.0,
-            open_positions=[],
+            open_positions=[_pos("TSLA260918C00355000", "simulator", 1.50)],
             equity=lambda marks=None: 1000.0,
             float_equity=lambda marks=None: 990.0)
         self.open_positions = []
@@ -86,3 +88,8 @@ def test_the_mandate_mixed_figures_from_either_side_of_a_fill():
             m["realised"], m["fees_paid"]) == (900.0, 1000.0, 10.0, 990.0, 5.0, 1.0), (
         "the panel read the portfolio property by property, across a fill")
     assert m["equity"] - m["reserve"] == m["float_equity"]
+    # `committed_elsewhere` belongs to the same instant as the cash beside it:
+    # read off the live property it counted a book the other five figures do
+    # not describe.
+    assert m["committed_elsewhere"] == 150.0, (
+        "the elsewhere figure was read from a different instant than the cash")

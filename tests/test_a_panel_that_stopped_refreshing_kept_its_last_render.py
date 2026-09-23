@@ -186,18 +186,22 @@ __out=__els['health'].innerHTML;
 
 def test_refreshes_cannot_overlap(tmp_path):
     """``setInterval(refresh, 5000)`` with no in-flight guard let a slow
-    refresh be overtaken by the next, so an older reading could land last."""
-    # `refreshing=false` first: the page's own load-time tick is still in
-    # flight in the harness, whose fetch never answers before `__loaded`.
+    refresh be overtaken by the next, so an older reading could land last.
+
+    Through the page's OWN bootstrap and the timers it scheduled, not by
+    calling ``tick()``: the guard is only in service if the load-time line
+    starts the loop through it, and restoring ``refresh();setInterval(refresh,
+    5000)`` there passed a test that called ``tick()`` directly."""
     out = _render(tmp_path, """
-let calls=0;
-refresh=async()=>{ calls++; await new Promise(()=>{}); };
-refreshing=false;
-tick(); tick(); tick();
-await Promise.resolve();
-__out=calls;
+// The bootstrap started one refresh at load, and its reads hang.
+const atLoad=__fetches['/api/status']||0;
+for(let i=0;i<3;i++){ __fire('interval'); __fire('timeout'); await __settle(); }
+__out={atLoad, after:__fetches['/api/status']||0};
 """)
-    assert out == 1, "a second refresh started while the first was still in flight"
+    assert out["atLoad"] == 1, "the page did not start a refresh when it loaded"
+    assert out["after"] == 1, (
+        f"the page's own timers started {out['after'] - 1} more refresh(es) while "
+        f"the first was still in flight")
 
 
 def test_every_read_carries_a_timeout(tmp_path):
@@ -213,17 +217,21 @@ __out=!!(seen&&seen.signal);
 
 def test_a_page_that_has_stopped_refreshing_says_so_in_the_header(tmp_path):
     """The live chip was computed once per refresh from the server's heartbeat
-    and never aged on the client, so a frozen page kept saying ``live``."""
-    out = _render(tmp_path, f"""
-__responses={js(GOOD)};
-await refresh();
+    and never aged on the client, so a frozen page kept saying ``live``.
+
+    The page loads, its own first refresh lands, and then the loop stops -- the
+    next scheduled tick never runs. Only the timers the page itself scheduled
+    are fired, so a bootstrap that never starts the watchdog fails here."""
+    out = run_page("""
+await __settle();
 const before=__els['c-live'].textContent;
-watchRefresh(Date.now()+10*60*1000);
-__out={{before, after:__els['c-live'].textContent,
-        cls:__els['c-live'].className}};
-""")
-    assert out["before"] == "live"
-    assert "not refreshing" in out["after"]
+const realNow=Date.now; Date.now=()=>realNow()+10*60*1000;
+__fire('interval'); await __settle();
+__out={before, after:__els['c-live'].textContent,
+       cls:__els['c-live'].className};
+""", tmp_path=tmp_path, boot=GOOD)
+    assert out["before"] == "live", "the bootstrap's refresh drew no header"
+    assert "not refreshing" in out["after"], out
     assert "dead" in out["cls"]
 
 
@@ -236,3 +244,60 @@ watchRefresh(Date.now());
 __out=__els['c-live'].textContent;
 """)
     assert out == "live"
+
+
+# ------------------------------------ review of survivor 19: slow is not dead
+def test_a_slow_api_was_headlined_unreachable(tmp_path):
+    """An 8-second bound on every read, against a live process measured
+    answering ``/api/status`` in 7.3-23.5 s and several endpoints in over 60 s
+    on a loaded machine (read-only curl, 2026-09-23), threw every refresh
+    away and headlined "api unreachable" over an API that was answering."""
+    out = _render(tmp_path, """
+let ms=null; const real=AbortSignal.timeout;
+AbortSignal.timeout=(m)=>{ ms=m; return real.call(AbortSignal, m); };
+__responses={'/api/status':{live:true}};
+await get('/api/status');
+AbortSignal.timeout=real;
+__responses={'/api/status':'__TIMEOUT__'};
+await refresh();
+__out={ms, chip:__els['c-live'].textContent};
+""")
+    assert out["ms"] >= 60000, (
+        f"a read is abandoned after {out['ms'] / 1000:g}s, inside the measured "
+        f"latency of the live process")
+    assert "unreachable" not in out["chip"], (
+        "a read that timed out was headlined as an API that cannot be reached")
+    assert "slow" in out["chip"], out["chip"]
+
+
+def test_an_api_that_cannot_be_reached_still_says_unreachable(tmp_path):
+    """The other direction: a refused connection keeps its word."""
+    out = _render(tmp_path, """
+__responses={'/api/status':undefined};
+await refresh();
+__out=__els['c-live'].textContent;
+""")
+    assert out == "api unreachable"
+
+
+def test_a_slow_refresh_was_called_a_frozen_page(tmp_path):
+    """A refresh still inside its own bound is the API being slow, not the
+    page stopping. Thirty seconds into a hung read the chip said "page not
+    refreshing" -- the same wrong alarm as "unreachable", one layer up."""
+    out = run_page("""
+await __settle();                                   // the first refresh lands
+__responses={...__responses, '/api/status':'__HANG__'};
+__fire('timeout');                                  // the next tick: it hangs
+const realNow=Date.now;
+Date.now=()=>realNow()+30*1000;
+__fire('interval');
+const slow={t:__els['c-live'].textContent, c:__els['c-live'].className};
+Date.now=()=>realNow()+60*60*1000;                  // past every bound
+__fire('interval');
+__out={slow, stuck:__els['c-live'].textContent};
+""", tmp_path=tmp_path, boot=GOOD)
+    assert "not refreshing" not in out["slow"]["t"], out
+    assert "waiting on the API" in out["slow"]["t"], out
+    assert "warn" in out["slow"]["c"]
+    # The other direction: a read held past every bound IS a stopped page.
+    assert "not refreshing" in out["stuck"], out

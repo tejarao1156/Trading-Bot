@@ -51,29 +51,58 @@ const document={
 };
 const window={};
 globalThis.document=document; globalThis.window=window; globalThis.Node=Node;
-let __responses={};
+let __responses=__BOOT__;
+const __answerBoot=__BOOT_ANSWERS__;
 const __pending=new Promise(()=>{});
+// Every fetch the page makes, by path, including the ones its own load-time
+// bootstrap makes -- which is how a test sees whether the page's scheduler
+// starts overlapping refreshes.
+const __fetches={};
 globalThis.fetch=(p)=>{
   const key=String(p).split("?")[0];
-  if(!(key in __responses)) return __loaded ? Promise.resolve({ok:false, status:404,
-      json: async()=>null}) : __pending;
+  __fetches[key]=(__fetches[key]||0)+1;
+  if(!(key in __responses)) return (__loaded||__answerBoot) ? Promise.resolve({ok:false,
+      status:404, json: async()=>null}) : __pending;
   const body=__responses[key];
   if(body===undefined) return Promise.reject(new Error("network down"));
   if(body==="__HANG__") return __pending;
+  if(body==="__TIMEOUT__"){
+    const e=new Error("The operation was aborted due to timeout");
+    e.name="TimeoutError"; return Promise.reject(e);
+  }
   return Promise.resolve({ok:true, status:200, json: async()=>body});
 };
-globalThis.setInterval=()=>0; globalThis.setTimeout=()=>0;
+// Timers are recorded, never run on their own. `__fire(kind)` runs the ones
+// the page scheduled, so the page's OWN bootstrap is what a test exercises.
+const __realSetTimeout=globalThis.setTimeout;
+const __timers=[];
+globalThis.setInterval=(f,ms)=>{ __timers.push({kind:"interval", f, ms}); return __timers.length; };
+globalThis.setTimeout=(f,ms)=>{ __timers.push({kind:"timeout", f, ms}); return __timers.length; };
+function __fire(kind){
+  const due=__timers.filter(t=>t.kind===kind);
+  if(kind==="timeout") for(const t of due) __timers.splice(__timers.indexOf(t),1);
+  for(const t of due) t.f();
+  return due.length;
+}
+const __settle=()=>new Promise(r=>__realSetTimeout(r,20));
 let __loaded=false;
 """
 
 
 def run_page(body: str, *, tmp_path: Path, timeout: float = 60.0,
-             tz: str = "Asia/Tokyo"):
+             tz: str = "Asia/Tokyo", boot: dict | None = None):
     """Load the served script, then run ``body`` (an async JS block).
 
     ``body`` must end by assigning the value to report to ``__out``; it is
     printed as JSON. ``__els[id]`` gives any element the page wrote to, and
     ``__responses`` is the canned ``fetch`` table.
+
+    ``boot`` is the table the page's own load-time refresh is answered from.
+    Without it, every fetch made while the script loads hangs, as before, so
+    a test that calls ``refresh()`` itself is not raced by the bootstrap.
+    ``__fetches`` counts every fetch by path, ``__fire("interval")`` and
+    ``__fire("timeout")`` run the timers the page scheduled, and
+    ``await __settle()`` lets pending reads land.
 
     ``tz`` is the VIEWER's zone, deliberately far from Eastern. The page is
     reachable through a public tunnel, so a time drawn in the browser's zone is
@@ -85,7 +114,9 @@ def run_page(body: str, *, tmp_path: Path, timeout: float = 60.0,
     node = shutil.which("node")
     if node is None:
         pytest.skip("node is not on PATH; the served script cannot be run here")
-    prog = (_PRELUDE + "\n" + script_source() + "\n;__loaded=true;\n"
+    prelude = (_PRELUDE.replace("__BOOT__", json.dumps(boot or {}))
+               .replace("__BOOT_ANSWERS__", "true" if boot is not None else "false"))
+    prog = (prelude + "\n" + script_source() + "\n;__loaded=true;\n"
             + "(async()=>{ let __out=null;\n" + body
             + "\nconsole.log(JSON.stringify(__out));\n})()"
             + ".catch(e=>{console.error(e&&e.stack||e); process.exit(3);});\n")

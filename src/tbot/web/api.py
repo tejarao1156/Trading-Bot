@@ -968,9 +968,17 @@ class DashboardState:
     panel's evidence that the lab is running rather than merely attached."""
 
     _lab_missed: int = 0
-    """Consecutive publishes that brought a NEW chain and saw the lab's cycle
-    count not move. A carried-forward chain does not count: the lab refuses
-    to re-run a snapshot it has already traded, by design."""
+    """Consecutive publishes on which the lab was DUE to run and its cycle
+    count did not move. A carried-forward chain does not count: the lab refuses
+    to re-run a snapshot it has already traded, by design. Nor does a new chain
+    on a halted (L0) desk: after the close the engine still refetches a chain
+    every ``closed_chain_poll_s``, and ``app._run_lab`` declines it because
+    L0 may not close. Counting those painted a healthy lab DOWN every night
+    and every weekend (review of BLIND-RUN-BCD-W5 survivor 10)."""
+
+    _lab_was_due: bool | None = None
+    """Whether the lab was due to run at the last publish. ``None`` before any
+    publish with a lab attached; the features row says "idle" when False."""
 
     _watch_cache: tuple = ()
     """``(view, payload)`` -- the watchlist computed for one published view."""
@@ -1029,20 +1037,24 @@ class DashboardState:
         # publish means this cycle ranked nothing.
         self._signals_current = self.signals is not self._signals_last_published
         self._signals_last_published = self.signals
-        # Did the lab run on a new chain? Only a new snapshot is evidence that
-        # it should have: `_run_lab` refuses a snapshot it has already traded.
+        # Did the lab run on a new chain it was DUE to run on? See `_lab_due`.
         lab = self.lab
         count = getattr(lab, "cycles", None) if lab is not None else None
         if lab is None or not isinstance(count, int):
             self._lab_seen, self._lab_missed = (), 0
+            self._lab_was_due = None
         else:
             last_count = self._lab_seen[0] if self._lab_seen else None
-            new_chain = snapshot is not None and snapshot is not previous_snapshot
-            if last_count is not None and count == last_count and new_chain:
+            due = _lab_due(result, snapshot, previous_snapshot,
+                           getattr(self, "market_view", None))
+            if last_count is not None and count == last_count and due:
                 self._lab_missed += 1
             elif last_count is None or count != last_count:
                 self._lab_missed = 0
+            # Not due and not moved: no evidence either way, so the count is
+            # left where it stands -- neither a miss nor a recovery.
             self._lab_seen = (count,)
+            self._lab_was_due = due
         view = _capture_view(self, reads=1)
         # Built from the state this method has just finished writing, so its
         # parts agree by construction. `_capture_view` still computes the
@@ -1108,6 +1120,34 @@ class DashboardState:
         return "live" if self.is_live else "stale"
 
 
+def _lab_due(result: object, snapshot: object, previous_snapshot: object,
+             market_view: object) -> bool:
+    """Whether ``app._run_lab`` should have run the books on this cycle.
+
+    The lab's own refusals, in its own order, read off what the publisher can
+    see. It returns without running when the snapshot is the one it already
+    traded, and -- when the desk did not propose on this snapshot -- when the
+    level may not close, which is L0: a shut market or an unreachable venue.
+    The engine keeps refetching the chain after the close (every
+    ``closed_chain_poll_s``), so "a new chain arrived" alone is not evidence
+    the lab should have moved; that reading called a healthy lab DOWN from
+    about 16:45 ET until the next open (review of BLIND-RUN-BCD-W5, survivor
+    10).
+
+    An unreadable level is not evidence of a fault either, so it is "not due":
+    the count stays where it was rather than climbing toward DOWN. Never
+    raises.
+    """
+    if snapshot is None or snapshot is previous_snapshot:
+        return False
+    if getattr(market_view, "snapshot", None) is snapshot:
+        # The desk proposed on this chain and published the view; the lab
+        # runs on it whatever the level.
+        return True
+    may_close = getattr(getattr(result, "level", None), "may_close", None)
+    return may_close is True
+
+
 def _derived_feature_rows(
         state: DashboardState) -> dict[str, tuple[str, str | None, str]]:
     """Registry rows read off this process, keyed by feature name.
@@ -1145,13 +1185,19 @@ def _derived_feature_rows(
             f"or not being called; see the log for 'strategy lab failed'")
     else:
         books = len(getattr(lab, "books", ()) or ())
+        # Idle is said, not hidden under "scored every cycle": on a halted
+        # desk or a carried-forward chain the lab declines by design.
+        idle = ("; idle this cycle -- no new chain, or the desk is halted "
+                "(L0), where the lab does not run by design"
+                if getattr(state, "_lab_was_due", None) is False else "")
         rows["strategy lab"] = (
             "LIVE", today,
-            f"{books} books scored every cycle against the proposer's own "
+            f"{books} books scored on every new chain the desk may act on, "
+            f"against the proposer's own "
             f"view, {getattr(lab, 'cycles_run', getattr(lab, 'cycles', 0))} "
             f"cycles recorded across every restart; /api/lab serves the "
             f"leaderboard with a readiness verdict and a per-cycle heartbeat "
-            f"per row")
+            f"per row{idle}")
 
     # The Postgres mirror, from its own published reading. The row used to be
     # a hand-written LIVE with "24 tables mirrored" while `/api/resilience`

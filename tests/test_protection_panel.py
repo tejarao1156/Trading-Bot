@@ -639,9 +639,19 @@ def test_an_unknown_venue_position_is_counted_among_the_stranded_in_a_halt():
     assert body["stranded"][0].get("venue_unknown") is True
 
 
-def test_a_sell_resting_against_nothing_held_was_headlined_nothing_is_open():
+def test_a_sell_resting_against_nothing_held_was_headlined_nothing_is_open(
+        tmp_path):
     """The most dangerous state the panel models -- a phantom short waiting to
-    fill -- read "Nothing is open, so there is nothing to protect."."""
+    fill -- read "Nothing is open, so there is nothing to protect.".
+
+    And on the page (survivor 46): an unheld sell alone made the banner's
+    ``bad`` true, so over a flat book it read "0 OPEN POSITIONS ARE NOT
+    CONFIRMED PROTECTED" and "nothing closes them" -- about positions that do
+    not exist, above the phantom short it was raised for. The payloads drawn
+    below are the ones ``/api/protection`` serves, through the served
+    renderer."""
+    from tests.page_harness import js, run_page
+
     flat = _rows(_state(armed=True, protection={
         OTHER: _reading(ProtectionState.WORKING, quantity=1)}))
     assert "Nothing is open" not in flat["headline"]
@@ -652,6 +662,23 @@ def test_a_sell_resting_against_nothing_held_was_headlined_nothing_is_open():
         OTHER: _reading(ProtectionState.WORKING, quantity=1)}))
     assert "confirmed resting" not in held["headline"]
     assert OTHER in held["headline"]
+    exposed = _rows(_state(positions=[_position()], armed=True, protection={
+        OTHER: _reading(ProtectionState.WORKING, quantity=1)}))
+
+    out = run_page(f"""
+renderProtection({js(flat)}); const flat=__els['protectionbanner'].innerHTML;
+renderProtection({js(exposed)});
+__out={{flat, exposed:__els['protectionbanner'].innerHTML}};
+""", tmp_path=tmp_path)
+    assert "0 OPEN POSITION" not in out["flat"], out["flat"]
+    assert "nothing closes" not in out["flat"], (
+        "the flat book's banner warned about positions it does not hold")
+    assert "DOES NOT HOLD" in out["flat"] and OTHER in out["flat"]
+    # The other direction: a held position with no sell keeps the exposure
+    # wording, beside the phantom short.
+    assert "1 OPEN POSITION IS NOT CONFIRMED PROTECTED" in out["exposed"], \
+        out["exposed"]
+    assert "nothing closes it" in out["exposed"] and OTHER in out["exposed"]
 
 
 def test_every_position_protected_still_says_so():
@@ -674,15 +701,24 @@ def test_a_switched_off_standing_sell_does_not_assert_no_order_rests_anywhere():
 def test_the_protection_reading_age_scales_with_a_slower_cycle():
     """300 seconds is several missed publishes at a 60-second cycle and less
     than one at a 600-second cycle, where every protected row went red between
-    two healthy cycles."""
+    two healthy cycles.
+
+    Both kinds of row. The unheld rows -- a sell resting against a contract the
+    book no longer holds -- must move to the same scaled bound, or one panel
+    judges two readings of one age by two different clocks."""
     st = _state(positions=[_position()], armed=True, protection={
         OCC: _reading(ProtectionState.WORKING, age_s=400.0, stop_price=1.10,
-                      limit_price=1.05, quantity=2)})
+                      limit_price=1.05, quantity=2),
+        OTHER: _reading(ProtectionState.WORKING, age_s=400.0, quantity=1)})
     st.config["cycle_seconds"] = 600
     payload = _rows(st)
     assert payload["max_age_s"] >= 3000.0
     assert payload["rows"][0]["stale"] is False
+    assert payload["unheld"][0]["stale"] is False, (
+        "the unheld row was judged by the fixed 300 s bound")
+    assert payload["unheld"][0]["confirmed"] is True
     st.config["cycle_seconds"] = 60
     payload = _rows(st)
     assert payload["max_age_s"] == PROTECTION_READING_MAX_AGE_S
     assert payload["rows"][0]["stale"] is True, "the default cadence lost its bound"
+    assert payload["unheld"][0]["stale"] is True

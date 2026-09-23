@@ -55,16 +55,18 @@ def test_no_mirror_reading_is_not_reported_as_live():
     assert "not published" in row["evidence"] or "no mirror" in row["evidence"]
 
 
-def _publish(st, n, *, snapshot=None):
+def _publish(st, n, *, snapshot=None, level=Level.L4_FULL, market_open=True):
     """Publish ``n`` cycles, each with a NEW chain unless one is given.
 
     The lab refuses to re-run a snapshot it has already traded, so a cycle that
-    fetched no new chain -- every cycle after the close -- is one on which the
-    lab correctly does nothing. Only a new chain is evidence it should have.
+    carried its chain forward is one on which the lab correctly does nothing.
+    A new chain is evidence it should have run only when the level may close:
+    after the close the engine still refetches a chain every
+    ``closed_chain_poll_s`` at L0, and ``app._run_lab`` declines it by design.
     """
     for i in range(n):
         st.publish_cycle(CycleResult(at=dt.datetime(2026, 9, 15, 10, i, tzinfo=ET),
-                                     level=Level.L4_FULL, market_open=True),
+                                     level=level, market_open=market_open),
                          marks={},
                          snapshot=snapshot or SimpleNamespace(quotes=[]),
                          clusters=[])
@@ -99,3 +101,47 @@ def test_a_lab_idle_on_a_carried_forward_chain_is_not_called_down():
     same = SimpleNamespace(quotes=[])
     _publish(st, 6, snapshot=same)
     assert _rows(st)["strategy lab"]["state"] == "LIVE"
+
+
+def test_a_lab_declining_new_chains_after_the_close_was_called_down():
+    """Review of survivor 10: after the close the engine refetches a NEW chain
+    every ``closed_chain_poll_s`` while the ladder sits at L0, and
+    ``app._run_lab`` returns without running because L0 may not close. Every
+    such publish was counted as a miss, so from about 16:45 ET until the next
+    open -- and all weekend -- a healthy lab read DOWN."""
+    lab = SimpleNamespace(books=[1, 2], cycles=390, cycles_run=390)
+    st = DashboardState(config={"cycle_seconds": 60})
+    st.lab = lab
+    _publish(st, 1)            # the last in-session cycle: the lab ran
+    _publish(st, 6, level=Level.L0_HALTED, market_open=False)
+    row = _rows(st)["strategy lab"]
+    assert row["state"] == "LIVE", (
+        f"a lab declining new chains on a halted desk read {row['state']}")
+    assert "idle" in row["evidence"], "the idle lab was described as scoring"
+
+
+def test_a_lab_failing_on_a_degraded_desk_that_may_close_is_still_down():
+    """The other direction: L1 and L2 may close, so ``_run_lab`` runs there,
+    and a count that does not move across new chains is still a fault."""
+    for level in (Level.L2_DEFENSIVE, Level.L1_FROZEN):
+        lab = SimpleNamespace(books=[1], cycles=5, cycles_run=5)
+        st = DashboardState(config={"cycle_seconds": 60})
+        st.lab = lab
+        _publish(st, 4, level=level)
+        assert _rows(st)["strategy lab"]["state"] == "DOWN", level
+
+
+def test_a_lab_failing_on_a_view_the_desk_published_is_down_whatever_the_level():
+    """When the desk proposed on this chain, ``_run_lab`` runs on the
+    published view without consulting the level; a stuck count there is a
+    fault even if the level read is one that could not close."""
+    lab = SimpleNamespace(books=[1], cycles=5, cycles_run=5)
+    st = DashboardState(config={"cycle_seconds": 60})
+    st.lab = lab
+    for i in range(4):
+        snap = SimpleNamespace(quotes=[])
+        st.market_view = SimpleNamespace(snapshot=snap)
+        st.publish_cycle(CycleResult(at=dt.datetime(2026, 9, 15, 10, i, tzinfo=ET),
+                                     level=Level.L0_HALTED, market_open=True),
+                         marks={}, snapshot=snap, clusters=[])
+    assert _rows(st)["strategy lab"]["state"] == "DOWN"
