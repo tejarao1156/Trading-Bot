@@ -184,6 +184,30 @@ class Position:
     is the realised total minus whatever had already been booked under this
     contract before it was opened.
     """
+    exit_half_per_contract: float = 0.0
+    """Friction this position still owes its exit, per contract, in dollars.
+
+    ``apply_fill`` books half the spread per fill, so an open position has paid
+    its entry half and not its exit half, while R7 charges every candidate its
+    **whole** round trip. Read against the paid counter alone, each open
+    position's exit was never reserved, and on a $50 day two open $20 round
+    trips left "$20 spent" and admitted a third $20 entry that the session-end
+    flatten turned into a $60 day. This is the figure that closes the gap:
+    the half-spread each entry fill booked, weighted across adds exactly as
+    ``avg_cost`` is, so the reservation equals what the entry paid.
+
+    An entry with no measured spread booked nothing and reserves nothing. That
+    is the paid counter's own shortfall mirrored, not a new one: the discovery
+    path already reports it as understated where it happens.
+    """
+    entry_day: dt.date | None = None
+    """Eastern date of the most recent fill that opened or added to this
+    position -- the session whose budget its unpaid exit is reserved against,
+    because that is the session that flattens it. ``None`` while flat."""
+
+    def unpaid_exit_friction(self) -> float:
+        """Dollars of exit half not yet paid. Zero once flat."""
+        return abs(self.quantity) * self.exit_half_per_contract if self.quantity else 0.0
 
     @property
     def is_open(self) -> bool:
@@ -284,8 +308,33 @@ class Book:
         return [p for p in self.positions.values() if p.is_open]
 
     def friction_spent(self, day: dt.date) -> float:
-        """Friction paid on one Eastern trading day."""
+        """Friction **paid** on one Eastern trading day: a half-spread per fill.
+
+        Not what R7 should compare a new round trip against -- see
+        :meth:`friction_committed`.
+        """
         return self.friction_by_day.get(day, 0.0)
+
+    def friction_reserved(self, day: dt.date) -> float:
+        """Exit halves still owed by positions entered on ``day``.
+
+        A projection of the fills like everything else here, so a replay at
+        boot reproduces it and nothing has to persist it.
+        """
+        return sum(p.unpaid_exit_friction() for p in self.positions.values()
+                   if p.is_open and p.entry_day == day)
+
+    def friction_committed(self, day: dt.date) -> float:
+        """What the day's friction budget is actually committed to.
+
+        Paid, plus the exit halves of what is still open from that session.
+        R7 adds a candidate's *whole* round trip, so the counter it adds to has
+        to be in the same unit; the paid figure alone holds half of every open
+        position and let entries through on exits never reserved. A round
+        trip that has closed contributes its two paid halves and nothing
+        reserved, so nothing is counted twice.
+        """
+        return self.friction_spent(day) + self.friction_reserved(day)
 
     def realised_on(self, day: dt.date) -> float:
         """Profit and loss closed out on one Eastern day. Negative is a loss.
@@ -632,6 +681,11 @@ class Portfolio:
         opened_at, closed_at = pos.opened_at, pos.closed_at
         realised, realised_at_open = pos.realised, pos._realised_at_open
         last_round_trip = pos.last_round_trip
+        exit_half, entry_day = pos.exit_half_per_contract, pos.entry_day
+        # What this fill's contracts will owe their exit: the same half-spread
+        # the friction counter books for the fill below.
+        fill_half = (abs(fill.spread_at_fill) * 100.0 / 2.0
+                     if fill.spread_at_fill else 0.0)
         realised_pnl = book.realised_pnl
         realised_by_day = book.realised_by_day
 
@@ -649,11 +703,17 @@ class Portfolio:
             # round trip this contract has had, and the question the entry path
             # asks is about the last one.
             realised_at_open = realised
+            exit_half = fill_half
+            entry_day = market_date(fill.filled_at)
         elif (pos.quantity > 0) == (qty > 0):
             # Adding to the same side: weighted-average the cost.
             avg_cost = (
                 (avg_cost * pos.quantity + price * qty) / (pos.quantity + qty)
             )
+            # The added contracts owe their own exit, at their own spread.
+            exit_half = ((exit_half * abs(pos.quantity) + fill_half * abs(qty))
+                         / (abs(pos.quantity) + abs(qty)))
+            entry_day = market_date(fill.filled_at)
             # The venue is not re-derived here. A fill naming a different known
             # venue never reaches this branch -- the interlock above refused it
             # -- and one naming the same venue, or naming none, leaves the
@@ -687,6 +747,8 @@ class Portfolio:
                 avg_cost = price
                 opened_at = fill.filled_at
                 realised_at_open = realised
+                exit_half = fill_half
+                entry_day = market_date(fill.filled_at)
 
         # The cash and the position used to move in two separate statements,
         # and the order of the two decided what a read landing between them saw.
@@ -716,6 +778,9 @@ class Portfolio:
             # is the difference against where it started rather than the gain
             # on the last fill.
             last_round_trip = realised - realised_at_open
+            # Flat owes no exit. A reduction keeps the per-contract figure and
+            # `unpaid_exit_friction` shrinks with the quantity.
+            exit_half, entry_day = 0.0, None
 
         fees_by_day = book.fees_by_day
         if fill.fees:
@@ -745,6 +810,7 @@ class Portfolio:
             realised=realised, fees_paid=pos.fees_paid + fill.fees,
             opened_at=opened_at, closed_at=closed_at, venue=venue,
             last_round_trip=last_round_trip, _realised_at_open=realised_at_open,
+            exit_half_per_contract=exit_half, entry_day=entry_day,
         )
         # The whole fill, published at once. `swept` is applied to the finished
         # book before it is published, not to the account after -- sweeping a
@@ -843,6 +909,12 @@ class Portfolio:
     def friction_spent(self, day: dt.date) -> float:
         return self._book.friction_spent(day)
 
+    def friction_reserved(self, day: dt.date) -> float:
+        return self._book.friction_reserved(day)
+
+    def friction_committed(self, day: dt.date) -> float:
+        return self._book.friction_committed(day)
+
     def realised_on(self, day: dt.date) -> float:
         return self._book.realised_on(day)
 
@@ -858,13 +930,11 @@ class Portfolio:
     def unpriceable(self, marks: Mapping[str, float] | None = None) -> list[str]:
         return self._book.unpriceable(marks)
 
-    @classmethod
-    def replay(cls, starting_cash: float, orders: list[PlacedOrder]) -> Portfolio:
-        """Rebuild from an ordered log. Pure: no side effects, no external calls."""
-        pf = cls(starting_cash=starting_cash)
-        for order in sorted(orders, key=lambda o: o.submitted_at):
-            pf.apply_order(order)
-        return pf
+    # There is deliberately no `replay` here. The one rebuild path is
+    # `storage.trades.rebuild_portfolio`, which boot runs and which records and
+    # skips a cross-venue fill. A `Portfolio.replay` over `apply_order` raised
+    # `VenueMismatch` on the live ledger's own shape, had no production caller,
+    # and let restart tests prove a method no process ran.
 
 
 def affordable_cap(config: dict, portfolio: object | None = None,

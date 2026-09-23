@@ -32,6 +32,8 @@ from tbot.ops.health import CapabilityLadder, SourceRegistry
 from tbot.risk.order import AccountState, Leg, OrderIntent, Side
 from tbot.risk.portfolio import Portfolio
 from tbot.risk.rules import RULES, RuleContext, evaluate, r2_max_position
+from tbot.storage.db import connect, migrate
+from tbot.storage.trades import rebuild_portfolio, record_order
 from tests.test_risk_rules import ASOF, TRADING_TS, quote
 
 OPEN = dt.datetime(2026, 9, 3, 11, 0, tzinfo=ET)
@@ -280,13 +282,14 @@ def test_a_lot_that_fills_mid_cycle_binds_the_next_candidate_not_the_next_tick()
     assert not r2_max_position(_intent(), _ctx(_account({occ: after}))).passed
 
 
-def test_the_cap_still_sees_a_lot_the_book_replayed_after_a_restart():
+def test_the_cap_still_sees_a_lot_the_book_replayed_after_a_restart(tmp_path):
     """Across a restart. The book is a projection of the fill log, so the basis is.
 
-    Nothing about the holding lives in engine memory: ``Portfolio.replay``
-    rebuilds it from the ledger's orders and ``_account_state`` reads it fresh,
-    so a restarted process refuses the second lot exactly as the first would
-    have.
+    Nothing about the holding lives in engine memory: ``rebuild_portfolio`` --
+    the path boot runs -- rebuilds it from the ledger and ``_account_state``
+    reads it fresh, so a restarted process refuses the second lot exactly as
+    the first would have. This used ``Portfolio.replay``, which no process ever
+    called and which is gone; see tests/test_blind_w1_portfolio.py.
     """
     occ = _intent().legs[0].quote.occ_symbol
     order = PlacedOrder(
@@ -295,7 +298,11 @@ def test_the_cap_still_sees_a_lot_the_book_replayed_after_a_restart():
         fills=[Fill(occ_symbol=occ, quantity=1, price=1.42, fees=0.0,
                     filled_at=OPEN, venue="simulator")])
 
-    restarted = Portfolio.replay(starting_cash=FLOAT, orders=[order])
+    conn = connect(tmp_path / "ledger.sqlite3")
+    migrate(conn)
+    record_order(conn, order)
+    restarted = rebuild_portfolio(conn, FLOAT)
+    conn.close()
     account = _engine(restarted)._account_state(OPEN, {})
     assert account.held_cost(occ) == pytest.approx(LOT)
 

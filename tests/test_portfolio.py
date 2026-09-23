@@ -9,6 +9,8 @@ from tbot.compute.timeto import market_date
 from tbot.market_calendar import ET
 from tbot.risk.order import Leg, OrderIntent, Side
 from tbot.risk.portfolio import Portfolio
+from tbot.storage.db import connect, migrate
+from tbot.storage.trades import rebuild_portfolio, record_order
 from tests.test_risk_rules import TRADING_TS, quote
 
 SYM = "TSLA260918C00380000"
@@ -84,17 +86,26 @@ def test_applying_the_same_fill_twice_is_ignored(pf):
     assert pf.positions[SYM].quantity == 1
 
 
-def test_replay_is_pure_and_reproducible():
-    """EC-86: replaying the ledger must not double-count or cause side effects."""
+def test_replay_is_pure_and_reproducible(tmp_path):
+    """EC-86: replaying the ledger must not double-count or cause side effects.
+
+    Through `rebuild_portfolio`, the path boot actually runs. This used
+    `Portfolio.replay`, which no process ever called; see
+    tests/test_blind_w1_portfolio.py.
+    """
     broker = SimulatedBroker(clock=TRADING_TS)
     intent = OrderIntent(
         legs=[Leg(quote=quote(), side=Side.BUY)], quantity=1,
         limit_price=6.0, submitted_at=TRADING_TS, profit_target=1000.0,
     )
     order = broker.submit(intent, "replay-1")
+    conn = connect(tmp_path / "ledger.sqlite3")
+    migrate(conn)
+    record_order(conn, order)
 
-    a = Portfolio.replay(2000.0, [order])
-    b = Portfolio.replay(2000.0, [order])
+    a = rebuild_portfolio(conn, 2000.0)
+    b = rebuild_portfolio(conn, 2000.0)
+    conn.close()
     assert a.cash == b.cash
     assert a.positions[order.fills[0].occ_symbol].quantity == 1
 
