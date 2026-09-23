@@ -13,8 +13,11 @@ whereas computing them keeps one convention across every source.
 Two limits to respect:
 
 * **One request per expiry.** Fetching all nineteen would be nineteen calls, so
-  the caller asks for the nearest few. The bot trades 1 to 45 days out, so four
-  to six expiries covers everything it can act on.
+  only the expiries inside the trading window are asked for. The bot trades up
+  to ``max_dte`` = 45 days out, and the window is measured in days rather than
+  counted in expiries: TSLA lists weeklies, and the nearest five reached only
+  about 30 days, so the 36-45 day contracts the proposer may trade were never
+  fetched.
 * **Yahoo throttles hard.** A handful of rapid calls returns 429. The fetcher's
   per-host rate limit and circuit breaker apply, and the terms are personal use,
   which this is.
@@ -25,6 +28,7 @@ from __future__ import annotations
 import contextlib
 import datetime as dt
 import json
+import math
 
 import httpx
 
@@ -54,21 +58,36 @@ def _published(row: dict, key: str) -> float | None:
     keeps an unpublished figure from reading, on disk a year later, as a
     measured one.
     """
-    value = row.get(key)
+    return _finite(row.get(key))
+
+
+def _finite(value: object) -> float | None:
+    """``value`` as a finite float, or ``None`` when it is absent or is not one.
+
+    JSON's ``Infinity`` and ``NaN`` parse to floats, and a non-finite figure is
+    not one anybody published: an infinite implied volatility became NaN
+    greeks flagged known.
+    """
     if value is None:
         return None
     try:
-        return float(value)
-    except (TypeError, ValueError):
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
         return None
+    return number if math.isfinite(number) else None
 
 
 def _theta(s: float, k: float, t: float, sigma: float, right: str, r: float) -> float:
-    """Daily theta by finite difference. Simple, and consistent across sources."""
-    day = 1.0 / 365.0
-    if t <= day:
-        return -bs_price(s, k, t, sigma, right, r)
-    return bs_price(s, k, t - day, sigma, right, r) - bs_price(s, k, t, sigma, right, r)
+    """Daily theta by finite difference. Simple, and consistent across sources.
+
+    Inside one day of expiry the step stops at the expiration moment, exactly
+    as ``nasdaq_chain`` does. It used to return ``-bs_price``, the whole option
+    INCLUDING its intrinsic value: -30.02 on an in-the-money 0DTE call whose
+    remaining time value was 0.02, in the same column the Nasdaq path fills
+    with the finite difference.
+    """
+    t2 = max(t - 1.0 / 365.0, 1e-6)
+    return bs_price(s, k, t2, sigma, right, r) - bs_price(s, k, t, sigma, right, r)
 
 
 def build_quote(
@@ -90,17 +109,25 @@ def build_quote(
     symbol = row.get("contractSymbol")
     if not symbol:
         return None
-    strike = float(row.get("strike") or 0.0)
-    if strike <= 0:
+    # Every number is read through the finite-checked `_published`. A bare
+    # `float()` here raised on one unparseable strike, and `parse_yahoo_expiry`
+    # has no per-row guard, so one bad row lost the whole chain.
+    strike = _published(row, "strike")
+    if strike is None or strike <= 0:
         return None
-    expiry_ts = row.get("expiration")
+    expiry_ts = _published(row, "expiration")
     if not expiry_ts:
         return None
-    expiry = dt.datetime.fromtimestamp(int(expiry_ts), dt.UTC).date()
+    try:
+        expiry = dt.datetime.fromtimestamp(int(expiry_ts), dt.UTC).date()
+    except (OverflowError, OSError, ValueError):
+        return None
 
-    bid = float(row.get("bid") or 0.0)
-    ask = float(row.get("ask") or 0.0)
-    iv = float(row.get("impliedVolatility") or 0.0)
+    bid = _published(row, "bid") or 0.0
+    ask = _published(row, "ask") or 0.0
+    # An unpublished, unparseable or non-finite volatility is 0.0 with
+    # `iv_known` False below, never an infinity priced into "known" greeks.
+    iv = _published(row, "impliedVolatility") or 0.0
     # `x or 0.0` cannot tell an absent field from a published zero, and on
     # these three the difference is the whole claim. A number Yahoo did not
     # publish is not a number Yahoo published as zero -- the same mistake
@@ -147,7 +174,7 @@ def build_quote(
         ask=ask,
         bid_size=None,       # Yahoo publishes no sizes; None, never zero
         ask_size=None,
-        last=float(row.get("lastPrice") or 0.0),
+        last=_published(row, "lastPrice") or 0.0,
         # The conservative substitution stays, because every arithmetic
         # consumer of volume and open interest expects a float; the flag is
         # what says the zero is ours rather than the vendor's.
@@ -184,8 +211,10 @@ def parse_yahoo_expiry(
     if not results:
         return [], 0.0, []
     result = results[0]
-    spot = float(result.get("quote", {}).get("regularMarketPrice") or 0.0)
-    expiries = [int(e) for e in result.get("expirationDates", [])]
+    spot = _published(result.get("quote") or {}, "regularMarketPrice") or 0.0
+    # One unparseable epoch skips that expiry; it must not lose the chain.
+    epochs = (_finite(e) for e in result.get("expirationDates") or [])
+    expiries = [int(e) for e in epochs if e is not None]
 
     quotes: list[OptionQuote] = []
     for block in result.get("options", []):
@@ -267,13 +296,19 @@ class YahooChainClient:
         *,
         asof: dt.date | None = None,
         now: dt.datetime | None = None,
-        n_expiries: int = 5,
+        max_dte: int = 45,
     ) -> ChainSnapshot | None:
-        """Fetch the nearest ``n_expiries`` expiries as one snapshot.
+        """Fetch every expiry within ``max_dte`` days as one snapshot.
 
-        Returns ``None`` rather than a partial snapshot if the first call fails,
-        because a chain missing its front expiry would silently distort gamma
-        and flow aggregates.
+        ``max_dte`` defaults to ``config["max_dte"]``'s default, the window the
+        proposer trades. It was ``n_expiries=5``, which for weekly-listed TSLA
+        stopped at about 30 days.
+
+        Returns ``None`` rather than a partial snapshot if the front expiry
+        cannot be fetched, because a chain missing its front expiry would
+        silently distort gamma and flow aggregates. The undated first response
+        is whatever Yahoo chose to serve; which expiries it actually served is
+        read from its quotes rather than assumed to be the front.
         """
         now = now or dt.datetime.now(dt.UTC)
         # The market's date is Eastern. Using the UTC date makes an option one
@@ -287,14 +322,32 @@ class YahooChainClient:
         if spot <= 0:
             return None
 
-        cutoff = int(dt.datetime.combine(asof, dt.time()).replace(tzinfo=dt.UTC).timestamp())
-        upcoming = [e for e in expiries if e >= cutoff][:n_expiries]
-        for epoch in upcoming[1:]:
+        horizon = asof + dt.timedelta(days=max_dte)
+        upcoming: list[int] = []
+        for epoch in expiries:
+            with contextlib.suppress(OverflowError, OSError, ValueError):
+                if asof <= dt.datetime.fromtimestamp(epoch, dt.UTC).date() <= horizon:
+                    upcoming.append(epoch)
+        upcoming.sort()
+        # `upcoming[1:]` used to be fetched on the assumption that the undated
+        # response WAS the front expiry. When it was not, the front was never
+        # asked for and the expiry Yahoo did serve was asked for again, so its
+        # contracts appeared twice. The expiries served are read, not assumed.
+        served = {q.expiry for q in quotes}
+        seen = {q.occ_symbol for q in quotes}
+        for i, epoch in enumerate(upcoming):
+            if dt.datetime.fromtimestamp(epoch, dt.UTC).date() in served:
+                continue
             payload = self._get(symbol, epoch)
             if payload is None:
-                continue       # one missing later expiry degrades resolution, not the run
+                if i == 0:
+                    return None    # the front expiry is missing: see the docstring
+                continue           # one missing later expiry degrades resolution, not the run
             more, _, _ = parse_yahoo_expiry(payload, asof=asof, ingest_ts=now)
-            quotes.extend(more)
+            fresh = [q for q in more if q.occ_symbol not in seen]
+            seen.update(q.occ_symbol for q in fresh)
+            served.update(q.expiry for q in fresh)
+            quotes.extend(fresh)
 
         # Yahoo publishes no snapshot timestamp. Rather than report age zero,
         # which would claim a freshness nobody verified, the snapshot is marked
