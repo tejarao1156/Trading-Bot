@@ -252,7 +252,14 @@ def seconds_since_last_close(
     for _ in range(max(1, int(lookback_days))):
         bounds = _session_bounds(probe.date())
         if bounds is not None and bounds[1] <= local:
-            return (local - bounds[1]).total_seconds()
+            # Instants, not wall clocks. Both operands carry the same ET
+            # ZoneInfo, and Python subtracts two such values on their naive
+            # wall clocks: across a DST weekend that was 3,600s wrong -- 158,400
+            # for a real 162,000 on 2026-11-01. Converting through UTC is the
+            # only subtraction that counts the hour DST adds or removes. See
+            # test_wall_clock_subtraction_across_a_dst_weekend_is_an_hour_wrong.
+            return (local.astimezone(dt.UTC)
+                    - bounds[1].astimezone(dt.UTC)).total_seconds()
         probe -= dt.timedelta(days=1)
     # The calendar could not reach a close inside the lookback. Unknown, and
     # the only value in this function's range that means unknown.
@@ -349,19 +356,52 @@ def age_at_least_s(claimed_age_s: float | None, now: dt.datetime,
     with the instant attached; see
     ``test_a_figure_from_the_live_store_carries_the_instant_it_was_measured``.
 
-    Three callers must read the same number or they are not the same gate:
-    ``risk.rules.r9_quote_freshness`` (what may be traded),
-    ``data.chain_router.ChainRouter.max_age_s`` (what may be *preferred*), and
-    the dashboard header (what the operator is told). A ceiling that differs
-    from the gate it claims to mirror is a silent divergence, so the arithmetic
-    lives here once rather than three times.
+    **Read by:** ``data.chain_router.ChainRouter._ceiling_age`` (what may be
+    *preferred*, against the router's 1,200s ceiling) and
+    ``web.api._age_at_least_s`` (what the operator is told).
+
+    That list is parsed and held to the code in both directions by
+    ``test_a_book_struck_before_the_bell_is_not_fifteen_minutes_old_at_the_open``.
+    It used to open with ``risk.rules.r9_quote_freshness``, as the first of
+    "three callers [that] must read the same number or they are not the same
+    gate". **R9 does not call this** -- it reads ``OrderIntent.quote_age_s``,
+    unfloored -- and ``ChainRouter.max_age_s`` states that divergence in its
+    own docstring. PRD 4.3 gives R9 this floor on the risk branch; when it
+    lands, add it here and the test will insist. The arithmetic still lives
+    here once, so the ceiling and the page cannot drift apart.
+
+    **The floor is judged at the instant the book was struck, not the instant
+    it was read.** The claim says the book is ``claimed`` seconds old, so it
+    was struck at ``now - claimed``; if the market was shut at that instant,
+    nothing in the book can be younger than the close before it. So the floor
+    is ``claimed + seconds_since_last_close(now - claimed)``.
+
+    It used to be judged at ``now`` alone, and ``now`` in session is a measured
+    ``0.0``. From 09:30 to 09:45 ET a 900s claim was therefore struck before
+    the bell -- for options, the previous session's book -- and the floor fell
+    from **62,940s at 09:29 to 900s at 09:30** on an ordinary Tuesday. The
+    page called yesterday's book fifteen minutes old and the router's 1,200s
+    ceiling admitted it. ``nasdaq_chain.quotes_struck_at`` already clamps the
+    same pre-bell instant back to the prior close when it prices the book; the
+    age and the pricing clock now agree about it. Measured on the live store
+    read-only at 2026-09-23T11:20Z: 51 of 2,462 in-session ``chain_summary``
+    rows had an unmeasured claim struck before that day's bell, 38 of them
+    inside the 1,200s ceiling under the old floor and outside it now.
+
+    Where it changes nothing, by construction: a book struck inside a session
+    reads ``claimed + 0.0`` -- every in-session cycle from 09:45 on, exactly as
+    before -- and when ``now`` and the stamp sit in the same closure the sum is
+    the old ``since(now)`` term. It rises above the old answer only when the
+    stamp lands in an *earlier* closure than ``now``: the first fifteen
+    minutes, or a claim reaching back past a whole session.
 
     ``measured=True`` returns the claim untouched: a real venue stamp is the
     thing itself and needs no floor.
 
     Never raises. A gate that throws is worse than a gate reading an assumed
     age, so on any failure the claim is returned unchanged -- which is the
-    behaviour that was there before this existed.
+    behaviour that was there before this existed -- and a failure on the
+    struck-at term alone keeps the ``since(now)`` floor it already had.
     """
     if claimed_age_s is None:
         return None
@@ -379,7 +419,21 @@ def age_at_least_s(claimed_age_s: float | None, now: dt.datetime,
         # "unknown". `is None` and not a truthiness test, because 0.0 is falsy
         # too and `if not since` would silently merge the two again.
         return claimed
-    return max(claimed, float(since))
+    floor = max(claimed, float(since))
+    if not claimed > 0:
+        # Zero, negative or NaN: no instant before `now` to judge.
+        return floor
+    try:
+        struck = seconds_since_last_close(now - dt.timedelta(seconds=claimed))
+    except Exception:
+        # `timedelta(seconds=inf)` and a stamp before year 1 both raise here.
+        # The floor from `now` stands; nothing is invented past it.
+        return floor
+    if struck is None:
+        # The calendar could not reach a close behind the stamp. Unknown, so
+        # no addition -- the floor already earned is kept.
+        return floor
+    return max(floor, claimed + float(struck))
 
 
 def regular_session_seconds(
