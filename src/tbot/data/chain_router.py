@@ -31,6 +31,7 @@ over 2,348 shared contracts and differed by a median of **$0.000**.
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -39,8 +40,10 @@ from tbot.compute.confidence import assess_data
 from tbot.data.chain import ChainSnapshot
 from tbot.market_calendar import age_at_least_s
 
-__all__ = ["Agreement", "ChainAttempt", "ChainRouter", "ChainSelection",
-           "SourceNotDue", "compare_snapshots"]
+log = logging.getLogger(__name__)
+
+__all__ = ["MIN_AGREEMENT_OVERLAP", "Agreement", "ChainAttempt", "ChainRouter",
+           "ChainSelection", "SourceNotDue", "compare_snapshots"]
 
 
 class SourceNotDue(Exception):
@@ -116,9 +119,16 @@ class ChainAttempt:
     it is the wrong figure for a content timestamp, because no publisher said
     it.
 
+    Before the floor it is also raised to ``priced_age_s`` where this tree
+    solved the book's greeks -- the instant ``quotes_struck_at`` dated its
+    quotes to -- which is the worse-of R9 reads through ``quote_age_for``. See
+    ``ChainRouter._ceiling_age``.
+
     In session the two are equal by construction: measured over all 6,159 rows
     of the live ``chain_summary`` read-only at 2026-09-21T02:32Z, 0 of its 1,901
-    in-session rows change under the floor.
+    in-session rows change under the floor. The pricing-instant raise is the
+    one in-session exception, and only inside open+0-15m on a solved book:
+    that is where the struck instant is the previous close.
     """
 
     age_measured: bool = False
@@ -172,7 +182,8 @@ class ChainAttempt:
             past = (f", {floored / 3600.0:.1f}h old -- past the freshness "
                     f"ceiling, not priced from")
             if self.age_s is not None and floored > self.age_s + 1:
-                past += (f" (calendar floor; the source claimed "
+                past += (f" (floored by the calendar and the pricing instant; "
+                         f"the source claimed "
                          f"{self.age_s / 60:.0f}m)")
         return (
             f"{self.name}: {self.contracts} contracts, "
@@ -205,6 +216,15 @@ class Agreement:
     as ``cross_source_error`` and bought back a penalty nobody had re-measured.
     The rest of the record survives so the staleness is visible instead of the
     check simply reading as "never done".
+    """
+
+    chosen: str = ""
+    """The source this measurement was taken FOR -- the other half of the pair.
+
+    Without it a measurement was not keyed to anything, so when the choice
+    changed inside the refresh interval the new winner inherited a comparison
+    between two other books, and could even be named as its own partner.
+    ``ChainRouter`` reports an agreement only for the source it was taken for.
     """
 
     def age_s(self, now: dt.datetime) -> float | None:
@@ -283,13 +303,30 @@ class ChainSelection:
         return f"using {self.chosen} at {self.quality:.0%} quality{note}{cross}"
 
 
+MIN_AGREEMENT_OVERLAP = 30
+"""Shared contracts a cross-check needs before its median is a finding.
+
+The repository's sample floor -- nothing adapts below thirty observations -- and
+there was none here: a partner with ONE quotable contract in common returned
+``(0.0, 1)``, the router stored it, and ``sources_agreeing`` went to 2, lifting
+``assess_data``'s agreement term from 0.85 to 1.0 on a median of one. Yahoo was
+measured at 52 two-sided rows of 1,005, so that is the partner that does it.
+
+It does not bind on the pair it exists for: Cboe and Nasdaq were compared by
+hand over 2,348 shared contracts.
+"""
+
+
 def compare_snapshots(
     a: ChainSnapshot, b: ChainSnapshot, *, min_mid: float = 0.20,
+    min_overlap: int = MIN_AGREEMENT_OVERLAP,
 ) -> tuple[float | None, int]:
     """Median relative mid difference across contracts both sources quote.
 
     Returns ``(None, 0)`` when there is nothing comparable, rather than a
-    flattering zero — no overlap is not agreement.
+    flattering zero — no overlap is not agreement. Below ``min_overlap`` shared
+    contracts it returns ``(None, n)``: insufficient, never a finding, with the
+    count kept so the refusal says how short it was.
 
     Contracts cheaper than ``min_mid`` are excluded. A one-cent difference on a
     five-cent quote is a 20% "disagreement" that says nothing about whether the
@@ -307,6 +344,8 @@ def compare_snapshots(
         errors.append(abs(q.mid - other.mid) / q.mid)
     if not errors:
         return None, 0
+    if len(errors) < min_overlap:
+        return None, len(errors)
     errors.sort()
     return errors[len(errors) // 2], len(errors)
 
@@ -390,10 +429,13 @@ class ChainRouter:
     staleness. It is ``max_chain_staleness_s``, the figure
     ``risk.rules.r9_quote_freshness`` already refuses an entry on, and
     ``OrderIntent.quote_age_s`` is ``ChainSnapshot.quote_age_for(quote)``,
-    which is the worse of this ``data_age_s`` and any per-contract vendor
-    stamp -- so it is never *younger* than the figure this ceiling uses.
-    So the ceiling refuses to *prefer* precisely what the risk engine refuses to
-    *trade*, and the two cannot drift apart without a test failing.
+    which is the worse of ``data_age_s``, ``priced_age_s`` and any
+    per-contract vendor stamp. The ceiling reads the same worse-of the first
+    two -- it read ``data_age_s`` alone until 2026-09-23, and at 09:35 ET that
+    let it prefer, as inside the ceiling, a Nasdaq book R9 refused as 17.6
+    hours old -- so the book-level half of the gate is never *older* than the
+    figure this ceiling uses. Per-contract stamps stay the gate's alone: a
+    stamp on twenty rows says nothing about which BOOK to prefer.
 
     **The age compared against it is the calendar-floored one**, not the raw
     ``data_age_s``. ``data_age_s`` is a stamped constant -- 900 on every row of
@@ -528,6 +570,30 @@ class ChainRouter:
     taken moments earlier, not a guess.
     """
 
+    partner_cooldown_s: float = 600.0
+    """How long a cross-check partner that overran the budget is not asked.
+
+    The cross-check interval, so a partner that overran while SUCCEEDING loses
+    nothing: its agreement was due again no sooner than this anyway. A partner
+    that overran while failing -- the hung host -- costs one client timeout per
+    bench rather than one per cycle. See ``_judge_partner_time``.
+    """
+
+    partner_cooldown_max_s: float = 3600.0
+    """The cap on a bench that doubles on each consecutive overrun: a partner
+    that hangs every time it is asked converges on one overrun an hour."""
+
+    partner_benched_until: dict[str, dt.datetime] = field(default_factory=dict)
+    """Cross-check partner -> the cycle time before which it is not asked.
+
+    The cross-check's alone: a benched partner is still a candidate SOURCE in
+    ``fetch``, so the bench can never cost the cycle its chain. In memory only,
+    so across a restart the first cycle may pay one overrun again.
+    """
+
+    partner_strikes: dict[str, int] = field(default_factory=dict)
+    """Consecutive overruns per partner; cleared by an answer inside the budget."""
+
     def fetch(self, now: dt.datetime) -> ChainSelection:
         """Try each source until one is good enough.
 
@@ -564,10 +630,17 @@ class ChainRouter:
                 continue
             try:
                 snap = fetch(now)
-            except SourceNotDue:
-                # Not asked, so not a verdict on the source.
+            except SourceNotDue as exc:
+                # Not asked, so not a verdict on the source -- but WHY it was
+                # not asked is the fetcher's to say, and it said it. This wrote
+                # "not due yet" for every skip, so /api/blockers showed
+                # "nasdaq_chain: not asked (not due yet)" while `app._nasdaq`
+                # raised "switched off: api.nasdaq.com/robots.txt ..." --
+                # measured live -- and an open Cboe breaker, the only armed
+                # chain source, would have read as waiting its turn. Stale
+                # data must be visibly stale; a degraded source visibly so.
                 attempts.append(ChainAttempt(name, False, skipped=True,
-                                             error="not due yet"))
+                                             error=_not_due_reason(exc)))
                 continue
             except Exception as exc:
                 attempts.append(ChainAttempt(name, False, error=f"{type(exc).__name__}"))
@@ -623,10 +696,10 @@ class ChainRouter:
             if (accuracy.score >= self.min_quality
                     and attempt.quotable_share >= self.min_quotable_share
                     and tradeable >= self.min_tradeable):
-                self._cross_check(snap, name, now)
+                self._cross_check(snap, name, now, started)
                 self.last = ChainSelection(
                     snap, name, accuracy.score, attempts,
-                    agreement=self._reported_agreement(now),
+                    agreement=self._reported_agreement(now, name),
                     age_s=age, ceiling_s=self.max_age_s)
                 return self.last
 
@@ -635,10 +708,10 @@ class ChainRouter:
             # capability ladder and the confidence score can react rather than
             # the bot silently trading on the worst available data.
             rank, snap, name = best
-            self._cross_check(snap, name, now)
+            self._cross_check(snap, name, now, started)
             self.last = ChainSelection(
                 snap, name, rank[2], attempts, below_bar=True,
-                agreement=self._reported_agreement(now),
+                agreement=self._reported_agreement(now, name),
                 age_s=self._ceiling_age(snap, now), ceiling_s=self.max_age_s)
             return self.last
 
@@ -668,14 +741,26 @@ class ChainRouter:
             age_s=age, ceiling_s=self.max_age_s)
         return self.last
 
-    def _reported_agreement(self, now: dt.datetime) -> Agreement | None:
+    def _reported_agreement(self, now: dt.datetime,
+                            chosen_name: str) -> Agreement | None:
         """The cross-check, if it is still about the market being priced.
 
         Past ``agreement_max_age_s`` the measurement is handed on with its error
         removed rather than dropped, so the dashboard says the check went stale
         instead of saying it never happened.
+
+        **And only if it is about the book being priced.** A measurement taken
+        with another source chosen is a statement about two other books, and it
+        is not reported at all: the triage probe printed "using yahoo at 96%
+        quality; nasdaq agrees to 0.00%" -- a cboe/nasdaq comparison credited
+        to yahoo, sources_agreeing=2 -- and, with two sources, "using nasdaq
+        ...; nasdaq agrees", a source vouching for itself. ``None`` rather than
+        an expired record, because "last agreed ... too old to count" would
+        still name a pair that has nothing to do with this selection.
         """
-        if self.agreement is None or self.agreement.error is None:
+        if self.agreement is None or self.agreement.chosen != chosen_name:
+            return None
+        if self.agreement.error is None:
             return self.agreement
         if self.agreement.is_fresh(now, self.agreement_max_age_s):
             return self.agreement
@@ -694,8 +779,30 @@ class ChainRouter:
         Never raises, and falls back to the raw claim: a router that throws
         costs the cycle its chain, and a chain nobody can mark is worse than one
         whose age is the vendor's assumption.
+
+        **The claim is the worse of ``data_age_s`` and ``priced_age_s``**, the
+        same worse-of ``ChainSnapshot.quote_age_for`` hands R9. It read
+        ``data_age_s`` alone, and in the first fifteen minutes of a session the
+        two disagree by a day: at 09:35 ET a Nasdaq book declares 900s while
+        its quotes were struck at the previous close, ``priced_age_s``
+        63,300s (triage probe on ``parse_nasdaq``). The router preferred that
+        book as inside the ceiling, with no staleness clause on
+        ``/api/blockers``, and R9 then refused every entry on it. The raise
+        only ever raises -- ``priced_age_s`` is ``None`` where nothing here
+        solved greeks (Cboe) and 900 in session past the opening window -- so
+        no ordinary cycle's choice moves.
+
+        ``ChainAttempt.age_s`` keeps the vendor's own ``data_age_s``: that one
+        becomes a publisher content timestamp in ``app.py`` and a figure this
+        tree derived must never be written there.
         """
         claimed = float(snap.data_age_s)
+        try:
+            priced = snap.priced_age_s
+            if priced is not None and float(priced) > claimed:
+                claimed = float(priced)
+        except Exception:
+            pass                # the declared age, as before; never raise
         try:
             floored = age_at_least_s(claimed, now,
                                      measured=bool(snap.age_is_measured))
@@ -719,17 +826,36 @@ class ChainRouter:
 
     # ----------------------------------------------------------------- cross-check
     def _cross_check(self, chosen: ChainSnapshot, chosen_name: str,
-                     now: dt.datetime) -> None:
+                     now: dt.datetime, started: float | None = None) -> None:
         """Ask a different source whether it agrees, at most every ten minutes.
 
         Never raises and never changes the chosen snapshot. A cross-check that
         fails leaves the previous measurement in place with its own timestamp, so
         a stale agreement can be recognised as stale rather than mistaken for a
         fresh one.
+
+        A measurement is reused only for the source it was taken for. With a
+        different source chosen, the stored one compares two other books, so a
+        fresh check runs now -- and when the previous winner still answers, the
+        new pair is measured on this same cycle.
+
+        ``started`` is ``fetch``'s own monotonic start, and ``deadline_s`` binds
+        here exactly as it binds in ``fetch``: checked before each partner is
+        asked, never after. This loop checked nothing, so a cycle whose winner
+        had already spent the 12s budget still asked a partner, which ran to its
+        own client timeout -- 40s for Nasdaq -- and a failed check stores
+        nothing, so it repeated every cycle: the 139-second chain fetch
+        ``deadline_s`` exists to stop, reintroduced after the loop it bounds.
+        Out of time is not a verdict on anyone, so nothing is recorded.
+
+        That check alone does not close it. With a fast winner nothing is spent
+        when this loop starts, so the partner is asked and hangs regardless; the
+        second half is ``_judge_partner_time``, which benches a partner whose
+        call ran past the budget left so it is not asked again next cycle.
         """
-        if self.agreement is not None and self.agreement.is_fresh(
-            now, self.cross_check_every_s
-        ):
+        if (self.agreement is not None
+                and self.agreement.chosen == chosen_name
+                and self.agreement.is_fresh(now, self.cross_check_every_s)):
             return
         if self.publish_chosen is not None:
             try:
@@ -739,10 +865,19 @@ class ChainRouter:
         for name, fetch in self.fetchers:
             if name == chosen_name:
                 continue
+            if (started is not None and self.deadline_s > 0
+                    and time.monotonic() - started > self.deadline_s):
+                return
+            until = self.partner_benched_until.get(name)
+            if until is not None and now < until:
+                continue        # overran recently: not asked, not waited on
+            asked_at = time.monotonic()
             try:
                 other = fetch(now)
             except Exception:
                 continue
+            finally:
+                self._judge_partner_time(name, now, started, asked_at)
             if other is None or not other.quotes:
                 continue
             if self.max_age_s > 0 and self._ceiling_age(other, now) > self.max_age_s:
@@ -757,5 +892,67 @@ class ChainRouter:
             if error is None:
                 continue
             self.agreement = Agreement(error=error, compared=compared,
-                                       against=name, at=now)
+                                       against=name, at=now, chosen=chosen_name)
             return
+
+    def _judge_partner_time(self, name: str, now: dt.datetime,
+                            started: float | None, asked_at: float) -> None:
+        """Bench a cross-check partner whose call ran past the budget left.
+
+        The check-before-asking in ``_cross_check`` binds only once the budget
+        is already spent. With a fast winner -- the normal case, Cboe answering
+        or replaying in milliseconds -- nothing is spent when the check starts,
+        so a hanging partner was asked and ran to its own client timeout (40s
+        for Nasdaq, 20s for Yahoo), returned nothing, stored nothing, and was
+        asked again the next cycle. Triage's probe: a 0.5s partner against a
+        0.1s deadline, 2 asks in 2 cycles, every fetch 5x its budget.
+
+        Nothing here can cut a fetcher off mid-call: fetchers take no timeout,
+        and abandoning one on a thread would leave it running into the next
+        cycle against the same HTTP client. So the first overrun is paid, once,
+        and the partner is then not asked for ``partner_cooldown_s``, doubling
+        on each consecutive overrun up to ``partner_cooldown_max_s``. An answer
+        inside the budget clears the bench. Out of time is judged against what
+        was LEFT when the partner was asked, so a partner is benched only when
+        its own call is what took the cycle past ``deadline_s``.
+
+        Never raises: this runs in a ``finally`` on the live chain stage.
+        """
+        try:
+            if self.deadline_s <= 0:
+                return
+            spent = time.monotonic() - asked_at
+            left = (self.deadline_s if started is None
+                    else self.deadline_s - (asked_at - started))
+            if spent <= left:
+                self.partner_benched_until.pop(name, None)
+                self.partner_strikes.pop(name, None)
+                return
+            strikes = self.partner_strikes.get(name, 0) + 1
+            self.partner_strikes[name] = strikes
+            bench = min(self.partner_cooldown_s * 2 ** (strikes - 1),
+                        self.partner_cooldown_max_s)
+            self.partner_benched_until[name] = now + dt.timedelta(seconds=bench)
+            log.warning(
+                "chain cross-check: %s took %.1fs with %.1fs of the %.0fs "
+                "budget left; not asking it to cross-check for %.0fs "
+                "(overrun %d in a row)", name, spent, max(left, 0.0),
+                self.deadline_s, bench, strikes)
+        except Exception:
+            pass                # the bench is a courtesy; never the cycle's end
+
+
+def _not_due_reason(exc: SourceNotDue) -> str:
+    """What a skipped source's attempt says, taken from the fetcher that skipped it.
+
+    ``fetch_chain`` raises ``SourceNotDue(spec.name)`` for a genuine crawl-delay
+    skip, and a bare identifier is a name, not a reason: "cboe_delayed: not
+    asked (cboe_delayed)" would say less than the text it replaced. So an empty
+    message or a bare name keeps the old "not due yet"; anything with words in
+    it -- "switched off: ... robots.txt ...", "cdn.cboe.com: breaker open" -- is
+    the reason, verbatim.
+    """
+    reason = str(exc).strip()
+    if not reason or reason.isidentifier():
+        return "not due yet"
+    return reason
