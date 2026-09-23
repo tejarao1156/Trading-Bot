@@ -39,9 +39,7 @@ Every test here is named after the specific way that goes wrong.
 """
 from __future__ import annotations
 
-import ast
 import datetime as dt
-import pathlib
 
 import pytest
 
@@ -258,7 +256,7 @@ def test_recalibrate_asks_the_ledger_for_the_venue_not_only_for_the_money(
     assert cal.path_performance["opening_drive"]["net_source"] == "ledger"
 
 
-def test_build_hands_the_learning_loop_the_trade_ledger(ledger):
+def test_build_hands_the_learning_loop_the_trade_ledger(ledger, tmp_path):
     """Built, tested and never called is not a feature.
 
     `LearningLoop.conn` has been a supported field since it was written and
@@ -267,23 +265,32 @@ def test_build_hands_the_learning_loop_the_trade_ledger(ledger):
     cycle and `recorded_venues` could not tier a single lesson. Three modules
     of ledger-join code, full docstrings, passing tests, zero callers.
 
-    Asserted on the source rather than by running `build()`, which needs a
-    venue, a chain and a news stack: the defect is structural and a structural
-    check is what catches it coming back.
+    This used to be asserted on the source: every `LearningLoop(...)` call
+    had to carry a keyword NAMED `conn`. That read the name and never the
+    value, so `conn=None` -- the exact defect above, spelled differently --
+    passed it. It now runs `build()` against a ledger holding one real round
+    trip and asks the loop it built what it can read: the same connection
+    the application records fills to, and through it that round trip.
     """
-    src = pathlib.Path("src/tbot/app.py").read_text()
-    tree = ast.parse(src)
-    calls = [n for n in ast.walk(tree)
-             if isinstance(n, ast.Call)
-             and isinstance(n.func, ast.Name)
-             and n.func.id == "LearningLoop"]
-    assert calls, "build() no longer constructs a LearningLoop"
-    for call in calls:
-        kw = {k.arg for k in call.keywords}
-        assert "conn" in kw, (
-            "LearningLoop must be handed the trade ledger: without it "
-            "round_trip_net and recorded_venues both return None and the "
-            "entire ledger join is a subsystem with no caller")
+    did = "entry|2026-09-18|TSLA260928C00390000:buy:1|1|1.96#0"
+    _round_trip(ledger, did)
+
+    from tbot.app import build
+    app = build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true",
+                 "TBOT_SQLITE_PATH": str(tmp_path / "tbot.sqlite3")})
+    try:
+        loop = app.learning
+        assert loop is not None, "build() no longer constructs a LearningLoop"
+        assert app.conn is not None, "build() opened no trade ledger"
+        assert loop.conn is app.conn, (
+            "LearningLoop must be handed the trade ledger: build() gave it "
+            f"{loop.conn!r}, so round_trip_net and recorded_venues both "
+            "return None and the entire ledger join is a subsystem with no "
+            "caller")
+        assert did in join_round_trips(loop.conn).by_decision, (
+            "the loop's ledger cannot see the round trip the ledger holds")
+    finally:
+        app.close()
 
 
 # ------------------------------------------- provenance is per path or false
