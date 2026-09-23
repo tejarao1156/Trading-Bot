@@ -609,6 +609,70 @@ def test_the_flatten_window_is_not_reported_as_a_cycle_error(client, state):
     assert len(newer["notes"]) == 1
 
 
+def _signal_desk_entries(monkeypatch, env: dict, *, crash: bool) -> list[str]:
+    """What the real proposer puts on ``result.errors`` for the signal desk.
+
+    Driven through ``tbot.app._make_proposer`` on a quiet cycle (no news, an
+    empty book), so the wording is the producer's own and not a copy of it --
+    a copy in this file would agree with ``NORMAL_CYCLE_NOTES`` forever while
+    the desk's sentence drifted away from both.
+    """
+    import tbot.app as app_module
+    from tbot.config import load_config
+    from tbot.data.chain import ChainSnapshot
+
+    if crash:
+        def _raises(**_kw):
+            raise RuntimeError("desk setup failed")
+        monkeypatch.setattr(app_module, "propose_signal_desk", _raises)
+    cfg = load_config(env)
+    at = dt.datetime(2026, 9, 8, 14, 30, tzinfo=dt.UTC)   # 10:30 ET
+    snap = ChainSnapshot(source="cboe_delayed", snapshot_ts=at, ingest_ts=at,
+                         spot=356.55, quotes=[], publisher_stamped=True)
+    result = CycleResult(at=at, level=Level.L4_FULL, market_open=True)
+    app_module._make_proposer(cfg, DashboardState(config=cfg))(snap, [], result)
+    desk = [e for e in result.errors if "signal desk" in e]
+    assert len(desk) == 1, f"premise: one signal-desk entry, got {result.errors}"
+    return desk
+
+
+def test_a_signal_desk_crash_is_not_hidden_as_a_grey_note_nor_its_routine_report_painted_red(
+        monkeypatch, client, state):
+    """The split between the desk's every-cycle report and its crash, served.
+
+    ``NORMAL_CYCLE_NOTES`` holds two signal-desk patterns, ``"signal desk: "``
+    and ``"signal desk (paper-only"``, and relies on their trailing colon and
+    paren to leave ``"signal desk crashed: ..."`` an error. The blind audit of
+    2026-09-22 deleted both patterns and every related test stayed green, so
+    nothing guarded either direction: drift that stops matching paints every
+    healthy cycle red -- "red that fires on purpose is red the operator stops
+    reading" -- and a pattern widened to ``"signal desk"`` would file the desk
+    no longer working at all as a grey note.
+
+    All three entries come from the proposer itself: the routine report on
+    paper, the money-gated report in prod, and the crash when
+    ``propose_signal_desk`` raises before it could report anything.
+    """
+    paper = _signal_desk_entries(monkeypatch, {}, crash=False)
+    gated = _signal_desk_entries(monkeypatch, {"TBOT_PROFILE": "prod"},
+                                 crash=False)
+    crashed = _signal_desk_entries(monkeypatch, {}, crash=True)
+    assert "money-gated" in gated[0] and "money-gated" not in paper[0], \
+        "premise: the two routine shapes must both be exercised"
+    assert crashed == ["signal desk crashed: RuntimeError"]
+
+    state.record_cycle(cycle(errors=[*paper, *gated, *crashed]))
+    row = client.get("/api/cycles").json()[0]
+    routine_red = [e for e in [*paper, *gated] if e in row["errors"]]
+    crash_grey = [e for e in crashed if e in row["notes"]]
+    assert not routine_red, (
+        f"the desk's routine report was painted as a failure: {routine_red}")
+    assert not crash_grey, (
+        f"the whole desk crashing was filed as a routine grey note: {crash_grey}")
+    # Nothing dropped, nothing duplicated: every entry lands in exactly one list.
+    assert row["notes"] == [*paper, *gated] and row["errors"] == crashed
+
+
 # ------------------------------------------------------------- unknown vs 0
 def test_an_unmeasured_flow_factor_is_shipped_as_null_not_as_zero():
     """Unknown is not zero, all the way to the page.
