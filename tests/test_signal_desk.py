@@ -219,6 +219,15 @@ def test_only_the_side_the_reading_expresses_is_ranked(hot_view, cfg):
     both held calls AND puts, and "the pair -- the thing that makes an
     inverted book interpretable -- measured nothing." This is the regression
     for the identical mistake in this desk.
+
+    With both sides in the book the filter never has to act: the call and the
+    put here are identical but for side, so `score_contract`'s 0.35 wrong-side
+    flow factor alone ranks the expressed side first. That penalty is a
+    multiplier, not a veto -- at this exploring bar of 0.20 the wrong-side
+    contract is still actionable -- so the filter only bites when the
+    expressed side has nothing this cycle. This test therefore withholds each
+    side in turn, which is exactly the cycle on which an unfiltered desk
+    falls through and buys the other side.
     """
     intents, _note = _propose(hot_view, cfg)
     by_tag = {i.meta["strategy"]: i for i in intents}
@@ -228,6 +237,31 @@ def test_only_the_side_the_reading_expresses_is_ranked(hot_view, cfg):
     # mean_reversion reads "down" at RSI 82 -- a put, never a call.
     assert by_tag["mean_reversion"].legs[0].quote.right == "P"
     assert by_tag["mean_reversion_inverted"].legs[0].quote.right == "C"
+
+    rows = _rows(hot_view, cfg)
+    assert {r.right for r in rows} == {"C", "P"}
+    for only in ("C", "P"):
+        one_side = [r for r in rows if r.right == only]
+        readings: list = []
+        intents, _note = propose_signal_desk(
+            view=hot_view, rows=one_side, snapshot=hot_view.snapshot,
+            config=cfg, cap=250.0, act_threshold=cfg["learning_act_threshold"],
+            chart_cap=1.0, level=Level.L4_FULL, venue_is_remote=None,
+            readings_out=readings)
+        want = {tag: ("C" if d == "up" else "P")
+                for tag, d, _c, cleared in readings if cleared}
+        by_tag = {i.meta["strategy"]: i for i in intents}
+        # Every leg is on the side its own reading expresses...
+        for tag, intent in by_tag.items():
+            assert intent.legs[0].quote.right == want[tag], (
+                f"{tag} expresses {want[tag]} and bought "
+                f"{intent.legs[0].quote.right} with only {only} in the book")
+        # ...so a tag whose side is absent proposes nothing, not the other side.
+        starved = {t for t, side in want.items() if side != only}
+        assert starved and starved.isdisjoint(by_tag), sorted(starved & set(by_tag))
+        # Requirement zero: the filter costs the expressed side nothing.
+        fed = {t for t, side in want.items() if side == only}
+        assert fed and fed <= set(by_tag), sorted(fed - set(by_tag))
 
 
 # --------------------------------------------------------------- sizing reuse
