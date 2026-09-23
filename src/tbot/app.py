@@ -14,6 +14,7 @@ Safety defaults, all of which must be turned off explicitly:
 from __future__ import annotations
 
 import datetime as dt
+import json
 import logging
 import math
 import os
@@ -78,7 +79,7 @@ from tbot.compute.opening_drive import STRATEGY as OPENING_DRIVE
 from tbot.compute.regime import read_regime
 from tbot.compute.repricer import reprice
 from tbot.compute.shock import read_shock
-from tbot.compute.signal_desk import propose_signal_desk
+from tbot.compute.signal_desk import LIVE_SIGNALS, propose_signal_desk
 from tbot.compute.timeto import market_date
 from tbot.config import load_config
 from tbot.data.bars import (
@@ -89,6 +90,7 @@ from tbot.data.bars import (
 )
 from tbot.data.chain import ChainSnapshot, OptionQuote
 from tbot.data.chain_router import ChainRouter, SourceNotDue
+from tbot.data.events import is_in_event_window
 from tbot.data.fetch import Fetcher
 from tbot.data.nasdaq_chain import NasdaqChainClient
 from tbot.data.news import NewsCluster, NewsItem
@@ -109,7 +111,7 @@ from tbot.data.spot import (
 )
 from tbot.data.webull_quotes import MAX_SYMBOLS_PER_REQUEST, WebullQuotes
 from tbot.data.yahoo_chain import YahooChainClient
-from tbot.engine import CycleResult, Engine
+from tbot.engine import CycleResult, DiscoveredBooking, Engine
 from tbot.learning import shadow as shadow_loop
 from tbot.learning.earned import earned_confidence
 from tbot.learning.loop import LearningLoop
@@ -667,9 +669,11 @@ class StrandedBookBroker(Broker):
     """
 
     def __init__(self, portfolio: object, *, venue: str,
-                 traded_at: tuple[str, ...] = ()):
+                 traded_at: tuple[str, ...] = (), unreadable: bool = False):
         self.portfolio = portfolio
         self.venue = venue
+        self.unreadable = unreadable
+        """The ledger could not be read at boot, so the flat book says nothing."""
         self.traded_at = traded_at
         """Real venues the ledger recorded at boot; see :func:`ledger_venues`.
 
@@ -690,7 +694,8 @@ class StrandedBookBroker(Broker):
             # `connected=True` here would be a claim made on no evidence: the
             # venue has never been asked.
             stranded = StrandedBook(venue=self.venue,
-                                    traded_at=self.traded_at)
+                                    traded_at=self.traded_at,
+                                    unreadable=self.unreadable)
         detail = stranded.describe()
         return VenueHealth(connected=False, detail=detail,
                            checked_at=dt.datetime.now(dt.UTC))
@@ -723,8 +728,29 @@ class StrandedBookBroker(Broker):
         raise self._refuse("a reconciliation")
 
 
+def _read_ledger_at_boot(conn: object) -> tuple[list, str | None]:
+    """``(fills, why_unreadable)``: the ledger read strictly, never raising.
+
+    ``why_unreadable`` is ``None`` when the read succeeded -- including on a
+    store with no fills at all, which is a real, empty answer -- and a short
+    reason when it failed, in which case ``fills`` is ``[]`` and must NOT be
+    taken for "no fills". ``build`` is not inside any ``try``, so the failure
+    is reported rather than raised; a raise here is a process launchd
+    relaunches every thirty seconds.
+    """
+    try:
+        return load_fills(conn, strict=True), None
+    except Exception as exc:
+        why = f"{type(exc).__name__}: {exc}"
+        log.error("LEDGER UNREADABLE AT BOOT (%s): the book cannot be rebuilt, "
+                  "so it is unknown -- not flat -- and an unarmed desk is "
+                  "halted rather than handed a simulator", why)
+        return [], why
+
+
 def _desk_broker(portfolio: object, *, allowed: bool, corrected_marks,
-                 traded_at: tuple[str, ...] = ()) -> Broker:
+                 traded_at: tuple[str, ...] = (),
+                 ledger_unreadable: str | None = None) -> Broker:
     """The simulator, or a halt -- and never a simulator over a venue desk.
 
     Third and last in ``build``'s ``or`` chain, reached only when no broker was
@@ -774,6 +800,11 @@ def _desk_broker(portfolio: object, *, allowed: bool, corrected_marks,
     rather than leaving it to be remembered.
     """
     stranded = stranded_book(portfolio)
+    if stranded is None and ledger_unreadable:
+        # The book was rebuilt from a ledger that could not be read, so it is
+        # flat by construction and says nothing. Unknown is not zero: the same
+        # answer `stranded_book` gives a book it cannot read.
+        stranded = StrandedBook(venue=VENUE_UNKNOWN, unreadable=True)
     if stranded is None and traded_at:
         # Flat now, but this store is a real desk's record. `venue` is named
         # after the ledger's own label so `/api/webull` still matches it and
@@ -800,7 +831,8 @@ def _desk_broker(portfolio: object, *, allowed: bool, corrected_marks,
         return broker
     log.error("DESK HALTED AT BOOT: %s", stranded.describe())
     return StrandedBookBroker(portfolio, venue=stranded.venue,
-                              traded_at=traded_at)
+                              traded_at=traded_at,
+                              unreadable=bool(ledger_unreadable))
 
 
 @dataclass
@@ -862,6 +894,18 @@ class Application:
     for that half second every observer was told the wrong thing.
     """
     _closers: list = field(default_factory=list)
+    discovered_entries: list = field(default_factory=list)
+    """Entry fills venue discovery booked since ``_learn`` last ran.
+
+    Written by ``build``'s ``_on_order`` -- every ``DiscoveredBooking`` the
+    engine hands the ledger -- and drained by ``_learn``. Discovery books a
+    late fill through ``apply_fill`` and the ledger and never appends it to
+    ``result.orders``, which was the only list ``_learn`` read, so an entry
+    whose cancel failed and which filled a minute later was never learned
+    from at all. Not persisted: a restart rebuilds lessons from what the loop
+    already saved, and an order discovered after a restart carries no recorded
+    belief to grade.
+    """
     _last_news_batch: object | None = None
     """The item batch ``_record_news`` last wrote, held for identity only.
 
@@ -1860,17 +1904,23 @@ class Application:
         never settled in the same one, which would judge a trade on the instant
         it was placed.
         """
+        # Drained every cycle, learning or not, so the list cannot grow for
+        # the life of a process whose loop is switched off.
+        discovered = list(self.discovered_entries)
+        self.discovered_entries.clear()
         loop = self.learning
         if loop is None:
             return
 
-        # 1. Record every fill, with the belief that produced it.
-        for order in result.orders:
+        # 1. Record every fill, with the belief that produced it -- the ones
+        # submitted this cycle, and the late ones venue discovery booked.
+        for order, fill, quantity in [
+                *((o, o.fills[0], None) for o in result.orders if o.fills),
+                *_discovered_lessons(discovered)]:
             meta = order.intent.meta or {}
             factors = meta.get("factors", {})
-            fill = order.fills[0] if order.fills else None
-            if fill is None:
-                continue
+            if quantity is None:
+                quantity = int(abs(fill.quantity)) or 1
             loop.record(
                 decision_id=order.idempotency_key,
                 now=now,
@@ -1915,9 +1965,9 @@ class Application:
                 #
                 # Without `quantity` a three-contract fill was graded as one.
                 portfolio=self.engine.portfolio,
-                quantity=int(abs(fill.quantity)) or 1,
+                quantity=quantity,
                 entry_friction=(
-                    fill.spread_at_fill * 50.0 * abs(fill.quantity)
+                    fill.spread_at_fill * 50.0 * quantity
                     if fill.spread_at_fill is not None else None),
             )
 
@@ -2216,6 +2266,44 @@ def describe_empty_universe(*, near: int, affordable: int, quoted: int,
             f"(min premium ${config['min_premium']:.2f}, max spread "
             f"{config['max_spread_fraction']:.0%}, min open interest "
             f"{config.get('min_open_interest', 0)})")
+PROMPT_SCRUBBED_ENV: tuple[str, ...] = (
+    "ALPACA_API_KEY", "ALPACA_API_SECRET",
+    "SUPABASE_SERVICE_KEY", "SUPABASE_DB_URL",
+    # The venue this desk trades at, and its market-data pair. These were
+    # missing while the comment at the call site said "every configured
+    # credential is scrubbed".
+    "WEBULL_APP_KEY", "WEBULL_APP_SECRET", "WEBULL_ACCOUNT_ID",
+    "WEBULL_DATA_APP_KEY", "WEBULL_DATA_APP_SECRET",
+)
+"""Environment variables whose VALUES are scrubbed from every model prompt."""
+
+_CREDENTIAL_PREFIXES = ("WEBULL_", "ALPACA_", "HOOD_", "ROBINHOOD_")
+_CREDENTIAL_WORDS = ("KEY", "SECRET", "TOKEN", "PASSWORD", "ACCOUNT")
+_MIN_SCRUBBED_LEN = 6
+"""A shorter value is not a credential, and scrubbing it -- a region code like
+``us`` -- out of every prompt would mangle the text the model is asked about."""
+
+
+def _prompt_secrets(environ: Mapping[str, str], api_key: str) -> tuple[str, ...]:
+    """Every credential value in ``environ``, for the exact-value prompt scrub.
+
+    The named list, plus any variable under a venue's prefix whose name says it
+    is a credential, so a venue credential added later is scrubbed without
+    anyone remembering this list. Every prompt is public: free tiers train on
+    their inputs.
+    """
+    names = set(PROMPT_SCRUBBED_ENV)
+    names.update(n for n in environ
+                 if n.startswith(_CREDENTIAL_PREFIXES)
+                 and any(w in n for w in _CREDENTIAL_WORDS))
+    out: list[str] = []
+    for value in [*(environ.get(n) for n in sorted(names)), api_key]:
+        for v in (value, (value or "").strip()):
+            if v and len(v) >= _MIN_SCRUBBED_LEN and v not in out:
+                out.append(v)
+    return tuple(out)
+
+
 def _build_agents(config: dict) -> tuple[AgentPanel | None, list]:
     """Assemble the model layer, or return nothing and say why.
 
@@ -2265,13 +2353,10 @@ def _build_agents(config: dict) -> tuple[AgentPanel | None, list]:
         api_key=api_key,
         timeout_s=float(config["llm_timeout_s"]),
         # Every configured credential is scrubbed from every prompt by exact
-        # value as well as by pattern. An Alpaca secret and a Supabase service
-        # key have no recognisable shape, so the patterns alone would miss them.
-        secrets=tuple(v for v in (
-            os.environ.get("ALPACA_API_KEY"), os.environ.get("ALPACA_API_SECRET"),
-            os.environ.get("SUPABASE_SERVICE_KEY"), os.environ.get("SUPABASE_DB_URL"),
-            api_key,
-        ) if v),
+        # value as well as by pattern. An Alpaca secret, a Supabase service key
+        # and a Webull app key have no recognisable shape, so the patterns
+        # alone would miss them. See `_prompt_secrets`.
+        secrets=_prompt_secrets(os.environ, api_key),
     )
     panel = AgentPanel(
         router=router,
@@ -2620,9 +2705,13 @@ def _opening_drive_intents(
     # and the operator's purpose is to learn by trading. Above it, the Wilson
     # LOWER bound decides, through `learning.evidence`, which is the gate that
     # refuses all three of this project's false edges by name.
+    # Keyed by `STRATEGY`, the constant the drive stamps into `carried_by`,
+    # which is what `calibrate` grades `path_performance` by. It was a typed
+    # literal that no test could see drift: a refuter renamed it and the whole
+    # suite stayed green while the drive sat on its prior.
     earned = earned_confidence(
-        "opening_drive", OPENING_DRIVE_CONFIDENCE,
-        (state.calibration.path_performance or {}).get("opening_drive")
+        OPENING_DRIVE, OPENING_DRIVE_CONFIDENCE,
+        (state.calibration.path_performance or {}).get(OPENING_DRIVE)
         if getattr(state, "calibration", None) else None,
         break_even=float(config.get("drive_break_even", 0.70)),
     )
@@ -2830,6 +2919,114 @@ def _opening_drive_intents(
     )]
 
 
+def _discovered_lessons(orders) -> list[tuple]:
+    """``(order, first_new_fill, quantity)`` for each discovered ENTRY to learn.
+
+    Only the legs this booking actually applied (``fill_keys`` not None) and
+    only buys: ``_learn`` records entries, and a discovered sell is an exit.
+    ``quantity`` is the sum of what this booking added, not ``fills[0]``.
+
+    An order with no recorded belief -- a placeholder intent reconstructed
+    after a restart, or a fill nobody here placed -- is skipped and said so:
+    a lesson needs the confidence the decision was made at, and inventing one
+    would put a made-up number into the calibration bands.
+    """
+    out: list[tuple] = []
+    for order in orders:
+        meta = getattr(order.intent, "meta", None) or {}
+        if meta.get("reconciled") or "confidence" not in meta:
+            log.info("a fill discovered at the venue on %s carries no recorded "
+                     "belief, so no lesson is written for it", order.order_id)
+            continue
+        keys = tuple(getattr(order, "fill_keys", ()) or ())
+        new = [f for i, f in enumerate(order.fills or ())
+               if i < len(keys) and keys[i] and f.quantity > 0]
+        if not new:
+            continue
+        out.append((order, new[0],
+                    sum(int(abs(f.quantity)) for f in new) or 1))
+    return out
+
+
+DESK_TAGS: frozenset[str] = frozenset(
+    t for name in LIVE_SIGNALS for t in (name, f"{name}_inverted"))
+"""Every ``carried_by`` the signal desk stamps on an intent."""
+
+
+def _desk_fill_of(order) -> tuple[str, dt.datetime, str] | None:
+    """``(tag, filled_at, direction)`` for a signal-desk ENTRY fill, else None."""
+    meta = getattr(order.intent, "meta", None) or {}
+    tag = meta.get("carried_by")
+    if tag not in DESK_TAGS:
+        return None
+    buys = [f for f in (order.fills or ())
+            if f.quantity > 0 and f.filled_at is not None
+            and f.filled_at.tzinfo is not None]
+    if not buys:
+        return None
+    right = buys[-1].occ_symbol[-9] if len(buys[-1].occ_symbol) >= 9 else ""
+    if right not in ("C", "P"):
+        return None
+    return tag, max(f.filled_at for f in buys), "up" if right == "C" else "down"
+
+
+def _note_desk_fire(fires: dict, order) -> None:
+    """Remember a signal-desk entry fill for the desk's re-fire hold.
+
+    The writer of ``propose_signal_desk(last_fired=...)``, on every order the
+    engine hands the ledger, so a fill discovered at the venue a cycle late
+    counts as well as one submitted in-cycle. Never raises: it runs on the
+    ledger path, which must not cost the cycle.
+    """
+    try:
+        seen = _desk_fill_of(order)
+        if seen is None:
+            return
+        tag, at, direction = seen
+        prior = fires.get(tag)
+        if prior is None or prior[0] <= at:
+            fires[tag] = (at, direction)
+    except Exception:
+        log.exception("signal desk fill not noted for the re-fire hold")
+
+
+def _desk_fires_from_ledger(conn) -> dict:
+    """``{tag: (filled_at, direction)}`` for the desk's latest entry per tag.
+
+    Read at boot so a restart cannot forget a fill a minute old and buy the
+    same reading again. Never raises -- ``build`` is not inside any ``try`` --
+    and an unreadable ledger answers ``{}``: the hold is a learning-integrity
+    guard, the account-wide caps still bound the dollars, and refusing every
+    desk entry on a read error would be the larger harm.
+    """
+    fires: dict = {}
+    try:
+        rows = conn.execute(
+            """SELECT e.payload_json, f.qty, f.filled_at, c.occ_symbol
+                 FROM fill f
+                 JOIN order_events e ON e.order_id = f.order_id
+                 JOIN option_contract c ON c.contract_id = f.contract_id
+                WHERE f.qty > 0""").fetchall()
+    except Exception:
+        log.exception("could not read the desk's last fills; the re-fire hold "
+                      "starts empty")
+        return fires
+    for payload, _qty, filled_at, occ in rows:
+        try:
+            tag = (json.loads(payload or "{}").get("meta") or {}).get("carried_by")
+            if tag not in DESK_TAGS or not occ or occ[-9] not in ("C", "P"):
+                continue
+            at = dt.datetime.fromisoformat(filled_at)
+            if at.tzinfo is None:
+                continue
+        except (TypeError, ValueError, AttributeError, IndexError):
+            continue
+        prior = fires.get(tag)
+        if prior is None or prior[0] <= at:
+            fires[tag] = (at, "up" if occ[-9] == "C" else "down")
+    return fires
+
+
 def _note_opening_drive(drive_log: OpeningDriveLog, order) -> None:
     """Write the day to disk once the order has actually become a position.
 
@@ -2910,6 +3107,18 @@ def _refusal_code(err: str) -> str:
         return "VENUE_FILL"
     if err.startswith("discovery skipped"):
         return "DISCOVERY_SKIPPED"
+    if err.startswith("VENUE MISMATCH"):
+        # The book and the venue disagree about a position. Filed as
+        # NO_CANDIDATE it sat among thousands of "nothing worth buying" rows.
+        return "VENUE_MISMATCH"
+    if err.startswith(("NO STANDING SELL", "EXIT NOT SENT", "EXIT NOT FILLING")):
+        # The desk wants out, or wants a position protected, and cannot. 838
+        # of these were under NO_CANDIDATE on the live ledger, 2026-09-22.
+        return "EXIT_BLOCKED"
+    if err.startswith("signal desk crashed"):
+        # A whole proposer stage raised. "signal desk crashed: KeyError" has
+        # one colon, so `record_rejection`'s exception relabel cannot catch it.
+        return "STAGE_ERROR"
     if ": " in err and err.split(":", 1)[0].strip() in (
             "news", "chain", "exits", "propose", "marks", "reconcile",
             "discovery"):
@@ -2941,7 +3150,9 @@ def _seed_todays_spend(engine, conn, *, now: dt.datetime) -> None:
     """
     day = market_date(now)
     try:
-        rows = load_fills(conn)
+        # Strict: the lenient read answers an unreadable ledger with `[]`, which
+        # made this `except` unreachable and seeded the day as measured at $0.
+        rows = load_fills(conn, strict=True)
     except Exception as exc:
         log.warning("cannot read today's spend from the ledger (%s); R16 will "
                     "fall back to open exposure", type(exc).__name__)
@@ -2968,7 +3179,7 @@ def _seed_todays_spend(engine, conn, *, now: dt.datetime) -> None:
 
 
 def _candidate_universe(view, *, config: dict, cap: float, exit_rules,
-                        kinked_through: dt.date) -> dict:
+                        session: dt.date) -> dict:
     """The desk's own tradeable universe this cycle: affordable, liquid,
     in-band, decay-safe, clear of a front-expiry event kink.
 
@@ -3020,8 +3231,8 @@ def _candidate_universe(view, *, config: dict, cap: float, exit_rules,
     #     260904P00352500 decayed at 97.3%/day against a $1.00 spread) that
     #     this filter exists to act on.
     #
-    # (b) THE EVENT PREMIUM R10 ALREADY REFUSES. A contract expiring within a
-    #     day of the session is skipped when the nearest expiry's
+    # (b) THE EVENT PREMIUM R10 ALREADY REFUSES. A contract on the first
+    #     expiry this desk can buy is skipped when that expiry's
     #     at-the-money implied volatility stands ``event_iv_kink_threshold``
     #     or more above the median of the next three -- R10's own threshold,
     #     read from ``view.vols`` so there is no second walk of the book and
@@ -3038,11 +3249,22 @@ def _candidate_universe(view, *, config: dict, cap: float, exit_rules,
     decay_ceiling = (exit_rules.theta_budget * SESSION_HOURS
                      / exit_rules.max_hold_hours)
     vols = view.vols
-    implieds = [r.implied for _e, r in sorted(vols.items())
-                if r.implied is not None and math.isfinite(r.implied)
-                and r.implied > 0]
+    # The curve starts at the first expiry this desk can BUY, and the kink
+    # refuses through that expiry, not through "tomorrow". TSLA lists Mon/Wed/
+    # Fri, and `assess_volatility` keeps `dte == 0`: on an expiration day the
+    # front used to be today's unbuyable expiry, the real next one was folded
+    # into the baseline, and the cutoff (session + 1 calendar day) matched no
+    # listed expiry at all -- so the filter refused nothing three sessions a
+    # week. On Tue/Thu the first buyable expiry IS tomorrow, so nothing there
+    # changes.
+    buyable_from = session + dt.timedelta(days=tenor_floor)
+    curve = [(e, r.implied) for e, r in sorted(vols.items())
+             if e >= buyable_from and r.implied is not None
+             and math.isfinite(r.implied) and r.implied > 0]
+    implieds = [iv for _e, iv in curve]
     kink = (implieds[0] - median(implieds[1:4])
             if len(implieds) >= 2 else None)
+    kinked_through = curve[0][0] if curve else None
     kink_threshold = config.get("event_iv_kink_threshold", 0.15)
 
     def _daily_decay(row) -> float:
@@ -3061,6 +3283,7 @@ def _candidate_universe(view, *, config: dict, cap: float, exit_rules,
             refused["decay over the theta budget"] += 1
             continue
         if (kink is not None and kink >= kink_threshold
+                and kinked_through is not None
                 and row.expiry <= kinked_through):
             refused["front-expiry event premium"] += 1
             continue
@@ -3106,7 +3329,8 @@ def decision_levels(config: dict) -> tuple[float, float]:
 
 
 def _make_proposer(config: dict, state: DashboardState,
-                   drive_log: OpeningDriveLog | None = None):
+                   drive_log: OpeningDriveLog | None = None, *,
+                   desk_fires: dict | None = None):
     """Turn the whole signal set into order intents.
 
     The score is::
@@ -3139,6 +3363,19 @@ def _make_proposer(config: dict, state: DashboardState,
 
     def propose(snapshot: ChainSnapshot, clusters: list[NewsCluster],
                 result: CycleResult) -> list[OrderIntent]:
+        # What the dashboard serves as "the signals" is what THIS cycle ranked.
+        # The publish further down sits after three early returns (no thesis,
+        # an empty funnel, nothing clearing the entry constraints), and nothing
+        # else wrote or cleared these, so the last ranked list was served as
+        # current -- `available=True`, its actionable count, graded rows on the
+        # watchlist -- for as long as the thesis stayed away. Cleared here and
+        # stamped with this cycle, so a cycle that ranks nothing publishes
+        # nothing, and says when. The publish below overwrites all four.
+        state.signals = []
+        state.signals_at = result.at
+        state.signals_threshold = act_threshold
+        state.signals_cap = None
+
         # The whole reading of this snapshot happens once, in `build_view`, and
         # is published on the dashboard state so the Strategy Lab scores its
         # books against the same instant rather than recomputing the gamma flip,
@@ -3207,10 +3444,22 @@ def _make_proposer(config: dict, state: DashboardState,
                     # give an ungraded classifier a say over evidence it was
                     # never shown, which is the opposite of "a model may remove
                     # a thesis and may never originate one".
+                    #
+                    # And with the same two arguments `build_view` gives them:
+                    # the ladder's ceiling and the blackout. Asked bare, both
+                    # default to a ceiling of 1.0 and no blackout, which on an
+                    # L3 cycle re-opened here the gap `build_view` closed.
                     best_cluster = None
+                    window = is_in_event_window(now)
+                    blackout = window.name if window else None
+                    ceiling = float(result.level.confidence_ceiling)
                     best_reading = (
-                        structural_reading(vols, view.chart, accuracy)
-                        or chart_only_reading(view.chart, accuracy))
+                        structural_reading(vols, view.chart, accuracy,
+                                           ceiling=ceiling,
+                                           in_event_window=blackout)
+                        or chart_only_reading(view.chart, accuracy,
+                                              ceiling=ceiling,
+                                              in_event_window=blackout))
                     if best_reading is None:
                         result.errors.append(
                             "no structural thesis and no chart direction behind "
@@ -3275,18 +3524,17 @@ def _make_proposer(config: dict, state: DashboardState,
         # `/api/positions` uses, so the entry gate and the exit ladder cannot
         # disagree about the budget. See `_candidate_universe`.
         exit_rules = getattr(state, "exit_rules", None) or ExitRules()
-        # R10's own expression for "the front of the curve": `ctx.asof` plus a
-        # day. `ctx.asof` is `market_date` of the engine's clock, and
-        # `result.at` is that clock -- `Engine.tick` stamps the cycle with it
-        # before any of this runs -- so the two dates are the same date.
-        # `view.asof` is deliberately not used: it is the *snapshot's* market
-        # date, which on a book carried across a session boundary is a day
-        # behind, and a cutoff a day early would quietly stop matching the
-        # rule it is standing in for.
-        kinked_through = market_date(result.at) + dt.timedelta(days=1)
+        # The session the tenor floor and the event kink are measured from:
+        # `market_date` of the engine's clock, which `Engine.tick` stamps on
+        # `result.at` before any of this runs. `view.asof` is deliberately not
+        # used: it is the *snapshot's* market date, which on a book carried
+        # across a session boundary is a day behind. The kink now refuses
+        # through the first BUYABLE expiry rather than "session + 1 calendar
+        # day", which on TSLA's Mon/Wed/Fri listing matched nothing three days
+        # a week -- see `_candidate_universe`.
         cu = _candidate_universe(view, config=config, cap=cap,
                                  exit_rules=exit_rules,
-                                 kinked_through=kinked_through)
+                                 session=market_date(result.at))
         rows = cu["rows"]
 
         # The live signal desk (F-something, "widen the stream of real,
@@ -3312,7 +3560,13 @@ def _make_proposer(config: dict, state: DashboardState,
                                  else bool(state.venue_status.remote)),
                 # Collected for grading, never for trading. See
                 # `Application._record_signal_readings`.
-                readings_out=result.signal_readings)
+                readings_out=result.signal_readings,
+                # The same definition of "a new observation, not the same one
+                # re-read" the opening drive enforces: a same-direction
+                # re-fire of one tag waits this long after its last fill.
+                last_fired=desk_fires,
+                refire_min_gap_min=float(
+                    config.get("drive_refire_min_gap_min", 30.0)))
 
         except Exception as exc:
             log.exception("signal desk: propose_signal_desk raised; treated "
@@ -4414,7 +4668,14 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
                 cap=affordable_cap(config, portfolio,
                                    getattr(dashboard, "marks", None)),
                 asof=market_date(snap.snapshot_ts),
-                held=list(getattr(portfolio, "positions", {}) or {}))
+                # OPEN positions only. `positions` keeps every contract the
+                # book ever traded, at quantity 0 once closed, so it handed
+                # the "open positions first" group every closed contract
+                # still listed -- and those took the slots ahead of every
+                # ranked candidate.
+                held=[p.occ_symbol for p in (
+                    portfolio.open_positions if portfolio is not None
+                    else ())])
             if not symbols:
                 return snap
             out, report = apply_quote_overlay(
@@ -4603,12 +4864,31 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     dashboard.lab = lab
     dashboard.n_trials = max(1, trials.n)
 
+    # The signal desk's last entry fill per tag, for its re-fire hold. Seeded
+    # from the ledger so a restart does not forget a fill a minute old, and
+    # written by `_on_order` on every desk fill -- submitted or discovered.
+    desk_fires = _desk_fires_from_ledger(conn)
+    # Late fills discovery booked, for `Application._learn` to record: they
+    # never reach `result.orders`. See `Application.discovered_entries`.
+    discovered_entries: list = []
+
     def _on_order(order) -> None:
         # The drive's day is written first. Both writes matter, but only this
         # one prevents a second position, and the ledger write reaches the
         # network-backed mirror path behind it.
         _note_opening_drive(drive_log, order)
-        record_order(conn, order, underlying=config["symbol"])
+        _note_desk_fire(desk_fires, order)
+        if isinstance(order, DiscoveredBooking):
+            discovered_entries.append(order)
+        if not record_order(conn, order, underlying=config["symbol"]):
+            # The book has applied this order's fills and the ledger has not,
+            # so a restart replays a book without them. `record_order` only
+            # logs a WARNING and returns False; that result used to be thrown
+            # away here, which left one WARNING as the whole record.
+            log.error("order %s (%s) not recorded in the trade ledger: the book "
+                      "holds fills a restart will not replay until the venue "
+                      "reports them again", order.idempotency_key,
+                      order.order_id)
 
     def _known_order_key(order_id: str) -> str | None:
         """What key this ledger already filed a venue order under, if any.
@@ -4656,7 +4936,16 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     # this process's money is actually at, and it must be the *same object* the
     # engine trades, so a lot booked later in the process is one the halt can
     # see. Rebuilding it twice would give the guard a snapshot.
-    portfolio = rebuild_portfolio(conn, float(config["capital"]))
+    #
+    # Read strictly, once, and replayed from that same read: an unreadable
+    # ledger is not an empty one. The lenient read answered `[]`, the book
+    # booted flat at full cash, and an unarmed process over a store holding
+    # Webull fills was handed a simulator. `_read_ledger_at_boot` never raises
+    # -- `build` is not inside any `try` -- it reports, and `_desk_broker`
+    # halts on the report.
+    boot_fills, ledger_unreadable = _read_ledger_at_boot(conn)
+    portfolio = rebuild_portfolio(conn, float(config["capital"]),
+                                  fills=boot_fills)
 
     # And the half the open book cannot answer: has this store's money ever
     # been at a real venue at all? Read once, here, because only `build` holds
@@ -4688,6 +4977,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
             portfolio,
             allowed=_SIMULATOR_ON_VENUE_BOOK_ALLOWED_AT_START,
             traded_at=desk_traded_at,
+            ledger_unreadable=ledger_unreadable,
             # The decision may act on a corrected mark, so the fill is priced
             # against the same view -- the worse of the two, never the better.
             # Without this the error is one-sided: an exit triggers exactly when
@@ -4701,7 +4991,8 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         config=config,
         fetch_news=news_poller,
         fetch_chain=get_chain,
-        propose=_make_proposer(config, dashboard, drive_log),
+        propose=_make_proposer(config, dashboard, drive_log,
+                               desk_fires=desk_fires),
         on_order=_on_order,
         known_order_key=_known_order_key,
         marks=get_marks,
@@ -4762,6 +5053,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     log.info("%s", option_book.describe())
 
     return Application(
+        discovered_entries=discovered_entries,
         checkpoint=ckpt, learning=learning, lab=lab, conn=conn, mirror=mirror,
         option_book=option_book,
         quote_reader=lambda: quote_client.fetch(config["symbol"]),

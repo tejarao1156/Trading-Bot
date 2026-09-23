@@ -788,6 +788,12 @@ def load_option_book(root: str | Path,
         wanted = list(dict.fromkeys(
             [*columns, "snapshot_key", "occ_symbol", "recorded_at", "snapshot_ts"]))
     frames = []
+    # Every file skipped as unreadable, on ``frame.attrs["skipped_files"]``. A
+    # skipped file is not an empty one: a caller that records a verdict from
+    # this frame (``trades.settle_fill_touch``, which stamps a fill "asked"
+    # for ever) has to be able to tell "the book says nothing" from "part of
+    # the book could not be read", and the empty frame alone cannot say which.
+    skipped: list[str] = []
     for day in _dates_on_disk(root):
         if start is not None and day < start:
             continue
@@ -817,17 +823,22 @@ def load_option_book(root: str | Path,
                 # research data", which is the worse of the two failures.
                 log.warning("option book: skipping unreadable %s (%s: %s)",
                             path, type(exc).__name__, exc)
+                skipped.append(str(path))
     if not frames:
         names = wanted or list(_FIELD_NAMES)
-        return pa.table({n: [] for n in names},
-                        schema=pa.schema([SCHEMA.field(n) for n in names])
-                        ).to_pandas()
+        empty = pa.table({n: [] for n in names},
+                         schema=pa.schema([SCHEMA.field(n) for n in names])
+                         ).to_pandas()
+        empty.attrs["skipped_files"] = skipped
+        return empty
     frame = pd.concat(frames, ignore_index=True)
     frame = (frame.sort_values("recorded_at", kind="stable")
                   .drop_duplicates(subset=["snapshot_key", "occ_symbol"],
                                    keep="last"))
-    return (frame.sort_values(["snapshot_ts", "occ_symbol"], kind="stable")
-                 .reset_index(drop=True))
+    frame = (frame.sort_values(["snapshot_ts", "occ_symbol"], kind="stable")
+                  .reset_index(drop=True))
+    frame.attrs["skipped_files"] = skipped
+    return frame
 
 
 def book_files(root: str | Path) -> list[Path]:

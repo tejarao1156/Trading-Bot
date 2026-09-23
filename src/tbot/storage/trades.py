@@ -38,6 +38,7 @@ import json
 import logging
 import math
 import sqlite3
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -221,6 +222,39 @@ def limit_placed_by_us(order: PlacedOrder) -> float | None:
     return value if math.isfinite(value) else None
 
 
+@contextmanager
+def _atomic(conn: sqlite3.Connection, name: str):
+    """A savepoint: everything inside commits together or rolls back together.
+
+    A SAVEPOINT rather than ``BEGIN``, because this connection is shared and
+    may already be inside a transaction -- a nested ``BEGIN`` raises, and a
+    write refused for that would be a new way to lose an order. Outermost, a
+    savepoint is its own transaction; nested, it rolls back only its own part.
+
+    A failed rollback must not leave the shared connection stuck inside a
+    transaction every later autocommit write would silently join, so an
+    outermost savepoint that cannot be rolled back to is rolled back whole.
+    """
+    outer = bool(getattr(conn, "in_transaction", False))
+    conn.execute(f"SAVEPOINT {name}")
+    try:
+        yield
+        conn.execute(f"RELEASE SAVEPOINT {name}")
+    except BaseException:
+        try:
+            if getattr(conn, "in_transaction", False):
+                conn.execute(f"ROLLBACK TO SAVEPOINT {name}")
+                conn.execute(f"RELEASE SAVEPOINT {name}")
+        except sqlite3.Error:
+            if not outer and getattr(conn, "in_transaction", False):
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    log.exception("could not roll back a failed %s write",
+                                  name)
+        raise
+
+
 def record_order(conn: sqlite3.Connection, order: PlacedOrder, *,
                  underlying: str = "TSLA") -> bool:
     """Write one order and its fills. Idempotent; never raises.
@@ -238,7 +272,12 @@ def record_order(conn: sqlite3.Connection, order: PlacedOrder, *,
     """
     now = utcnow_iso()
     try:
-        with write_lock():
+        # One savepoint around the event and every fill: all of it lands, or
+        # none of it does, so a retry can land it whole. Autocommit alone left
+        # the event committed and its fill missing when a later statement
+        # failed -- `order_events=1, fill=0`, reproduced with a failing
+        # trigger -- and `ON CONFLICT DO NOTHING` then kept the half.
+        with write_lock(), _atomic(conn, "record_order"):
             conn.execute(
                 """INSERT INTO order_events
                      (order_id, seq, event_type, payload_json, occurred_at,
@@ -350,8 +389,26 @@ def order_key_for(conn: sqlite3.Connection, order_id: str) -> str | None:
     return str(key) if key else None
 
 
+_EVENT_TYPES = frozenset({
+    "created", "submitted", "submission_unknown", "accepted",
+    "partially_filled", "filled", "cancel_requested", "cancelled", "rejected",
+    "expired", "replaced"})
+"""The ``order_events.event_type`` CHECK vocabulary, word for word."""
+
+
 def _event_type(order: PlacedOrder) -> str:
-    status = str(order.status).lower()
+    """The ledger's word for the order's status -- its own word where it has one.
+
+    Every ``OrderStatus`` value is already in the schema's CHECK list, so it is
+    written as it is. This used to map by substring and fall through to
+    ``'accepted'``, which filed ``submission_unknown``, ``created``,
+    ``submitted`` and ``expired`` as accepted -- permanently, under ``ON
+    CONFLICT DO NOTHING``. A status outside the vocabulary is not evidence the
+    venue accepted anything, so it falls through to ``submission_unknown``.
+    """
+    status = str(getattr(order.status, "value", order.status)).lower()
+    if status in _EVENT_TYPES:
+        return status
     if "partial" in status:
         return "partially_filled"
     if "fill" in status:
@@ -360,7 +417,10 @@ def _event_type(order: PlacedOrder) -> str:
         return "rejected"
     if "cancel" in status:
         return "cancelled"
-    return "accepted"
+    log.warning("order %s has status %r, which the ledger has no word for; "
+                "recorded as submission_unknown, not as accepted",
+                getattr(order, "order_id", "?"), status)
+    return "submission_unknown"
 
 
 def record_decision(conn: sqlite3.Connection, *, decision_id: str,
@@ -529,8 +589,18 @@ def account_curve(conn: sqlite3.Connection) -> tuple[int, dict | None, dict | No
     return len(rows), parsed[0][1], parsed[-1][1]
 
 
-def load_fills(conn: sqlite3.Connection) -> list[tuple[str, str, Fill]]:
+def load_fills(conn: sqlite3.Connection, *,
+               strict: bool = False) -> list[tuple[str, str, Fill]]:
     """Every recorded fill, oldest first, with its order id and leg index.
+
+    ``strict`` re-raises a failed read instead of answering ``[]``. The default
+    stays lenient for the readers that only report, but ``[]`` means "no
+    fills", and an unreadable ledger is not an empty one: a caller that DECIDES
+    something from the answer -- today's R16 spend, which broker an unarmed
+    desk gets -- asks strictly and handles the raise itself. Measured
+    2026-09-22: a corrupt fill page booted a store holding six Webull fills
+    onto a flat book and a ``SimulatedBroker``, with three WARNINGs as the only
+    sign.
 
     Ordered by `filled_at` then `fill_id`, so a replay is deterministic even when
     several fills share a timestamp — which they do, because the engine stamps
@@ -563,6 +633,8 @@ def load_fills(conn: sqlite3.Connection) -> list[tuple[str, str, Fill]]:
              ORDER BY f.filled_at, f.fill_id"""
         ).fetchall()
     except sqlite3.Error as exc:
+        if strict:
+            raise
         log.warning("could not read the trade ledger: %s", exc)
         return []
 
@@ -587,11 +659,17 @@ def load_fills(conn: sqlite3.Connection) -> list[tuple[str, str, Fill]]:
     return out
 
 
-def rebuild_portfolio(conn: sqlite3.Connection, starting_cash: float):
+def rebuild_portfolio(conn: sqlite3.Connection, starting_cash: float, *,
+                      fills: list[tuple[str, str, Fill]] | None = None):
     """Replay the ledger into a fresh Portfolio.
 
     Pure: it applies fills and does nothing else — no order is submitted, no
     model is called. That is what makes it safe to run unconditionally at boot.
+
+    ``fills`` is the ledger already read, so a caller that has to know whether
+    the read succeeded (``app.build``) replays the very rows it judged rather
+    than a second read that may disagree with the first. ``None`` reads here,
+    leniently, exactly as before.
 
     Fill keys are the same `"{order}:{leg}"` the live path uses, so replaying a
     ledger that already contains a fill the portfolio has seen is a no-op rather
@@ -602,7 +680,7 @@ def rebuild_portfolio(conn: sqlite3.Connection, starting_cash: float):
     pf = Portfolio(starting_cash=starting_cash)
     applied = 0
     refused: list[str] = []
-    for _order_id, key, fill in load_fills(conn):
+    for _order_id, key, fill in (load_fills(conn) if fills is None else fills):
         # The stored key itself, which is already "{idempotency_key}:{leg}" --
         # or, for a venue-discovered delta, "{base}:{leg}:{cumulative}", the
         # key the live book used (`engine.DiscoveredBooking`).
@@ -872,6 +950,12 @@ def settle_fill_touch(conn: sqlite3.Connection, *,
     it is deliberately left unasked, so a restart seconds after a fill cannot
     freeze in a worse answer than tomorrow's would be.
 
+    **Matched on when the quote was true, not when it arrived.** A row's quotes
+    stood at ``snapshot_ts - assumed_delay_s``; ``touch_gap_s`` is measured
+    from that instant, and ``touch_asof`` still names the row's ``snapshot_ts``
+    so the row can be found again. A book any of whose files could not be read
+    leaves that day's fills unasked rather than stamping them uncovered.
+
     Never raises. Returns what it did.
     """
     if not _residual_columns_present(conn):
@@ -931,7 +1015,15 @@ def settle_fill_touch(conn: sqlite3.Connection, *,
         try:
             book = load_option_book(root, start=day, end=day,
                                     columns=["occ_symbol", "bid", "ask",
-                                             "snapshot_ts", "source"])
+                                             "snapshot_ts", "source",
+                                             "assumed_delay_s"])
+            skipped = list(book.attrs.get("skipped_files") or [])
+            if skipped:
+                # `load_option_book` skips an unreadable file rather than
+                # raising, so without this the `except` below never fired and
+                # a corrupt day was stamped "asked, not covered" for ever.
+                raise OSError(f"{len(skipped)} unreadable file(s), first "
+                              f"{skipped[0]}")
         except Exception as exc:
             # A book that cannot be read is a book that says nothing. It must
             # not take the boot down, and it must not be recorded as "asked".
@@ -939,12 +1031,24 @@ def settle_fill_touch(conn: sqlite3.Connection, *,
                         "those fills stay unasked", day, type(exc).__name__, exc)
             left += sum(1 for p in pending if p[5] == day)
             continue
+        if len(book):
+            # When the quotes on a row were TRUE, which for a delayed source
+            # is not `snapshot_ts`: Nasdaq stamps the ingest and Cboe its file
+            # header, and both declare `assumed_delay_s = 900`. Matching on
+            # `snapshot_ts` served a quote fifteen minutes older than the fill
+            # as its touch, with `touch_gap_s` in seconds. NULL is not "zero
+            # delay by default": the schema writes NULL exactly when the age
+            # was MEASURED, so `snapshot_ts` is then the true instant.
+            delay = pd.to_timedelta(
+                pd.to_numeric(book["assumed_delay_s"], errors="coerce")
+                .fillna(0.0).clip(lower=0.0), unit="s")
+            book = book.assign(quoted_at=book["snapshot_ts"] - delay)
         for fill_id, qty, price, stamp, occ, market_day in pending:
             if market_day != day:
                 continue
             same = book[book["occ_symbol"] == occ] if len(book) else book
             moment = pd.Timestamp(stamp)
-            after = bool(len(same)) and bool((same["snapshot_ts"] > moment).any())
+            after = bool(len(same)) and bool((same["quoted_at"] > moment).any())
             if day >= today and not after:
                 # Today's session, and the book has recorded nothing past this
                 # fill yet. Asking now would freeze in a snapshot from before
@@ -953,9 +1057,9 @@ def settle_fill_touch(conn: sqlite3.Connection, *,
                 continue
             touch = residual = asof = source = signed_gap = None
             if len(same):
-                delta = same["snapshot_ts"] - moment
+                delta = same["quoted_at"] - moment
                 nearest = same.loc[delta.abs().idxmin()]
-                seconds = (nearest["snapshot_ts"] - moment).total_seconds()
+                seconds = (nearest["quoted_at"] - moment).total_seconds()
                 if abs(seconds) <= gap_ceiling:
                     side = nearest["ask"] if qty > 0 else nearest["bid"]
                     try:
