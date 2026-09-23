@@ -99,9 +99,14 @@ def test_the_next_morning_reads_yesterday_s_curve_as_before():
     assert basis.age_days == 1
 
 
-def test_a_naive_instant_is_still_refused_as_before():
-    """No new error path: a naive timestamp was a ValueError from
-    ``market_date`` before this change and still is."""
+def test_the_publication_gate_compared_a_naive_instant_before_it_was_refused():
+    """The gate added here compares the priced instant with an aware
+    publication moment. Run before ``market_date`` has refused a naive
+    instant, that comparison fails first, and the caller gets Python's
+    "can't compare offset-naive and offset-aware datetimes" ``TypeError``
+    instead of this repository's stated rule -- every timestamp is
+    timezone-aware -- as the ``ValueError`` it has always raised here. The
+    order in ``basis_for`` is therefore load-bearing: the date check first."""
     evening = _fetched_at("2026-09-23T00:30:00Z")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="timezone-aware"):
         evening.basis_for(1 / 12, now=dt.datetime(2026, 9, 22, 9, 35))

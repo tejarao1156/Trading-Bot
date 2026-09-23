@@ -269,8 +269,8 @@ class TreasuryRates:
             # body -- while last year's final curve, a day or two old, sits in
             # the previous file. A host failure (`None` above) is not retried:
             # asking a down host twice buys nothing.
-            rows = self._fetch_rows(y - 1)
-            picked = _pick_curves(rows or [])
+            picked = self._usable_fallback(_pick_curves(
+                self._fetch_rows(y - 1) or []))
         if not picked:
             return False
         # Taken after the body arrived: the rows were demonstrably published
@@ -283,6 +283,36 @@ class TreasuryRates:
             self._as_of, self._curve = picked[0]
             self._fetched_at = fetched_at
         return True
+
+    def _usable_fallback(self, picked: list[tuple[dt.date | None,
+                                                  dict[float, float]]]
+                         ) -> list[tuple[dt.date | None, dict[float, float]]]:
+        """The previous year's curves, or ``[]`` when taking them loses.
+
+        The same answering-but-unusable body arrives mid-year too -- a
+        transient empty 200 or an HTML maintenance page -- and the fallback
+        used to be taken regardless. It replaced a fresh measured curve with
+        last December's, which ``basis_for`` then labels the stale default,
+        while ``refresh`` reported success and so logged nothing; and at a
+        mid-year start the stale curve made ``_curve`` non-empty, disarming the
+        fifteen-minute retry for the session. So the fallback is taken only
+        when it could be a measurement and displaces nothing newer: dated, no
+        older than :data:`MAX_CURVE_AGE_DAYS` against today's market date, and
+        no older than the curve already held. Returning ``[]`` makes the
+        refresh a failure, which is what it was before the fallback existed:
+        the curve held stays, and an empty provider keeps retrying.
+        """
+        if not picked or picked[0][0] is None:
+            return []
+        newest = picked[0][0]
+        today = market_date(dt.datetime.now(dt.UTC))
+        if (today - newest).days > MAX_CURVE_AGE_DAYS:
+            return []
+        with self._lock:
+            held = self._as_of
+        if held is not None and newest < held:
+            return []
+        return picked
 
     def _fetch_rows(self, year: int) -> list[dict] | None:
         """The year file's rows, or ``None`` when the host did not answer."""
