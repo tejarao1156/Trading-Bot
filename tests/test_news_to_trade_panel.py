@@ -343,6 +343,51 @@ def test_a_confirming_chart_is_named_as_confirming(snapshot, now):
         body, "n2tCard(x.stories[0],x)")
 
 
+def test_the_panel_does_not_show_a_put_for_a_cluster_whose_negation_leaked(
+        snapshot, now):
+    """The panel reads direction through the engine's resolver, so the
+    resolver's bug was the panel's bug: a "Musk says no" in one headline
+    flipped the delivery beat after it, and the card called a bullish story
+    bearish and read the chart against it. The operator sees the same fixed
+    direction the engine now trades."""
+    titles = ("Tesla to cut jobs? Musk says no", "Tesla beats delivery estimates")
+    leak = NewsCluster(
+        cluster_id="leak", event_class=EventClass.DELIVERIES,
+        items=[NewsItem(news_id=f"n{i}", source=o.split(".")[0], title=t,
+                        published_ts=now - dt.timedelta(minutes=8), origin_domain=o)
+               for i, (o, t) in enumerate(zip(("electrek.co", "cnbc.com"), titles,
+                                              strict=True))])
+    story = _client(_state(snapshot, [leak], regime=RISING)).get(
+        ENDPOINT).json()["stories"][0]
+    assert story["direction"] == "up"
+    assert story["chart"]["verdict"] == "with"
+
+
+def test_a_ceo_share_purchase_that_lifts_the_stock_reads_up_on_the_panel(
+        snapshot, now):
+    """EXEC_CHANGE is UNCLEAR in the prior because a change of executive has no
+    established direction, not because its headline cannot have one. The class
+    matches any "CEO", so making that prior final showed this card as unclear
+    and told the operator a stated rally was no reason to trade."""
+    buy = _cluster(now, title="Tesla shares jump after CEO Elon Musk buys $1 billion of stock",
+                   event=EventClass.EXEC_CHANGE)
+    story = _client(_state(snapshot, [buy], regime=RISING)).get(
+        ENDPOINT).json()["stories"][0]
+    assert story["direction"] == "up"
+    assert story["chart"]["verdict"] == "with"
+
+
+def test_a_top_engineer_departing_is_unclear_on_the_panel(snapshot, now):
+    """Bare "top" used to score bullish, so this card read UP and the panel told
+    the operator a departure was a reason to buy calls."""
+    exit_ = _cluster(now, title="Tesla's top engineer departs",
+                     event=EventClass.EXEC_CHANGE)
+    story = _client(_state(snapshot, [exit_], regime=RISING)).get(
+        ENDPOINT).json()["stories"][0]
+    assert story["direction"] == "unclear"
+    assert story["chart"]["verdict"] == "no direction"
+
+
 def test_the_card_leads_with_the_answer_to_the_question_that_was_asked(
         snapshot, now):
     """"Is this one going to make us buy?" is answered in a sentence, above the
