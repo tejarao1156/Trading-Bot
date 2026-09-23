@@ -14,7 +14,9 @@ test that touches the desk. Its chain holds one call and one put that are
 identical in every respect, so `score_contract`'s 0.35 wrong-side flow factor
 alone ranks the right side first, and the right side is always priceable. The
 filter never had to do anything in the one test that was supposed to prove it
-does.
+does. That test now also withholds each side in turn, so it fails without the
+filter as well; this file keeps the case where the wrong side is the better
+contract on every measure but side.
 
 When the filter does bite, measured on this file's own fixture: the flow
 penalty is a multiplier, not a veto. At the exploring bar of 0.20 the
