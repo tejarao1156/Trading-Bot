@@ -522,6 +522,10 @@ a fill that did not happen -- and that asymmetry is the point: a venue that adds
 a status we have not seen must not be able to turn it into money.
 """
 
+_FINISHED = frozenset({OrderStatus.CANCELLED, OrderStatus.REJECTED,
+                       OrderStatus.EXPIRED})
+"""The terminal statuses other than FILLED, which has its own guard."""
+
 _WORKING_STATUS = {
     "SUBMITTED": OrderStatus.ACCEPTED,
     "ACCEPTED": OrderStatus.ACCEPTED,
@@ -1625,6 +1629,26 @@ class WebullBroker(Broker):
             log.warning("webull order %s reports FILLED but publishes no "
                         "readable quantity or price; it is not booked", coid)
             status = OrderStatus.SUBMISSION_UNKNOWN
+        elif status in _FINISHED and not fills:
+            # Any other finished word -- CANCELLED is the one reachable, and the
+            # FILLED guard above produces it with its own cancel -- over a row
+            # that *reports* contracts executed but no price to book them at.
+            # The price missing is a reason not to book the fill; it is never
+            # evidence that nothing filled. Left terminal, the engine retired
+            # the key on "terminal, no fills" and bought the decision again
+            # while the venue held a contract no book position managed. Held
+            # unsettled instead, so every reconcile asks again and no second
+            # order goes out. A quantity of "0", or none at all, is untouched:
+            # that is the live CANCELLED row and it must still settle. See
+            # tests/test_a_cancelled_row_that_reported_a_fill_was_booked_as_
+            # nothing_executed.py.
+            reported = _deep_number(row, _FILLED_QTY_FIELDS)
+            if reported is not None and reported > 0:
+                log.warning("webull order %s reports %s with %g filled but "
+                            "publishes no readable price; nothing is booked "
+                            "and it is not treated as finished", coid,
+                            word or status, reported)
+                status = OrderStatus.SUBMISSION_UNKNOWN
         # The venue's own order type and stop, carried onto a **placeholder**
         # intent only. A reconciled intent is the one this adapter invented so
         # the dataclass could be built -- its limit price is a cent and its
@@ -2810,6 +2834,17 @@ class WebullBroker(Broker):
             discovered=True)
         if not order.is_terminal:
             context.absences = 0
+            if word in _TERMINAL_STATUS:
+                # A finished word held open by `_placed_from_row`: the venue
+                # reports a fill it does not price. Not "still working", which
+                # would send a person looking for a live order that is not there.
+                log.error(
+                    "webull: order %s is finished at the venue -- it reports "
+                    "%s -- but its fill cannot be read: no price to book it at. "
+                    "This process lost track of it, nothing is booked, and no "
+                    "further order will be placed for that decision. This one "
+                    "needs a person.", coid, word)
+                return
             log.error(
                 "webull: order %s is STILL WORKING at the venue -- it reports "
                 "%s -- and this process lost track of it. Nothing here is "
