@@ -24,9 +24,17 @@ import sys
 import pyarrow.parquet as pq
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+BOOK = pathlib.Path(os.path.expanduser("~/.trading-bot/parquet/option_book"))
+GUARD = (ROOT / "tests" / "test_a_figure_from_the_live_store_carries_the_"
+         "instant_it_was_measured.py")
+CHAIN_SUMMARY = "rows of chain_summary in the live store"
+
+# Each check returns True (the refutation stands), False (it does not) or None
+# (it could not be checked). None is never folded into False: a check that did
+# not run is not a clean result.
 
 
-def solved_at_is_not_absent() -> int:
+def solved_at_is_not_absent(root: pathlib.Path = BOOK) -> bool | None:
     """R claims parse_nasdaq "has not yet" written a row. It has.
 
     ``src/tbot/data/nasdaq_chain.py`` asserts that EVERY Nasdaq row on disk
@@ -36,21 +44,28 @@ def solved_at_is_not_absent() -> int:
     fragment only -- so a column present only in later files disappears. Read
     per file, the column is there and populated.
     """
-    root = os.path.expanduser("~/.trading-bot/parquet/option_book")
     if not os.path.isdir(root):
         print("  no recorded option book -- cannot check")
-        return 0
-    total = carried = nonnull = 0
+        return None
+    total = carried = nonnull = unreadable = 0
     earliest = None
     for part in sorted(os.listdir(root)):
         pdir = os.path.join(root, part)
+        if not os.path.isdir(pdir):
+            continue
         for name in sorted(os.listdir(pdir)):
             path = os.path.join(pdir, name)
-            total += pq.read_metadata(path).num_rows
-            if "greeks_solved_at" not in pq.read_schema(path).names:
+            try:
+                rows = pq.read_metadata(path).num_rows
+                if "greeks_solved_at" not in pq.read_schema(path).names:
+                    total += rows
+                    continue
+                col = pq.read_table(
+                    path, columns=["greeks_solved_at"]).column(0).to_pylist()
+            except Exception:           # a file mid-write, or not parquet
+                unreadable += 1
                 continue
-            col = pq.read_table(
-                path, columns=["greeks_solved_at"]).column(0).to_pylist()
+            total += rows
             carried += len(col)
             hits = [c for c in col if c is not None]
             nonnull += len(hits)
@@ -59,53 +74,88 @@ def solved_at_is_not_absent() -> int:
     print(f"  rows on disk                             {total:>10,}")
     print(f"  rows in files carrying greeks_solved_at  {carried:>10,}")
     print(f"  rows with a NON-NULL greeks_solved_at    {nonnull:>10,}")
+    print(f"  files that could not be read             {unreadable:>10,}")
     print(f"  earliest such file: {earliest}")
-    print("  REFUTED: the docstring says the share is 100% absent and 'stays")
-    print("  100% until this code next writes a row, which it has not yet")
-    print("  done'. It has. A dataset-level schema read returns a false")
-    print("  negative here, and a claim of 100% rests on it.")
-    return 1 if nonnull else 0
+    if nonnull:
+        print("  REFUTED: the docstring says the share is 100% absent and 'stays")
+        print("  100% until this code next writes a row, which it has not yet")
+        print("  done'. It has. A dataset-level schema read returns a false")
+        print("  negative here, and a claim of 100% rests on it.")
+        return True
+    if unreadable:
+        print("  cannot check: no populated greeks_solved_at in the files read,")
+        print("  but some files could not be read")
+        return None
+    print("  NOT REFUTED: every greeks_solved_at on disk reads back absent.")
+    return False
 
 
-def the_guard_is_scoped_to_the_files_it_was_written_beside() -> int:
-    """Widen Block R's own guard to all of ``src`` and it fires."""
-    sys.path.insert(0, str(ROOT / "tests"))
+def the_guard_is_scoped_to_the_files_it_was_written_beside(
+        guard_path: pathlib.Path = GUARD,
+        src: pathlib.Path = ROOT / "src") -> bool | None:
+    """Widen Block R's own guard to all of ``src`` and see whether it fires.
+
+    Written against a guard exposing ``WATCHED`` (a three-file list) and
+    ``CHAIN_SUMMARY_TOTAL``. That guard was rewritten to ``TRACKED_TOTALS`` and
+    a derived ``_watched()``, and this raised AttributeError on it. Both shapes
+    are read now, and any other is reported as unchecked rather than raising.
+    """
     import importlib.util
-    spec = importlib.util.spec_from_file_location(
-        "guard", ROOT / "tests"
-        / "test_a_figure_from_the_live_store_carries_the_instant_it_was_measured.py")
+    spec = importlib.util.spec_from_file_location("guard", guard_path)
     guard = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(guard)
 
-    watched = {p.name for p in guard.WATCHED}
-    wide = [*sorted((ROOT / "src").rglob("*.py")),
-            ROOT / "src" / "tbot" / "web" / "static" / "index.html"]
+    flat = getattr(guard, "_flat", None)
+    if hasattr(guard, "WATCHED") and hasattr(guard, "CHAIN_SUMMARY_TOTAL"):
+        watched = {p.name for p in guard.WATCHED}
+        patterns = guard.CHAIN_SUMMARY_TOTAL
+    elif (hasattr(guard, "_watched")
+          and CHAIN_SUMMARY in getattr(guard, "TRACKED_TOTALS", {})):
+        watched = {p.name for p in guard._watched()}
+        patterns = guard.TRACKED_TOTALS[CHAIN_SUMMARY]
+    else:
+        flat = None
+    if flat is None:
+        print("  guard shape changed; cannot check")
+        return None
+
+    wide = [*sorted(src.rglob("*.py"))]
+    page = src / "tbot" / "web" / "static" / "index.html"
+    if page.is_file():
+        wide.append(page)
 
     totals: dict[str, list[str]] = collections.defaultdict(list)
     for path in wide:
-        flat = guard._flat(path.read_text())
-        for pattern in guard.CHAIN_SUMMARY_TOTAL:
-            for m in pattern.finditer(flat):
+        text = flat(path.read_text())
+        for pattern in patterns:
+            for m in pattern.finditer(text):
                 totals[m.group(1)].append(path.name)
-    print(f"  files the shipped guard watches: {sorted(watched)}")
+    print(f"  files the shipped guard watches: {len(watched)}")
     print("  totals quoted for ONE table, chain_summary, across all of src:")
     for count, where in sorted(totals.items()):
         print(f"    {count:>7}  {', '.join(sorted(set(where)))}")
-    print("  REFUTED: test_one_store_does_not_have_two_totals_across_these_files")
-    print("  passes only because WATCHED lists three files. The tree holds")
-    print("  three totals for chain_summary right now.")
-    return 1 if len(totals) > 1 else 0
+    if len(totals) > 1:
+        print("  REFUTED: the tree holds more than one total for chain_summary.")
+        return True
+    print("  NOT REFUTED: across all of src, chain_summary has at most one total.")
+    return False
 
 
 def main() -> int:
+    """1 if any refutation stands; 2 if none does but a check could not run;
+    0 only when every check ran and none stands."""
     print("== 1. greeks_solved_at is not absent ==")
     a = solved_at_is_not_absent()
     print()
     print("== 2. the stamping guard is scoped to three files ==")
     b = the_guard_is_scoped_to_the_files_it_was_written_beside()
     print()
-    print(f"refutations standing: {a + b}")
-    return 0
+    standing = sum(v is True for v in (a, b))
+    unchecked = sum(v is None for v in (a, b))
+    print(f"refutations standing: {standing}   unchecked: {unchecked}")
+    if standing:
+        return 1
+    return 2 if unchecked else 0
 
 
 if __name__ == "__main__":
