@@ -270,7 +270,9 @@ def test_an_outage_is_reviewable_after_it_has_recovered(db):
                                              "healthy"]
     dead = events[1]
     assert dead["previous"] == "healthy"
-    assert dead["detail"] == "HTTP 503"
+    # The failure text first, then what decided the status -- see
+    # tests/test_the_health_row_did_not_say_why.py.
+    assert dead["detail"].startswith("HTTP 503")
     # The window is recoverable: it was working at NOW and dead by dead_at.
     assert dead["last_success"] == NOW
     assert dead["at"] == dead_at
@@ -341,17 +343,47 @@ def test_a_naive_health_timestamp_is_an_error_not_a_guess_at_utc(db):
     assert _rows(db, "source_health") == []
 
 
-def test_the_health_write_is_all_or_nothing(db):
+def test_the_all_or_nothing_test_passed_with_the_transaction_removed(db):
     """Two rows describing one transition are one fact, not two.
 
     A current-state row with no matching event is the orphan that makes the
     outage unreviewable again, so they go in one transaction.
+
+    This test used to write two healthy sources and count two rows in each
+    table -- which is what happens with or without the transaction, because
+    nothing failed. Measured in the 2026-09-22 blind audit: both
+    ``BEGIN IMMEDIATE`` and ``COMMIT`` replaced by ``pass`` and it still
+    passed, 29 of 29. The connection is opened with ``isolation_level=None``,
+    so without the explicit transaction every statement commits on its own.
+
+    So the failure is now made to happen, part way through, by the store
+    itself: a trigger refuses the SECOND source's event row, after the first
+    source's pair and the second source's current row have already gone in.
+    Without the transaction those three rows are committed, the second
+    source's current state says ``healthy`` with no event behind it, and --
+    because the writer only records a *change* against the stored status --
+    the next cycle sees nothing to write and the transition is never
+    recorded at all.
     """
     reg = SourceRegistry()
     for name in ("cboe_delayed", "nasdaq_chain"):
         reg.register(name, expected_gap_s=300.0)
         reg.get(name).record_success(NOW, content_ts=NOW)
-    record_source_health(db, reg, NOW)
+    db.execute("""CREATE TRIGGER refuse_second_event
+                  BEFORE INSERT ON source_health_event
+                  WHEN NEW.source = 'nasdaq_chain'
+                  BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END""")
+
+    assert record_source_health(db, reg, NOW) == []
+    assert _rows(db, "source_health") == []
+    assert _rows(db, "source_health_event") == []
+    assert not db.in_transaction
+
+    # And the retry the orphan would have prevented: the store clears, the
+    # next cycle records both transitions in full.
+    db.execute("DROP TRIGGER refuse_second_event")
+    assert record_source_health(db, reg, NOW) == ["cboe_delayed",
+                                                  "nasdaq_chain"]
     assert len(_rows(db, "source_health")) == 2
     assert len(_rows(db, "source_health_event")) == 2
 

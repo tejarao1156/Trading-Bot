@@ -102,6 +102,56 @@ def _iso(ts: dt.datetime | None) -> str | None:
     return ts.astimezone(dt.UTC).isoformat()
 
 
+def _why(health, now: dt.datetime) -> str | None:
+    """``detail`` as stored: the failure text, then what decided the status.
+
+    The status is not decided by the wall-clock age this module stores in
+    ``staleness_s``. It is decided by ``effective_staleness_s`` -- the age with
+    the shut-market hours removed -- and, for a non-sparse source, by the count
+    of 200s that parsed into nothing. Neither was persisted, and
+    ``record_success`` clears ``detail``, so a weekend ``cboe_delayed`` row
+    read ``healthy`` beside a stored age 133x its cadence, and an empty-body
+    degradation read ``degraded`` with no cause. The rows contradicted
+    themselves and ``tbot --status`` could not say why the ladder moved.
+
+    Written into ``detail`` because that is the column ``tbot --status``
+    already prints; ``staleness_s`` keeps its meaning, the wall clock.
+
+    Never raises. The explanation is display-only: if it cannot be composed
+    the row keeps the detail it had before, and the transition is not lost.
+    """
+    failure = health.detail or None
+    try:
+        parts = [failure] if failure else []
+        wall = health.staleness_s(now)
+        judged = health.effective_staleness_s(now)
+        basis = health.staleness_basis(now)
+        if health.sparse:
+            # `staleness_basis` answers "no content yet" before "sparse" for
+            # a feed that has never carried a timestamp -- `nasdaq_halts` on
+            # a day with no halts -- and for a sparse feed that is not what
+            # decided its status. Say what did.
+            parts.append("sparse: judged on request success, not content age")
+        elif wall is not None and judged is not None:
+            parts.append(f"judged age {judged:.0f}s of {wall:.0f}s wall clock "
+                         f"against a {health.expected_gap_s:.0f}s cadence: "
+                         f"{basis}")
+        else:
+            parts.append(basis)
+        n = int(health.consecutive_unusable)
+        if n:
+            parts.append(
+                f"{n} consecutive empty bodies (counted; does not decide a "
+                f"sparse source)" if health.sparse else
+                f"{n} consecutive empty bodies (degrades at "
+                f"{health.unusable_limit})")
+        return "; ".join(parts) or None
+    except Exception as exc:                          # display only
+        log.debug("source health reason not derivable: %s: %s",
+                  type(exc).__name__, exc)
+        return failure
+
+
 def _stored_statuses(conn: sqlite3.Connection) -> dict[str, str]:
     """What the store currently believes, in one query.
 
@@ -158,7 +208,8 @@ def record_source_health(conn: sqlite3.Connection, registry: SourceRegistry,
                 # unknown age, and an unknown age read as zero is a dead feed
                 # that looks fresh.
                 None if stale is None else int(stale),
-                health.detail or None,
+                # The failure text and what decided the status. See `_why`.
+                _why(health, now),
             ))
     except Exception as exc:                          # never reaches the cycle
         log.warning("source health not derivable: %s: %s",
