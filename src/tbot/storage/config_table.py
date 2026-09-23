@@ -46,18 +46,22 @@ limits at the exact moment the operator has least visibility.
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import logging
+import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from tbot.config import DEFAULTS as BUILT_IN
 from tbot.storage.db import declare_cycle_seconds
 
 log = logging.getLogger(__name__)
 
-__all__ = ["BOUNDS", "NEVER_SHARED", "NOT_YET_READ", "RELATIONS",
-           "ConfigTable", "validate_overlay"]
+__all__ = ["BOUNDS", "FORMATS", "HOST_ONLY", "NEVER_SHARED", "NOT_YET_READ",
+           "RELATIONS", "ConfigTable", "validate_overlay"]
 
 NOT_YET_READ: frozenset[str] = frozenset({
     # Fees. The schedule is declared and the simulator charges its own numbers;
@@ -115,6 +119,75 @@ and a shared table cannot hold them coherently. Credentials belong in a
 mode-600 file rather than in a database that anyone with read access can query.
 Mode flags are excluded because flipping `dry_run` from a row is a larger
 decision than a settings table should be able to make by itself.
+"""
+
+HOST_ONLY: frozenset[str] = frozenset({
+    # `broker/fees.py` prices every fill from `commission_per_contract()`, which
+    # calls `load_config()` itself the first time it is asked. Nothing hands it
+    # the overlaid configuration, so a row of 0.65 was merged, logged as the
+    # table winning, and the fee schedule went on charging 0.0.
+    "commission_per_contract",
+    # Read by `data/databento_cli.py` off its own `load_config()`, in a separate
+    # process that never opens the settings table.
+    "databento_budget_usd",
+})
+"""Keys whose only reader takes this host's configuration and never the table's.
+
+Not the same failure as :data:`NOT_YET_READ`, and worse to look at: these keys
+*are* read, so a row for one is merged, and ``config_sync.apply_overlay`` logs
+it at WARNING as the table overruling the default -- a log line that says the
+setting took effect, about a setting that did not. Measured 2026-09-22:
+``apply_overlay(cfg, {"commission_per_contract": 0.65})`` merged 0.65, and
+``fees.commission_per_contract()`` then returned 0.0.
+
+A row is refused and the complaint names the ``TBOT_*`` variable that does
+reach the reader. They are not seeded, and an older build's row is purged with
+the other dead ones. Wiring a reader to the overlaid configuration means
+deleting its line here in the same change, and
+``test_a_host_only_row_was_accepted_while_every_reader_took_load_config``
+fails the build until it is: it finds every ``config[key]`` and
+``config.get(key)`` for these keys in ``src/tbot`` and allows only the one
+reader named for each, the fee schedule's being ``load_config()[...]`` itself.
+"""
+
+
+def _clock(value: str) -> dt.time | None:
+    """``H:MM`` or ``HH:MM`` as a time of day, exactly the shape R11 splits."""
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})", value)
+    if m is None or int(m[1]) > 23 or int(m[2]) > 59:
+        return None
+    return dt.time(int(m[1]), int(m[2]))
+
+
+_CLOSE = dt.time(16, 0)
+
+FORMATS: dict[str, tuple[Callable[[str], bool], str]] = {
+    # R11 (`risk/rules.py:512`) splits this on ":" into exactly two integers,
+    # and it does so *before* it looks for a same-day leg. `"3pm"`,
+    # `"15:00:00"` and `"15"` were each accepted, and each raised ValueError on
+    # every candidate on every trading day, out of an `evaluate` that has no
+    # try around it. The ceiling is the close: a cutoff at 16:00 or later can
+    # never be reached inside the session, so `"23:59"` did not raise, it
+    # switched the rule off. Anything earlier stays legal, including a cutoff
+    # before the open, which refuses every same-day open -- a row may tighten
+    # R11 as far as it likes.
+    "expiry_no_open_after": (
+        lambda v: (t := _clock(v)) is not None and t < _CLOSE,
+        "a time of day as HH:MM before 16:00 Eastern"),
+    # R1 compares `== "cash"`, so `"CASH"` was a margin account and a cash
+    # account was allowed the spreads it cannot hold. Refused rather than
+    # lower-cased, for the reason the module docstring gives for types.
+    "account_type": (lambda v: v in {"cash", "margin"}, '"cash" or "margin"'),
+    # `enforce_profile` re-derives this from the environment after the table
+    # has spoken, so a row cannot change it; the format only keeps a row from
+    # holding something no build has ever meant.
+    "profile": (lambda v: v in {"paper", "prod"}, '"paper" or "prod"'),
+}
+"""What a text setting may hold, since its type alone says nothing.
+
+``isinstance(value, str)`` was the entire check, so any string was policy.
+``test_every_text_setting_a_row_can_reach_has_a_format`` fails the build if a
+text key reachable from the table has no entry here.
 """
 
 BOUNDS: dict[str, tuple[float, float]] = {
@@ -565,6 +638,12 @@ def validate_overlay(overlay: dict[str, Any], defaults: dict[str, Any],
                 f"{key}: no such setting; nothing reads it, so it would appear "
                 f"to work and do nothing")
             continue
+        if key in HOST_ONLY:
+            complaints.append(
+                f"{key}: its reader takes this host's configuration and never "
+                f"the settings table, so a row would be logged as winning and "
+                f"change nothing; set TBOT_{key.upper()} on the host instead")
+            continue
         if key in NOT_YET_READ:
             # Same reason as the line above, one step later: the key exists in
             # DEFAULTS but no part of the system consults it, so a row here
@@ -588,9 +667,27 @@ def validate_overlay(overlay: dict[str, Any], defaults: dict[str, Any],
                     f"{key}: expected a number, got {type(value).__name__} "
                     f"({value!r})")
                 continue
+            # A count is a count. `max_concurrent_positions = 2.5` was accepted:
+            # live R15 tests `open >= 2.5` and allows three while the replay
+            # truncates to two. `3.0` is still a whole number an editor may
+            # write, so it is taken -- as the int the reader expects -- and
+            # NaN and infinity fail `is_integer` and are refused with 2.5.
+            if want is int and isinstance(value, float):
+                if not value.is_integer():
+                    complaints.append(
+                        f"{key}: expected a whole number, got {value!r}; "
+                        f"refused rather than rounded")
+                    continue
+                value = int(value)
         elif not isinstance(value, want):
             complaints.append(
                 f"{key}: expected {want.__name__}, got {type(value).__name__}")
+            continue
+        elif key in FORMATS and not (isinstance(value, str)
+                                     and FORMATS[key][0](value)):
+            complaints.append(
+                f"{key}: {value!r} is not {FORMATS[key][1]}; refused rather "
+                f"than guessed at")
             continue
 
         if key in BOUNDS:
@@ -659,7 +756,7 @@ class ConfigTable:
         # consults, and leaving them in the table means the operator keeps being
         # shown controls that do nothing. They come back the moment one is
         # wired up and its line here is deleted.
-        doomed = set(NEVER_SHARED) | set(NOT_YET_READ)
+        doomed = set(NEVER_SHARED) | set(NOT_YET_READ) | set(HOST_ONLY)
         try:
             with self.mirror._conn.cursor() as cur:
                 if defaults is not None:
@@ -682,14 +779,40 @@ class ConfigTable:
 
         ``ON CONFLICT DO NOTHING``, so seeding is safe to run at every start and
         an operator's change is never reverted by a redeploy.
+
+        A key this host has moved off its built-in value is **not seeded at
+        all**. The caller passes the configuration it loaded, which already
+        carries this host's ``TBOT_*`` values, its profile and prod's ceilings.
+        Seeding that wrote ``max_cost_per_contract = 500.0`` from one host's
+        environment into a shared table as though it were the default, and
+        ``DO NOTHING`` kept it for good: remove the variable, or start a second
+        host on the table, and one machine's setting outranked the default
+        everywhere.
+
+        Writing the built-in value instead was tried, and was wrong the other
+        way: ``config_sync.drift`` compares a row with this host's
+        configuration, so a prod host seeding ``drawdown_halt_fraction = 0.8``
+        against its clamped 0.3 logged at every boot that the table was
+        overruling it, when the clamp still won, and the pre-deploy check
+        exited 1 with a remedy the next boot undid. A row this host writes has
+        to agree with this host, so it writes only what it has not overridden,
+        and the first boot without the override seeds the built-in value.
+
+        Not settled here: a row a *paper* host seeded is still reported as
+        overruling a prod host that later shares the table, because
+        ``drift`` does not yet compare after the clamp and the environment
+        pin that ``apply_overlay`` applies. That predates this and lives in
+        ``config_sync``.
         """
         if not self.ensure(defaults):
             return 0
         cats = categories or {}
         written = 0
         for key, value in defaults.items():
-            if key in NEVER_SHARED or key in NOT_YET_READ:
+            if key in NEVER_SHARED or key in NOT_YET_READ or key in HOST_ONLY:
                 continue
+            if key in BUILT_IN and value != BUILT_IN[key]:
+                continue            # this host's value; never the table's
             ok = self.mirror.write(self.TABLE, {
                 "key": key, "value_json": json.dumps(value),
                 "category": cats.get(key, "general"),

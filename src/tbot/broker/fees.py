@@ -225,6 +225,11 @@ def commission_per_contract() -> float:
     Defaults to the config value, which is 0.0, because the target paper account
     is commission-free. Set it and simulated P&L moves by $1.30 a round trip on
     a single leg, which is a third of the $4.00 of bid-ask on a 1.38/1.42 quote.
+
+    The value is this host's: ``load_config()`` reads defaults and ``TBOT_*``
+    variables and never the settings table, so a row there cannot reach this
+    and is refused on the way in (``config_table.HOST_ONLY``) rather than being
+    logged as though it had.
     """
     if _commission_per_contract is None:
         set_commission_per_contract(float(load_config()["commission_per_contract"]))
