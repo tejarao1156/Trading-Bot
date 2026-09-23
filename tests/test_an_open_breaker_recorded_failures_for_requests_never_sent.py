@@ -152,15 +152,47 @@ def test_the_window_never_degrades_what_the_lifetime_rate_passes():
     assert h.status(late + 5 * MIN) is Status.HEALTHY
 
 
-def test_too_few_recent_attempts_defers_to_the_lifetime_rate():
-    """A 900-second feed makes four attempts an hour. Four is below the floor of
-    five, so the hour is not evidence and the lifetime verdict stands."""
-    h = SourceHealth(name="nhtsa_recalls", expected_gap_s=86_400)
-    for i, ok in enumerate([False, False, True, False, True, True]):
-        at = T0 + i * dt.timedelta(minutes=15)
+def _history(h: SourceHealth, outcomes: list[bool], every: dt.timedelta) -> dt.datetime:
+    """Record ``outcomes`` (True = success) ``every`` apart; return the last time."""
+    at = T0
+    for i, ok in enumerate(outcomes):
+        at = T0 + i * every
         if ok:
             h.record_success(at, content_ts=at)
         else:
             h.record_failure(at, "HTTP 500")
-    # Lifetime 3/6 = 50%; the last hour holds four attempts.
-    assert h.status(T0 + dt.timedelta(minutes=76)) is Status.DEGRADED
+    return at
+
+
+def test_too_few_recent_attempts_defers_to_the_lifetime_rate():
+    """A 900-second feed makes four attempts an hour. Four is below the floor of
+    five, so the hour is not evidence and the lifetime verdict stands.
+
+    The four in the window are CLEAN, and that is what makes this test bite: with
+    the floor dropped or lowered to four, a spotless hour of four polls would
+    clear a 43% lifetime error rate and the source would read HEALTHY. An earlier
+    version of this test left an error inside the window, so it read DEGRADED
+    with or without the floor and proved nothing.
+    """
+    h = SourceHealth(name="nhtsa_recalls", expected_gap_s=86_400)
+    last = _history(h, [False, False, False, True, True, True, True],
+                    dt.timedelta(minutes=15))
+    # Lifetime 3/7 = 43%, above the 20% limit, on seven attempts.
+    assert h.attempts_1h == 7 and h.errors_1h == 3
+    assert h.consecutive_failures == 0
+    # The hour before the latest attempt holds exactly the four successes.
+    assert len(h._recent) == 4 and h._recent_errors == 0
+    assert h.status(last) is Status.DEGRADED, (
+        "four clean attempts cleared a lifetime error rate of 43%")
+
+
+def test_five_clean_recent_attempts_do_clear_the_lifetime_rate():
+    """The other side of the floor: five is enough evidence. A feed polled every
+    twelve minutes whose last five were clean reads HEALTHY although its
+    lifetime rate (3/8) is still above the limit."""
+    h = SourceHealth(name="nhtsa_recalls", expected_gap_s=86_400)
+    last = _history(h, [False, False, False, True, True, True, True, True],
+                    dt.timedelta(minutes=12))
+    assert h.attempts_1h == 8 and h.errors_1h == 3
+    assert len(h._recent) == 5 and h._recent_errors == 0
+    assert h.status(last) is Status.HEALTHY
