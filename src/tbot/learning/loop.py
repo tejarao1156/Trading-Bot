@@ -945,10 +945,18 @@ class LearningLoop:
         reached from `load`, which runs inside `build()`, and a raise there is
         a crash-loop under KeepAlive.
         """
+        # `ran` and `why` say whether the comparison HAPPENED. The two early
+        # returns and the `except` below all handed back this same all-empty
+        # report, and the dashboard reads an empty report as "the stored record
+        # already matches the ledger" -- a verification claim made from a
+        # comparison that never ran, including when grading raised and the
+        # file still held a withdrawn figure (BLIND-RUN-BCD-W5, survivor 29).
         report: dict = {"restated": [], "unchanged": [], "unmeasurable": [],
-                        "dropped_from_measurement": [], "saved": False}
+                        "dropped_from_measurement": [], "saved": False,
+                        "ran": False, "why": None}
         cal = self.calibration
         if cal is None or not getattr(cal, "path_performance", None):
+            report["why"] = ("no stored path record to compare with the ledger")
             return report
         if not self.reflections.resolved:
             # Nothing to measure is not "every path made nothing". Returning
@@ -956,6 +964,8 @@ class LearningLoop:
             # as they are -- and `build()` assigns `dashboard.calibration =
             # learning.calibration` on the very next line, so a record emptied
             # in memory is a record served empty.
+            report["why"] = ("no resolved lesson to measure the stored record "
+                             "against")
             return report
         try:
             ledger = conn if conn is not None else self.conn
@@ -1043,9 +1053,13 @@ class LearningLoop:
                 changed = True
             if changed:
                 report["saved"] = self.save()
-        except Exception:               # a cycle never raises
+            report["ran"] = True
+        except Exception as exc:        # a cycle never raises
             log.exception("could not restate the stored path record; it is "
                           "left exactly as it was")
+            report["ran"] = False
+            report["why"] = (f"the comparison raised {type(exc).__name__}; the "
+                             f"stored record is left exactly as it was")
         return report
 
     @staticmethod

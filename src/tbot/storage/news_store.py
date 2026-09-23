@@ -111,15 +111,41 @@ INSERT INTO news_cluster
 VALUES (?,?,?,?,?,?,?,?)
 ON CONFLICT(cluster_id) DO UPDATE SET
     event_class = excluded.event_class,
-    r_component = excluded.r_component,
-    c_component = excluded.c_component,
-    d_component = excluded.d_component,
-    confidence  = excluded.confidence
-WHERE excluded.confidence > COALESCE(news_cluster.confidence, -1.0)
-"""
-# The WHERE is the peak rule. `first_seen` is not updated because it cannot
-# change for a given cluster_id; `recorded_at` is not updated because it is the
-# first write.
+    r_component = CASE WHEN {raw_rises} THEN excluded.r_component
+                       ELSE news_cluster.r_component END,
+    c_component = CASE WHEN {raw_rises} THEN excluded.c_component
+                       ELSE news_cluster.c_component END,
+    d_component = CASE WHEN {raw_rises} THEN excluded.d_component
+                       ELSE news_cluster.d_component END,
+    confidence  = CASE WHEN {capped_rises} THEN excluded.confidence
+                       ELSE news_cluster.confidence END
+WHERE {raw_rises} OR {capped_rises}
+""".format(
+    capped_rises="excluded.confidence > COALESCE(news_cluster.confidence, -1.0)",
+    raw_rises=("excluded.r_component * excluded.c_component * excluded.d_component"
+               " > COALESCE(news_cluster.r_component * news_cluster.c_component"
+               " * news_cluster.d_component, -1.0)"),
+)
+# Two peak rules, one per column group, and they are kept apart on purpose.
+#
+# `confidence` is the peak AFTER the capability ceiling -- the value a trigger
+# could actually have fired on. R, C and D are the peak of the RAW product,
+# before the ceiling. They used to move only when the capped confidence rose,
+# so a story first scored on a degraded cycle (confidence 0.0 at L2/L1/L0, full
+# components) had its components overwritten by the first healthy re-score --
+# decayed, but above 0.0 -- and `/api/blockers`' "the peak confidence it ever
+# reached" (`max(r*c*d)`) answered 0.1527 for a story that reached 0.2152: the
+# source list's measured ceiling depended on whether the story was still in the
+# feed when the ladder recovered (BLIND-RUN-BCD-W5, survivor 6). The reverse
+# was lost too: a stronger raw read during an outage never landed at all.
+#
+# Idempotent either way: replaying the same cycle offers the same values and
+# neither comparison is strict-greater, so nothing is written twice. On a
+# healthy run with nothing degraded the two peaks coincide and R, C and D still
+# "move together with the confidence they produced".
+# `first_seen` is not updated because it cannot change for a given cluster_id;
+# `recorded_at` is not updated because it is the first write. `event_class` is
+# the latest classification, as before.
 
 _MEMBER_SQL = """
 INSERT INTO news_cluster_member (cluster_id, news_id) VALUES (?,?)

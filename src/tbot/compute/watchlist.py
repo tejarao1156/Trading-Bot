@@ -311,13 +311,21 @@ def _releasable_confidence(sig: ContractSignal, trigger: Trigger) -> float:
 
 def _binding_constraint(
     sig: ContractSignal, vol: VolReading | None, regime_dir: str,
+    *, act_threshold: float | None = None,
 ) -> tuple[Trigger, str]:
     """The single weakest link, not a list of everything imperfect.
 
     Naming one constraint is the point. A watch that says "news is thin, the
     chart disagrees and volatility is rich" tells the operator nothing they can
     act on or wait for.
+
+    ``act_threshold`` is the bar the desk is deciding with. The news sentence
+    used the module's ``ACT_THRESHOLD`` of 0.75 whatever the desk used, so on
+    the live learning bar of 0.40 it told the operator a story needed nearly
+    twice the confidence it did (BLIND-RUN-BCD-W5, survivor 52). ``None`` keeps
+    the module default, so every caller that passes nothing is unchanged.
     """
+    bar = ACT_THRESHOLD if act_threshold is None else float(act_threshold)
     if sig.is_actionable:
         return Trigger.READY, "nothing — actionable now"
 
@@ -329,7 +337,7 @@ def _binding_constraint(
     others = (sig.flow_factor * sig.precedent_factor
               * sig.regime_factor * sig.data_factor)
     if others > 0:
-        needed = ACT_THRESHOLD / others
+        needed = bar / others
         if needed <= 1.0 and sig.news_factor < needed:
             return Trigger.NEWS, f"news at {needed:.0%} (now {sig.news_factor:.0%})"
 
@@ -353,6 +361,7 @@ def build_watchlist(
     hold_hours: float | None = None,
     asof: dt.date | None = None,
     config: dict | None = None,
+    act_threshold: float | None = None,
 ) -> list[Watch]:
     """Turn scored contracts into watches, ranked by what is actually known.
 
@@ -381,6 +390,11 @@ def build_watchlist(
     ``outcomes`` maps a trigger kind to ``(sample, hit_rate)`` from the learning
     loop. Below the 30-observation floor a kind is ranked by confidence and
     labelled unvalidated rather than being trusted.
+
+    ``act_threshold`` is the bar in force, for the sentence that names what the
+    news would have to reach; ``None`` is the module default. READY itself is
+    ``sig.is_actionable``, decided by whoever ranked the signals -- the caller
+    passes the same bar to ``rank_contracts``.
     """
     walls = walls or {}
     vols = vols or {}
@@ -397,7 +411,8 @@ def build_watchlist(
         if not _is_buyable(row, gate):
             continue
         vol = vols.get(row.expiry)
-        trigger, detail = _binding_constraint(sig, vol, regime_direction)
+        trigger, detail = _binding_constraint(
+            sig, vol, regime_direction, act_threshold=act_threshold)
 
         w = walls.get(row.expiry)
         wall = (w.call_wall if row.right == "C" else w.put_wall) if w else None
