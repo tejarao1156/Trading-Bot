@@ -88,10 +88,24 @@ def test_every_cutoff_the_row_check_accepts_is_one_r11_can_read(good):
     _r11(good, _LATE)                                  # must not raise
 
 
-def test_r11_still_refuses_a_late_0dte_open_under_the_shipped_cutoff():
-    """The guard must not have changed what the rule does with a good value."""
-    assert not _r11("15:00", _LATE).passed
-    assert _r11("15:59", _LATE).passed
+# Every HH:MM of the day, the malformed shapes that were accepted, and the
+# boundaries either side of the close.
+_CUTOFF_SWEEP = ([f"{h:02d}:{m:02d}" for h in range(24) for m in (0, 30, 59)]
+                 + ["9:30", "3pm", "15:00:00", "15", "16:00", "23:59"])
+
+
+def test_an_accepted_cutoff_let_a_0dte_open_through_in_the_last_minute():
+    """What the row check promises, stated against the reader rather than as a
+    list of strings: any cutoff it accepts is one R11 can parse *and* one that
+    still refuses a same-day open at 15:59 Eastern. ``"23:59"`` passed the old
+    check and R11 then allowed 0DTE opens to the bell; ``"3pm"`` passed it and
+    R11 raised."""
+    last_minute = dt.datetime(2026, 9, 23, 15, 59, 30, tzinfo=ET)
+    accepted = [c for c in _CUTOFF_SWEEP
+                if validate_overlay({"expiry_no_open_after": c}, DEFAULTS)[0]]
+    assert "15:00" in accepted and "09:30" in accepted     # not refusing all
+    for cutoff in accepted:
+        assert not _r11(cutoff, last_minute).passed, cutoff
 
 
 def test_an_uppercase_account_type_was_accepted_and_read_as_margin():
@@ -136,23 +150,62 @@ def test_a_negative_or_nan_commission_row_is_refused_too():
     assert _refused("commission_per_contract", float("nan"))
 
 
-def test_the_fee_schedule_really_does_not_read_the_settings_table():
-    """What makes ``commission_per_contract`` host-only is its reader, so the
-    classification is tested against the reader rather than asserted: a row
-    merged into the overlaid config changes nothing ``fees`` charges."""
-    from tbot.broker import fees
+# The files that may name a host-only key where a configuration is read, and
+# what each reads it from. Anything else naming one -- `app.build` handing the
+# overlaid config to `fees.set_commission_per_contract`, a venue constructed
+# with `commission_per_contract=config[...]` -- is a reader the table *can*
+# reach, and the key no longer belongs in HOST_ONLY.
+_HOST_ONLY_READERS = {
+    "commission_per_contract": {"broker/fees.py"},
+    "databento_budget_usd": {"data/databento_cli.py"},
+}
 
-    before = fees._commission_per_contract
-    try:
-        fees._commission_per_contract = None
-        from tbot.storage.config_sync import apply_overlay
-        merged = apply_overlay(load_config({}), {"commission_per_contract": 0.65},
-                               env={})
-        assert merged["commission_per_contract"] == 0.65
-        assert fees.commission_per_contract() == float(
-            load_config()["commission_per_contract"])
-    finally:
-        fees._commission_per_contract = before
+
+def _config_reads(key: str) -> dict[str, list[str]]:
+    """Every ``x[key]`` and ``x.get(key)`` in ``src/tbot``, by file, with the
+    source of ``x``."""
+    import ast
+    from pathlib import Path
+
+    import tbot
+
+    root = Path(tbot.__file__).parent
+    found: dict[str, list[str]] = {}
+    for path in sorted(root.rglob("*.py")):
+        tree = ast.parse(path.read_text())
+        for node in ast.walk(tree):
+            target = None
+            if (isinstance(node, ast.Subscript)
+                    and isinstance(node.slice, ast.Constant)
+                    and node.slice.value == key):
+                target = node.value
+            elif (isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "get" and node.args
+                    and isinstance(node.args[0], ast.Constant)
+                    and node.args[0].value == key):
+                target = node.func.value
+            if target is not None:
+                rel = path.relative_to(root).as_posix()
+                found.setdefault(rel, []).append(ast.unparse(target))
+    return found
+
+
+@pytest.mark.parametrize("key", sorted(_HOST_ONLY_READERS))
+def test_a_host_only_row_was_accepted_while_every_reader_took_load_config(key):
+    """A row for this key was merged and logged as winning while its reader
+    called ``load_config()`` itself. Two halves, so neither can drift alone:
+    the row is refused, and the refusal stays true only while every read of
+    the key is in a file that takes this host's configuration. The fee
+    schedule's read must be ``load_config()[...]`` itself; wiring it to the
+    overlaid config anywhere fails here and means deleting the key from
+    HOST_ONLY in the same change."""
+    assert _refused(key, DEFAULTS[key])
+    reads = _config_reads(key)
+    assert set(reads) <= _HOST_ONLY_READERS[key], reads
+    assert reads, f"nothing reads {key}; it belongs in NOT_YET_READ"
+    if key == "commission_per_contract":
+        assert reads["broker/fees.py"] == ["load_config()"], reads
 
 
 def test_host_only_keys_are_neither_seeded_nor_left_in_the_table():
@@ -175,42 +228,80 @@ def test_the_exclusion_lists_do_not_overlap():
 
 
 # ----------------------------------------------------- finding 12 (seed values)
+def _seeded(env: dict[str, str]) -> tuple[dict, dict]:
+    """Seed an empty table from the configuration ``build`` loads under
+    ``env``, and read the rows back the way ``ConfigTable.load`` accepts them."""
+    config = load_config(env)
+    spy = _SeedSpy()
+    ConfigTable(mirror=spy).seed(config, now="2026-09-23T00:00:00Z")
+    rows = {k: json.loads(v) for k, v in spy.values.items()}
+    accepted, complaints = validate_overlay(rows, config)
+    assert complaints == [], complaints
+    return config, accepted
+
+
 def test_a_host_env_override_was_seeded_into_the_shared_table_as_the_default():
     """``seed(load_config({"TBOT_MAX_COST_PER_CONTRACT": "500"}))`` wrote 500.0
     where the default is 250.0. ``ON CONFLICT DO NOTHING`` then kept it for
     good: remove the variable, or start a second host on the same table, and a
     value one machine was told about outranks the built-in default everywhere.
+    Nothing is written for a key this host has overridden; the first boot
+    without the override seeds the built-in value.
     """
     env = {"TBOT_MAX_COST_PER_CONTRACT": "500", "TBOT_LLM_TIMEOUT_S": "25"}
-    config = load_config(env)
+    config, rows = _seeded(env)
     assert config["max_cost_per_contract"] == 500.0         # the host did speak
-    spy = _SeedSpy()
-    ConfigTable(mirror=spy).seed(config, now="2026-09-23T00:00:00Z")
-    assert spy.values["max_cost_per_contract"] == json.dumps(
-        DEFAULTS["max_cost_per_contract"])
-    assert spy.values["llm_timeout_s"] == json.dumps(DEFAULTS["llm_timeout_s"])
+    assert "max_cost_per_contract" not in rows, rows.get("max_cost_per_contract")
+    assert "llm_timeout_s" not in rows, rows.get("llm_timeout_s")
 
 
 def test_a_prod_ceiling_is_not_seeded_as_everyones_default():
     """The profile clamp is a property of this host too: a prod host holding
     one position must not seed ``max_concurrent_positions = 1`` for a paper
-    host that shares the table."""
-    config = load_config({"TBOT_PROFILE": "prod"})
+    host that shares the table, nor ``profile = "prod"``."""
+    config, rows = _seeded({"TBOT_PROFILE": "prod"})
     assert config["max_concurrent_positions"] < DEFAULTS["max_concurrent_positions"]
-    spy = _SeedSpy()
-    ConfigTable(mirror=spy).seed(config, now="2026-09-23T00:00:00Z")
-    assert spy.values["max_concurrent_positions"] == json.dumps(
-        DEFAULTS["max_concurrent_positions"])
+    for key, value in rows.items():
+        assert value == DEFAULTS[key], (key, value)
+
+
+@pytest.mark.parametrize("env", [
+    {"TBOT_PROFILE": "prod"},
+    {"HOOD_USERNAME": "x"},
+    {"TBOT_MAX_COST_PER_CONTRACT": "500"},
+], ids=["prod-profile", "real-money-credentials", "tbot-variable"])
+def test_seeding_the_built_in_value_made_every_boot_say_the_table_overruled_this_host(
+        env, caplog, monkeypatch):
+    """The first fix for the test above wrote the *built-in* value instead,
+    which the table's own drift check then compared against this host's
+    configuration: a prod host with an empty table logged six WARNINGs that a
+    row of 0.8 was overruling its 0.3 drawdown halt, a host with Robinhood
+    credentials was told the table had put it on the paper profile, and the
+    pre-deploy check ``python -m tbot.storage.config_sync`` exited 1 on every
+    run -- with a remedy that cleared the rows only for the next boot to seed
+    them again. None of it was true: the clamp and the pin still won. A row
+    this host seeds must agree with this host, so the boot is quiet and the
+    check passes."""
+    from tbot.storage import config_sync
+
+    config, rows = _seeded(env)
+    with caplog.at_level("WARNING", logger="tbot.storage.config_sync"):
+        merged = config_sync.apply_overlay(config, rows, env=env)
+    assert "the table wins" not in caplog.text, caplog.text
+    assert merged == config                         # nothing the host set moved
+
+    monkeypatch.setattr(config_sync, "load_config", lambda: load_config(env))
+    assert config_sync.main([], table=SimpleNamespace(), overlay=rows) == 0
 
 
 def test_seeding_the_built_in_defaults_writes_exactly_them():
-    """The other direction: with no host override every row is unchanged."""
-    spy = _SeedSpy()
-    ConfigTable(mirror=spy).seed(load_config({}), now="2026-09-23T00:00:00Z")
-    for key, blob in spy.values.items():
-        if key in {"sqlite_path", "parquet_dir"}:
-            continue
-        assert blob == json.dumps(DEFAULTS[key]), key
+    """The other direction: with no host override every shareable key is
+    offered, each at its built-in value, so skipping overridden keys cannot
+    quietly become skipping everything."""
+    _, rows = _seeded({})
+    assert set(rows) == set(DEFAULTS) - NEVER_SHARED - NOT_YET_READ - HOST_ONLY
+    for key, value in rows.items():
+        assert value == DEFAULTS[key], key
 
 
 # ------------------------------------------------ finding 16 (untested floors)
@@ -245,10 +336,8 @@ def test_a_whole_number_written_with_a_decimal_point_is_still_accepted():
     assert accepted == {"max_concurrent_positions": 3, "min_open_interest": 200}
     assert type(accepted["max_concurrent_positions"]) is int
     assert complaints == []
-
-
-def test_a_float_setting_still_takes_an_integer_row():
-    """JSON has one number type; ``"capital": 1000`` arrives as an int."""
+    # JSON has one number type, so a float setting written as `1000` arrives
+    # as an int and is taken as it is.
     assert validate_overlay({"capital": 1000}, DEFAULTS)[0] == {"capital": 1000}
 
 

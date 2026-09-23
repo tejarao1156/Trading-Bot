@@ -143,9 +143,11 @@ setting took effect, about a setting that did not. Measured 2026-09-22:
 A row is refused and the complaint names the ``TBOT_*`` variable that does
 reach the reader. They are not seeded, and an older build's row is purged with
 the other dead ones. Wiring a reader to the overlaid configuration means
-deleting its line here in the same change; nothing enforces that yet beyond
-``test_the_fee_schedule_really_does_not_read_the_settings_table``, which pins
-the reader's behaviour today rather than every future caller of it.
+deleting its line here in the same change, and
+``test_a_host_only_row_was_accepted_while_every_reader_took_load_config``
+fails the build until it is: it finds every ``config[key]`` and
+``config.get(key)`` for these keys in ``src/tbot`` and allows only the one
+reader named for each, the fee schedule's being ``load_config()[...]`` itself.
 """
 
 
@@ -778,16 +780,29 @@ class ConfigTable:
         ``ON CONFLICT DO NOTHING``, so seeding is safe to run at every start and
         an operator's change is never reverted by a redeploy.
 
-        ``defaults`` says which keys to offer; the value written is the
-        *built-in* one wherever a built-in exists. The caller passes the
-        configuration it loaded, which already carries this host's ``TBOT_*``
-        values and its profile's ceilings, and seeding that wrote
-        ``max_cost_per_contract = 500.0`` from one host's environment into a
-        shared table as though it were the default. ``DO NOTHING`` then kept it
-        for good: remove the variable, or start a second host on the table, and
-        one machine's setting outranked the default everywhere. The host still
-        gets its value -- ``apply_overlay`` lets an explicit variable beat the
-        row -- without the table remembering it.
+        A key this host has moved off its built-in value is **not seeded at
+        all**. The caller passes the configuration it loaded, which already
+        carries this host's ``TBOT_*`` values, its profile and prod's ceilings.
+        Seeding that wrote ``max_cost_per_contract = 500.0`` from one host's
+        environment into a shared table as though it were the default, and
+        ``DO NOTHING`` kept it for good: remove the variable, or start a second
+        host on the table, and one machine's setting outranked the default
+        everywhere.
+
+        Writing the built-in value instead was tried, and was wrong the other
+        way: ``config_sync.drift`` compares a row with this host's
+        configuration, so a prod host seeding ``drawdown_halt_fraction = 0.8``
+        against its clamped 0.3 logged at every boot that the table was
+        overruling it, when the clamp still won, and the pre-deploy check
+        exited 1 with a remedy the next boot undid. A row this host writes has
+        to agree with this host, so it writes only what it has not overridden,
+        and the first boot without the override seeds the built-in value.
+
+        Not settled here: a row a *paper* host seeded is still reported as
+        overruling a prod host that later shares the table, because
+        ``drift`` does not yet compare after the clamp and the environment
+        pin that ``apply_overlay`` applies. That predates this and lives in
+        ``config_sync``.
         """
         if not self.ensure(defaults):
             return 0
@@ -796,7 +811,8 @@ class ConfigTable:
         for key, value in defaults.items():
             if key in NEVER_SHARED or key in NOT_YET_READ or key in HOST_ONLY:
                 continue
-            value = BUILT_IN.get(key, value)
+            if key in BUILT_IN and value != BUILT_IN[key]:
+                continue            # this host's value; never the table's
             ok = self.mirror.write(self.TABLE, {
                 "key": key, "value_json": json.dumps(value),
                 "category": cats.get(key, "general"),
