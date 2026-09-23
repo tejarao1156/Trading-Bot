@@ -50,6 +50,7 @@ beside them.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 
 from tbot.compute.decision import apply_volatility, rank_contracts, sized_for_level
@@ -151,6 +152,11 @@ def propose_signal_desk(
         return [], None
 
     gate_refusal = real_money_refusal(config, venue_is_remote=venue_is_remote)
+    # The same default `Application._record_news` and `score_contract` use:
+    # every `Level` has this property, so the fallback only covers a caller
+    # passing no level -- and 1.0 there is exactly the behaviour before this
+    # line existed, never a tighter one invented for the occasion.
+    level_ceiling = float(getattr(level, "confidence_ceiling", 1.0))
     intents: list[OrderIntent] = []
     reports: list[str] = []
 
@@ -184,7 +190,24 @@ def propose_signal_desk(
                 # of a `ConfidenceReading` already follows.
                 reports.append(f"{tag}: {reading.direction}")
                 continue
-            cleared = reading.confidence >= act_threshold
+            # The capability ladder's ceiling binds every signal, not just the
+            # one that happens to inherit it. `rank_contracts` caps a score at
+            # `reading.ceiling`, and only `conviction` carried the level's:
+            # it copies `view.reading`, which `build_view` stamps. momentum
+            # and negative_gamma (`chart_only_reading`), mean_reversion and
+            # macd_cross (`explain`) all defaulted to 1.0. Measured at
+            # L3_REDUCED, RSI 88: conviction scored 0.6911 and momentum,
+            # mean_reversion and both mirrors 0.8146 -- the L4 number -- so
+            # a degraded cycle acted where the ladder had said not to.
+            # Lowered, never raised: a reading already under the ceiling is
+            # untouched, and at L4_FULL the ceiling is 1.0. `cleared` is held
+            # to the same number because it becomes `signal_reading.acted_on`:
+            # a reading the ceiling barred from acting was not acted on. The
+            # recorded confidence stays the signal's own, uncapped claim.
+            if float(getattr(reading, "ceiling", 1.0)) > level_ceiling:
+                reading = dataclasses.replace(reading, ceiling=level_ceiling)
+            cleared = (min(reading.confidence, getattr(reading, "ceiling", 1.0))
+                       >= act_threshold)
             reports.append(
                 f"{tag}: {reading.direction} {reading.confidence:.2f}"
                 + ("" if cleared else f" (<{act_threshold:.2f})"))
