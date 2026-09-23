@@ -70,15 +70,54 @@ def _api(path: str) -> dict | list | None:
         return None
 
 
-def _spot() -> float | None:
-    mk = _api("/api/market")
+def _spot(mk: dict | list | None) -> tuple[float, str] | None:
+    """The spot to centre the ladder on, and what it is.
+
+    ``realtime_spot`` first: the bot's independently polled consensus. The
+    first version asked for ``underlying_realtime`` and ``underlying_last``,
+    which ``/api/market`` does not serve -- measured by read-only curl, both
+    absent -- so it always fell through to ``spot``, the delayed chain's
+    underlying (379.15 against a real-time 378.53 that session). The chain's
+    number is still good enough to place a ladder, but it is named as what it
+    is, never printed as plain "spot".
+    """
     if not isinstance(mk, dict):
         return None
-    for key in ("underlying_realtime", "underlying_last", "spot"):
-        v = mk.get(key)
-        if isinstance(v, int | float) and v > 0:
-            return float(v)
+    v = mk.get("realtime_spot")
+    if isinstance(v, int | float) and v > 0:
+        return float(v), "real time"
+    v = mk.get("spot")
+    if isinstance(v, int | float) and v > 0:
+        label = "delayed chain"
+        if mk.get("stale") is not False:
+            label += ", STALE or age unknown"
+        return float(v), label
     return None
+
+
+def _chain_comparable(mk: dict | list | None) -> tuple[bool, str]:
+    """Whether the bot's premiums are recent enough to compare with Webull's.
+
+    ``/api/contracts`` carries only a market DATE, so the instant comes from
+    ``/api/market``, which serves the same view's ``snapshot_ts`` and the bot's
+    own ``stale`` verdict (``data_age_s`` against ``max_chain_staleness_s``).
+    The first version never asked, so a chain from the previous close was
+    scored against a live Webull mid and the difference -- time -- was reported
+    as two sources disagreeing. A missing ``stale`` is not "fresh": unknown is
+    not zero.
+    """
+    if not isinstance(mk, dict):
+        return False, "bot chain age unknown (no /api/market)"
+    when = mk.get("snapshot_ts")
+    age = mk.get("age_at_least_s", mk.get("data_age_s"))
+    age_s = f"{age:.0f}s" if isinstance(age, int | float) else "unknown"
+    desc = f"bot chain snapshot {when or 'unknown'}   age at least {age_s}"
+    stale = mk.get("stale")
+    if stale is False:
+        return True, desc
+    if stale is True:
+        return False, desc + "   STALE"
+    return False, desc + "   staleness unknown"
 
 
 def _bot_rows() -> list[dict]:
@@ -179,11 +218,15 @@ def main() -> int:
                   "sandbox tier.")
             return 2
 
-    spot = _spot()
-    if spot is None:
+    market = _api("/api/market")
+    got_spot = _spot(market)
+    if got_spot is None:
         print("  ! no spot from the dashboard; is the service running?")
         return 2
-    print(f"spot {spot:.2f}")
+    spot, spot_kind = got_spot
+    print(f"spot {spot:.2f}   ({spot_kind})")
+    comparable, chain_desc = _chain_comparable(market)
+    print(chain_desc)
 
     rows = _bot_rows()
     if args.expiry:
@@ -249,29 +292,49 @@ def main() -> int:
     print("\n=== 3. AGREEMENT, AND WHOSE BOOK IS TIGHTER ===")
     print(f"  {'contract':20}{'wb bid/ask':>16}{'wb spr':>8}{'bot prem':>10}"
           f"{'diff':>9}{'sizes':>10}")
-    wb_spreads, diffs, compared = [], [], 0
+    if not comparable:
+        print("  ! the bot's chain is stale or of unknown age, so its premiums\n"
+              "    are from a different instant than Webull's. Webull's own\n"
+              "    spreads are shown; agreement is NOT measured this run.")
+    wb_spreads, diffs, compared, one_sided = [], [], 0, 0
     for sym, strike, right in syms:
         snap = got.get(sym)
         if snap is None:
             continue
         q = snap.quote
+        # A zero side is a one-sided market, not a price of zero: its "mid" is
+        # half the ask. A crossed book has a negative spread that `min()` would
+        # crown as the tightest. `quote_from_snapshot` rejects only an ABSENT
+        # side, so both reach here and neither is a two-sided quote. A locked
+        # book (bid == ask) is a price and is kept.
+        if q.bid <= 0 or q.ask <= 0 or q.ask < q.bid:
+            one_sided += 1
+            print(f"  {sym[-9:]:20}{q.bid:>8.2f}/{q.ask:<7.2f}"
+                  "  one-sided/crossed -- not compared")
+            continue
         spr = q.ask - q.bid
         wb_spreads.append(spr)
         mid = (q.ask + q.bid) / 2
         row = bot.get((strike, right))
         prem = row.get("premium") if row else None
+        diff_s, prem_s = "--", "--"
         if isinstance(prem, int | float) and prem > 0:
-            diffs.append(abs(mid - float(prem)))
-            compared += 1
-            diff_s = f"{mid - float(prem):+.3f}"
             prem_s = f"{float(prem):.2f}"
-        else:
-            diff_s, prem_s = "--", "--"
+            # Only a premium from the same instant is a measurement of
+            # agreement. A stale or unaged chain's premium is shown, but its
+            # difference from a live mid measures time, so it is not scored.
+            if comparable:
+                diffs.append(abs(mid - float(prem)))
+                compared += 1
+                diff_s = f"{mid - float(prem):+.3f}"
         sizes = (f"{int(q.bid_size)}x{int(q.ask_size)}"
                  if q.bid_size is not None and q.ask_size is not None else "--")
         print(f"  {sym[-9:]:20}{q.bid:>8.2f}/{q.ask:<7.2f}{spr:>8.3f}"
               f"{prem_s:>10}{diff_s:>9}{sizes:>10}")
 
+    if one_sided:
+        print(f"\n  {one_sided} one-sided or crossed row(s) excluded; the figures "
+              "below describe\n  two-sided quotes only, so they flatter the book.")
     if wb_spreads:
         wb_spreads.sort()
         med = wb_spreads[len(wb_spreads) // 2]
@@ -291,7 +354,7 @@ def main() -> int:
               f"over {compared} contracts   max ${diffs[-1]:.3f}")
         print("  -> a small median means the two books agree and Webull can be\n"
               "     believed; a large one means it must be settled before use.")
-    else:
+    elif comparable:
         print("\n  ! no overlapping strikes to compare against the bot's chain")
 
     print("\nNothing was written and no order was placed.")
