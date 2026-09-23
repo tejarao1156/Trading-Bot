@@ -171,10 +171,23 @@ def record_shadow_candidate(conn: sqlite3.Connection, *,
     # its own cycle. Found 2026-09-18 in the sibling `signal_reading` table,
     # where the same defect scored a signal and its own mirror both wrong --
     # an impossibility, which is what made it visible.
-    if cycle_at.tzinfo is not None:
-        cycle_at = cycle_at.astimezone(dt.UTC)
-    if resolve_after.tzinfo is not None:
-        resolve_after = resolve_after.astimezone(dt.UTC)
+    #
+    # A NAIVE stamp is refused, never stored. It used to be written through
+    # unchanged, and then `pending_predictions` placed it at UTC and scored it
+    # while `_placeable` called the same row undated -- one row, two answers.
+    # A naive datetime is an error, not a default-to-UTC. Logged and `False`,
+    # never raised: the only caller (`learning.shadow.record_forward_cycle`)
+    # counts the return and must never raise. Unreachable from production --
+    # `engine.tick` stamps `result.at` in Eastern -- and 0 of 145 live rows
+    # carry one (read-only, 2026-09-23).
+    if cycle_at.tzinfo is None or resolve_after.tzinfo is None:
+        log.warning("shadow prediction %s not recorded: naive timestamp "
+                    "(cycle_at=%s, resolve_after=%s) has no zone to place it "
+                    "in", occ_symbol, cycle_at.isoformat(),
+                    resolve_after.isoformat())
+        return False
+    cycle_at = cycle_at.astimezone(dt.UTC)
+    resolve_after = resolve_after.astimezone(dt.UTC)
     try:
         with write_lock():
             conn.execute(
@@ -256,11 +269,16 @@ def pending_predictions(conn: sqlite3.Connection, now: dt.datetime,
                         row["resolve_after"])
             continue
         if when.tzinfo is None:
-            # Never written by this module -- `record_shadow_candidate` stamps
-            # an offset on every row -- so this is a hand-edited or migrated
-            # value. UTC is the store's declared zone and the reading is
-            # stated rather than silent.
-            when = when.replace(tzinfo=dt.UTC)
+            # Never written by this module -- `record_shadow_candidate` refuses
+            # a naive stamp -- so this is a hand-edited or migrated value. It
+            # is NOT guessed into UTC: `_placeable` calls the same row undated,
+            # and one row must get one answer. Left pending and said out loud,
+            # exactly like an unparseable stamp. 0 of 145 live rows, read-only
+            # 2026-09-23, so no number on the real record moves.
+            log.warning("shadow prediction %s has a naive resolve_after %r "
+                        "and is left pending rather than placed at a guessed "
+                        "zone", row["id"], row["resolve_after"])
+            continue
         if when <= cutoff:
             due.append((when, row))
     due.sort(key=lambda pair: pair[0])
@@ -277,7 +295,19 @@ def resolve_prediction(conn: sqlite3.Connection, prediction_id: int, *,
     near the exit instant -- and is written exactly like a scored one rather
     than left pending forever or silently dropped, which would be
     survivorship bias applied to the predictor's own track record.
+
+    ``exit_at`` is stored in UTC like the table's other two stamps, and a
+    naive one is refused (logged, ``False``, never raised -- the same contract
+    as a database error). Production never hands one in: it is either an
+    option-book ``snapshot_ts`` (``timestamp(us, tz=UTC)``) or a
+    ``resolve_after`` that :func:`pending_predictions` only returns when aware.
     """
+    if exit_at.tzinfo is None:
+        log.warning("shadow prediction %s not resolved: naive exit_at %s has "
+                    "no zone to place it in", prediction_id,
+                    exit_at.isoformat())
+        return False
+    exit_at = exit_at.astimezone(dt.UTC)
     try:
         with write_lock():
             conn.execute(
@@ -616,7 +646,9 @@ def _placeable(when: dt.datetime | None) -> dt.datetime | None:
     """The instant, if it can be put on a timeline at all.
 
     A naive stamp is not placed by guessing UTC here. `record_shadow_candidate`
-    writes an offset on every row it stamps, so a naive value is hand-edited or
+    refuses a naive stamp and `resolve_prediction` likewise, and
+    `pending_predictions` leaves such a row pending rather than guessing, so the
+    readers in this module agree. A naive value is hand-edited or
     migrated, and assigning it a zone would invent the provenance of the one
     thing this exclusion turns on. It is counted as `SignalRecord.undated`
     instead -- the same policy `tbot.learning.shadow.independent_rows` already
@@ -748,12 +780,16 @@ def graded_by_signal(conn: sqlite3.Connection, *,
 
     ``exclude_degraded=False`` returns the unfiltered record, which is what a
     reader wants when the question is "how much did the outage cost us" rather
-    than "what does the market say". The windows are returned either way.
+    than "what does the market say". The windows are returned either way:
+    they used to be ``()`` when unfiltered, so the very report asked for to
+    price an outage printed "0 excluded as degraded across 0 window(s)" -- which
+    reads as healthy. ``exclude_degraded`` now decides only what they filter.
     """
     from tbot.learning.shadow import independent_rows
 
     rows = load_shadow_predictions(conn, start=start, end=end)
-    windows = tuple(degraded_windows(conn)) if exclude_degraded else ()
+    found = tuple(degraded_windows(conn))
+    windows = found if exclude_degraded else ()
 
     by_signal: dict[str, list[PredictionRow]] = {}
     dropped: dict[str, int] = {}
@@ -798,5 +834,5 @@ def graded_by_signal(conn: sqlite3.Connection, *,
             resolved_to=(max(stamps) if stamps else None),
             excluded_degraded=dropped.get(name, 0),
             undated=undated.get(name, 0)))
-    return GradedShadowRecord(by_signal=tuple(out), windows=windows,
+    return GradedShadowRecord(by_signal=tuple(out), windows=found,
                               rows_read=len(rows), excluded_degraded=excluded)
