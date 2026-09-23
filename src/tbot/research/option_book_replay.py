@@ -54,7 +54,9 @@ taken, so the run had measured the shape of a lag rather than the shape of an
 exit -- and on a different sample the same defect lands the other way.
 
 **Measured, not assumed, and recomputable.** Every observation here is placed
-at ``snapshot_ts - data_age_s`` -- the row's *own* stated age -- and that
+at ``ingest_ts - data_age_s`` -- the row's *own* stated age, measured from the instant
+this machine received it (see :attr:`BookQuote.effective_at` for why not from
+``snapshot_ts``) -- and that
 placement is corroborated out of sample against the account's 22 real fills (11
 entries at the ask, 11 exits at the bid). This table **used to be prose**: the
 figures were right but no code produced them, and the "930 s" in particular
@@ -221,6 +223,7 @@ no billable endpoint.
 from __future__ import annotations
 
 import bisect
+import dataclasses
 import datetime as dt
 import logging
 import sqlite3
@@ -247,7 +250,14 @@ from tbot.research.intraday_exit_replay import (
 from tbot.research.metrics import MIN_SAMPLE
 from tbot.risk.exits import ExitRules, SpotTrail
 from tbot.storage.option_book import DIR_NAME, SCHEMA
-from tbot.storage.roundtrips import RoundTrip, load_round_trips
+from tbot.storage.roundtrips import (
+    RECORDED,
+    SIMULATED_VENUES,
+    UNKNOWN,
+    RoundTrip,
+    load_round_trips,
+    tier_of,
+)
 
 log = logging.getLogger(__name__)
 
@@ -311,8 +321,8 @@ BOOK_COLUMNS: tuple[str, ...] = (
     "snapshot_key", "occ_symbol", "expiry", "right", "strike",
     "bid", "ask", "bid_size", "ask_size", "mid",
     "theta", "delta", "greeks_source",
-    "snapshot_ts", "market_date", "source", "spot", "underlying_realtime",
-    "data_age_s", "age_is_measured", "assumed_delay_s",
+    "snapshot_ts", "ingest_ts", "market_date", "source", "spot",
+    "underlying_realtime", "data_age_s", "age_is_measured", "assumed_delay_s",
     "quote_age_s", "field_sources", "recorded_at",
 )
 """The columns this replay reads. Parquet reads only these chunks off disk.
@@ -369,7 +379,14 @@ class BookQuote:
     occ_symbol: str
     snapshot_key: str
     taken_at: dt.datetime
-    """When the cycle **captured** this row. Not when the quote was true."""
+    """The snapshot's own stamp, ``snapshot_ts``. Not when the quote was true.
+
+    On ``nasdaq_chain`` this is the cycle's capture instant. On
+    ``cboe_delayed`` it is **the vendor's file-header stamp**, and the file
+    reaches this machine later: measured read-only on the live store
+    2026-09-23, ``ingest_ts - snapshot_ts`` on Cboe had a median of 46.4 s on
+    2026-09-21 and 49.2 s on 2026-09-22. So it is not a capture time on every
+    source. :attr:`ingest_ts` is."""
 
     source: str
     expiry: dt.date
@@ -401,23 +418,43 @@ class BookQuote:
     """``field=source;...`` for any value on this row that did not come from
     ``source``. ``None`` or empty on a row no overlay touched."""
 
+    ingest_ts: dt.datetime | None = None
+    """When this machine **received** the snapshot. The clock ``data_age_s``
+    is measured from, and the clock "what live had in hand" is read on.
+
+    ``None`` only on a row that does not carry it. Measured read-only on the
+    live store 2026-09-23: 0 nulls across all 230 files, read from the parquet
+    footers."""
+
     @property
     def effective_at(self) -> dt.datetime | None:
         """The instant this quote was **true**, or ``None`` if the row cannot say.
 
-        ``taken_at - data_age_s``. This is the single most consequential line in
-        the module: placing a row at ``taken_at`` instead puts every price
+        ``ingest_ts - data_age_s``. This is the single most consequential line
+        in the module: placing a row at capture time instead puts every price
         fifteen minutes in the past and manufactures the margin under test --
         see the module docstring for the $37 it invented.
 
-        ``None`` rather than a fallback to ``taken_at``: a quote with no stated
-        age cannot be placed on a clock, and placing it at capture time would be
-        assuming it was live, which is the optimistic direction and the one this
-        record exists to make impossible.
+        **From ``ingest_ts``, never from ``snapshot_ts``.** ``data_age_s`` is
+        ``(ingest_ts - snapshot_ts) + assumed_delay_s``
+        (``ChainSnapshot.data_age_s``), so it is an age *at ingest*. It was
+        subtracted from ``snapshot_ts``, which on Cboe is the vendor's header
+        stamp, so the CDN lag came off twice and every Cboe quote was placed a
+        median 46-49 s before it was true. That is lookahead. It also made the
+        placement depend on which duplicate copy of a key survived: two cycles
+        that saw one header stamp carry different ages, and the reader keeps the
+        newest copy while compaction keeps the oldest. On ``nasdaq_chain``
+        ``ingest_ts == snapshot_ts`` on every row, so nothing there moves.
+        ``test_a_cboe_row_is_not_placed_early_by_its_own_cdn_lag`` guards it.
+
+        ``None`` rather than a fallback: a quote with no stated age, or no
+        ingest stamp to measure it from, cannot be placed on a clock. Placing
+        it at capture time would be assuming it was live, which is the
+        optimistic direction and the one this record exists to make impossible.
         """
-        if self.data_age_s is None:
+        if self.data_age_s is None or self.ingest_ts is None:
             return None
-        return self.taken_at - dt.timedelta(seconds=float(self.data_age_s))
+        return self.ingest_ts - dt.timedelta(seconds=float(self.data_age_s))
 
     @property
     def two_sided(self) -> bool:
@@ -513,6 +550,7 @@ def iter_book_snapshots(root: str | Path, *,
                         symbols: Sequence[str] | None = None,
                         start: dt.date | None = None,
                         end: dt.date | None = None,
+                        skipped: list[tuple[dt.date, Path]] | None = None,
                         ) -> Iterator[BookSnapshot]:
     """Stream the recorded book, one snapshot at a time, in **capture** order.
 
@@ -548,6 +586,11 @@ def iter_book_snapshots(root: str | Path, *,
     market made them must use :func:`observations_for`**, which re-places each
     row at :attr:`BookQuote.effective_at`; capture order is fifteen minutes
     later and is not a market clock.
+
+    ``skipped``, when given, receives ``(partition date, path)`` for every
+    file that could not be read. A skipped file used to be a log line and
+    nothing else, so a study run on part of the book printed exactly what one
+    run on all of it prints. :func:`build_study` passes one and reports it.
     """
     root = Path(root)
     wanted = list(symbols) if symbols else None
@@ -571,6 +614,8 @@ def iter_book_snapshots(root: str | Path, *,
                 # research data", which is the worse of the two failures.
                 log.warning("option book replay: skipping unreadable %s (%s: %s)",
                             path, type(exc).__name__, exc)
+                if skipped is not None:
+                    skipped.append((day, path))
                 continue
             data = table.to_pydict()
             for i in range(table.num_rows):
@@ -650,6 +695,8 @@ def _quote(row: Mapping[str, object]) -> BookQuote:
         assumed_delay_s=row["assumed_delay_s"],     # type: ignore[arg-type]
         quote_age_s=row["quote_age_s"],             # type: ignore[arg-type]
         field_sources=row["field_sources"],         # type: ignore[arg-type]
+        ingest_ts=(None if row.get("ingest_ts") is None
+                   else _utc(row["ingest_ts"])),     # type: ignore[arg-type]
     )
 
 
@@ -719,7 +766,12 @@ def load_ledger_round_trips(sqlite_path: str | Path | None = None,
     ``mode=ro`` because a study must not be able to write the ledger it measures.
     """
     path = Path(sqlite_path or load_config()["sqlite_path"])
-    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    # Percent-encoded by as_uri(). "file:{path}?mode=ro" unencoded let a '#'
+    # in the path end the URI there: '?mode=ro' was lost and SQLite created a
+    # different, empty file read-write where the path had been cut, and the
+    # study reported 0 trips as if it were the ordinary refusal. A missing file
+    # still raises here, exactly as it did before: mode=ro never creates one.
+    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
     try:
         return load_round_trips(conn)
     finally:
@@ -756,6 +808,28 @@ class TripReplay:
     # ---- coverage ----
     covered: bool
     uncovered_reason: str = ""
+
+    # ---- which tier the bot's arm is, per half ----
+    tier: str = UNKNOWN
+    """:func:`tbot.storage.roundtrips.tier_of` of the round trip: ``recorded``,
+    ``simulated``, ``mixed`` (the halves ran at two venues) or ``unknown``.
+
+    The paired difference subtracts the bot's exit from the ladder's, so a
+    simulator exit and a venue exit in one sum is the tier blend
+    :meth:`RecordedExitStudy.by_venue` refuses. The headline is one tier and
+    the others are printed apart. The same function ``pnl_summary`` uses, so
+    the rule lives in one place."""
+
+    entry_venue: str | None = None
+    exit_venue: str | None = None
+    """The two halves' venues, kept apart because the clock check scores each
+    fill on its own and a simulator fill was priced off this very book."""
+
+    lost_files: int = 0
+    """Book files in this trip's session partition that could not be read.
+
+    Non-zero makes the window DEGRADED: a study run on part of the book
+    otherwise prints exactly what one run on all of it prints."""
 
     # ---- what the ladder did ----
     ladder_exit_at: dt.datetime | None = None
@@ -816,7 +890,7 @@ class TripReplay:
 
     One entry per observation the ladder was handed: ``|bid(now) - bid(what
     live had in hand at this instant)|``, where "what live had in hand" is the
-    latest row whose **capture** stamp is at or before this observation's quote
+    latest row whose **ingest** stamp is at or before this observation's quote
     time. Both stamps come off the row, so nothing here assumes a flat 900 s.
 
     This is the size of the single largest structural asymmetry in the design,
@@ -903,11 +977,21 @@ class TripReplay:
             identity_provenance=IDENTITY,
             price_provenance=self.price_provenance)
 
+    def _when(self, ts: dt.datetime) -> str:
+        """A time, with its date whenever it is not the entry's session.
+
+        The time alone made a next-morning sale read as a sale before the
+        purchase: "bought at 2026-09-21 09:49:10 ET / bot: sold at 09:32:41".
+        """
+        fmt = ("%H:%M:%S" if market_date(ts) == self.session_date
+               else "%Y-%m-%d %H:%M:%S")
+        return ts.astimezone(ET).strftime(fmt)
+
     def describe(self) -> str:
         head = (f"{self.occ_symbol} x{self.quantity} bought {self.entry_price:.2f} "
                 f"at {self.opened_at.astimezone(ET):%Y-%m-%d %H:%M:%S} ET")
         bot = (f"  bot:    sold {self.actual_exit_price:.2f} at "
-               f"{self.actual_closed_at.astimezone(ET):%H:%M:%S} "
+               f"{self._when(self.actual_closed_at)} "
                f"({self.actual_reason}) net {self.actual_net:+.2f} "
                f"[fee-neutral {_money(self.actual_net_at_measured_fees)}]")
         if not self.covered:
@@ -924,7 +1008,7 @@ class TripReplay:
                 else f"displayed bid size {self.fill_bid_size:g} against "
                      f"{self.quantity}")
         ladder = (f"  ladder: sold {self.ladder_exit_bid:.2f} at the BID at "
-                  f"{self.ladder_exit_at.astimezone(ET):%H:%M:%S}"      # type: ignore[union-attr]
+                  f"{self._when(self.ladder_exit_at)}"      # type: ignore[arg-type]
                   f" ({self.ladder_reason}){tag} net {_money(self.ladder_net)}"
                   f"  delta {_money(self.delta_vs_actual)}"
                   f"  [{size}]")
@@ -985,19 +1069,24 @@ def replay_round_trip(trip: RoundTrip,
     """
     r = rules or ExitRules()
     placed = observations_for(snapshots, trip.occ_symbol)
+    session = market_date(trip.opened_at)
     ladder: ExitLadder | None = None
     trail = SpotTrail()
     seed_from = trip.opened_at - dt.timedelta(minutes=SpotTrail.WINDOW_MIN * 2)
 
-    # What live had in hand, indexed by CAPTURE stamp: live standing at wall
-    # clock T could read only quotes already captured, so the freshest thing it
-    # held was the latest row with taken_at <= T. Built once, from the rows'
+    # What live had in hand, indexed by INGEST stamp: live standing at wall
+    # clock T could read only quotes this machine had already received, so the
+    # freshest thing it held was the latest row with ingest_ts <= T. Not
+    # taken_at: on Cboe that is the vendor's header stamp and the file lands
+    # a median 46-49 s later, so indexing on it credited live with rows it did
+    # not have yet and understated the handicap. Built once, from the rows'
     # own stamps, so nothing here assumes a flat 900 s.
     # key= on the stamp alone: a one-sided quote's bid is None, and two rows
-    # sharing a capture stamp would otherwise make the tuple comparison fall
-    # through to comparing None with a float and raise.
-    live_view = sorted(((o.quote.taken_at, o.quote.bid)
-                        for o in placed.observations),
+    # sharing a stamp would otherwise make the tuple comparison fall through
+    # to comparing None with a float and raise.
+    live_view = sorted(((o.quote.ingest_ts, o.quote.bid)
+                        for o in placed.observations
+                        if o.quote.ingest_ts is not None),
                        key=lambda pair: pair[0])
     live_times = [t for t, _bid in live_view]
     staleness: list[float] = []
@@ -1041,6 +1130,15 @@ def replay_round_trip(trip: RoundTrip,
         if at <= trip.opened_at or exit_bid is not None:
             # Before the entry, or the ladder is finished; keep walking only so
             # the two diagnostics above can finish their own pass.
+            continue
+        if market_date(at) != session:
+            # The ladder manages the session the position was opened in and no
+            # other. The day after is read for the diagnostics only, because the
+            # bot's own exit can land there. Handing it to the ladder sold a
+            # Thursday position at Friday's bid when Thursday's recording
+            # stopped early, and counted it as a decided exit. Live flattens at
+            # the close (SESSION_END), so a position still open when the
+            # session's recording ends is DATA_END, whatever the weekday.
             continue
         allowed, _why = can_submit_order(at)
         if not allowed:
@@ -1098,8 +1196,14 @@ def replay_round_trip(trip: RoundTrip,
         detail = ("forced at the last two-sided observation; the recording ran "
                   "out, the ladder did not decide")
 
-    gaps = sorted((observed_at[i + 1] - observed_at[i]).total_seconds()
-                  for i in range(len(observed_at) - 1))
+    # Measured from the ENTRY, not only between observations. A recording
+    # silent for the first 89 minutes after the fill used to come back with a
+    # 60 s max gap and was not flagged, which is the hour the exit rules matter
+    # most. No trailing gap is needed: a window the ladder closed ends on its
+    # fill observation, and one it did not is DATA_END and in no statistic.
+    stamps = [trip.opened_at, *observed_at]
+    gaps = sorted((stamps[i + 1] - stamps[i]).total_seconds()
+                  for i in range(len(stamps) - 1))
     ladder_fees = ladder_net = None
     if exit_bid is not None and exit_at is not None:
         buy, sell = round_trip_fees(market_date(exit_at), trip.quantity, exit_bid)
@@ -1119,7 +1223,8 @@ def replay_round_trip(trip: RoundTrip,
         actual_detail=str(trip.why_sold.get("detail", "")),
         actual_fees=trip.fees, actual_net=trip.net, actual_venue=trip.venue,
         actual_net_at_measured_fees=trip.gross - (fee_buy + fee_sell),
-        covered=True,
+        covered=True, tier=tier_of(trip), entry_venue=trip.entry_venue,
+        exit_venue=trip.exit_venue,
         ladder_exit_at=exit_at, ladder_exit_bid=exit_bid,
         ladder_exit_mid=exit_mid,
         ladder_reason=reason, ladder_detail=detail,
@@ -1163,7 +1268,8 @@ def _uncovered(trip: RoundTrip, *, reason: str,
         actual_detail=str(trip.why_sold.get("detail", "")),
         actual_fees=trip.fees, actual_net=trip.net, actual_venue=trip.venue,
         actual_net_at_measured_fees=trip.gross - (fee_buy + fee_sell),
-        covered=False, uncovered_reason=reason,
+        covered=False, uncovered_reason=reason, tier=tier_of(trip),
+        entry_venue=trip.entry_venue, exit_venue=trip.exit_venue,
         observations_undateable=placed.undateable if placed else 0,
         observations_out_of_order=placed.out_of_order if placed else 0)
 
@@ -1273,10 +1379,23 @@ class AlignmentReport:
     support: the minimum is flat across a band, and the band is what is honest.
     """
 
+    simulated_fills: int = 0
+    """Fills left out because the simulator made them. It priced them off the
+    same live chain this book recorded, so they are not out of sample."""
+
+    unknown_venue_fills: int = 0
+    """Fills left out because no venue is stated. Unknown is not "real"."""
+
     def describe(self) -> str:
         lines = ["alignment against the account's own fills, which the book "
                  "never saw (entries at the ask, exits at the bid):"]
         lines += [r.describe() for r in self.rows]
+        if self.simulated_fills or self.unknown_venue_fills:
+            lines.append(
+                f"  excluded: {self.simulated_fills} simulated fill(s), priced "
+                f"by the simulator off this same book, and "
+                f"{self.unknown_venue_fills} at no stated venue -- neither is "
+                f"out of sample")
         if self.best is not None:
             band = ""
             if self.best_plateau is not None:
@@ -1315,6 +1434,12 @@ def alignment_check(trips: Sequence[RoundTrip], *,
     shown at the instant of the entry and of the exit under a given clock, and
     compare it to what the account actually paid and received. The book never
     saw those fills, so this is out of sample.
+
+    **Only a venue's fills.** A simulator fill was priced off the same live
+    chain the recorder captured, so it agrees with the book because it came
+    from the book. Scoring it beside webull fills made the clock look better
+    than it is. Each half is judged on its own venue, so a webull entry sold
+    by the simulator still scores its entry.
     """
     root = Path(parquet_dir)
     have = set(book_dates_on_disk(root))
@@ -1323,6 +1448,15 @@ def alignment_check(trips: Sequence[RoundTrip], *,
         day = market_date(trip.opened_at)
         if day in have:
             by_day.setdefault(day, []).append(trip)
+
+    simulated = unknown = 0
+    for trip in (t for day in by_day.values() for t in day):
+        for venue in (trip.entry_venue, trip.exit_venue):
+            real = _real_venue(venue)
+            if real is None:
+                unknown += 1
+            elif not real:
+                simulated += 1
 
     # (trip, quotes) once, then every clock is scored off the same rows.
     windows: list[tuple[RoundTrip, list[BookQuote]]] = []
@@ -1345,8 +1479,11 @@ def alignment_check(trips: Sequence[RoundTrip], *,
                 if at is not None:
                     placed.append((at, quote))
             placed.sort(key=lambda pair: pair[0])
-            for when, paid, side in ((trip.opened_at, trip.entry_price, "ask"),
-                                     (trip.closed_at, trip.exit_price, "bid")):
+            for when, paid, side, venue in (
+                    (trip.opened_at, trip.entry_price, "ask", trip.entry_venue),
+                    (trip.closed_at, trip.exit_price, "bid", trip.exit_venue)):
+                if not _real_venue(venue):
+                    continue
                 seen = [q for at, q in placed if at <= when]
                 if not seen:
                     continue
@@ -1377,12 +1514,26 @@ def alignment_check(trips: Sequence[RoundTrip], *,
         flat = [r.lag_s for r in fitted
                 if abs(r.mean - best.mean) < 1e-9 and r.lag_s is not None]
         plateau = (min(flat), max(flat)) if flat else None
-    return AlignmentReport(rows=tuple(rows), best=best, best_plateau=plateau)
+    return AlignmentReport(rows=tuple(rows), best=best, best_plateau=plateau,
+                           simulated_fills=simulated,
+                           unknown_venue_fills=unknown)
+
+
+def _real_venue(venue: str | None) -> bool | None:
+    """Was this fill made at a venue? ``None`` when no venue is stated.
+
+    ``SIMULATED_VENUES`` is the one list of simulated venue names, shared with
+    ``tier_of`` and the API, so this cannot drift from them.
+    """
+    name = (venue or "").strip().lower()
+    if not name:
+        return None
+    return name not in SIMULATED_VENUES
 
 
 # ------------------------------------------------------------- the whole study
 DIVERGENCES: tuple[str, ...] = (
-    "Every observation is placed at snapshot_ts - data_age_s, the instant the "
+    "Every observation is placed at ingest_ts - data_age_s, the instant the "
     "quote was TRUE, never at the capture stamp. Capture-time indexing prices "
     "an exit fifteen minutes in the past against a real-time entry; this "
     "module's first draft did that and filled at prices that did not exist "
@@ -1511,6 +1662,29 @@ class VenueArm:
     reason: str
     covered_stats: MarginArithmetic | None
     covered_reason: str
+    ladder_closed: int = 0
+    """How many of this venue's trips the ladder closed. The set
+    :attr:`covered_net` and :attr:`covered_stats` are computed over, which is
+    NOT :attr:`covered`: a covered trip whose book ran out is DATA_END. The
+    line used to print the covered count beside the ladder-closed dollars, so
+    "1 covered (covered alone $+0.00)" described a trip that booked +$49.92."""
+
+
+def _headline(closed: Sequence[TripReplay],
+              ) -> tuple[str | None, tuple[TripReplay, ...]]:
+    """The one tier the paired headline is computed over, and its trips.
+
+    One tier present: that tier, whatever it is. Several: ``recorded``, the
+    venue tier, and every other tier is printed apart and never added.
+    Several and none of them recorded: no headline at all, which is the rule
+    ``pnl_summary`` follows for the same case.
+    """
+    tiers = sorted({t.tier for t in closed})
+    if len(tiers) <= 1:
+        return (tiers[0] if tiers else None), tuple(closed)
+    if RECORDED in tiers:
+        return RECORDED, tuple(t for t in closed if t.tier == RECORDED)
+    return None, ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1556,9 +1730,14 @@ class PairedDifference:
     @property
     def sign_survives_one_trip(self) -> bool:
         """Does the total keep its sign however one trip is dropped?"""
+        # Signed against the total, so a leave-one-out total of exactly $0 is
+        # a lost sign in both directions. `(low > 0) == (high > 0)` read $0 as
+        # negative, so -5, +5, -5 (drop a -5 and the total is $0) "survived".
         if self.total == 0:
             return False
-        return (self.leave_one_out_low > 0) == (self.leave_one_out_high > 0)
+        sign = 1.0 if self.total > 0 else -1.0
+        return (self.leave_one_out_low * sign > 0
+                and self.leave_one_out_high * sign > 0)
 
     def describe(self, *, min_sample: int = MIN_SAMPLE,
                  title: str = "PAIRED DIFFERENCE, ladder minus bot") -> str:
@@ -1657,6 +1836,35 @@ class RecordedExitStudy:
     ``cycle_seconds * _DEGRADED_CYCLE_MULTIPLE``, read from live config.
     """
 
+    ladder_stats_excluding_degraded: MarginArithmetic | None = None
+    ladder_stats_excluding_degraded_reason: str = ""
+    """:attr:`ladder_stats` with every DEGRADED window dropped. Rule 5 used to
+    be applied to the paired total and to nothing else, so the per-arm block
+    held windows the rule excludes and said nothing about it."""
+
+    skipped_files: tuple[str, ...] = ()
+    """Book files in a traded session's partitions that could not be read."""
+
+    @property
+    def headline_tier(self) -> str | None:
+        """The tier :attr:`paired` is computed over. See :func:`_headline`."""
+        return _headline(self.ladder_closed)[0]
+
+    @property
+    def headline_closed(self) -> tuple[TripReplay, ...]:
+        """The ladder-closed trips of :attr:`headline_tier`, and no others."""
+        return _headline(self.ladder_closed)[1]
+
+    @property
+    def held_apart(self) -> dict[str, tuple[TripReplay, ...]]:
+        """Ladder-closed trips of every other tier, per tier. Never summed."""
+        kept = set(map(id, self.headline_closed))
+        out: dict[str, list[TripReplay]] = {}
+        for t in self.ladder_closed:
+            if id(t) not in kept:
+                out.setdefault(t.tier, []).append(t)
+        return {tier: tuple(rows) for tier, rows in sorted(out.items())}
+
     @property
     def covered(self) -> tuple[TripReplay, ...]:
         return tuple(t for t in self.trips if t.covered)
@@ -1685,7 +1893,7 @@ class RecordedExitStudy:
         two, and both of the two favoured the ladder.
         """
         return paired_difference(
-            [t for t in self.ladder_closed if not t.degraded])
+            [t for t in self.headline_closed if not t.degraded])
 
     @property
     def insufficient(self) -> bool:
@@ -1776,14 +1984,18 @@ class RecordedExitStudy:
         wrong, and it was wrong in the direction that kept the flattering
         total on the page.
         """
-        flagged = self.degraded_closed
+        # Over the headline's own trips, so the share printed is a share of
+        # the total printed beside it and never of a different population.
+        population = self.headline_closed
+        flagged = tuple(t for t in population if t.degraded)
         full = self.paired
         kept = self.paired_excluding_degraded
         head = (f"DEGRADED WINDOWS (recording gap over "
                 f"{self.degraded_gap_s:.0f}s = "
-                f"{_DEGRADED_CYCLE_MULTIPLE:.0f} cycles)")
+                f"{_DEGRADED_CYCLE_MULTIPLE:.0f} cycles, or a book file that "
+                f"could not be read)")
         if not flagged:
-            return (f"{head}\n  none of the {len(self.ladder_closed)} closed "
+            return (f"{head}\n  none of the {len(population)} closed "
                     f"window(s) is flagged, so excluding the degraded ones "
                     f"changes nothing")
         lines = [head]
@@ -1791,10 +2003,12 @@ class RecordedExitStudy:
         for t in flagged:
             delta = t.delta_vs_actual
             carried += delta or 0.0
-            lines.append(f"  {t.occ_symbol} max gap {_secs(t.max_gap_s)}, "
-                         f"ladder minus bot {_money(delta)}")
+            lost = (f", lost {t.lost_files} unreadable book file(s)"
+                    if t.lost_files else "")
+            lines.append(f"  {t.occ_symbol} max gap {_secs(t.max_gap_s)}"
+                         f"{lost}, ladder minus bot {_money(delta)}")
         lines.append(
-            f"  {len(flagged)} of {len(self.ladder_closed)} closed window(s) "
+            f"  {len(flagged)} of {len(population)} closed window(s) "
             f"flagged, carrying ${carried:+,.2f}"
             + ("" if full is None else
                f" of the ${full.total:+,.2f} full paired total"
@@ -1817,6 +2031,12 @@ class RecordedExitStudy:
         forced = [t for t in cov if t.ladder_is_data_end]
         degraded = [t for t in cov if t.degraded]
         mixed = [t for t in cov if t.price_provenance == MIXED_SOURCES]
+        # Once per contract-day. Every trip on one contract-day is replayed over
+        # the same rows, so each carries the same refusal counts, and adding
+        # them per trip reported one undateable row as two.
+        refused = {(t.occ_symbol, t.session_date):
+                   (t.observations_undateable, t.observations_out_of_order)
+                   for t in self.trips}
         lines = [
             f"{len(self.trips)} ledger round trips; the recorded book covers "
             f"{len(cov)} of them and {len(unc)} are UNCOVERED and kept in the "
@@ -1829,11 +2049,16 @@ class RecordedExitStudy:
             f"{len(mixed)} covered window(s) read more than one source and are "
             f"reported at the weaker '{MIXED_SOURCES}' tier, never averaged; "
             f"{len(degraded)} flagged DEGRADED on a recording gap",
-            f"{sum(t.observations_undateable for t in self.trips)} row(s) "
+            f"{sum(u for u, _o in refused.values())} row(s) "
             f"refused for having no stated age and "
-            f"{sum(t.observations_out_of_order for t in self.trips)} for not "
+            f"{sum(o for _u, o in refused.values())} for not "
             f"advancing on the quote clock",
         ]
+        if self.skipped_files:
+            lines.append(
+                f"{len(self.skipped_files)} book file(s) could not be read and "
+                f"were skipped; every window in their session is DEGRADED: "
+                f"{', '.join(self.skipped_files)}")
         if self.orphan_fills:
             lines.append(f"{self.orphan_fills} unpaired fill(s) in the ledger, "
                          f"reported by load_round_trips and not replayed")
@@ -1845,10 +2070,14 @@ class RecordedExitStudy:
         The one number that says whether anything below means anything: if the
         book were misaligned, these gaps would be dollars rather than cents.
         """
+        # A venue's fills only: a simulator fill was priced off this same book,
+        # so scoring it is not out of sample. See alignment_check.
         ent = sorted(t.entry_vs_book_ask for t in self.covered
-                     if t.entry_vs_book_ask is not None)
+                     if t.entry_vs_book_ask is not None
+                     and _real_venue(t.entry_venue))
         ext = sorted(t.exit_vs_book_bid for t in self.covered
-                     if t.exit_vs_book_bid is not None)
+                     if t.exit_vs_book_bid is not None
+                     and _real_venue(t.exit_venue))
         if not ent or not ext:
             return ("clock check: the book placed no quote beside a real fill, "
                     "so the alignment is UNVERIFIED on this run")
@@ -1864,7 +2093,7 @@ class RecordedExitStudy:
 
     def money(self) -> str:
         """What each arm came to, in dollars, over the trips both could price."""
-        closed = self.ladder_closed
+        closed = self.headline_closed
         bot = sum(t.actual_net for t in closed)
         neutral = sum(t.actual_net_at_measured_fees or 0.0 for t in closed)
         ladder = sum(t.ladder_net or 0.0 for t in closed)
@@ -1876,8 +2105,14 @@ class RecordedExitStudy:
         scale = ("" if difference == 0 else
                  f", {abs(uncovered_bot) / abs(difference):.1f}x the "
                  f"difference this study measures")
+        apart = self.held_apart
+        tier = ("" if self.headline_tier is None
+                else f" (tier '{self.headline_tier}')")
+        held = ("" if not apart else
+                "\n  held apart and NOT added above, a different tier each: "
+                + ", ".join(f"'{k}' {len(v)} trip(s)" for k, v in apart.items()))
         return (
-            f"over the {len(closed)} trips both arms could price:\n"
+            f"over the {len(closed)} trips both arms could price{tier}:\n"
             f"  bot, as the ledger booked it     ${bot:+,.2f}\n"
             f"  bot, at the measured fee rate    ${neutral:+,.2f}\n"
             f"  exit ladder, selling at the bid  ${ladder:+,.2f}\n"
@@ -1887,7 +2122,7 @@ class RecordedExitStudy:
             f"${kept_ladder - kept_bot:+,.2f}\n"
             f"  the {len(self.uncovered)} uncovered trip(s) the bot booked at "
             f"${uncovered_bot:+,.2f}{scale}, and no statistic anywhere in this "
-            f"study includes them")
+            f"study includes them{held}")
 
     @property
     def ladder_venues(self) -> tuple[str, ...]:
@@ -1913,9 +2148,10 @@ class RecordedExitStudy:
         for arm in self.actual_by_venue:
             lines.append(
                 f"  {arm.venue}: {arm.trips} trip(s), {arm.covered} covered, "
-                f"${arm.net:+,.2f} (covered alone ${arm.covered_net:+,.2f})")
+                f"{arm.ladder_closed} closed by the ladder, ${arm.net:+,.2f} "
+                f"(ladder-closed alone ${arm.covered_net:+,.2f})")
             for label, stats, why in (("all", arm.stats, arm.reason),
-                                      ("covered only", arm.covered_stats,
+                                      ("ladder-closed only", arm.covered_stats,
                                        arm.covered_reason)):
                 if stats is None:
                     lines.append(f"    {label}: NO ARITHMETIC: {why}")
@@ -1933,23 +2169,58 @@ class RecordedExitStudy:
 
     def verdict(self) -> str:
         """The finding, or the refusal. Below the floor it is the refusal."""
-        paired = (self.paired.describe(min_sample=self.min_sample)
-                  if self.paired is not None
-                  else "PAIRED DIFFERENCE\n  NO ARITHMETIC: fewer than two "
-                       "trips have a number on both arms")
+        apart = self.held_apart
+        title = "PAIRED DIFFERENCE, ladder minus bot"
+        if self.headline_tier is not None:
+            title += f", tier '{self.headline_tier}'"
+        if self.paired is not None:
+            paired = self.paired.describe(min_sample=self.min_sample,
+                                          title=title)
+        elif apart and self.headline_tier is None:
+            paired = (f"{title}\n  NO SINGLE-TIER HEADLINE: the ladder-closed "
+                      f"trips span {len(apart)} tiers and none is recorded, so "
+                      f"each is printed apart and none is added")
+        else:
+            paired = (f"{title}\n  NO ARITHMETIC: fewer than two trips have a "
+                      f"number on both arms")
+        blocks = [paired]
+        for other, rows in apart.items():
+            label = (f"HELD APART, tier '{other}' -- never added to the "
+                     f"headline above")
+            diff = paired_difference(rows)
+            blocks.append(
+                diff.describe(min_sample=self.min_sample, title=label)
+                if diff is not None else
+                f"{label}\n  {len(rows)} trip(s), NO ARITHMETIC: fewer than "
+                f"two")
         venues = self.ladder_venues
-        tier = (f" (entries filled at {venues[0]})" if len(venues) == 1
+        tier = ("" if not venues
+                else f" (entries filled at {venues[0]})" if len(venues) == 1
                 else f" (entries BLEND {len(venues)} venue tiers: "
                      f"{', '.join(venues)})")
+        flagged = [t for t in self.ladder_closed if t.degraded]
+        includes = (f", INCLUDES {len(flagged)} DEGRADED window(s)"
+                    if flagged else "")
+        ladder = [_stats_block(f"EXIT LADDER over the recorded book{tier}"
+                               f"{includes}",
+                               self.ladder_stats, self.ladder_stats_reason,
+                               self.min_sample)]
+        summary = self.ladder_report.summary()
+        if flagged:
+            ladder.append(_stats_block(
+                "EXIT LADDER excluding DEGRADED windows (CLAUDE.md rule 5)",
+                self.ladder_stats_excluding_degraded,
+                self.ladder_stats_excluding_degraded_reason, self.min_sample))
+            summary = (f"the summary below INCLUDES {len(flagged)} DEGRADED "
+                       f"window(s); the block above is the same arithmetic "
+                       f"without them\n{summary}")
         return "\n\n".join([
-            paired,
+            *blocks,
             self.degradation(),
             _UNPAIRED_WARNING,
-            _stats_block(f"EXIT LADDER over the recorded book{tier}",
-                         self.ladder_stats, self.ladder_stats_reason,
-                         self.min_sample),
+            *ladder,
             self.by_venue(),
-            self.ladder_report.summary(),
+            summary,
         ])
 
     def describe(self) -> str:
@@ -2052,20 +2323,33 @@ def build_study(trips: Sequence[RoundTrip], *,
             continue
         by_day.setdefault(day, []).append(trip)
 
+    skipped: list[tuple[dt.date, Path]] = []
     for day in sorted(by_day):
         wanted = sorted({t.occ_symbol for t in by_day[day]})
         # Read the day once for every contract traded on it rather than once per
         # trip: several trips share a contract-day, and the partition is the
         # expensive half.
         #
-        # A position opened near the close can still be held into the next
-        # session, so the day after is read too -- and the ladder's own
-        # SESSION_END rule, not this range, is what stops it being carried.
+        # The day after is read too, for the diagnostics alone: the bot's own
+        # exit can land on it and the clock check reads the book there. The
+        # LADDER never walks it -- replay_round_trip stops at the end of the
+        # entry's session, because nothing else did: a recording that stopped
+        # early sold a Thursday position at Friday's bid.
+        lost_before = len(skipped)
         session = list(iter_book_snapshots(
-            root, symbols=wanted, start=day, end=day + dt.timedelta(days=1)))
+            root, symbols=wanted, start=day, end=day + dt.timedelta(days=1),
+            skipped=skipped))
+        lost = sum(1 for d, _p in skipped[lost_before:] if d == day)
         for trip in by_day[day]:
-            out.append(replay_round_trip(trip, session, rules=rules,
-                                         degraded_gap_s=degraded_gap_s))
+            replayed = replay_round_trip(trip, session, rules=rules,
+                                         degraded_gap_s=degraded_gap_s)
+            if lost and replayed.covered:
+                # Part of this session's book was never read, so its gaps and
+                # its exit are measured on a partial tape. An outage of the
+                # input is degraded exactly as an outage of the recorder is.
+                replayed = dataclasses.replace(replayed, lost_files=lost,
+                                               degraded=True)
+            out.append(replayed)
 
     ladder_trades = [t for t in (r.to_replay_trade() for r in out)
                      if t is not None]
@@ -2075,6 +2359,9 @@ def build_study(trips: Sequence[RoundTrip], *,
     closed = [t for t in out if t.ladder_closed]
     ladder_stats, ladder_why = margin_arithmetic(
         [t.ladder_net for t in closed if t.ladder_net is not None])
+    clean_stats, clean_why = margin_arithmetic(
+        [t.ladder_net for t in closed
+         if t.ladder_net is not None and not t.degraded])
     # Per venue, never summed across. A simulator round trip and a venue round
     # trip are different tiers, and the ledger holds one of the first.
     per_venue: dict[str, list[TripReplay]] = {}
@@ -2094,11 +2381,16 @@ def build_study(trips: Sequence[RoundTrip], *,
             net=sum(t.actual_net for t in rows),
             covered_net=sum(t.actual_net for t in covered_rows),
             stats=stats, reason=why,
-            covered_stats=cov_stats, covered_reason=cov_why))
+            covered_stats=cov_stats, covered_reason=cov_why,
+            ladder_closed=len(covered_rows)))
     return RecordedExitStudy(
         trips=tuple(out), book_dates=tuple(dates), ladder_report=report,
         ladder_stats=ladder_stats, ladder_stats_reason=ladder_why,
         actual_by_venue=tuple(arms),
-        paired=paired_difference(closed),
+        # One tier, never a sum across them: see _headline.
+        paired=paired_difference(_headline(closed)[1]),
         orphan_fills=orphan_fills, min_sample=min_sample,
-        degraded_gap_s=degraded_gap_s)
+        degraded_gap_s=degraded_gap_s,
+        ladder_stats_excluding_degraded=clean_stats,
+        ladder_stats_excluding_degraded_reason=clean_why,
+        skipped_files=tuple(sorted({str(p) for _d, p in skipped})))
