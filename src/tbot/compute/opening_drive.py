@@ -121,8 +121,10 @@ from __future__ import annotations
 import datetime as dt
 import json
 import logging
+import math
 import os
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -145,6 +147,7 @@ __all__ = [
     "STRATEGY",
     "DriveReading",
     "OpeningDriveLog",
+    "drive_budget",
     "lab_budget",
     "latest_print",
     "official_open_price",
@@ -445,6 +448,35 @@ def lab_budget(config: dict) -> float:
     return desk * float(config.get("opening_drive_max_cost_fraction", 0.5))
 
 
+def drive_budget(config: dict, live_cap: float | None = None) -> float:
+    """The drive's budget against what THIS account can pay: the same fraction.
+
+    ``live_cap`` is the desk's per-contract cap measured on live float equity
+    (``affordable_cap``, the number R2 sizes off). The drive takes
+    ``opening_drive_max_cost_fraction`` of it, exactly as :func:`lab_budget`
+    takes that fraction of the declared desk cap, and the tighter of the two
+    wins.
+
+    **The fraction applies to both, or the lab reaches full size in a
+    drawdown.** The first composition was ``min(lab_budget, affordable_cap)``,
+    and on a $400 float that is ``min($125, $100)`` -- the desk's WHOLE live
+    cap, handed to a lab path whose contract is that it "cannot reach full size
+    by construction", and handed to it precisely when the account is drawn
+    down and the lab should be smallest. Fraction-consistent, the same float
+    gives $50.
+
+    ``lab_budget`` is the first argument to ``min`` so a NaN ``live_cap`` falls
+    back to it: ``min`` keeps its first argument unless a later one is strictly
+    less, and nothing is strictly less than NaN. At the declared float the two
+    agree and this is ``lab_budget`` exactly.
+    """
+    lab = lab_budget(config)
+    if live_cap is None:
+        return lab
+    frac = float(config.get("opening_drive_max_cost_fraction", 0.5))
+    return min(lab, float(live_cap) * frac)
+
+
 def official_open_price(series: BarSeries | None,
                         session: Session | None) -> float | None:
     """The opening print, from the bar stamped exactly at the session open.
@@ -693,8 +725,29 @@ def _is_rich(vols: dict[dt.date, VolReading] | None, expiry: dt.date) -> bool:
 def select_contract(snapshot: ChainSnapshot, reading: DriveReading, *,
                     asof: dt.date, config: dict,
                     vols: dict[dt.date, VolReading] | None = None,
+                    budget: float | None = None,
+                    offered: Callable[[OptionQuote], float | None] | None = None,
                     ) -> OptionQuote | None:
     """The one contract the lab may buy on this drive, or ``None``.
+
+    ``offered`` returns the per-share limit a contract would ACTUALLY be offered
+    at -- the corrected limit, which on a shifted mark is above the recorded
+    ask -- and the budget is applied to that too, before anything is ranked.
+    Checked only against the recorded ask, the drive ranked a contract whose
+    shifted limit the caller then refused, and since the drive offers exactly
+    one contract it traded nothing while a cheaper contract in the band would
+    have fitted at its own shifted price. That is "rank only what you can buy"
+    one step later in the pipeline. ``None`` from ``offered`` means the contract
+    could not be priced here; it is judged on its recorded ask, as before, and
+    the caller's own pricing gate still refuses it whole.
+
+    ``budget`` can only TIGHTEN :func:`lab_budget`, never loosen it: the caller
+    passes :func:`drive_budget` -- the lab's share of what the account can
+    actually pay (``affordable_cap``, live float equity) -- and the tighter of
+    the two is used. ``lab_budget`` alone is built
+    from the declared capital, so on a drawn-down book it picked the one
+    contract R2 then refused, and the drive -- which offers exactly one --
+    traded nothing while a contract the account could buy sat in the band.
 
     Every hard constraint is applied **before** anything is compared: expiry
     floor and cap, side, liquidity, the delta band and the lab budget. Ranking
@@ -778,7 +831,11 @@ def select_contract(snapshot: ChainSnapshot, reading: DriveReading, *,
         return None
 
     right = "C" if reading.direction == "up" else "P"
-    budget = lab_budget(config)
+    # `lab_budget` FIRST: `min` keeps its first argument unless a later one is
+    # strictly less, so a NaN from a broken equity read falls back to the lab
+    # budget rather than admitting every ask (`ask * 100 > nan` is False).
+    budget = (lab_budget(config) if budget is None
+              else min(lab_budget(config), float(budget)))
     delta_lo = float(config["single_leg_delta_min"])
     delta_hi = float(config["single_leg_delta_max"])
     max_dte = int(config.get("max_dte", 45))
@@ -844,6 +901,14 @@ def select_contract(snapshot: ChainSnapshot, reading: DriveReading, *,
         # two is a budget that is exceeded on every fill.
         if q.ask * 100.0 > budget:
             continue
+        # And the price actually offered, which is what the account pays. Last,
+        # because it is the one check that reprices. A non-finite price is
+        # refused: `nan * 100 > budget` is False and would admit it.
+        if offered is not None:
+            price = offered(q)
+            if price is not None and (not math.isfinite(price)
+                                      or price * 100.0 > budget):
+                continue
         affordable.setdefault(q.expiry, []).append(q)
 
     if not affordable:
