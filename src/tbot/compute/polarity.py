@@ -37,14 +37,29 @@ __all__ = ["Polarity", "direction_for_cluster", "read_polarity"]
 # Weights are deliberately coarse. A finer scale would imply a precision that
 # keyword matching does not have, and nothing downstream needs one: this feeds a
 # direction, and the confidence comes from corroboration and freshness instead.
+#
+# A topic is not a direction. Bare "growth", "top", "profit" and "fine" used to
+# score on their own, so "Tesla sales growth slows" and "Tesla's top engineer
+# departs" read UP, "profit taking" read UP, and "fine-tune" read DOWN. Over the
+# 1,921 Tesla-relevant headlines stored by 2026-09-23, this change and the
+# negation fix below together moved 47 reads, every one to unclear, and they
+# read like this: "double top?", "time to take profit", "its EV growth has
+# stalled", "record revenue, big profit miss" (which the bare "profit" had
+# turned UP). Each term now needs the word that carries the direction: a verb
+# ("profit rises", "tops ... estimates") or the penalty sense ("fined",
+# "faces ... fine").
 _BULLISH: dict[str, float] = {
-    r"\bbeat(s|en)?\b": 1.0, r"\btops?\b": 0.8, r"\bexceed(s|ed)?\b": 1.0,
+    r"\bbeat(s|en)?\b": 1.0, r"\bexceed(s|ed)?\b": 1.0,
+    r"\btop(s|ped)?\b(?=[^.?!;]{0,40}\b(estimates?|expectations|forecasts?|consensus)\b)": 0.8,
     r"\brecord\b": 0.9, r"\bsurge(s|d)?\b": 1.0, r"\bsoar(s|ed)?\b": 1.0,
     r"\brally(ing)?\b": 0.8, r"\bjump(s|ed)?\b": 0.8, r"\bclimb(s|ed)?\b": 0.6,
     r"\bupgrade(s|d)?\b": 1.0, r"\braise(s|d)? (its )?(price )?target\b": 1.0,
     r"\boutperform\b": 0.8, r"\bbullish\b": 0.9, r"\bstrong(er)? than expected\b": 1.0,
     r"\bapprov(es|ed|al)\b": 0.7, r"\bwins?\b": 0.7, r"\blaunch(es|ed)?\b": 0.4,
-    r"\bexpand(s|ed|ing)?\b": 0.5, r"\bgrowth\b": 0.5, r"\bprofit(able)?\b": 0.6,
+    r"\bexpand(s|ed|ing)?\b": 0.5,
+    r"\b(profits?|growth) (rise[sn]?|rose|grows?|grew|increase[sd]?|"
+    r"accelerat(es|ed)|rebound(s|ed)?)\b": 0.6,
+    r"\b(swings?|swung|returns?|returned|turns?|turned) to (a )?profit\b": 0.6,
     r"\bdeal\b": 0.4, r"\bpartnership\b": 0.5, r"\bbreakthrough\b": 0.8,
 }
 
@@ -54,7 +69,9 @@ _BEARISH: dict[str, float] = {
     r"\btumble(s|d)?\b": 0.9, r"\bslide(s|d)?\b": 0.7, r"\bdowngrade(s|d)?\b": 1.0,
     r"\bcut(s)? (its )?(price )?target\b": 1.0, r"\brecall(s|ed|ing)?\b": 1.0,
     r"\bprobe(s|d)?\b": 0.9, r"\binvestigat(es|ion|ing)\b": 0.9,
-    r"\blawsuit\b": 0.8, r"\bsues?\b": 0.7, r"\bfine(s|d)?\b": 0.7,
+    r"\blawsuit\b": 0.8, r"\bsues?\b": 0.7, r"\bfined\b": 0.7,
+    r"\b(pays?|paid|faces?|faced|hit with|slapped with|imposes?)\b[^.?!;]{0,30}"
+    r"\bfines?\b(?!-)": 0.7,
     r"\bbearish\b": 0.9, r"\bweak(er)? than expected\b": 1.0, r"\bwarn(s|ing|ed)?\b": 0.8,
     r"\bhalt(s|ed)?\b": 0.7, r"\bdelay(s|ed)?\b": 0.7, r"\bcrash(es|ed)?\b": 0.9,
     r"\bdefect\b": 0.9, r"\bshortfall\b": 0.9, r"\bloss(es)?\b": 0.7,
@@ -68,6 +85,16 @@ _NEGATIONS = re.compile(
     r"\b(not|no|never|without|avoid(s|ed)?|deny|denies|denied|"
     r"dismiss(es|ed)?|reject(s|ed)?)\b", re.I)
 _NEG_WINDOW = 25          # characters before the match
+
+# A negation never reaches across a sentence. ``direction_for_cluster`` joins a
+# cluster's titles with " . ", and the window used to run straight through the
+# join: "Tesla to cut jobs? Musk says no" followed by "Tesla beats delivery
+# estimates" read as *not beats*, and a bullish cluster resolved DOWN for every
+# class the prior does not map. A comma ends a clause for the same reason: in
+# "did not miss once, then missed badly" the "not" belongs to the first verb.
+# Punctuation counts only when whitespace follows, so "0.5" and "1,000" are not
+# mistaken for the end of anything.
+_CLAUSE_END = re.compile(r"[.?!;,](?=\s)|[|\u2014\u2013]")   # em and en dash
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,25 +131,29 @@ class Polarity:
 
 
 def _negated(text: str, at: int) -> bool:
-    return bool(_NEGATIONS.search(text[max(0, at - _NEG_WINDOW):at]))
+    window = _CLAUSE_END.split(text[max(0, at - _NEG_WINDOW):at])[-1]
+    return bool(_NEGATIONS.search(window))
 
 
 def _scan(text: str, table: dict[str, float]) -> tuple[float, list[str], float, list[str]]:
-    """Returns (weight, hits, flipped_weight, flipped_hits) for one table."""
+    """Returns (weight, hits, flipped_weight, flipped_hits) for one table.
+
+    Every occurrence is scored, not only the first. With one read per word,
+    "did not miss once, then missed badly" scored the negated "miss" and never
+    saw "missed", and a cluster's second "misses" headline was invisible.
+    """
     w = fw = 0.0
     hits: list[str] = []
     flipped: list[str] = []
     for pattern, weight in table.items():
-        m = re.search(pattern, text, re.I)
-        if m is None:
-            continue
-        word = m.group(0).lower()
-        if _negated(text, m.start()):
-            fw += weight
-            flipped.append(f"not {word}")
-        else:
-            w += weight
-            hits.append(word)
+        for m in re.finditer(pattern, text, re.I):
+            word = m.group(0).lower()
+            if _negated(text, m.start()):
+                fw += weight
+                flipped.append(f"not {word}")
+            else:
+                w += weight
+                hits.append(word)
     return w, hits, fw, flipped
 
 
@@ -169,11 +200,17 @@ def direction_for_cluster(cluster) -> str:
     bearish however the headline is phrased. Otherwise the words decide: a
     deliveries *report* is not bullish, a deliveries *beat* is, and the class is
     identical in both cases.
+
+    An explicit UNCLEAR in the prior is also an established answer, and final.
+    It used to fall through to the keywords, so "Tesla's top engineer departs"
+    (EXEC_CHANGE) resolved UP on the engine's path while ``deterministic_view``,
+    reading the same prior, held it unclear. A class absent from the prior is
+    the one the words decide.
     """
     from tbot.agents.panel import DIRECTIONAL_PRIOR
 
     prior = DIRECTIONAL_PRIOR.get(cluster.event_class)
-    if prior is not None and str(prior) in ("up", "down"):
+    if prior is not None:
         return str(prior)
     titles = " . ".join(i.title for i in cluster.items[:5])
     return read_polarity(titles).direction
