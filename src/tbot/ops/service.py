@@ -23,11 +23,12 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from xml.sax.saxutils import escape as _xml
 
 log = logging.getLogger(__name__)
 
-__all__ = ["LABEL", "ServiceUnsupported", "install", "plist_path",
-           "render_plist", "status", "uninstall"]
+__all__ = ["LABEL", "ServiceLoadFailed", "ServiceUnsupported", "install",
+           "plist_path", "render_plist", "status", "uninstall"]
 
 LABEL = "ai.wybe.tbot"
 
@@ -53,6 +54,19 @@ class ServiceUnsupported(RuntimeError):
     """
 
 
+class ServiceLoadFailed(RuntimeError):
+    """launchd was asked to load the job and refused it.
+
+    ``_launchctl`` used to run with ``check=False``, discard the result and
+    return True, and ``install`` ignored even that. So ``tbot
+    --install-service`` printed "installed ... restarts after any crash" while
+    launchd held no job, and nothing would have restarted the bot after a crash
+    or a reboot. The plist is kept -- it is the durable half, and the operator
+    can load it by hand once the cause is fixed -- but the install is not
+    reported as done.
+    """
+
+
 def _has_launchd() -> bool:
     return sys.platform == "darwin"
 
@@ -61,20 +75,33 @@ def plist_path() -> Path:
     return Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist"
 
 
-def _launchctl(*args: str) -> bool:
+def _launchctl(*args: str) -> tuple[bool | None, str]:
     """Run one launchctl command. Reports failure, never raises.
+
+    Returns ``(True, "")`` when launchctl accepted the command, ``(False,
+    what it said)`` when it refused, and ``(None, reason)`` when there is no
+    launchctl to ask.
+
+    Refusal is read from the exit status *and* from what it printed: legacy
+    ``launchctl load`` often exits 0 and says "Load failed: 5: Input/output
+    error" only on stderr, so the exit status alone would call that a success.
 
     A macOS that is stripped or sandboxed can lack the binary while still having
     ``~/Library/LaunchAgents``, and the plist is the durable half of an install:
     an operator can load it by hand, but only if it was written.
     """
     try:
-        subprocess.run(["launchctl", *args], capture_output=True, check=False)
-        return True
+        proc = subprocess.run(["launchctl", *args], capture_output=True,
+                              text=True, check=False)
     except FileNotFoundError:
         log.warning("launchctl is not on this machine; the job definition was "
                     "written but not loaded")
-        return False
+        return None, "launchctl is not on this machine"
+    said = " ".join(str(part or "").strip()
+                    for part in (proc.stderr, proc.stdout)).strip()
+    if proc.returncode != 0 or "failed" in said.lower():
+        return False, said or f"launchctl exited {proc.returncode}"
+    return True, ""
 
 
 def render_plist(*, executable: str, working_dir: str, port: int = 8000,
@@ -86,31 +113,35 @@ def render_plist(*, executable: str, working_dir: str, port: int = 8000,
     """
     logs = Path(log_dir or (Path(working_dir) / "logs"))
     logs.mkdir(parents=True, exist_ok=True)
+    # Every string is XML-escaped, not only the env values. The executable,
+    # working directory, log paths and PATH used to go in raw, so a checkout
+    # under ``~/R&D/`` wrote a plist that is not well-formed and launchd
+    # refused it. A path with no markup in it renders byte-for-byte as before.
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
   "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>Label</key><string>{LABEL}</string>
+  <key>Label</key><string>{_xml(LABEL)}</string>
   <key>ProgramArguments</key>
   <array>
-    <string>{executable}</string>
+    <string>{_xml(executable)}</string>
     <string>--serve</string>
     <string>--port</string>
     <string>{port}</string>
   </array>
-  <key>WorkingDirectory</key><string>{working_dir}</string>
+  <key>WorkingDirectory</key><string>{_xml(working_dir)}</string>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key>
   <dict><key>SuccessfulExit</key><false/></dict>
   <key>ThrottleInterval</key><integer>30</integer>
-  <key>StandardOutPath</key><string>{logs / 'tbot.out.log'}</string>
-  <key>StandardErrorPath</key><string>{logs / 'tbot.err.log'}</string>
+  <key>StandardOutPath</key><string>{_xml(str(logs / 'tbot.out.log'))}</string>
+  <key>StandardErrorPath</key><string>{_xml(str(logs / 'tbot.err.log'))}</string>
   <key>ProcessType</key><string>Background</string>
   <key>LowPriorityIO</key><false/>
   <key>EnvironmentVariables</key>
   <dict>
-    <key>PATH</key><string>{os.environ.get('PATH', '/usr/bin:/bin')}</string>
+    <key>PATH</key><string>{_xml(os.environ.get('PATH', '/usr/bin:/bin'))}</string>
 {_env_entries(env)}  </dict>
 </dict>
 </plist>
@@ -129,8 +160,8 @@ def _env_entries(env: dict | None) -> str:
         return ""
     rows = []
     for key, value in sorted(env.items()):
-        safe = str(value).replace("&", "&amp;").replace("<", "&lt;")
-        rows.append(f"    <key>{key}</key><string>{safe}</string>")
+        rows.append(f"    <key>{_xml(str(key))}</key>"
+                    f"<string>{_xml(str(value))}</string>")
     return "\n".join(rows) + "\n"
 
 
@@ -160,8 +191,16 @@ def install(*, port: int = 8000, executable: str | None = None,
     with os.fdopen(fd, "w") as fh:
         fh.write(body)
     os.chmod(path, PLIST_MODE)
+    # Nothing is loaded on a first install, and launchctl says so. That refusal
+    # is expected and is not the install failing; only the load decides.
     _launchctl("unload", str(path))
-    _launchctl("load", "-w", str(path))
+    loaded, said = _launchctl("load", "-w", str(path))
+    if loaded is False:
+        raise ServiceLoadFailed(
+            f"launchd did not load {path}: {said}. The job definition is "
+            f"written but NOTHING will restart the bot after a crash or a "
+            f"reboot. Fix the cause, then run `launchctl load -w {path}` and "
+            f"confirm with `tbot --service-status`.")
     return path
 
 
@@ -192,7 +231,11 @@ def status() -> dict:
     except FileNotFoundError:
         return {"installed": True, "loaded": False, "plist": str(path),
                 "reason": "launchctl is not on this machine"}
-    row = next((ln for ln in out.splitlines() if LABEL in ln), None)
+    # The label column must equal LABEL, not contain it:
+    # ``ai.wybe.tbot.morning-restart`` is loaded on this host, and a substring
+    # match reported whichever of the two launchctl listed first as the bot.
+    row = next((ln for ln in out.splitlines()
+                if ln.split("\t")[-1].strip() == LABEL), None)
     if row is None:
         return {"installed": True, "loaded": False, "plist": str(path)}
     pid, code, _ = [*row.split(maxsplit=2), "", "", ""][:3]
