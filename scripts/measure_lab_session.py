@@ -20,7 +20,14 @@ times a session, which is a real and useful figure on its own.
 Nothing here writes to the live journal, places an order or touches the desk.
 Run it with a data directory of its own::
 
-    python scripts/measure_lab_session.py --day 2026-09-14
+    python scripts/measure_lab_session.py
+    python scripts/measure_lab_session.py --day 2026-09-14 --chain tsla-2026-09-14.json
+
+A live fetch is the market *now*, so it is replayed only onto the session it
+belongs to -- the most recent one at or before today, Eastern. A past session
+needs the payload saved that day, passed with ``--chain``; restamping today's
+spot and expiries onto another date would be a measurement of a market that did
+not happen.
 """
 
 from __future__ import annotations
@@ -54,6 +61,31 @@ def _fetch(path: Path | None) -> bytes:
         return response.read()
 
 
+def _today_eastern() -> dt.date:
+    """The market's date: Eastern, never UTC."""
+    return dt.datetime.now(ET).date()
+
+
+def _session_at_or_before(day: dt.date):
+    """The most recent session on or before ``day``, looking back ten days."""
+    for _ in range(10):
+        session = session_for(day)
+        if session is not None:
+            return session
+        day -= dt.timedelta(days=1)
+    return None
+
+
+def _positive_int(text: str) -> int:
+    value = int(text)
+    if value <= 0:
+        # `while at < session.close: at += step` never ends on a step of zero
+        # or less, so it is refused here rather than discovered as a hang.
+        raise argparse.ArgumentTypeError(f"must be a positive number of "
+                                         f"minutes, not {value}")
+    return value
+
+
 def _restamp(snapshot, at: dt.datetime):
     """The same book, dated at ``at``.
 
@@ -66,30 +98,37 @@ def _restamp(snapshot, at: dt.datetime):
     return dataclasses.replace(snapshot, snapshot_ts=at, ingest_ts=at)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--day", default=None,
                     help="session to replay, YYYY-MM-DD; default is the most "
                          "recent trading day at or before today (Eastern)")
     ap.add_argument("--chain", type=Path, default=None,
                     help="a saved Cboe payload instead of a live fetch")
-    ap.add_argument("--step", type=int, default=1,
+    ap.add_argument("--step", type=_positive_int, default=1,
                     help="minutes between cycles; the live loop ticks at 1")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     # The market's date is Eastern, never UTC: after 20:00 ET the UTC date is
     # already tomorrow, and the walk below would then start from a session that
     # has not happened.
-    day = (dt.date.fromisoformat(args.day) if args.day
-           else dt.datetime.now(ET).date())
-    for _ in range(10):
-        session = session_for(day)
-        if session is not None:
-            break
-        day -= dt.timedelta(days=1)
-    else:
+    today = _today_eastern()
+    session = _session_at_or_before(
+        dt.date.fromisoformat(args.day) if args.day else today)
+    if session is None:
         print("no trading session found in the last ten days", file=sys.stderr)
         return 2
+    day = session.date
+    if args.chain is None:
+        # A live fetch carries today's spot and today's expiries, and
+        # `_restamp` moves only the two stamps. Onto any other session that is
+        # a market that did not happen, reported as a measurement.
+        live = _session_at_or_before(today)
+        if live is None or live.date != day:
+            ap.error(f"a live chain belongs to "
+                     f"{live.date if live else 'no recent session'}, not {day}; "
+                     f"to replay {day}, pass --chain with the payload saved "
+                     f"that day")
 
     raw = _fetch(args.chain)
     snapshot = parse_cboe(raw, ingest_ts=dt.datetime.now(dt.UTC))
