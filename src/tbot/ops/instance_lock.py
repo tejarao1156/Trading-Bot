@@ -73,11 +73,25 @@ depends entirely on whether a bot is running:
   running; the desired end state holds and this process is redundant. Retrying
   every thirty seconds would spam the log with the one message it is trying to
   be seen in, forever, while nothing is wrong.
+
+  **Except when the loser is the launchd service itself.** One label runs one
+  process, so whatever beat the service is *not* the job launchd keeps alive:
+  it is an operator's ``tbot --once`` or hand-run ``--serve``, and it will end.
+  An exit of zero there stopped the service for good, and the moment the
+  hand-run bot finished nothing was trading, with a success status on the way
+  out (``test_the_service_lost_to_a_hand_run_bot_exited_zero_and_launchd_
+  never_restarted_it``). So that one loser exits
+  ``LOCK_UNAVAILABLE_EXIT_CODE`` and launchd's throttle brings it back when the
+  holder lets go. The decision is made from what this process knows about
+  *itself* -- its parent and launchd's ``XPC_SERVICE_NAME`` -- never from the
+  holder's record, which anything with write access can clobber.
 * *The lock could not be evaluated at all* -- ``LOCK_UNAVAILABLE_EXIT_CODE``,
   75 (``EX_TEMPFAIL``, "temporary failure, the user is invited to retry"). A
-  lockfile left root-owned by a ``sudo tbot``, a read-only mount, a full disk.
-  Here **no bot is running**, and exiting zero would stop the job for the rest
-  of the session with nothing trading and a success status on the way out --
+  lockfile left root-owned by a ``sudo tbot``, a read-only mount, a full disk
+  -- including a full disk that only bites on the holder record, after the
+  ``flock`` was already taken. Here **no bot is running**, and exiting zero
+  would stop the job for the rest of the session with nothing trading and a
+  success status on the way out --
   "a clean exit is a failure". A throttled retry is visible in the log and
   heals the instant an operator fixes the mode bit, so this one is non-zero.
 * *The lock was taken* -- the caller carries on and releases on the way out.
@@ -131,6 +145,7 @@ __all__ = [
     "LOCK_UNAVAILABLE_EXIT_CODE",
     "LOCK_WAIT_S",
     "LOSER_EXIT_CODE",
+    "SERVICE_LABEL",
     "UNDETERMINED",
     "AlreadyRunning",
     "Holder",
@@ -167,6 +182,14 @@ FILE_MODE = 0o600
 """The record carries the command line. ``ops/service.py`` writes its plist at
 0600 for the same reason, and ``config_table.NEVER_SHARED`` states the rule."""
 
+SERVICE_LABEL = "ai.wybe.tbot"
+"""The launchd job's label, duplicated from ``ops/service.py`` because this
+module imports nothing from ``tbot``; pinned equal to it by
+``test_the_service_label_the_lock_recognises_drifted_from_the_installer``.
+launchd puts it in the job's environment as ``XPC_SERVICE_NAME`` (measured on
+the live service, pid 12250, 2026-09-23). A hand-run process inherits its
+terminal application's name there instead, never this one."""
+
 POLL_S = 0.05
 """How often a waiting process re-tries. Only reached when ``wait_s`` is given."""
 
@@ -184,6 +207,10 @@ different facts and only one of them means it is safe to start. Collapsing the
 second into the first is the optimistic reading of absent data."""
 
 _BUSY = frozenset({errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK})
+
+_STORAGE = frozenset({errno.ENOSPC, errno.EDQUOT, errno.EIO, errno.EROFS})
+"""Errors about the disk rather than about who owns the file, so the operator
+message must not send anyone to ``chown``."""
 
 _held: dict[Path, _Mine] = {}
 """Resolved lock paths this process holds. See ``_Mine``."""
@@ -215,6 +242,18 @@ class LockUnavailable(RuntimeError):
         super().__init__(self.operator_message())
 
     def operator_message(self) -> str:
+        if self.cause.errno in _STORAGE:
+            cause, fix = (
+                "the disk holding the data directory is full, over quota, "
+                "read-only or failing.",
+                "free space (or fix the mount); the service retries on its "
+                "own.")
+        else:
+            cause, fix = (
+                "it was created by a different user (a `sudo tbot`, or a "
+                "restored backup).",
+                "chown it to the account that runs the bot, or delete it "
+                "while no bot is running.")
         return (
             f"the single-instance lock could not be taken *or ruled out*, so "
             f"this bot is not starting.\n"
@@ -223,11 +262,9 @@ class LockUnavailable(RuntimeError):
             f"    the OS said:    [{errno.errorcode.get(self.cause.errno, '?')}] "
             f"{self.cause.strerror}\n"
             f"    This is not a second bot -- it is a lockfile this process "
-            f"cannot open.\n"
-            f"    Usual cause: it was created by a different user (a `sudo "
-            f"tbot`, or a restored backup).\n"
-            f"    Usual fix:   chown it to the account that runs the bot, or "
-            f"delete it while no bot is running.\n"
+            f"cannot open or write.\n"
+            f"    Usual cause: {cause}\n"
+            f"    Usual fix:   {fix}\n"
             f"    Exiting {LOCK_UNAVAILABLE_EXIT_CODE} so the service retries "
             f"rather than stopping for the day."
         )
@@ -473,7 +510,6 @@ class InstanceLock:
             os.close(fd)
             raise
 
-        self._fd = fd
         # Read the pid now rather than at construction: a lock built before a
         # fork and taken after it would otherwise record the parent's pid, and a
         # pid that names the wrong process is the stale-PID-file bug again.
@@ -490,7 +526,22 @@ class InstanceLock:
             acquired_at_et=now.astimezone(ET).isoformat(),
             released_at=None,
         )
-        self._write(fd, holder)
+        # The flock is taken, but a full disk, a quota or an I/O error can
+        # still fail the ~300-byte record. That used to escape as a raw
+        # OSError -- past `acquire_for_process`, out of `main` as a traceback
+        # and exit 1 -- while this descriptor kept the lock. Give the lock
+        # back and report it as what it is: a lock this process cannot use.
+        try:
+            self._write(fd, holder)
+        except OSError as exc:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:               # pragma: no cover - close frees it
+                pass
+            finally:
+                os.close(fd)
+            raise LockUnavailable(self.path, exc) from exc
+        self._fd = fd
         with _held_lock:
             _held[self.path] = _Mine(fd, holder)
         log.info("instance lock taken on %s (pid %d)", self.data_dir, self.pid)
@@ -676,11 +727,24 @@ def acquire_for_process(data_dir: str | os.PathLike[str], *,
     try:
         return LockOutcome(lock.acquire(wait_s=wait_s), 0)
     except AlreadyRunning as exc:
-        _report(exc.operator_message(),
-                "refusing to start: %s is already owned by %s", exc.data_dir,
+        # Zero tells launchd to stop for good. Right when this process is a
+        # redundant hand-run start; wrong when this process *is* the service,
+        # because then the holder is a hand-run bot that will end.
+        service = _restartable_by_launchd()
+        code = LOCK_UNAVAILABLE_EXIT_CODE if service else LOSER_EXIT_CODE
+        block = exc.operator_message()
+        if service:
+            block += (
+                f"\n    This is the launchd service and the holder is not, so "
+                f"it will end.\n    Exiting {code} so the service retries "
+                f"and takes over when it does, rather than stopping for the "
+                f"day.")
+        _report(block,
+                "refusing to start: %s is already owned by %s (exit %d)",
+                exc.data_dir,
                 f"pid {exc.holder.pid}" if exc.holder.pid is not None
-                else "an unidentified process")
-        return LockOutcome(None, LOSER_EXIT_CODE)
+                else "an unidentified process", code)
+        return LockOutcome(None, code)
     except LockUnavailable as exc:
         # Not a second bot: a lockfile this process cannot open. Nothing is
         # running, so this exit must be one launchd will retry.
@@ -688,6 +752,22 @@ def acquire_for_process(data_dir: str | os.PathLike[str], *,
                 "refusing to start: %s could not be locked or ruled out (%s)",
                 exc.data_dir, exc.cause)
         return LockOutcome(None, LOCK_UNAVAILABLE_EXIT_CODE)
+
+
+def _restartable_by_launchd() -> bool:
+    """Whether this process is the launchd job, whose exit status launchd acts on.
+
+    Two independent signs, either sufficient, both measured on the live
+    service (pid 12250, 2026-09-23): its parent is pid 1, and its environment
+    carries ``XPC_SERVICE_NAME=ai.wybe.tbot``. The second survives a plist
+    whose program is a wrapper that forks rather than ``exec``-ing python.
+
+    A false "yes" costs a non-zero exit that nothing retries -- an orphaned
+    hand-run process reparented to pid 1 exits 75 to a shell that has gone. A
+    false "no" is the permanent stop this exists to prevent. So it leans yes.
+    """
+    return (os.getppid() == 1
+            or os.environ.get("XPC_SERVICE_NAME") == SERVICE_LABEL)
 
 
 def _report(block: str, compact: str, *args: object) -> None:
