@@ -49,12 +49,16 @@ __all__ = [
 ]
 
 VOLATILITY_CEILING = 1.10
-"""The most `apply_volatility` can lift a score.
+"""The width of CLOSE: a score of at least ``threshold / 1.10``.
 
-`VolReading.buyer_factor` is bounded 0.70-1.10, so a signal at
-`threshold / 1.10` is the weakest one a favourable volatility read could still
-carry over the bar. That is the definition of CLOSE, and it is a bound rather
-than a guess.
+The number is `VolReading.buyer_factor`'s upper bound, borrowed as a scale for
+"near" and nothing more. It is **not** a route over the bar, and this docstring
+used to say it was ("the weakest score a favourable volatility read could still
+carry over"). Two facts make that false: the confidence the cycle publishes is
+already post-volatility (`apply_volatility` runs before `state.signals` is set),
+and `apply_volatility` can withdraw an action and never create one -- a hold it
+lifts over the bar stays a hold. What moves a CLOSE contract to an order is the
+next cycle's own score clearing the bar, which no bound here predicts.
 """
 
 ORDER = ("HELD", "BUYING", "CLOSE", "WAITING", "NO", "UNSCORED")
@@ -178,6 +182,24 @@ def buy_state(
         if blockers:
             return BuyState("NO", "NO", blockers[0], confidence=conf,
                             blockers=blockers)
+        if conf >= threshold and not signal.is_actionable:
+            # The proposer's own first gate, read rather than re-derived: it
+            # drops every signal that is `not sig.is_actionable` as "below
+            # threshold". Deciding BUYING from `conf >= threshold` alone was a
+            # second implementation of that gate, and the two disagree on a
+            # hold whose DISPLAYED score clears the bar -- `apply_volatility`
+            # lifts a hold's confidence and keeps it a hold, and
+            # `score_contract` tests the unrounded score but stores it rounded
+            # to four places (0.54996 holds, reads 0.55). Both painted BUYING
+            # x0 for a contract that was never proposed. This can only withdraw
+            # BUYING, never grant it: `conf >= threshold` is still required, so
+            # an action decided at some other bar cannot promote a row.
+            return BuyState(
+                "CLOSE", "CLOSE",
+                f"reads {conf:.0%} against a {threshold:.0%} bar, but the engine "
+                f"is holding it: the score it was judged on was under the bar, "
+                f"and a volatility re-weight or rounding that lifts the reading "
+                f"never creates an order", confidence=conf)
         if conf >= threshold:
             # The second affordability test, on ask rather than mid. The funnel
             # tested `(mid or last) * 100`; the proposer tests the ask, so a
@@ -196,12 +218,14 @@ def buy_state(
         if conf >= threshold / VOLATILITY_CEILING:
             return BuyState(
                 "CLOSE", "CLOSE",
-                f"scores {conf:.0%}, within one volatility re-weight of the "
-                f"{threshold:.0%} bar", confidence=conf)
+                f"scores {conf:.0%}, under the {threshold:.0%} bar and near it "
+                f"(the bar is at most 10% above this score); it needs its own "
+                f"score to clear the bar on a later cycle",
+                confidence=conf)
         return BuyState(
             "NO", "NO",
-            f"scores {conf:.0%}, under the {threshold:.0%} bar and out of reach "
-            f"of a favourable volatility read", confidence=conf)
+            f"scores {conf:.0%}, under the {threshold:.0%} bar and not near it "
+            f"(the bar is more than 10% above this score)", confidence=conf)
 
     if watch is not None:
         trigger = str(watch.get("trigger") or "a trigger")
