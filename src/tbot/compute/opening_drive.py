@@ -141,6 +141,22 @@ log = logging.getLogger(__name__)
 _UNCOUNTABLE = 1 << 30
 """A fire count that will not parse. Large enough to exceed any limit."""
 
+
+def _recorded_move(value: object) -> float | None:
+    """A move as the log holds it, or ``None`` when it will not read as one.
+
+    ``record`` writes a float or ``None``; anything else is a hand edit. A bool
+    is refused although ``float(True)`` works, and so is NaN, which compares
+    false with everything and would make an unknown move read as a new one.
+    """
+    if isinstance(value, bool):
+        return None
+    try:
+        parsed = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
 __all__ = [
     "MIN_DTE",
     "OPENING_DRIVE_CONFIDENCE",
@@ -268,9 +284,17 @@ class OpeningDriveLog:
         one: the file is the durable record of a strategy that fired once a day
         by construction, so an absent count is not zero.
         """
-        row = self.days.get(self._key(day))
-        if row is None:
+        key = self._key(day)
+        if key not in self.days:
             return 0
+        row = self.days[key]
+        if not isinstance(row, dict):
+            # A hand-edited row that is not a record at all -- a string, a list,
+            # a null. ``load`` checks the file, not the rows, so this is where it
+            # is met. Spent, for the same reason as an unparseable count.
+            log.error("opening-drive log for %s is not a record (%s); counted "
+                      "as spent", day, type(row).__name__)
+            return _UNCOUNTABLE
         try:
             return max(1, int(row.get("fires", 1)))
         except (TypeError, ValueError):
@@ -303,9 +327,17 @@ class OpeningDriveLog:
         if not self.readable:
             return (f"the opening-drive log at {self.path} is unreadable, so "
                     "whether today already fired is unknown")
-        row = self.days.get(self._key(day))
-        if row is None:
+        key = self._key(day)
+        if key not in self.days:
             return None
+        row = self.days[key]
+        if not isinstance(row, dict):
+            # Refused, and scoped to this date. Rejecting the whole file in
+            # ``load`` instead would mark the log unreadable, and one damaged
+            # historical row would then refuse every date from here on.
+            return (f"the opening-drive log row for {day} is not a record "
+                    f"({type(row).__name__}), so whether today already fired "
+                    "is unknown")
         fires = self.fires_on(day)
         if fires >= max(1, int(limit)):
             return (f"already fired {fires}x today, the limit for this profile "
@@ -357,8 +389,14 @@ class OpeningDriveLog:
             if move is None or prior is None:
                 return ("cannot tell whether this is a new move or the one "
                         "already traded, so it is treated as the same one")
-            if abs(move - float(prior)) < min_move_change:
-                return (f"the move is {move:+.2%} against {float(prior):+.2%} "
+            prior_move = _recorded_move(prior)
+            if prior_move is None:
+                # Raised ValueError into the proposer before, and a NaN here
+                # PERMITTED the re-fire. Unknown is not the favourable value.
+                return (f"the last fire's recorded move ({prior!r}) will not "
+                        "parse, so it cannot be shown this is a new signal")
+            if abs(move - prior_move) < min_move_change:
+                return (f"the move is {move:+.2%} against {prior_move:+.2%} "
                         f"when it fired -- the same signal, not a new one "
                         f"({min_move_change:.2%} of change is needed)")
         return None
@@ -380,7 +418,6 @@ class OpeningDriveLog:
         silent no-trade.
         """
         key = self._key(day)
-        prior = self.days.get(key)
         # Not idempotent on the date any more -- the date is no longer the
         # whole key, the count is. `record` is called once per *submission*
         # that filled, and on paper a session may hold several; the caller's
@@ -390,7 +427,9 @@ class OpeningDriveLog:
             "direction": direction,
             "move": move,
             "at": at.astimezone(ET).isoformat(),
-            "fires": (self.fires_on(day) + 1) if prior else 1,
+            # Membership, not truthiness: a hand-edited null row is a row, and
+            # reading it as absent would reset a spent count to one.
+            "fires": (self.fires_on(day) + 1) if key in self.days else 1,
         }
         self.save()
         return True
