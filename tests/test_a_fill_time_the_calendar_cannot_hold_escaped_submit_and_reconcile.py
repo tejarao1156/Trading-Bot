@@ -109,12 +109,28 @@ def test_a_fill_time_the_calendar_cannot_hold_stopped_reconcile(stamp):
      dt.datetime(2026, 9, 22, 15, 1, 30, tzinfo=dt.UTC)),
 ])
 def test_a_readable_venue_fill_time_is_still_the_venues_own(stamp, expected):
-    """Requirement zero: the guard must not move a real fill onto our clock."""
-    venue = FakeVenue(details=Resp({"data": [history_row(
-        "FILLED", filled="1", filled_time=stamp)]}))
-    order = broker(venue).submit(intent(), "entry|real-stamp#0")
-    assert order.status is OrderStatus.FILLED
-    assert [f.filled_at for f in order.fills] == [expected]
+    """Requirement zero and the defect, in one reading: the guard must sort.
+
+    A readable venue stamp must stay the venue's own -- a guard that quietly
+    moved a real fill onto our clock would date every live fill wrongly. And
+    the same row shape carrying ``"0"`` must fall back to the engine's clock
+    rather than raise. Asserting only the first half passes on the unguarded
+    reader too, so it proves nothing about the guard; asserting both is what
+    shows the guard tells the two apart.
+    """
+    real = broker(FakeVenue(details=Resp({"data": [history_row(
+        "FILLED", filled="1", filled_time=stamp)]}))).submit(
+            intent(), "entry|real-stamp#0")
+    assert real.status is OrderStatus.FILLED
+    assert [f.filled_at for f in real.fills] == [expected], (
+        "a readable venue fill time was replaced")
+
+    zero = broker(FakeVenue(details=Resp({"data": [history_row(
+        "FILLED", filled="1", filled_time="0")]}))).submit(
+            intent(), "entry|real-stamp#0")
+    assert zero.status is OrderStatus.FILLED
+    assert [f.filled_at for f in zero.fills] == [TRADING_TS], (
+        "a fill time of 1970 was not refused")
 
 
 def test_a_poll_that_could_not_read_the_row_raised_through_submits_finally(

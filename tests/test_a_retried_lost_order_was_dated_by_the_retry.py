@@ -18,13 +18,13 @@ retry, and it is what the trade row stores (``storage/trades.py``).
 import datetime as dt
 
 from tbot.broker.base import OrderStatus
+from tbot.broker.webull import client_order_id
 from tbot.market_calendar import ET
 from tests.test_unsettled_ghost_clears import (
     KEY,
     TRADING_TS,
     FakeVenue,
     Resp,
-    broker,
     history_row,
     intent,
     lost_order,
@@ -51,21 +51,55 @@ def test_a_retried_lost_order_was_dated_by_the_retry():
 
 
 def test_a_retried_lost_order_keeps_the_venues_own_fill_time():
-    """The other direction: a fill the venue dated keeps the venue's date."""
+    """A dated fill keeps the venue's date; the order keeps the decision's.
+
+    Two stamps, two owners. The fill time is the venue's and must survive the
+    fix untouched (requirement zero: the register's stamp must not overwrite a
+    real fill time). The placement time is the decision's, and with the retry's
+    clock put back it reads 15:30 -- so this fails with the defect reinstated
+    as well as with an over-reaching fix.
+    """
     venue = FakeVenue()
-    b = lost_order(venue)
+    b = lost_order(venue)                       # the decision: 11:04 ET
 
     venue._details = Resp({"data": [history_row(
         "FILLED", filled="1", filled_time="1790094090")]})
     order = b.submit(intent(submitted_at=RETRY_TS), KEY)
 
+    assert order.status is OrderStatus.FILLED
     assert [f.filled_at for f in order.fills] == [
-        dt.datetime.fromtimestamp(1790094090, dt.UTC)]
+        dt.datetime.fromtimestamp(1790094090, dt.UTC)], (
+        "the venue dated this fill and the adapter replaced its date")
+    assert order.submitted_at == TRADING_TS, (
+        f"the order was sent at {TRADING_TS:%H:%M} and is dated "
+        f"{order.submitted_at:%H:%M}, the retry's clock")
 
 
 def test_a_first_placement_is_still_dated_by_its_own_intent():
-    """Nothing in the register: the intent's stamp is the only stamp there is."""
-    venue = FakeVenue(details=Resp({"data": [history_row(
-        "FILLED", filled="1", filled_time=None)]}))
-    order = broker(venue).submit(intent(submitted_at=RETRY_TS), KEY)
-    assert order.submitted_at == RETRY_TS
+    """The register's stamp belongs to the order it was recorded for, only.
+
+    One adapter holding one lost decision (11:04). At 15:30 a *new* decision is
+    placed through it: nothing in the register names that id, so its own intent
+    is the only stamp there is and it must read 15:30. Then the lost decision is
+    retried at 15:30 and must read 11:04. A fix that dated every placement by
+    the register breaks the first half; the defect breaks the second.
+    """
+    venue = FakeVenue()
+    b = lost_order(venue)                       # the decision: 11:04 ET
+
+    fresh_key = "entry|2026-09-22|TSLA260925P00355000:sell:1|1|0.99#0"
+    venue._details = Resp({"data": [history_row(
+        "FILLED", filled="1", filled_time=None,
+        coid=client_order_id(fresh_key))]})
+    fresh = b.submit(intent(submitted_at=RETRY_TS), fresh_key)
+    assert fresh.status is OrderStatus.FILLED
+    assert fresh.submitted_at == RETRY_TS, (
+        f"a first placement at 15:30 was dated {fresh.submitted_at:%H:%M}")
+
+    venue._details = Resp({"data": [history_row(
+        "FILLED", filled="1", filled_time=None)]})
+    retried = b.submit(intent(submitted_at=RETRY_TS), KEY)
+    assert retried.status is OrderStatus.FILLED
+    assert retried.submitted_at == TRADING_TS, (
+        f"the lost decision was sent at {TRADING_TS:%H:%M} and is dated "
+        f"{retried.submitted_at:%H:%M}, the retry's clock")
