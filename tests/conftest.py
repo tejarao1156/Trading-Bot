@@ -92,10 +92,29 @@ def _the_suite_never_reaches_a_real_venue(monkeypatch):
     ``build``, or place anything. Tests that are *about* the arming gate set it
     deliberately, through this same attribute.
     """
+    disarm_the_venue(monkeypatch)
+
+
+def disarm_the_venue(monkeypatch) -> None:
+    """The body of the fixture above, callable on its own so a test can hold it
+    to account.
+
+    ``raising`` is left at its default of True, and that is the point of this
+    function existing. It was ``raising=False``, which on a missing attribute
+    *creates* one and returns quietly: rename ``_WEBULL_ARMED_AT_START`` in
+    ``app.py`` and this line would have gone on setting a name ``build`` no
+    longer reads, the venue would be armed from the shell's environment at
+    import, and every suite run from an armed shell would construct a real
+    Webull client inside ``build`` -- with nothing failing to say so. A guard
+    that can stop guarding without a sound is not a guard. Now a rename fails
+    every test at setup, which is the loudest thing a suite can do.
+    ``test_the_venue_disarm_could_silently_patch_a_name_build_no_longer_reads``
+    holds it there.
+    """
     monkeypatch.setenv("TBOT_ALLOW_WEBULL", "")
     import tbot.app
 
-    monkeypatch.setattr(tbot.app, "_WEBULL_ARMED_AT_START", False, raising=False)
+    monkeypatch.setattr(tbot.app, "_WEBULL_ARMED_AT_START", False)
 
 
 @pytest.fixture(scope="session")
