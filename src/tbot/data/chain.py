@@ -203,27 +203,6 @@ class OptionQuote:
     True and a parser that computes none sets it False.
     """
 
-    greeks_known: bool = True
-    """Whether ``delta``, ``gamma`` and ``theta`` are all figures the snapshot's
-    ``greeks_source`` produced, rather than a substituted zero.
-
-    The three greeks ``iv_known`` and ``vega_known`` left without a flag. A Cboe
-    row that omitted any of them stored ``_f``'s conservative 0.0 under a
-    snapshot declaring ``greeks_source="vendor"`` -- a vendor greek the vendor
-    never sent. The trading path already reads those zeros safely (a zero delta
-    falls out of every band, a zero gamma is excluded from GEX), so the zero
-    stays; this records that it is a substitution.
-
-    One flag for the three rather than three flags: they arrive together on
-    every row of the captured book and nothing downstream can use one of them
-    without the others. Set by ``parse_cboe`` only. Every other constructor
-    takes the default, which is the claim those rows were already making; a
-    parser whose solver can fail (``nasdaq_chain``, ``yahoo_chain``) does not
-    yet set it False on the rows where it did, and the per-contract recorder
-    does not yet write it as a column -- both outside the change that
-    introduced it.
-    """
-
     last_trade_at: dt.datetime | None = None
     """When this contract last traded, per the source. ``None`` when unstated.
 
@@ -1174,9 +1153,14 @@ def parse_cboe(
                 iv_known=_known(row, "iv"),
                 delta=_f(row, "delta"),
                 gamma=_f(row, "gamma"),
+                # An unpublished delta, gamma or theta still becomes `_f`'s
+                # conservative 0.0 with nothing marking it as a substitute. A
+                # flag set here and read nowhere would only repeat the unread
+                # `iv_known`; it belongs with its readers -- the option-book
+                # column, the reflection dicts, the overlay's restore -- none of
+                # which is in this parser. A zero delta falls out of every
+                # band, so no trade moves on it meanwhile.
                 theta=_f(row, "theta"),
-                greeks_known=(_known(row, "delta") and _known(row, "gamma")
-                              and _known(row, "theta")),
                 vega=_f(row, "vega"),
                 vega_known=_known(row, "vega"),
                 # The same parser the underlying's print goes through, so a

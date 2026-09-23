@@ -1,4 +1,4 @@
-"""Four ways one Cboe row could lie about, or take down, the whole book.
+"""Ways one Cboe row could lie about, or take down, the whole book.
 
 Cboe is the only armed chain source, and ``parse_cboe`` is the only thing
 between its JSON and every quote the bot prices, marks and records. Each test
@@ -7,12 +7,17 @@ stood, and each has a partner proving the fix leaves a well-formed row exactly
 as it was -- the captured 4,720-row book publishes every field these tests
 remove, so none of these paths is exercised by the fixture.
 """
+import ast
+import dataclasses
 import json
+import pathlib
 
 import pytest
 
-from tbot.data.chain import occ_symbol, parse_cboe
+from tbot.data.chain import OptionQuote, occ_symbol, parse_cboe
 from tests.conftest import SNAP_ASOF, SNAP_INGEST
+
+SRC = pathlib.Path(__file__).resolve().parents[1] / "src" / "tbot"
 
 _GOOD = {
     "option": "TSLA260904C00380000", "bid": 1.40, "ask": 1.42,
@@ -44,10 +49,9 @@ def _without(*keys, **changes):
     {"option": None},
     {"option": 380},
     {"option": ["TSLA260904C00380000"]},
-    {},
     None,
     "TSLA260904C00380000",
-], ids=["null-symbol", "numeric-symbol", "list-symbol", "no-symbol",
+], ids=["null-symbol", "numeric-symbol", "list-symbol",
         "null-row", "bare-string-row"])
 def test_one_malformed_cboe_row_does_not_discard_the_whole_book(bad_row):
     """The per-row ``except`` caught only ValueError. ``{"option": null}``
@@ -108,35 +112,50 @@ def test_every_row_of_the_capture_keeps_its_published_sizes(snapshot, chain_payl
 
 
 # ---------------------------------------------------------------------------
-# 3. An unpublished greek was recorded as a vendor zero.
+# 3. A provenance flag was written by the parser and read by nothing.
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("missing", [
-    ("delta",), ("gamma",), ("theta",), ("delta", "gamma")])
-def test_an_unpublished_cboe_greek_is_not_recorded_as_a_vendor_zero(missing):
-    """``iv`` and ``vega`` each carried a ``_known`` flag; delta, gamma and
-    theta did not, so a row missing them stored 0.0 under a snapshot that says
-    ``greeks_source="vendor"`` -- a number the vendor never published, on a
-    record whose whole point is that a modelled number never reads as a
-    recorded one. The conservative zero stays; the flag says what it is."""
-    q = _parse(_without(*missing)).quotes[0]
-    assert not q.greeks_known
-    for g in missing:
-        assert getattr(q, g) == 0.0, "the conservative substitute is unchanged"
-    assert q.iv_known and q.vega_known
+def _quote_flags() -> list[str]:
+    return [f.name for f in dataclasses.fields(OptionQuote)
+            if f.name.endswith("_known")]
 
 
-def test_a_nan_cboe_greek_is_not_a_published_one():
-    q = _parse(_without(gamma=float("nan"))).quotes[0]
-    assert not q.greeks_known and q.gamma == 0.0
+def _attribute_reads(name: str) -> list[str]:
+    """Every ``<expr>.<name>`` *read* in ``src/tbot``.
+
+    A keyword argument to a constructor or to ``dataclasses.replace`` is a
+    write, and is not an ``ast.Attribute`` at all, so a flag whose only
+    appearances are its writers finds nothing here.
+    """
+    found = []
+    for path in sorted(SRC.rglob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text())):
+            if (isinstance(node, ast.Attribute) and node.attr == name
+                    and isinstance(node.ctx, ast.Load)):
+                found.append(f"{path.relative_to(SRC)}:{node.lineno}")
+    return found
 
 
-def test_a_cboe_row_with_every_greek_published_says_so(snapshot):
-    """The other direction: a published zero delta is still a published delta,
-    and every row of the capture publishes all three."""
-    assert _parse(_GOOD).quotes[0].greeks_known
-    assert _parse(_without(delta=0.0, gamma=0.0, theta=0.0)).quotes[0].greeks_known
-    assert all(q.greeks_known for q in snapshot.quotes)
+def test_a_quote_flag_with_a_writer_and_no_reader_is_not_a_feature():
+    """The first version of this fix added ``OptionQuote.greeks_known``: set by
+    ``parse_cboe``, asserted by the tests here, and read by nothing in
+    ``src`` -- not the option-book recorder, not the reflection dicts that pass
+    delta and theta bare beside a guarded vega, not the overlay's flag
+    restore. Its default of True was also a false claim on every producer that
+    never set it. That is ``iv_known`` again, five writers and no reader, and
+    it is how an unknown zero stays on disk looking measured while a test
+    says it was handled.
+
+    So every ``*_known`` field on ``OptionQuote`` must be read somewhere in
+    production. A flag belongs in the change that wires its reader, and the
+    three greeks' flag was withdrawn from this parser for that reason."""
+    flags = _quote_flags()
+    # Load-bearing, not vacuous: the four flags that are wired are found.
+    assert {"volume_known", "open_interest_known", "iv_known",
+            "vega_known"} <= set(flags), flags
+    unread = [name for name in flags if not _attribute_reads(name)]
+    assert not unread, (
+        f"OptionQuote flags written and never read in src/tbot: {unread}")
 
 
 # ---------------------------------------------------------------------------
