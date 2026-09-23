@@ -99,6 +99,7 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import math
 import os
 import re
 
@@ -196,13 +197,21 @@ def _num(value) -> float | None:
 
     ``--`` marks a strike that has not traded. Reading it as zero would report a
     liquid contract as having no open interest and fail it at the liquidity gate.
+
+    ``NaN`` and infinity are unknown too. ``float("NaN")`` and
+    ``float("Infinity")`` both parse, and so does a bare ``NaN`` token through
+    ``json.loads``; returned as they were, they reached ``volume`` and
+    ``open_interest`` with ``volume_known=True`` beside them, and an infinite
+    open interest passed ``usable_for_gex`` (``inf > 0``) into every GEX sum.
+    ``chain._f`` and ``chain._known`` already refuse exactly this for Cboe.
     """
     if value in (None, "", "--", "N/A"):
         return None
     try:
-        return float(str(value).replace(",", "").replace("$", ""))
+        f = float(str(value).replace(",", "").replace("$", ""))
     except ValueError:
         return None
+    return f if math.isfinite(f) else None
 
 
 def _as_of(last_trade: str | None, fallback: dt.datetime) -> tuple[dt.datetime, bool]:
@@ -600,17 +609,39 @@ def _build(root: str, expiry: dt.date, right: str, strike: float, bid: float | N
     ingest instant, which priced a book the module itself declares 900 seconds
     old as though it were live, and over a weekend as though a whole weekend
     had not happened.
+
+    **A side the vendor did not publish drops the contract; a side it published
+    as zero, or a crossed pair, does not.** Those are two different facts.
+    ``--`` is the absence of a quote, and writing a 0.0 bid for it would invent
+    one. ``0.00`` is a quote -- nobody is bidding -- and so is a crossed pair;
+    both used to be dropped here too, which made ``quotable()`` equal
+    ``quotes`` by construction. Read-only at 2026-09-23T11:08Z, **0 of the
+    1,544,847** Nasdaq rows in the recorded book carry a zero bid or a crossed
+    quote, while ``parse_cboe`` keeps both and is measured on them: the router's
+    ``quotable_share`` and ``assess_data``'s two-sided term read 100% for this
+    source with the usability metric defined away. It also hid a held contract
+    whose bid went to zero, so ``get_marks`` -- which tells "not carried" from
+    "carried and nobody bids" by whether the occ is in ``quotes`` -- resurrected
+    a stale mid from an older snapshot. Such a row is now kept as published,
+    ``OptionQuote.mid`` is ``None`` for it, and nothing is solved from a mid
+    that does not exist.
+
+    ``0.00`` on BOTH sides is still dropped: nobody is quoting the contract at
+    all, and ``test_an_unknown_greek_is_not_a_confident_zero`` pins that. The
+    row kept is the one with a live price on at least one side.
     """
-    if bid is None or ask is None or bid <= 0 or ask <= 0 or ask < bid:
+    if bid is None or ask is None or (bid <= 0 and ask <= 0):
         return None
-    mid = (bid + ask) / 2.0
+    two_sided = bid > 0 and ask > 0 and ask >= bid
+    mid = (bid + ask) / 2.0 if two_sided else None
     t = years_to_expiry(priced_at, expiry)
     # `or 0.0` used to stand here, which turned the solver's refusal into a
     # confident zero and then wrote `vega_known=True` beside it, because a zero
     # is not falsy enough to notice. Unknown is not zero: the None is kept, the
     # conservative 0.0 substitution stays because every arithmetic consumer of
     # `iv` expects a float, and `iv_known` is what says the number is ours.
-    solved = implied_vol(mid, spot, strike, t, right, r)
+    solved = (implied_vol(mid, spot, strike, t, right, r)
+              if mid is not None else None)
     iv = solved if solved is not None else 0.0
     if iv > 0:
         delta = bs_delta(spot, strike, t, iv, right, r)
@@ -650,7 +681,18 @@ def _build(root: str, expiry: dt.date, right: str, strike: float, bid: float | N
         # Nasdaq publishes no sizes at all. Unknown is not zero: reading it as
         # zero once made every order look unfillable.
         bid_size=None, ask_size=None,
-        last=last if last is not None else mid,
+        # `--` for last means the contract has not traded. This used to write
+        # the quoted mid, with no flag, into a field `option_book` records as
+        # the traded price -- up to 122,840 of 1,544,847 recorded Nasdaq rows
+        # (7.95%, read-only 2026-09-23T11:08Z) carry a `last` exactly equal to
+        # their mid, an upper bound since a real print can land on the mid. A
+        # modelled price must never be quoted as a recorded one. 0.0 is the
+        # convention `parse_cboe` and `yahoo_chain` already use for the same
+        # absence, so the recorded column now means one thing across sources;
+        # every reader that prices (`flow._price_for_premium`,
+        # `contracts._row`) prefers `mid` and `flow.is_unusual` refuses
+        # `last <= 0.10`, so the zero is read conservatively everywhere.
+        last=last if last is not None else 0.0,
         # `--` marks a strike Nasdaq published no figure for, on 36.8% of quoted
         # rows for volume and 28.9% for open interest (measured 2026-09-09). The
         # zero is the conservative substitute and stays; the flag is what says
@@ -700,9 +742,37 @@ def parse_nasdaq(payload: dict, *, symbol: str, ingest_ts: dt.datetime,
     $0.0001 when the two agree. Never mix sources inside one snapshot: the rate
     is one of the sources.
     """
-    data = payload.get("data") or {}
-    table = data.get("table") or {}
-    rows = table.get("rows") or []
+    # A 200 whose JSON is `null`, a list or a string, or whose `data`, `table`
+    # or `rows` is the wrong shape, is no data rather than a traceback. The
+    # bare `.get` chain raised AttributeError out of `NasdaqChainClient.fetch`,
+    # which is documented "never raises"; the router caught it, but only as
+    # "AttributeError", and a script calling `fetch` directly did not.
+    data = payload.get("data") if isinstance(payload, dict) else None
+    data = data if isinstance(data, dict) else {}
+    table = data.get("table")
+    table = table if isinstance(table, dict) else {}
+    rows = table.get("rows")
+    rows = [row for row in rows if isinstance(row, dict)] \
+        if isinstance(rows, list) else []
+    # `totalRecord` counts every row the vendor holds for the request, the
+    # expiry-group headers included: "totalRecord 2352 rows = 2331 strike rows
+    # + 21 expiry-group header rows" (docs/research/free-us-option-chain-data-
+    # sources-for-tsla-quotes-oi-volume-.md, item 14). So it compares directly
+    # with `len(rows)`, and fewer rows than it names means the request's
+    # `limit` cut the book -- far strikes or far expiries missing, and GEX,
+    # flow and the tradeable count computed on part of it. It was never read.
+    #
+    # Said, not refused. What arrived is real, two-sided and correctly priced;
+    # a partial book still marks the positions it carries, and refusing it
+    # would hand the cycle to another source for a reason no gate has measured
+    # as disqualifying. NOT OBSERVED LIVE: the recorded maximum is 2,373
+    # contracts seen, at least 1,187 strike rows against the 1,500 `limit`.
+    total = _num(data.get("totalRecord"))
+    if total is not None and total > len(rows):
+        log.warning("nasdaq returned %d of the %d rows it holds for this "
+                    "request; the book is truncated at the request limit and "
+                    "GEX, flow and the tradeable count cover only part of it",
+                    len(rows), int(total))
     # `lastTrade` is read for the underlying's own freshness, never for the
     # book's. `publisher_stamped` stays False because no field in this payload
     # dates the option quotes -- see ASSUMED_DELAY_S above. Reading the equity
@@ -994,7 +1064,11 @@ class NasdaqChainClient:
             return None
         snap = parse_nasdaq(payload, symbol=symbol, ingest_ts=now, spot=spot,
                             asof=asof)
-        if not snap.quotes:
+        # Judged on what can be PRICED, not on what arrived. `_build` now keeps
+        # a published zero bid and a crossed quote, so a book in which nothing
+        # is two-sided would pass `not snap.quotes`; it was refused as "no data"
+        # before that change and it still is.
+        if not snap.quotable():
             return None
 
         # Second pass, on the spot the chain itself implies.
