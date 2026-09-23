@@ -272,3 +272,85 @@ def test_an_open_position_is_asked_about_before_any_candidate():
         cap=800.0, asof=dt.date(2026, 9, 3),
         held=["TSLA260911C00395000"], limit=1)
     assert picked == ["TSLA260911C00395000"]
+
+
+def _crowded_book(n_ranked: int, n_blocked: int) -> ChainSnapshot:
+    """A book with more rows in one group than the venue's twenty-symbol cap.
+
+    ``_book()`` has two quotes against a limit of twenty, so it never runs out
+    of slots, and on it concatenating the groups returns exactly what
+    interleaving returns. The live book has 2,293 contracts and more than
+    twenty in the ranked group alone, which is the case these tests pin.
+
+    Ranked rows sit nearest spot and blocked rows farthest, so merging the two
+    groups and sorting by distance -- the other way to lose the interleave --
+    also queues the blocked group last and is caught by the same test.
+    """
+    rows = ([(375.0 + 5.0 * i, 9000.0, True) for i in range(n_ranked)]
+            + [(700.0 + 5.0 * i, 0.0, False) for i in range(n_blocked)])
+    quotes = [OptionQuote(
+        occ_symbol=f"TSLA260911C{int(strike * 1000):08d}", root="TSLA",
+        expiry=dt.date(2026, 9, 11), right="C", strike=strike,
+        bid=1.20, ask=1.24, bid_size=None, ask_size=None, last=1.22,
+        volume=12000.0, open_interest=oi, open_interest_known=known,
+        iv=0.44, delta=0.22, gamma=0.012, theta=-0.06, vega=0.0,
+        vega_known=False) for strike, oi, known in rows]
+    return ChainSnapshot(
+        source="nasdaq_chain", snapshot_ts=SNAP_TS, ingest_ts=SNAP_TS,
+        spot=372.81, quotes=quotes, publisher_stamped=False,
+        assumed_delay_s=900.0, greeks_source="solved")
+
+
+_CANDIDATE_CONFIG = {"max_dte": 45, "min_premium": 0.5,
+                     "max_spread_fraction": 0.10, "min_open_interest": 200}
+
+
+def test_concatenating_ranked_before_blocked_starves_every_unknown_open_interest_row():
+    """The mistake: groups 2 and 3 concatenated instead of interleaved.
+
+    With 25 ranked rows and a limit of 20, ``ranked + blocked`` spends all
+    twenty slots on contracts that already pass, and the row refused only on a
+    zero this code substituted for Nasdaq's ``--`` is never asked about. The
+    greek-coverage half of the overlay then does nothing, and nothing raises.
+    Measured before this test existed: that mutation passed the whole suite,
+    because the test above uses a two-quote book that never runs out of slots.
+    """
+    from tbot.app import measured_quote_candidates
+    from tbot.data.webull_quotes import MAX_SYMBOLS_PER_REQUEST
+
+    book = _crowded_book(n_ranked=25, n_blocked=1)
+    blocked = "TSLA260911C00700000"
+    picked = measured_quote_candidates(
+        book, config=_CANDIDATE_CONFIG, cap=800.0, asof=dt.date(2026, 9, 3),
+        limit=MAX_SYMBOLS_PER_REQUEST)
+
+    assert len(picked) == MAX_SYMBOLS_PER_REQUEST
+    assert blocked in picked, (
+        "25 ranked rows took every one of 20 slots and the contract blocked "
+        "only by an unpublished open interest was never asked about")
+    assert picked.index(blocked) == 1, (
+        "the blocked group must alternate with the ranked group, not queue "
+        f"behind it; it was asked at position {picked.index(blocked)}")
+
+
+def test_a_crowded_blocked_group_does_not_take_the_slots_of_contracts_that_pass():
+    """The same mistake in the other direction, and requirement zero.
+
+    A quarter of Nasdaq's rows carry ``--`` for open interest, so the blocked
+    group can be the crowded one. Putting it first would spend every slot on
+    contracts R3 refuses today and leave the ones the proposer is about to
+    price -- the contracts the measured age is for -- with no measured age.
+    """
+    from tbot.app import measured_quote_candidates
+    from tbot.data.webull_quotes import MAX_SYMBOLS_PER_REQUEST
+
+    book = _crowded_book(n_ranked=2, n_blocked=25)
+    picked = measured_quote_candidates(
+        book, config=_CANDIDATE_CONFIG, cap=800.0, asof=dt.date(2026, 9, 3),
+        limit=MAX_SYMBOLS_PER_REQUEST)
+
+    assert len(picked) == MAX_SYMBOLS_PER_REQUEST
+    assert picked[0] == "TSLA260911C00375000", (
+        "the nearest tradeable contract was not asked about first")
+    assert {"TSLA260911C00375000", "TSLA260911C00380000"} <= set(picked), (
+        "a crowded blocked group took the slots of contracts that pass R3")
