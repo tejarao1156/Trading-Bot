@@ -12,6 +12,7 @@ if the unsafe paths are closed too.
 Every test here is named after the way that goes wrong.
 """
 import logging
+import pathlib
 from typing import ClassVar
 
 import pytest
@@ -25,6 +26,11 @@ from tbot.broker.registry import (
     broker_from_env,
     registered,
 )
+
+# Anchored on this file, never on the working directory. A relative
+# ``Path("src")`` run from ``tests/`` globs an empty tree and every source scan
+# below passes having read nothing.
+ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
 class _Fake(Broker):
@@ -158,8 +164,7 @@ def test_the_registry_is_not_wired_into_the_live_path_yet():
     """Stated rather than assumed. `app.py` still calls `_live_broker`; wiring
     is a separate change with its own regression, because changing which broker
     trades must not ride along with the file that lists them."""
-    import pathlib
-    app = pathlib.Path("src/tbot/app.py").read_text()
+    app = (ROOT / "src/tbot/app.py").read_text()
     assert "broker_from_env" not in app, (
         "the registry is now wired in -- replace this test with one that proves "
         "the wiring preserves every refusal above")
@@ -371,13 +376,19 @@ def test_an_arming_switch_read_after_load_dotenv_arms_the_venue(monkeypatch):
 def test_the_registry_is_wired_somewhere_nobody_checked():
     """The pin above reads `app.py` only. `broker_from_env` reached from a
     script, or from any other module, would be the same unreviewed wiring with
-    the suite green. Every file in `src` and `scripts` but this one's own."""
-    import pathlib
+    the suite green. Every file in `src` and `scripts` but this one's own.
 
-    own = pathlib.Path("src/tbot/broker/registry.py")
-    hits = [str(p) for root in ("src", "scripts")
-            for p in pathlib.Path(root).rglob("*.py")
-            if p != own and "broker_from_env" in p.read_text()]
+    Paths come from ``ROOT``, not the working directory, and the scan must have
+    read the files it names: run from ``tests/`` the relative glob matched
+    nothing and this passed having checked nothing."""
+    own = ROOT / "src/tbot/broker/registry.py"
+    scanned = [p for top in ("src", "scripts")
+               for p in (ROOT / top).rglob("*.py") if p != own]
+    assert ROOT / "src/tbot/app.py" in scanned and len(scanned) > 20, (
+        f"the scan read {len(scanned)} files from {ROOT}: a scan that reads "
+        "nothing finds no wiring and proves nothing")
+    hits = [str(p.relative_to(ROOT)) for p in scanned
+            if "broker_from_env" in p.read_text()]
     assert hits == [], (
         f"the registry is now wired in at {hits} -- replace this test with one "
         "that proves the wiring passes the pre-dotenv environment as host_env, "
