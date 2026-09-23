@@ -633,6 +633,24 @@ def explain(
         )
         if action in (Action.SMALL, Action.NORMAL):
             action, size = Action.WATCH, 0.0
+    # Unknown timing is not "unscheduled". `classify_timing` returns UNKNOWN for
+    # a headline it could not place, and UNCLASSIFIED is kept out of both timing
+    # sets because calling it unforeseen "would be inventing a fact". This
+    # function checked only SCHEDULED, so an UNKNOWN reading came back identical
+    # to an UNSCHEDULED one with nothing recording that "not already priced" was
+    # assumed rather than measured. The assumption is now stated.
+    #
+    # Stated, deliberately not enforced. A blocker here would be copied by
+    # `score_contract` and refuse every unclassified story; capping the action
+    # or size would change no order (the order path reads only BLOCKED from the
+    # reading, and every entry is one contract) and would break the pinned
+    # equivalence in `test_the_reclassified_classes_change_no_trading_
+    # behaviour`. `==` rather than `is`: several callers pass timing as a plain
+    # string, and "unknown" is the same StrEnum value.
+    if timing == Timing.UNKNOWN:
+        reasons.append(
+            "timing unknown: treated as unscheduled, but whether the event was "
+            "already priced is not known")
     if in_event_window:
         blockers.append(f"inside the blackout window for {in_event_window}")
         action, size = Action.BLOCKED, 0.0
