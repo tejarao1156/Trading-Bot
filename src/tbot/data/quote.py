@@ -48,15 +48,23 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import math
 from dataclasses import dataclass
+from functools import lru_cache
 
-from tbot.market_calendar import ET
+import pandas as pd
+import pandas_market_calendars as mcal
+
+from tbot.compute.timeto import market_date
 
 log = logging.getLogger(__name__)
 
 __all__ = [
     "EXTENDED_CLOSE_ET",
     "EXTENDED_OPEN_ET",
+    "MAX_CLOCK_AHEAD_S",
+    "QUOTE_BREAKER_COOLDOWN_S",
+    "QUOTE_BREAKER_FAILURES",
     "QUOTE_URL",
     "ExtendedQuote",
     "StockAnalysisQuoteClient",
@@ -73,14 +81,59 @@ without a print, so this is not an error -- but a price with no trade behind it
 for an hour is context, not a quote, and the dashboard has to be able to say so.
 """
 
+MAX_CLOCK_AHEAD_S = 30.0
+"""How far the vendor's stamp may sit *ahead* of our clock before it is a fault.
+
+A stamp from the future is a broken clock on one side or the other, not the
+freshest print there could be, and clamping it to age zero hid exactly that.
+Thirty seconds is Pyth's own bound (``MAX_PYTH_STAMP_AGE_S``); measured on this
+endpoint 2026-09-23 07:31 ET, ``ets`` sat 3s *behind* our clock.
+"""
+
+QUOTE_BREAKER_FAILURES = 3
+QUOTE_BREAKER_COOLDOWN_S = 300.0
+"""After three consecutive failures, the host is not dialled for five minutes.
+
+Every network call has a timeout *and a per-host breaker*. This one had only
+the timeout: the live log shows 28 consecutive per-cycle failures from 23:08 to
+23:35 ET on 2026-09-22, every one dialled, and nine of that night's 104 failures
+a full 10-second ReadTimeout on the serial path before the tick. Same numbers
+as ``PYTH_BREAKER_*`` beside it. A skipped cycle is an absent quote, which is
+what a failed one already was.
+"""
+
 EXTENDED_OPEN_ET = dt.time(4, 0)
 EXTENDED_CLOSE_ET = dt.time(20, 0)
-"""The window in which a US venue will actually quote the extended session.
+"""An ordinary day's extended window, 04:00-20:00 Eastern -- documentation, not
+the rule. The rule is the exchange calendar's own ``pre``/``post`` for the date.
 
-04:00-20:00 Eastern. Outside it there is nothing to be current *with*, however
-recent the last print is -- see the module docstring: the vendor keeps its
-``e`` flag true and replays the 19:59 print until the next morning.
+This used to be the rule, and on a half day it is wrong: on the 13:00 early
+closes "NYSE American Equities, NYSE Arca Equities, NYSE National, and NYSE
+Texas late trading sessions will close at 5:00 p.m." (nyse.com/markets/
+hours-calendars, read 2026-09-23), which is what the pinned calendar's ``post``
+column says too. On a full closure there is no extended session at all.
+Outside the window there is nothing to be current *with*, however recent the
+last print is -- see the module docstring: the vendor keeps its ``e`` flag true
+and replays the 19:59 print until the next morning.
 """
+
+
+@lru_cache(maxsize=8)
+def _extended_schedule(year: int) -> pd.DataFrame:
+    return mcal.get_calendar("NYSE").schedule(
+        start_date=f"{year}-01-01", end_date=f"{year}-12-31",
+        start="pre", end="post")
+
+
+@lru_cache(maxsize=64)
+def _extended_window(day: dt.date) -> tuple[dt.datetime, dt.datetime] | None:
+    """``(pre, post)`` for ``day`` from the exchange calendar; ``None`` if shut."""
+    sched = _extended_schedule(day.year)
+    key = pd.Timestamp(day)
+    if key not in sched.index:
+        return None
+    row = sched.loc[key]
+    return row["pre"].to_pydatetime(), row["post"].to_pydatetime()
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,11 +162,18 @@ class ExtendedQuote:
     extended_change_pct: float | None = None
     extended_at: dt.datetime | None = None
     fetched_at: dt.datetime | None = None
+    price_at: dt.datetime | None = None
+    """The vendor's stamp on the regular price ``close`` (its ``ts``).
+
+    Read because it is the only age that price has when there is no extended
+    print; without it the price was noted into the spot vote at age zero.
+    """
 
     @property
     def age_s(self) -> float | None:
         """Seconds since the extended print, or None if there is no print."""
-        if self.extended_at is None or self.fetched_at is None:
+        if (self.extended_at is None or self.fetched_at is None
+                or self.fetched_at.tzinfo is None):
             return None
         return max(0.0, (self.fetched_at - self.extended_at).total_seconds())
 
@@ -123,10 +183,14 @@ class ExtendedQuote:
 
         ``None`` when there is nothing to place: no print, or no fetch clock.
         """
-        if self.extended is None or self.fetched_at is None:
+        if (self.extended is None or self.fetched_at is None
+                or self.fetched_at.tzinfo is None):
             return None
-        t = self.fetched_at.astimezone(ET).time()
-        return EXTENDED_OPEN_ET <= t < EXTENDED_CLOSE_ET
+        window = _extended_window(market_date(self.fetched_at))
+        if window is None:
+            return False                      # a full closure: no venue at all
+        pre, post = window
+        return pre <= self.fetched_at < post
 
     @property
     def is_stale(self) -> bool:
@@ -138,11 +202,30 @@ class ExtendedQuote:
         19:59 print was 31 minutes old, under the hour bound, and the dashboard
         drew it as live half an hour after the last venue that could quote it
         had closed.
+
+        And an age that cannot be known is not an age of zero. The price
+        :attr:`last` reports is the extended print when there is one and the
+        regular price otherwise, so its stamp is ``extended_at`` or
+        ``price_at``. When that stamp is missing, or sits more than
+        :data:`MAX_CLOCK_AHEAD_S` in the future, the price is stale. Both used
+        to answer "fresh", and ``app.py`` notes only a fresh quote into the
+        spot vote.
+
+        A quote with no fetch clock at all is not judged (False, as before):
+        :func:`parse_quote` always supplies one, so only a hand-built instance
+        can lack it. A naive fetch clock cannot be placed, so it is stale.
         """
+        if self.fetched_at is None:
+            return False
+        if self.fetched_at.tzinfo is None:
+            return True
         if self.session_is_open is False:
             return True
-        age = self.age_s
-        return age is not None and age > STALE_AFTER_S
+        stamp = self.extended_at if self.extended is not None else self.price_at
+        if stamp is None:
+            return True
+        age = (self.fetched_at - stamp).total_seconds()
+        return age > STALE_AFTER_S or age < -MAX_CLOCK_AHEAD_S
 
     @property
     def last(self) -> float:
@@ -190,6 +273,30 @@ def _num(v) -> float | None:
     return f
 
 
+def _finite(v) -> float | int | None:
+    """A finite JSON number of either sign, or None.
+
+    Not ``isinstance(v, (int, float))``: that admits ``NaN`` (Python's json
+    parses it) and ``True`` (a bool is an int), which printed "(nan%)" and
+    "+1.00%" for changes the vendor never reported.
+    """
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _stamp(v) -> dt.datetime | None:
+    """Vendor milliseconds since the epoch, timezone-aware on arrival, or None."""
+    ms = _finite(v)
+    if ms is None or ms <= 0:
+        return None
+    try:
+        # A naive datetime is an error here, not a default to UTC.
+        return dt.datetime.fromtimestamp(ms / 1000.0, tz=dt.UTC)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
 def parse_quote(payload: dict, *, symbol: str,
                 fetched_at: dt.datetime) -> ExtendedQuote | None:
     """Read the vendor payload. ``None`` when it carries no usable close.
@@ -208,20 +315,15 @@ def parse_quote(payload: dict, *, symbol: str,
     if data.get("e"):
         extended = _num(data.get("ep"))
         if extended is not None:
-            ec, ecp = data.get("ec"), data.get("ecp")
-            ec = ec if isinstance(ec, (int, float)) else None
-            ecp = ecp if isinstance(ecp, (int, float)) else None
-            ts = data.get("ets")
-            if isinstance(ts, (int, float)) and ts > 0:
-                # Milliseconds since the epoch, and timezone-aware on arrival:
-                # a naive datetime is an error here, not a default to UTC.
-                at = dt.datetime.fromtimestamp(ts / 1000.0, tz=dt.UTC)
+            ec, ecp = _finite(data.get("ec")), _finite(data.get("ecp"))
+            at = _stamp(data.get("ets"))
 
     return ExtendedQuote(
         symbol=symbol, close=close,
         session=str(data.get("es") or data.get("ms") or "unknown"),
         extended=extended, extended_change=ec, extended_change_pct=ecp,
         extended_at=at, fetched_at=fetched_at,
+        price_at=_stamp(data.get("ts")),
     )
 
 
@@ -231,10 +333,17 @@ class StockAnalysisQuoteClient:
 
     Never raises to the caller. An absent quote is a missing panel, never a
     failed cycle: this is context, and nothing decides on it.
+
+    A failed request is counted, and after :data:`QUOTE_BREAKER_FAILURES` in a
+    row the host is not dialled for :data:`QUOTE_BREAKER_COOLDOWN_S`. One failed
+    probe after the cooldown reopens it and one success closes it. The state is
+    in memory only, so a restart dials once, which is the right first move.
     """
 
     timeout_s: float = 10.0
     _client: object = None
+    _failures: int = 0
+    _open_until: dt.datetime | None = None
 
     def _http(self):
         if self._client is None:
@@ -247,15 +356,34 @@ class StockAnalysisQuoteClient:
     def fetch(self, symbol: str = "TSLA", *,
               now: dt.datetime | None = None) -> ExtendedQuote | None:
         at = now or dt.datetime.now(dt.UTC)
+        if self._open_until is not None and at < self._open_until:
+            return None
         try:
             r = self._http().get(QUOTE_URL.format(symbol=symbol))
             if r.status_code != 200:
                 log.info("quote endpoint returned %d", r.status_code)
+                self._failed(at)
                 return None
-            return parse_quote(r.json(), symbol=symbol, fetched_at=at)
+            payload = r.json()
         except Exception as exc:
             log.info("no extended quote this cycle: %s", type(exc).__name__)
+            self._failed(at)
             return None
+        self._failures = 0
+        self._open_until = None
+        try:
+            return parse_quote(payload, symbol=symbol, fetched_at=at)
+        except Exception as exc:
+            # The host answered; the body is what failed, so it is not counted.
+            log.info("unreadable quote body this cycle: %s", type(exc).__name__)
+            return None
+
+    def _failed(self, at: dt.datetime) -> None:
+        self._failures += 1
+        if self._failures >= QUOTE_BREAKER_FAILURES:
+            self._open_until = at + dt.timedelta(seconds=QUOTE_BREAKER_COOLDOWN_S)
+            log.info("quote breaker open for %.0fs after %d failures",
+                     QUOTE_BREAKER_COOLDOWN_S, self._failures)
 
     def close(self) -> None:
         if self._client is not None:
