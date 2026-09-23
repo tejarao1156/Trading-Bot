@@ -858,8 +858,12 @@ def build_view(
 
     # One table, unbounded, so every consumer filters the same population. The
     # limit lives in `affordable`, after the hard constraints, never here.
+    # `admit_unknown_volume`: a vendor blank is not a zero, and R3 -- the one
+    # liquidity rule -- never reads volume, so a blank must not become a hidden
+    # constraint on what may be ranked (see `week_table`).
     rows = tuple(week_table(snapshot, asof, max_dte=max_dte,
-                            limit=len(snapshot.quotes) or 1, near_spot=near_spot))
+                            limit=len(snapshot.quotes) or 1, near_spot=near_spot,
+                            admit_unknown_volume=True))
     surface = build_surface(snapshot, asof)
     quotes = {q.occ_symbol: q for q in snapshot.quotes}
 

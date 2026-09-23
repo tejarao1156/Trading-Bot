@@ -91,7 +91,12 @@ class ExpiryRow:
     put_oi: float
     call_volume: float
     put_volume: float
-    net_gex: float
+    net_gex: float | None
+    """Summed exposure of the rows that could be priced, or ``None`` if none.
+
+    ``None`` and not ``0.0`` for the reason ``ContractRow.gex`` gives: see
+    :func:`_net_gex`.
+    """
     atm_iv: float | None
 
     @property
@@ -175,21 +180,50 @@ def _row(q: OptionQuote, spot: float, asof: dt.date) -> ContractRow:
 
 
 def week_table(snap: ChainSnapshot, asof: dt.date, *, max_dte: int = 7,
-               limit: int = 14, near_spot: float = 0.10) -> list[ContractRow]:
+               limit: int = 14, near_spot: float = 0.10,
+               admit_unknown_volume: bool = False) -> list[ContractRow]:
     """The contracts being traded this week, busiest first.
 
     Filtered to strikes near spot, because a far wing with one lot of volume
     tells you nothing and crowds out what does.
+
+    ``admit_unknown_volume`` keeps a row whose vendor published no volume
+    (``volume_known=False``, substituted ``0.0``). The "busiest" table leaves it
+    out, because it ranks by a volume that row does not have. The engine's
+    universe (:func:`tbot.compute.marketview.build_view`) must not: there the
+    ``volume > 0`` test was a hard constraint no rule states -- R3 never reads
+    volume -- and it read an unknown as zero. MEASURED on the 2026-09-03 Cboe
+    fixture at an $800 cap: blanking the volume of the 74 affordable, liquid,
+    in-band contracts took the candidate set from 74 to 0, and Nasdaq blanks
+    36.8% of quoted volumes. A volume the vendor *published* as zero is still
+    left out either way; that is the engine's measured behaviour and this
+    parameter does not widen it.
     """
     rows = [
         _row(q, snap.spot, asof)
         for q in snap.quotes
         if 0 <= (q.expiry - asof).days <= max_dte
-        and q.volume > 0
+        and (q.volume > 0 or (admit_unknown_volume and not q.volume_known))
         and abs(q.strike - snap.spot) / snap.spot <= near_spot
     ]
     rows.sort(key=lambda r: -(r.volume * r.premium))
     return rows[:limit]
+
+
+def _net_gex(quotes: list[OptionQuote], spot: float) -> float | None:
+    """One expiry's exposure over the rows that can be priced, or ``None``.
+
+    The same rule as ``ContractRow.gex``, summed: a row needs a vendor gamma
+    and a *published* open interest. A published zero open interest prices to
+    exactly zero and counts -- it is a measurement -- while a substituted one
+    does not. When no row qualifies the answer is ``None``, never the ``0`` an
+    empty ``sum`` returns: ``mm()`` prints an em dash for null and "$0.0M" for
+    zero, and the second is a figure nobody computed.
+    """
+    priced = [g for q in quotes
+              if q.gamma > 0 and q.open_interest_known and q.open_interest >= 0
+              and (g := contract_gex(q, spot)) is not None]
+    return float(sum(priced)) if priced else None
 
 
 def forward_table(snap: ChainSnapshot, asof: dt.date, *, max_dte: int = 65
@@ -224,8 +258,7 @@ def forward_table(snap: ChainSnapshot, asof: dt.date, *, max_dte: int = 65
             put_oi=sum(q.open_interest for q in quotes if q.right == "P"),
             call_volume=sum(q.volume for q in quotes if q.right == "C"),
             put_volume=sum(q.volume for q in quotes if q.right == "P"),
-            net_gex=sum(contract_gex(q, snap.spot) for q in quotes
-                        if q.gamma > 0 and q.open_interest > 0),
+            net_gex=_net_gex(quotes, snap.spot),
             atm_iv=st.median(atm) if atm else None,
         ))
     return out
