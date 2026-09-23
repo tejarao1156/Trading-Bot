@@ -12,6 +12,8 @@ if the unsafe paths are closed too.
 Every test here is named after the way that goes wrong.
 """
 import logging
+import pathlib
+from typing import ClassVar
 
 import pytest
 
@@ -24,6 +26,11 @@ from tbot.broker.registry import (
     broker_from_env,
     registered,
 )
+
+# Anchored on this file, never on the working directory. A relative
+# ``Path("src")`` run from ``tests/`` globs an empty tree and every source scan
+# below passes having read nothing.
+ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
 class _Fake(Broker):
@@ -38,6 +45,14 @@ class _Fake(Broker):
     def set_cycle_budget(self, seconds): ...
 
 
+def _on_host(env):
+    """Select with every switch set on the HOST, as the pre-dotenv environment.
+
+    The host/file split is not what these tests are about; it has its own,
+    `test_an_arming_switch_read_after_load_dotenv_arms_the_venue`."""
+    return broker_from_env(env, host_env=env)
+
+
 # ------------------------------------------------------- nothing reaches a venue
 @pytest.mark.parametrize("env", [
     {},                                    # unset
@@ -49,16 +64,16 @@ class _Fake(Broker):
     {VENUE_KEY: "robinhood"},              # deliberately not registered
 ])
 def test_no_spelling_of_nothing_reaches_a_venue(env):
-    """Unset, empty, misspelled and unknown must all mean the simulator. A typo
-    that reached a venue would be the whole distance between paper and funded."""
-    assert broker_from_env(env) is None
+    """Unset, empty, misspelled and unknown must all mean no venue. A typo that
+    reached a venue would be the whole distance between paper and funded."""
+    assert _on_host(env) is None
 
 
 def test_an_unknown_venue_says_what_it_knows(caplog):
     with caplog.at_level(logging.ERROR, logger="tbot.broker.registry"):
-        broker_from_env({VENUE_KEY: "nonesuch"})
+        _on_host({VENUE_KEY: "nonesuch"})
     msg = " ".join(r.getMessage() for r in caplog.records)
-    assert "nonesuch" in msg and "simulator trades" in msg
+    assert "nonesuch" in msg and "webull" in msg and "_desk_broker" in msg
 
 
 # ------------------------------------------------------------- arming is a host act
@@ -67,8 +82,8 @@ def test_selecting_a_venue_is_not_arming_it(monkeypatch):
     Selecting without arming must not trade."""
     monkeypatch.setitem(VENUES, "t", Venue(name="t", build=lambda e: _Fake(),
                                            arm_key="ARM_T"))
-    assert broker_from_env({VENUE_KEY: "t"}) is None
-    assert isinstance(broker_from_env({VENUE_KEY: "t", "ARM_T": "1"}), _Fake)
+    assert _on_host({VENUE_KEY: "t"}) is None
+    assert isinstance(_on_host({VENUE_KEY: "t", "ARM_T": "1"}), _Fake)
 
 
 # ----------------------------------------------------------------- real money
@@ -78,9 +93,9 @@ def test_a_real_money_venue_needs_a_second_explicit_consent(monkeypatch):
     monkeypatch.setitem(VENUES, "funded",
                         Venue(name="funded", build=lambda e: _Fake(),
                               real_money=True))
-    assert broker_from_env({VENUE_KEY: "funded"}) is None, \
+    assert _on_host({VENUE_KEY: "funded"}) is None, \
         "a real-money venue was built without explicit consent"
-    built = broker_from_env({VENUE_KEY: "funded", REAL_MONEY_KEY: "1"})
+    built = _on_host({VENUE_KEY: "funded", REAL_MONEY_KEY: "1"})
     assert isinstance(built, _Fake)
 
 
@@ -89,7 +104,7 @@ def test_real_money_is_announced_in_the_log(monkeypatch, caplog):
                         Venue(name="funded", build=lambda e: _Fake(),
                               real_money=True))
     with caplog.at_level(logging.WARNING, logger="tbot.broker.registry"):
-        broker_from_env({VENUE_KEY: "funded", REAL_MONEY_KEY: "1"})
+        _on_host({VENUE_KEY: "funded", REAL_MONEY_KEY: "1"})
     assert "REAL MONEY" in " ".join(r.getMessage() for r in caplog.records)
 
 
@@ -105,11 +120,11 @@ def test_nothing_registered_today_can_lose_real_money():
 
 # --------------------------------------------------------------- degraded modes
 def test_a_venue_that_cannot_be_built_does_not_stop_the_bot(monkeypatch):
-    """A venue that cannot be built is a venue that does not trade. The loop
-    continues on the simulator."""
+    """A venue that cannot be built is a venue that does not trade, and the
+    loop continues on whatever `app._desk_broker` decides."""
     monkeypatch.setitem(VENUES, "broken",
                         Venue(name="broken", build=lambda e: None))
-    assert broker_from_env({VENUE_KEY: "broken"}) is None
+    assert _on_host({VENUE_KEY: "broken"}) is None
 
 
 def test_a_venue_that_raises_does_not_take_the_process_with_it(monkeypatch):
@@ -119,7 +134,7 @@ def test_a_venue_that_raises_does_not_take_the_process_with_it(monkeypatch):
         raise RuntimeError("vendor exploded")
 
     monkeypatch.setitem(VENUES, "boom", Venue(name="boom", build=boom))
-    assert broker_from_env({VENUE_KEY: "boom"}) is None
+    assert _on_host({VENUE_KEY: "boom"}) is None
 
 
 # ----------------------------------------------------------------- the registry
@@ -140,7 +155,7 @@ def test_adding_a_venue_is_a_row_and_not_an_edit(monkeypatch):
     before = inspect.getsource(reg.broker_from_env)
     monkeypatch.setitem(VENUES, "newco", Venue(name="newco",
                                                build=lambda e: _Fake()))
-    assert isinstance(broker_from_env({VENUE_KEY: "newco"}), _Fake)
+    assert isinstance(_on_host({VENUE_KEY: "newco"}), _Fake)
     assert inspect.getsource(reg.broker_from_env) == before
     assert "newco" in registered()
 
@@ -149,8 +164,232 @@ def test_the_registry_is_not_wired_into_the_live_path_yet():
     """Stated rather than assumed. `app.py` still calls `_live_broker`; wiring
     is a separate change with its own regression, because changing which broker
     trades must not ride along with the file that lists them."""
-    import pathlib
-    app = pathlib.Path("src/tbot/app.py").read_text()
+    app = (ROOT / "src/tbot/app.py").read_text()
     assert "broker_from_env" not in app, (
         "the registry is now wired in -- replace this test with one that proves "
         "the wiring preserves every refusal above")
+
+
+# ================================================ BLIND-RUN-A 2026-09-22, #26 #27
+#
+# The registry spelled "on" three different ways. Its arm check and its
+# real-money check accepted ANY non-blank value, so ``TBOT_ALLOW_WEBULL=false``
+# -- an operator disarming the venue -- armed it, and ``TBOT_ALLOW_REAL_MONEY=0``
+# -- an operator refusing real money -- consented to it. Probe, 2026-09-22:
+# '0', 'false', 'no' and 'off' each built the broker and logged "venue webull is
+# live" while `webull_armed` returned False for every one. And its standing-sell
+# parse accepted only 1/true/yes where `config.load_config` also accepts 'on',
+# so ``TBOT_PROTECTIVE_ORDERS_ENABLED=on`` armed the config (and
+# `/api/protection`) but not the adapter this file builds -- the exact
+# 2026-09-21 shape, `armed: true` published while `protect()` never asks.
+#
+# Nothing here is on the live path today; every one of these becomes live on
+# the one-line wiring change the module docstring anticipates.
+
+_SPELLINGS = ["1", "true", "yes", "TRUE", " Yes ", "on", "ON",
+              "0", "false", "no", "off", "FALSE", " Off ", "", "   ",
+              "maybe", "2", "enabled"]
+"""Every spelling an operator might write, on and off, plus garbage."""
+
+_CREDS = {"WEBULL_APP_KEY": "k", "WEBULL_APP_SECRET": "s",
+          "WEBULL_ACCOUNT_ID": "a"}
+
+
+@pytest.mark.parametrize("value", _SPELLINGS)
+def test_an_arm_switch_written_false_arms_the_venue(monkeypatch, value):
+    """``TBOT_ALLOW_WEBULL=false`` must disarm, and ``=1`` must still arm.
+
+    Both directions, because requirement zero: a guard that refused a spelling
+    the live path accepts would refuse a legitimate venue. The yardstick is
+    `webull_armed`, the function the running bot actually arms with -- the
+    registry must give its answer for every spelling, not a stricter or a
+    looser one."""
+    from tbot.broker.webull import webull_armed
+
+    stub = Venue(name="webull", build=lambda e: _Fake(),
+                 arm_key="TBOT_ALLOW_WEBULL")
+    monkeypatch.setitem(VENUES, "webull", stub)
+    env = {VENUE_KEY: "webull", "TBOT_ALLOW_WEBULL": value}
+    built = _on_host(env)
+    assert (built is not None) == webull_armed(env), (
+        f"TBOT_ALLOW_WEBULL={value!r}: the registry "
+        f"{'built' if built is not None else 'refused'} the venue, and "
+        f"webull_armed says {webull_armed(env)}")
+
+
+@pytest.mark.parametrize("value", _SPELLINGS)
+def test_refusing_real_money_with_zero_consents_to_it(monkeypatch, value):
+    """``TBOT_ALLOW_REAL_MONEY=0`` is a refusal, and a refusal must never be
+    read as consent. The same spellings consent as arm a venue -- one spelling
+    of "on" in this system -- so ``=1`` still consents."""
+    from tbot.broker.webull import webull_armed
+
+    monkeypatch.setitem(VENUES, "funded",
+                        Venue(name="funded", build=lambda e: _Fake(),
+                              real_money=True))
+    built = _on_host({VENUE_KEY: "funded", REAL_MONEY_KEY: value})
+    consented = webull_armed({"TBOT_ALLOW_WEBULL": value})
+    assert (built is not None) == consented, (
+        f"{REAL_MONEY_KEY}={value!r}: a real-money venue was "
+        f"{'built' if built is not None else 'refused'}")
+
+
+class _Recorder:
+    """Stands in for `WebullBroker`: records what it was built with, and can
+    never reach a venue."""
+
+    calls: ClassVar[list[dict]] = []
+
+    def __init__(self, **kwargs):
+        type(self).calls.append(kwargs)
+
+
+@pytest.fixture
+def recorder(monkeypatch):
+    import tbot.broker.webull as webull
+
+    _Recorder.calls = []
+    monkeypatch.setattr(webull, "WebullBroker", _Recorder)
+    return _Recorder
+
+
+def _protective_env_key() -> str:
+    from tbot.broker.webull import PROTECTIVE_ORDERS_KEY
+    return f"TBOT_{PROTECTIVE_ORDERS_KEY.upper()}"
+
+
+@pytest.mark.parametrize("value", _SPELLINGS)
+def test_protective_on_arms_the_config_but_not_the_adapter_the_registry_builds(
+        recorder, value, caplog):
+    """Config and adapter must agree on every spelling, in both directions.
+
+    The live path reads the switch through `load_config` and
+    `protective_orders_armed`; `/api/protection` publishes that answer. An
+    adapter built on a different parse is an adapter whose `protect()` answers
+    NONE without asking the venue while the dashboard says armed.
+
+    A spelling `load_config` rejects ('maybe', '   ') stops the live process
+    from starting at all rather than guess. The registry must not guess either
+    -- neither on (a standing sell nobody asked for) nor off (a position the
+    operator believes is protected). Unknown is not zero: the venue is not
+    built, and the log says which key and why."""
+    from tbot.broker.webull import protective_orders_armed
+    from tbot.config import ConfigError, load_config
+
+    key = _protective_env_key()
+    try:
+        want = protective_orders_armed(load_config({key: value}))
+    except ConfigError:
+        want = None
+    with caplog.at_level(logging.ERROR, logger="tbot.broker.registry"):
+        built = VENUES["webull"].build({**_CREDS, key: value})
+    if want is None:
+        assert built is None and recorder.calls == [], (
+            f"{key}={value!r} is not a boolean to config, and the registry "
+            "guessed one")
+        assert key in " ".join(r.getMessage() for r in caplog.records)
+        return
+    assert built is not None, f"{key}={value!r} refused a legitimate venue"
+    assert recorder.calls[-1]["protective_orders_enabled"] is want, (
+        f"{key}={value!r}: config says {want}, the adapter was built with "
+        f"{recorder.calls[-1]['protective_orders_enabled']}")
+
+
+def test_dropping_the_protective_switch_from_the_registry_fails_nothing(
+        recorder):
+    """#27: no test called `_webull_sandbox`, so deleting
+    ``protective_orders_enabled=`` from its constructor call failed nothing --
+    the 2026-09-21 regression (18 cycles, one unprotected position, no log line)
+    could have come back through this file with the suite green."""
+    VENUES["webull"].build({**_CREDS, _protective_env_key(): "1"})
+    VENUES["webull"].build(dict(_CREDS))
+    assert [c.get("protective_orders_enabled") for c in recorder.calls] == \
+        [True, False]
+    assert recorder.calls[0]["app_key"] == "k", \
+        "the credentials must travel with the switch"
+
+
+def test_a_refused_venue_promises_that_the_simulator_trades(
+        monkeypatch, caplog):
+    """#27: every refusal logged "The simulator trades". Once wired, that is
+    false: `_desk_broker` decides, and it HALTS rather than substitute a
+    simulator for a book held at a venue -- the fallback that "closed" six
+    Webull calls with simulator fills on 2026-09-22. A log that promises the
+    fallback `_desk_broker` exists to refuse sends the operator the wrong way."""
+    monkeypatch.setitem(VENUES, "t", Venue(name="t", build=lambda e: _Fake(),
+                                           arm_key="ARM_T"))
+    monkeypatch.setitem(VENUES, "funded",
+                        Venue(name="funded", build=lambda e: _Fake(),
+                              real_money=True))
+    with caplog.at_level(logging.ERROR, logger="tbot.broker.registry"):
+        for env in ({VENUE_KEY: "nonesuch"}, {VENUE_KEY: "t"},
+                    {VENUE_KEY: "funded"},
+                    {VENUE_KEY: "webull", "TBOT_ALLOW_WEBULL": "1"}):
+            assert _on_host(env) is None
+    msgs = [r.getMessage() for r in caplog.records]
+    assert len(msgs) == 4, msgs
+    for m in msgs:
+        assert "simulator trades" not in m, m
+        assert "_desk_broker" in m, m
+
+
+def test_an_arming_switch_read_after_load_dotenv_arms_the_venue(monkeypatch):
+    """#27: the registry read its arming switches from the one mapping it was
+    handed, and the credentials come from that same mapping -- the MERGED
+    environment, after ``load_dotenv``. Wired as ``broker_from_env(os.environ)``
+    it would arm from the operator's ``.env``, which on this machine contains
+    ``TBOT_ALLOW_WEBULL=1``: the hazard `app._WEBULL_ARMED_AT_START` exists to
+    close, reintroduced by the file meant to generalise it.
+
+    So the host's switches and the file's credentials are separate arguments,
+    and ``host_env`` has no default: whoever wires this must say which is which.
+    Both directions: a switch set only in the file arms nothing, and a switch
+    set on the host still arms with credentials that came from the file."""
+    import inspect
+
+    param = inspect.signature(broker_from_env).parameters.get("host_env")
+    assert param is not None and param.kind is param.KEYWORD_ONLY \
+        and param.default is param.empty, \
+        "host_env must be a required keyword: nothing may default it to the file"
+
+    monkeypatch.setitem(VENUES, "t", Venue(name="t", build=lambda e: _Fake(),
+                                           arm_key="ARM_T"))
+    monkeypatch.setitem(VENUES, "funded",
+                        Venue(name="funded", build=lambda e: _Fake(),
+                              arm_key="ARM_F", real_money=True))
+    from_dotenv = {VENUE_KEY: "t", "ARM_T": "1", **_CREDS}
+    assert broker_from_env(from_dotenv, host_env={}) is None, \
+        "a venue selected and armed only by a file reached the venue"
+    assert broker_from_env(from_dotenv, host_env={VENUE_KEY: "t"}) is None, \
+        "an arm key from a file armed a venue the host only selected"
+    assert isinstance(
+        broker_from_env(dict(_CREDS), host_env={VENUE_KEY: "t", "ARM_T": "1"}),
+        _Fake), "a host-armed venue was refused: credentials may come from a file"
+
+    host = {VENUE_KEY: "funded", "ARM_F": "1"}
+    assert broker_from_env({REAL_MONEY_KEY: "1"}, host_env=host) is None, \
+        "consent to real money was taken from a file"
+    assert isinstance(broker_from_env({}, host_env={**host, REAL_MONEY_KEY: "1"}),
+                      _Fake)
+
+
+def test_the_registry_is_wired_somewhere_nobody_checked():
+    """The pin above reads `app.py` only. `broker_from_env` reached from a
+    script, or from any other module, would be the same unreviewed wiring with
+    the suite green. Every file in `src` and `scripts` but this one's own.
+
+    Paths come from ``ROOT``, not the working directory, and the scan must have
+    read the files it names: run from ``tests/`` the relative glob matched
+    nothing and this passed having checked nothing."""
+    own = ROOT / "src/tbot/broker/registry.py"
+    scanned = [p for top in ("src", "scripts")
+               for p in (ROOT / top).rglob("*.py") if p != own]
+    assert ROOT / "src/tbot/app.py" in scanned and len(scanned) > 20, (
+        f"the scan read {len(scanned)} files from {ROOT}: a scan that reads "
+        "nothing finds no wiring and proves nothing")
+    hits = [str(p.relative_to(ROOT)) for p in scanned
+            if "broker_from_env" in p.read_text()]
+    assert hits == [], (
+        f"the registry is now wired in at {hits} -- replace this test with one "
+        "that proves the wiring passes the pre-dotenv environment as host_env, "
+        "routes None through _desk_broker, and preserves every refusal above")
