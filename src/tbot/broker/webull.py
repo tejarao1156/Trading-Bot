@@ -3290,6 +3290,25 @@ class WebullBroker(Broker):
                           leg.side))
         return frozenset(held)
 
+    def rereads_rather_than_places(self, idempotency_key: str) -> bool:
+        """True when :meth:`submit` of this key can only re-read a lost order.
+
+        The one decision :meth:`unsettled_legs` must not hold back is **the lost
+        order itself**. ``submit`` of a key whose client order id is in the
+        register never places anything: it reads the order by id
+        (:meth:`_settle_unknown` -- ``get_order_detail``, then cancel and
+        confirm) and hands back what the venue says, or raises. That read is
+        the engine's only road to a lost order that filled while the history
+        read does not list it, and to one still working that ought to be
+        cancelled. The first version of the entry hold refused this retry with
+        every other entry on the leg, and measured over the scripted venue the
+        book held 0 against 1 filled, and a working lost order was never
+        cancelled (CRITM-1 review).
+
+        Read from memory; no venue call; never raises.
+        """
+        return client_order_id(idempotency_key) in self._unsettled
+
     def _forget_unsettled(self, coid: str) -> None:
         """Drop an id from the register and from everything that tracks it.
 

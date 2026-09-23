@@ -1413,8 +1413,10 @@ class Engine:
                 continue
             # **Not beside an entry whose fate is unknown.** The entry twin of
             # `_exit_outcome_unknown`. See `_lost_order_on`. Asked per
-            # candidate, after the one before it may have just been lost.
-            lost = self._lost_order_on(intent)
+            # candidate, after the one before it may have just been lost. The
+            # key goes with it: the lost decision's own retry is the adapter's
+            # read by id, not a second order, and is let through.
+            lost = self._lost_order_on(intent, key)
             if lost is not None:
                 result.errors.append(lost)
                 log.warning("%s", lost)
@@ -3456,7 +3458,8 @@ class Engine:
                     f"on the lot")
         return None
 
-    def _lost_order_on(self, intent: OrderIntent) -> str | None:
+    def _lost_order_on(self, intent: OrderIntent,
+                       key: str | None = None) -> str | None:
         """Why this entry may not go out beside a lost order, or ``None``.
 
         ``WebullBroker.submit`` raises "was sent and its outcome is unknown"
@@ -3492,6 +3495,18 @@ class Engine:
         be submitted to. A broker with no register -- the simulator -- is this
         process, loses nothing, and holds nothing back.
 
+        **Except the lost decision itself.** ``key`` is this candidate's
+        idempotency key. When the adapter says ``submit`` of that key can only
+        re-read the lost order (``rereads_rather_than_places``: its client
+        order id is the one in the register), it is let through. That retry
+        places nothing -- the adapter reads the order by id, books a fill it
+        finds, cancels it if it is still working, or raises -- and it is the
+        engine's only road into that read. Reconcile's history read is the
+        first page only, is skipped on a short budget and can fail, so holding
+        this retry too left a filled lost order out of the book (0 against 1)
+        and a working one uncancelled, measured over the scripted venue
+        (CRITM-1 review). Every *other* key on the leg is still held.
+
         Never raises. A register that cannot be read holds the entry: an entry
         is optional, and unknown is not "nothing lost".
         """
@@ -3499,6 +3514,9 @@ class Engine:
         if ask is None:
             return None
         try:
+            rereads = getattr(self.broker, "rereads_rather_than_places", None)
+            if key is not None and rereads is not None and rereads(key):
+                return None
             lost = ask()
             for leg in intent.legs:
                 occ = leg.quote.occ_symbol.replace(" ", "").upper()

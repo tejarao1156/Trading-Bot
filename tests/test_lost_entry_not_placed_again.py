@@ -249,3 +249,106 @@ def test_an_unreadable_register_of_lost_orders_holds_the_entry_not_the_cycle():
 
     assert venue.placed == [], result.errors
     assert any("could not be read" in e for e in refusals(result)), result.errors
+
+
+# ------------------------- the road out of the register: the same decision
+#
+# The first version of this hold refused every entry on a held contract and
+# side, **including the identical re-proposal of the lost decision itself**.
+# That one needed no hold: ``WebullBroker.submit`` never places anything for a
+# client order id already in its register -- it reads the order by id
+# (``_settle_unknown``: ``get_order_detail``, then cancel and confirm) and
+# either hands back what the venue says or raises. It was also the only road
+# the engine had into that read. Reconcile's history read is the first page
+# only, is skipped when the cycle budget is short, and can fail, so a lost
+# order that filled stayed out of the book, and one still working was never
+# cancelled. Measured on cdd17aa with the engine over the real adapter: book
+# 0.0 against 1 filled at the venue, and no cancel of a working lost order.
+# Both found by the CRITM-1 review.
+def test_the_hold_refused_the_same_key_retry_so_a_lost_fill_stayed_out_of_the_book():
+    venue = losing_venue()
+    eng = engine_over(venue, [[entry(1.01)], [entry(1.01)], [entry(1.01)]])
+    eng.tick(TRADING_TS)
+    (lost,) = eng.broker._unsettled
+
+    # The lost order filled. The venue answers a read by id; the open book and
+    # the history do not list it, so reconcile cannot settle it.
+    venue._details = Resp({"data": [
+        history_row("FILLED", filled="1", coid=lost)]})
+    second = eng.tick(TRADING_TS + dt.timedelta(minutes=1))
+
+    held = eng.portfolio.positions.get(OCC)
+    assert held is not None and float(held.quantity) == 1.0, (
+        f"the venue filled 1 contract and the book holds none: the identical "
+        f"re-proposal never reached the adapter's read by id: {second.errors}")
+    assert eng.broker._unsettled == set(), "the filled lost order stayed lost"
+    assert not refusals(second), second.errors
+    assert len(venue.placed) == 1, (
+        f"the retry placed a second order: limits {limits(venue)}")
+
+    # And the next identical proposal books nothing more and places nothing.
+    eng.tick(TRADING_TS + dt.timedelta(minutes=2))
+    assert float(eng.portfolio.positions[OCC].quantity) == 1.0
+    assert len(venue.placed) == 1
+
+
+class _CancellableVenue(FakeVenue):
+    """Lists the lost order working until a cancel lands, then CANCELLED 0/1."""
+
+    def cancel_order(self, account_id, client_order_id):
+        self.cancelled.append(client_order_id)
+        if isinstance(self._cancel, Exception):
+            raise self._cancel
+        self._details = Resp({"data": [
+            history_row("CANCELLED", coid=client_order_id)]})
+        self.open_orders = Resp({"data": []})
+        return Resp({"client_order_id": client_order_id})
+
+
+def test_the_hold_refused_the_same_key_retry_so_a_working_lost_entry_was_never_cancelled():
+    venue = _CancellableVenue()
+    venue._details = RuntimeError("502 Bad Gateway")
+    venue._cancel = RuntimeError("502 Bad Gateway")
+    eng = engine_over(venue, [[entry(1.01)], [entry(1.01)], [entry(1.02)]])
+    eng.tick(TRADING_TS)
+    (lost,) = eng.broker._unsettled
+    cancels_before = venue.cancelled.count(lost)
+
+    # Still resting at the venue, readable now, and a cancel would land.
+    venue.open_orders = Resp({"data": [history_row("SUBMITTED", coid=lost)]})
+    venue._details = Resp({"data": [history_row("SUBMITTED", coid=lost)]})
+    venue._cancel = None
+    second = eng.tick(TRADING_TS + dt.timedelta(minutes=1))
+
+    assert venue.cancelled.count(lost) > cancels_before, (
+        f"a lost entry still working at the venue was never cancelled: "
+        f"{second.errors}")
+    assert lost not in eng.broker._unsettled, second.errors
+    assert eng.portfolio.positions.get(OCC) is None
+    assert len(venue.placed) == 1
+
+    # Settled, so the contract is free: the next decision goes out, alone.
+    third = eng.tick(TRADING_TS + dt.timedelta(minutes=2))
+    assert limits(venue) == ["1.01", "1.02"], third.errors
+    assert not refusals(third), third.errors
+
+
+def test_the_same_key_exemption_still_holds_a_different_limit_beside_it():
+    """Requirement zero the other way: the exemption is the decision, not the leg.
+
+    With the lost 1.01 still unreadable, its own retry is let through -- and
+    places nothing, because the adapter only re-reads it -- while the 1.02
+    beside it in the same cycle is still held.
+    """
+    venue = losing_venue()
+    eng = engine_over(venue, [[entry(1.01)], [entry(1.01), entry(1.02)]])
+    eng.tick(TRADING_TS)
+    (lost,) = eng.broker._unsettled
+
+    second = eng.tick(TRADING_TS + dt.timedelta(minutes=1))
+
+    assert len(venue.placed) == 1, (
+        f"a second BUY went out beside a lost one: limits {limits(venue)}")
+    assert eng.broker._unsettled == {lost}
+    assert any("may still be live" in e for e in second.errors), second.errors
+    assert refusals(second), second.errors
