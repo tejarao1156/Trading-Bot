@@ -1023,6 +1023,20 @@ class WebullBroker(Broker):
         what is outstanding.
         """
 
+        self._discovered_with_fills: set[str] = set()
+        """Unsettled ids whose fills ``reconcile`` has already reported.
+
+        Written in :meth:`reconcile`: an id still in ``_unsettled`` that came
+        back through :meth:`_describe_foreign` carrying a fill. Those fills
+        went to ``Engine._book_discovered`` under the venue's key. Read by
+        :meth:`_settle_unknown`, which files a settlement through
+        :meth:`_recover` only for these ids and through :meth:`_record` for
+        every other one. Dropped by :meth:`_forget_unsettled`, so it can never
+        hold an id the register has let go. Memory only, like ``_unsettled``:
+        after a restart neither exists, and the order reaches the book through
+        :meth:`_describe_foreign`.
+        """
+
         self._recovered: dict[str, str] = {}
         """Engine idempotency key -> client order id, for orders the *venue*
         settled after this process had lost them.
@@ -1464,20 +1478,55 @@ class WebullBroker(Broker):
 
     def _settle_unknown(self, coid: str, intent: OrderIntent, key: str,
                         ts: dt.datetime) -> PlacedOrder | None:
-        """Try once more to find out what became of an order we lost track of."""
+        """Try once more to find out what became of an order we lost track of.
+
+        Which way a terminal answer is filed depends on one fact: has
+        ``reconcile`` already reported a fill on this order? The book must take
+        each order's fills under one key for the order's whole life.
+
+        **It has** (``_discovered_with_fills``). The order was still working
+        with a fill on an earlier cycle, so ``Engine._book_discovered`` booked
+        that fill under ``venue-fill|webull|<coid>``. It is filed the way
+        :meth:`_settle_one` files one: :meth:`_recover`, under the venue's key,
+        answered through :meth:`_recovered_answer`, which refuses the decision
+        as spent. The next reconcile books any remainder under the same venue
+        key, deduplicated against what is already there. ``_record`` here
+        returned the order under the engine's key, ``Portfolio.apply_order``
+        booked the same fill again under ``<engine key>:0``, and the book held
+        2 against 1 executed.
+
+        **It has not.** No fill from this order is in the book under any key,
+        and nothing guarantees a later reconcile will ever list it: the history
+        read is the first page only, it is skipped when the cycle budget is
+        short, and it can fail. So it is filed with :meth:`_record` and handed
+        back under the engine's key, and ``apply_order`` books it now, once.
+        Every later reconcile emits it through :meth:`_emit_known` under that
+        same key, so ``_unbooked_deltas`` finds nothing new. Routing this case
+        through ``_recover`` as well refused the decision and left a filled
+        contract out of the book until history happened to list it, and for
+        ever if it never did. Both roads are measured in
+        ``tests/test_settle_unknown_booked_twice.py``.
+
+        ``None`` still means the venue could not be read.
+        """
         order = self._poll(coid, intent, key, ts)
-        if order is not None and order.is_terminal:
-            self._forget_unsettled(coid)
+        if order is None or not order.is_terminal:
+            deadline = self._monotonic() + max(
+                MIN_SUBMIT_BUDGET_S,
+                min(self._cycle_budget_s, self._submit_budget_s))
+            order = self._cancel_and_confirm(coid, intent, key, ts, order,
+                                             deadline)
+        if order is None or not order.is_terminal:
+            return None
+        if coid not in self._discovered_with_fills:
             self._record(order)
             return order
-        deadline = self._monotonic() + max(
-            MIN_SUBMIT_BUDGET_S, min(self._cycle_budget_s, self._submit_budget_s))
-        order = self._cancel_and_confirm(coid, intent, key, ts, order, deadline)
-        if order is not None and order.is_terminal:
-            self._forget_unsettled(coid)
-            self._record(order)
-            return order
-        return None
+        context = self._unsettled_context.get(coid)
+        self._recover(coid, key, replace(
+            order, idempotency_key=_reconciled_key(coid), discovered=True,
+            submitted_at=context.submitted_at if context is not None
+            else order.submitted_at))
+        return self._recovered_answer(key, coid)
 
     def _poll(self, coid: str, intent: OrderIntent, key: str,
               ts: dt.datetime) -> PlacedOrder | None:
@@ -2544,6 +2593,11 @@ class WebullBroker(Broker):
                 continue
             described = self._describe_foreign(row, coid)
             if described is not None:
+                if described.fills and coid in self._unsettled:
+                    # A lost order still working, with a fill the engine is
+                    # about to book under the venue's key. `_settle_unknown`
+                    # must not hand those contracts back under the engine's.
+                    self._discovered_with_fills.add(coid)
                 out.append(described)
         log.info("webull reconcile: the venue reports %d order(s)", len(out))
         return out
@@ -3014,9 +3068,9 @@ class WebullBroker(Broker):
                 f"webull: order {coid} was lost by this process and the venue's "
                 f"own record settled it as {order.status} with "
                 f"{abs(order.filled_quantity):g} of {order.intent.quantity} "
-                f"filled. Those contracts are already in the book -- reconcile "
-                f"found them and they were booked under the venue's key -- so "
-                f"handing this order back would book them a second time. The "
+                f"filled. Its fills reach the book through reconcile, under "
+                f"the venue's key, which has already reported them, so handing "
+                f"this order back would book them a second time. The "
                 f"decision is spent; no second order is placed for it")
         return replace(order, idempotency_key=key, discovered=False)
 
@@ -3042,3 +3096,4 @@ class WebullBroker(Broker):
         """
         self._unsettled.discard(coid)
         self._unsettled_context.pop(coid, None)
+        self._discovered_with_fills.discard(coid)
