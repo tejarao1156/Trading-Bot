@@ -242,8 +242,17 @@ def mean_reversion(view: MarketView) -> ConfidenceReading | None:
     # same claim, and a signal that returned one number for both would be
     # supplying a direction and borrowing its conviction from somewhere else --
     # which is exactly what let the desk's chart out-vote every book.
+    #
+    # `carried_by="chart"`, stated, because `explain` defaults to "news".
+    # `score_contract` names this reading's evidence path after that label and
+    # `combine_paths` holds only chart-instrument paths under the chart cap, so
+    # an RSI rule labelled news went uncapped: at the live pairing (bar 0.40,
+    # cap 0.32, RSI 82) it proposed at 0.7151 where `momentum`, reading the
+    # same chart, was held to 0.32 -- and four such orders filled at webull on
+    # 2026-09-18. See tests/test_lab_signal_provenance.py.
     return explain(_rsi_strength(r), direction=direction, timing="unscheduled",
-                   components={}, sources=[f"RSI {r:.0f}"], data=view.accuracy)
+                   components={}, sources=[f"RSI {r:.0f}"], data=view.accuracy,
+                   carried_by="chart")
 
 
 def macd_cross(view: MarketView) -> ConfidenceReading | None:
@@ -275,8 +284,12 @@ def macd_cross(view: MarketView) -> ConfidenceReading | None:
     # 136 five-minute observations against a 48.7% base.
     hist = abs(float(getattr(chart, "macd_histogram", 0.0) or 0.0))
     strength = min(0.75, _FLOOR + min(1.0, hist) * 0.55)
+    # The MACD histogram is the chart: labelled so, for the reason recorded in
+    # `mean_reversion` -- unlabelled, it took `explain`'s "news" default and
+    # the chart cap never saw it.
     return explain(strength, direction=crossed, timing="unscheduled",
-                   components={}, sources=["MACD crossover"], data=view.accuracy)
+                   components={}, sources=["MACD crossover"], data=view.accuracy,
+                   carried_by="chart")
 
 
 def negative_gamma(view: MarketView) -> ConfidenceReading | None:
