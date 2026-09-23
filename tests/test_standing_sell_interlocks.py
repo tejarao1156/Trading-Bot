@@ -13,10 +13,15 @@ latent; each becomes live the moment an operator arms it.
 * ``_deferred_exit_cycles`` was reset only when the position left the book or
   a release succeeded, so "EXIT NOT SENT ... the rules want out of it" went on
   being served after the rules said hold.
+
+And one found in review of the survivor-3 fix itself: its gate ran before the
+protective release. Once armed, it read the bot's own re-placed standing sell as
+the lost exit and refused every later exit on the contract.
 """
+import dataclasses
 import datetime as dt
 
-from tbot.broker.base import Fill, ProtectionState
+from tbot.broker.base import BrokerError, Fill, ProtectionState
 from tbot.risk.exits import ExitDecision, ExitReason
 from tbot.risk.portfolio import Portfolio
 from tests.test_protection_engine import (
@@ -167,3 +172,114 @@ def test_a_held_back_exit_alarm_clears_when_the_rules_say_hold(
             n, result.errors)
     assert broker.resting, "the standing sell is untouched by the hold"
     assert ProtectionState.WORKING is broker.resting[q.occ_symbol].state
+
+
+# ====================== survivor 3's gate, armed: the lockout found in review
+class _FirstExitRaises(StandingSellVenue):
+    """The first exit ``submit`` raises; every later one reaches the venue.
+
+    ``leaves_a_sell`` is the adapter's "sent and its outcome is unknown": the
+    lost SELL_TO_CLOSE stays in the venue's rows under a client order id that
+    is not the protective one. Without it, the raise is the adapter's "nothing
+    was sent".
+    """
+
+    def __init__(self, *, leaves_a_sell: bool = False, **kw):
+        super().__init__(**kw)
+        self.leaves_a_sell = leaves_a_sell
+        self.raised = False
+
+    def submit(self, intent, idempotency_key):
+        occ = intent.legs[0].quote.occ_symbol
+        if intent.meta.get("exit") and not self.raised:
+            self.raised = True
+            self.log.append(("submit-raised", occ))
+            if self.leaves_a_sell:
+                self.rows.append({"client_order_id": "the-lost-exit",
+                                  "order_status": "SUBMITTED",
+                                  "_contract": occ, "occ_symbol": occ,
+                                  "side": "SELL", "quantity": 1,
+                                  "limit_price": 0.55})
+                raise BrokerError("webull: order the-lost-exit was sent and "
+                                  "its outcome is unknown")
+            raise BrokerError("webull: 0.0s left in the cycle is not enough "
+                              "to place an order and still cancel it; nothing "
+                              "was sent")
+        return super().submit(intent, idempotency_key)
+
+    def exits_sent(self) -> int:
+        return sum(1 for row in self.log
+                   if row[0] == "submit" and row[2] == "exit")
+
+
+def test_a_failed_exit_submit_does_not_lock_out_every_later_exit_while_a_standing_sell_is_armed(
+        ladder):  # noqa: F811
+    """Requirement zero, with the switch on.
+
+    The survivor-3 gate asked "does any sell rest on this contract" *before*
+    the protective release. After one failed submit, the same cycle's
+    maintain stage re-placed the standing sell. Every later cycle then found
+    the bot's OWN stop resting, logged NOT SENT, and never reached the release
+    that would have taken the stop off. Measured on 134b174: one submit in
+    eight cycles and the position still open, SESSION_END included. The parent
+    commit exited on the next cycle.
+    """
+    q = quote(bid=0.59, ask=0.63, last=0.61)       # -51% on the bid: STOP
+    broker = _FirstExitRaises(clock=NOW, resting=resting_at(q, 0.60))
+    eng = engine_with(ladder, broker, q, book(q), marks={q.occ_symbol: 0.61})
+
+    eng.tick(NOW)
+    assert broker.raised and eng.portfolio.open_positions, broker.log
+    assert broker.sells_on(q.occ_symbol), (
+        "the premise: the maintain stage re-placed the standing sell after "
+        f"the failed exit: {broker.log}")
+
+    for n in range(1, 5):
+        eng.tick(NOW + dt.timedelta(minutes=n))
+        if not eng.portfolio.open_positions:
+            break
+    assert broker.exits_sent() == 1, (
+        f"no exit reached the venue after one failed submit: {broker.log}")
+    assert not eng.portfolio.open_positions, "the position was never closed"
+    assert n == 1, f"the exit waited {n} cycles on the bot's own stop"
+    assert broker.sells_on(q.occ_symbol) == [], broker.rows
+    kinds = broker.kinds()
+    submitted = kinds.index("submit")
+    assert "release" in kinds[kinds.index("submit-raised") + 1:submitted], (
+        f"the exit went out without the standing sell being released: "
+        f"{broker.log}")
+
+
+def test_a_lost_exit_still_blocks_a_second_sell_when_armed_and_the_release_asks_nothing(
+        ladder):  # noqa: F811
+    """The other direction: moving the gate must not open the naked short.
+
+    A position with no timezone-aware ``opened_at`` has no protective identity,
+    so ``_release_before_exit`` returns at once, as it does with the switch
+    off, and asks the lot nothing. Skipping the gate whenever the switch is on
+    (one of the fixes suggested in review) would send a second sell beside the
+    lost one here. So the gate runs after the release, in every mode, and the
+    exit goes out on the first cycle the lot is clear.
+    """
+    q = quote(bid=0.59, ask=0.63, last=0.61)
+    pf = book(q)
+    legacy = dataclasses.replace(pf.positions[q.occ_symbol], opened_at=None)
+    pf = Portfolio(starting_cash=5000.0, _book=dataclasses.replace(
+        pf.book, positions={q.occ_symbol: legacy}))
+    broker = _FirstExitRaises(clock=NOW, leaves_a_sell=True)
+    eng = engine_with(ladder, broker, q, pf, marks={q.occ_symbol: 0.61})
+
+    eng.tick(NOW)
+    assert broker.raised and len(broker.sells_on(q.occ_symbol)) == 1, (
+        broker.log)
+    for n in range(1, 4):
+        eng.tick(NOW + dt.timedelta(minutes=n))
+    assert broker.exits_sent() == 0, (
+        f"a second sell was sent beside the lost exit: {broker.log}")
+    assert eng.portfolio.open_positions
+
+    broker.rows = [r for r in broker.rows
+                   if r["client_order_id"] != "the-lost-exit"]
+    eng.tick(NOW + dt.timedelta(minutes=4))
+    assert broker.exits_sent() == 1, broker.log
+    assert not eng.portfolio.open_positions

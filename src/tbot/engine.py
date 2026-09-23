@@ -824,6 +824,14 @@ class Engine:
     the next exit, and a false negative is a naked short. A broker with no such
     read is this process, and nothing it placed outlives a raise.
 
+    **Asked after the protective release, not before it.** With the standing
+    sell armed, the same cycle's maintain stage re-places the stop after the
+    failed submit. A gate asked before the release read that stop, the bot's
+    own, as the lost exit, and it never reached the release that withdraws it.
+    That refused every later exit on the contract, including SESSION_END,
+    until the close (review of fix A3-1). After a confirmed release, whatever
+    still rests is not ours to address.
+
     Memory only. **Across a restart** the adapter's own unsettled register is
     lost as well, and the order it described reaches this book through
     ``reconcile`` as a discovered one; a still-working order after a restart is
@@ -2293,28 +2301,6 @@ class Engine:
                         f"{getattr(self.broker, 'venue', None) or VENUE_UNKNOWN}",
                         venue=pos.venue)
                     continue
-                # **Not beside an exit whose fate is unknown.** See
-                # `_exit_outcome_unknown`. Before the release, so a standing
-                # sell is not withdrawn on a cycle that is not going to sell.
-                if pos.occ_symbol in self._exit_outcome_unknown:
-                    resting = self._resting_on_contract(self.broker,
-                                                        pos.occ_symbol)
-                    if resting is False:
-                        self._exit_outcome_unknown.discard(pos.occ_symbol)
-                    else:
-                        waiting = (
-                            "an earlier exit on this contract raised at submit "
-                            "and its outcome is unknown, and "
-                            + ("the venue still shows a sell resting on it"
-                               if resting else
-                               "the venue's open orders could not be read")
-                            + "; no second sell is sent beside one that may "
-                            "still be live")
-                        self._unsent_exit_cycles[pos.occ_symbol] = (
-                            unsent + 1, waiting)
-                        self._log_exit(closed, pos, decision,
-                                       f"NOT SENT: {waiting}")
-                        continue
                 # **The standing sell comes off before ours goes on.**
                 #
                 # A venue-resident STOP_LOSS_LIMIT and this exit are two sells
@@ -2337,6 +2323,40 @@ class Engine:
                     self._deferred_exit_cycles[pos.occ_symbol] = held_back + 1
                     self._log_exit(closed, pos, decision, blocked)
                     continue
+                # **Not beside an exit whose fate is unknown.** See
+                # `_exit_outcome_unknown`.
+                #
+                # AFTER the release, never before it. With the standing sell
+                # armed, the protective stage re-places the stop on the same
+                # cycle an exit submit raises. Asked before the release, "does
+                # any sell rest on this contract" then read the bot's OWN stop
+                # as the lost exit, refused, and never reached the release
+                # that would take the stop off -- so every later exit on the
+                # contract, SESSION_END included, was refused for the rest of
+                # the session (review of fix A3-1). After the release, our
+                # stop has been withdrawn and confirmed gone, so any sell
+                # still resting is one this process cannot address. Asked in
+                # every mode, not only with the switch off: a position with no
+                # protective identity leaves the release without a lot check.
+                if pos.occ_symbol in self._exit_outcome_unknown:
+                    resting = self._resting_on_contract(self.broker,
+                                                        pos.occ_symbol)
+                    if resting is False:
+                        self._exit_outcome_unknown.discard(pos.occ_symbol)
+                    else:
+                        waiting = (
+                            "an earlier exit on this contract raised at submit "
+                            "and its outcome is unknown, and "
+                            + ("the venue still shows a sell resting on it"
+                               if resting else
+                               "the venue's open orders could not be read")
+                            + "; no second sell is sent beside one that may "
+                            "still be live")
+                        self._unsent_exit_cycles[pos.occ_symbol] = (
+                            unsent + 1, waiting)
+                        self._log_exit(closed, pos, decision,
+                                       f"NOT SENT: {waiting}")
+                        continue
                 key = self._idempotency_key(intent, now, kind="exit",
                                             round_trip=pos.opened_at)
                 try:
