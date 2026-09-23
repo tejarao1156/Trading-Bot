@@ -14,8 +14,10 @@ cadence, ``csh`` for an account type, ``3pm`` for a clock time -- is a second
 class, and it does **not** raise. :func:`load_config` runs at boot, in the
 dashboard and inside default factories, and a raise added there is a launchd
 restart loop for as long as the ``.env`` is wrong. Such a value is refused at
-ERROR naming the variable, and the shipped default (or, for the account type,
-the stricter reading) stands in its place. See :func:`_refuse_meaningless`.
+ERROR naming the variable, and whichever reading is TIGHTER stands in its
+place: usually the shipped default, the stricter ``cash`` for an account type,
+and for a negative limit the negative itself, which refuses every trade that
+limit governs. See :func:`_refuse_meaningless` and :data:`_CEILINGS`.
 """
 
 from __future__ import annotations
@@ -1050,11 +1052,62 @@ _CLOCK = re.compile(r"^\s*([01]?\d|2[0-3]):([0-5]\d)\s*$")
 _POSITIVE_ONLY = frozenset({"cycle_seconds"})
 """Keys where zero has no reading at all. ``cycle_seconds=0`` is a spin loop.
 
-Deliberately short. Zero is a legitimate host instruction for most keys --
+Deliberately short. Zero has a reading for most keys --
 ``drawdown_halt_fraction`` and ``kill_switch_daily_loss_fraction`` 0 switch a
-brake off on paper, ``max_trades_per_day`` 0 stops the desk -- and refusing it
-would put the shipped default, often a LOOSER number, in place of what the
-operator wrote.
+brake off on paper, ``max_concurrent_positions`` 0 refuses every entry -- and
+refusing it would put the shipped default, sometimes a LOOSER number, in place
+of what the operator wrote. (Not every zero is tight: R16 asks ``if budget``,
+``if max_trades`` and ``if max_contract``, so 0 on ``daily_trading_budget``,
+``max_trades_per_day`` or ``max_cost_per_contract`` is *no* limit. That was so
+before this check existed and is not this check's to change.)
+"""
+
+_CEILINGS = frozenset({
+    "capital",
+    "max_position_fraction",
+    "max_cost_per_contract",
+    "daily_trading_budget",
+    "max_trades_per_day",
+    "max_concurrent_positions",
+    "max_total_exposure_fraction",
+    "max_spread_fraction",
+    "daily_friction_budget_fraction",
+    "spread_width_max",
+    "max_underlying_staleness_s",
+    "max_chain_staleness_s",
+    "opening_drive_max_cost_fraction",
+    "opening_drive_max_fires_per_day",
+    "opening_drive_end_min",
+    "opening_drive_max_bar_age_s",
+})
+"""Limits where a larger number is looser, and a negative one refuses everything.
+
+A sign typo here is kept **as written**, at ERROR, never replaced by the shipped
+default. The default is a PAPER number and usually far looser than whatever the
+operator meant: ``TBOT_MAX_POSITION_FRACTION=-0.1`` meant to tighten the cap to
+10%, and substituting 0.25 made a prod host trade real money at 25%, a $900
+budget and twenty trades a day off one ERROR line. As written, each of these
+refuses every trade it governs, which the operator sees at once. Each reader
+was traced, not assumed: R2 ``net_debit > equity * frac``; R16 ``if
+max_contract`` / ``if budget`` / ``if max_trades`` (a negative is truthy, and
+every cost or count exceeds it); R15 ``open >= max_open`` and ``deployed +
+debit > equity * max_total``; R3 ``spread_fraction > max_spread``; R5 against
+``spread_width_max``; R7 ``basis * frac`` with ``basis = min(equity,
+capital)``; R9 ``quote_age_s > max_c``; the opening drive's budget
+``capital * max_position_fraction * max_cost_fraction``, its window end
+``open + end_min``, its bar age, and its fire count ``max(1, limit)``.
+
+Zero is NOT offered as the stand-in: R16's truthiness tests read 0 as no limit
+at all, so "the tightest reading" of a negative budget is the negative itself.
+Minus infinity is the one negative not kept -- ``equity * -inf`` is NaN at zero
+equity and NaN passes every comparison -- and reads as -1, which refuses the
+same things and stays finite.
+
+Keys outside this set take the default on a negative, because there a negative
+is the LOOSE reading: a negative floor (``min_premium``, ``min_open_interest``)
+or threshold (``learning_act_threshold``) admits everything, a negative brake
+is off, and a negative cadence or timeout is a spin loop or a ``ValueError``
+inside ``sleep``/``settimeout``.
 """
 
 
@@ -1070,7 +1123,10 @@ def _refuse_meaningless(env_name: str, key: str, value: Any) -> Any:
     * a non-finite number -- every comparison against NaN is False, which is how
       ``nan`` switched the drawdown halt off (``fraction > 0``);
     * a negative number -- no numeric key in :data:`DEFAULTS` has a meaning
-      below zero;
+      below zero. On a limit in :data:`_CEILINGS` it is logged and **kept**,
+      because there it refuses everything and the default would loosen it;
+      elsewhere the default stands, because there the negative is the loose
+      reading;
     * zero for a key in :data:`_POSITIVE_ONLY`;
     * an account type that is neither ``margin`` nor ``cash``. R1 asks
       ``account_type == "cash"``, so ``csh`` was a margin account that proposed
@@ -1086,7 +1142,15 @@ def _refuse_meaningless(env_name: str, key: str, value: Any) -> Any:
     if isinstance(default, bool):
         return value
     if isinstance(default, (int, float)):
-        if not math.isfinite(value):
+        if key in _CEILINGS and value < 0:
+            # Kept, not defaulted: see _CEILINGS. Only -inf is swapped, for a
+            # finite negative that refuses the same trades.
+            replacement = value if math.isfinite(value) else type(default)(-1)
+            why = ("is negative, which for this limit refuses every trade it "
+                   "governs. Kept that way rather than replaced by the shipped "
+                   f"default {default!r}, which may be looser than what was "
+                   "meant")
+        elif not math.isfinite(value):
             why = "is not a finite number"
         elif value < 0:
             why = "is negative, and no setting here has a meaning below zero"
@@ -1106,8 +1170,8 @@ def _refuse_meaningless(env_name: str, key: str, value: Any) -> Any:
         why = "is not a 24-hour HH:MM clock time"
     else:
         return value
-    log.error("%s=%r %s; using %r instead. Repair the environment -- this is "
-              "refused, not obeyed", env_name, value, why, replacement)
+    log.error("%s=%r %s; using %r. Repair the environment -- this value was "
+              "not obeyed as written", env_name, value, why, replacement)
     return replacement
 
 

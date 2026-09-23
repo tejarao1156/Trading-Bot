@@ -115,12 +115,24 @@ def test_the_prod_clamp_let_nan_and_a_sign_typo_switch_the_brakes_off():
 
 
 def test_the_prod_clamp_let_nan_and_a_sign_typo_through_the_environment():
-    """The same typo as an operator types it, end to end through `load_config`."""
+    """The same typo as an operator types it, end to end through `load_config`.
+
+    On the brakes a negative is *off*, so it is clamped to the ceiling. On the
+    exposure fraction a negative refuses every entry (R15 compares against
+    ``equity * max_total``), which is already tighter than any ceiling, so it
+    stands as written -- see
+    ``test_a_sign_typo_on_a_limit_loosened_it_to_the_paper_default``.
+    """
     for key in (*_BRAKES, "max_total_exposure_fraction"):
-        for raw in ("nan", "-0.3"):
-            cfg = load_config({"TBOT_PROFILE": "prod",
-                               f"TBOT_{key.upper()}": raw})
-            assert cfg[key] == PROD_CEILINGS[key], f"{key}={raw} survived prod"
+        cfg = load_config({"TBOT_PROFILE": "prod", f"TBOT_{key.upper()}": "nan"})
+        assert cfg[key] == PROD_CEILINGS[key], f"{key}=nan survived prod"
+    for key in _BRAKES:
+        cfg = load_config({"TBOT_PROFILE": "prod", f"TBOT_{key.upper()}": "-0.3"})
+        assert cfg[key] == PROD_CEILINGS[key], f"{key}=-0.3 survived prod"
+    cfg = load_config({"TBOT_PROFILE": "prod",
+                       "TBOT_MAX_TOTAL_EXPOSURE_FRACTION": "-0.3"})
+    assert cfg["max_total_exposure_fraction"] == -0.3, (
+        "a negative exposure cap refuses every entry; replacing it loosened it")
     for key in _BRAKES:
         cfg = load_config({"TBOT_PROFILE": "prod", f"TBOT_{key.upper()}": "0"})
         assert cfg[key] == PROD_CEILINGS[key], (

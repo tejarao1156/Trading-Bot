@@ -14,15 +14,19 @@ word, measured 2026-09-23 against this module before the fix:
 Each is refused now, loudly, and **never by raising**. `load_config` is called by
 `app.build` at boot, by the dashboard, by `ExitRules`' default factories and by
 the fee schedule; a new raise there is a launchd restart loop every thirty
-seconds for as long as the `.env` says the wrong thing. So the refused value is
-replaced by the shipped default -- or, for the account type, by the reading that
-proposes nothing a cash venue would refuse -- and the ERROR names the variable.
+seconds for as long as the `.env` says the wrong thing. So the ERROR names the
+variable and the TIGHTER reading stands: usually the shipped default; for the
+account type, the reading that proposes nothing a cash venue would refuse; and
+for a negative *limit* (`config._CEILINGS`) the negative itself, which refuses
+every trade that limit governs. The first version of this fix put the default
+there too, and on a prod host a sign typo on the position cap became a 25% cap,
+a $900 budget and twenty trades a day -- a refusal that loosened.
 
 `config_table.BOUNDS` is deliberately **not** applied to the environment. It is
 the range a shared settings row may ask for, and the host is allowed more than a
 row: `TBOT_DRAWDOWN_HALT_FRACTION=0` switches the halt off on this host and
-`TBOT_MAX_TRADES_PER_DAY=0` stops the desk. Clamping those to BOUNDS' floor
-would *loosen* them. Only values with no reading at all are refused here.
+`TBOT_MAX_CONCURRENT_POSITIONS=0` refuses every entry. Clamping those to BOUNDS'
+floor would *loosen* them. Only values with no reading at all are refused here.
 
 Every test is named after the mistake it prevents.
 """
@@ -46,18 +50,129 @@ def test_a_zero_cycle_seconds_loaded_as_a_spin_loop(caplog):
 
 
 def test_a_negative_setting_loaded_silently(caplog):
-    """No numeric setting in DEFAULTS has a meaning below zero."""
-    env = {"TBOT_CAPITAL": "-1000",
-           "TBOT_MAX_CONCURRENT_POSITIONS": "-3",
-           "TBOT_MAX_TOTAL_EXPOSURE_FRACTION": "-0.6"}
+    """No numeric setting in DEFAULTS has a meaning below zero, and none loads quietly.
+
+    Which reading stands depends on which way the negative points. On a limit it
+    refuses everything, so it is kept (the next test says why the default there
+    was a loosening). On a floor, a threshold, a cadence or a brake it is the
+    loose reading -- a negative open-interest floor admits every contract, a
+    negative poll interval polls every cycle -- so the default stands.
+    """
+    kept = {"TBOT_CAPITAL": -1000.0,
+            "TBOT_MAX_CONCURRENT_POSITIONS": -3,
+            "TBOT_MAX_TOTAL_EXPOSURE_FRACTION": -0.6}
+    defaulted = ("TBOT_MIN_OPEN_INTEREST", "TBOT_MIN_PREMIUM",
+                 "TBOT_CHAIN_POLL_SECONDS", "TBOT_LEARNING_ACT_THRESHOLD",
+                 "TBOT_CONSECUTIVE_LOSS_DAY_FRACTION")
+    env = {var: str(v) for var, v in kept.items()}
+    env.update({var: "-5" for var in defaulted})
     with caplog.at_level(logging.ERROR, logger="tbot.config"):
         cfg = load_config(env)
-    for var, key in (("TBOT_CAPITAL", "capital"),
-                     ("TBOT_MAX_CONCURRENT_POSITIONS", "max_concurrent_positions"),
-                     ("TBOT_MAX_TOTAL_EXPOSURE_FRACTION",
-                      "max_total_exposure_fraction")):
+    for var, want in kept.items():
+        key = ENV_OVERRIDES[var]
+        assert cfg[key] == want, f"{var} loaded as {cfg[key]!r}"
+        assert var in caplog.text, f"{var} was kept without a word"
+    for var in defaulted:
+        key = ENV_OVERRIDES[var]
         assert cfg[key] == DEFAULTS[key], f"{var} loaded as {cfg[key]!r}"
         assert var in caplog.text, f"{var} was refused without a word"
+
+
+# ------------------------------------------------ a refusal that loosened a limit
+# Each limit's reader, and the candidate that shows it: a debit spread for R5,
+# whose width band a single leg never reaches, and a single leg for the rest.
+_LIMIT_TYPOS = {
+    "TBOT_MAX_POSITION_FRACTION": "-0.1",
+    "TBOT_DAILY_TRADING_BUDGET": "-300",
+    "TBOT_MAX_TRADES_PER_DAY": "-1",
+    "TBOT_MAX_COST_PER_CONTRACT": "-100",
+    "TBOT_MAX_CONCURRENT_POSITIONS": "-1",
+    "TBOT_MAX_TOTAL_EXPOSURE_FRACTION": "-0.6",
+    "TBOT_MAX_SPREAD_FRACTION": "-0.05",
+    "TBOT_DAILY_FRICTION_BUDGET_FRACTION": "-0.05",
+    "TBOT_CAPITAL": "-1000",
+    "TBOT_MAX_UNDERLYING_STALENESS_S": "-120",
+    "TBOT_MAX_CHAIN_STALENESS_S": "-1200",
+    "TBOT_SPREAD_WIDTH_MAX": "-30",
+}
+
+
+def _decide(cfg: dict, var: str):
+    from tbot.risk.rules import evaluate
+    from tests.test_risk_rules import ctx, debit_spread, single_leg
+
+    candidate = debit_spread() if var == "TBOT_SPREAD_WIDTH_MAX" else single_leg()
+    return evaluate(candidate, ctx(config=cfg))
+
+
+@pytest.mark.parametrize("profile", ["paper", "prod"])
+@pytest.mark.parametrize("var", sorted(_LIMIT_TYPOS))
+def test_a_sign_typo_on_a_limit_loosened_it_to_the_paper_default(var, profile, caplog):
+    """`-0.1` meant a 10% cap. The first version of this fix made it 25%.
+
+    Measured on that version, prod profile: `TBOT_MAX_POSITION_FRACTION=-0.1`,
+    `TBOT_DAILY_TRADING_BUDGET=-300`, `TBOT_MAX_TRADES_PER_DAY=-1` and
+    `TBOT_MAX_COST_PER_CONTRACT=-100` loaded as 0.25 / 900.0 / 20 / 250.0 -- the
+    PAPER defaults -- where before any fix they loaded as written and refused
+    every trade. A sign typo that used to fail closed failed open, on real
+    money, off one ERROR line.
+
+    Both directions, on the same candidate and profile: with no typo the engine
+    allows it (so the refusal is the typo's doing, not the fixture's), and with
+    the typo the value stands as written, is named at ERROR, and the engine
+    refuses. Zero is not the stand-in: R16 reads a zero budget, count or
+    per-contract cap as no limit at all.
+    """
+    key = ENV_OVERRIDES[var]
+    raw = _LIMIT_TYPOS[var]
+    clean = _decide(load_config({"TBOT_PROFILE": profile}), var)
+    assert clean.allowed, (
+        f"{profile}: the candidate is refused with no typo at all, so this "
+        f"test would prove nothing: {clean}")
+    with caplog.at_level(logging.ERROR, logger="tbot.config"):
+        cfg = load_config({"TBOT_PROFILE": profile, var: raw})
+    assert cfg[key] == type(DEFAULTS[key])(raw), (
+        f"{profile}: {var}={raw} loaded as {cfg[key]!r}; the shipped default "
+        f"{DEFAULTS[key]!r} is looser than anything the operator meant")
+    assert var in caplog.text, f"{var}={raw} was kept without a word"
+    decision = _decide(cfg, var)
+    assert not decision.allowed, (
+        f"{profile}: {var}={raw} let the candidate through: {decision}")
+
+
+def test_a_sign_typo_on_a_drive_limit_loosened_it_to_the_paper_default():
+    """The opening drive's own limits, which the rule engine does not read.
+
+    Its budget is `capital * max_position_fraction * max_cost_fraction`, its
+    window ends at `open + end_min`, its print may be `max_bar_age_s` old, and it
+    fires `max(1, limit)` times. A negative on any of them is as tight as that
+    reader allows; paper's shipped 360-minute window, eight fires and half the
+    desk are not.
+    """
+    from tbot.compute.opening_drive import lab_budget
+
+    for var, raw in (("TBOT_OPENING_DRIVE_MAX_COST_FRACTION", "-0.5"),
+                     ("TBOT_OPENING_DRIVE_MAX_FIRES_PER_DAY", "-8"),
+                     ("TBOT_OPENING_DRIVE_END_MIN", "-28"),
+                     ("TBOT_OPENING_DRIVE_MAX_BAR_AGE_S", "-780")):
+        key = ENV_OVERRIDES[var]
+        cfg = load_config({var: raw})
+        assert cfg[key] == type(DEFAULTS[key])(raw), f"{var} loaded as {cfg[key]!r}"
+    assert lab_budget(load_config({"TBOT_OPENING_DRIVE_MAX_COST_FRACTION": "-0.5"})) < 0
+
+
+def test_minus_infinity_on_a_limit_was_kept_and_turned_into_nan():
+    """`equity * -inf` is NaN at zero equity, and NaN passes every comparison.
+
+    So minus infinity is the one negative a limit does not keep: it reads as -1,
+    which refuses the same candidates and stays finite.
+    """
+    for var in ("TBOT_MAX_POSITION_FRACTION", "TBOT_CAPITAL",
+                "TBOT_DAILY_TRADING_BUDGET"):
+        cfg = load_config({var: "-inf"})
+        key = ENV_OVERRIDES[var]
+        assert cfg[key] == -1.0 and math.isfinite(cfg[key]), f"{var}: {cfg[key]!r}"
+        assert not _decide(cfg, var).allowed, var
 
 
 def test_nan_or_inf_loaded_as_a_number(caplog):
@@ -72,9 +187,13 @@ def test_nan_or_inf_loaded_as_a_number(caplog):
             cfg = load_config({"TBOT_DRAWDOWN_HALT_FRACTION": raw,
                                "TBOT_CAPITAL": raw})
         assert cfg["drawdown_halt_fraction"] == DEFAULTS["drawdown_halt_fraction"], raw
-        assert cfg["capital"] == DEFAULTS["capital"], raw
+        # NaN and +inf on a limit are NO limit, so the default is tighter; -inf
+        # is a negative limit and reads as -1 (see the test above).
+        want = -1.0 if raw == "-inf" else DEFAULTS["capital"]
+        assert cfg["capital"] == want, raw
         assert math.isfinite(cfg["capital"])
         assert "TBOT_DRAWDOWN_HALT_FRACTION" in caplog.text
+        assert "TBOT_CAPITAL" in caplog.text
 
 
 def test_a_misspelt_account_type_read_as_margin(caplog):
@@ -136,7 +255,7 @@ def test_a_meaning_check_refused_what_the_host_is_allowed_to_say(caplog):
     """The host speaks for the host. Nothing it may legitimately say is refused.
 
     Every value here is outside `config_table.BOUNDS` or at an extreme, and
-    every one has a reading: zero switches a brake off or stops the desk, a
+    every one has a reading: zero switches a brake off or refuses every entry, a
     small float is a small float, a one-second cadence is aggressive but a
     cadence. Refusing any of them would put the shipped default -- sometimes a
     LOOSER number -- in place of what the operator wrote.

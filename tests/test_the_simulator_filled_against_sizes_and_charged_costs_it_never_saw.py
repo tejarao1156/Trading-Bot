@@ -144,13 +144,33 @@ def test_set_commission_per_contract_accepted_nan_because_nan_is_not_below_zero(
         set_commission_per_contract(bad)
 
 
-def test_a_nan_commission_in_config_never_becomes_a_fee(monkeypatch):
-    """The one route an operator can reach: ``TBOT_COMMISSION_PER_CONTRACT=nan``."""
+def test_a_nan_commission_in_config_never_becomes_a_fee(monkeypatch, caplog):
+    """The one route an operator can reach: ``TBOT_COMMISSION_PER_CONTRACT=nan``.
+
+    It is refused at two layers, and this pins both. Since fix group W4-7 the
+    first is ``load_config``, which logs an ERROR naming the variable and keeps
+    the shipped commission, so the NaN never reaches the fee module at all. It
+    used to reach it and raise inside ``schedule_for``, which the Webull adapter
+    calls while turning a venue row into fills -- a ``ValueError`` in the middle
+    of reading what the venue says was filled. The second layer, the fee
+    module's own refusal of a NaN handed to it directly, is unchanged and still
+    raises.
+    """
+    import logging
+
+    from tbot.broker import fees
+    from tbot.config import DEFAULTS
+
     monkeypatch.setenv("TBOT_COMMISSION_PER_CONTRACT", "nan")
+    monkeypatch.setattr(fees, "_commission_per_contract", None)
+    with caplog.at_level(logging.ERROR, logger="tbot.config"):
+        charge = commission_per_contract()
+    assert charge == DEFAULTS["commission_per_contract"]
+    assert "TBOT_COMMISSION_PER_CONTRACT" in caplog.text, (
+        "the NaN was replaced without a word")
+    assert math.isfinite(schedule_for(DAY).buy_fees(1))
     with pytest.raises(ValueError):
-        commission_per_contract()
-    with pytest.raises(ValueError):
-        schedule_for(DAY)
+        set_commission_per_contract(math.nan)
 
 
 @pytest.mark.parametrize("bad", [2.0, 1.5, 0.0, -0.5, math.nan, math.inf])
