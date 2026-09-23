@@ -88,6 +88,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import inspect
 import json
 import logging
 import os
@@ -115,6 +116,101 @@ several weeks of outage. Past it the oldest rows go and the loss is counted:
 an unbounded queue turns a Supabase outage into a disk-space failure on this
 machine, which is a second outage caused by handling the first.
 """
+
+
+KEEPALIVE_IDLE_S = 20
+KEEPALIVE_INTERVAL_S = 5
+KEEPALIVE_COUNT = 3
+"""TCP keepalive on the mirror's socket: a dead idle peer is found in 35 s.
+
+Measured on the live pooler socket 2026-09-23 without these: idle 7,200 s,
+then 8 probes 75 s apart -- 7,800 s before a vanished Supabase is noticed."""
+
+
+STATEMENT_BACKSTOP_FACTOR = 1.5
+"""The ``Connection.wait`` backstop, as a multiple of ``statement_timeout_s``.
+
+Above one so that on the mirror's own statements ``_execute``'s timer fires
+first and its error ("statement exceeded ...") is the one the panel shows; the
+backstop exists for statements on ``_conn`` that bypass ``_execute``. At the
+10 s default it is 15 s, and a cut socket reaches the wait in milliseconds."""
+
+
+def _no_answer(deadline: float) -> Exception:
+    """The error a statement that missed its deadline is reported as."""
+    import psycopg
+
+    return psycopg.OperationalError(
+        f"no answer within {deadline:g}s; connection dropped")
+
+
+MAX_STATEMENT_BYTES = 512 * 1024
+"""The most one mirror statement may carry, on the wire.
+
+Every statement now has a deadline (``statement_timeout_s``), and the deadline
+counts the send as well as the wait: ``_execute``'s timer is armed before
+``cur.execute`` starts sending, and psycopg's ``wait`` bounds the whole
+generator. A batch too large to cross the uplink inside it would be cut off,
+the cursor would not move, and the next cycle would build the same batch and be
+cut off again -- a table stalled for ever by a guard meant to protect the loop.
+Row widths are data, not code, so the batch is bounded by bytes here rather
+than trusted to stay small.
+
+512 KiB crosses a 1 Mbit/s uplink in 4.2 s, a quarter of the deadline. Measured
+on the live ledger 2026-09-23: the widest 500 consecutive rows the tail can
+send are 145.6 KiB of values (``rejection``); the widest 500 rows of any table,
+consecutive or not, 193.8 KiB. So today's batches go as one statement, as
+before. A single row wider than this is still sent, alone.
+"""
+
+_STATEMENT_HEADER_RESERVE = 8 * 1024
+"""Kept back from ``MAX_STATEMENT_BYTES`` for the SQL around the values: the
+column list and the ``ON CONFLICT ... DO UPDATE SET`` clause, 1,108 bytes for
+the widest mirrored table (``fill``, 20 columns), measured 2026-09-23."""
+
+
+def _wire_bytes(row: dict) -> int:
+    """An upper estimate of what one row adds to a multi-row INSERT.
+
+    Each value costs its text, a 4-byte length in the Bind message and a
+    ``$nnnnn, `` placeholder; each row adds ``(``, ``)`` and ``, ``.
+
+    Never raises: it runs outside ``_send``'s error handling, on the loop
+    thread, so a value it cannot size is sized by its ``str``.
+    """
+    total = 4
+    for v in row.values():
+        if v is None:
+            size = 0
+        elif isinstance(v, (bytes, bytearray, memoryview)):
+            size = len(v)
+        else:
+            try:
+                text = json.dumps(v) if isinstance(v, (dict, list)) else str(v)
+            except (TypeError, ValueError):
+                text = str(v)
+            size = len(text.encode("utf-8", "replace"))
+        total += size + 12
+    return total
+
+
+def _batches(payload: list[dict], max_rows: int,
+             max_bytes: int) -> list[list[dict]]:
+    """Split ``payload`` into statements of at most ``max_rows`` rows and
+    ``max_bytes`` estimated bytes, in order. Never an empty batch."""
+    out: list[list[dict]] = []
+    batch: list[dict] = []
+    size = 0
+    for row in payload:
+        n = _wire_bytes(row)
+        if batch and (len(batch) >= max_rows or size + n > max_bytes):
+            out.append(batch)
+            batch, size = [], 0
+        batch.append(row)
+        size += n
+    if batch:
+        out.append(batch)
+    return out
 
 
 LEDGER_BUDGET_ROWS = 500
@@ -398,7 +494,18 @@ class PostgresMirror:
     Enforced on the client, not with ``SET statement_timeout``: a server-side
     limit cannot bound a peer that has stopped answering, and a startup
     ``options`` parameter is something a transaction pooler may refuse outright,
-    which would fail every dial to make a timeout."""
+    which would fail every dial to make a timeout.
+
+    The deadline counts the send as well as the wait, so the statements the
+    tail builds are bounded by ``MAX_STATEMENT_BYTES`` (512 KiB, 4.2 s on a
+    1 Mbit/s uplink) to fit inside it. From the live ledger 2026-09-23 the
+    largest is 145.6 KiB of values (``rejection``, 500 consecutive rows), about
+    183 KiB with framing by ``_wire_bytes``'s estimate and 1.5 s at 1 Mbit/s.
+
+    Statements made on ``_conn`` outside the mirror's own methods (the settings
+    table's reads and purges at boot, the settings clear) do not pass through
+    ``_execute``; ``_bound_statements`` gives them a backstop of
+    ``STATEMENT_BACKSTOP_FACTOR`` times this."""
     retry_base_s: float = 60.0
     """One cycle. Dialling a dead endpoint more often than the loop runs cannot
     make the mirror catch up any sooner, and each attempt is paid for out of the
@@ -442,6 +549,8 @@ class PostgresMirror:
     _cursors: dict = field(default_factory=dict)
     _cursors_loaded: bool = False
     _was_connected: bool = False
+    _stalls: int = 0
+    """Consecutive statements that missed the deadline; backs the breaker off."""
 
     def __post_init__(self) -> None:
         if self.dsn is None:
@@ -479,7 +588,15 @@ class PostgresMirror:
         try:
             self._conn = psycopg.connect(
                 self.dsn, prepare_threshold=None,
-                connect_timeout=self.connect_timeout_s, autocommit=True)
+                connect_timeout=self.connect_timeout_s, autocommit=True,
+                # A peer that vanished while the connection sat idle between
+                # cycles is found in 35 s rather than the measured OS default
+                # of 7,200, so the next cycle fails fast instead of spending
+                # its statement deadline finding out.
+                keepalives=1, keepalives_idle=KEEPALIVE_IDLE_S,
+                keepalives_interval=KEEPALIVE_INTERVAL_S,
+                keepalives_count=KEEPALIVE_COUNT)
+            self._bound_statements(self._conn)
             self.failed_connects = 0
             self._retry_at = 0.0
             # A new backend may be a new schema. What Postgres has is asked on
@@ -512,6 +629,78 @@ class PostgresMirror:
             self._was_connected = False
             self._conn = None
             return False
+
+    def _bound_statements(self, conn: Any) -> None:
+        """Give every statement on ``conn`` a wall-clock backstop.
+
+        The mirror's own statements go through ``_execute``, whose timer cuts
+        the socket at ``statement_timeout_s``. Three do not: the settings
+        table's read and purge at boot (``config_table._from_postgres`` and
+        ``purge_excluded``) and ``config_sync.clear_rows`` execute on ``_conn``
+        directly, and against a silent Postgres they waited as long as the
+        socket did -- a boot that hangs rather than falling back to the local
+        settings cache.
+
+        psycopg drives each statement through ``Connection.wait``, which takes
+        a total ``timeout`` that nothing in psycopg passes for a query. Wrapping
+        it on this one connection bounds every statement made through it with
+        no change at any call site. The backstop is
+        ``STATEMENT_BACKSTOP_FACTOR`` times the ``_execute`` deadline, read at
+        each call, so on the mirror's own statements the timer always fires
+        first and this re-raises its error untouched.
+
+        On expiry the connection is closed, not reused: its reply may still
+        arrive, and the next statement would read it as its own. Callers
+        already treat a closed connection as "stop and let the breaker decide".
+        """
+        wait = getattr(conn, "wait", None)
+        if wait is None:
+            return
+        try:
+            bounded_ok = "timeout" in inspect.signature(wait).parameters
+        except (TypeError, ValueError):
+            bounded_ok = False
+        if not bounded_ok:
+            # Said, not assumed: an older psycopg without the parameter would
+            # fail every statement if it were passed, which is worse.
+            self._note_error("psycopg cannot bound a statement; "
+                             "a silent Postgres can hold the loop")
+            log.warning("this psycopg has no wait timeout; mirror statements "
+                        "are unbounded")
+            return
+        def bounded(gen: Any, *args: Any, **kwargs: Any) -> Any:
+            deadline = self.statement_timeout_s * STATEMENT_BACKSTOP_FACTOR
+            if len(args) < 2 and kwargs.get("timeout") is None:
+                kwargs["timeout"] = deadline
+            started = time.monotonic()
+            try:
+                result = wait(gen, *args, **kwargs)
+            except Exception as exc:
+                if time.monotonic() - started < deadline:
+                    raise
+                self._abandon(conn, deadline)
+                raise _no_answer(deadline) from exc
+            self._stalls = 0
+            return result
+
+        conn.wait = bounded
+
+    def _abandon(self, conn: Any, deadline: float) -> None:
+        """Drop a connection that did not answer, and hold off redialling it."""
+        with contextlib.suppress(Exception):
+            conn.close()
+        # `_conn` keeps the closed object rather than becoming None: `_send`
+        # and `drain` look at `.closed` to stop, and None reads as "open".
+        self._stalls += 1
+        wait = min(self.retry_base_s * (2 ** (self._stalls - 1)),
+                   self.retry_cap_s)
+        self._retry_at = self.clock() + wait
+        self._was_connected = False
+        self._note_error(f"statement: no answer within {deadline:g}s; "
+                         f"connection dropped, holding off {wait:.0f}s")
+        log.warning("Postgres mirror gave no answer within %gs; dropped the "
+                     "connection and holding off %.0fs, the trade record is on "
+                     "local disk", deadline, wait)
 
     def close(self) -> None:
         if self._conn is not None:
@@ -681,6 +870,10 @@ class PostgresMirror:
 
     # -------------------------------------------------------- what PG really has
     def _query(self, sql: str) -> list | None:
+        if self._conn is None or getattr(self._conn, "closed", False):
+            # Dropped earlier this cycle. Asking it again only overwrites the
+            # reason on the panel with "the connection is closed".
+            return None
         try:
             with self._lock, self._conn.cursor() as cur:
                 self._execute(cur, sql)
@@ -953,11 +1146,12 @@ class PostgresMirror:
         worse outcome than stopping and saying so.
         """
         # Bounded so one statement stays inside Postgres' 65,535-parameter
-        # limit with room to spare.
+        # limit with room to spare, and inside the statement deadline on a
+        # slow uplink (`MAX_STATEMENT_BYTES`).
         chunk = max(1, 5000 // max(1, len(payload[0])))
         sent = 0
-        for start in range(0, len(payload), chunk):
-            batch = payload[start:start + chunk]
+        for batch in _batches(payload, chunk,
+                              MAX_STATEMENT_BYTES - _STATEMENT_HEADER_RESERVE):
             try:
                 self._insert_many(spec.table, batch, key, spec.refresh)
                 self.stalled.pop(spec.table, None)
