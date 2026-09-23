@@ -85,9 +85,19 @@ def earned_confidence(
     try:
         n = int(performance.get("n") or 0)
         wins = int(performance.get("wins") or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError: `json.loads` accepts `Infinity`, and `int(inf)` raises
+        # it -- a corrupt calibration file made "never raises" false.
         return Earned(prior, prior, False,
                       f"{path}: its record will not parse, so it acts on its prior", 0)
+    if n < 0 or wins < 0 or wins > n:
+        # A record that cannot be true. `calibrate` counts `wins` from the same
+        # rows as `n`, so only a corrupt or hand-edited file gets here -- and
+        # without this, 45 wins from 30 trades read as a 138.6% lower bound and
+        # promoted the path to the ceiling, while negative wins demoted it to 0.
+        return Earned(prior, prior, False,
+                      f"{path}: its record is inconsistent (wins={wins}, n={n}), "
+                      f"so it acts on its prior", 0)
 
     if n < MIN_INDEPENDENT:
         # Deliberately still trading. A strategy capped to nothing below the
