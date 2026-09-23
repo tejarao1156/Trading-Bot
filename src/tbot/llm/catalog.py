@@ -94,9 +94,17 @@ def parse_free_models(payload: object) -> list[ModelSpec]:
             continue
         arch = entry.get("architecture") or {}
         outputs = arch.get("output_modalities") if isinstance(arch, dict) else None
-        if outputs is not None and list(outputs) != ["text"]:
+        # A non-list output field is an output kind we cannot confirm is text,
+        # so the entry is skipped. ``list(7)`` used to raise here instead.
+        if outputs is not None and (not isinstance(outputs, list)
+                                    or outputs != ["text"]):
             continue
-        params = set(entry.get("supported_parameters") or [])
+        # Only string parameter names count. A dict or a scalar used to raise
+        # TypeError out of ``set()``, through refresh and ``build()``, and kill
+        # every boot; unreadable support is unknown, so JSON is not claimed.
+        raw_params = entry.get("supported_parameters")
+        params = ({p for p in raw_params if isinstance(p, str)}
+                  if isinstance(raw_params, list) else set())
         context = entry.get("context_length")
         out.append(ModelSpec(
             model_id=model_id,
@@ -128,7 +136,10 @@ def fetch_free_models(
                         resp.status_code)
             return None
         models = parse_free_models(resp.json())
-    except (httpx.HTTPError, ValueError) as exc:
+    # TypeError and AttributeError are the backstop for a payload shape the
+    # parser does not foresee: this runs at boot, where a raise is a launchd
+    # crash loop, and an unreadable catalogue is "unknown", not a crash.
+    except (httpx.HTTPError, ValueError, TypeError, AttributeError) as exc:
         log.warning("model catalogue unreachable (%s); the previous roster stands",
                     type(exc).__name__)
         return None
