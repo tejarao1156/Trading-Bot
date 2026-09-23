@@ -61,10 +61,19 @@ def test_install_said_installed_while_launchctl_load_had_failed(launchd):
 
 
 def test_install_said_installed_while_launchctl_load_exited_non_zero(launchd):
+    """The exit status on its own decides, even when launchctl prints nothing.
+
+    The output here deliberately says nothing -- no "failed" to find -- so only
+    the returncode check can catch it. With that check removed, install
+    returned the path and the CLI printed "installed".
+    """
     answers, _ran = launchd
-    answers["load"] = (5, "", "Bootstrap failed: 5: Input/output error\n")
-    with pytest.raises(service.ServiceLoadFailed):
+    answers["load"] = (5, "", "")
+    with pytest.raises(service.ServiceLoadFailed) as exc:
         _install()
+    assert "launchctl exited 5" in str(exc.value), (
+        "a silent refusal still names what launchctl answered")
+    assert service.plist_path().exists(), "the job definition is kept"
 
 
 def test_a_first_install_is_not_refused_because_there_was_nothing_to_unload(
@@ -81,11 +90,6 @@ def test_a_first_install_is_not_refused_because_there_was_nothing_to_unload(
     path = _install()
     assert path == service.plist_path() and path.exists()
     assert [argv[1] for argv in ran] == ["unload", "load"]
-
-
-def test_a_clean_reinstall_still_returns_the_path(launchd):
-    path = _install()
-    assert path.exists()
 
 
 # ------------------------------------------ a path with '&' broke the plist
