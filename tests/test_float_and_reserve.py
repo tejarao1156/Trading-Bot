@@ -335,8 +335,8 @@ def test_the_float_is_what_the_book_is_seeded_with():
     assert pf.reserve == pytest.approx(0.0)
 
 
-def test_the_daily_brake_cannot_stop_a_bleed_short_of_the_cumulative_halt():
-    """Two brakes that between them let the account bleed out.
+def test_the_brake_ordering_guard_overrode_the_shipped_values_it_claimed_to_check():
+    """Two brakes that between them let the account bleed out -- on shipped values.
 
     The daily kill switch resets with the Eastern date; the cumulative halt does
     not. Set the daily fraction *below* the cumulative one and a bad run never
@@ -345,15 +345,46 @@ def test_the_daily_brake_cannot_stop_a_bleed_short_of_the_cumulative_halt():
     float down 54%, and the halt that persists never armed, because no single
     day was allowed to reach it.
 
-    Equal is what makes that impossible: a day's loss of 50% of float equity
-    halves float equity, and float equity never exceeds the float by more than
-    an unrealised gain, so it lands at or below the halt level on the same
-    cycle.
+    The guard this replaces asserted ``kill >= halt`` on ``LIVE``, which
+    overrides BOTH keys to 0.50 first, so it compared 0.50 with 0.50 and could
+    not fail; while ``test_prod_profile`` asserted the opposite, ``kill <= halt``.
+    Neither read what ships. Moving prod's kill ceiling to 0.20 -- the exact
+    bleed pattern above, on real money -- passed both.
+
+    One ordering, for both profiles, read off ``load_config`` untouched:
+
+    * the day brake never waits longer than the cumulative one (``kill <= halt``),
+      or it is decorative;
+    * **prod holds them equal**, the documented reconciliation between the two
+      brakes (config.py records, measured, that equality narrows the bleed
+      rather than closing it, because the switch divides by post-loss equity);
+    * **paper is split on purpose** (0.50 daily, 0.80 cumulative since the
+      2026-09-15 paper/prod split), so there the bleed is possible and the
+      consecutive-losing-days halt is what stops it. That needs a day the kill
+      switch stopped to count as a losing day, so -- a necessary condition, not
+      a sufficient one -- the streak's fraction must sit below the kill
+      switch's and the streak must be armed.
     """
-    cfg = dict(LIVE)
-    assert cfg["kill_switch_daily_loss_fraction"] >= cfg["drawdown_halt_fraction"], (
-        "a daily brake below the cumulative halt stops the bleed short of it "
-        "and then lets it resume in the morning")
+    paper = load_config(env={})
+    prod = load_config(env={"TBOT_PROFILE": "prod"})
+    for name, cfg in (("paper", paper), ("prod", prod)):
+        kill = cfg["kill_switch_daily_loss_fraction"]
+        halt = cfg["drawdown_halt_fraction"]
+        assert 0 < kill <= halt, (
+            f"{name}: daily {kill} against cumulative {halt}; a day brake above "
+            f"the cumulative one never fires first and is decorative")
+    assert prod["kill_switch_daily_loss_fraction"] == prod["drawdown_halt_fraction"], (
+        "prod's daily brake sits below its cumulative halt, so a run of stopped "
+        "days bleeds real money past the halt without ever arming it")
+    if paper["kill_switch_daily_loss_fraction"] < paper["drawdown_halt_fraction"]:
+        streak = paper["consecutive_loss_day_fraction"]
+        assert paper["consecutive_loss_days"] >= 1, (
+            "paper's brakes are split and the losing-streak halt is disabled, "
+            "so nothing stops the bleed the split permits")
+        assert 0 < streak < paper["kill_switch_daily_loss_fraction"], (
+            f"a day the kill switch stopped does not count as a losing day "
+            f"({streak} of the float to qualify), so the streak halt cannot see "
+            f"the bleed the split permits")
 
 
 def test_the_drawdown_halt_fraction_is_a_real_limit_and_cannot_be_disabled_by_a_row():

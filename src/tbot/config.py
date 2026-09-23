@@ -8,12 +8,22 @@ did not intend, which is the failure mode this guards against.
 
 Empty strings are ignored, because an unset variable in a ``.env`` file arrives
 as ``""`` and must not clobber a default.
+
+A value that *parses* and means nothing -- ``nan``, a negative count, a zero
+cadence, ``csh`` for an account type, ``3pm`` for a clock time -- is a second
+class, and it does **not** raise. :func:`load_config` runs at boot, in the
+dashboard and inside default factories, and a raise added there is a launchd
+restart loop for as long as the ``.env`` is wrong. Such a value is refused at
+ERROR naming the variable, and the shipped default (or, for the account type,
+the stricter reading) stands in its place. See :func:`_refuse_meaningless`.
 """
 
 from __future__ import annotations
 
 import logging
+import math
 import os
+import re
 from collections.abc import Mapping
 from typing import Any
 
@@ -515,7 +525,18 @@ DEFAULTS: dict[str, Any] = {
     # and does not clear 0.40 either.
     #
     # Ignored entirely once learning_mode is false, where the operator's 0.75
-    # stands. Confidence itself is no longer a constant per strategy either --
+    # stands. **Prod does not change it.** Learning stays on permanently at the
+    # operator's request and `PROD_CEILINGS` clamps only keys where lower is
+    # safer, so a prod host acts at this 0.40 too -- the desk AND the opening
+    # drive, which `app._opening_drive_intents` compares to the same threshold.
+    # A prod floor of 0.75 was proposed (audit W4, 2026-09-23) and not built:
+    # the drive's prior is `OPENING_DRIVE_CONFIDENCE` 0.55, which its graded
+    # record can move only past the sample floor, so that floor would stop the
+    # one strategy prod is designed around ("one contract, once a day") and
+    # prod would trade nothing. Which bar real money acts at is the operator's
+    # decision, and it is open.
+    #
+    # Confidence itself is no longer a constant per strategy either --
     # see `tbot.learning.earned`, which lets a path's own graded record move
     # what it acts on, upward only through a Wilson lower bound.
     "learning_act_threshold": 0.40,
@@ -542,8 +563,20 @@ DEFAULTS: dict[str, Any] = {
     # 0.80 of the threshold in force, so lowering the bar cannot leave this
     # standing above it and raising this by hand cannot lift it past the bar.
     "chart_cap": 0.35,
-    # 50%, and it is set **equal to `drawdown_halt_fraction` on purpose**, which
-    # is the whole reconciliation between the two brakes.
+    # 50%. In PROD it is **equal to `drawdown_halt_fraction`** (both clamped to
+    # 0.30 by `PROD_CEILINGS`), which is the whole reconciliation between the
+    # two brakes. On PAPER it is not: since the 2026-09-15 paper/prod split the
+    # paper halt is 0.80 so a learning run is not truncated on money it has
+    # already decided it can lose, and this stays 0.50. So on paper the bleed
+    # described below IS possible -- a day stopped by this switch leaves float
+    # equity well above the 0.80 halt's level, and the next day resets it --
+    # and what stops it
+    # is the consecutive-losing-days halt below, whose 0.10 of the float sits
+    # well under what trips this switch, so a stopped day normally qualifies.
+    # `test_the_brake_ordering_guard_overrode_the_shipped_values_it_claimed_to_check`
+    # holds that ordering on the shipped values of both profiles.
+    #
+    # Why equal is the design where the halt must not be outrun:
     #
     # They are different controls. This one is daily: it halts when the day's
     # realised loss plus friction reaches this fraction of *float equity*, and
@@ -559,13 +592,24 @@ DEFAULTS: dict[str, Any] = {
     # day was allowed to reach it. Two brakes that between them let the account
     # bleed out is worse than either alone.
     #
-    # At 0.50 the daily brake cannot stop short of the halt. A day's loss of 50%
+    # At equal fractions (0.50 / 0.50 when this was written) the argument was
+    # that the daily brake cannot stop short of the halt. A day's loss of 50%
     # of float equity leaves float equity halved, and float equity never exceeds
     # the float by more than an unrealised gain, so halving it lands at or below
     # `float x 0.50` -- the cumulative halt level -- and the halt latches on the
     # same cycle. The daily switch is then what it should be: the thing that
     # stops the *rest of today* in the cases the cumulative halt does not cover,
     # and never the thing that hides a drawdown from it.
+    #
+    # RECORDED CONTRADICTION, 2026-09-23, not yet settled: that arithmetic
+    # divides the day's loss by the equity the day STARTED with, and
+    # `Engine._kill_switch` divides it by float equity AFTER the loss
+    # (`Portfolio.day_loss_fraction(day, equity=float_equity(marks))`), so a
+    # fraction k fires at k/(1+k) of the starting equity. Measured on a fresh
+    # $1,000 prod book: one round trip 3.00 -> 0.60 loses $240, reads 0.316
+    # against the 0.30 switch and fires, while float equity $760 is still above
+    # the $700 halt level and `breached` is False. Equal fractions narrow the
+    # bleed; they do not close it.
     #
     # `config_table.BOUNDS` caps this key at 0.50, so it cannot be raised above
     # the halt from a settings row either.
@@ -961,6 +1005,17 @@ of the move -- against twenty on stage, which is not a target but the absence of
 one.
 """
 
+_PROD_BRAKES = frozenset({"drawdown_halt_fraction",
+                          "kill_switch_daily_loss_fraction"})
+"""The prod ceilings where zero or less means *no limit* rather than a tight one.
+
+``drawdown.float_state`` puts the halt level at minus infinity unless
+``fraction > 0``, and ``Engine._kill_switch`` fires only on
+``lost >= fraction > 0``. On paper zero is the host's documented way to switch
+the halt off; on prod it is the loosest value there is, and the clamp treats it
+as such.
+"""
+
 _BOOL_TRUE = frozenset({"true", "1", "yes", "on"})
 _BOOL_FALSE = frozenset({"false", "0", "no", "off"})
 
@@ -988,6 +1043,72 @@ def _coerce(env_name: str, raw: str, reference: Any) -> Any:
         except ValueError as exc:
             raise ConfigError(f"{env_name}={raw!r} is not a number.") from exc
     return raw
+
+
+_ACCOUNT_TYPES = frozenset({"margin", "cash"})
+_CLOCK = re.compile(r"^\s*([01]?\d|2[0-3]):([0-5]\d)\s*$")
+_POSITIVE_ONLY = frozenset({"cycle_seconds"})
+"""Keys where zero has no reading at all. ``cycle_seconds=0`` is a spin loop.
+
+Deliberately short. Zero is a legitimate host instruction for most keys --
+``drawdown_halt_fraction`` and ``kill_switch_daily_loss_fraction`` 0 switch a
+brake off on paper, ``max_trades_per_day`` 0 stops the desk -- and refusing it
+would put the shipped default, often a LOOSER number, in place of what the
+operator wrote.
+"""
+
+
+def _refuse_meaningless(env_name: str, key: str, value: Any) -> Any:
+    """Return ``value``, or what stands in for it when it parses and means nothing.
+
+    ``config_table.BOUNDS`` is **not** applied here. It is the range a shared
+    settings row may ask for, and the host is allowed more than a row: a $50
+    float, a one-second cadence and a zero brake all have a reading, and
+    clamping them to a row's floor would loosen some of them. Refused here is
+    only what no reading can be given:
+
+    * a non-finite number -- every comparison against NaN is False, which is how
+      ``nan`` switched the drawdown halt off (``fraction > 0``);
+    * a negative number -- no numeric key in :data:`DEFAULTS` has a meaning
+      below zero;
+    * zero for a key in :data:`_POSITIVE_ONLY`;
+    * an account type that is neither ``margin`` nor ``cash``. R1 asks
+      ``account_type == "cash"``, so ``csh`` was a margin account that proposed
+      spreads a cash venue refuses. It is read as ``cash``: the reading that can
+      only refuse a spread, never propose one the account cannot hold;
+    * an ``expiry_no_open_after`` that is not ``HH:MM`` -- R11 ints both halves
+      at trade time, so ``3pm`` loaded and failed inside the risk engine.
+
+    Never raises, and logs at ERROR, because the ``.env`` is what to repair.
+    """
+    default = DEFAULTS[key]
+    replacement: Any = default
+    if isinstance(default, bool):
+        return value
+    if isinstance(default, (int, float)):
+        if not math.isfinite(value):
+            why = "is not a finite number"
+        elif value < 0:
+            why = "is negative, and no setting here has a meaning below zero"
+        elif value == 0 and key in _POSITIVE_ONLY:
+            why = "is zero, which for this key is a loop with no wait in it"
+        else:
+            return value
+    elif key == "account_type":
+        normal = str(value).strip().lower()
+        if normal in _ACCOUNT_TYPES:
+            return normal
+        why = f"is not one of {sorted(_ACCOUNT_TYPES)}"
+        replacement = "cash"
+    elif key == "expiry_no_open_after":
+        if _CLOCK.match(str(value)):
+            return value
+        why = "is not a 24-hour HH:MM clock time"
+    else:
+        return value
+    log.error("%s=%r %s; using %r instead. Repair the environment -- this is "
+              "refused, not obeyed", env_name, value, why, replacement)
+    return replacement
 
 
 def env_set_keys(env: dict[str, str] | None = None) -> frozenset[str]:
@@ -1087,7 +1208,8 @@ def load_config(env: dict[str, str] | None = None) -> dict[str, Any]:
         raw = source[env_name]
         if raw == "":
             continue
-        cfg[key] = _coerce(env_name, raw, DEFAULTS[key])
+        cfg[key] = _refuse_meaningless(
+            env_name, key, _coerce(env_name, raw, DEFAULTS[key]))
 
     if not cfg["sqlite_path"]:
         cfg["sqlite_path"] = os.path.join(cfg["data_dir"], "tbot.sqlite3")
@@ -1129,7 +1251,17 @@ def enforce_profile(cfg: dict[str, Any],
             return cfg
         for key, ceiling in PROD_CEILINGS.items():
             asked = cfg.get(key)
-            if isinstance(asked, (int, float)) and asked > ceiling:
+            if not isinstance(asked, (int, float)):
+                continue
+            # `asked > ceiling` alone is False for NaN and for every negative
+            # number, and on the two brakes both of those mean NO limit: the
+            # halt level becomes minus infinity and the kill switch asks
+            # `lost >= fraction > 0`. So nan, 0 and -0.3 on a prod host switched
+            # them off without a word while inf was clamped. Zero stays a real
+            # value for the counts, where it is the tightest setting there is.
+            loose = (not math.isfinite(asked) or asked > ceiling
+                     or (key in _PROD_BRAKES and asked <= 0))
+            if loose:
                 log.warning(
                     "prod: %s=%s is looser than the %s ceiling; using %s. Prod "
                     "limits may be tightened, never widened", key, asked,

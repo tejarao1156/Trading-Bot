@@ -17,6 +17,7 @@ from tbot.config import (
     PROD_CEILINGS,
     REAL_MONEY_VENUES,
     active_profile,
+    enforce_profile,
     load_config,
     real_money_venues,
 )
@@ -84,6 +85,66 @@ def test_prod_may_be_tightened_but_never_widened():
     tight = load_config({"TBOT_PROFILE": "prod",
                          "TBOT_DRAWDOWN_HALT_FRACTION": "0.1"})
     assert tight["drawdown_halt_fraction"] == 0.10, "a stricter operator value was ignored"
+
+
+# The two brakes, where zero or less is not a tighter limit but no limit: the
+# drawdown halt's level becomes minus infinity (`drawdown.float_state`) and the
+# kill switch asks `lost >= fraction > 0` (`engine._kill_switch`).
+_BRAKES = ("drawdown_halt_fraction", "kill_switch_daily_loss_fraction")
+
+
+def test_the_prod_clamp_let_nan_and_a_sign_typo_switch_the_brakes_off():
+    """`asked > ceiling` is False for NaN and for every negative number.
+
+    Measured before the fix: on a prod host `nan`, `-0.3` and `0` for either
+    brake came back unchanged and unlogged, while `inf` was clamped. So the one
+    profile documented as "cannot be widened by a typo" had its cumulative halt
+    and its daily kill switch switched off by one, and NaN on the exposure
+    fraction switched R15 off too (`deployed + debit > equity * nan` is never
+    True). Tested on `enforce_profile` directly, because it is also what
+    `config_sync.apply_overlay` runs after the settings table has had its say.
+    """
+    prod = {"TBOT_PROFILE": "prod"}
+    for key in _BRAKES:
+        for bad in (float("nan"), -0.3, 0.0, float("-inf")):
+            cfg = enforce_profile({**DEFAULTS, key: bad}, prod)
+            assert cfg[key] == PROD_CEILINGS[key], f"{key}={bad!r} survived prod"
+    for key, ceiling in PROD_CEILINGS.items():
+        cfg = enforce_profile({**DEFAULTS, key: float("nan")}, prod)
+        assert cfg[key] == ceiling, f"{key}=nan survived prod"
+
+
+def test_the_prod_clamp_let_nan_and_a_sign_typo_through_the_environment():
+    """The same typo as an operator types it, end to end through `load_config`."""
+    for key in (*_BRAKES, "max_total_exposure_fraction"):
+        for raw in ("nan", "-0.3"):
+            cfg = load_config({"TBOT_PROFILE": "prod",
+                               f"TBOT_{key.upper()}": raw})
+            assert cfg[key] == PROD_CEILINGS[key], f"{key}={raw} survived prod"
+    for key in _BRAKES:
+        cfg = load_config({"TBOT_PROFILE": "prod", f"TBOT_{key.upper()}": "0"})
+        assert cfg[key] == PROD_CEILINGS[key], (
+            f"{key}=0 is 'no limit', which is looser than any ceiling")
+
+
+def test_the_prod_brake_clamp_refused_a_legitimately_tighter_brake():
+    """Requirement zero: every value in (0, ceiling] is a tighter brake, and stands.
+
+    And the counts are untouched at zero, because zero positions or zero
+    exposure is the tightest a count can be, not a switch that turns it off.
+    """
+    for key in _BRAKES:
+        for tight in (0.01, 0.2, PROD_CEILINGS[key]):
+            cfg = enforce_profile({**DEFAULTS, key: tight}, {"TBOT_PROFILE": "prod"})
+            assert cfg[key] == tight, f"{key}={tight} was not kept"
+    cfg = enforce_profile({**DEFAULTS, "max_concurrent_positions": 0,
+                           "max_total_exposure_fraction": 0.0},
+                          {"TBOT_PROFILE": "prod"})
+    assert cfg["max_concurrent_positions"] == 0
+    assert cfg["max_total_exposure_fraction"] == 0.0
+    # And paper keeps the host's documented switch: zero disables its halt.
+    assert enforce_profile({**DEFAULTS, "drawdown_halt_fraction": 0.0},
+                           {})["drawdown_halt_fraction"] == 0.0
 
 
 def test_paper_is_still_allowed_to_be_loose():
