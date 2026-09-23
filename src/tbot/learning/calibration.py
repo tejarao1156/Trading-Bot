@@ -377,10 +377,29 @@ def tier_by_path(usable: list[Reflection], *,
     invented data, and provenance travels with the result it describes or it
     describes nothing.
     """
+    return _tier(_classified(usable, venue_of=venue_of,
+                             ledger_tier_of=ledger_tier_of))
+
+
+def _classified(usable: list[Reflection], *,
+                venue_of: dict[str, str] | None,
+                ledger_tier_of: dict[str, str] | None,
+                ) -> list[tuple[Reflection, str, bool, bool]]:
+    """Every lesson with its :func:`_classify` verdict, classified ONCE.
+
+    Once, because `_classify` logs every venue disagreement, and because the
+    path record and the calibrator's other arms must read one verdict per
+    lesson rather than two computations that could drift.
+    """
+    return [(r, *_classify(r, venue_of=venue_of, ledger_tier_of=ledger_tier_of))
+            for r in usable]
+
+
+def _tier(classified: list[tuple[Reflection, str, bool, bool]]
+          ) -> dict[str, dict]:
+    """:func:`tier_by_path` over lessons already classified."""
     out: dict[str, dict] = {}
-    for r in usable:
-        bucket, recovered, disagreed = _classify(
-            r, venue_of=venue_of, ledger_tier_of=ledger_tier_of)
+    for r, bucket, recovered, disagreed in classified:
         d = out.setdefault(r.carried_by, {
             GRADED: [], "venue_recovered": 0, "venue_disagreed": 0,
             **{b: 0 for b in SET_ASIDE_BUCKETS}})
@@ -477,8 +496,6 @@ def grade_paths(usable: list[Reflection], *,
     logged, rather than silently resolved: two stores contradicting each other
     about where money was executed is a finding, not a merge conflict.
     """
-    from tbot.research.metrics import wilson_interval
-
     # A lesson with NO venue at either store is excluded rather than assumed
     # live: unknown is not the favourable value, and every lesson written
     # before `Reflection.venue` existed carries None. What was set aside
@@ -486,8 +503,15 @@ def grade_paths(usable: list[Reflection], *,
     # never silently graded on a sample smaller than it appears, and the one
     # bucket an operator can do anything about is not merged into three they
     # cannot.
-    tiered = tier_by_path(usable, venue_of=venue_of,
-                          ledger_tier_of=ledger_tier_of)
+    return _grade(tier_by_path(usable, venue_of=venue_of,
+                               ledger_tier_of=ledger_tier_of),
+                  round_trip_net=round_trip_net)
+
+
+def _grade(tiered: dict[str, dict], *,
+           round_trip_net: dict[str, float] | None) -> dict[str, dict]:
+    """:func:`grade_paths` over a tiering already made, so one is made once."""
+    from tbot.research.metrics import wilson_interval
 
     out: dict[str, dict] = {}
     for path, bucket in tiered.items():
@@ -630,17 +654,44 @@ def calibrate(
     # two. The grading itself is :func:`grade_paths`, which lives outside this
     # function because the record AT REST needs exactly the same measurement --
     # see `LearningLoop.restate_path_performance`. One definition there too.
-    cal.path_performance.update(grade_paths(
-        usable, round_trip_net=round_trip_net, venue_of=venue_of,
-        ledger_tier_of=ledger_tier_of))
+    classified = _classified(usable, venue_of=venue_of,
+                             ledger_tier_of=ledger_tier_of)
+    cal.path_performance.update(
+        _grade(_tier(classified), round_trip_net=round_trip_net))
+
+    # The source, class and band arms read the SAME tiering. They looped over
+    # `usable`, so the tiering above bound one arm of four: MEASURED, 30
+    # simulator losers gave `path_performance == {}` beside "band:strong:
+    # raised from 0.90 to 0.95 on 30 observations", turned `is_learning` True,
+    # and would have moved a live source weight through
+    # `set_learned_reliability` had a source name matched. Tiers are never
+    # blended, in any arm.
+    #
+    # Every tier the lesson or the ledger ESTABLISHES as not-live is withheld:
+    # the simulator, a split-venue round trip, and a decision the ledger was
+    # asked about and holds no fills for. `set_aside_unasked` -- no venue on
+    # the lesson and no ledger passed at all -- is still learned from, as it
+    # was, and that is a stated residual rather than a judgement that it is
+    # live: the live caller always passes the ledger (`recalibrate` reads
+    # `ledger_tiers`), so it arises there only on a cycle whose ledger read
+    # failed, and only for lessons written before `Reflection.venue` existed.
+    # Withholding it too is the complete fix; it changes the fixtures of the
+    # calibrator's own unit tests, which predate venues, and is recorded as
+    # open rather than done here.
+    learns_from = (GRADED, SET_ASIDE_UNASKED)
+    learnable = {id(r) for r, bucket, _, _ in classified
+                 if bucket in learns_from}
+    learning = [r for r in usable if id(r) in learnable]
 
     # --- source reliability, from whether a source's news preceded a move -----
     refused: dict[str, int] = {}
     by_source: dict[str, list[Reflection]] = {}
+    # Over every usable lesson: a refusal is a diagnostic about the WRITER, and
+    # a factor name filed as a source is a defect whatever venue executed it.
     for r in usable:
         for s in r.sources:
             by_source.setdefault(s, []).append(r)
-    for source, rows in by_source.items():
+    for source, filed in by_source.items():
         if source not in prior_source_weights:
             # A name with no prior is not a source, and a weight learned for one
             # is not a measurement of anything.
@@ -665,8 +716,9 @@ def calibrate(
             # of an error. Refusing here makes it visible on the first cycle.
             # It cannot suppress a real source: the live caller passes
             # `dict(SOURCE_RELIABILITY)`, all 31 of them.
-            refused[source] = len(rows)
+            refused[source] = len(filed)
             continue
+        rows = [r for r in filed if id(r) in learnable]
         if len(rows) < MIN_SOURCE_SAMPLE:
             continue
         prior = prior_source_weights[source]
@@ -685,7 +737,7 @@ def calibrate(
 
     # --- event-class direction, where the record contradicts the prior --------
     by_class: dict[str, list[Reflection]] = {}
-    for r in usable:
+    for r in learning:
         by_class.setdefault(r.event_class, []).append(r)
     for cls, rows in by_class.items():
         if len(rows) < MIN_CLASS_SAMPLE:
@@ -705,7 +757,7 @@ def calibrate(
     # --- confidence bands, from hit rate by band -----------------------------
     if confidence_of:
         buckets: dict[str, list[Reflection]] = {}
-        for r in usable:
+        for r in learning:
             conf = confidence_of.get(r.decision_id)
             if conf is None:
                 continue
