@@ -261,3 +261,99 @@ def test_the_restatement_report_is_not_discarded_at_its_call_site():
         f"restate_path_performance() is called for its side effect at line(s) "
         f"{[n.lineno for n in bare]}; its report says what it changed and "
         f"nothing reads it")
+
+
+# ------------------------------------ BLIND-RUN-BCD-W5, survivors 29, 30, 31
+STATUS = {"live": True, "run_state": "live", "level": "L4",
+          "market_open": True, "dry_run": True}
+
+
+def _draw(tmp_path, lr: dict) -> dict:
+    from tests.page_harness import js, run_page
+
+    return run_page(f"""
+__responses={{'/api/status':{js(STATUS)}, '/api/learning':{js(lr)}}};
+await refresh();
+__out={{restate:__els['learnrestate'].innerHTML,
+        paths:__els['learnpaths'].innerHTML}};
+""", tmp_path=tmp_path)
+
+
+def test_a_restatement_that_never_ran_was_drawn_as_already_matching(ledger,
+                                                                    tmp_path):
+    """``restate_path_performance`` returns the same all-empty report from its
+    two early returns and from its ``except`` branch, with nothing marking it,
+    and the page reads an empty report as "the stored record already matches
+    the ledger" -- a verification claim made from a comparison that never
+    happened."""
+    loop = LearningLoop(path=tmp_path / "lessons.json", conn=ledger)
+    report = loop.restate_path_performance()
+    assert report["ran"] is False, "a restatement that could not run did not say so"
+    assert report["why"]
+
+    out = _draw(tmp_path, {"available": True, "adjustments": [], "summary": "",
+                           "restatement": report})
+    assert "already matches" not in out["restate"]
+    assert "did not run" in out["restate"]
+
+
+def test_a_restatement_that_ran_and_found_nothing_still_says_it_matches(tmp_path):
+    """The other direction: an empty report from a run that happened IS the
+    finding "the stored record already matches"."""
+    rep = {"restated": [], "unchanged": ["mean_reversion"], "unmeasurable": [],
+           "dropped_from_measurement": [], "saved": False, "ran": True,
+           "why": None}
+    out = _draw(tmp_path, {"available": True, "adjustments": [], "summary": "",
+                           "restatement": rep})
+    assert "already matches" in out["restate"]
+
+
+def test_the_restatement_renderer_was_guarded_by_a_substring_only(tmp_path):
+    """Survivor 30: renaming the element the renderer writes into passed all
+    537 page-reading tests. This one draws the $710.17 -> $228.67 rewrite and
+    reads it back off the element."""
+    rep = {"restated": [{"path": "mean_reversion", "was": 710.17, "now": 228.67,
+                         "source": "ledger", "n_was": 3, "n_now": 8}],
+           "unchanged": [], "unmeasurable": [], "dropped_from_measurement": [],
+           "saved": True, "ran": True, "why": None}
+    out = _draw(tmp_path, {"available": True, "adjustments": [], "summary": "",
+                           "restatement": rep})
+    assert "$710.17" in out["restate"] and "$228.67" in out["restate"]
+    assert "mean_reversion" in out["restate"]
+
+
+def test_the_provenance_cell_was_guarded_by_a_substring_only(tmp_path):
+    """Survivor 31: replacing the provenance cell with a constant passed every
+    page test. The cell is drawn here and read back."""
+    pp = {"opening_drive": {"n": 8, "wins": 3, "needs": 22,
+                            "net_after_costs": -59.64, "verdict": "insufficient",
+                            "venue_recovered": 5, "venue_disagreed": 1,
+                            "set_aside": 2, "set_aside_no_fills": 2}}
+    out = _draw(tmp_path, {"available": True, "adjustments": [], "summary": "",
+                           "path_performance": pp})
+    assert "5 tiered from the ledger" in out["paths"]
+    assert "2 no fills in the ledger" in out["paths"]
+    assert "venue disagreement" in out["paths"]
+
+
+def test_a_row_with_no_provenance_fields_claimed_all_recorded_in_its_lesson(
+        tmp_path):
+    """``Number(undefined)||0`` turned a legacy row's unknown provenance into
+    zero recovered, which the cell then drew as the positive claim "all
+    recorded in their own lesson"."""
+    pp = {"mean_reversion": {"n": 3, "wins": 2, "needs": 27,
+                             "net_after_costs": 228.67, "verdict": "insufficient"}}
+    out = _draw(tmp_path, {"available": True, "adjustments": [], "summary": "",
+                           "path_performance": pp})
+    assert "all recorded in their own lesson" not in out["paths"]
+    assert "provenance not recorded" in out["paths"]
+
+
+def test_a_row_that_recorded_zero_recovered_still_says_all_recorded(tmp_path):
+    """The other direction: a measured zero is a finding and keeps its words."""
+    pp = {"mean_reversion": {"n": 3, "wins": 2, "needs": 27,
+                             "net_after_costs": 228.67, "verdict": "insufficient",
+                             "venue_recovered": 0, "set_aside": 0}}
+    out = _draw(tmp_path, {"available": True, "adjustments": [], "summary": "",
+                           "path_performance": pp})
+    assert "all recorded in their own lesson" in out["paths"]

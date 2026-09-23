@@ -253,3 +253,79 @@ def test_a_fill_the_book_has_not_been_asked_about_is_visibly_pending(client):
     assert s["touch_unasked"] == 32, (
         "this ledger has no book of its own, so nothing can have been asked")
     assert "have not been asked about yet" in body["trades_note"]
+
+
+# ------------------------------------------- BLIND-RUN-BCD-W5, survivors 57/58
+def _one_order_client(tmp_path, *orders):
+    from tbot.storage.trades import record_order
+
+    conn = connect(tmp_path / "tbot.sqlite3")
+    migrate(conn)
+    for o in orders:
+        record_order(conn, o)
+    return TestClient(create_app(DashboardState(
+        config={"symbol": "TSLA", "capital": 1000.0, "dry_run": True},
+        portfolio=rebuild_portfolio(conn, 1000.0), conn=conn)))
+
+
+def test_a_two_lot_order_charged_each_one_lot_leg_the_whole_orders_residual(
+        tmp_path):
+    """``load_round_trips`` splits a 2-lot order into two 1-lot round trips;
+    ``_residual_usd`` summed every fill of the whole ORDER onto each leg, so the
+    rows summed to twice the served total. A 2-lot buy at 1.00 against a 1.10
+    limit is $20 of residual, $10 per contract."""
+    from tests.test_a_venue_discovered_fill_has_no_limit_so_its_residual_is_not_zero import (
+        order,
+    )
+
+    bought = dt.datetime(2026, 9, 18, 14, 0, tzinfo=dt.UTC)
+    client = _one_order_client(
+        tmp_path, order("in", qty=2, price=1.00, limit=1.10, at=bought),
+        order("out", qty=-2, price=1.50, limit=1.40,
+              at=bought + dt.timedelta(minutes=30)))
+    body = client.get("/api/webull").json()
+    trades = body["trades"]
+    assert len(trades) == 2 and all(t["quantity"] == 1 for t in trades)
+    for t in trades:
+        assert t["entry"]["residual_usd"] == pytest.approx(10.0), \
+            "a one-contract leg carried the two-contract order's residual"
+        assert t["exit"]["residual_usd"] == pytest.approx(10.0)
+    total = sum(t[h]["residual_usd"] for t in trades for h in ("entry", "exit"))
+    assert total == pytest.approx(body["slippage"]["limit_residual_usd"]), (
+        "the per-leg rows do not add up to the served total")
+
+
+def test_a_one_lot_order_keeps_its_whole_residual(tmp_path):
+    """The other direction: pro-rating a 1-lot order changes nothing."""
+    from tests.test_a_venue_discovered_fill_has_no_limit_so_its_residual_is_not_zero import (
+        order,
+    )
+
+    bought = dt.datetime(2026, 9, 18, 14, 0, tzinfo=dt.UTC)
+    client = _one_order_client(
+        tmp_path, order("in", qty=1, price=1.00, limit=1.10, at=bought),
+        order("out", qty=-1, price=1.50, limit=1.40,
+              at=bought + dt.timedelta(minutes=30)))
+    t = client.get("/api/webull").json()["trades"][0]
+    assert t["entry"]["residual_usd"] == pytest.approx(10.0)
+    assert t["exit"]["residual_usd"] == pytest.approx(10.0)
+
+
+def test_fills_with_no_limit_of_ours_printed_a_measured_zero_residual(tmp_path):
+    """Straight after a restart that adopted venue positions every fill can be
+    venue-discovered: fills > 0 and limit_known == 0. The note printed "0 of 1
+    recorded fills bettered the limit ... for $0.00 in total" -- an unmeasured
+    residual printed as a measured zero."""
+    from tests.test_a_venue_discovered_fill_has_no_limit_so_its_residual_is_not_zero import (
+        order,
+    )
+
+    client = _one_order_client(
+        tmp_path, order("found", qty=1, price=1.05, limit=0.01,
+                        discovered=True, meta={"reconciled": True}))
+    body = client.get("/api/webull").json()
+    s = body["slippage"]
+    assert s["fills"] == 1 and s["limit_known"] == 0
+    note = body["trades_note"]
+    assert "$0.00" not in note, "no measurable residual was printed as $0.00"
+    assert "carries a limit of ours" in note

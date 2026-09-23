@@ -590,6 +590,27 @@ const k=v=>v==null?"—":Math.abs(v)>=1000?(v/1000).toFixed(0)+"k":Number(v).toF
 const pct=v=>v==null?"—":(v*100).toFixed(0)+"%";
 const n=(v,d=0)=>v==null?"—":Number(v).toLocaleString(undefined,{maximumFractionDigits:d});
 const ago=s=>s==null?"—":s<60?Math.round(s)+"s":s<3600?Math.round(s/60)+"m":s<86400?Math.round(s/3600)+"h":Math.round(s/86400)+"d";
+// The market's clock, whatever the viewer's. The page is reachable through a
+// public tunnel, so a time drawn with a bare `toLocaleTimeString()` is drawn in
+// a zone nobody chose, unlabelled, beside Eastern times elsewhere -- and a UTC
+// ISO string sliced as text prints TOMORROW's date for anything after 20:00
+// Eastern (BLIND-RUN-BCD-W5, survivors 34, 35, 36). Every instant goes through
+// one of these two, and both say "ET".
+const ET_PARTS=(v,opts)=>{
+  const d=new Date(v); if(!v||isNaN(d)) return null;
+  const f=new Intl.DateTimeFormat("en-US",{timeZone:"America/New_York",
+    hour12:false,...opts}).formatToParts(d);
+  const g=t=>((f.find(p=>p.type===t)||{}).value||"").replace(/^24$/,"00");
+  return g;
+};
+function etStamp(v){
+  const g=ET_PARTS(v,{month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit"});
+  return g?`${g("month")}-${g("day")} ${g("hour")}:${g("minute")} ET`:"—";
+}
+function etTime(v){
+  const g=ET_PARTS(v,{hour:"2-digit",minute:"2-digit",second:"2-digit"});
+  return g?`${g("hour")}:${g("minute")}:${g("second")} ET`:"—";
+}
 function renderWatchlist(w){
   const tb=$("watchlist"); if(!tb) return;
   if(!w||!w.available){
@@ -926,6 +947,10 @@ function renderNewsToTrade(x){
 // would re-cast it into whatever zone the browser happens to be in, and the
 // market's clock is Eastern.
 function sessionChip(s,open){
+  // `null` is "no cycle has looked yet", not a measured "closed": the header
+  // read "market closed" through every startup, mid-session included
+  // (BLIND-RUN-BCD-W5, survivor 61).
+  if(open==null) return {text:"market state unknown — no cycle yet", cls:"warn"};
   const base = open ? "market open" : "market closed";
   if(!s) return {text:base, cls:open?"live":""};
   const close=String(s.close).slice(11,16);
@@ -1043,12 +1068,12 @@ function renderRefusals(d){
     +"A rule code here is a refusal to open, never a loss.";
   tb.innerHTML = rules.length ? rules.map(r=>
     `<tr><td>${esc(r.rule_code)}</td><td>${r.count}</td>`
-    +`<td class="muted">${esc(String(r.last_seen||"").slice(5,16).replace("T"," "))}</td>`
+    +`<td class="muted">${esc(etStamp(r.last_seen))}</td>`
     +`<td class="muted" style="font-size:10.5px">${esc(r.detail||"—")}</td></tr>`
   ).join("") : '<tr><td colspan="4" class="empty">nothing has been refused yet</td></tr>';
   $("refusalrecent").innerHTML=(d.recent||[]).map(r=>
     `<div style="font-size:10px;padding:1px 0" class="muted">`
-    +`${esc(String(r.as_of||"").slice(5,16).replace("T"," "))} `
+    +`${esc(etStamp(r.as_of))} `
     +`<b>${esc(r.rule_code)}</b>${r.symbol?" "+esc(r.symbol):""} `
     +`${esc(r.detail||"")}</div>`).join("");
 }
@@ -1105,7 +1130,10 @@ function renderPrecedent(d){
   const rows=(d.classes||[]).slice().sort((a,b)=>(b.sample||0)-(a.sample||0));
   const trusted=rows.filter(r=>r.trustworthy).length;
   $("t-prec").textContent=`${rows.length} classes · ${trusted} trustworthy`;
-  $("precnote").textContent=esc(d.summary||"")
+  // textContent, so NOT escaped first: `esc` then `textContent` printed
+  // "&amp;" literally (BLIND-RUN-BCD-W5, survivor 40). textContent is never
+  // parsed as markup, which is the escaping.
+  $("precnote").textContent=String(d.summary||"")
     +" Below the sample floor a rate is insufficient, not a finding, and the "
     +"row says so rather than showing a number that reads as one.";
   tb.innerHTML=rows.map(p=>{
@@ -1179,6 +1207,23 @@ function owner(o){
   return `<span style="color:#ff9d3d" title="${esc(o.detail||"")}">unknown</span>`;
 }
 
+// The Postgres mirror, off its own published reading. `/api/resilience` has
+// served `mirror` since the mirror got a status and this page never drew it, so
+// a mirror that had disconnected, fallen behind or started dropping rows looked
+// identical to a healthy one (BLIND-RUN-BCD-W5, survivor 23). Absent is
+// "nobody published a reading", never "healthy".
+function mirrorCell(m){
+  if(!m) return '<span class="muted">no reading published</span>';
+  if(!m.enabled) return '<span class="muted">off in this process</span>';
+  if(!m.connected)
+    return `<span style="color:#ff6b6b">disconnected — ${esc(m.last_error||"no error recorded")}</span>`
+      +(m.behind_rows?` <span class="muted">${Number(m.behind_rows)} behind</span>`:"");
+  const warn=(Number(m.behind_rows)||0)>0||(Number(m.dropped)||0)>0;
+  return `<span style="color:${warn?"#ff9d3d":"#5fd97a"}">connected</span> `
+    +`<span class="muted">${Number(m.behind_rows)||0} behind · `
+    +`${Number(m.dropped)||0} dropped</span>`;
+}
+
 function renderResilience(rs){
   const el=$("resilience"); if(!el) return;
   if(!rs){el.innerHTML='<dt>state</dt><dd class="muted">unknown</dd>';return}
@@ -1191,12 +1236,13 @@ function renderResilience(rs){
     ["idle", rs.idle_s!=null?rs.idle_s.toFixed(0)+"s":"—"],
     ["recoveries", rs.restarts??0],
     ["data dir", owner(rs.data_dir_owner)],
+    ["mirror", mirrorCell(rs.mirror)],
   ].map(([k,v])=>`<dt>${k}</dt><dd>${v}</dd>`).join("");
   const r=$("restarts");
   r.innerHTML=(rs.recent||[]).length
     ? rs.recent.slice().reverse().map(x=>
         `<div style="font-size:10.5px;padding:2px 0;border-bottom:1px solid #1c1c1c">
-          <span class="muted">${new Date(x.at).toLocaleTimeString()}</span>
+          <span class="muted">${esc(etTime(x.at))}</span>
           #${x.attempt} · ${esc(x.reason)}</div>`).join("")
     : '<div class="muted" style="font-size:10.5px">nothing has failed yet</div>';
 }
@@ -1206,7 +1252,9 @@ function renderResilience(rs){
 // planned feature gets read as working, and this repository has already shipped
 // three subsystems — the reflection log, the calibrator, the news clusters the
 // proposer ignored — that were built, tested and never called.
-const FEATURE_COLOUR={LIVE:"#5fd97a",BUILDING:"#ff9d3d"};
+// DOWN is switched on and not working -- a disconnected mirror, a lab whose
+// cycle count stopped -- and it is the one state that must look like a fault.
+const FEATURE_COLOUR={LIVE:"#5fd97a",BUILDING:"#ff9d3d",DOWN:"#ff6b6b"};
 // Not `money`: that already exists at the top of this script and formats an
 // unsigned amount. A second `function money` in the same scope is a redeclare,
 // which is a parse error that blanks every panel -- the exact failure a
@@ -1257,8 +1305,17 @@ function renderPnl(d){
   }
   $("t-days").textContent=`${days.length} session${days.length===1?"":"s"}`;
   tb.innerHTML=days.map(x=>{
-    const c=x.net>0?"pos":x.net<0?"neg":"muted";
-    return `<tr><td>${x.day}</td><td>${x.trades}</td><td>${x.wins}</td>`
+    // The day's TIER, beside its net. `by_day` sums every round trip of the
+    // session, and a session holding recorded and simulated trips serves
+    // `tier: null` with the tiers listed -- which this drew as one coloured
+    // result, under chips that say tiers are never added (BLIND-RUN-BCD-W5,
+    // survivor 25). A blended or unrecorded day is muted and named.
+    const recorded=x.tier==="recorded";
+    const tier=x.tier==null
+      ? `mixed: ${esc((x.tiers||[]).join("+")||"unknown")}` : esc(String(x.tier));
+    const c=!recorded?"muted":x.net>0?"pos":x.net<0?"neg":"muted";
+    return `<tr><td>${x.day} <span class="muted" style="font-size:9.5px">${tier}</span></td>`
+      +`<td>${x.trades}</td><td>${x.wins}</td>`
       +`<td class="muted">${signed(x.gross)}</td>`
       +`<td class="muted">-$${(x.fees||0).toFixed(2)}</td>`
       +`<td class="${c}">${signed(x.net)}</td></tr>`;
@@ -1308,7 +1365,21 @@ function whyList(pairs){
 
 function renderTrades(d){
   const tb=$("trades"); if(!tb) return;
-  const rows=(d&&d.trades)||null;
+  // Three answers, not one. A read that failed, and a ledger that is not
+  // attached, were both drawn "no closed trades yet" -- a statement about the
+  // account made from a read that never happened (BLIND-RUN-BCD-W5,
+  // survivor 18).
+  if(!d){
+    tb.innerHTML='<tr><td colspan="8" class="empty">/api/trades did not answer '
+      +'— nothing here is current</td></tr>';
+    $("tradesnote").textContent=""; return;
+  }
+  if(d.available===false){
+    tb.innerHTML=`<tr><td colspan="8" class="empty">${esc(d.note||"trade ledger unavailable")}`
+      +` — not "no trades"</td></tr>`;
+    $("tradesnote").textContent=""; return;
+  }
+  const rows=d.trades||null;
   if(!rows||!rows.length){
     tb.innerHTML='<tr><td colspan="8" class="empty">no closed trades yet</td></tr>';
     $("tradesnote").textContent=""; return;
@@ -1318,12 +1389,19 @@ function renderTrades(d){
     +"the entry was made on, and the exit rule that fired with its own numbers. "
     +"Neither is reconstructed here.";
   tb.innerHTML=rows.map((t,i)=>{
-    const c=t.net>0?"pos":t.net<0?"neg":"muted";
+    // A cross-venue artifact is held apart from the record, and the row says
+    // so where a human looks first -- `as_row` serves `artifact` and
+    // `why_held_apart` for exactly that, and neither was drawn, so these read
+    // as ordinary wins and losses (BLIND-RUN-BCD-W5, survivor 27).
+    const art=!!t.artifact;
+    const c=art?"muted":t.net>0?"pos":t.net<0?"neg":"muted";
     const b=t.why_bought||{}, sold=t.why_sold||{};
     const held=t.held_minutes<90 ? `${Math.round(t.held_minutes)}m`
       : `${(t.held_minutes/60).toFixed(1)}h`;
     const conf=b.confidence==null?null:Number(b.confidence).toFixed(3);
     const why=whyList([
+      // Why this row is not in the record, before anything else about it.
+      ["held apart", art?esc(t.why_held_apart||String(t.artifact)):null],
       // A fact about the whole trade rather than about either half, so it
       // leads. "entry->exit" when the two halves disagree.
       ["venue", esc(t.venue||"unknown")],
@@ -1347,8 +1425,8 @@ function renderTrades(d){
     // A round trip is two executions. `t.venue` is the one venue when both
     // halves agree and "entry->exit" when they do not, because naming one of
     // the two would be false about the other half of the trade.
-    return `<tr class="trade" data-i="${i}"><td class="caret">+</td>`
-      +`<td>${esc(t.occ_symbol)}</td>`
+    return `<tr class="trade${art?" muted":""}" data-i="${i}"><td class="caret">+</td>`
+      +`<td>${esc(t.occ_symbol)}${art?' <span class="muted">held apart</span>':""}</td>`
       +`<td class="muted">${esc(t.venue||"unknown")}</td>`
       +`<td>$${t.entry_price.toFixed(2)}</td>`
       +`<td>$${t.exit_price.toFixed(2)}</td><td class="muted">${held}</td>`
@@ -1430,15 +1508,23 @@ function renderProtection(p){
 
   if(ban){
     if(exposed.length||unheld.length){
-      const bad=exposed.some(r=>r.alarm_level==="bad")||unheld.length>0;
+      // `bad` needs an exposed row that is bad. An unheld sell alone used to
+      // select the "N OPEN POSITIONS ARE NOT CONFIRMED PROTECTED" wording with
+      // N = 0 on a flat book, so the banner's own headline contradicted the
+      // phantom short it was raised for (BLIND-RUN-BCD-W5, survivor 46).
+      const bad=exposed.some(r=>r.alarm_level==="bad");
       ban.className="halt on";
-      ban.innerHTML=(bad
+      ban.innerHTML=(!exposed.length
+          ? `<b>⚠ A SELL IS RESTING AGAINST A CONTRACT THIS BOOK DOES NOT HOLD</b><br>`
+          : bad
           ? `<b>⚠ ${exposed.length} OPEN POSITION`
             +`${exposed.length===1?" IS":"S ARE"} NOT CONFIRMED PROTECTED</b><br>`
           : `<b>⚠ NO STANDING SELL IS RESTING AT THE VENUE</b><br>`)
-        +`If this process stops, nothing closes `
-        +`${exposed.length===1?"it":"them"}: every exit this bot has is a rule `
-        +`it evaluates in memory once a cycle.`
+        +(exposed.length
+          ? `If this process stops, nothing closes `
+            +`${exposed.length===1?"it":"them"}: every exit this bot has is a rule `
+            +`it evaluates in memory once a cycle.`
+          : "")
         +(exposed.length
           ? `<span class="held">`
             // The WHOLE OCC symbol. This is a row someone may have to act on by
@@ -1583,7 +1669,8 @@ function renderWebull(w){
             // the venue's own screen, and the expiry is half of what they
             // would have to type.
             +held.map(h=>`${esc(String(h.symbol||"unknown contract"))} `
-                +`×${h.quantity} at cost ${money(h.cost_basis)}`).join(" · ")
+                +`×${h.quantity} at cost ${money(h.cost_basis)}`
+                +(h.venue_unknown?" (its venue was never recorded)":"")).join(" · ")
             +` · ${money(w.stranded_cost_basis)} at risk in total</span>`
           : `<span class="held">Nothing is open, so nothing is stranded.</span>`)
         +`<span class="why">${esc(w.halt_reason||"no reason recorded")}`
@@ -1599,7 +1686,8 @@ function renderWebull(w){
   const rows=[
     ["Float (ours) — the only money that trades", money(m.capital), m.capital==null?"warn":""],
     ["Bought — committed here", money(m.committed), ""],
-    ["Remaining of float", money(m.remaining), over?"bad":""],
+    ["Remaining of float — at this venue; another venue's commitment is below, not subtracted",
+     money(m.remaining), over?"bad":""],
     ["Cash (spendable)", money(m.cash), ""],
     // Equity is the WHOLE book. After a winning run that is the float plus a
     // reserve the bot may never touch, so it is labelled as such and the two
@@ -1610,8 +1698,11 @@ function renderWebull(w){
     ["— of which reserve, swept out and untradeable", money(m.reserve),
      m.reserve>0?"pos":""],
     ["— float equity, what the risk rules size off", money(m.float_equity), ""],
-    ["Realised", money(m.realised),
-     m.realised>0?"pos":m.realised<0?"bad":""],
+    // WHOLE BOOK, every venue -- `pf.realised_pnl`. It used to be labelled
+    // plain "Realised" inside the Webull box and disagreed with the Account
+    // panel's per-venue figure with nothing saying why (survivor 37).
+    ["Realised — whole book, all venues (the per-venue split is in Account)",
+     money(m.realised), m.realised>0?"pos":m.realised<0?"bad":""],
     ["Fees paid", money(m.fees_paid), ""],
   ];
   // Never folded into "committed" and never dropped. Cost basis sitting at some
@@ -1657,12 +1748,25 @@ function renderWebull(w){
 
   // ---- every trade, entry beside exit
   const trades=w.trades||[];
+  // Per leg, what the limit and the touch say about this fill. Both were served
+  // on every leg and drawn nowhere, so only the aggregate sentence in the note
+  // reached the operator (BLIND-RUN-BCD-W5, survivors 24 and 65). Drawn inside
+  // the Limit and Fill cells they are the difference of, rather than as new
+  // columns. Unknown is a word, never "$0.00".
+  const resid=v=>v==null?null:(v>=0?"+$":"-$")+Math.abs(Number(v)).toFixed(2);
+  const vsLimit=x=>x.residual_usd==null?""
+    :` <span class="muted" style="font-size:9.5px">${resid(x.residual_usd)} vs limit</span>`;
+  const vsTouch=x=>x.touch_residual_usd==null
+    ? ` <span class="muted" style="font-size:9.5px">touch not measured</span>`
+    : ` <span class="muted" style="font-size:9.5px" title="touch ${x.touch==null?"—":money(x.touch)}`
+      +`${x.touch_gap_s==null?"":", "+Math.round(Number(x.touch_gap_s))+"s from the fill"}">`
+      +`${resid(x.touch_residual_usd)} vs the ${esc(x.touch_source||"recorded")} touch</span>`;
   const leg=x=>`<td class="muted">${x.side==="buy"?"BUY":"SELL"}</td>`
     +`<td>${x.quantity}</td>`
     // An unrecorded limit is unknown, not "at market". This desk sends limit
     // orders only, so a dash here means the order event is missing.
-    +`<td class="muted">${x.limit==null?"—":money(x.limit)}</td>`
-    +`<td>${money(x.fill)}</td>`
+    +`<td class="muted">${x.limit==null?"—":money(x.limit)}${vsLimit(x)}</td>`
+    +`<td>${money(x.fill)}${vsTouch(x)}</td>`
     +`<td class="muted">${x.fees==null?"—":"-$"+Number(x.fees).toFixed(2)}</td>`
     +`<td class="muted">${esc(x.status||"unrecorded")}</td>`
     // The venue's own order id. "none recorded" is not "there isn't one".
@@ -1896,7 +2000,16 @@ function freshSummary(f){
     +`<dt>the book is behind by</dt><dd class="${delayed?"warn":(Math.abs(f.spot_divergence||0)>1?"warn":"")}">${esc(behind)}</dd>`
     +`<dt>spot sources differ</dt><dd class="${vetoed?"warn":""}">${esc(dis)}${vetoed?" — correction vetoed":""}</dd>`
     +`<dt>correction</dt><dd class="${f.correction_available===false?"warn":""}">${esc(corr)}</dd>`
-    +`<dt>decisions act on</dt><dd>${esc(f.acting_on||"recorded")} prices</dd>`;
+    +`<dt>decisions act on</dt><dd>${esc(f.acting_on||"recorded")} prices</dd>`
+    // Served and drawn by nothing until now (BLIND-RUN-BCD-W5, survivor 22).
+    // `fill_basis` was rewritten precisely so it would stop describing the
+    // simulator's pessimism while Webull was armed -- and then no reader
+    // printed it, so which fill model the marks and P&L rest on was invisible.
+    +`<dt>fills priced by</dt><dd>${esc(f.fill_basis||"not established")}</dd>`
+    +`<dt>independent quote</dt><dd>${f.independent_quote==null?"—"
+      :"$"+Number(f.independent_quote).toFixed(2)}</dd>`
+    +`<dt>largest correction</dt><dd>${f.largest_divergence_dollars==null?"—"
+      :"$"+Number(f.largest_divergence_dollars).toFixed(2)+" on one held contract"}</dd>`;
 }
 
 // One source's row in Source health. Pure, so the suite can run it rather
@@ -2060,6 +2173,10 @@ function renderPotential(d){
   // contract's break-even is a probability, and they were being shown side by
   // side as though a reader should compare them.
   const lrn=(d.learned||[]), ready=Number(d.learned_ready)||0;
+  // Only a tag whose record is `ready` has a rate, and it is shown BY TAG in
+  // the note below -- never laid on a contract row, since nothing here says
+  // which strategy applies to which contract (survivor 41).
+  const earned=lrn.filter(x=>x.ready);
   const closest=lrn.length?lrn.reduce((a,b)=>(a.independent>=b.independent?a:b)):null;
   const learnBit = ready>0
     ? `${ready} strategy${ready===1?"":"s"} has a learned rate`
@@ -2077,11 +2194,21 @@ function renderPotential(d){
     +`cycle. Counted but not listed: ${c.NO||0} that fail a rule outright and `
     +`${c.UNSCORED||0} never ranked — not scored is not the same as no. `
     +`Cost cap $${Math.round(d.cap||0).toLocaleString()} per contract.`
+    // What the counts cover, so a truncated universe is never read as the
+    // whole chain (BLIND-RUN-BCD-W5, survivor 53).
+    +(d.universe?` Counted ${Number(d.universe.counted)||0} of `
+      +`${Number(d.universe.chain)||0} contracts in the chain`
+      +(d.universe.truncated?` — the week table stopped at its `
+        +`${Number(d.universe.week_table_limit)||0}-row limit, so the rest were `
+        +`never counted`:"")+".":"")
     +(bar==null?"":` A contract is bought when a strategy reads ${bar}% or `
       +`more on it; below that it is watched, not bought.`)
     +(d.buy_condition?` <b>${esc(String(d.buy_condition))}</b>`:"")
     +(lrn.length?` Learned so far: `+lrn.map(r=>
-        `${esc(String(r.tag))} ${esc(String(r.text||""))}`).join(" · "):"");
+        `${esc(String(r.tag))} ${esc(String(r.text||""))}`).join(" · "):"")
+    +(earned.length?` Earned rates, per strategy and not per contract: `
+        +earned.map(r=>`${esc(String(r.tag))} ${Math.round(Number(r.learned)*100)}%`)
+          .join(" · ")+".":"");
   if(!rows.length){
     tb.innerHTML='<tr><td colspan="5" class="empty">nothing is under '
       +'consideration this cycle</td></tr>';
@@ -2105,23 +2232,17 @@ function renderPotential(d){
         : (r.break_even!=null
             ? (()=>{
                 const be=Number(r.break_even)*100;
-                // An EARNED rate beside the bar it has to beat. Until a tag
-                // reaches the floor there is no rate, and the cell says how far
-                // away it is rather than showing an unearned number.
-                const best=lrn.filter(x=>x.ready)
-                              .reduce((a,b)=>(a&&Number(a.learned)>=Number(b.learned)?a:b),null);
-                if(best){
-                  const lv=Number(best.learned)*100;
-                  const cls=lv>be?"up":"neg";
-                  return `<span class="${cls}" title="${esc(String(best.tag))} `
-                    +`learned rate against this contract's break-even">`
-                    +`${Math.round(lv)}%</span>`
-                    +`<span class="muted" style="font-size:9.5px"> / needs `
-                    +`${Math.round(be)}%</span>`;
-                }
-                return `<span class="muted" title="no strategy has earned a rate `
-                  +`yet; this is the hit rate this contract needs before it pays">`
-                  +`needs ${Math.round(be)}%</span>`;
+                // The bar this contract has to clear, and nothing else. This
+                // cell used to take the BEST ready tag across the whole book --
+                // possibly a put tag, on a call row -- and colour the contract
+                // green or red against its break-even: a verdict the page made
+                // up, from a strategy that does not apply to the row
+                // (BLIND-RUN-BCD-W5, survivor 41). No strategy has read this
+                // contract (that is this branch), so no learned rate applies to
+                // it; the learned rates are listed by tag in the note below.
+                return `<span class="muted" title="no strategy has read this `
+                  +`contract this cycle; this is the hit rate it needs before `
+                  +`it pays">needs ${Math.round(be)}%</span>`;
               })()
             : '<span class="muted">—</span>');
       // CALL/PUT from `right`, never from `action`: a "sell" signal buys a put,
@@ -2224,7 +2345,8 @@ function renderFeatures(f){
   // "not built" are different answers, and the row this panel got wrong for a
   // fortnight — the strategy lab, reported PLANNED while /api/lab served twelve
   // books — is exactly what collapsing states costs.
-  $("t-features").textContent=`${counts.LIVE||0} live · ${counts.OFF||0} off `
+  $("t-features").textContent=`${counts.LIVE||0} live · `
+    +(counts.DOWN?`${counts.DOWN} DOWN · `:"")+`${counts.OFF||0} off `
     +`· ${counts.BUILDING||0} building · ${counts.PLANNED||0} planned`;
   tb.innerHTML=rows.map(x=>{
     const state=(x.state||"PLANNED").toUpperCase();
@@ -2235,7 +2357,20 @@ function renderFeatures(f){
   }).join("");
 }
 
-async function get(p){try{const r=await fetch(p);return r.ok?await r.json():null}catch(e){return null}}
+// Every read carries a timeout. With none, one hung request held the whole
+// refresh -- nothing renders until all three batches settle -- and the page
+// froze on its last render while the header still said "live"
+// (BLIND-RUN-BCD-W5, survivor 19). A timed-out read is `null`, which every
+// renderer draws as "did not answer".
+const READ_TIMEOUT_MS=8000;
+async function get(p){
+  try{
+    const signal=(typeof AbortSignal!=="undefined"&&AbortSignal.timeout)
+      ? AbortSignal.timeout(READ_TIMEOUT_MS) : undefined;
+    const r=await fetch(p,{signal});
+    return r.ok?await r.json():null;
+  }catch(e){return null}
+}
 function chip(el,t,c){el.textContent=t;el.className="chip"+(c?" "+c:"")}
 
 // Which objective function is live, and whether the limits agree with it.
@@ -2295,8 +2430,19 @@ function kv(el,rows){el.innerHTML="";for(const[a,b]of rows){const dt=document.cr
 
 function newsCard(r){
   const d=document.createElement("div");
-  d.className="news "+(r.band==="act"||r.band==="strong"?"act":r.band==="lean"?"lean":"");
-  const conf=`<span class="conf ${esc(r.band)}">${(r.confidence*100).toFixed(0)}%</span>`;
+  // What the ENGINE can act on at this capability level, beside the reading.
+  // `confidence_after_ceiling` was served on every story and drawn nowhere, so
+  // while the level capped every rating at zero the cards still carried their
+  // unclipped score, "act" styling and the action -- the one number that
+  // explained why nothing trades was on the wire and not on the page
+  // (BLIND-RUN-BCD-W5, survivor 21). A capped story loses the styling.
+  const after=r.confidence_after_ceiling;
+  const capped=after!=null&&r.confidence!=null&&after<r.confidence;
+  const strong=r.band==="act"||r.band==="strong";
+  d.className="news "+(strong&&!capped?"act":r.band==="lean"&&!capped?"lean":"");
+  const conf=`<span class="conf ${esc(r.band)}">${(r.confidence*100).toFixed(0)}%</span>`
+    +(capped?` <span class="muted" title="the capability level caps what the engine may act on">`
+      +`capped at ${(after*100).toFixed(0)}% by the level</span>`:"");
   const h=r.history;
   const hist = h && h.sample>0
     ? `<div class="hist"><span class="${h.median_move>0?'up':h.median_move<0?'down':'neutral'}">`
@@ -2376,10 +2522,16 @@ function renderDrawdown(d){
   // lifts it, so a book that has since recovered is still a stopped desk. A
   // green bar under a red banner would invite exactly the wrong reading.
   // Either latch colours it -- a streak halt stops buying just as hard.
+  // A halt fraction of 0 is the documented "disables the halt" setting, and
+  // `halt_level` then arrives null. The panel drew a full green bar and "Not
+  // halted. — of further realised loss reaches the halt", asserting a safety
+  // control the config had removed (BLIND-RUN-BCD-W5, survivor 28).
+  const disabled=d.halt_fraction===0||level==null;
   const span=d.float-level;
-  const left=span>0?Math.max(0,Math.min(1,(fe-level)/span)):0;
+  const left=disabled?1:(span>0?Math.max(0,Math.min(1,(fe-level)/span)):0);
   bar.style.width=(left*100).toFixed(1)+"%";
-  bar.style.background=(d.breached||d.armed||(s&&s.armed))?"var(--bad)":near?"var(--warn)":"var(--good)";
+  bar.style.background=(d.breached||d.armed||(s&&s.armed))?"var(--bad)"
+    :(disabled||near)?"var(--warn)":"var(--good)";
 
   // Two latches, each with its OWN clear command, and running the wrong one
   // lifts nothing. They are rendered together rather than one returning early,
@@ -2397,6 +2549,10 @@ function renderDrawdown(d){
     // would be this page asserting a safety property nobody built.
     notes.push((d.why||"no drawdown latch is wired")
       +" — these numbers are a reading, not a control.");
+  } else if(disabled&&!d.armed){
+    notes.push("The drawdown halt is DISABLED (drawdown_halt_fraction is 0): "
+      +"no realised loss will stop new positions. The numbers above are a "
+      +"reading, not a control.");
   } else if(d.armed){
     const armed=d.armed_state||{};
     banners.push(`<b>⚠ DRAWDOWN HALT — NO NEW POSITION WILL BE OPENED</b><br>`
@@ -2478,6 +2634,16 @@ function renderDrawdown(d){
 // 0.5051 base rate with a calibration worse than a coin, so this panel shows a
 // RANGE and the rate that range actually held out of sample. "held" is the
 // measurement; the percentage in the header is only the claim.
+// The age of the bar a forecast or a chart read was drawn from, decided
+// server-side (`stale`) and drawn here. Neither panel carried any age, so a
+// "next 5 min" band from a close hours old read as current (BLIND-RUN-BCD-W5,
+// survivor 38). Unknown is said, not left blank.
+function barAge(x){
+  if(!x||x.last_bar_at==null) return '<span class="muted">bar time not published</span>';
+  const t=`as of ${esc(etStamp(x.last_bar_at).slice(6))} (${ago(x.last_bar_age_s)} old)`;
+  return x.stale?`<span style="color:var(--warn)">${t} — stale</span>`:t;
+}
+
 function renderForecast(fc){
   const tb=document.getElementById("fcast");
   const note=document.getElementById("fcastnote");
@@ -2487,7 +2653,7 @@ function renderForecast(fc){
     note.textContent=(fc&&fc.why)?fc.why:"no forecast this cycle";
     return;
   }
-  note.innerHTML=`from $${fc.spot.toFixed(2)}, built on recent 1-min movement of `
+  note.innerHTML=`from $${fc.spot.toFixed(2)}, ${barAge(fc)}, built on recent 1-min movement of `
     +`${(fc.volatility_1m*100).toFixed(4)}%. <b>No direction is shown on purpose</b>: `
     +`direction measured 50.2% against a 50.5% base rate, worse than a coin. `
     +`The range is the part that survived validation.`;
@@ -2564,9 +2730,22 @@ async function refresh(){
   renderViewChip(st.view);
   const sess=sessionChip(st.session,st.market_open);
   chip($("c-session"),sess.text,sess.cls);
-  chip($("c-mode"),st.dry_run?"dry run":"simulated fills",st.dry_run?"":"warn");
+  // Where orders actually go, named. This read "simulated fills" whenever dry
+  // run was off -- including while orders executed at Webull, and under the
+  // prod profile it would have called real-money fills simulated
+  // (BLIND-RUN-BCD-W5, survivor 20). `/api/webull` names the venue in play;
+  // absent that, the page does not guess.
+  chip($("c-mode"),
+       st.dry_run ? "dry run"
+     // Concatenated, not interpolated: `chip` writes textContent, so the
+     // venue's own name is never parsed as markup.
+     : (wb&&wb.venue) ? (wb.is_webull ? "orders → "+String(wb.venue)
+                                      : "simulated fills ("+String(wb.venue)+")")
+     : "venue unknown",
+       st.dry_run ? "" : (wb&&wb.venue) ? "warn" : "dead");
   renderProfileChip(st);
-  chip($("c-updated"),new Date().toLocaleTimeString());
+  chip($("c-updated"),etTime(Date.now()));
+  lastOk=Date.now();     // the header is current as of this line; see watchRefresh
   // The LIVE price, not the chain's fifteen-minute-old one. `mk.spot` is the
   // chain's underlying at an assumed 900s, so a header rendering it only moves
   // when the chain refreshes and reads as a frozen ticker -- which is what was
@@ -2629,14 +2808,34 @@ async function refresh(){
       const el=$("c-spot");
       if(el) el.title=mk.realtime_why||"no live quote this cycle";
     }
+  }else{
+    // No reading is no price. Every block on this page was
+    // `if(x&&x.available){...}` with no else, so after one good refresh a dead
+    // /api/market left the last spot in the header under a "live" chip and an
+    // advancing clock (BLIND-RUN-BCD-W5, survivor 17). Stale data is always
+    // visibly stale; absent data is visibly absent.
+    chip($("c-spot"),"TSLA — no reading","dead");
+    $("c-spot").title=mk?"no chain snapshot this cycle":"/api/market did not answer";
   }
   const cc=chainChip(mk);
   chip($("c-chain"),cc.text,cc.cls); $("c-chain").title=cc.title;
 
   // ---- breaking news
+  if(!nw){
+    // Cleared, not left showing the last refresh's stories under a clock
+    // that keeps advancing (BLIND-RUN-BCD-W5, survivor 17).
+    $("t-news").textContent="no reading";
+    const dead='<div class="empty">/api/news did not answer — nothing here is current</div>';
+    $("news-unsched").innerHTML=dead; $("news-sched").innerHTML="";
+    const k0=$("news-unknown"); if(k0) k0.innerHTML="";
+    $("social").innerHTML=""; $("upcoming").innerHTML="";
+  }
   if(nw){
     $("t-news").textContent=`${nw.fresh_clusters} in last ${nw.window_hours}h `
-      +`· ${nw.filtered_as_old} older hidden · ${nw.social_count} social`;
+      +`· ${nw.filtered_as_old} older hidden · ${nw.social_count} social`
+      // The level's ceiling, when it is capping: the reason nothing trades.
+      +(nw.confidence_ceiling!=null&&nw.confidence_ceiling<1
+        ?` · capped at ${(nw.confidence_ceiling*100).toFixed(0)}% by the capability level`:"");
     const u=$("news-unsched"),s=$("news-sched"),k=$("news-unknown");
     u.innerHTML="";s.innerHTML="";if(k)k.innerHTML="";
     for(const r of nw.unscheduled)u.appendChild(newsCard(r));
@@ -2687,8 +2886,14 @@ async function refresh(){
         <div class="pcrow"><span class="down">PUTS</span>
           <b>${k(b.put_volume)}</b><span class="muted">${b.puts} strikes</span></div>
         <div class="pcfoot">P/C <b>${pc}</b> · leaning
-          <span class="${b.lean==='calls'?'up':(b.lean==='puts'?'down':'muted')}">${b.lean}</span>
-          · <b>${b.affordable}</b> inside ${money(sm.budget)}</div>
+          <span class="${b.lean==='calls'?'up':(b.lean==='puts'?'down':'muted')}">${
+            // No measured volume has no lean -- never "even" over zero
+            // contracts (BLIND-RUN-BCD-W5, survivor 3).
+            b.lean==null?"— no measured volume":esc(b.lean)}</span>
+          · <b>${b.affordable}</b> inside ${money(sm.budget)}${
+            (Number(b.volume_unknown)||0)>0
+              ?` · <span class="muted">${Number(b.volume_unknown)} with volume `
+                +`not published by the source, not counted</span>`:""}</div>
       </div>`;
     };
     el.innerHTML = box("This week", sm.this_week, "0-7 days to expiry")
@@ -2738,6 +2943,8 @@ async function refresh(){
       const tr=document.createElement("tr");
       tr.innerHTML=`<td class="muted">${r.expiry.slice(5)}</td><td>${r.dte}</td>`
         +`<td>${n(r.strike,1)}</td><td class="${r.right==='C'?'up':'down'}">${r.right}</td>`
+        // `null` is a volume or open interest the source did not publish; `k`
+        // draws it as a dash, never as a traded zero (survivor 59).
         +`<td>${money(r.premium)}</td><td>${money(r.cost)}</td><td>${k(r.volume)}</td>`
         +`<td>${k(r.open_interest)}</td><td>${r.vol_oi==null?"—":r.vol_oi.toFixed(1)}</td>`
         +`<td>${r.delta==null?"—":r.delta.toFixed(2)}</td><td>${pct(r.iv)}</td>`;
@@ -2745,6 +2952,15 @@ async function refresh(){
     }
     if(!(ct.forward_contracts||[]).length)
       fc.innerHTML='<tr><td colspan="11" class="empty">no traded contracts in range</td></tr>';
+  }else{
+    // Cleared, never left showing the last good refresh (survivor 17).
+    const why=ct?"no chain snapshot this cycle":"/api/contracts did not answer";
+    $("t-week").textContent="no reading";
+    $("week").innerHTML=`<tr><td colspan="12" class="empty">${why} — nothing here is current</td></tr>`;
+    $("weeklegend").innerHTML="";
+    $("pcboxes").innerHTML=`<div class="empty">${why}</div>`;
+    $("forward").innerHTML=`<tr><td colspan="10" class="empty">${why}</td></tr>`;
+    $("fwdcontracts").innerHTML=`<tr><td colspan="11" class="empty">${why}</td></tr>`;
   }
 
   // ---- account
@@ -2759,8 +2975,12 @@ async function refresh(){
     const vsplit=(acct.realised_by_venue||[]);
     const pnlRows = vsplit.length
       ? vsplit.map(v=>[
-          `Realised · ${esc(v.venue)}${v.simulated?' <span class="muted">(paper)</span>':''}`,
-          `<span class="${v.simulated?'muted':(v.net>0?'pos':v.net<0?'neg':'')}">`
+          // A compound label is a CROSS-VENUE artifact -- opened at one venue,
+          // closed at another -- and is muted and named, never coloured as a
+          // venue's result (BLIND-RUN-BCD-W5, survivor 26).
+          `Realised · ${esc(v.venue)}${v.cross_venue?' <span class="muted">(cross-venue, held apart)</span>'
+            :v.simulated?' <span class="muted">(paper)</span>':''}`,
+          `<span class="${v.simulated||v.cross_venue?'muted':(v.net>0?'pos':v.net<0?'neg':'')}">`
             +`${money(v.net)}</span> <span class="muted">${v.trips} trade`
             +`${v.trips===1?'':'s'}</span>`])
       : [["Realised",`<span class="${acct.realised_pnl>0?'pos':acct.realised_pnl<0?'neg':''}">${money(acct.realised_pnl)}</span>`]];
@@ -2779,6 +2999,14 @@ async function refresh(){
     $("frictionbar").style.width=(sh*100).toFixed(0)+"%";
     $("frictionbar").style.background=sh>.9?"var(--bad)":sh>.6?"var(--warn)":"var(--accent)";
     $("frictiontext").textContent=money(acct.friction_today)+" of "+money(acct.friction_budget);
+  }else{
+    // The equity, the cash and the friction bar of a refresh that is gone are
+    // not this refresh's (survivor 17).
+    $("account").innerHTML='<dt class="empty" style="grid-column:1/-1">'
+      +(acct?"no book is published to this page yet"
+            :"/api/account did not answer — nothing here is current")+'</dt>';
+    $("frictionbar").style.width="0%";
+    $("frictiontext").textContent="";
   }
 
   // ---- gamma
@@ -2810,6 +3038,10 @@ async function refresh(){
       +' real exposure could not be priced, so these totals understate the book</span>');
     gprov.innerHTML='<div>'+gline.join(" · ")+'</div>'
       +(gx.assumptions||[]).map(x=>`<div>· ${esc(x)}</div>`).join("");
+  }else{
+    $("gex").innerHTML='<div class="empty">'+(mk?"no chain snapshot this cycle"
+      :"/api/market did not answer — nothing here is current")+'</div>';
+    $("gexprov").innerHTML="";
   }
 
   // ---- confidence bands
@@ -2848,8 +3080,19 @@ async function refresh(){
       const measured=a.staleness_is_measured?"measured":"assumed";
       const stampedBy=a.measured_age_contracts>0
         ?` <span class="muted">(${a.measured_age_contracts} stamped: ${ago(a.measured_age_s)})</span>`:"";
+      // The FLOOR, when it says the book is older than the assumed age. This
+      // printed "15m assumed" and "Tradeable yes" about a book hours old
+      // while the chain chip beside it said it was too old to open on
+      // (BLIND-RUN-BCD-W5, survivor 33). `tradeable` is served already
+      // withheld past the staleness bound.
+      const floored=a.age_at_least_s!=null&&a.staleness_s!=null
+                    &&a.age_at_least_s>a.staleness_s+1;
+      const age=floored
+        ?`at least ${ago(a.age_at_least_s)} <span class="muted">— the market has `
+          +`been shut; the feed claims ${ago(a.staleness_s)} ${measured}</span>`
+        :`${ago(a.staleness_s)} <span class="muted">${measured}</span>`;
       const rows=[["Score",`${(a.score*100).toFixed(0)}% (${esc(a.label)})`],
-        ["Chain age",`${ago(a.staleness_s)} <span class="muted">${measured}</span>${stampedBy}`],
+        ["Chain age",`${age}${stampedBy}`],
         ["Greeks coverage",pct(a.greek_coverage)],
         ["Two-sided quotes",pct(a.quotable_share)],["Sources agreeing",a.sources_agreeing],
         ["Tradeable",a.tradeable?"yes":"<span style='color:var(--bad)'>no</span>"]];
@@ -2859,7 +3102,17 @@ async function refresh(){
         rows.splice(3,0,["Greeks filled",`${a.greeks_from_overlay} row(s) from another source`]);
       kv($("accuracy"),rows);
       $("accnotes").innerHTML=a.notes.map(x=>`<div class="muted" style="font-size:10.5px">· ${x}</div>`).join("");
+    }else{
+      // No chain, no grade -- not the last grade (survivor 17).
+      chip($("c-acc"),"data — no reading","dead");
+      $("accuracy").innerHTML='<dt class="empty" style="grid-column:1/-1">no chain snapshot to grade</dt>';
+      $("accnotes").innerHTML="";
     }
+  }else{
+    chip($("c-acc"),"data — no reading","dead");
+    $("accuracy").innerHTML='<dt class="empty" style="grid-column:1/-1">'
+      +'/api/confidence did not answer — nothing here is current</dt>';
+    $("accnotes").innerHTML="";
   }
 
   // ---- chart read
@@ -2871,7 +3124,10 @@ async function refresh(){
       ["Signal",rg.macd_signal==null?"—":rg.macd_signal.toFixed(3)],
       ["Histogram",rg.macd_histogram==null?"—":rg.macd_histogram.toFixed(3)],
       ["Just crossed",rg.just_crossed||"—"],
-      ["Bars used",n(rg.bars_used)]]);
+      ["Bars used",n(rg.bars_used)],
+      // Which bar it was read off, and how old that is -- a momentum and RSI
+      // reading from a close hours old carried no age (survivor 38).
+      ["Last bar",barAge(rg)]]);
     $("regimeeffect").innerHTML=
       `on an <b>up</b> view: x${rg.effect.up.factor.toFixed(2)} — ${esc(rg.effect.up.why)}<br>`
       +`on a <b>down</b> view: x${rg.effect.down.factor.toFixed(2)} — ${esc(rg.effect.down.why)}<br>`
@@ -2894,12 +3150,21 @@ async function refresh(){
   renderReadiness((lr&&lr.readiness)||null);
 
   // ---- health, positions, rejections, cycles
+  // A failed read is not an empty one. `(hp||[])`, `(cl||[])`,
+  // `Object.entries(rj||{})` and `(cy||[])` each turned "did not answer" into
+  // "nothing there", and drew it as a positive claim -- an empty source table,
+  // "nothing closed yet", "nothing was proposed" (BLIND-RUN-BCD-W5,
+  // survivor 18).
   const hb=$("health");hb.innerHTML="";
   for(const h of (hp||[])){
     const tr=document.createElement("tr");
     tr.innerHTML=healthRow(h);
     hb.appendChild(tr);
   }
+  if(hp==null)hb.innerHTML='<tr><td colspan="3" class="empty">/api/health did not answer'
+    +' — nothing here is current</td></tr>';
+  else if(!hp.length)hb.innerHTML='<tr><td colspan="3" class="empty">no source registry is '
+    +'attached to this dashboard, so no source health can be shown</td></tr>';
   const pb=$("positions");pb.innerHTML="";
   for(const p of (pos||[])){
     // Distance to the trigger that fires, not to a number derived from the
@@ -2978,10 +3243,14 @@ async function refresh(){
       +`<td class="muted">${esc(c.venue||"unknown")}</td>`
       +`<td class="${c.realised>0?'pos':c.realised<0?'neg':''}">${money(c.realised)}</td>`
       +`<td class="muted">${money(c.fees)}</td>`
-      +`<td class="muted">${c.closed_at?c.closed_at.slice(11,19):"—"}</td>`;
+      // The DATE as well as the time: the list spans 200 trades and many
+      // sessions, and a bare "15:45:12" cannot be tied to one (survivor 36).
+      +`<td class="muted">${c.closed_at?esc(etStamp(c.closed_at)):"—"}</td>`;
     cd.appendChild(tr);
   }
-  if(!(cl||[]).length)cd.innerHTML='<tr><td colspan="5" class="empty">nothing closed yet</td></tr>';
+  if(cl==null)cd.innerHTML='<tr><td colspan="5" class="empty">/api/closed did not answer'
+    +' — nothing here is current</td></tr>';
+  else if(!cl.length)cd.innerHTML='<tr><td colspan="5" class="empty">nothing closed yet</td></tr>';
   const rb=$("rejections");rb.innerHTML="";
   const ent=Object.entries(rj||{});
   for(const[c,v]of ent){const tr=document.createElement("tr");tr.innerHTML=`<td>${c}</td><td class="muted">${v}</td>`;rb.appendChild(tr)}
@@ -2996,6 +3265,13 @@ async function refresh(){
   // yet", and the two read very differently to someone watching.
   const pp=(lr&&lr.path_performance)||{};
   const ppKeys=Object.keys(pp);
+  if(!ppKeys.length){
+    // Cleared, not left drawing the last paths it drew (survivor 17).
+    const lb0=$("learnpaths");
+    if(lb0)lb0.innerHTML='<tr><td colspan="5" class="empty">'
+      +(lr?"no path graded yet":"/api/learning did not answer — nothing here is current")
+      +'</td></tr>';
+  }
   if(ppKeys.length){
     const lb=$("learnpaths");
     if(lb){
@@ -3050,6 +3326,11 @@ async function refresh(){
         // `simulated` is correctly excluded for ever and nothing can change
         // it. Reported as one number they are indistinguishable, which is
         // exactly the decision an operator is being asked to make.
+        // Unknown is not zero. A legacy row with no provenance fields had
+        // `Number(undefined)||0` read as "0 recovered", which the cell then
+        // drew as the positive claim "all recorded in their own lesson"
+        // (BLIND-RUN-BCD-W5, survivor 31).
+        const provKnown=v.venue_recovered!=null;
         const rec=Number(v.venue_recovered)||0;
         const dis=Number(v.venue_disagreed)||0;
         const aside=Number(v.set_aside)||0;
@@ -3069,7 +3350,8 @@ async function refresh(){
         return `<tr><td>${esc(k)}</td><td>${wins}/${n}</td>`
           +`<td class="${netCls}" title="${esc(why)}">${money(net)}`
           +(net==null&&why?` <span class="muted">${esc(why)}</span>`:"")
-          +`</td><td class="muted">${prov.length?esc(prov.join("; ")):"all recorded in their own lesson"}`
+          +`</td><td class="muted">${prov.length?esc(prov.join("; "))
+              :provKnown?"all recorded in their own lesson":"provenance not recorded"}`
           +`${disHtml}</td><td>${verdict}</td></tr>`;
       }).join("");
     }
@@ -3102,12 +3384,24 @@ async function refresh(){
           +`${esc((rep.dropped_from_measurement||[]).join(", "))}</div>`:"";
       const saved=(rep.restated||[]).length&&!rep.saved
         ?`<div class="neg">restated in memory and NOT written to disk</div>`:"";
-      restateBox.innerHTML=did+un+dropped+saved
+      // Whether the comparison HAPPENED. The empty report from a restatement
+      // that never ran -- no record, nothing resolved, or the grading raised --
+      // was drawn "the stored record already matches the ledger", a
+      // verification claim from a comparison nobody made (BLIND-RUN-BCD-W5,
+      // survivor 29).
+      const notRun=rep.ran===false
+        ?`<div class="neg">the restatement did not run: `
+          +`${esc(String(rep.why||"no reason recorded"))} — nothing was `
+          +`compared with the ledger</div>`:"";
+      restateBox.innerHTML=notRun+did+un+dropped+saved
         ||`<div>nothing to restate: the stored record already matches the `
           +`ledger</div>`;
     }
   }
-  if(!ent.length){
+  if(rj==null){
+    rb.innerHTML='<tr><td class="empty">/api/rejections did not answer — whether '
+      +'anything was refused is unknown</td></tr>';
+  }else if(!ent.length){
     if(bl&&bl.binding_factor){
       const best=bl.current_best==null?"?":(bl.current_factor_value!=null
         ?bl.current_factor_value:bl.current_best);
@@ -3134,7 +3428,34 @@ async function refresh(){
       +`<td>${det.html}</td>`;
     cb.appendChild(tr);
   }
-  if(!(cy||[]).length)cb.innerHTML='<tr><td colspan="6" class="empty">no cycles yet</td></tr>';
+  if(cy==null)cb.innerHTML='<tr><td colspan="6" class="empty">/api/cycles did not answer'
+    +' — nothing here is current</td></tr>';
+  else if(!cy.length)cb.innerHTML='<tr><td colspan="6" class="empty">no cycles yet</td></tr>';
 }
-refresh();setInterval(refresh,5000);
+// One refresh at a time, and a header that ages on the client.
+//
+// `setInterval(refresh, 5000)` with no in-flight guard let refreshes overlap
+// and finish out of order, so an older reading could overwrite a newer one, and
+// piled-up polls landed on the bot's own process, which serves this API. And the
+// live chip was computed once per refresh from the server's heartbeat and never
+// aged here, so a page whose refreshes had stopped kept saying "live"
+// (BLIND-RUN-BCD-W5, survivor 19). `tick` starts a refresh only when none is
+// running and schedules the next one when it ends; `watchRefresh` runs every
+// second and says so when the last good refresh is too old.
+let refreshing=false, lastOk=0;
+const REFRESH_STALE_S=20;
+async function tick(){
+  if(refreshing) return;
+  refreshing=true;
+  try{ await refresh(); }
+  catch(e){ /* a render fault must not stop the loop; the watchdog shows it */ }
+  finally{ refreshing=false; setTimeout(tick,5000); }
+}
+function watchRefresh(now){
+  if(!lastOk) return;
+  const age=(now-lastOk)/1000;
+  if(age>REFRESH_STALE_S)
+    chip($("c-live"),`page not refreshing — last good read ${ago(age)} ago`,"dead");
+}
+tick();setInterval(()=>watchRefresh(Date.now()),1000);
 </script></body></html>

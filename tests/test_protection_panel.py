@@ -159,15 +159,22 @@ def test_the_dashboard_cannot_touch_a_protective_order():
         f"never acts")
 
     # 3. The page asks for things and never tells the server anything. `get()`
-    #    is the only fetch in the file and it passes no init object, so there
-    #    is no verb to change.
+    #    is the only fetch in the file, and the only init it may pass is the
+    #    abort signal that times a hung read out (BLIND-RUN-BCD-W5, survivor
+    #    19) -- an object with nothing in it but `signal` has no verb and no
+    #    body to change. Anything else in the init fails here.
     script = script_source()
     assert not re.search(r"method\s*:\s*['\"](POST|PUT|PATCH|DELETE)",
                          script, re.I), "the page issues a mutating request"
-    for fetch in re.finditer(r"fetch\(([^)]*)\)", script):
-        assert "," not in fetch.group(1), (
+    fetches = list(re.finditer(r"fetch\(([^)]*)\)", script))
+    assert fetches, "the page has no fetch at all"
+    for fetch in fetches:
+        args = fetch.group(1).replace(" ", "")
+        assert "," not in args or re.fullmatch(r"p,\{signal\}", args), (
             f"fetch with a request init: {fetch.group(0)!r}; the dashboard "
             f"sends GETs with no body and no verb")
+    assert not re.search(r"\b(method|body|headers)\s*:", script), (
+        "a request init with a method, body or headers exists in the page")
 
     # 4. The panel's markup has no control in it. A disabled button is still a
     #    button one attribute away from working.
@@ -581,3 +588,101 @@ def _node_eval(names, expr):
                           timeout=60)
     assert proc.returncode == 0, proc.stderr
     return json.loads(proc.stdout)
+
+
+# ------------------------------------------- BLIND-RUN-BCD-W5, survivors 0/46/47/9
+def test_a_position_of_unrecorded_venue_was_shown_as_confirmed_and_alarm_free():
+    """``_is_webull`` is deliberately False for ``None`` and ``unknown``, and
+    the protection branch then read False as *this process*: a position of
+    unrecorded provenance -- which may be a Webull holding with no exit --
+    rendered ``n/a, confirmed``, with text asserting the bot itself held it.
+    ``app._held_away_venues`` counts the same position as held away."""
+    for venue in (None, "unknown", "simulator+unknown"):
+        row = _rows(_state(positions=[_position(venue=venue)],
+                           armed=True))["rows"][0]
+        assert row["confirmed"] is False, f"{venue!r} was served as confirmed"
+        assert row["alarm"] is True and row["alarm_level"] == "bad", venue
+        assert row["state"] == "unknown", venue
+        assert "this process" not in row["why"], venue
+
+
+def test_a_simulator_position_is_still_not_an_alarm():
+    """The other direction: a venue that IS this process stays n/a."""
+    row = _rows(_state(positions=[_position(venue="simulator")],
+                       armed=True))["rows"][0]
+    assert row["applicable"] is False and row["alarm"] is False
+
+
+def test_a_book_held_only_by_the_simulator_is_not_confirmed_resting_at_a_venue():
+    """The headline branch took ``rows`` non-empty with nothing exposed as
+    "confirmed resting at the venue for every open position" -- about rows
+    that have no venue to rest anything at."""
+    payload = _rows(_state(positions=[_position(venue="simulator")], armed=True))
+    assert "confirmed resting" not in payload["headline"]
+    assert "simulator" in payload["headline"] or "this process" in payload["headline"]
+
+
+def test_an_unknown_venue_position_is_counted_among_the_stranded_in_a_halt():
+    """``/api/webull``'s stranded list read only Webull-labelled positions, so a
+    position of unrecorded provenance vanished from it during a venue halt."""
+    from tbot.web.api import VenueStatus
+
+    st = _state(positions=[_position(venue=None)], armed=True)
+    st.venue_status = VenueStatus(venue="webull", connected=False,
+                                  checked_at=dt.datetime.now(dt.UTC),
+                                  detail="timeout", remote=True)
+    body = _client(st).get("/api/webull").json()
+    assert body["halted"] is True
+    assert [p["symbol"] for p in body["stranded"]] == [OCC], (
+        "a position whose venue was never recorded is missing from the "
+        "stranded list")
+    assert body["stranded"][0].get("venue_unknown") is True
+
+
+def test_a_sell_resting_against_nothing_held_was_headlined_nothing_is_open():
+    """The most dangerous state the panel models -- a phantom short waiting to
+    fill -- read "Nothing is open, so there is nothing to protect."."""
+    flat = _rows(_state(armed=True, protection={
+        OTHER: _reading(ProtectionState.WORKING, quantity=1)}))
+    assert "Nothing is open" not in flat["headline"]
+    assert OTHER in flat["headline"] and "short" in flat["headline"]
+    held = _rows(_state(positions=[_position()], armed=True, protection={
+        OCC: _reading(ProtectionState.WORKING, stop_price=1.10,
+                      limit_price=1.05, quantity=2),
+        OTHER: _reading(ProtectionState.WORKING, quantity=1)}))
+    assert "confirmed resting" not in held["headline"]
+    assert OTHER in held["headline"]
+
+
+def test_every_position_protected_still_says_so():
+    """The other direction: the confirmed headline survives when it is true."""
+    payload = _rows(_state(positions=[_position()], armed=True, protection={
+        OCC: _reading(ProtectionState.WORKING, stop_price=1.10,
+                      limit_price=1.05, quantity=2)}))
+    assert "confirmed resting at the venue for every open position" in payload["headline"]
+
+
+def test_a_switched_off_standing_sell_does_not_assert_no_order_rests_anywhere():
+    """With the switch off nothing reads the venue at all, so "No protective
+    order has been placed at any venue" is a claim from configuration: a DAY
+    stop placed before the switch was flipped may still be resting."""
+    payload = _rows(_state(positions=[_position()], armed=False))
+    assert "No protective order has been placed at any venue" not in payload["headline"]
+    assert "not checked" in payload["headline"] or "not read" in payload["headline"]
+
+
+def test_the_protection_reading_age_scales_with_a_slower_cycle():
+    """300 seconds is several missed publishes at a 60-second cycle and less
+    than one at a 600-second cycle, where every protected row went red between
+    two healthy cycles."""
+    st = _state(positions=[_position()], armed=True, protection={
+        OCC: _reading(ProtectionState.WORKING, age_s=400.0, stop_price=1.10,
+                      limit_price=1.05, quantity=2)})
+    st.config["cycle_seconds"] = 600
+    payload = _rows(st)
+    assert payload["max_age_s"] >= 3000.0
+    assert payload["rows"][0]["stale"] is False
+    st.config["cycle_seconds"] = 60
+    payload = _rows(st)
+    assert payload["max_age_s"] == PROTECTION_READING_MAX_AGE_S
+    assert payload["rows"][0]["stale"] is True, "the default cadence lost its bound"
