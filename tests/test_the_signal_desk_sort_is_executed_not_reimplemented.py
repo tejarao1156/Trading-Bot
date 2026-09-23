@@ -105,9 +105,17 @@ def test_on_a_no_thesis_cycle_the_desk_offers_the_live_contract_first(monkeypatc
     assert cheap.round_trip_friction() < dear.round_trip_friction()
     assert abs(cheap.legs[0].quote.delta) < abs(dear.legs[0].quote.delta)
 
-    out, state = _quiet_cycle(monkeypatch, [cheap, dear])
+    # The premise probe is the news path's own ranking call. `signals_at` used
+    # to serve here (it was written only by the final publish), but `propose`
+    # now clears the signals and stamps them with this cycle before any early
+    # return, so a stamp no longer says which return was taken.
+    ranked: list = []
+    monkeypatch.setattr(app, "rank_contracts",
+                        lambda *a, **kw: ranked.append(1) or [])
 
-    assert state.signals_at is None, (
+    out, _state = _quiet_cycle(monkeypatch, [cheap, dear])
+
+    assert not ranked, (
         "premise: this cycle must take an early return, not the news path's "
         "final sort, or it is not testing the first sort site")
     assert [_sym(i) for i in out] == [_sym(dear), _sym(cheap)], (
@@ -178,9 +186,20 @@ def test_on_a_news_cycle_the_final_sort_offers_the_live_desk_contract_first(
     snap = ChainSnapshot(source="cboe_delayed", snapshot_ts=TS, ingest_ts=TS,
                          spot=400.0, quotes=quotes, publisher_stamped=True)
     result = CycleResult(at=TS, level=Level.L4_FULL, market_open=True)
+    # Premise probe: the news path's own ranking call, passed through. Every
+    # cycle now stamps `signals_at`, so the stamp cannot tell a run to the last
+    # line from an early return.
+    ranked: list = []
+    real_rank = app.rank_contracts
+
+    def _rank(*a, **kw):
+        ranked.append(1)
+        return real_rank(*a, **kw)
+
+    monkeypatch.setattr(app, "rank_contracts", _rank)
     out = app._make_proposer(cfg, state)(snap, [_cluster()], result)
 
-    assert state.signals_at is not None, (
+    assert ranked, (
         f"premise: the news path must reach its final sort; the cycle "
         f"recorded {result.errors}")
     syms = [_sym(i) for i in out]

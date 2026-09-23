@@ -76,6 +76,9 @@ def _app(portfolio: Portfolio) -> tuple[app_mod.Application, LearningLoop]:
     app.engine = _Engine(portfolio)
     app.dashboard = None
     app.conn = None
+    # A dataclass field `__new__` skips: the late fills venue discovery booked,
+    # which `_learn` drains every cycle. None here -- this cycle's are its own.
+    app.discovered_entries = []
     return app, loop
 
 
