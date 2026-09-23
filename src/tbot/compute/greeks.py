@@ -287,6 +287,10 @@ def implied_vol(
 
     The refusals, in order:
 
+    0. A non-finite price, spot, strike, tenor or rate is not a quote. The
+       four below are comparisons, which NaN answers False to every time, so
+       without this one a NaN input was solved to the bracket end, 500%.
+       ``test_a_nan_input_was_solved_to_five_hundred_percent_volatility``.
     1. A non-positive price is not a quote.
     2. A price at or below ``bs_price(..., lo)`` -- the floor of the bracket,
        which *is* the forward intrinsic to within the width of ``lo`` -- is
@@ -317,6 +321,15 @@ def implied_vol(
     ``test_a_volatility_the_price_cannot_distinguish_is_not_a_measurement``
     pins, for exactly this reason.
     """
+    # Refusal 0, and it must come first: every refusal below is a comparison,
+    # and every comparison with NaN is False. A NaN price, spot, strike, tenor
+    # or rate walked past all four, the bisection took `low = mid` a hundred
+    # times, and this returned 5.0 -- the bracket end, as a measurement.
+    # Measured: implied_vol(nan, 370, 375, 0.1, "C") == 5.0, and the same for a
+    # NaN spot, strike, tenor or rate. An infinity is no quote either, and a
+    # -inf tenor would otherwise be clamped to MIN_T below and solved.
+    if not all(math.isfinite(x) for x in (price, s, k, t, r)):
+        return None
     t = max(t, MIN_T)
     if price <= 0:
         return None
