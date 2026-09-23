@@ -46,6 +46,7 @@ import logging
 import sqlite3
 from dataclasses import dataclass, field
 
+from tbot.storage.db import write_lock
 from tbot.storage.roundtrips import (
     MIXED,
     RECORDED,
@@ -118,9 +119,16 @@ def _decision_of_order(conn: sqlite3.Connection) -> dict[str, str] | None:
     """
     out: dict[str, str] = {}
     try:
-        rows = conn.execute(
-            "SELECT order_id, idempotency_key FROM order_events ORDER BY event_id"
-        ).fetchall()
+        # Under the lock, like every reader of the shared connection. This one
+        # is reached from `/api/learning` on a threadpool thread AND from the
+        # loop's settle paths, so two copies of this exact statement can run on
+        # one connection at once -- reproduced: rows back with 0 columns, joins
+        # 84-296 of 300 orders short, and keys cross-wired between orders.
+        with write_lock():
+            rows = conn.execute(
+                "SELECT order_id, idempotency_key FROM order_events "
+                "ORDER BY event_id"
+            ).fetchall()
     except sqlite3.Error as exc:
         # ``None``, not ``{}``. An empty map would file every trip as unkeyed
         # and the join would still say it was available: unknown as zero.

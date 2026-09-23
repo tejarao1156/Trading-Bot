@@ -1043,6 +1043,15 @@ def test_every_shared_connection_read_in_the_request_path_is_under_the_write_loc
     ``conn.execute`` in the request path or the readers it calls that is not
     lexically inside a ``with write_lock():`` block. A test that has to be
     remembered is a test that was not written.
+
+    **The file list was the hole.** It named `api.py` and `roundtrips.py` and
+    nothing they call into, so `ledger_join._decision_of_order` -- reached from
+    `/api/learning` on a threadpool thread and from the loop's settle paths --
+    read unlocked, and two copies of it tore rows and cross-wired order keys
+    when reproduced. `ledger_join.py` and `trades.py` are now scanned whole.
+    In `db.py` only the readers other modules call on the shared connection
+    are: `connect` runs on a connection nobody else holds yet, and `migrate`
+    runs once at boot before the loop or the server has a thread.
     """
     import ast
     import pathlib
@@ -1050,8 +1059,20 @@ def test_every_shared_connection_read_in_the_request_path_is_under_the_write_loc
     root = pathlib.Path(__file__).resolve().parents[1] / "src" / "tbot"
     offenders: list[str] = []
 
-    for path in (root / "web" / "api.py", root / "storage" / "roundtrips.py"):
+    whole = None                        # every function in the file
+    scanned = {
+        root / "web" / "api.py": whole,
+        root / "storage" / "roundtrips.py": whole,
+        root / "storage" / "ledger_join.py": whole,
+        root / "storage" / "trades.py": whole,
+        root / "storage" / "db.py": {"has_column", "journal_mode"},
+    }
+    for path, only in scanned.items():
         tree = ast.parse(path.read_text())
+        spans: list[tuple[int, int]] = [
+            (fn.lineno, fn.end_lineno or fn.lineno) for fn in ast.walk(tree)
+            if isinstance(fn, ast.FunctionDef) and only is not None
+            and fn.name in only]
 
         locked: list[tuple[int, int]] = []
         for node in ast.walk(tree):
@@ -1066,7 +1087,8 @@ def test_every_shared_connection_read_in_the_request_path_is_under_the_write_loc
             if not isinstance(node, ast.Call):
                 continue
             fn = node.func
-            if not isinstance(fn, ast.Attribute) or fn.attr != "execute":
+            if (not isinstance(fn, ast.Attribute)
+                    or fn.attr not in {"execute", "executemany"}):
                 continue
             # `conn.execute(...)` on the shared connection, by whatever local
             # name it was bound to. A cursor of its own is a different object
@@ -1075,6 +1097,8 @@ def test_every_shared_connection_read_in_the_request_path_is_under_the_write_loc
             if target not in {"conn", "connection"}:
                 continue
             line = node.lineno
+            if only is not None and not any(s <= line <= e for s, e in spans):
+                continue
             if not any(start <= line <= end for start, end in locked):
                 offenders.append(f"{path.name}:{line}")
 

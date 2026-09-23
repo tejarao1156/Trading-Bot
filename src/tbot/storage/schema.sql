@@ -335,6 +335,12 @@ CREATE TABLE IF NOT EXISTS fill (
     -- covered; without this they would be rescanned at every start forever and
     -- "asked, nothing there" would be indistinguishable from "not yet asked".
     touch_lookup_at TEXT,
+    -- The rule the touch was matched under (`trades.TOUCH_RULE`). NULL beside
+    -- a stamped `touch_lookup_at` is the superseded ingest-stamp rule, which
+    -- the next start asks once more; a touch is never summed with another
+    -- rule's. Declared here as well as added by `_migrate_v8`, because the
+    -- Postgres mirror builds its DDL from this file.
+    touch_rule      TEXT,
     FOREIGN KEY (contract_id) REFERENCES option_contract(contract_id)
 );
 
