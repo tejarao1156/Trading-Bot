@@ -13,6 +13,7 @@ as ``""`` and must not clobber a default.
 from __future__ import annotations
 
 import logging
+import math
 import os
 from collections.abc import Mapping
 from typing import Any
@@ -22,6 +23,7 @@ log = logging.getLogger(__name__)
 __all__ = [
     "DEFAULTS",
     "ENV_OVERRIDES",
+    "NAN_REFUSED_DOWNSTREAM",
     "PAPER",
     "PROD",
     "PROD_CEILINGS",
@@ -965,8 +967,73 @@ _BOOL_TRUE = frozenset({"true", "1", "yes", "on"})
 _BOOL_FALSE = frozenset({"false", "0", "no", "off"})
 
 
-def _coerce(env_name: str, raw: str, reference: Any) -> Any:
-    """Coerce ``raw`` to the type of ``reference``, raising loudly on failure."""
+ENV_RANGES: dict[str, tuple[float, float]] = {
+    "drawdown_halt_fraction": (0.0, 1.0),
+}
+"""The values an environment override may take at all, closed at both ends.
+
+Not :data:`tbot.storage.config_table.BOUNDS`, which is what a *shared settings
+row* may ask for and deliberately excludes zero. This host's own ``.env`` is
+trusted to switch the drawdown halt off with ``0`` -- documented, and tested --
+so zero is inside. What is outside is a typo that reaches the same off state
+with no word said: ``float_state`` put the halt level at ``-inf`` for any
+fraction that was not above zero, so ``-0.5`` disabled it, and ``8`` meant for
+``0.8`` put the level at -$3,500 where no book can reach it. One is "the whole
+float, then stop", which is a real limit and is kept.
+"""
+
+
+def _in_range(env_name: str, key: str, value: Any) -> Any:
+    """``value``, or the shipped default -- said at ERROR -- if it is outside
+    :data:`ENV_RANGES`.
+
+    Falls back rather than raising, and the difference is the boot path. This
+    runs inside ``build`` on every start, and ``-0.5`` loaded without complaint
+    until today: a raise here would turn a host that booted yesterday into a
+    launchd restart loop, with open positions and no exit rule running, over a
+    limit whose safe value is known. The default is that value, and prod's
+    clamp in :func:`enforce_profile` still applies after it.
+    """
+    bounds = ENV_RANGES.get(key)
+    if bounds is None or not isinstance(value, (int, float)):
+        return value
+    low, high = bounds
+    if low <= value <= high:                 # False for NaN, which is the point
+        return value
+    fallback = DEFAULTS[key]
+    log.error("%s=%r is outside %s to %s, where it would silently disable the "
+              "control it sets; using the default %s instead. Fix the value in "
+              "the environment", env_name, value, low, high, fallback)
+    return fallback
+
+
+NAN_REFUSED_DOWNSTREAM: frozenset[str] = frozenset({"commission_per_contract"})
+"""Float keys whose NaN is passed through for the consumer to refuse.
+
+Every other float key falls back to its default on NaN (see :func:`_coerce`),
+and for those the default is a real, conservative value. Not here: the
+commission's default is ``0.0``, so a fallback would read an operator's
+unreadable commission as "this account trades for free" -- an optimistic
+assumption, made silently as far as every simulated fill is concerned, and
+worth $1.30 a round trip on a $0.65 account. ``broker.fees._cost`` refuses a
+non-finite cost with ``ValueError`` where a fee is priced, which is the
+decision survivor 31 made and this keeps. Test-guarded: any float key whose
+default is zero must be listed here.
+"""
+
+
+def _coerce(env_name: str, raw: str, reference: Any, key: str = "") -> Any:
+    """Coerce ``raw`` to the type of ``reference``, raising loudly on failure.
+
+    One exception, and it is not a parse failure: ``float("nan")`` succeeds.
+    A NaN limit is a limit nothing ever exceeds -- every comparison against it
+    is False, so ``equity <= nan`` never halts and ``nan > ceiling`` slipped
+    under prod's clamp -- and no setting here has a use for one. It falls back
+    to the default at ERROR rather than raising, for the boot-path reason given
+    in :func:`_in_range`: ``nan`` loaded until today. A ``key`` in
+    :data:`NAN_REFUSED_DOWNSTREAM` keeps its NaN, said at ERROR, because there
+    the default would be an assumed cost of zero.
+    """
     if isinstance(reference, bool):
         low = raw.strip().lower()
         if low in _BOOL_TRUE:
@@ -984,9 +1051,21 @@ def _coerce(env_name: str, raw: str, reference: Any) -> Any:
             raise ConfigError(f"{env_name}={raw!r} is not an integer.") from exc
     if isinstance(reference, float):
         try:
-            return float(raw)
+            value = float(raw)
         except ValueError as exc:
             raise ConfigError(f"{env_name}={raw!r} is not a number.") from exc
+        if math.isnan(value) and key in NAN_REFUSED_DOWNSTREAM:
+            log.error("%s=%r is not a number; it is NOT replaced by the default "
+                      "%s, which would assume the cost is zero. Every fee "
+                      "priced from it is refused until the value in the "
+                      "environment is fixed", env_name, raw, reference)
+            return value
+        if math.isnan(value):
+            log.error("%s=%r is not a number the bot can compare against; "
+                      "using the default %s instead. Fix the value in the "
+                      "environment", env_name, raw, reference)
+            return reference
+        return value
     return raw
 
 
@@ -1087,7 +1166,8 @@ def load_config(env: dict[str, str] | None = None) -> dict[str, Any]:
         raw = source[env_name]
         if raw == "":
             continue
-        cfg[key] = _coerce(env_name, raw, DEFAULTS[key])
+        cfg[key] = _in_range(env_name, key,
+                             _coerce(env_name, raw, DEFAULTS[key], key))
 
     if not cfg["sqlite_path"]:
         cfg["sqlite_path"] = os.path.join(cfg["data_dir"], "tbot.sqlite3")
@@ -1129,7 +1209,10 @@ def enforce_profile(cfg: dict[str, Any],
             return cfg
         for key, ceiling in PROD_CEILINGS.items():
             asked = cfg.get(key)
-            if isinstance(asked, (int, float)) and asked > ceiling:
+            # `not asked <= ceiling` rather than `asked > ceiling`: the two
+            # differ only for NaN, and `nan > 0.30` is False, so a NaN walked
+            # under the ceiling this loop exists to impose.
+            if isinstance(asked, (int, float)) and not asked <= ceiling:
                 log.warning(
                     "prod: %s=%s is looser than the %s ceiling; using %s. Prod "
                     "limits may be tightened, never widened", key, asked,
