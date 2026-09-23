@@ -115,15 +115,60 @@ def test_the_hold_can_never_pass_the_ceiling():
     assert d.reason is ExitReason.TIME
 
 
-def test_the_extension_is_granted_in_steps_not_all_at_once():
-    """A position 0.1h past the limit gets 0.5h more, not the whole ceiling."""
-    rules = ExitRules(hold_extension_hours=0.5, max_hold_hours_ceiling=4.0)
-    assert _exit(held_h=2.1, mark=1.1, trend=+0.01, rules=rules).reason \
-        is ExitReason.HOLD
-    # Far past the limit but still inside the ceiling: still allowed, because
-    # the allowance grows with how long the trend has kept being right.
-    assert _exit(held_h=3.5, mark=1.1, trend=+0.01, rules=rules).reason \
-        is ExitReason.HOLD
+def test_the_extension_is_re_earned_every_cycle_up_to_the_ceiling():
+    """Every cycle the trend favours the position it holds; the ceiling ends it.
+
+    This test used to be called ``..._granted_in_steps_not_all_at_once`` and
+    asserted HOLD at 2.1h and 3.5h, which a step formula and an all-at-once
+    grant answer identically, so it could not tell the documented control from
+    its absence. The step never existed (see
+    ``test_the_hold_detail_does_not_promise_a_step_that_never_binds``). What
+    does exist is asserted here, at the edges where it could be wrong: a
+    favourable reading holds anywhere below the ceiling, the ceiling itself
+    sells, and an unfavourable reading sells at any point past the limit.
+    """
+    rules = ExitRules(max_hold_hours_ceiling=4.0)
+    for held in (2.01, 2.6, 3.5, 3.95):
+        assert _exit(held_h=held, mark=1.1, trend=+0.01,
+                     rules=rules).reason is ExitReason.HOLD, held
+    assert _exit(held_h=4.0, mark=1.1, trend=+0.01,
+                 rules=rules).reason is ExitReason.TIME
+    for held in (2.01, 3.5):
+        assert _exit(held_h=held, mark=1.1, trend=-0.01,
+                     rules=rules).reason is ExitReason.TIME, held
+    # A ceiling at the limit is how the extension is switched off.
+    assert _exit(held_h=2.01, mark=1.1, trend=+0.01,
+                 rules=ExitRules(max_hold_hours_ceiling=2.0)).reason \
+        is ExitReason.TIME
+
+
+def test_the_hold_detail_does_not_promise_a_step_that_never_binds():
+    """The documented step control did not exist, and the detail said it did.
+
+    ``allowance = M + e*(1 + floor((h - M)/e))`` is greater than ``h`` for every
+    ``h >= M``, because ``floor(x) > x - 1``. So ``held_h < allowance`` reduced
+    to ``held_h < max_hold_hours_ceiling``, and ``hold_extension_hours`` changed
+    nothing but the printed text: a call held 2.01h on one favourable reading
+    was told "extended to 2.5h", the same call at 3.5h "extended to 4.0h",
+    while the only bound that ever applied was the ceiling. A step cannot bind
+    while the extension is re-earned every cycle -- a step could only refuse a
+    hold the trend grants, which is the opposite of re-earning -- so the honest
+    fix is to say what the rule is, not to invent state to make the prose true.
+
+    The operator reads this detail on the dashboard (the ``held on trend``
+    tooltip), so it must name the bound that actually applies.
+    """
+    import dataclasses
+
+    names = {f.name for f in dataclasses.fields(ExitRules)}
+    assert "hold_extension_hours" not in names, (
+        "a rule field that changes only the printed detail is a control that "
+        "does not exist")
+
+    d = _exit(held_h=2.01, mark=1.1, trend=+0.01)
+    assert d.reason is ExitReason.HOLD
+    assert "extended to" not in d.detail, d.detail
+    assert "4.0h ceiling" in d.detail, d.detail
 
 
 # ------------------------------------------------- it outranks nothing
@@ -233,6 +278,72 @@ def test_readings_outside_the_window_do_not_count():
                                    (1, 102.0))]
     assert trail.trend(now) == pytest.approx((102.0 - 100.0) / 100.0), (
         "the hour-old reading was counted inside a 15-minute window")
+
+
+def _rising_trail(base: dt.datetime):
+    """The audit's probe: nine readings a minute apart, +0.2% each, then none."""
+    from tbot.risk.exits import SpotTrail
+
+    trail = SpotTrail()
+    for i in range(9):
+        trail.note(100.0 * (1 + 0.002 * i), base + dt.timedelta(minutes=50 + i))
+    return trail, base + dt.timedelta(minutes=58)
+
+
+def test_a_trail_nobody_fed_this_cycle_does_not_extend_a_hold():
+    """A chain outage kept voting for the hold on readings up to 13 minutes old.
+
+    The trail is noted only when a chain is actually fetched
+    (``engine.py``: ``snapshot is not None and fetched_chain``), and in session
+    a fetch is attempted every cycle, so a trail that has gone quiet means the
+    fetch failed. ``trend`` checked only that three readings fell inside the
+    15-minute window and never how old the newest was. Reproduced from the
+    audit's probe: nine readings one a minute from +50 to +58, rising 0.2%
+    each, then nothing -- ``trend`` still answered a move at +65 and +68, and
+    only at +72 did it return ``None``. A call held 2.01h on that answer got
+    HOLD "the underlying is still moving this position's way", where the same
+    inputs with no trend give TIME.
+
+    That contradicts this class's own degraded-mode claim: the fallback of a
+    feature that lengthens holds must be the shorter hold.
+    """
+    trail, last = _rising_trail(dt.datetime(2026, 9, 17, 11, 0, tzinfo=ET))
+    assert trail.trend(last) is not None, "a fed trail has a direction"
+
+    for late_min in (3, 5, 7, 10, 13):
+        now = last + dt.timedelta(minutes=late_min)
+        assert trail.trend(now) is None, (
+            f"a trail last fed {late_min} min ago still reported a trend")
+
+    # End to end: the same position, on the outage cycle, sells on the clock.
+    now = last + dt.timedelta(minutes=7)
+    d = should_exit(now=now, entry_price=1.0, mark=1.1, sellable=1.1,
+                    theta=THETA, opened_at=now - dt.timedelta(hours=2.01),
+                    expiry=EXPIRY, occ_symbol=CALL, trend=trail.trend(now))
+    assert d.reason is ExitReason.TIME, d.detail
+
+
+def test_one_missed_fetch_does_not_cost_a_working_position_its_hold():
+    """The other direction: the staleness guard must not sell on one blip.
+
+    The engine notes and reads the trail on the same ``now``, so on every cycle
+    whose fetch succeeded the newest reading is zero seconds old. One failed
+    fetch leaves it one cycle old plus that cycle's overrun. Selling a position
+    the trend still favours because a single request timed out would pay a
+    round trip of spread on a transient; a second consecutive miss is an outage.
+    """
+    trail, last = _rising_trail(dt.datetime(2026, 9, 17, 11, 0, tzinfo=ET))
+    fresh = trail.trend(last)
+    for late_s in (0, 60, 90, 120):
+        got = trail.trend(last + dt.timedelta(seconds=late_s))
+        assert got == pytest.approx(fresh), (
+            f"one missed cycle ({late_s}s) dropped a trend the window supports")
+
+    now = last + dt.timedelta(seconds=90)
+    d = should_exit(now=now, entry_price=1.0, mark=1.1, sellable=1.1,
+                    theta=THETA, opened_at=now - dt.timedelta(hours=2.01),
+                    expiry=EXPIRY, occ_symbol=CALL, trend=trail.trend(now))
+    assert d.reason is ExitReason.HOLD, d.detail
 
 
 def test_a_nonsense_spot_is_never_recorded():

@@ -207,21 +207,28 @@ class ExitRules:
     second day, decay alone has taken half the premium on most of this universe.
     """
 
-    hold_extension_hours: float = 0.5
-    """How much longer a position may run each time the trend still favours it.
+    max_hold_hours_ceiling: float = 4.0
+    """The hold can never pass this, however good the trend looks.
 
     The operator's instruction was to stop selling on a stopwatch: "intelligently
     decide instead of having 2hrs hard limit look at trend and market to see when
-    it can sell." This is that, expressed so it cannot become an open-ended hold.
+    it can sell." Past ``max_hold_hours`` a position is held only on a cycle
+    whose measured trend still favours it, re-earned every cycle, and never at
+    or past this. The moment the trend stops favouring the position -- or cannot
+    be read -- the ordinary TIME exit fires on that pass. Set it to
+    ``max_hold_hours`` or below to switch the extension off.
 
-    The extension is granted one step at a time and re-earned on every cycle. The
-    moment the trend stops favouring the position, the ordinary TIME exit fires
-    on the next pass -- so this lengthens a hold that is working and does nothing
-    at all for one that is not.
-    """
-
-    max_hold_hours_ceiling: float = 4.0
-    """The hold can never pass this, however good the trend looks.
+    **There used to be a step, and it was never a control.** A field
+    ``hold_extension_hours = 0.5`` fed an allowance of
+    ``M + e*(1 + floor((h - M)/e))``, which is greater than ``h`` for every
+    ``h >= M`` because ``floor(x) > x - 1``. So "held < allowance" reduced to
+    "held < this ceiling", the field changed nothing but the printed detail --
+    a call held 2.01h was told "extended to 2.5h" while the only bound ever
+    applied was this one -- and the test named for step-wise granting asserted
+    two holds both formulas give. A step cannot bind while the hold is re-earned
+    every cycle: it could only refuse a hold the trend grants. So the field is
+    gone and the detail names this bound. See
+    ``test_the_hold_detail_does_not_promise_a_step_that_never_binds``.
 
     Without a ceiling a position that keeps ticking the right way is never sold,
     which is not a strategy but the absence of one.
@@ -440,6 +447,12 @@ def trading_hours_between(start: dt.datetime, end: dt.datetime) -> float:
     return total
 
 
+def _require_aware(now: dt.datetime) -> None:
+    """Refuse a naive clock rather than let ``astimezone`` guess the host's zone."""
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("timestamps must be timezone-aware")
+
+
 def _hours_until_close(now: dt.datetime) -> float | None:
     local = now.astimezone(ET)
     session = session_for(local.date())
@@ -480,6 +493,30 @@ class SpotTrail:
     extend a hold on the strength of one cycle.
     """
 
+    STALE_AFTER_S = 120.0
+    """How old the newest reading may be before the trail has no direction.
+
+    **A trail nobody fed this cycle kept voting for the hold.** The engine notes
+    a reading only when a chain is actually fetched, and in session a fetch is
+    attempted every cycle, so a trail that has gone quiet means the fetch
+    failed. ``trend`` checked only that three readings fell inside the window,
+    never how old the newest was, so a chain outage went on answering from the
+    last readings until they aged out of the window: measured on the audit's
+    probe (nine readings a minute apart, then none), a move was still reported
+    13 minutes after the last reading, and a call past the 2h limit was HELD
+    "the underlying is still moving this position's way" on a direction nobody
+    had measured since.
+
+    Two 60-second cycles. The engine and the lab both note and read on the same
+    ``now``, so on a cycle whose fetch succeeded the newest reading is zero
+    seconds old and this cannot bind. One failed fetch leaves it one cycle old
+    plus that cycle's overrun, which is tolerated -- selling a working position
+    on a single timed-out request would pay a round trip of spread on a
+    transient. A second consecutive miss is an outage, and the fallback is the
+    plain ``max_hold_hours`` limit, which is the shorter hold. A slower
+    configured cadence makes this bind sooner, which is the same direction.
+    """
+
     __slots__ = ("_points",)
 
     def __init__(self) -> None:
@@ -502,13 +539,16 @@ class SpotTrail:
         """The signed move across the window, or ``None`` rather than a guess.
 
         ``None`` whenever the answer would be invented: an empty trail after a
-        restart, a window sampled too thinly, or a first reading of zero.
+        restart, a window sampled too thinly, a first reading of zero, or a
+        trail that has not been fed for longer than :attr:`STALE_AFTER_S`.
         """
         if not self._points:
             return None
         cutoff = now - dt.timedelta(minutes=self.WINDOW_MIN)
         window = [(at, px) for at, px in self._points if at >= cutoff]
         if len(window) < self.MIN_READINGS:
+            return None
+        if (now - window[-1][0]).total_seconds() > self.STALE_AFTER_S:
             return None
         first, last = window[0][1], window[-1][1]
         if first <= 0:
@@ -570,6 +610,15 @@ def should_exit(
     must never be the reason a stop does not fire.
     """
     r = rules or ExitRules()
+
+    # 0. A naive clock is an error, before anything reads it. Steps 1, 3 and 4
+    #    call `now.astimezone(ET)`, which on a naive value does not raise -- it
+    #    silently reads it as the *host's* zone -- and only step 6 refused one,
+    #    after expiry, the DTE floor, the flatten and the price limits had
+    #    already decided on the guessed zone. No live caller passes one: the
+    #    engine's `tick` raises in `market_date` first, and the lab and both
+    #    replays stamp in UTC. See `test_naive_exit_clock_is_refused.py`.
+    _require_aware(now)
 
     # 1. Already expired, and this is checked **before** the mark, because the
     #    two guards raced and the pricing one always won.
@@ -716,24 +765,20 @@ def should_exit(
         # whether a position that is behaving should be sold for no reason other
         # than that two hours passed.
         #
-        # It is extended only while the underlying is still moving the
-        # position's way, only in `hold_extension_hours` steps, and never past
-        # `max_hold_hours_ceiling`. The test is re-run every cycle, so the
-        # extension is re-earned rather than granted once.
-        allowance = min(
-            r.max_hold_hours_ceiling,
-            r.max_hold_hours + r.hold_extension_hours * (
-                1 + int((held_h - r.max_hold_hours) / max(
-                    r.hold_extension_hours, 1e-9))))
-        if (held_h < allowance
+        # It is held only while the underlying is still moving the position's
+        # way, and never at or past `max_hold_hours_ceiling`. The test is re-run
+        # every cycle, so the hold is re-earned rather than granted once -- and
+        # that per-cycle re-earning is the whole control. There is no step: see
+        # the ceiling's docstring for the one that was printed and never bound.
+        if (held_h < r.max_hold_hours_ceiling
                 and trend_favours(occ_symbol, trend,
                                   min_move=r.trend_min_move)):
             return ExitDecision(
                 ExitReason.HOLD,
                 f"{change:+.0%}, held {held_h:.1f} trading hours past the "
                 f"{r.max_hold_hours:.1f}h limit: the underlying is still "
-                f"moving this position's way ({trend:+.2%}), extended to "
-                f"{allowance:.1f}h of {r.max_hold_hours_ceiling:.1f}h")
+                f"moving this position's way ({trend:+.2%}), re-checked every "
+                f"cycle, sold at the {r.max_hold_hours_ceiling:.1f}h ceiling")
         return ExitDecision(ExitReason.TIME,
                             f"held {held_h:.1f} trading hours against a "
                             f"{r.max_hold_hours:.1f}h limit")
@@ -955,6 +1000,7 @@ def too_late_to_open(now: dt.datetime, rules: ExitRules | None = None) -> bool:
     Outside a session there is nothing to be late for; R13 refuses those orders
     on its own and this returns ``False`` rather than duplicating it.
     """
+    _require_aware(now)
     r = rules or ExitRules()
     to_close = _hours_until_close(now)
     if to_close is None:
