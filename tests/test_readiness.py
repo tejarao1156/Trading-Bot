@@ -537,3 +537,79 @@ def test_the_readiness_gate_cannot_inherit_a_capital_figure_from_a_previous_era(
     """
     with pytest.raises(TypeError):
         _assess_readiness([], n_trials=1)
+
+
+def test_an_evening_decision_is_not_dated_to_the_next_utc_day():
+    """`entry_date` dates a decision by its Eastern session, and nothing pinned it.
+
+    The loop stamps `_entry[did]["at"]` with the cycle's UTC `now`, and at
+    21:34 Eastern the UTC date is already tomorrow. Written as `at.date()`, a
+    decision taken the evening of 2026-09-09 and one taken the next morning at
+    09:40 both land on 2026-09-10 and report ONE trading day where there were
+    two. Mutation-confirmed by the blind audit: 215 readiness and dashboard
+    tests stayed green with `return at.date()` in place.
+
+    Both directions, because UTC dating errs both ways. A 10:00 and a 20:30
+    Eastern decision on the same day are one session; UTC splits them across
+    two dates and would credit the fifteen-session go-live floor with a day
+    nobody traded -- the loosening direction, on the gate that decides whether
+    real money moves.
+    """
+    from tbot.web.api import _readiness_view
+
+    utc = dt.UTC
+    # 21:34 EDT on 9 Sep, then 09:40 EDT on 10 Sep: two sessions, one UTC date.
+    two_sessions = {"evening": dt.datetime(2026, 9, 10, 1, 34, tzinfo=utc),
+                    "morning": dt.datetime(2026, 9, 10, 13, 40, tzinfo=utc)}
+    rows = [_reflection(did, net=12.0, resolved_at=at + dt.timedelta(hours=1))
+            for did, at in two_sessions.items()]
+    v = _readiness_view(_desk(rows, two_sessions))
+    assert v["trades"] == 2 and v["undated"] == 0
+    assert v["trading_days"] == 2, (
+        f"a 21:34 Eastern decision was dated to the next UTC day and merged "
+        f"with the next morning's session: {v['trading_days']} trading day(s)")
+
+    # 10:00 EDT and 20:30 EDT on 9 Sep: one session, two UTC dates.
+    one_session = {"open": dt.datetime(2026, 9, 9, 14, 0, tzinfo=utc),
+                   "late": dt.datetime(2026, 9, 10, 0, 30, tzinfo=utc)}
+    rows = [_reflection(did, net=12.0, resolved_at=at + dt.timedelta(hours=1))
+            for did, at in one_session.items()]
+    v = _readiness_view(_desk(rows, one_session))
+    assert v["trading_days"] == 1, (
+        "one Eastern session was counted as two because its evening decision "
+        "fell on the next UTC date; the go-live floor was credited a day "
+        "nobody traded")
+
+
+def test_a_naive_entry_time_is_undated_not_guessed_into_a_zone():
+    """A naive entry timestamp is an error, not a default zone.
+
+    `entry_date` refuses one (`at.tzinfo is None` -> ``None``), so the trade
+    counts toward the sample and toward no trading day -- the conservative
+    direction, which can only make the floor harder to clear. Without the
+    refusal `astimezone` silently reads a naive value in the MACHINE's local
+    zone, which is a guess, and a guessed zone is how a session ends up on the
+    wrong date. Nothing pinned it: the blind audit found no test that would
+    fail if the check were dropped.
+
+    The aware twin beside it is counted, so the guard is proven not to refuse a
+    legitimate, correctly stamped entry.
+    """
+    from tbot.web.api import _readiness_view
+
+    aware = dt.datetime(2026, 9, 9, 13, 45, tzinfo=dt.UTC)
+    naive = dt.datetime(2026, 9, 10, 13, 45)
+    entries = {"aware": aware, "naive": naive}
+    rows = [_reflection("aware", net=12.0, resolved_at=aware),
+            _reflection("naive", net=12.0,
+                        resolved_at=naive.replace(tzinfo=dt.UTC))]
+    v = _readiness_view(_desk(rows, entries))
+
+    assert v["trades"] == 2, "an undated trade must still count toward the sample"
+    assert v["undated"] == 1, (
+        "a naive entry time was dated by guessing a zone instead of being "
+        "reported as undated")
+    assert v["trading_days"] == 1, (
+        "a naive entry time was credited a trading day it cannot be shown "
+        "to have been taken on")
+    assert any("no recorded entry time" in n for n in v["notes"]), v["notes"]
