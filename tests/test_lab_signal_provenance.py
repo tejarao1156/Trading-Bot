@@ -72,13 +72,13 @@ def _propose(view, cfg, chart_cap):
         level=Level.L4_FULL, venue_is_remote=True)
 
 
-def test_the_live_cap_is_below_the_bar_so_the_test_can_see_a_difference():
-    """If the cap ever rose above the bar, the tests below would pass for the
-    wrong reason -- a capped chart reading could still act."""
-    assert LIVE_CAP < ACT
-
-
 PAIRS = [("mean_reversion", "rsi_view"), ("macd_cross", "macd_view")]
+
+# What each rule and its mirror proposed at cap 1.0 BEFORE the relabel,
+# measured on these fixtures with the pre-fix lab_signals.py reinstated
+# (2026-09-22). Identical after it: the relabel may change nothing where no
+# cap applies.
+PRE_FIX_UNCAPPED = {"mean_reversion": 0.776, "macd_cross": 0.75}
 
 
 @pytest.mark.parametrize("signal,view_name", PAIRS)
@@ -112,16 +112,28 @@ def test_an_rsi_or_macd_rule_is_labelled_news(signal, view_name, invert,
 
 
 @pytest.mark.parametrize("signal,view_name", PAIRS)
-def test_a_chart_reading_still_trades_where_no_cap_applies(
+def test_the_chart_cap_is_the_only_thing_that_stops_a_chart_rule(
         signal, view_name, request):
-    """Requirement zero, the other direction. With dry_run on the cap is 1.0
-    (`effective_chart_cap` returns it unchanged) and the relabelled rules must
-    propose both the rule and its mirror, at their full strength."""
+    """Both directions in one test, so it fails for the defect AND for an
+    over-fix. Under the live cap a chart-only rule proposes nothing (fails
+    while the rule is labelled news). With no cap -- dry_run on, where
+    `effective_chart_cap` returns 1.0 -- the rule and its mirror propose
+    exactly what they proposed before the relabel (fails for a fix that
+    switched the rule off, or clipped its strength at the source)."""
     view = request.getfixturevalue(view_name)
-    assert effective_chart_cap(act_threshold=ACT, live_money=False,
-                               configured=0.35) == 1.0
-    intents, _ = _propose(view, _cfg(signal), 1.0)
-    tags = sorted(i.meta["strategy"] for i in intents)
-    assert tags == sorted([signal, f"{signal}_inverted"])
-    for i in intents:
-        assert i.meta["confidence"] > ACT
+    no_cap = effective_chart_cap(act_threshold=ACT, live_money=False,
+                                 configured=0.35)
+    assert no_cap == 1.0 and LIVE_CAP < ACT, "the pairing this test relies on"
+
+    free, _ = _propose(view, _cfg(signal), no_cap)
+    got = sorted((i.meta["strategy"], i.meta["confidence"]) for i in free)
+    want = PRE_FIX_UNCAPPED[signal]
+    assert got == [(signal, pytest.approx(want)),
+                   (f"{signal}_inverted", pytest.approx(want))], (
+        f"with no cap {signal} must trade as it did before the relabel; "
+        f"proposed {got}")
+
+    held, _ = _propose(view, _cfg(signal), LIVE_CAP)
+    assert held == [], (
+        f"{signal} proposed {[i.meta['confidence'] for i in held]} past a "
+        f"{LIVE_CAP} chart cap")
