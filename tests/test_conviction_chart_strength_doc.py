@@ -72,11 +72,19 @@ def test_chart_strength_cap_onset_matches_its_documented_rsi():
             assert chart_path(_chart(rsi - nudge)).score < 0.90
 
 
-def test_chart_strength_values_are_unchanged_by_the_documentation_fix():
-    # Behaviour pin: correcting the comment must not move a single score.
-    assert chart_path(_chart(70.0)).score == pytest.approx(0.56)
-    assert chart_path(_chart(30.0)).score == pytest.approx(0.56)
-    assert chart_path(_chart(80.0)).score == pytest.approx(0.74)
+def test_chart_strength_comment_said_050_at_rsi_70_where_the_code_scores_056():
+    # Pins both sides to independent literals, so neither the comment nor the
+    # arithmetic can move alone -- and a joint drift (comment and code changed
+    # together) cannot pass silently the way it would pass the consistency
+    # tests above. The old comment stated 0.50 at RSI 70/30.
+    documented = dict(_documented_anchors())
+    expected = {70.0: 0.56, 30.0: 0.56, 80.0: 0.74, 20.0: 0.74}
+    for rsi, score in expected.items():
+        assert documented.get(rsi) == pytest.approx(score), (
+            f"comment must state RSI {rsi:g} -> {score}; it states "
+            f"{documented.get(rsi)}")
+        assert chart_path(_chart(rsi)).score == pytest.approx(score)
+    assert sorted(_documented_cap_onsets()) == pytest.approx([11.1, 88.9])
     assert chart_path(_chart(90.0)).score == pytest.approx(0.90)
     assert chart_path(_chart(10.0)).score == pytest.approx(0.90)
     assert chart_path(_chart(50.0 + 38.8)).score < 0.90
