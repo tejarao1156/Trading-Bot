@@ -12,7 +12,9 @@ What this enforces:
   item was over a year old (EC-25).
 * **One slow host cannot stall a cycle.** Every request has a timeout, and a host
   that keeps failing is opened by the breaker for a cooldown (EC-99).
-* **Nothing retries blindly.** Backoff is bounded and honours ``Retry-After``.
+* **Nothing retries blindly.** A retry is a request, so it needs the host's slot
+  like any other; ``Retry-After`` is honoured by not asking until then, never by
+  sleeping on the caller's thread.
 * **More than one thread may be in here at once.** The news stage polls its feeds
   concurrently, so every shared dict and the breaker are serialised by one lock
   that is never held across a socket read or a sleep. ``httpx.Client`` is
@@ -22,6 +24,8 @@ What this enforces:
 from __future__ import annotations
 
 import datetime as dt
+import email.utils
+import math
 import random
 import threading
 import time
@@ -50,6 +54,45 @@ _OVER_CAP = -2
 # is skipped instead: a ten-minute delay is a real instruction from the host,
 # and the way to honour it is to not ask, not to stop trading for ten minutes.
 _MAX_BLOCKING_WAIT_S = 2.0
+
+# Failures in which no HTTP request reached the host. A retry after one of these
+# spends none of the host's crawl budget, so it is the one retry that does not
+# need a fresh slot. Seen live in the health transition log on 2026-09-23:
+# `bing_news` DNS failures and an `electrek` TLS EOF, both `ConnectError`.
+_NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+
+
+class _DeadlineExceeded(Exception):
+    """The body did not finish arriving inside the attempt's wall clock."""
+
+
+def _retry_after_s(value: str | None) -> float | None:
+    """Seconds a ``Retry-After`` header asks for, or ``None`` when it says nothing.
+
+    Both forms RFC 9110 section 10.2.3 defines: delay-seconds, and an HTTP-date.
+    The date form used to fail ``float()`` and fall through to jitter, so a host
+    that named a time was asked again a second later. A header that is neither
+    is unknown, and unknown is not a number: ``None``, and the caller behaves as
+    though no header was sent. A date without a zone is refused rather than
+    guessed at, and a time already past is zero.
+    """
+    if not value:
+        return None
+    text = value.strip()
+    try:
+        secs = float(text)
+    except ValueError:
+        try:
+            when = email.utils.parsedate_to_datetime(text)
+        except (TypeError, ValueError, IndexError):
+            return None
+        if when is None or when.tzinfo is None:
+            return None
+        secs = (when - dt.datetime.now(dt.UTC)).total_seconds()
+    if not math.isfinite(secs):
+        return None
+    return max(0.0, secs)
+
 
 DEFAULT_USER_AGENT = (
     "TSLA-PaperBot/0.1 (research; +https://github.com/tejarao1156/Trading-Bot)"
@@ -134,6 +177,7 @@ class Fetcher:
     ``_cache``           ETag, Last-Modified and the last body, per URL
     ``_last_call``       when each host was last asked, and when it may be next
     ``_min_interval_s``  each host's floor between requests
+    ``_not_before``      each host's ``Retry-After``, as a monotonic time
     ``breaker``          per-host failure counts and open-until times
     ``registry``         each source's health record
     ==================== ==========================================================
@@ -154,6 +198,8 @@ class Fetcher:
     _client: httpx.Client | None = None
     _min_interval_s: dict[str, float] = field(default_factory=dict)
     _last_call: dict[str, float] = field(default_factory=dict)
+    _not_before: dict[str, float] = field(default_factory=dict)
+    """Per host, the monotonic time a ``Retry-After`` said not to ask before."""
     _lock: threading.RLock = field(default_factory=threading.RLock,
                                    compare=False, repr=False)
 
@@ -250,12 +296,35 @@ class Fetcher:
 
         with self._lock:
             health = self.registry.sources.get(source)
-            if self.breaker.is_open(host, now):
-                if health:
-                    health.record_failure(now, f"circuit open for {host}")
-                return FetchResult(url, 0, None, error=f"circuit open for {host}")
-
             entry = self._cache.get(url)
+
+            # An open breaker is a request NOT SENT, and it is answered exactly
+            # as a crawl delay is: a not-due skip carrying the last body.
+            #
+            # It used to call `health.record_failure` and return status 0, so
+            # for the whole 900-second cooldown every stage wrote an attempt, an
+            # error and a consecutive failure for a request nobody made.
+            # Measured (audit DS-5): a feed answering 500, fifteen one-minute
+            # stages, three requests reached the transport and the record read
+            # consecutive_failures=15, errors_1h=15, attempts_1h=15. `app._cboe`
+            # already sidesteps this for the chain for the reason it gives -- "a
+            # skipped host must not acquire a failure history for requests
+            # nobody made" -- and every other caller walked straight into it.
+            #
+            # Nothing is made to look better by this. The failures that OPENED
+            # the breaker were real and stay on the record, so the source reads
+            # DEGRADED or DEAD through the cooldown exactly as it did when it
+            # last answered; what stops is only the invention of new ones. The
+            # detail says why the source is not being asked, so the page is not
+            # left showing a bare "HTTP 500" with no sign that nothing is sent.
+            if self.breaker.is_open(host, now):
+                why = f"circuit open for {host}"
+                if health is not None and not health.detail.startswith(why):
+                    health.detail = (f"{why}; last error: {health.detail}"
+                                     if health.detail else why)
+                replay = entry.body if entry else None
+                return FetchResult(url, _NOT_DUE, replay,
+                                   from_cache=replay is not None, error=why)
 
             # A host whose crawl delay has not elapsed is skipped, not waited on
             # -- and the body it last returned is handed back with the skip.
@@ -309,11 +378,12 @@ class Fetcher:
         for attempt in range(self.max_retries + 1):
             started = time.monotonic()
             try:
-                resp = self._client.get(url, headers=req_headers)
+                status, resp_headers, content = self._send(
+                    url, req_headers, deadline=started + self.timeout_s)
             except Exception as exc:
                 last_error = f"{type(exc).__name__}: {exc}"
-                if attempt < self.max_retries:
-                    self._sleep_backoff(attempt)
+                if attempt < self.max_retries and self._may_retry(
+                        host, attempt, reached_host=not isinstance(exc, _NOT_SENT)):
                     continue
                 break
 
@@ -339,14 +409,24 @@ class Fetcher:
                 self._last_call[host] = max(
                     self._last_call.get(host, 0.0), time.monotonic())
 
-            if resp.status_code in (429, 503):
-                last_error = f"HTTP {resp.status_code}"
-                if attempt < self.max_retries:
-                    self._sleep_backoff(attempt, resp.headers.get("Retry-After"))
+            if status in (429, 503):
+                last_error = f"HTTP {status}"
+                # Honoured by not asking, never by waiting. This used to sleep
+                # min(Retry-After, 30) on the caller's thread before each of two
+                # retries -- 60 s of the trading loop for one `Retry-After: 120`
+                # from the chain host, which `Engine.tick` fetches in line
+                # (audit DS-3) -- and then asked again on the next cycle anyway.
+                # Now the host's own time goes in as a floor, every get() before
+                # it is a not-due skip that replays the last body, and the retry
+                # below is refused by the same slot claim unless the wait fits
+                # inside the blocking allowance a crawl delay already gets.
+                self._hold_off(host, _retry_after_s(resp_headers.get("Retry-After")))
+                if attempt < self.max_retries and self._may_retry(
+                        host, attempt, reached_host=True):
                     continue
                 break
 
-            if resp.status_code == 304:
+            if status == 304:
                 with self._lock:
                     self.breaker.record_success(host)
                     # A 304 means alive with nothing new; the caller keeps its
@@ -365,17 +445,17 @@ class Fetcher:
                 return FetchResult(url, 304, cached_body,
                                    from_cache=True, elapsed_s=elapsed)
 
-            if resp.status_code == 200:
+            if status == 200:
                 with self._lock:
                     self.breaker.record_success(host)
                     self._cache[url] = _CacheEntry(
-                        etag=resp.headers.get("ETag"),
-                        last_modified=resp.headers.get("Last-Modified"),
-                        body=resp.content,
+                        etag=resp_headers.get("ETag"),
+                        last_modified=resp_headers.get("Last-Modified"),
+                        body=content,
                     )
-                return FetchResult(url, 200, resp.content, elapsed_s=elapsed)
+                return FetchResult(url, 200, content, elapsed_s=elapsed)
 
-            last_error = f"HTTP {resp.status_code}"
+            last_error = f"HTTP {status}"
             break
 
         with self._lock:
@@ -390,11 +470,15 @@ class Fetcher:
 
         Caller holds ``self._lock``.
         """
+        now = time.monotonic()
+        # A `Retry-After` the host sent is owed exactly like its floor, and the
+        # larger of the two decides. See `_hold_off`.
+        held = max(0.0, self._not_before.get(host, now) - now)
         floor = self._min_interval_s.get(host)
         last = self._last_call.get(host)
         if floor is None or last is None:
-            return 0.0
-        return max(0.0, floor - (time.monotonic() - last))
+            return held
+        return max(held, floor - (now - last), 0.0)
 
     def _claim_slot(self, host: str) -> float | None:
         """Take this host's next request slot, or ``None`` when it is not due.
@@ -430,12 +514,91 @@ class Fetcher:
         self._last_call[host] = time.monotonic() + wait
         return wait
 
-    def _sleep_backoff(self, attempt: int, retry_after: str | None = None) -> None:
-        if retry_after:
-            try:
-                time.sleep(min(float(retry_after), 30.0))
-                return
-            except ValueError:
-                pass
-        # Full jitter, so retries from separate sources do not synchronise.
-        time.sleep(random.uniform(0, min(2.0 ** attempt, 8.0)))
+    def _send(self, url: str, headers: dict[str, str], *,
+              deadline: float) -> tuple[int, httpx.Headers, bytes | None]:
+        """One request, with its body read against a wall-clock deadline.
+
+        ``timeout_s`` is handed to httpx, and httpx applies it to each socket
+        phase separately -- connect, every read, every write -- never to the
+        request as a whole. So a host that sent a byte inside each read window
+        was never timed out: measured (audit DS-4) on a loopback server sending
+        12 bytes 0.5 s apart, ``Fetcher(timeout_s=1.0).get()`` returned 200
+        after 5.55 s, and nothing stopped it running for as long as the host
+        chose to trickle. ``fetch_chain`` is on the trading loop.
+
+        So the body is streamed and the clock is read as each chunk lands. The
+        bound is the deadline plus at most one read-phase timeout -- the chunk
+        in flight when the deadline passes -- which is finite where it was not.
+        A body whose last byte has already arrived is never thrown away for
+        arriving late: past the deadline it is refused only while bytes the
+        host declared are still owed.
+
+        Only a 200's body is read. Every other status is decided on its status
+        line, as it always was.
+        """
+        with self._client.stream("GET", url, headers=headers) as resp:
+            if resp.status_code != 200:
+                return resp.status_code, resp.headers, None
+            chunks: list[bytes] = []
+            declared = resp.headers.get("Content-Length", "")
+            owed = int(declared) if declared.isdigit() else None
+            for chunk in resp.iter_bytes():
+                chunks.append(chunk)
+                if time.monotonic() > deadline and (
+                        owed is None or resp.num_bytes_downloaded < owed):
+                    raise _DeadlineExceeded(
+                        f"body not complete {self.timeout_s:.1f}s after the "
+                        f"request was sent ({resp.num_bytes_downloaded} bytes in)")
+            return 200, resp.headers, b"".join(chunks)
+
+    def _hold_off(self, host: str, seconds: float | None) -> None:
+        """Do not ask ``host`` again for ``seconds``, as its ``Retry-After`` said.
+
+        Capped at the breaker's cooldown, the longest this client already
+        stops asking a host on its own judgement. The header is the host's
+        instruction and is honoured, but a day-long value on the critical chain
+        source would otherwise hold it out of every cycle until a restart, and
+        the floor is in memory only -- a restart forgets it, and the host's next
+        429 sets it again.
+        """
+        if not seconds:
+            return
+        cap = float(getattr(self.breaker, "cooldown_s", 900.0))
+        with self._lock:
+            until = time.monotonic() + min(seconds, cap)
+            self._not_before[host] = max(self._not_before.get(host, 0.0), until)
+
+    def _may_retry(self, host: str, attempt: int, *, reached_host: bool) -> bool:
+        """Whether another attempt may be sent now; sleeps its short wait if so.
+
+        **A retry is a request, and it needs the host's slot like any other.**
+        The slot used to be claimed once, before the retry loop, and every
+        retry after a timeout, a 429 or a 503 went out 0-2 s later without
+        claiming another: with cleantechnica's 600-second floor -- its
+        robots.txt ``Crawl-delay: 600`` -- one ``get()`` sent three requests
+        (audit DS-14). Every live host has a floor of 30 s or more, so a retry
+        of a request the host received is now left to the next cycle, when the
+        slot is due.
+
+        ``reached_host=False`` is the exception, and it is kept on purpose: a
+        connect-phase failure put no HTTP request in front of the host, so it
+        spent none of the host's crawl budget and the attempt it retries still
+        holds the slot it claimed. Those are the failures a retry actually
+        rescues -- DNS failures and TLS resets are what the live health
+        transition log shows -- and dropping them would turn a DNS blip into a recorded
+        failure and a DEGRADED source.
+
+        The sleep is never more than ``_MAX_BLOCKING_WAIT_S``: full jitter, so
+        retries from separate sources do not synchronise, or the slot's own
+        short wait, whichever is longer.
+        """
+        backoff = random.uniform(0, min(2.0 ** attempt, _MAX_BLOCKING_WAIT_S))
+        wait = 0.0
+        if reached_host:
+            with self._lock:
+                claimed = self._claim_slot(host)
+            if claimed is None:
+                return False
+            wait = claimed
+        time.sleep(max(wait, backoff))
+        return True
