@@ -28,7 +28,7 @@ import math
 import statistics
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 
 from tbot.broker.base import (
     VENUE_UNKNOWN,
@@ -251,6 +251,42 @@ followed by a market date, and it is deterministic in the venue's own
 identifier -- so the same fill discovered on ten consecutive cycles, and
 again after a restart, is one fill.
 """
+
+
+@dataclass(frozen=True, slots=True)
+class DiscoveredBooking(PlacedOrder):
+    """A discovered order as it is handed to the ledger: with the book's keys.
+
+    ``record_order`` files each fill under ``"{idempotency_key}:{leg}"``, which
+    is the key the submit path books under. Discovery does not book under that
+    key: it books the *delta* of a venue's cumulative fill under
+    ``"{base}:{leg}:{cumulative}"`` (see :meth:`Engine._book_discovered`). The
+    two disagreed, and on 2026-09-22 three refuters reproduced what that cost:
+    PARTIAL_FILLED 1 of 2 then FILLED 2 of 2 wrote the second delta under the
+    first's ``{base}:0``, where ``ON CONFLICT DO NOTHING`` dropped it -- the
+    book held 2, the ledger 1 -- and any restart replayed ``{base}:0``, which
+    ``_unbooked_deltas`` reads as "the whole cumulative is booked", so a
+    remainder reported after the restart was never booked at all. Book 1,
+    Webull 2, and exits sized off the book.
+
+    So the keys the book actually used travel with the order, one per leg,
+    ``None`` for a leg this booking did not apply. ``record_order`` writes
+    exactly those, and ``rebuild_portfolio`` replays exactly what the live book
+    holds. A subclass rather than a field on ``PlacedOrder`` because it is a
+    fact about one booking, not about orders.
+    """
+
+    fill_keys: tuple[str | None, ...] = ()
+
+
+def _as_booked(order: PlacedOrder, base: str, fills: list[Fill],
+               fill_keys: list[str | None]) -> DiscoveredBooking:
+    """``order`` as discovery booked it: under ``base``, carrying its keys."""
+    values = {f.name: getattr(order, f.name)
+              for f in fields(PlacedOrder) if f.init}
+    values.update(idempotency_key=base, fills=list(fills),
+                  fill_keys=tuple(fill_keys))
+    return DiscoveredBooking(**values)
 
 
 @dataclass(slots=True)
@@ -1440,7 +1476,6 @@ class Engine:
             fills = list(order.fills)
             for i, f in pending:
                 fills[i] = self._with_a_spread(order, f, quotes, result)
-            booked = replace(order, idempotency_key=base, fills=fills)
             # Before the book is touched, exactly as the submit path does it, so
             # `_observe_day` still sees what an earlier process left rather than
             # what this fill is about to add. The day comes from the *fill* and
@@ -1448,20 +1483,21 @@ class Engine:
             # a previous session, and charging that against today's budget would
             # spend a day that is already over.
             self._charge_discovered_entry(pending, now)
-            booked_any = 0
+            fill_keys: list[str | None] = [None] * len(fills)
             for i, _f in pending:
                 # Qualified by the cumulative this leg reaches, so a later,
                 # larger execution on the same leg is a different key.
                 key = f"{base}:{i}:{abs(order.fills[i].quantity):g}"
                 if self.portfolio.apply_fill(fills[i], fill_key=key):
-                    booked_any += 1
-                    self._note_discovery(result, order, fills[i], base, i)
-            if booked_any:
-                # The whole order, including any leg already in the book: the
-                # ledger writes are `ON CONFLICT DO NOTHING` on "{key}:{leg}",
-                # so a leg already present is a no-op and the leg indices stay
-                # aligned with what was applied.
-                self._record(booked)
+                    fill_keys[i] = key
+                    self._note_discovery(result, order, fills[i], key)
+            if any(fill_keys):
+                # Filed under the keys the book used, and only the legs it
+                # applied. The ledger used to write every leg under the
+                # unqualified "{base}:{leg}", so a remainder's row collided
+                # with the partial's and a replay could not rebuild this book.
+                # See `DiscoveredBooking`.
+                self._record(_as_booked(order, base, fills, fill_keys))
 
     def _unbooked_deltas(self, base: str,
                          order: PlacedOrder) -> list[tuple[int, Fill]]:
@@ -1677,13 +1713,13 @@ class Engine:
         self._charge_entry(debit, day)
 
     def _note_discovery(self, result: CycleResult, order: PlacedOrder,
-                        fill: Fill, base: str, leg: int) -> None:
+                        fill: Fill, key: str) -> None:
         side = "BOUGHT" if fill.quantity > 0 else "SOLD"
         estimated = " with an ESTIMATED spread" if fill.spread_estimated else ""
         line = (f"VENUE FILL: {order.venue or VENUE_UNKNOWN} {side} "
                 f"{abs(fill.quantity)} {fill.occ_symbol} at ${fill.price:.2f} "
                 f"on {fill.filled_at.isoformat()} under order "
-                f"{order.order_id}; booked as {base}:{leg}{estimated}")
+                f"{order.order_id}; booked as {key}{estimated}")
         result.discovered.append(line)
         result.errors.append(line)
         log.warning("%s", line)
@@ -2154,7 +2190,8 @@ class Engine:
                     self._log_exit(closed, pos, decision, blocked)
                     continue
                 self._deferred_exit_cycles.pop(pos.occ_symbol, None)
-                key = self._idempotency_key(intent, now, kind="exit")
+                key = self._idempotency_key(intent, now, kind="exit",
+                                            round_trip=pos.opened_at)
                 try:
                     # A floor, not the remaining cycle. See `_offer_budget`:
                     # an exit is never refused for want of time, because the
@@ -2163,8 +2200,33 @@ class Engine:
                     order = self.broker.submit(intent, key)
                     order = self._cancel_remainder(order)
                     self._attempt_settled(key, order)
+                    # Asked before booking, and asked by key rather than read
+                    # off `apply_order`'s count, which is also 0 for a fill the
+                    # book *refused* -- a sell the venue really executed, which
+                    # must never be retried as though it had not happened.
+                    already_held = bool(order.fills) and all(
+                        self.portfolio.has_fill(f"{order.idempotency_key}:{i}")
+                        for i in range(len(order.fills)))
                     self.portfolio.apply_order(order)
                     self._record(order)
+                    if already_held:
+                        # Fills, and every one already in this book: the
+                        # broker answered with an order it had under this key,
+                        # and nothing was sold. That read "closed" and cleared
+                        # the EXIT NOT FILLING counter while the position
+                        # stayed open. It is a non-fill, and the key is spent
+                        # so the next cycle is a new decision that reaches the
+                        # venue. Nothing is resubmitted here.
+                        self._retire_attempt(key)
+                        self._count_the_non_fill(pos.occ_symbol,
+                                                 replace(order, fills=[]))
+                        self._log_exit(
+                            closed, pos, decision,
+                            "NOT SENT: the venue returned an order this book "
+                            f"already holds ({order.order_id}); the position "
+                            "is still open and the exit is re-proposed next "
+                            "cycle", venue=order.venue)
+                        continue
                     self._count_the_non_fill(pos.occ_symbol, order)
                     self._log_exit(closed, pos, decision,
                                    self._exit_outcome(order),
@@ -4193,7 +4255,8 @@ class Engine:
             self._spend_by_day[day] = self._spend_by_day.get(day, 0.0) + debit
 
     def _idempotency_key(self, intent: OrderIntent, now: dt.datetime, *,
-                         kind: str = "entry") -> str:
+                         kind: str = "entry",
+                         round_trip: dt.datetime | None = None) -> str:
         """Deterministic from the decision, not from the clock.
 
         It used to carry the wall-clock minute, which made it inert. Cycles run
@@ -4221,12 +4284,29 @@ class Engine:
         behaviour a restart wants: after a crash between submitting and
         recording, the re-proposal reuses the key the lost order carried and the
         venue returns that order instead of creating a second one.
+
+        ``round_trip`` is the ``opened_at`` of the position an exit closes. A
+        filled exit keeps its key for the session, which is right for the
+        position it closed and was wrong for the next one: buy, exit at $1.00,
+        buy the same contract back, and the second stop at $1.00 carried the
+        first's key, so ``submit`` handed back the morning's FILLED order and
+        placed nothing, ``apply_order`` booked nothing, and the exit logged
+        "closed" with the position still open (BLIND-RUN-A 2026-09-22,
+        survivors 1 and 21). The opening fill's time is what separates the
+        two, and it survives a restart: ``rebuild_portfolio`` replays the same
+        opening fill and sets the same ``opened_at``, so a re-proposal after a
+        crash still reuses the lost order's key. Normalised to UTC so a zone
+        spelled differently on replay is the same instant and the same key.
+        ``None`` -- a position replayed from a ledger that never recorded one
+        -- leaves the key exactly as it was.
         """
         legs = "|".join(
             f"{leg.quote.occ_symbol}:{leg.side}:{leg.ratio}" for leg in intent.legs
         )
         decision = (f"{kind}|{market_date(now)}|{legs}"
                     f"|{intent.quantity}|{intent.limit_price:.2f}")
+        if round_trip is not None:
+            decision += f"|{round_trip.astimezone(dt.UTC).isoformat()}"
         return f"{decision}#{self._attempts.get(decision, 0)}"
 
     def _attempt_settled(self, key: str, order: PlacedOrder) -> None:
@@ -4244,8 +4324,12 @@ class Engine:
         makes the retry reuse the key.
         """
         if order.is_terminal and not order.fills:
-            decision = key.rsplit("#", 1)[0]
-            self._attempts[decision] = self._attempts.get(decision, 0) + 1
+            self._retire_attempt(key)
+
+    def _retire_attempt(self, key: str) -> None:
+        """Advance the attempt for ``key``'s decision, so the next key differs."""
+        decision = key.rsplit("#", 1)[0]
+        self._attempts[decision] = self._attempts.get(decision, 0) + 1
 
 
 def _expiry_from_occ(symbol: str) -> dt.date:
