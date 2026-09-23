@@ -19,6 +19,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import math
+import re
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
@@ -182,11 +183,35 @@ class PlacedOrder:
 
     @property
     def filled_quantity(self) -> int:
+        """The **signed** sum of the fills: a sell that filled 3 reads ``-3``.
+
+        Signed because :attr:`Fill.quantity` is -- the simulator and the Webull
+        adapter both book a sell as ``-n`` -- and its readers in the adapter
+        already take ``abs()``. It is not a count of the order filled: on a 1x1
+        spread it sums ``+1`` and ``-1`` to zero. For "how much of the order is
+        left" use :attr:`leaves_quantity`, which counts in units of the order.
+        """
         return sum(f.quantity for f in self.fills)
 
     @property
     def leaves_quantity(self) -> int:
-        return self.intent.quantity - self.filled_quantity
+        """Units of the order not yet filled. Never negative, never above it.
+
+        Was ``intent.quantity - filled_quantity`` over the signed sum, so a SELL
+        for 3 that filled 1 reported 4 still working and a filled 1x1 spread
+        reported all of itself still working (BLIND-RUN-A #29). Counted here per
+        leg, unsigned and divided by the leg's ratio, and a combo is filled only
+        as far as its least-filled leg: part of a combo is not a whole one.
+        """
+        if not self.fills:
+            return self.intent.quantity
+        traded: dict[str, int] = {}
+        for f in self.fills:
+            traded[f.occ_symbol] = traded.get(f.occ_symbol, 0) + abs(f.quantity)
+        legs = self.intent.legs
+        units = min((traded.get(leg.quote.occ_symbol, 0) // max(leg.ratio, 1)
+                     for leg in legs), default=0)
+        return max(self.intent.quantity - units, 0)
 
     @property
     def is_terminal(self) -> bool:
@@ -631,11 +656,66 @@ def resting_sell_on(occ_symbol: str, rows: Any, *, ok: bool) -> bool | None:
         state = state_of_row(row)
         if state is not None and state not in _OPEN_WORDS:
             continue             # filled, cancelled, rejected: not resting
-        if not _row_touches(row, want):
+        if not (_row_touches(row, want) or _contract_unknown(row, want)):
             continue
         if _row_is_sell(row):
             return True
     return False
+
+
+_OCC_SHAPE = re.compile(r"[A-Z0-9]{1,6}\d{6}[CP]\d{8}")
+_PROTECTION_INSTRUMENT_FIELDS = ("instrument_type", "instrumentType")
+_NOT_AN_OPTION = frozenset({"EQUITY", "STOCK", "ETF"})
+
+
+def _contract_unknown(row: Mapping[str, Any], want: str) -> bool:
+    """Might this row be resting on ``want``, for want of reading its contract?
+
+    The half of the docstring's rule -- "when a row cannot be parsed at all it
+    counts as a sell" -- that was only ever kept for a row that was not a
+    Mapping. A Mapping whose contract could not be rebuilt (an expiry spelled
+    ``09/25/2026``, a leg with no strike, an ``orders`` that is not a list)
+    failed :func:`_row_touches` and was skipped before its side was read: the
+    false negative that licenses a second sell on the lot (BLIND-RUN-A #22).
+
+    ``True`` when an option leg in the row could not be rebuilt, or when no
+    contract could be read off the row at all. Two things still rule a row out,
+    because each is a positive statement and not a failure to read: a root that
+    is not this contract's root, and an instrument type that says the order is
+    not an option. Without them one unreadable sell of shares, or of another
+    underlying's options, would hold every exit on this book for as long as it
+    rested -- a false positive with no bound, which the asymmetry was never a
+    licence for.
+    """
+    records = order_records(row)
+    named = False
+    unbuilt = False
+    for rec in records:
+        if _leg_occ(rec) is not None or _OCC_SHAPE.fullmatch(
+                _squeeze(_protection_text(rec, ("symbol",)))):
+            named = True
+        elif any(_protection_text(rec, f) is not None for f in (
+                _PROTECTION_STRIKE_FIELDS, _PROTECTION_EXPIRY_FIELDS,
+                _PROTECTION_RIGHT_FIELDS)):
+            unbuilt = True       # an option leg this code could not rebuild
+    if not unbuilt:
+        if named:
+            return False         # every contract in it was read, and not ours
+        kinds = {_squeeze(_protection_text(r, _PROTECTION_INSTRUMENT_FIELDS))
+                 for r in records} - {""}
+        if kinds and kinds <= _NOT_AN_OPTION:
+            return False         # the venue says it is not an option order
+    if _OCC_SHAPE.fullmatch(want) is None:
+        return True
+    roots = {_squeeze(_protection_text(r, (f,)))
+             for r in records for f in _PROTECTION_ROOT_FIELDS} - {""}
+    roots = {r for r in roots if not _OCC_SHAPE.fullmatch(r)}
+    return not roots or want[:-15] in roots
+
+
+def _squeeze(text: str | None) -> str:
+    """Upper case, spaces gone: the one spelling contract fields compare in."""
+    return (text or "").replace(" ", "").strip().upper()
 
 
 def _row_is_sell(row: Mapping[str, Any]) -> bool:
@@ -740,18 +820,30 @@ def order_records(row: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     :data:`_PROTECTION_MAX_RECORDS`, and de-duplicated by identity so a row that
     contains itself costs a fixed number of lookups.
     """
-    out: list[Mapping[str, Any]] = [row]
+    return [rec for rec, _parent in _records_with_parents(row)]
+
+
+def _records_with_parents(
+        row: Mapping[str, Any]) -> list[tuple[Mapping[str, Any], int]]:
+    """:func:`order_records`, each with the index of the record it sits under.
+
+    The same walk -- same order, same bounds, same de-duplication -- because it
+    *is* that walk; ``-1`` is the row's own parent. The parent is what lets
+    :func:`protection_from_rows` read a record's numbers from its own lineage
+    rather than from whichever sibling happened to be listed first.
+    """
+    out: list[tuple[Mapping[str, Any], int]] = [(row, -1)]
     seen = {id(row)}
-    frontier = [row]
+    frontier = [0]
     for _ in range(_PROTECTION_NEST_DEPTH):
-        nxt: list[Mapping[str, Any]] = []
-        for rec in frontier:
-            for child in _protection_legs(rec):
+        nxt: list[int] = []
+        for at in frontier:
+            for child in _protection_legs(out[at][0]):
                 if id(child) in seen:
                     continue
                 seen.add(id(child))
-                out.append(child)
-                nxt.append(child)
+                out.append((child, at))
+                nxt.append(len(out) - 1)
                 if len(out) >= _PROTECTION_MAX_RECORDS:
                     return out
         if not nxt:
@@ -842,12 +934,38 @@ def _leg_occ(leg: Mapping[str, Any]) -> str | None:
     letter = "C" if right.startswith("C") else "P" if right.startswith("P") else None
     if letter is None:
         return None
+    day = _expiry_date(expiry)
+    if day is None:
+        return None
+    return (f"{root.strip().upper()}{day:%y%m%d}{letter}"
+            f"{round(float(strike) * 1000):08d}")
+
+
+def _expiry_date(text: str) -> dt.date | None:
+    """The one calendar date an expiry spelling names, or ``None``.
+
+    Read: ``2026-09-25``, ``2026-9-25``, ``20260925``, and any of those followed
+    by a time after ``T`` or a space. Each names exactly one date whoever wrote
+    it. Not read, on purpose: ``09/25/2026`` (MM/DD or DD/MM depends on the
+    writer) and an epoch (an instant, in a zone the row does not state). A guess
+    there is a contract symbol that may be a *different* contract, and a wrong
+    symbol rules a row out where ``None`` makes :func:`resting_sell_on` fail it
+    closed. The old reader split on ``-`` and trusted the pieces, so
+    ``2026-9-25`` came back as ``...26925C...`` -- no contract at all.
+    """
+    head = text.strip().split("T")[0].split(" ")[0]
+    if head.isdigit() and len(head) == 8:
+        parts = (head[:4], head[4:6], head[6:])
+    else:
+        parts = tuple(head.split("-"))
+    if (len(parts) != 3 or not all(p.isdigit() for p in parts)
+            or len(parts[0]) != 4 or not 1 <= len(parts[1]) <= 2
+            or not 1 <= len(parts[2]) <= 2):
+        return None
     try:
-        y, m, d = expiry.split("T")[0].split("-")
+        return dt.date(int(parts[0]), int(parts[1]), int(parts[2]))
     except ValueError:
         return None
-    return (f"{root.strip().upper()}{y[2:]}{m}{d}{letter}"
-            f"{round(float(strike) * 1000):08d}")
 
 def protection_from_rows(coid: str,
                          rows: Iterable[Mapping[str, Any]] | None,
@@ -901,12 +1019,13 @@ def protection_from_rows(coid: str,
             # number something downstream will ratchet against, on no evidence
             # that the order it describes is still there.
             return unread
+        stop, limit, quantity = _numbers_of(row, state)
         return Protection(
             client_order_id=coid,
             state=state,
-            stop_price=number_of_row(row, _PROTECTION_STOP_FIELDS),
-            limit_price=number_of_row(row, _PROTECTION_LIMIT_FIELDS),
-            quantity=_protection_quantity(row),
+            stop_price=stop,
+            limit_price=limit,
+            quantity=quantity,
             venue=venue,
             read_at=read_at,
         )
@@ -914,7 +1033,86 @@ def protection_from_rows(coid: str,
                       venue=venue, read_at=read_at)
 
 
-def _protection_quantity(row: Mapping[str, Any]) -> int | None:
+def _numbers_of(row: Mapping[str, Any], state: ProtectionState
+                ) -> tuple[float | None, float | None, int | None]:
+    """Stop, limit and size, read from the records that set ``state``.
+
+    :func:`state_of_row` settles a row whose records disagree by precedence, and
+    the numbers used to be read by :func:`number_of_row` from the first record
+    that carried them, whatever *that* record's status said. A CANCELLED
+    sub-order listed ahead of the SUBMITTED one therefore published its own
+    dead stop, limit and size beside a WORKING state (BLIND-RUN-A #24): the
+    ratchet gate compared against the dead stop, and ``reprice_protection``
+    would have replaced with the dead size.
+
+    So the numbers come from the **lineage** of each record whose own status
+    word is ``state``: the records above it (the order that wraps it is the
+    same order), the record itself, and the records beneath it that no status
+    word of their own has taken out of that state. A sibling is never read.
+    Outermost first within a lineage, which is what keeps the order's
+    ``total_quantity`` ahead of a leg's ratio and a field on the row itself
+    ahead of the same field one level down.
+
+    Two sibling records both in ``state`` -- which one order should never
+    produce -- publish a price only where they agree, and no size at all: two
+    live sub-orders do not rest for one size, and every reader downstream
+    already treats a missing stop as "do not reprice" and a missing size as "do
+    not replace", which is the right thing to lose.
+    """
+    walk = _records_with_parents(row)
+    own: list[ProtectionState | None] = []
+    for rec, _parent in walk:
+        word = _protection_text(rec, _PROTECTION_STATUS_FIELDS)
+        own.append(None if word is None else
+                   protection_state_for_word(word) or ProtectionState.UNKNOWN)
+    effective: list[ProtectionState | None] = []
+    for i, (_rec, parent) in enumerate(walk):
+        effective.append(own[i] if own[i] is not None
+                         else effective[parent] if parent >= 0 else None)
+
+    def above(i: int) -> list[int]:
+        chain: list[int] = []
+        while walk[i][1] >= 0:
+            i = walk[i][1]
+            chain.append(i)
+        return chain
+
+    setters = {i for i, s in enumerate(own) if s is state}
+    tops = [i for i in sorted(setters) if not setters.intersection(above(i))]
+    if not tops:
+        return None, None, None
+
+    lineages = []
+    for top in tops:
+        keep = set(above(top)) | {top} | {
+            i for i in range(len(walk))
+            if effective[i] is state and top in above(i)}
+        lineages.append([walk[i][0] for i in sorted(keep)])
+
+    def agreed(values: list[float | None]) -> float | None:
+        first = values[0]
+        if first is None or any(v is None or abs(v - first) > 1e-9
+                                for v in values[1:]):
+            return None
+        return first
+
+    def first_number(records, fields) -> float | None:
+        for rec in records:
+            value = _protection_number(rec, fields)
+            if value is not None:
+                return value
+        return None
+
+    stop = agreed([first_number(lin, _PROTECTION_STOP_FIELDS)
+                   for lin in lineages])
+    limit = agreed([first_number(lin, _PROTECTION_LIMIT_FIELDS)
+                    for lin in lineages])
+    if len(lineages) > 1:
+        return stop, limit, None
+    return stop, limit, _whole(first_number(lineages[0], _PROTECTION_QTY_FIELDS))
+
+
+def _whole(n: float | None) -> int | None:
     """Contracts on the resting order, or ``None``.
 
     A fractional quantity is refused rather than rounded: options trade in whole
@@ -922,14 +1120,13 @@ def _protection_quantity(row: Mapping[str, Any]) -> int | None:
     understand, and rounding it would invent the size of a position's
     protection.
 
-    Read outermost-first through :func:`number_of_row`, which is what keeps the
-    *order's* ``total_quantity`` ahead of a *leg's* ``quantity``: on a combo the
-    leg number is a ratio, not the size of the order, and reading one as the
+    The caller, :func:`_numbers_of`, reads outermost-first, which is what keeps
+    the *order's* ``total_quantity`` ahead of a *leg's* ``quantity``: on a combo
+    the leg number is a ratio, not the size of the order, and reading one as the
     other would say a standing sell covers a different number of contracts than
     it does -- the comparison the engine uses to decide whether a protection
     still covers the whole position.
     """
-    n = number_of_row(row, _PROTECTION_QTY_FIELDS)
     if n is None or abs(n - round(n)) > 1e-9:
         return None
     return round(n)
