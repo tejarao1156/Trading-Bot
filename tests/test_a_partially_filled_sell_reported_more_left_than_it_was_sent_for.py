@@ -55,18 +55,40 @@ def test_a_filled_spread_reported_the_whole_order_still_working():
     assert order.leaves_quantity == 0
 
 
-def test_a_ratio_leg_was_counted_in_contracts_not_in_units_of_the_order():
-    """A 1x2 filled three times is 3 of the order; its short leg traded 6."""
-    lo = quote(strike=380.0)
-    hi = quote(strike=400.0, occ_symbol="TSLA260918C00400000", bid=0.60,
-               ask=0.62)
-    order = SimulatedBroker(clock=TRADING_TS).submit(
-        _intent([Leg(quote=lo, side=Side.BUY),
-                 Leg(quote=hi, side=Side.SELL, ratio=2)], 3, 2.0), "ratio")
+def _placed(intent: OrderIntent, *traded: tuple[str, int]) -> PlacedOrder:
+    """An order as a venue could report it: these contracts traded, per leg."""
+    at = dt.datetime(2026, 9, 3, 15, 0, tzinfo=dt.UTC)
+    return PlacedOrder(
+        order_id="o", idempotency_key="k", status=OrderStatus.PARTIALLY_FILLED,
+        intent=intent, submitted_at=at, fills=[
+            Fill(occ_symbol=sym, quantity=n, price=1.0, fees=0.0, filled_at=at)
+            for sym, n in traded])
 
-    filled = {f.occ_symbol: f.quantity for f in order.fills}
-    assert filled == {lo.occ_symbol: 3, hi.occ_symbol: -6}, filled
-    assert order.leaves_quantity == 0
+
+def test_a_ratio_leg_was_counted_in_contracts_not_in_units_of_the_order():
+    """Contracts on a ratio leg are not units of the order.
+
+    Built by hand, not by a producer, and the reason is what made the first
+    version of this test decorative: ``SimulatedBroker.submit`` and
+    ``WebullBroker._fills_from_row`` both fill every leg as ``units * ratio``,
+    so on a 1x2 filled evenly the least-filled leg is always the ratio-1 leg
+    and the division is never consulted. It decides the answer only when every
+    leg has a ratio above one -- ``_legs_from_row`` sets a discovered leg's
+    ratio from the venue's leg ``quantity`` -- or when a venue reports the legs
+    of a combo unevenly mid-fill. Both are here.
+    """
+    q = quote()
+    two_per_unit = _intent([Leg(quote=q, side=Side.SELL, ratio=2)], 3, 0.01)
+    assert _placed(two_per_unit, (q.occ_symbol, -2)).leaves_quantity == 2, \
+        "two contracts at two per unit is one unit of three sold, two left"
+
+    lo = quote(strike=380.0)
+    hi = quote(strike=400.0, occ_symbol="TSLA260918C00400000")
+    one_by_two = _intent([Leg(quote=lo, side=Side.BUY),
+                          Leg(quote=hi, side=Side.SELL, ratio=2)], 3, 2.0)
+    order = _placed(one_by_two, (lo.occ_symbol, 3), (hi.occ_symbol, -4))
+    assert order.leaves_quantity == 1, \
+        "the short leg's 4 contracts are 2 units, so 2 of 3 filled, not 3"
 
 
 def test_a_combo_with_one_leg_short_of_the_other_was_counted_as_filled():
@@ -92,20 +114,39 @@ def test_a_combo_with_one_leg_short_of_the_other_was_counted_as_filled():
     assert order.leaves_quantity == 2
 
 
-def test_a_partial_buy_still_reports_what_is_left():
-    """The direction that was already right, and must stay right."""
-    q = quote(ask_size=3)
-    order = SimulatedBroker(clock=TRADING_TS).submit(
-        _intent([Leg(quote=q, side=Side.BUY)], 10, 3.0), "buy-ten")
+def test_a_partial_sell_reported_a_different_amount_left_than_the_same_partial_buy():
+    """Three of ten bought and three of ten sold leave the same seven.
 
-    assert order.filled_quantity == 3
-    assert order.leaves_quantity == 7
+    Both directions in one test, because each direction guards a different
+    wrong fix. The defect this module is named after broke the sell (10 - -3 =
+    13 left); the obvious repair of it -- adding the signed sum instead of
+    subtracting it -- mends the sell and breaks the buy the same way. Only
+    counting what filled without its sign gets both right.
+    """
+    buy = SimulatedBroker(clock=TRADING_TS).submit(
+        _intent([Leg(quote=quote(ask_size=3), side=Side.BUY)], 10, 3.0),
+        "buy-ten")
+    sell = SimulatedBroker(clock=TRADING_TS).submit(
+        _intent([Leg(quote=quote(bid_size=3), side=Side.SELL)], 10, 0.01),
+        "sell-ten")
+
+    assert (buy.filled_quantity, sell.filled_quantity) == (3, -3)
+    assert (buy.leaves_quantity, sell.leaves_quantity) == (7, 7)
 
 
-def test_an_order_with_no_fills_reports_all_of_it_left():
+def test_an_overfilled_order_reported_less_than_nothing_left_or_more_than_it_was_sent_for():
+    """A venue that reports more filled than was ordered leaves nothing, not less.
+
+    The docstring promises "never negative, never above it", and until this
+    test nothing held it to that. A fill reported twice -- a retry, a replay, a
+    venue row read on both the open and the history endpoint -- is how a count
+    runs past the order. Under the signed sum a BUY of 2 that reported 3 left
+    -1, and a SELL of 2 that reported 3 left 5.
+    """
     q = quote()
-    order = SimulatedBroker(clock=TRADING_TS).submit(
-        _intent([Leg(quote=q, side=Side.SELL)], 2, 9.0), "resting")
+    buy = _placed(_intent([Leg(quote=q, side=Side.BUY)], 2, 3.0),
+                  (q.occ_symbol, 2), (q.occ_symbol, 1))
+    sell = _placed(_intent([Leg(quote=q, side=Side.SELL)], 2, 0.01),
+                   (q.occ_symbol, -2), (q.occ_symbol, -1))
 
-    assert order.fills == []
-    assert order.leaves_quantity == 2
+    assert (buy.leaves_quantity, sell.leaves_quantity) == (0, 0)

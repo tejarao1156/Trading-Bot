@@ -203,8 +203,6 @@ class PlacedOrder:
         leg, unsigned and divided by the leg's ratio, and a combo is filled only
         as far as its least-filled leg: part of a combo is not a whole one.
         """
-        if not self.fills:
-            return self.intent.quantity
         traded: dict[str, int] = {}
         for f in self.fills:
             traded[f.occ_symbol] = traded.get(f.occ_symbol, 0) + abs(f.quantity)
