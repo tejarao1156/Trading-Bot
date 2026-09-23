@@ -30,7 +30,7 @@ import datetime as dt
 
 from tbot.broker.simulator import SimulatedBroker
 from tbot.config import load_config
-from tbot.data.chain import ChainSnapshot
+from tbot.data.chain import ChainSnapshot, OptionQuote, occ_symbol
 from tbot.engine import Engine
 from tbot.market_calendar import ET, session_for
 from tbot.ops.health import CapabilityLadder, SourceRegistry
@@ -45,13 +45,23 @@ MONDAY = dt.datetime(2026, 9, 21, 11, 0, tzinfo=ET)
 POLL_S = 900.0
 
 
+def _quote(strike: float) -> OptionQuote:
+    expiry = dt.date(2026, 10, 16)
+    return OptionQuote(
+        occ_symbol=occ_symbol("TSLA", expiry, "C", strike), root="TSLA",
+        expiry=expiry, right="C", strike=strike,
+        bid=1.0, ask=1.1, bid_size=10, ask_size=10, last=1.05, volume=10,
+        open_interest=10, iv=0.5, delta=0.4, gamma=0.01, theta=-0.1, vega=0.1)
+
+
 class _Chain:
     """A chain source that counts every call and can be told to fail."""
 
-    def __init__(self, spots=None, fail_first: int = 0):
+    def __init__(self, spots=None, fail_first: int = 0, quotes=None):
         self.calls: list[dt.datetime] = []
         self._spots = list(spots or [])
         self._fail_first = fail_first
+        self._quotes = list(quotes or [])
 
     def __call__(self, now: dt.datetime) -> ChainSnapshot:
         self.calls.append(now)
@@ -59,7 +69,7 @@ class _Chain:
             raise TimeoutError("chain host did not answer")
         spot = self._spots[len(self.calls) - 1] if self._spots else 364.37
         return ChainSnapshot(source="cboe", snapshot_ts=now, ingest_ts=now,
-                             spot=spot, quotes=[])
+                             spot=spot, quotes=list(self._quotes))
 
 
 def _engine(chain: _Chain, at: dt.datetime, *, market_open: bool) -> Engine:
@@ -129,17 +139,26 @@ def test_a_reused_snapshot_was_noted_on_the_spot_trail_as_a_fresh_reading():
 
 
 def test_a_skipped_cycle_still_serves_the_last_book_rather_than_nothing():
-    """The other half of the skip: the page must not blank on a closed day."""
-    chain = _Chain()
+    """The other half of the skip: the page must not blank on a closed day.
+
+    The book carries real contracts, because an empty book cannot tell a
+    reused snapshot from ``None``: both count zero. With the skip branch
+    reading ``snapshot = None`` the skipped cycle reports 0 contracts where the
+    fetched one reported 3, and the dashboard's chain panel empties every
+    Saturday minute that is not a fetch minute.
+    """
+    chain = _Chain(quotes=[_quote(350.0), _quote(360.0), _quote(370.0)])
     e = _engine(chain, SATURDAY, market_open=False)
     first = e.tick(SATURDAY)
     snap = e.last_snapshot
     assert snap is not None
-    later = e.tick(SATURDAY + dt.timedelta(minutes=1))
-    assert len(chain.calls) == 1
-    assert e.last_snapshot is snap
-    assert later.chain_contracts == first.chain_contracts
-    assert not any(err.startswith("chain:") for err in later.errors)
+    assert first.chain_contracts == 3
+    for m in (1, 7, 14):
+        later = e.tick(SATURDAY + dt.timedelta(minutes=m))
+        assert len(chain.calls) == 1, "the skip must not fetch"
+        assert e.last_snapshot is snap
+        assert later.chain_contracts == 3
+        assert not any(err.startswith("chain:") for err in later.errors)
 
 
 def test_a_failed_closed_market_fetch_started_the_backoff_as_if_it_had_succeeded():
