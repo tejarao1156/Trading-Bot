@@ -19,12 +19,15 @@ than the 250-bar warm-up the recursive indicators need.
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import math
 from dataclasses import dataclass, field
 
 import httpx
 
 from tbot.market_calendar import ET
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "SA_INTRADAY_RANGE",
@@ -114,25 +117,36 @@ class BarSeries:
         Nothing may take a *price* from it -- not a spot, not a limit, not a
         strike comparison. It exists to be differenced.
 
-        A boundary is any step longer than twice the bar interval, which needs
-        no calendar: an early close, a holiday and a weekend all present the
-        same way, as a step that is too long to be one bar.
+        A boundary is a step that both **changes the Eastern trading date**
+        and is longer than twice the bar interval. The date condition is what
+        keeps a hole in the vendor's bars intraday: three missing five-minute
+        bars inside one session used to read as an overnight gap, and the real
+        move across the hole was deleted from the indicator input (REST-22).
+        The length condition keeps a daily series adjusting only across a
+        weekend or holiday, since its date changes on every bar. An early
+        close, a holiday and a weekend all still present as a boundary.
+
+        The interval comes from ``interval_s()`` -- the label first, then the
+        shortest *positive* step -- so a duplicated timestamp can no longer
+        make the interval zero and switch the adjustment off for the whole
+        series, which put every overnight spike back in (REST-22).
         """
         if len(self.bars) < 2:
             return BarSeries(self.symbol, self.interval, list(self.bars))
 
-        steps = [(self.bars[i].ts - self.bars[i - 1].ts).total_seconds()
-                 for i in range(1, len(self.bars))]
-        typical = min(steps)
-        if typical <= 0:
+        typical = self.interval_s()
+        if typical is None or typical <= 0:
             return BarSeries(self.symbol, self.interval, list(self.bars))
 
         # Walk backwards from the newest bar, accumulating the gaps to unwind.
         offsets = [0.0] * len(self.bars)
         carry = 0.0
         for i in range(len(self.bars) - 1, 0, -1):
-            if steps[i - 1] > typical * 2.0:
-                carry += self.bars[i].open - self.bars[i - 1].close
+            prev, cur = self.bars[i - 1], self.bars[i]
+            step = (cur.ts - prev.ts).total_seconds()
+            new_day = cur.ts.astimezone(ET).date() != prev.ts.astimezone(ET).date()
+            if new_day and step > typical * 2.0:
+                carry += cur.open - prev.close
             offsets[i - 1] = carry
 
         if carry == 0.0:
@@ -379,26 +393,107 @@ class StockAnalysisBarClient:
     def close(self) -> None:
         self._client.close()
 
-    def closes(self, symbol: str = "TSLA", *, range_: str = "10Y") -> list[float]:
+    def closes(self, symbol: str = "TSLA", *, range_: str = "10Y",
+               now: dt.datetime | None = None) -> list[float]:
         """Closing prices oldest-first, or an empty list on any failure.
 
-        The API returns newest-first; this reverses it, because every consumer
-        here treats the last element as the most recent and a silently reversed
-        series would invert every volatility and momentum calculation without
-        raising anything.
+        Never raises on anything the vendor sends. The parse used to sit outside
+        the try, so a 200 carrying ``"c": "n/a"``, a list at the JSON root or a
+        non-list ``data`` raised out of ``get_regime`` every cycle (REST-21).
+        One unparseable row is dropped; it does not cost the other 2,500.
+
+        **Ordered by each row's own date, not by position.** The API returns
+        newest-first and this used to reverse blind, so a vendor that changed
+        its order would have inverted every volatility and momentum
+        calculation without raising anything. Each row carries ``t`` as an ISO
+        date (verified live 2026-09-23); a row without a readable one cannot be
+        placed and is dropped rather than put somewhere by guess.
+
+        **Refused when stalled.** A vendor that keeps answering 200 but stops
+        advancing was indistinguishable from a current one, because only the
+        close was kept and the caller stamps fetch time (REST-34). The newest
+        bar must be no older than the session *before* the most recent
+        completed one: one session of publishing lag is tolerated, so the
+        minutes after a close, a pre-open read and a Monday morning are all
+        current. Anything older returns ``[]`` -- the same degraded mode as a
+        failed request, a realised-vol baseline that is absent rather than old.
+
+        ``now`` defaults to the wall clock; a naive one is an error.
         """
+        if now is None:
+            now = dt.datetime.now(dt.UTC)
+        elif now.tzinfo is None:
+            raise ValueError("timestamp must be timezone-aware")
         try:
             resp = self._client.get(_SA_URL.format(symbol=symbol),
                                     params={"range": range_, "period": "Day"})
             if resp.status_code != 200:
                 return []
-            rows = (resp.json() or {}).get("data") or []
+            payload = resp.json()
         except (httpx.HTTPError, ValueError):
             return []
-        out = [float(r["c"]) for r in rows
-               if isinstance(r, dict) and r.get("c") is not None]
-        out.reverse()
-        return out
+        dated = _dated_daily_closes(payload)
+        if not dated:
+            return []
+        oldest_current = _oldest_current_session(now)
+        if oldest_current is not None and dated[-1][0] < oldest_current:
+            log.warning("daily closes for %s end %s, before %s; the vendor has "
+                        "stopped advancing and the series is refused as stale",
+                        symbol, dated[-1][0], oldest_current)
+            return []
+        return [c for _, c in dated]
+
+
+def _dated_daily_closes(payload: object) -> list[tuple[dt.date, float]]:
+    """``(date, close)`` from the daily ``/history`` body, oldest-first.
+
+    Every shape problem is a dropped row or an empty list, never a raise. A
+    date that appears twice keeps the later row, matching ``parse_sa_candles``.
+    """
+    rows = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        return []
+    by_date: dict[dt.date, float] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        close, stamp = row.get("c"), row.get("t")
+        if close is None or not isinstance(stamp, str):
+            continue
+        try:
+            c = float(close)
+            day = dt.date.fromisoformat(stamp[:10])
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(c):
+            continue
+        by_date[day] = c
+    return sorted(by_date.items())
+
+
+def _oldest_current_session(now: dt.datetime) -> dt.date | None:
+    """The oldest session a current daily series may end on, or ``None``.
+
+    That is the session before the most recent one to have closed by ``now``.
+    ``None`` -- no check -- when the calendar cannot supply two closed sessions
+    in the last three weeks, because an unknown calendar is not evidence of a
+    stall, and refusing on it would degrade a working feed.
+    """
+    from tbot.market_calendar import session_for
+
+    day = now.astimezone(ET).date()
+    closed: list[dt.date] = []
+    try:
+        for _ in range(21):
+            session = session_for(day)
+            if session is not None and session.close <= now:
+                closed.append(day)
+                if len(closed) == 2:
+                    return closed[1]
+            day -= dt.timedelta(days=1)
+    except Exception:  # the calendar is advisory for this check, never fatal
+        return None
+    return None
 
 
 # ------------------------------------------------------------ intraday bars
@@ -458,7 +553,12 @@ def parse_sa_candles(payload: dict, symbol: str, interval: str) -> BarSeries:
     traded". Every one of the 390 rows measured carried a volume, so this is a
     guard rather than a routine path.
     """
-    rows = (payload or {}).get("data") or []
+    # Any shape but a list of rows is no data, never a raise: ``fetch`` is
+    # documented "Never raises" and ``{"status": 200, "data": 5}`` used to
+    # raise TypeError straight through it (REST-21).
+    rows = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        rows = []
     bars: list[Bar] = []
     for row in rows:
         if not isinstance(row, dict):
@@ -479,8 +579,14 @@ def parse_sa_candles(payload: dict, symbol: str, interval: str) -> BarSeries:
             ))
         except (OSError, OverflowError, TypeError, ValueError):
             continue
+    # One bar per stamp, the later row winning: a vendor re-emitting a bar is
+    # sending a newer version of it. A duplicate used to survive as two bars
+    # (REST-22). The sort is stable, so "later" is the vendor's own order.
     bars.sort(key=lambda b: b.ts)
-    return BarSeries(symbol, interval, bars)
+    unique: dict[dt.datetime, Bar] = {}
+    for b in bars:
+        unique[b.ts] = b
+    return BarSeries(symbol, interval, list(unique.values()))
 
 
 class StockAnalysisIntradayClient:
