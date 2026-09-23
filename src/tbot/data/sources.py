@@ -98,9 +98,50 @@ __all__ = [
 ]
 
 
-def _parse_rfc822(value: str) -> dt.datetime | None:
-    """RSS dates arrive with mixed offsets: -0400, GMT, -0700, sometimes ISO."""
-    if not value:
+NAIVE_STAMPS_ARE_UTC: frozenset[str] = frozenset({"investing_com"})
+"""Feeds whose zone-less timestamps have been MEASURED to be UTC.
+
+A naive timestamp is an error, not a default-to-UTC, and `_parse_rfc822` used
+to make it one for every feed. Refusing them all is not the fix either:
+``investing_com`` writes every pubDate with no zone -- 10 of 10 on 2026-09-23,
+e.g. ``'2026-09-23 10:48:49'`` -- and refusing them would strip the time from
+all 745 of its rows, drop them out of clustering and walk a working feed to
+DEGRADED through the empty-body path.
+
+So the zone is declared per feed, and only on evidence. For investing_com:
+that item's own article page carries ``"datePublished":
+"2026-09-23T10:48:49.000+00:00"``, the same wall time with an explicit UTC
+offset (one item, 2026-09-23; the other 15 enabled feeds reachable at a 120 s
+floor all wrote an explicit zone on every item the same morning --
+``cleantechnica``, behind a 600 s crawl delay, was not asked and is NOT
+verified; NHTSA's dates have their own reader). A feed not in
+this set that writes a zone-less stamp gets ``None``, which is honest and
+visible: its items carry no time and its health reads the empty body.
+"""
+
+
+def _parse_rfc822(value: str, *, naive_is_utc: bool = False) -> dt.datetime | None:
+    """RSS dates arrive with mixed offsets: -0400, GMT, -0700, sometimes ISO.
+
+    ``None`` for anything that cannot be placed in time, and that now includes
+    a stamp with no zone. ``parsed.replace(tzinfo=UTC)`` used to run on every
+    naive result -- a bare RFC-822 date, an ISO string with no offset, a named
+    zone the standard library does not know such as ``CEST`` -- which is the
+    guess CLAUDE.md section 1 forbids: an Eastern pubDate without its offset
+    read four hours early. ``naive_is_utc`` is for a caller that has MEASURED
+    the source's zone; see `NAIVE_STAMPS_ARE_UTC`.
+
+    ``-0000`` is not a guess. RFC 5322 section 3.3 (read 2026-09-23): "Though
+    "-0000" also indicates Universal Time, it is used to indicate that the time
+    was generated on a system that may be in a local time zone other than
+    Universal Time". The standard library returns it naive to carry that
+    nuance; the instant is UTC.
+
+    Never raises on a malformed record: one bad stamp used to take every good
+    item in the same body with it -- ``OverflowError`` from ``astimezone`` for a
+    stamp at the end of time, ``AttributeError`` for a value that is not text.
+    """
+    if not value or not isinstance(value, str):
         return None
     try:
         parsed = email.utils.parsedate_to_datetime(value)
@@ -110,8 +151,13 @@ def _parse_rfc822(value: str) -> dt.datetime | None:
         except ValueError:
             return None
     if parsed.tzinfo is None:
+        if not (naive_is_utc or value.strip().endswith("-0000")):
+            return None
         parsed = parsed.replace(tzinfo=dt.UTC)
-    return parsed.astimezone(dt.UTC)
+    try:
+        return parsed.astimezone(dt.UTC)
+    except (OverflowError, ValueError):
+        return None
 
 
 _ATOM = "{http://www.w3.org/2005/Atom}"
@@ -211,6 +257,22 @@ def _ir_tesla_allowed() -> bool:
     return ir_tesla_allowed()
 
 
+def _xml_root(body: bytes) -> ET.Element | None:
+    """The parsed document, or ``None`` for a body that cannot be read as XML.
+
+    ``ET.ParseError`` is not the only way that happens, and catching only it
+    let the others out of every XML parser here. A declared encoding expat
+    cannot decode -- gb2312, shift_jis, utf-32 -- raises ``ValueError("multi-byte
+    encodings are not supported")``, and one Python has never heard of raises
+    ``LookupError``. Both are a body with no readable records, which is the
+    answer every caller already gives a body that is not XML.
+    """
+    try:
+        return ET.fromstring(body)
+    except (ET.ParseError, ValueError, LookupError):
+        return None
+
+
 def parse_rss(body: bytes, source: str) -> list[NewsItem]:
     """Parse RSS or Atom into news items.
 
@@ -232,17 +294,18 @@ def parse_rss(body: bytes, source: str) -> list[NewsItem]:
     origin key in the live system was a feed name, so one article delivered by
     two feeds counted as two independent confirmations.
     """
-    try:
-        root = ET.fromstring(body)
-    except ET.ParseError:
+    root = _xml_root(body)
+    if root is None:
         return []
 
+    naive_is_utc = source in NAIVE_STAMPS_ARE_UTC
     items: list[NewsItem] = []
     for node in root.findall(".//item"):
         title = (node.findtext("title") or "").strip()
         if not title:
             continue
-        published = _parse_rfc822(node.findtext("pubDate") or "")
+        published = _parse_rfc822(node.findtext("pubDate") or "",
+                                  naive_is_utc=naive_is_utc)
         link = node.findtext("link")
         guid = node.findtext("guid") or link or title
         src_node = node.find("source")
@@ -267,7 +330,8 @@ def parse_rss(body: bytes, source: str) -> list[NewsItem]:
         if not title:
             continue
         published = _parse_rfc822(
-            node.findtext(f"{_ATOM}updated") or node.findtext(f"{_ATOM}published") or ""
+            node.findtext(f"{_ATOM}updated") or node.findtext(f"{_ATOM}published") or "",
+            naive_is_utc=naive_is_utc,
         )
         link_node = node.find(f"{_ATOM}link")
         link = link_node.get("href") if link_node is not None else None
@@ -294,15 +358,27 @@ def parse_stocktwits(body: bytes, source: str = "stocktwits") -> list[NewsItem]:
     except (ValueError, TypeError):
         return []
     items = []
+    keyless = 0
     for msg in payload.get("messages", []):
         created = msg.get("created_at")
         ts = _parse_rfc822(created) if created else None
         body_text = (msg.get("body") or "").strip()
         if not body_text:
             continue
+        ident = msg.get("id")
+        if ident is None or not str(ident).strip():
+            # No id, no natural key. ``f"{source}:{msg.get('id')}"`` spelled a
+            # missing id as the text "None", so every id-less message in a body
+            # shared one key: `_one_row_per_story` kept the first and the
+            # store's upsert rewrote one row with each in turn. Inventing a key
+            # from the text would be inventing data; the message is skipped.
+            # Latent: 30 of 30 live messages carried an integer id on
+            # 2026-09-23, and no stored row ends in ":None".
+            keyless += 1
+            continue
         items.append(
             NewsItem(
-                news_id=f"{source}:{msg.get('id')}",
+                news_id=f"{source}:{ident}",
                 source=source,
                 title=body_text[:200],
                 published_ts=ts,
@@ -310,6 +386,9 @@ def parse_stocktwits(body: bytes, source: str = "stocktwits") -> list[NewsItem]:
                 ts_precision=TimestampPrecision.SECOND,
             )
         )
+    if keyless:
+        log.warning("%s: %d message(s) carried no id and were skipped; a "
+                    "message without an id has no natural key", source, keyless)
     return items
 
 
@@ -327,11 +406,37 @@ def records_in_feed(body: bytes) -> int:
     Returns 0 for a body that will not parse at all, which is the reading the
     health layer wants: a 200 carrying no readable records is a failure.
     """
-    try:
-        root = ET.fromstring(body)
-    except ET.ParseError:
+    root = _xml_root(body)
+    if root is None:
         return 0
     return len(root.findall(".//item")) + len(root.findall(f".//{_ATOM}entry"))
+
+
+def _newest_in_feed(body: bytes, source: str,
+                    horizon: dt.datetime) -> dt.datetime | None:
+    """The newest record an RSS or Atom body carried, before any filter of ours.
+
+    The content-time companion to `records_in_feed`, for the same feeds and the
+    same reason. A feed that filters hard is judged on its BODY for failure, and
+    it has to be judged on its body for use too: `_poll_one` used to hand
+    `record_content` the newest item that survived the filter, which is
+    ``None`` on every poll Tesla is not halted, and `Fetcher.record_content`
+    reads ``None`` as an unusable answer. Measured live from ``/api/health``:
+    ``nasdaq_halts`` at ``consecutive_unusable`` 458 and "no content has been
+    read from this source yet", about a feed read 458 times.
+
+    For the halt feed this is a day-precision reading -- each item's pubDate is
+    midnight Eastern on its halt date -- and it is only ever the feed's content
+    time, never an item's. Both feeds that use it are ``sparse``, so content age
+    does not decide their status; what it decides is whether a good body counts
+    as usable, and what the page says about the feed.
+
+    A stamp past ``horizon`` is not the newest content, it is an unknown time;
+    see `_refuse_future_stamps`.
+    """
+    return max((i.published_ts for i in parse_rss(body, source)
+                if i.published_ts is not None and i.published_ts <= horizon),
+               default=None)
 
 
 # --------------------------------------------------------------- SEC filings
@@ -456,8 +561,16 @@ def sec_news_id(source: str, accession: str) -> str:
 
 
 def _sec_items_phrase(items: str) -> str:
-    """The 8-K's item codes, named where this repo has verified the name."""
-    codes = [c.strip() for c in (items or "").split(",") if c.strip()]
+    """The 8-K's item codes, named where this repo has verified the name.
+
+    A value that is not text is no phrase at all. It used to reach ``.split``
+    and raise, and one filing's malformed ``items`` then discarded every other
+    filing in the body -- measured: ``[2.02, "2.02"]`` raised where
+    ``["2.02", "2.02"]`` parsed two 8-Ks.
+    """
+    if not isinstance(items, str):
+        return ""
+    codes = [c.strip() for c in items.split(",") if c.strip()]
     if not codes:
         return ""
     return "; ".join(_SEC_8K_ITEMS.get(c, f"Item {c}") for c in codes)
@@ -535,7 +648,9 @@ def parse_sec_submissions(body: bytes, source: str = "sec_edgar") -> list[NewsIt
     items: list[NewsItem] = []
     for i, accession in enumerate(accessions):
         form = forms[i] if i < len(forms) else ""
-        if form not in SEC_FORMS:
+        # Checked for type before membership: a list in the column is
+        # unhashable, and the TypeError took every other filing with it.
+        if not isinstance(form, str) or form not in SEC_FORMS:
             continue
         stamp = accepted[i] if i < len(accepted) else ""
         published = _parse_rfc822(stamp) if stamp else None
@@ -661,7 +776,9 @@ def _halt_instant(halt_date: str, halt_time: str) -> dt.datetime | None:
         hour, minute, second = (int(p) for p in clock.split(":"))
         return dt.datetime(year, month, day, hour, minute, second,
                            tzinfo=EASTERN).astimezone(dt.UTC)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
+        # OverflowError: ``12/31/9999 23:30`` Eastern is past datetime.max in
+        # UTC, and it used to escape and take every other halt with it.
         return None
 
 
@@ -694,9 +811,8 @@ def parse_nasdaq_halts(body: bytes, source: str = "nasdaq_halts", *,
     ``now`` exists so the future-dated guard is testable rather than dependent
     on the wall clock.
     """
-    try:
-        root = ET.fromstring(body)
-    except ET.ParseError:
+    root = _xml_root(body)
+    if root is None:
         return []
     now = now or dt.datetime.now(dt.UTC)
     horizon = now + dt.timedelta(seconds=_HALT_FUTURE_GRACE_S)
@@ -706,7 +822,13 @@ def parse_nasdaq_halts(body: bytes, source: str = "nasdaq_halts", *,
         symbol = (node.findtext(f"{_NDAQ}IssueSymbol")
                   or node.findtext("title") or "").strip().upper()
         name = (node.findtext(f"{_NDAQ}IssueName") or "").strip()
-        if symbol not in HALT_SYMBOLS and "tesla" not in name.lower():
+        # The symbol is the identity, and nothing else admits a row. This also
+        # accepted any issue whose NAME contained "tesla" -- which is how the
+        # leveraged and inverse single-stock ETFs are named -- so a volatility
+        # pause in someone else's product arrived at tier one as Tesla being
+        # halted. A real TSLA row needs no help: without an IssueSymbol it
+        # falls back to its <title>, which in this feed is the bare ticker.
+        if symbol not in HALT_SYMBOLS:
             continue
 
         halted_at = _halt_instant(node.findtext(f"{_NDAQ}HaltDate") or "",
@@ -1591,8 +1713,17 @@ CHAIN_SOURCES: list[SourceSpec] = [
     # 1,005 while this returned 4,516 out of 4,854, and this one publishes a
     # real timestamp (23 seconds) rather than requiring a 15-minute assumption.
     # Cboe's page notice discourages automated extraction, so it is polled once
-    # a minute at most, with a descriptive user agent, and can be turned off
-    # with TBOT_SOURCE_CBOE_ENABLED=false.
+    # a minute at most, with a descriptive user agent.
+    #
+    # **There is no runtime switch for it.** This comment used to say it "can be
+    # turned off" with an environment variable, and nothing read that variable:
+    # `config` maps it onto `source_cboe_enabled`, which `config_table` lists in
+    # NOT_YET_READ, and `enabled=True` below is a constant. An operator
+    # following that instruction mid-incident would have changed nothing. The
+    # key is not wired here either, and deliberately: `config.DEFAULTS` gives
+    # it a default of False, so reading it as declared would switch off the
+    # critical chain source the operator enabled. Turning Cboe off today means
+    # editing `enabled` on this spec and restarting.
     SourceSpec("cboe_delayed",
                "https://cdn.cboe.com/api/global/delayed_quotes/options/TSLA.json",
                parser="cboe", expected_gap_s=900, enabled=True, critical=True,
@@ -2049,41 +2180,112 @@ def close_news_pool() -> None:
         _POOL_WORKERS = 0
 
 
+_NEWS_FUTURE_GRACE_S = _HALT_FUTURE_GRACE_S
+"""How far past the latest clock we know a news stamp may sit and still be read.
+
+Clock skew between this machine and a publisher's, and nothing else: a story
+cannot be published after it is fetched. The same 120 s the halt parser allows.
+"""
+
+
+def _wall_clock() -> dt.datetime:
+    """Now, by this machine. One function so a test can pin it."""
+    return dt.datetime.now(dt.UTC)
+
+
+def _refuse_future_stamps(parsed: list[NewsItem], horizon: dt.datetime,
+                          source: str) -> list[NewsItem]:
+    """Items stamped past ``horizon`` keep their content and lose their time.
+
+    Only `parse_nasdaq_halts` refused a future stamp. Everywhere else a pubDate
+    of 2099 became ``published_ts``, then the cluster's ``first_seen``, and
+    `score_cluster` clamps age at zero -- so the recency term read ``D = 1.0``
+    until real time caught up. The same stamp reached `record_content` as the
+    feed's newest content and switched its staleness check off: a feed whose
+    real newest item was a year old read HEALTHY (BLIND-RUN-BCD-W2 DS-6).
+
+    A time the source cannot have written yet is an unknown time, so it is read
+    as ``None`` -- the answer a missing pubDate already gets -- rather than
+    dropped or clamped to now, which would invent one. Measured before this
+    shipped: 0 of 65,182 stored items carried a stamp later than the wall clock
+    on 2026-09-23, and a live pass over 16 feeds found none more than 120 s
+    ahead.
+    """
+    kept: list[NewsItem] = []
+    refused = 0
+    for item in parsed:
+        if item.published_ts is not None and item.published_ts > horizon:
+            refused += 1
+            item = dataclasses.replace(item, published_ts=None)
+        kept.append(item)
+    if refused:
+        log.warning("news: %s carried %d item(s) stamped after %s; their time "
+                    "is unknown, not the newest there is", source, refused,
+                    horizon.isoformat())
+    return kept
+
+
 def _poll_one(fetcher: Fetcher, spec: SourceSpec,
               now: dt.datetime) -> tuple[FetchResult, tuple[NewsItem, ...] | None]:
     """Fetch and parse one feed. Runs on a worker thread.
 
     Returns the fetch result and, when there was a fresh body to read, the items
-    parsed out of it. ``None`` for the items means "nothing new to parse" -- not
-    due, unchanged, or a failed request -- which the caller answers by replaying
-    what that feed last returned.
+    parsed out of it. ``None`` for the items means "nothing new to read" -- not
+    due, unchanged, a failed request, or a body that carried no readable
+    records -- which the caller answers by replaying what that feed last
+    returned. An EMPTY tuple is different and is only possible for a feed that
+    declares `SourceSpec.records_in`: the body was readable and nothing in it
+    was ours, which is the true reading and replaces the last one.
 
     Everything this touches on the fetcher is serialised by the fetcher's lock,
     including the health record: ``record_content`` exists so that the content
     timestamp, which can only be known after the parse, is written under the
     same lock as the request that produced it.
     """
-    result = fetcher.get(spec.url, source=spec.name, headers=spec.headers, now=now)
-    if result.not_due or result.unchanged or not result.ok:
+    # A feed whose last body could not be read is asked UNCONDITIONALLY.
+    # `Fetcher.get` caches the validators of every 200, readable or not, so the
+    # poll after an empty body used to be a conditional request, the host
+    # answered 304, the fetcher recorded a success, and this function returned
+    # before the streak below -- which then sat at 1 for ever. Measured: ten
+    # empty bodies behind an ETag read HEALTHY at +30 days; the same body
+    # without an ETag read DEAD. A validator for a body we could not read is not
+    # worth keeping.
+    streak_before = _EMPTY_STREAK.get(spec.name, 0)
+    result = fetcher.get(spec.url, source=spec.name, headers=spec.headers,
+                         now=now, conditional=streak_before == 0)
+    if result.not_due or not result.ok:
         return result, None
+    if result.unchanged and streak_before == 0:
+        return result, None
+    # A 304 while the streak is running replays the very body that could not
+    # be read -- a host that answers 304 even to an unconditional request does
+    # that -- so it is read again and counted again, rather than being taken
+    # for news that has not changed.
 
     refused = ""
     try:
         parsed = spec.parser(result.body, spec.name)
+        # A 200 is not health. The count that decides is what the BODY carried,
+        # which is the parser's output for every feed but the ones that filter
+        # hard -- those declare `records_in` and are judged on the body
+        # instead. See `SourceSpec.records_in` and `Fetcher.record_unusable`.
+        carried = spec.records_in(result.body) if spec.records_in else len(parsed)
     except UnreadableBody as exc:
         # A parser that REFUSES is not a parser that crashed, and it must not
         # go to `fetch_news`'s catch-all -- that branch writes nothing against
         # health, so an error page in a success envelope would have cost the
         # source nothing at all. It is read here as what it is: a body that
         # carried no readable records.
-        parsed, refused = [], str(exc)
-        carried = 0
-    else:
-        # A 200 is not health. The count that decides is what the BODY carried,
-        # which is the parser's output for every feed but the ones that filter
-        # hard -- those declare `records_in` and are judged on the body
-        # instead. See `SourceSpec.records_in` and `Fetcher.record_unusable`.
-        carried = spec.records_in(result.body) if spec.records_in else len(parsed)
+        parsed, refused, carried = [], str(exc), 0
+    except Exception as exc:
+        # And a parser that CRASHED is read the same way, for the same reason.
+        # Only `UnreadableBody` used to be caught here; anything else went to
+        # the catch-all, wrote nothing against health, and -- because the
+        # fetcher had already cached the body's ETag -- was followed by 304s
+        # recorded as successes. A sparse source whose parser raised on every
+        # body read HEALTHY at +60 days (BLIND-RUN-BCD-W2 DS-1). Whether the
+        # body or the parser is at fault, nothing readable came out of it.
+        parsed, refused, carried = [], f"{type(exc).__name__}: {exc}", 0
 
     if carried <= 0:
         # Counted, not immediately condemned. One empty body from one of twenty
@@ -2103,10 +2305,28 @@ def _poll_one(fetcher: Fetcher, spec: SourceSpec,
             # way, so a feed whose age is read is still walked towards DEGRADED
             # by its own measured cadence while this counter waits.
             log.warning("news: %s -- %s", spec.name, detail)
-        return result, ()
+        # Nothing new to read: the caller replays the last real parse, because
+        # an error body is a fact about the host, not about the news. The reason
+        # rides on the result, so the stage's per-feed results say why this
+        # feed produced nothing -- which the catch-all used to supply for a
+        # parser that raised, and must not be lost now that it is read here.
+        return dataclasses.replace(result, error=detail), None
 
     _EMPTY_STREAK.pop(spec.name, None)
+    # The later of the two clocks: a straggler harvested a stage late parses
+    # under its submitting stage's `now`, and its body can carry stories
+    # published after that instant.
+    horizon = max(now, _wall_clock()) + dt.timedelta(seconds=_NEWS_FUTURE_GRACE_S)
+    parsed = _refuse_future_stamps(list(parsed), horizon, spec.name)
     newest = max((i.published_ts for i in parsed if i.published_ts), default=None)
+    if spec.records_in is records_in_feed:
+        # Judged on the body for use as well as for failure. The filtered
+        # newest is None on every poll Tesla is not halted, and a None content
+        # time is recorded as an unusable answer -- measured live at
+        # `consecutive_unusable` 458 on a working feed. See `_newest_in_feed`.
+        in_body = _newest_in_feed(result.body, spec.name, horizon)
+        if in_body is not None:
+            newest = in_body if newest is None else max(newest, in_body)
     fetcher.record_content(spec.name, now, newest)
     return result, tuple(parsed)
 
@@ -2223,11 +2443,15 @@ def fetch_news(
                 and not result.not_due):
             _turn_moves_on(host)
         if parsed is None:
-            # Three cases, one answer. A 304 means "unchanged since you last
+            # Four cases, one answer. A 304 means "unchanged since you last
             # asked"; a not-due result means we deliberately did not ask,
             # because the host's crawl delay had not elapsed; a failed request
-            # is a fact about the host, not about the news. In all three the
-            # source's news still exists and replaying it is correct.
+            # is a fact about the host, not about the news; and a 200 that
+            # carried no readable records is almost always a truncated or error
+            # body, which `_poll_one` has already counted against health. In
+            # all four the source's news still exists and replaying it is
+            # correct -- writing an error body over the cache made the loss
+            # permanent, silent through every following 304 as well.
             #
             # The conditional request is what makes polling sixteen feeds every
             # 60 seconds polite, but dropping the items on a 304 meant a feed's
@@ -2244,26 +2468,18 @@ def fetch_news(
             items.extend(_LAST_ITEMS.get(spec.name, ()))
             continue
 
-        if parsed:
-            _LAST_ITEMS[spec.name] = parsed
-            items.extend(parsed)
-        else:
-            # An empty parse is almost always a truncated or error body. Writing
-            # it over the cache made the loss permanent -- the feed then stayed
-            # silent through every following 304 as well -- so the last real
-            # parse is kept and replayed instead. An RSS body carries the
-            # source's whole recent window, so a feed that is genuinely quiet
-            # republishes the same items and this replays what it would have
-            # returned anyway.
-            #
-            # Health used to be told the request SUCCEEDED here, with no
-            # content timestamp -- and that is the half of this branch that was
-            # wrong. An empty parse left `last_success` fresh, `last_content_ts`
-            # untouched and `consecutive_failures` at zero, which is HEALTHY on
-            # every reading `SourceHealth.status` makes. `_poll_one` now records
-            # it as the failure it is before the items ever get here; this
-            # branch keeps only the replay, which was always right.
-            items.extend(_LAST_ITEMS.get(spec.name, ()))
+        # A readable body, and what it said replaces what the feed said last.
+        #
+        # That includes saying nothing of ours. `_poll_one` returns an empty
+        # tuple only for a feed that declares `records_in` and only when the
+        # body carried records and the filter kept none -- the halt feed on
+        # every day Tesla is not halted. This branch used to treat that like an
+        # error body and replay the last parse, so a TSLA halt Nasdaq had
+        # already dropped was returned on every cycle until a restart cleared
+        # `_LAST_ITEMS` (BLIND-RUN-BCD-W2 DS-12). Error bodies no longer reach
+        # here; they are the `None` case above.
+        _LAST_ITEMS[spec.name] = parsed
+        items.extend(parsed)
 
     if capped:
         log.warning(
