@@ -3243,6 +3243,72 @@ class WebullBroker(Broker):
         self._unsettled_context[coid] = _Unsettled(
             intent=intent, idempotency_key=key, submitted_at=ts)
 
+    def unsettled_legs(self) -> frozenset[tuple[str, Side]]:
+        """Every (contract, side) a lost order of this process may still hold.
+
+        The register refuses a second placement **of one decision**, and a
+        decision is its client order id: a digest of a key that carries the
+        limit. So a re-proposal of the same contract one cent higher was a new
+        id, not in the register, and a second BUY went out beside the lost one
+        -- two DAY limits resting, both able to fill, neither in the book the
+        caps size from (BLIND-RUN-BCD-CRITM, survivor 0). This is the
+        contract-level answer the engine's entry gate asks for.
+
+        Read from memory; it never calls the venue. It shrinks exactly when the
+        register does -- :meth:`_settle_unsettled` on the reconcile that opens
+        every cycle, :meth:`_record` and :meth:`_recover` -- so a contract is
+        held for as long as the order's fate is unknown and not a cycle longer.
+
+        An id with no decision beside it (``_settle_unsettled_inner``'s
+        defensive branch) names no contract and contributes nothing. That is
+        stated, not hidden: ``_remember_unsettled`` writes both together and
+        :meth:`_forget_unsettled` drops both, so the branch is unreachable
+        without a bug, and holding every contract on it would close the desk.
+
+        **Only this session's.** Every order goes out ``DAY``, so one lost in an
+        earlier session cannot be resting now, and whatever it filled before
+        the close is in the order history the reconcile reads. Without this
+        bound a ghost -- an order the venue has no record of, one of the three
+        ids ever lost live (``d38037d2...``, HTTP 417 "Order not present") --
+        held its contract for the life of the process while
+        :data:`CLEAR_ABSENT_UNSETTLED_ENV` is off, which it is. A stamp whose
+        session cannot be read counts as this session's: unknown holds.
+        """
+        today = market_date(self.now())
+        held: set[tuple[str, Side]] = set()
+        for coid in self._unsettled:
+            context = self._unsettled_context.get(coid)
+            if context is None or context.intent is None:
+                continue
+            try:
+                if market_date(context.submitted_at) < today:
+                    continue
+            except Exception:
+                pass
+            for leg in context.intent.legs:
+                held.add((leg.quote.occ_symbol.replace(" ", "").upper(),
+                          leg.side))
+        return frozenset(held)
+
+    def rereads_rather_than_places(self, idempotency_key: str) -> bool:
+        """True when :meth:`submit` of this key can only re-read a lost order.
+
+        The one decision :meth:`unsettled_legs` must not hold back is **the lost
+        order itself**. ``submit`` of a key whose client order id is in the
+        register never places anything: it reads the order by id
+        (:meth:`_settle_unknown` -- ``get_order_detail``, then cancel and
+        confirm) and hands back what the venue says, or raises. That read is
+        the engine's only road to a lost order that filled while the history
+        read does not list it, and to one still working that ought to be
+        cancelled. The first version of the entry hold refused this retry with
+        every other entry on the leg, and measured over the scripted venue the
+        book held 0 against 1 filled, and a working lost order was never
+        cancelled (CRITM-1 review).
+
+        Read from memory; no venue call; never raises.
+        """
+        return client_order_id(idempotency_key) in self._unsettled
+
     def _forget_unsettled(self, coid: str) -> None:
         """Drop an id from the register and from everything that tracks it.
 
