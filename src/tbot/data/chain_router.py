@@ -31,6 +31,7 @@ over 2,348 shared contracts and differed by a median of **$0.000**.
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -38,6 +39,8 @@ from dataclasses import dataclass, field, replace
 from tbot.compute.confidence import assess_data
 from tbot.data.chain import ChainSnapshot
 from tbot.market_calendar import age_at_least_s
+
+log = logging.getLogger(__name__)
 
 __all__ = ["MIN_AGREEMENT_OVERLAP", "Agreement", "ChainAttempt", "ChainRouter",
            "ChainSelection", "SourceNotDue", "compare_snapshots"]
@@ -567,6 +570,30 @@ class ChainRouter:
     taken moments earlier, not a guess.
     """
 
+    partner_cooldown_s: float = 600.0
+    """How long a cross-check partner that overran the budget is not asked.
+
+    The cross-check interval, so a partner that overran while SUCCEEDING loses
+    nothing: its agreement was due again no sooner than this anyway. A partner
+    that overran while failing -- the hung host -- costs one client timeout per
+    bench rather than one per cycle. See ``_judge_partner_time``.
+    """
+
+    partner_cooldown_max_s: float = 3600.0
+    """The cap on a bench that doubles on each consecutive overrun: a partner
+    that hangs every time it is asked converges on one overrun an hour."""
+
+    partner_benched_until: dict[str, dt.datetime] = field(default_factory=dict)
+    """Cross-check partner -> the cycle time before which it is not asked.
+
+    The cross-check's alone: a benched partner is still a candidate SOURCE in
+    ``fetch``, so the bench can never cost the cycle its chain. In memory only,
+    so across a restart the first cycle may pay one overrun again.
+    """
+
+    partner_strikes: dict[str, int] = field(default_factory=dict)
+    """Consecutive overruns per partner; cleared by an answer inside the budget."""
+
     def fetch(self, now: dt.datetime) -> ChainSelection:
         """Try each source until one is good enough.
 
@@ -820,6 +847,11 @@ class ChainRouter:
         nothing, so it repeated every cycle: the 139-second chain fetch
         ``deadline_s`` exists to stop, reintroduced after the loop it bounds.
         Out of time is not a verdict on anyone, so nothing is recorded.
+
+        That check alone does not close it. With a fast winner nothing is spent
+        when this loop starts, so the partner is asked and hangs regardless; the
+        second half is ``_judge_partner_time``, which benches a partner whose
+        call ran past the budget left so it is not asked again next cycle.
         """
         if (self.agreement is not None
                 and self.agreement.chosen == chosen_name
@@ -836,10 +868,16 @@ class ChainRouter:
             if (started is not None and self.deadline_s > 0
                     and time.monotonic() - started > self.deadline_s):
                 return
+            until = self.partner_benched_until.get(name)
+            if until is not None and now < until:
+                continue        # overran recently: not asked, not waited on
+            asked_at = time.monotonic()
             try:
                 other = fetch(now)
             except Exception:
                 continue
+            finally:
+                self._judge_partner_time(name, now, started, asked_at)
             if other is None or not other.quotes:
                 continue
             if self.max_age_s > 0 and self._ceiling_age(other, now) > self.max_age_s:
@@ -856,6 +894,52 @@ class ChainRouter:
             self.agreement = Agreement(error=error, compared=compared,
                                        against=name, at=now, chosen=chosen_name)
             return
+
+    def _judge_partner_time(self, name: str, now: dt.datetime,
+                            started: float | None, asked_at: float) -> None:
+        """Bench a cross-check partner whose call ran past the budget left.
+
+        The check-before-asking in ``_cross_check`` binds only once the budget
+        is already spent. With a fast winner -- the normal case, Cboe answering
+        or replaying in milliseconds -- nothing is spent when the check starts,
+        so a hanging partner was asked and ran to its own client timeout (40s
+        for Nasdaq, 20s for Yahoo), returned nothing, stored nothing, and was
+        asked again the next cycle. Triage's probe: a 0.5s partner against a
+        0.1s deadline, 2 asks in 2 cycles, every fetch 5x its budget.
+
+        Nothing here can cut a fetcher off mid-call: fetchers take no timeout,
+        and abandoning one on a thread would leave it running into the next
+        cycle against the same HTTP client. So the first overrun is paid, once,
+        and the partner is then not asked for ``partner_cooldown_s``, doubling
+        on each consecutive overrun up to ``partner_cooldown_max_s``. An answer
+        inside the budget clears the bench. Out of time is judged against what
+        was LEFT when the partner was asked, so a partner is benched only when
+        its own call is what took the cycle past ``deadline_s``.
+
+        Never raises: this runs in a ``finally`` on the live chain stage.
+        """
+        try:
+            if self.deadline_s <= 0:
+                return
+            spent = time.monotonic() - asked_at
+            left = (self.deadline_s if started is None
+                    else self.deadline_s - (asked_at - started))
+            if spent <= left:
+                self.partner_benched_until.pop(name, None)
+                self.partner_strikes.pop(name, None)
+                return
+            strikes = self.partner_strikes.get(name, 0) + 1
+            self.partner_strikes[name] = strikes
+            bench = min(self.partner_cooldown_s * 2 ** (strikes - 1),
+                        self.partner_cooldown_max_s)
+            self.partner_benched_until[name] = now + dt.timedelta(seconds=bench)
+            log.warning(
+                "chain cross-check: %s took %.1fs with %.1fs of the %.0fs "
+                "budget left; not asking it to cross-check for %.0fs "
+                "(overrun %d in a row)", name, spent, max(left, 0.0),
+                self.deadline_s, bench, strikes)
+        except Exception:
+            pass                # the bench is a courtesy; never the cycle's end
 
 
 def _not_due_reason(exc: SourceNotDue) -> str:

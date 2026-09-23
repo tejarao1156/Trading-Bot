@@ -60,7 +60,13 @@ def test_the_cross_check_asked_a_partner_after_the_router_was_out_of_time(snapsh
     So a cycle whose winning source had already spent the whole 12s budget went
     on to ask a partner anyway, and that partner ran to its own client timeout
     -- Nasdaq's is 40s. A failed cross-check leaves no agreement, so the cost
-    repeated every cycle. Measured in triage: deadline 0.1s, router.fetch 0.50s.
+    repeated every cycle.
+
+    This is the SLOW-winner half only: the budget is already spent when the
+    cross-check starts. Triage's own measurement (deadline 0.1s, router.fetch
+    0.50s) was taken with a FAST winner, where a check-before-asking cannot
+    bind because nothing has been spent yet; that case is
+    ``test_a_hung_partner_was_asked_again_on_every_cycle`` below.
     """
     asked: list[str] = []
 
@@ -98,10 +104,159 @@ def test_one_slow_partner_let_the_cross_check_ask_the_next_one_too(snapshot):
         fetchers=[("winner", lambda n: fresh(snapshot, n)),
                   ("hung", hung), ("after", after)],
         deadline_s=0.10)
-    t = time.monotonic()
     router.fetch(T0)
     assert asked == ["hung"], f"partners asked past the deadline: {asked}"
-    assert time.monotonic() - t < 0.40
+
+    # The first cycle's overrun is one partner call and no more: nothing in
+    # this module can cut a fetcher off mid-request (the fetchers take no
+    # timeout, and abandoning one on a thread would leave it running into the
+    # next cycle against the same client). What IS in reach is not asking it
+    # again, so the NEXT cycle must be inside its budget, not merely "under
+    # 0.40s".
+    asked.clear()
+    t = time.monotonic()
+    router.fetch(T0 + dt.timedelta(seconds=60))
+    spent = time.monotonic() - t
+    assert "hung" not in asked, f"the partner that overran was asked again: {asked}"
+    assert spent < router.deadline_s, (
+        f"a cycle after the overrun took {spent:.2f}s against "
+        f"{router.deadline_s:.2f}s")
+
+
+def test_a_hung_partner_was_asked_again_on_every_cycle(snapshot):
+    """Triage's probe, exactly as it was run: a FAST winner, a partner that
+    sleeps 0.5s and returns nothing, ``deadline_s=0.1``.
+
+    The check-before-asking cannot bind here -- the winner answered in
+    milliseconds, so the budget is untouched when the cross-check starts -- and
+    the partner runs its full 0.5s, five times the deadline. A failed check
+    stores nothing, so the next cycle asked it again: measured 2 asks in 2
+    cycles. Live that is TBOT_ALLOW_NASDAQ armed, Cboe clearing the bar in
+    ~50ms, api.nasdaq.com hanging to its 40s client timeout on EVERY cycle
+    against a 15s ingest budget, and the news poll dropped every cycle.
+
+    "Honour a delay by not asking, never by waiting": a partner that overran is
+    benched from the cross-check for a cooldown, as ``app._measure_quotes``
+    benches the quote overlay.
+    """
+    asked: list[dt.datetime] = []
+
+    def hung(now):
+        asked.append(now)
+        time.sleep(0.5)
+        return None
+
+    router = ChainRouter(fetchers=[("winner", lambda n: fresh(snapshot, n)),
+                                   ("hung", hung)],
+                         deadline_s=0.10)
+    router.fetch(T0)
+    t = time.monotonic()
+    sel = router.fetch(T0 + dt.timedelta(seconds=60))
+    spent = time.monotonic() - t
+
+    assert sel.chosen == "winner"
+    assert asked == [T0], (
+        f"the partner that overran was asked on {len(asked)} consecutive cycles")
+    assert spent < router.deadline_s, (
+        f"the cycle after the overrun took {spent:.2f}s against "
+        f"{router.deadline_s:.2f}s")
+
+
+def test_a_benched_partner_is_asked_again_once_its_cooldown_has_passed(snapshot):
+    """Requirement zero, the other direction. The bench is a cooldown, not a
+    verdict: a partner that overran once and then recovers must get its
+    agreement back, or one slow minute costs the agreement term forever."""
+    slow = {"on": True}
+    asked: list[dt.datetime] = []
+
+    def partner(now):
+        asked.append(now)
+        if slow["on"]:
+            time.sleep(0.2)
+            return None
+        return fresh(snapshot, now)
+
+    router = ChainRouter(fetchers=[("winner", lambda n: fresh(snapshot, n)),
+                                   ("partner", partner)],
+                         deadline_s=0.10)
+    router.fetch(T0)                                  # overruns, benched
+    cooldown = router.partner_cooldown_s
+    inside = T0 + dt.timedelta(seconds=cooldown - 1)
+    assert router.fetch(inside).sources_agreeing == 1
+    assert asked == [T0], "asked while benched"
+
+    slow["on"] = False
+    after = T0 + dt.timedelta(seconds=cooldown + 1)
+    sel = router.fetch(after)
+    assert asked == [T0, after], "a recovered partner was never asked again"
+    assert sel.sources_agreeing == 2 and sel.agreement.against == "partner"
+    assert "partner" not in router.partner_benched_until, (
+        "an answer inside the budget must clear the bench")
+
+
+def test_a_partner_that_overruns_again_is_benched_for_longer(snapshot):
+    """A host that hangs on every ask would still cost one full client timeout
+    per cooldown. Each consecutive overrun doubles the bench, capped, so a dead
+    partner converges on one overrun an hour rather than one every ten
+    minutes."""
+    asked: list[dt.datetime] = []
+
+    def hung(now):
+        asked.append(now)
+        time.sleep(0.15)
+        return None
+
+    router = ChainRouter(fetchers=[("winner", lambda n: fresh(snapshot, n)),
+                                   ("hung", hung)],
+                         deadline_s=0.10)
+    base = router.partner_cooldown_s
+    router.fetch(T0)
+    second = T0 + dt.timedelta(seconds=base + 1)
+    router.fetch(second)                               # overruns again
+    assert asked == [T0, second]
+    router.fetch(second + dt.timedelta(seconds=base + 1))
+    assert asked == [T0, second], "the second bench was no longer than the first"
+    third = second + dt.timedelta(seconds=2 * base + 1)
+    router.fetch(third)
+    assert asked == [T0, second, third]
+    assert (router.partner_benched_until["hung"] - third).total_seconds() <= (
+        router.partner_cooldown_max_s)
+
+
+def test_a_partner_that_answers_inside_the_budget_is_never_benched(snapshot):
+    """Requirement zero: a partner that fails FAST is retried on the next
+    cycle exactly as before (a failed check stores nothing), and a benched
+    partner is still a candidate SOURCE -- the bench is the cross-check's
+    alone, so it can never cost the cycle its chain."""
+    asked: list[str] = []
+    up = {"winner": True}
+
+    def quick_fail(now):
+        asked.append("quick")
+        return None
+
+    router = ChainRouter(fetchers=[("winner", lambda n: fresh(snapshot, n)),
+                                   ("quick", quick_fail)],
+                         deadline_s=5.0)
+    router.fetch(T0)
+    router.fetch(T0 + dt.timedelta(seconds=60))
+    assert asked == ["quick", "quick"], "a partner inside its budget was benched"
+    assert router.partner_benched_until == {}
+
+    def hung(now):
+        time.sleep(0.2)
+        return fresh(snapshot, now, source="hung")
+
+    def winner(now):
+        return fresh(snapshot, now) if up["winner"] else None
+
+    router = ChainRouter(fetchers=[("winner", winner), ("hung", hung)],
+                         deadline_s=0.10)
+    router.fetch(T0)
+    assert "hung" in router.partner_benched_until
+    up["winner"] = False
+    sel = router.fetch(T0 + dt.timedelta(seconds=60))
+    assert sel.chosen == "hung", "a benched partner was refused as a source"
 
 
 def test_a_cycle_inside_its_budget_still_cross_checks(snapshot):

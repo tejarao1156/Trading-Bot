@@ -553,9 +553,22 @@ def test_a_book_past_the_ceiling_does_not_inherit_two_sources_agreeing(snap):
         publisher_stamped=True, assumed_delay_s=0.0)
 
     router = ChainRouter(fetchers=[("only", lambda _n: stale)], max_age_s=1200.0)
-    # A cross-check from an earlier, fresher cycle.
+    # A cross-check from an earlier, fresher cycle, taken FOR this same source.
+    #
+    # `chosen="only"` is load-bearing. Since `Agreement` became keyed to the
+    # source it was measured for, `_reported_agreement` returns None for a
+    # record whose `chosen` differs from the selection -- so a record with the
+    # default `chosen=""` is dropped by that key alone, and this test went on
+    # passing with the defect it is named after reinstated as
+    # `agreement=self._reported_agreement(now, name)`. Keyed to "only", the
+    # record is one the key WOULD report, so only the beyond-ceiling branch's
+    # own `None` stands between it and the 21-hour book.
     router.agreement = Agreement(error=0.0001, compared=1800, against="other",
-                                 at=now - dt.timedelta(seconds=30))
+                                 at=now - dt.timedelta(seconds=30),
+                                 chosen="only")
+    assert router._reported_agreement(now, "only") is router.agreement, (
+        "the injected record is one the source key would drop anyway, so this "
+        "test cannot see the beyond-ceiling branch pass it on")
 
     sel = router.fetch(now)
     assert sel.beyond_ceiling is True, "the fixture no longer exercises the branch"
