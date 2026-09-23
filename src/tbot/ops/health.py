@@ -29,6 +29,7 @@ Two properties matter more than the details:
 from __future__ import annotations
 
 import datetime as dt
+from collections import deque
 from dataclasses import dataclass, field
 from enum import StrEnum
 
@@ -173,10 +174,42 @@ class SourceHealth:
     """
     attempts_1h: int = 0
     errors_1h: int = 0
+    """Both LIFETIME totals, whatever the name says -- ``storage/health_log.py``
+    states it and a test pins it. The error-rate rule in :meth:`status` also
+    reads the last hour; see ``_recent``."""
     detail: str = ""
 
     unusable_limit: int = 3
     """Consecutive empty parses before the source is degraded. See above."""
+
+    _recent: deque = field(default_factory=deque, repr=False, compare=False)
+    """``(when, was_error)`` for every attempt in the hour before the latest.
+
+    The 20% error-rate rule used to read ``errors_1h / attempts_1h``, which are
+    lifetime totals, so a source that came back from an outage stayed DEGRADED
+    until enough successes had diluted it -- ten failures needed forty clean
+    polls, and on a ten-minute feed that is most of a day (audit DS-5). The
+    window lets the rule see that the last hour was clean.
+
+    Pruned only when an attempt is recorded, never in :meth:`status`, because
+    ``status`` is read from other threads than the ones that write here and a
+    read must not mutate. In memory only: a restart starts the hour empty, as it
+    starts every other counter here.
+    """
+    _recent_errors: int = field(default=0, repr=False, compare=False)
+
+    RATE_WINDOW_S = 3600.0
+    """The hour the error-rate window covers."""
+
+    def _note_attempt(self, now: dt.datetime, *, error: bool) -> None:
+        self._recent.append((now, error))
+        if error:
+            self._recent_errors += 1
+        horizon = now - dt.timedelta(seconds=self.RATE_WINDOW_S)
+        while self._recent and self._recent[0][0] <= horizon:
+            _, was_error = self._recent.popleft()
+            if was_error:
+                self._recent_errors -= 1
 
     def record_success(self, now: dt.datetime,
                        content_ts: dt.datetime | None = None,
@@ -196,6 +229,7 @@ class SourceHealth:
         self.last_success = now
         self.consecutive_failures = 0
         self.attempts_1h += 1
+        self._note_attempt(now, error=False)
         # The error that has just been recovered from goes with it. It was
         # written on failure and never cleared, so `pr_newswire` was reported
         # live on 2026-09-09 with `consecutive_failures: 0` beside
@@ -214,6 +248,7 @@ class SourceHealth:
         self.consecutive_failures += 1
         self.attempts_1h += 1
         self.errors_1h += 1
+        self._note_attempt(now, error=True)
         self.detail = detail
 
     def staleness_s(self, now: dt.datetime) -> float | None:
@@ -375,7 +410,19 @@ class SourceHealth:
                 return Status.DEGRADED
 
         if self.attempts_1h >= 5 and (self.errors_1h / self.attempts_1h) > error_rate_limit:
-            return Status.DEGRADED
+            # The last hour may CLEAR this verdict and can never add one, so no
+            # source reads worse than it did on the lifetime rate alone. That
+            # is requirement zero, not caution for its own sake: a window alone
+            # would degrade a source with 100 clean polls behind it for two
+            # failures among its last five, and any impaired source caps the
+            # ladder at L3_REDUCED. With fewer than five attempts in the hour
+            # -- a 900-second feed makes four -- the hour is not evidence and
+            # the lifetime verdict stands.
+            recent = len(self._recent)
+            recent_clean = (recent >= 5
+                            and self._recent_errors / recent <= error_rate_limit)
+            if not recent_clean:
+                return Status.DEGRADED
         if self.consecutive_failures > 0:
             return Status.DEGRADED
         return Status.HEALTHY
