@@ -21,15 +21,21 @@ Measured before the fix, with the real ``Engine._book_discovered`` over a real
 ``_run_exits`` and ``_arm_protection`` size their sells off the book, so the
 sell goes out for 2 against 1 held.
 
-Both directions are tested. A lost order that executed nothing still comes back
-to ``submit`` under the engine's key, so the engine retires the key and the
-decision can be proposed again. A lost order that filled and that reconcile had
-not yet seen is booked exactly once, by the next reconcile.
-"""
-import pytest
+The first fix (72d229d) sent every terminal answer through ``_recover``, and
+that made the opposite mistake. A lost order that filled, on which reconcile
+had reported no fill, was refused as spent. Its only way into the book was then
+a later reconcile, and reconcile reads only the first page of history, skips it
+when the cycle budget is short, and can fail to read it. So the fix is routed.
+Only an id on which reconcile reported a fill goes through ``_recover``. Every
+other id is booked by the engine under its own key, as it was before.
 
-from tbot.broker.base import BrokerError, OrderStatus
-from tbot.broker.webull import RECONCILED_KEY_PREFIX, client_order_id
+Both directions are tested. The double booking is tested with a fill reported
+before the re-submit, and the lost fill with no fill reported before it (twice:
+the order never reported at all, and the order reported working with nothing
+filled).
+"""
+from tbot.broker.base import BrokerError
+from tbot.broker.webull import client_order_id
 from tests.test_unsettled_ghost_clears import (
     COID,
     KEY,
@@ -97,42 +103,27 @@ def test_a_lost_order_settled_by_a_resubmit_was_booked_twice():
         sorted(book.portfolio._seen_fills)
 
 
-def test_a_lost_order_that_filled_nothing_was_refused_on_resubmit():
-    """Requirement zero: a CANCELLED 0 of 1 still comes back to the engine.
-
-    Nothing executed, so there is nothing to book twice. The engine must get
-    the order back under its own key, so ``_attempt_settled`` retires the key
-    and the decision can be proposed again under ``#1``. A refusal here would
-    block a legitimate trade for the rest of the session.
-    """
-    venue = FakeVenue()
-    b = lost_order(venue)
-    book = Book(b)
-    placed_before = len(venue.placed)
-
-    venue._details = Resp({"data": [history_row("CANCELLED")]})
-    order = _as_the_engine_would(book, intent(), KEY)
-
-    assert order is not None, "a lost order that executed nothing was refused"
-    assert order.status is OrderStatus.CANCELLED
-    assert (order.idempotency_key, order.discovered) == (KEY, False)
-    assert not order.fills
-    assert b._unsettled == set()
-    assert len(venue.placed) == placed_before
-
-    # Asked again, the same answer, and still nothing placed.
-    again = b.submit(intent(), KEY)
-    assert (again.status, again.idempotency_key) == (OrderStatus.CANCELLED, KEY)
-    assert len(venue.placed) == placed_before
-    assert book.reconcile() == 0.0
+def _held(book: Book) -> float:
+    held = book.portfolio.positions.get("TSLA260925P00360000")
+    return float(held.quantity) if held is not None else 0.0
 
 
-def test_a_lost_order_that_filled_unseen_was_not_booked_at_all():
-    """Requirement zero, the other way: the fill is booked exactly once.
+def test_a_resubmit_that_found_an_unseen_fill_left_it_out_of_the_book():
+    """The first fix for the double booking refused this decision and lost the fill.
 
-    Reconcile never saw this order before the re-submit settled it FILLED. The
-    re-submit now refuses the decision as spent, so the book must still get the
-    contract, from the next reconcile, under the venue's key.
+    Reconcile never reported this order: the place reached the venue, every
+    poll and the cancel failed, and no later reconcile saw it. The re-submit
+    reads it FILLED 1 of 1. 72d229d routed every terminal answer through
+    ``_recover``, which refuses the decision as spent and leaves the booking to
+    a later reconcile. But reconcile reads only the first page of history, skips
+    it when the cycle budget is short, and can fail to read it. Here history
+    does not list the order at first. Measured with 72d229d: submit refused,
+    and the book held 0.0 while the venue held 1. Nothing was left in the
+    register and nothing logged an ERROR.
+
+    With no fill reported by reconcile, the order is booked now, by the engine,
+    under the engine's key. When history does list it later, the book must not
+    move.
     """
     venue = FakeVenue()
     b = lost_order(venue)
@@ -140,17 +131,59 @@ def test_a_lost_order_that_filled_unseen_was_not_booked_at_all():
     placed_before = len(venue.placed)
 
     venue._details = Resp({"data": [history_row("FILLED", filled="1")]})
-    venue.history = Resp({"data": [history_row("FILLED", filled="1")]})
-    _as_the_engine_would(book, intent(), KEY)
+    order = _as_the_engine_would(book, intent(), KEY)
+    assert order is not None, (
+        "a filled order reconcile had never reported was refused, so the "
+        "engine booked nothing")
     assert b._unsettled == set()
+    assert _held(book) == 1.0, "the venue's fill never reached the book"
 
-    assert book.reconcile() == 1.0, "the venue's fill never reached the book"
-    assert book.reconcile() == 1.0, "a later reconcile booked it again"
+    # History does not carry it: it holds at 1, from the engine's own booking.
+    assert [book.reconcile() for _ in range(2)] == [1.0, 1.0]
+    # History carries it: the same order under the same key, nothing new.
+    venue.history = Resp({"data": [history_row("FILLED", filled="1")]})
+    assert [book.reconcile() for _ in range(2)] == [1.0, 1.0], \
+        "a later reconcile booked the fill a second time"
     assert len(venue.placed) == placed_before
-    emitted = next(o for o in b.reconcile() if o.order_id == COID)
-    assert emitted.discovered and emitted.idempotency_key.startswith(
-        RECONCILED_KEY_PREFIX), emitted.idempotency_key
 
-    with pytest.raises(BrokerError, match="decision is spent"):
-        b.submit(intent(), KEY)
+    again = b.submit(intent(), KEY)
+    assert again.order_id == COID and again.idempotency_key == KEY
+    assert len(venue.placed) == placed_before, \
+        "the same decision was placed a second time"
+
+
+def test_a_lost_order_seen_working_with_nothing_filled_lost_its_fill_on_resubmit():
+    """Reconcile saw the order, but saw no fill: the fill is still unbooked.
+
+    The condition that matters is whether reconcile reported a *fill*, not
+    whether it reported the order. Here it listed the order working, 0 of 1,
+    and the engine books nothing from that. The order then filled, and the
+    re-submit reads it FILLED 1 of 1 while history stays silent. Refusing it,
+    as 72d229d did and as a check on "reconcile emitted this id" would, leaves
+    the book at 0 against 1 held at the venue.
+
+    This replaces a test that asserted a CANCELLED 0 of 1 comes back under the
+    engine's key. That test passed with the original defect reinstated, so it
+    guarded nothing here. The same behaviour is asserted by
+    ``tests/test_webull_broker.py::test_an_order_whose_fate_is_unknown_is_never_placed_a_second_time``.
+    """
+    venue = FakeVenue()
+    b = lost_order(venue)
+    book = Book(b)
+    placed_before = len(venue.placed)
+
+    venue.open_orders = Resp({"data": [
+        history_row("SUBMITTED", filled="0", total="1")]})
+    assert book.reconcile() == 0.0
+    assert COID in b._unsettled, "a working order must stay unsettled"
+
+    venue.open_orders = Resp({"data": []})
+    venue._details = Resp({"data": [history_row("FILLED", filled="1")]})
+    order = _as_the_engine_would(book, intent(), KEY)
+    assert order is not None, (
+        "a fill reconcile had never reported was refused as already booked")
+    assert _held(book) == 1.0, "the venue's fill never reached the book"
+    assert [book.reconcile() for _ in range(2)] == [1.0, 1.0]
+    venue.history = Resp({"data": [history_row("FILLED", filled="1")]})
+    assert book.reconcile() == 1.0, "a later reconcile booked it again"
     assert len(venue.placed) == placed_before
