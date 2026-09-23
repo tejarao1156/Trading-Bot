@@ -206,6 +206,19 @@ def _read(*, net, d, t, v, f, holding_days, entry_price, quantity,
     # whole cost.
     unpriced = (" The spread crossed was not measured, so the cost above is a "
                 "floor and the net is a ceiling." if f is None else "")
+    # Volatility nobody measured is not volatility of zero either. The live
+    # loop passes `iv_out=g.get("iv_now")` and nothing writes `iv_now`, so on
+    # every live trade `v` is None. The winning-on-a-wrong-move verdict
+    # printed that as `(v or 0)` -- "offset by $0 of volatility" -- and the
+    # live lessons.json carried the sentence three times: a measured-sounding
+    # claim that volatility contributed nothing, about a leg never observed.
+    # On a loss the same gap is quieter and worse: the "volatility collapsed"
+    # verdict cannot fire without `v`, so a loss to falling implied volatility
+    # is filed as a wrong call or as decay with no word that the one term that
+    # separates them was missing. The verdict itself is unchanged -- it rests
+    # on what was measured -- and the reader is told what was not.
+    unvolled = (" Implied volatility was not measured at both ends, so a "
+                "volatility collapse cannot be ruled out." if v is None else "")
 
     if net > 0 and d > 0:
         share = cost_total / (d if d else 1.0)
@@ -228,10 +241,12 @@ def _read(*, net, d, t, v, f, holding_days, entry_price, quantity,
             f"${net:,.0f}.{tail}{unpriced}"
         )
     if net > 0 and d <= 0:
+        offset = ("volatility was not measured, so what offset it "
+                  "is unknown" if v is None
+                  else f"offset by ${v:,.0f} of volatility")
         return "volatility" if (v or 0) > 0 else "other", (
             f"profitable while the underlying went the wrong way: ${d:,.0f} lost "
-            f"on direction, offset by ${(v or 0):,.0f} of volatility. Do not read "
-            f"this as the view being right."
+            f"on direction, {offset}. Do not read this as the view being right."
         )
     if d > 0:
         # The case the whole module exists for.
@@ -240,6 +255,7 @@ def _read(*, net, d, t, v, f, holding_days, entry_price, quantity,
             f"still lost ${abs(net):,.0f}, because {biggest_cost} took "
             f"${costs[biggest_cost]:,.0f} over {holding_days:.2f} days. "
             f"The setup is not the problem; the holding cost is.{unpriced}"
+            f"{unvolled}"
         )
     if (v or 0) < 0 and abs(v or 0) > abs(d):
         return "volatility", (
@@ -264,11 +280,11 @@ def _read(*, net, d, t, v, f, holding_days, entry_price, quantity,
             f"the clock, not the view: ${abs(t or 0.0):,.0f} of decay against "
             f"${abs(d):,.0f} on the move, over {holding_days:.2f} days on a "
             f"${stake:,.0f} position. Shorten the hold or buy more time; the "
-            f"direction was never the thing that lost.{unpriced}"
+            f"direction was never the thing that lost.{unpriced}{unvolled}"
         )
     return "direction", (
         f"wrong on direction: ${abs(d):,.0f} lost on the move itself, on a "
         f"${stake:,.0f} position. Costs of ${cost_total:,.0f} were the smaller "
         f"part. This setup is what needs re-examining, not the holding "
-        f"time.{unpriced}"
+        f"time.{unpriced}{unvolled}"
     )
