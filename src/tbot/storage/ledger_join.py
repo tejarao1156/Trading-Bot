@@ -256,4 +256,10 @@ def _one_decision(trips: list[RoundTrip]) -> RoundTrip:
         exit_venue=exit_venue,
         entry_order_id=trips[0].entry_order_id,
         exit_order_id=_joined([t.exit_order_id for t in trips]),
+        # ANY lot, not all of them. One phantom-shadowed contract is enough
+        # for the book to have gone flat on a sale nobody paid, and `_joined`'s
+        # "unknown if any is unknown" would read a sound lot's ``None`` as
+        # "no phantom anywhere" -- the guard lost for a two-lot entry.
+        phantom_close="+".join(sorted({t.phantom_close for t in trips
+                                       if t.phantom_close})) or None,
     )

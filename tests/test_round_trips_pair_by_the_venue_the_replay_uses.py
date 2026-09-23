@@ -31,7 +31,13 @@ import sqlite3
 
 import pytest
 
+from tbot.learning.calibration import (
+    SET_ASIDE_SPLIT_VENUE,
+    grade_paths,
+    tier_by_path,
+)
 from tbot.learning.loop import LearningLoop
+from tbot.learning.reflection import Outcome, Reflection
 from tbot.storage.db import connect, migrate
 from tbot.storage.ledger_join import join_round_trips, tier_of
 from tbot.storage.roundtrips import CROSS_VENUE, load_round_trips
@@ -96,18 +102,130 @@ def test_round_trips_pair_by_the_venue_the_replay_uses(ledger):
     assert book.open_positions == []
 
 
-def test_the_real_close_prices_the_decision_not_the_phantom_one(ledger):
-    """Downstream: the learning loop reads the recorded trip, not a mixed one.
+def test_the_real_close_prices_the_trip_and_the_phantom_still_withholds_the_lesson(
+        ledger):
+    """Downstream, both readers at once: money from the real close, and the
+    lesson the phantom close settled still held out of grading.
 
-    `round_trip_net` is what grades a path's money. Before the fix it held the
-    decision at the simulator's exit and `cross_venue_artifacts` withheld it,
-    so the real Webull outcome reached no reader.
+    `round_trip_net` is the decision's MONEY, and the ledger now says what the
+    venue paid. But the lesson in `lessons.json` was resolved at the phantom
+    instant on the simulator's price, so the decision is still a cross-venue
+    artifact for LEARNING, and `recorded_venues` must not hand its venue back
+    to `_classify` either. An earlier version of this test asserted
+    ``cross_venue_artifacts == {}`` here, which locked in the regression the
+    review found (finding 1 on e49813e).
     """
     _live_shape(ledger)
     net = LearningLoop.round_trip_net(ledger)
     assert net[DID] == pytest.approx((0.60 - 0.86) * 100 - 2 * FEES)
-    assert LearningLoop.cross_venue_artifacts(ledger) == {}
-    assert LearningLoop.recorded_venues(ledger) == {DID: "webull"}
+    artifacts = LearningLoop.cross_venue_artifacts(ledger)
+    assert set(artifacts) == {DID}
+    assert "simulator-exit|phantom" in artifacts[DID]
+    assert LearningLoop.recorded_venues(ledger) == {}, (
+        "a venue recovered from the ledger would re-grade the lesson the "
+        "withholding step just set aside")
+
+
+def _phantom_lesson(did, *, realised):
+    """The lesson as the live file holds it: filed at the ENTRY venue and
+    resolved at the phantom instant, on the simulator's price."""
+    return Reflection(
+        decision_id=did, resolved_at=PHANTOM, direction="up",
+        event_class="opening_drive", sources=("chart",), venue="webull",
+        outcome=Outcome(realised_pnl=realised, friction=4.0, fees=FEES * 2,
+                        holding_s=85_000.0, benchmark_move=0.01),
+        lesson="", carried_by="opening_drive")
+
+
+def _graded(conn, rows):
+    """`grade_paths` fed exactly what `LearningLoop` feeds it."""
+    return grade_paths(
+        LearningLoop.withhold_cross_venue(
+            rows, LearningLoop.cross_venue_artifacts(conn)),
+        round_trip_net=LearningLoop.round_trip_net(conn),
+        venue_of=LearningLoop.recorded_venues(conn),
+        ledger_tier_of=LearningLoop.ledger_tiers(conn),
+    )
+
+
+def test_a_real_close_after_a_phantom_one_re_admitted_the_phantom_graded_lesson(
+        ledger):
+    """The review's unit repro, verbatim (finding 1 and 2 on e49813e).
+
+    Webull buy 1.01, simulator sell 1.04, Webull sell 0.93. The lesson was
+    resolved on the simulator's +$3.00, so it reads as a WIN, and the real
+    Webull round trip lost $8.10. Pairing the Webull sell with the Webull buy
+    made the trip RECORDED, which emptied `cross_venue_artifacts` and let the
+    lesson's own venue grade it: ``opening_drive n=1 wins=1``, a phantom win
+    in the stored record. The guard the merged fix built for exactly this
+    decision was undone by the reader that was meant to report it better.
+    """
+    did = "entry|2026-09-21|TSLA260925C00397500:buy:1|1|1.01#0"
+    occ = "TSLA260925C00397500"
+    _fill(ledger, occ=occ, key=did, qty=1, price=1.01, at=BOUGHT,
+          venue="webull")
+    _fill(ledger, occ=occ, key="exit|phantom", qty=-1, price=1.04, at=PHANTOM,
+          venue="simulator")
+    _fill(ledger, occ=occ, key="exit|real", qty=-1, price=0.93, at=REAL_SELL,
+          venue="webull")
+    lesson = _phantom_lesson(did, realised=3.0)
+    assert lesson.outcome.was_right_directionally, "the phantom win itself"
+
+    graded = _graded(ledger, [lesson])
+    path = graded.get("opening_drive", {})
+    assert path.get("n", 0) == 0, (
+        f"a lesson settled on a phantom close was graded: {path}")
+    assert path.get("wins", 0) == 0
+    # Set aside BY NAME, so a reader can see it, never dropped in silence.
+    tiers = tier_by_path(
+        LearningLoop.withhold_cross_venue(
+            [lesson], LearningLoop.cross_venue_artifacts(ledger)),
+        venue_of=LearningLoop.recorded_venues(ledger),
+        ledger_tier_of=LearningLoop.ledger_tiers(ledger))
+    assert tiers["opening_drive"][SET_ASIDE_SPLIT_VENUE] == 1
+    # And the MONEY reader still has the real trip, recorded.
+    (trip,) = load_round_trips(ledger)[0]
+    assert tier_of(trip) == "recorded"
+    assert trip.exit_price == pytest.approx(0.93)
+
+
+def test_a_real_round_trip_after_the_phantom_is_still_graded(ledger):
+    """The other direction: the guard names the lots the phantom sell was
+    booked against, and nothing else. A later Webull entry on the SAME
+    contract, bought and sold at Webull after the phantom, is sound evidence
+    and must be graded -- a flag by contract instead of by lot would hold out
+    every later trade in it."""
+    _live_shape(ledger)
+    later = "entry|2026-09-22|TSLA260925C00402500:buy:1|1|0.70#0"
+    t0 = REAL_SELL + dt.timedelta(hours=1)
+    _fill(ledger, occ=OCC, key=later, qty=1, price=0.70, at=t0,
+          venue="webull")
+    _fill(ledger, occ=OCC, key="exit|later", qty=-1, price=0.90,
+          at=t0 + dt.timedelta(minutes=30), venue="webull")
+    assert set(LearningLoop.cross_venue_artifacts(ledger)) == {DID}
+    assert LearningLoop.recorded_venues(ledger) == {later: "webull"}
+    graded = _graded(ledger, [_phantom_lesson(DID, realised=-24.0),
+                              _phantom_lesson(later, realised=20.0)])
+    assert graded["opening_drive"]["n"] == 1
+    assert graded["opening_drive"]["wins"] == 1
+
+
+def test_a_phantom_sell_shadows_only_as_many_lots_as_it_sold(ledger):
+    """One simulator sell of ONE contract against TWO open Webull lots closes
+    at most one of them, the oldest, as the merged guard did. The second
+    decision was never touched by the phantom and is graded."""
+    first = "entry|a"
+    second = "entry|b"
+    _fill(ledger, occ=OCC, key=first, qty=1, price=0.86, at=BOUGHT,
+          venue="webull")
+    _fill(ledger, occ=OCC, key=second, qty=1, price=0.90,
+          at=BOUGHT + dt.timedelta(minutes=5), venue="webull")
+    _fill(ledger, occ=OCC, key="exit|phantom", qty=-1, price=0.62,
+          at=PHANTOM, venue="simulator")
+    _fill(ledger, occ=OCC, key="exit|real", qty=-2, price=0.60,
+          at=REAL_SELL, venue="webull")
+    assert set(LearningLoop.cross_venue_artifacts(ledger)) == {first}
+    assert LearningLoop.recorded_venues(ledger) == {second: "webull"}
 
 
 def test_a_phantom_close_the_venue_never_answered_is_still_held_apart(ledger):
@@ -152,15 +270,28 @@ def test_a_lot_with_no_recorded_venue_is_still_closed_by_any_sell(ledger):
     """Unknown is not a disagreement -- the rule `venues_disagree` settled.
 
     A lot replayed off a ledger written before the venue column existed must
-    stay closable, or every pre-venue position becomes a permanent orphan.
+    stay closable IN ITS PLACE IN THE QUEUE. The fixture puts the unknown lot
+    FIRST and a Webull lot behind it, so the first Webull sell must take the
+    unknown one. Treating unknown as a disagreement jumps the queue -- the
+    first sell closes the Webull lot, and the unknown lot falls through to
+    the end-of-ledger fallback and is paired with the SECOND sell. (An
+    earlier version of this test had one lot and one sell, which the fallback
+    pairs either way, so it survived that exact mutation: decorative.)
     """
     _fill(ledger, occ=OCC, key=DID, qty=1, price=0.86, at=BOUGHT, venue=None)
-    _fill(ledger, occ=OCC, key="exit|real", qty=-1, price=0.60,
+    _fill(ledger, occ=OCC, key="entry|wb", qty=1, price=0.90,
+          at=BOUGHT + dt.timedelta(minutes=1), venue="webull")
+    _fill(ledger, occ=OCC, key="exit|1", qty=-1, price=0.60,
           at=REAL_SELL, venue="webull")
+    _fill(ledger, occ=OCC, key="exit|2", qty=-1, price=0.70,
+          at=REAL_SELL + dt.timedelta(minutes=1), venue="webull")
     trips, orphans = load_round_trips(ledger)
-    (trip,) = trips
-    assert tier_of(trip) == "unknown"
+    assert [(t.entry_price, t.exit_price) for t in trips] == [(0.86, 0.60),
+                                                              (0.90, 0.70)]
+    assert [tier_of(t) for t in trips] == ["unknown", "recorded"]
     assert orphans == []
+    # Unknown is not a phantom close either: no lot here was shadowed.
+    assert LearningLoop.cross_venue_artifacts(ledger) == {}
 
 
 def test_same_venue_trips_keep_their_first_in_first_out_order(ledger):
@@ -204,16 +335,53 @@ def test_a_two_lot_entry_joins_all_of_its_money_to_its_decision(ledger,
         100.0 - 2 * FEES)
 
 
-def test_a_two_lot_entry_closed_at_two_venues_is_held_apart(ledger):
-    """Summing the lots must not launder a cross-venue half into RECORDED."""
+@pytest.mark.parametrize("simulator_first", [False, True],
+                         ids=["webull-then-simulator", "simulator-then-webull"])
+def test_a_two_lot_entry_closed_at_two_venues_is_held_apart(ledger,
+                                                           simulator_first):
+    """Summing the lots must not launder a cross-venue half into RECORDED.
+
+    BOTH orders of the two exits. With only the simulator exit last, taking
+    the LAST lot's exit venue happened to name the simulator and the trip
+    stayed MIXED, so that laundering mutation survived; the reversed order is
+    what catches it. The joined label names both venues, never one.
+    """
     did = "entry|2026-09-22|TSLA260925C00402500:buy:2|2|1.00#0"
     _fill(ledger, occ=OCC, key=did, qty=2, price=1.00, at=BOUGHT)
-    _fill(ledger, occ=OCC, key="exit|wb", qty=-1, price=1.50, at=REAL_SELL)
-    _fill(ledger, occ=OCC, key="exit|sim", qty=-1, price=1.40,
-          at=REAL_SELL + dt.timedelta(minutes=1), venue="simulator")
+    first, second = REAL_SELL, REAL_SELL + dt.timedelta(minutes=1)
+    sim_at, wb_at = (first, second) if simulator_first else (second, first)
+    _fill(ledger, occ=OCC, key="exit|wb", qty=-1, price=1.50, at=wb_at)
+    _fill(ledger, occ=OCC, key="exit|sim", qty=-1, price=1.40, at=sim_at,
+          venue="simulator")
     trip = join_round_trips(ledger).by_decision[did]
     assert trip.quantity == 2
     assert tier_of(trip) == "mixed"
+    assert (trip.entry_venue, trip.exit_venue) == ("webull",
+                                                   "simulator+webull")
+    assert set(LearningLoop.cross_venue_artifacts(ledger)) == {did}
+
+
+def test_one_phantom_shadowed_lot_withholds_its_whole_two_lot_decision(
+        ledger):
+    """Summing lots must not lose the phantom mark either.
+
+    A two-contract Webull entry, a one-contract simulator sell, then Webull
+    sells both. Only the first lot was shadowed, but the book went flat on
+    part of the position at the simulator's price, and the decision is one
+    lesson. Joining the mark the way venues are joined -- unknown if any lot
+    has none -- would read the sound lot's ``None`` as "no phantom" and
+    grade the lesson.
+    """
+    did = "entry|2026-09-21|TSLA260925C00402500:buy:2|2|0.86#0"
+    _fill(ledger, occ=OCC, key=did, qty=2, price=0.86, at=BOUGHT)
+    _fill(ledger, occ=OCC, key="exit|phantom", qty=-1, price=0.62,
+          at=PHANTOM, venue="simulator")
+    _fill(ledger, occ=OCC, key="exit|real", qty=-2, price=0.60,
+          at=REAL_SELL)
+    trip = join_round_trips(ledger).by_decision[did]
+    assert trip.quantity == 2 and tier_of(trip) == "recorded"
+    assert set(LearningLoop.cross_venue_artifacts(ledger)) == {did}
+    assert LearningLoop.recorded_venues(ledger) == {}
 
 
 def _bare_ledger_two_orders_one_key():
