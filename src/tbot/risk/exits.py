@@ -176,9 +176,19 @@ class ExitRules:
     0.50 is also exactly where the cost gate binds: R6 wants a target of ten
     times friction and friction is one full spread, so ``0.5P >= 10 * s * 100``
     is the same inequality as ``s/mid <= 0.05``, which is ``max_spread_fraction``.
-    Every contract inside the spread cap clears R6 and none has headroom, so
-    lowering this field would reject the widest permitted contracts for a reason
-    nobody would trace back here.
+    Every contract inside the spread cap clears R6 -- P is the buy limit, the
+    ask rounded up, so never below the mid -- and none has much headroom, so
+    lowering this field rejects the widest permitted contracts, with R6's
+    refusal naming this rung.
+
+    That sentence was false until 2026-09-23. R6 read only
+    ``OrderIntent.profit_target``, which every live producer writes as
+    ``friction * target_friction_multiple``, so it compared a number with
+    itself and never read this field at all; a lower target here would have
+    left R6 passing everything. R6 now takes the lesser of the stated target
+    and this fraction of the limit (``rules._LADDER_TARGET_FRACTION``, read from
+    this declaration), and ``test_r6_reads_the_exit_ladders_own_target_fraction``
+    holds the claim to it.
     """
 
     stop_fraction: float = 0.50

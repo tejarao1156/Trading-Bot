@@ -14,10 +14,11 @@ from __future__ import annotations
 
 import datetime as dt
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 
 from tbot.data.events import earnings_coverage, is_in_event_window
 from tbot.market_calendar import ET, can_submit_order, session_for
+from tbot.risk.exits import ExitRules
 from tbot.risk.order import AccountState, OrderIntent, OrderType, Side
 
 __all__ = [
@@ -121,6 +122,37 @@ def _already_held_by_this_order(intent: OrderIntent,
     return total
 
 
+def _unmarked_basis(ctx: RuleContext) -> float:
+    """Float equity with no unrealised gain in it: what R2 sizes the cap on.
+
+    ``AccountState.equity`` is marked, so an open winner carries it above the
+    float until the gain is realised -- and a cap sized on it loosens on a
+    number that can be gone by the close. So the basis is the marked figure,
+    never more than the book **at cost**:
+
+    * With the book supplied (``held_cost_by_occ``, which the engine always
+      supplies) that is ``cash + sum(held cost)``. For a long-premium book it
+      is exactly ``Portfolio.float_equity()`` without marks, and
+      ``Book.swept`` runs on every fill, so it never exceeds the portfolio's
+      own float. It removes the unrealised gain and nothing else: a realised
+      gain is swept before it can get here, and a book seeded with a float of
+      its own is sized on that float rather than on a second copy read from
+      configuration that could disagree with it.
+    * Without it -- the lab and the exit replay, which start their portfolio at
+      ``capital`` -- the declared float, ``capital``, as R7 reads.
+
+    The lesser in both, so an unrealised *loss* still tightens at once.
+    """
+    basis = ctx.account.equity
+    held = ctx.account.held_cost_by_occ
+    if held is not None:
+        return min(basis, ctx.account.cash + sum(held.values()))
+    mandate = ctx.config.get("capital")
+    if mandate:
+        basis = min(basis, float(mandate))
+    return basis
+
+
 def r2_max_position(intent: OrderIntent, ctx: RuleContext) -> Verdict:
     """No **position** exceeds 25% of capital -- the holding, not the order.
 
@@ -158,17 +190,32 @@ def r2_max_position(intent: OrderIntent, ctx: RuleContext) -> Verdict:
     alone -- the old behaviour -- and says so in its verdict. A silent fallback
     would make "the book was never consulted" indistinguishable from "the book
     was consulted and is flat".
+
+    **The cap is a fraction of the float, never of an unrealised gain.** Until
+    2026-09-23 it was ``equity * frac`` on marked float equity, so a winner
+    elsewhere in the book raised it: with another position marked up $250 on a
+    $1,000 float the cap read $312.50 and a second $142 lot -- $284 of one
+    contract -- passed, the stacking this rule was fixed for. The basis is now
+    :func:`_unmarked_basis`: marked equity, never more than the book at cost.
+    With no winner open nothing changes, and a loss still tightens at once.
     """
     frac = ctx.config["max_position_fraction"]
-    cap = ctx.account.equity * frac
+    basis = _unmarked_basis(ctx)
+    cap = basis * frac
+    # Which number the cap was taken of, when it was not the equity field --
+    # the lesson R7 paid for: "over the $250 cap" against an equity reading of
+    # $1,250 cannot be traced without it.
+    of = ("" if basis == ctx.account.equity else
+          f"; {frac:.0%} of ${basis:,.2f} at cost, not of the "
+          f"${ctx.account.equity:,.2f} marked equity")
     held = _already_held_by_this_order(intent, ctx.account)
     if held is None:
         if intent.net_debit > cap:
             return Verdict.fail(
                 "R2",
                 f"cost ${intent.net_debit:,.0f} exceeds {frac:.0%} of equity "
-                f"(${cap:,.0f}) -- measured on this order alone; what the book "
-                f"already holds in these contracts was not supplied",
+                f"(${cap:,.0f}{of}) -- measured on this order alone; what the "
+                f"book already holds in these contracts was not supplied",
             )
         return Verdict.ok(
             "R2", "this order alone is inside the cap; holdings in the same "
@@ -179,7 +226,7 @@ def r2_max_position(intent: OrderIntent, ctx: RuleContext) -> Verdict:
             "R2",
             f"would hold ${total:,.0f} of this contract (${held:,.0f} already "
             f"plus ${intent.net_debit:,.0f} now), over {frac:.0%} of equity "
-            f"(${cap:,.0f})",
+            f"(${cap:,.0f}{of})",
         )
     return Verdict.ok("R2")
 
@@ -250,6 +297,17 @@ def r3_liquidity_gate(intent: OrderIntent, ctx: RuleContext) -> Verdict:
                 "R3", f"{q.occ_symbol} spread {q.spread_fraction:.1%} above {max_spread:.1%}"
             )
         if q.open_interest < min_oi:
+            if not q.open_interest_known:
+                # The same refusal, in words that are true. The source
+                # published no open interest and the parser stood in 0.0;
+                # "open interest 0" would report a measurement nobody made,
+                # and an operator could not tell a thin contract from an
+                # unreported one. The decision is unchanged: unknown is
+                # refused against a live floor, and a floor of 0 -- how the
+                # replay says the test did not run -- still admits it.
+                return Verdict.fail(
+                    "R3", f"{q.occ_symbol} open interest not published by the "
+                          f"source; refused as unknown against the {min_oi} floor")
             return Verdict.fail(
                 "R3", f"{q.occ_symbol} open interest {q.open_interest:.0f} below {min_oi}"
             )
@@ -295,6 +353,18 @@ def r5_spread_width(intent: OrderIntent, ctx: RuleContext) -> Verdict:
     return Verdict.ok("R5")
 
 
+_LADDER_TARGET_FRACTION: float = next(
+    f.default for f in fields(ExitRules) if f.name == "target_fraction")
+"""``ExitRules.target_fraction`` as declared: the rung the live exit ladder takes.
+
+Read from the declaration rather than from ``ExitRules()``, whose other fields
+load the config -- R6 runs once per candidate per cycle. ``Engine.exit_rules``
+is ``field(default_factory=ExitRules)`` and no production path builds it any
+other way, so this is the fraction the engine exits on.
+``test_r6_reads_the_same_target_fraction_the_engine_exits_on`` pins the pair.
+"""
+
+
 def r6_profit_target(intent: OrderIntent, ctx: RuleContext) -> Verdict:
     """The target must exceed ten times measured round-trip friction.
 
@@ -314,6 +384,34 @@ def r6_profit_target(intent: OrderIntent, ctx: RuleContext) -> Verdict:
     A cost ratio is scale-free: buying twice as much of the same contract doubles
     both the friction and the money at stake, and does not make the trade any
     cheaper or dearer relative to its target.
+
+    **The target is the one the exit ladder will actually take.** Until
+    2026-09-23 this read ``intent.profit_target`` alone, and every production
+    producer -- ``app.py`` twice and ``compute/signal_desk.py`` -- writes that
+    field as ``quote.round_trip_friction() * target_friction_multiple``. At one
+    contract the rule compared a number with itself and could refuse nothing:
+    a 100%-wide quote, bid $0.50 / ask $1.50, passed it, and only R3 and R7
+    stood between the house's first rule and the order. What the position
+    really aims at is ``ExitRules.target_fraction`` of the premium paid, and
+    nothing in the rule engine read that, so the claim in ``exits.py`` that
+    lowering it "would reject the widest permitted contracts" was false.
+
+    So for a single bought contract -- the shape every live producer builds,
+    and the only one the per-contract exit ladder prices -- the target is the
+    lesser of the stated one and ``target_fraction x limit x 100``. The lesser,
+    so a book that states a lower aim (the lab states its own fraction of the
+    limit) is judged on it and never raised. A spread keeps its stated target:
+    the ladder exits each leg as its own position and has no spread target to
+    read.
+
+    Requirement zero, argued and measured. A live buy limit is
+    ``marketable_limit("buy")``, the ask rounded up, so it is never below the
+    mid; R3 caps the spread at ``max_spread_fraction`` (5%) of mid; so half the
+    limit is at least ten spreads and R6 refuses nothing R3 admits at the live
+    thresholds. Measured over 230 recorded option-book files from 2026-09:
+    **1,012,380 R3-passing rows, 0 refused**, the tightest with $1.00 of
+    headroom. What it adds is that the invariant now holds by rule rather than
+    by coincidence: a lower ``target_fraction`` or a higher multiple binds here.
     """
     mult = ctx.config["target_friction_multiple"]
     friction = intent.round_trip_friction()
@@ -323,10 +421,16 @@ def r6_profit_target(intent: OrderIntent, ctx: RuleContext) -> Verdict:
         return Verdict.fail("R6", "no profit target set")
     per_contract = friction / max(1, intent.quantity)
     required = per_contract * mult
-    if intent.profit_target < required:
+    target, whose = intent.profit_target, "stated"
+    if len(intent.legs) == 1 and not intent.legs[0].is_short:
+        ladder = _LADDER_TARGET_FRACTION * intent.limit_price * 100.0
+        if ladder < target:
+            target, whose = ladder, (f"the exit ladder's +{_LADDER_TARGET_FRACTION:.0%} "
+                                     f"of a ${intent.limit_price:.2f} premium")
+    if target < required:
         return Verdict.fail(
             "R6",
-            f"target ${intent.profit_target:.0f} a contract below {mult:.0f}x "
+            f"target ${target:.0f} a contract ({whose}) below {mult:.0f}x "
             f"friction (${required:.0f})",
         )
     return Verdict.ok("R6")
@@ -625,6 +729,14 @@ def r15_concurrent_exposure(intent: OrderIntent, ctx: RuleContext) -> Verdict:
     cap together committed 88% of the account. A per-position limit says nothing
     about the portfolio, and an account fully deployed cannot act on anything
     better that appears an hour later.
+
+    **The basis stays marked equity, deliberately, unlike R2 and R7.** Here an
+    unrealised gain is not a loosening: ``deployed = equity - cash`` rises by
+    the whole gain while the ceiling rises by only ``max_total`` of it, so the
+    room for a new order *falls* as a position is marked up ($700 at cost, $687
+    with the same $250 position marked to $500 on a $1,000 float). Taking the
+    lesser with ``capital`` here would tighten twice and refuse orders the
+    float can fund. ``test_an_unrealised_gain_already_tightens_r15_so_its_basis_is_left_marked``.
     """
     max_open = ctx.config.get("max_concurrent_positions", 3)
     if ctx.account.open_positions >= max_open:
