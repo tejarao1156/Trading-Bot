@@ -23,6 +23,7 @@ import pytest
 import respx
 
 from tbot.data.spot import (
+    PYTH_BREAKER_FAILURES,
     PYTH_FEEDS_URL,
     PYTH_HERMES_URL,
     PYTH_TSLA_FEED_ID,
@@ -73,21 +74,45 @@ def test_pyth_fetch_raised_on_an_out_of_range_stamp_despite_never_raises(stamp):
     assert client._failures == 0
 
 
-def test_the_real_stamp_still_parses_after_the_range_guard():
-    """Requirement zero: the guard must not refuse the reading it exists beside."""
+def test_the_range_guard_refused_the_real_pyth_stamp_it_sits_beside():
+    """Requirement zero: the guard must not refuse the reading it exists beside.
+
+    The mistakes this catches, each mutation-proven: a guard whose ``return
+    None`` escapes its ``except`` and refuses every stamp; a conversion that
+    drops ``tz=UTC`` and hands back a naive local time; and the original
+    defect, a guard that never fires -- the unrepresentable stamps are parsed
+    first, so a raise there fails this test before the real stamp is reached.
+    """
+    for bad in UNREPRESENTABLE:
+        assert parse_pyth(_payload(bad), feed_id=PYTH_TSLA_FEED_ID) is None
     q = parse_pyth(_payload(STAMP), feed_id=PYTH_TSLA_FEED_ID)
     assert q is not None
-    assert q.at == dt.datetime(2026, 9, 14, 6, 7, 18, tzinfo=dt.UTC)
     assert q.at.tzinfo is not None
+    assert q.at == dt.datetime(2026, 9, 14, 6, 7, 18, tzinfo=dt.UTC)
     assert q.price == pytest.approx(360.495)
 
 
 @respx.mock
-def test_the_real_stamp_still_votes_through_the_client():
+def test_a_refused_pyth_stamp_silenced_the_next_real_reading_through_the_client():
+    """Requirement zero, through the client: bad stamps cost the next vote nothing.
+
+    One client receives unrepresentable stamps -- at least as many in a row as
+    it takes to open the breaker -- then the live reading, which must still
+    vote with its own price and stamp. The mistakes this catches, each
+    mutation-proven: a guard whose ``return None`` escapes its ``except`` and
+    refuses every stamp, and the original defect, a raise out of ``fetch`` on
+    the first bad stamp.
+    """
+    bad = [1e20, 10**30, 1e12]
+    assert len(bad) >= PYTH_BREAKER_FAILURES
     respx.get(url__startswith=PYTH_FEEDS_URL).mock(
         return_value=httpx.Response(200, json=[]))
-    respx.get(url__startswith=PYTH_HERMES_URL).mock(
-        return_value=httpx.Response(200, json=_payload(STAMP)))
-    q = PythSpotClient(key=KEY).fetch(now=NOW)
+    respx.get(url__startswith=PYTH_HERMES_URL).mock(side_effect=[
+        httpx.Response(200, json=_payload(s)) for s in [*bad, STAMP]])
+    client = PythSpotClient(key=KEY)
+    for _ in bad:
+        assert client.fetch(now=NOW) is None
+    q = client.fetch(now=NOW)
     assert q is not None
     assert q.price == pytest.approx(360.495)
+    assert q.at == NOW
