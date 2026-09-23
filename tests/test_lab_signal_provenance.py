@@ -126,7 +126,10 @@ def test_the_chart_cap_is_the_only_thing_that_stops_a_chart_rule(
     assert no_cap == 1.0 and LIVE_CAP < ACT, "the pairing this test relies on"
 
     free, _ = _propose(view, _cfg(signal), no_cap)
-    got = sorted((i.meta["strategy"], i.meta["confidence"]) for i in free)
+    # The READING's strength -- `meta['confidence']` is now the scored number
+    # the desk acted on, and the reading travels as `reading_confidence`.
+    got = sorted((i.meta["strategy"], i.meta["reading_confidence"])
+                 for i in free)
     want = PRE_FIX_UNCAPPED[signal]
     assert got == [(signal, pytest.approx(want)),
                    (f"{signal}_inverted", pytest.approx(want))], (
