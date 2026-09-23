@@ -1903,8 +1903,26 @@ class WebullBroker(Broker):
         settled = self._cancel_and_confirm(
             order_id, order.intent, order.idempotency_key,
             order.submitted_at, order, deadline)
-        if settled is None:
-            raise BrokerError(f"webull: cancel of {order_id} could not be confirmed")
+        # `not is_terminal`, not only `None`. `_cancel_and_confirm` returns the
+        # last view it read when the deadline passes, and it is handed a real
+        # order here, so it never returns None: the old `is None` guard was
+        # dead, and a cancel the venue never confirmed came back as a working
+        # order that `Engine._cancel_remainder` logged as "cancelled".
+        #
+        # Raised, and nothing else changes. `_cancel_remainder` catches it and
+        # records it in the cycle's errors, which is its contract. `_orders`
+        # keeps the order the engine holds, under the engine's key, so
+        # `reconcile` goes on reporting it from the venue's row through
+        # `_emit_known`. It is NOT put in the unsettled register: settling from
+        # there goes through `_recover` under the venue's key, and the engine
+        # has already booked this order's fills under its own, so the same
+        # fills would be booked twice.
+        if settled is None or not settled.is_terminal:
+            raise BrokerError(
+                f"webull: cancel of {order_id} could not be confirmed; the "
+                f"venue last reported it "
+                f"{settled.status.value if settled is not None else 'unreadable'}"
+                f" and it may still be working")
         self._record(settled)
         return settled
 
