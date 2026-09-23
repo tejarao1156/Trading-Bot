@@ -54,11 +54,14 @@ from __future__ import annotations
 import datetime as dt
 import json
 import logging
+import math
 import os
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from tbot.config import DEFAULTS, PROD, PROD_CEILINGS
 
 log = logging.getLogger(__name__)
 
@@ -147,6 +150,42 @@ class FloatState:
         }
 
 
+def _halt_fraction(config: dict) -> float:
+    """The configured fraction, or the default for this profile if it is not one.
+
+    **Only zero switches the halt off.** This used to be ``fraction > 0`` and
+    nothing else, so every value that was not above zero -- ``-0.5``, ``nan``
+    (``nan > 0`` is False), ``-inf`` -- put the level at ``-inf`` exactly as
+    zero does, and ``1.5`` or ``inf`` put it below any book. The halt read
+    ``breached: false`` for ever and ``/api/drawdown`` served that, even on a
+    prod host whose ceiling is "tightened, never widened", because the clamp
+    asked ``nan > 0.30``.
+
+    ``load_config`` and the settings table's bounds now refuse all of these
+    upstream; this is the reader refusing them too, because it is the one
+    place every path meets, and a config dict built by hand reaches it
+    directly. The fallback is the shipped default, or prod's ceiling on a prod
+    config, never anything looser -- and it is said at ERROR on every read,
+    because a limit that is not the one the operator believes is in force
+    should not be quiet about it.
+    """
+    raw = config.get("drawdown_halt_fraction", 0.0)
+    try:
+        fraction = float(raw or 0.0)
+    except (TypeError, ValueError):
+        fraction = math.nan
+    if 0.0 <= fraction <= 1.0:               # False for NaN, which is the point
+        return fraction
+    fallback = DEFAULTS["drawdown_halt_fraction"]
+    if config.get("profile") == PROD:
+        fallback = min(fallback, PROD_CEILINGS["drawdown_halt_fraction"])
+    log.error("drawdown_halt_fraction=%r is not a fraction of the float between "
+              "0 and 1, and read as one it would never halt; the halt is held "
+              "at %s instead. Zero is the only value that switches it off",
+              raw, fallback)
+    return fallback
+
+
 def float_state(portfolio, config: dict,
                 marks: dict[str, float] | None = None) -> FloatState:
     """Read the split off a book. Pure, and it never raises on a missing key.
@@ -155,7 +194,7 @@ def float_state(portfolio, config: dict,
     reading of "no limit" that cannot be confused with "halt immediately". It
     is not the default and a guard test fails if it ever becomes one.
     """
-    fraction = float(config.get("drawdown_halt_fraction", 0.0) or 0.0)
+    fraction = _halt_fraction(config)
     amount = float(getattr(portfolio, "float_amount", None)
                    or portfolio.starting_cash)
     reserve = float(getattr(portfolio, "reserve", 0.0))
@@ -403,8 +442,20 @@ class DrawdownHalt:
             # of the volume coming back instead of dying at the next restart.
             self._persist_pending()
             return False
+        # Compared at the cent, because that is the precision `resume_below`
+        # was written at. `clear` takes it from `as_json`, which rounds to two
+        # places, and this compared the *unrounded* equity against it: $211.2678
+        # was acknowledged as $211.27 and the unchanged book then read as below
+        # it, so the next cycle re-armed and the operator's clear did nothing
+        # whenever the sub-cent part rounded up -- about half the time, since
+        # every live fill carries fractional-cent fees. `round(x, 2)` is the
+        # same function `as_json` applied, so an unchanged book always compares
+        # equal to what it was acknowledged at, and a book a cent under it
+        # still arms. Read here rather than fixed in `clear` so a record
+        # already on disk from before this line is read correctly too.
         if (current.resume_below is not None
-                and state.realised_float_equity >= current.resume_below):
+                and round(state.realised_float_equity, 2)
+                >= current.resume_below):
             # The operator has already seen this drawdown and said continue.
             # Re-arming on it would make the clear a no-op: the desk would stop
             # again on the next cycle, having moved no money, and the one
@@ -757,8 +808,27 @@ def main(argv: list[str] | None = None, *, halt: DrawdownHalt | None = None) -> 
         return 1
     if halt.clear(by=args.by):
         after = halt.record()
-        print(f"\ncleared by {args.by}. The bot may open positions again on "
-              f"its next cycle; exits were never stopped.")
+        if after.resume_below is None:
+            # **No figure, no acknowledgement, and no promise.** An unreadable
+            # file reads as halted, and a hand-edited one may carry no book;
+            # either way `clear` had nothing to acknowledge and stored
+            # `resume_below: null`, so on a book still past the level the next
+            # cycle arms again. This printed "The bot may open positions
+            # again" regardless and exited 0 -- the operator told the desk was
+            # open a minute before it shut. The CLI has no rebuilt book, so it
+            # cannot say which way the next cycle goes; it says both, and what
+            # to do if it re-arms. Same shape as `losing_streak.main`.
+            print(f"\ncleared by {args.by}; exits were never stopped.")
+            print("\nWARNING: this halt file carried no record of the book that "
+                  "armed it (it was unreadable or hand-edited), so this clear "
+                  "acknowledges no drawdown. The ordinary halt level applies: "
+                  "if float equity is still at or below it, the halt arms again "
+                  "on the bot's next cycle and the desk stays shut. If it does, "
+                  f"run {CLEAR_COMMAND} again -- the re-armed record carries "
+                  "the book, and that clear acknowledges it.")
+        else:
+            print(f"\ncleared by {args.by}. The bot may open positions again on "
+                  f"its next cycle; exits were never stopped.")
         if after.resume_below is not None:
             # Said plainly, because the alternative reading -- "the halt is off"
             # -- is wrong and would be discovered at the worst moment.
