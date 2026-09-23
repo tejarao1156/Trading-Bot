@@ -234,14 +234,6 @@ def _learning_loop_calls() -> list[ast.Call]:
             and n.func.id == "LearningLoop"]
 
 
-def _recalibrate_calls() -> list[ast.Call]:
-    """Every `<something>.recalibrate(...)` call in `app.py`, as syntax."""
-    tree = ast.parse(APP.read_text())
-    return [n for n in ast.walk(tree)
-            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
-            and n.func.attr == "recalibrate"]
-
-
 def test_a_text_window_cannot_see_a_wiring_a_comment_pushed_out_of_it():
     """The guard that was supposed to fail the build was blind, and green.
 
@@ -271,7 +263,8 @@ def test_a_text_window_cannot_see_a_wiring_a_comment_pushed_out_of_it():
         "the AST check must see the wiring the text window cannot")
 
 
-def test_the_calibrator_is_handed_the_trade_ledger_at_both_sites():
+def test_the_calibrator_is_handed_the_trade_ledger_at_both_sites(
+        tmp_path, monkeypatch):
     """A component that is built, tested and never called is not a feature.
 
     Both sites, because wiring one and not the other is a half-delivery that
@@ -279,26 +272,70 @@ def test_the_calibrator_is_handed_the_trade_ledger_at_both_sites():
     and `Service._learn` decides what it reads on the cycle that resolves a
     lesson.
 
-    `recalibrate` falls back to `self.conn`, so the second site would *work*
-    unwired -- and a wiring that exists only as a fallback cannot be asserted
-    where it is used, which is how the previous version of this test ended up
-    strict-xfail while the app was already wired. It is passed explicitly at
-    both sites now, and checked as syntax rather than as text.
+    This used to check, on the AST, that each call carried a keyword NAMED
+    `conn` -- and never what it carried. Reviewed 2026-09-23: it stayed green
+    with `build()`'s `conn=conn` set to `conn=None`, with `_learn`'s
+    `conn=self.conn` set to `conn=None`, with both, and with `_learn` handing
+    `conn=loop.conn` (the fallback in disguise). It failed only when the
+    keyword was deleted outright. A guard that reads the name of an argument
+    and not its value is decoration.
+
+    So it now asks the running application WHICH OBJECT each site handed on,
+    and demands it be the very ledger `build()` opened -- `Application.conn`,
+    the connection every fill is recorded to:
+
+    * site one, after a real `build()`: the loop's own `conn`;
+    * site two, through a real `_learn`: the `conn` handed to `recalibrate`,
+      on a loop built with `conn=None`, so neither the `self.conn` fallback
+      nor a `loop.conn` at the call site can rescue an unwired call.
+
+    `settle` is stubbed to report one lesson so `_learn` reaches the call;
+    the grading of a real lesson against the ledger is
+    `test_learn_hands_recalibrate_a_ledger_not_a_keyword_set_to_none`.
     """
-    built = _learning_loop_calls()
-    assert built, "build() no longer constructs a LearningLoop"
-    for call in built:
-        assert "conn" in {k.arg for k in call.keywords}, (
-            "LearningLoop must be handed the trade ledger: without it "
-            "round_trip_net and recorded_venues both return None and the "
-            "whole ledger join is a subsystem with no caller")
-    called = _recalibrate_calls()
-    assert called, "app.py no longer calls recalibrate()"
-    for call in called:
-        assert "conn" in {k.arg for k in call.keywords}, (
-            "recalibrate() must be handed the ledger at the call site: "
-            "the `self.conn` fallback makes an unwired call look identical "
-            "to a wired one")
+    from tbot.app import build
+    from tbot.engine import CycleResult
+    from tbot.ops.health import Level
+
+    sqlite_path = tmp_path / "tbot.sqlite3"
+    app = build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true",
+                 "TBOT_SQLITE_PATH": str(sqlite_path)})
+    try:
+        ledger = app.conn
+        assert ledger is not None, "build() opened no trade ledger"
+
+        # Site one: what build() put on the loop it restores after a restart.
+        assert app.learning is not None, (
+            "build() no longer constructs a LearningLoop")
+        assert app.learning.conn is ledger, (
+            "LearningLoop must be handed the trade ledger: build() gave it "
+            f"{app.learning.conn!r}, so round_trip_net and recorded_venues "
+            "both return None and the whole ledger join is a subsystem with "
+            "no caller")
+
+        # Site two: what _learn hands recalibrate on the cycle that resolves.
+        loop = LearningLoop(path=tmp_path / "lessons-unwired.json", conn=None)
+        app.learning = loop
+        handed: list[object] = []
+        real = loop.recalibrate
+
+        def spy(*args, **kwargs):
+            handed.append(kwargs.get("conn"))
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(loop, "recalibrate", spy)
+        monkeypatch.setattr(loop, "settle", lambda *a, **k: [object()])
+        now = dt.datetime(2026, 9, 18, 20, 0, tzinfo=dt.UTC)
+        app._learn(now, CycleResult(at=now, level=Level.L4_FULL,
+                                    market_open=True))
+
+        assert handed, "_learn resolved a lesson and never called recalibrate"
+        assert all(c is ledger for c in handed), (
+            "recalibrate() must be handed the ledger at the call site: _learn "
+            f"passed {handed!r}, and the `self.conn` fallback makes an "
+            "unwired call look identical to a wired one")
+    finally:
+        app.close()
 
 
 def test_the_calibrator_reports_unknown_and_never_a_number_with_no_ledger():
@@ -311,7 +348,7 @@ def test_the_calibrator_reports_unknown_and_never_a_number_with_no_ledger():
     A green test asserting the opposite of the truth is worse than no test,
     so the app-state half is gone -- it is now
     `test_the_calibrator_is_handed_the_trade_ledger_at_both_sites`, on the
-    AST -- and what is left is the claim that is actually about this module:
+    running application -- and what is left is the claim that is actually about this module:
     handed no ledger, the calibrator refuses rather than invents.
     """
     from tbot.learning.calibration import calibrate
