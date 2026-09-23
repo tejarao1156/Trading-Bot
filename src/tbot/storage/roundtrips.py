@@ -35,6 +35,7 @@ from dataclasses import dataclass, field
 
 from tbot.broker.base import VENUE_UNKNOWN
 from tbot.market_calendar import ET
+from tbot.risk.portfolio import venues_disagree
 from tbot.storage.db import has_column, write_lock
 
 log = logging.getLogger(__name__)
@@ -120,6 +121,13 @@ That is not a venue disagreement of the ordinary kind -- it is half a trade
 that did not happen. The word is on the round trip, on `/api/trades`'s row and
 on `/api/pnl`'s tier, so it reaches a reader rather than sitting in a tier
 filter nobody opens.
+
+**Superseded that afternoon, and the pairing now says so.** The operator sold
+all six at Webull between 13:28 and 13:52 ET. Once the lot's own venue has
+closed it, the simulator's sell closed nothing: it is an ORPHAN carrying this
+word as its ``reason``, and the Webull trip is recorded. A MIXED trip is left
+only where nothing at the lot's own venue ever closed it. See
+:func:`read_round_trips`.
 """
 
 HELD_APART_REASONS = {
@@ -186,6 +194,7 @@ __all__ = [
     "load_round_trips",
     "order_details",
     "pnl_summary",
+    "read_round_trips",
 ]
 
 
@@ -473,6 +482,51 @@ def load_round_trips(conn: sqlite3.Connection) -> tuple[list[RoundTrip], list[di
     Returns ``(trips, orphans)``. An orphan is a sell with no recorded buy: the
     ledger disagrees with the venue about what was open, which is a finding
     rather than a row to drop.
+
+    Never raises on an unreadable ledger: it logs and returns ``([], [])``,
+    because its direct callers are dashboard handlers that must not 500. A
+    caller that has to tell "no trades" from "could not read" -- every caller
+    that turns the answer into money -- uses :func:`read_round_trips`.
+    """
+    read = read_round_trips(conn)
+    return read if read is not None else ([], [])
+
+
+def read_round_trips(
+        conn: sqlite3.Connection) -> tuple[list[RoundTrip], list[dict]] | None:
+    """:func:`load_round_trips`, or ``None`` when the ledger could not be read.
+
+    **Unknown is not zero.** ``load_round_trips`` answers an unreadable ledger
+    with ``([], [])``, and ``join_round_trips`` took that at its word and
+    reported ``available=True`` with no trips -- so a missing table, a closed
+    connection or a disk error reached readiness and the learning loop as "no
+    ledgered money" rather than "the money is unknown" (BLIND-RUN-A 2026-09-22,
+    survivor 61). ``None`` is the signal, RETURNED rather than raised: a raise
+    here would reach every dashboard handler that reads this module.
+
+    **Paired by the venue the replay uses.** First-in-first-out per contract,
+    but a sell closes only a lot its own venue could have held -- the rule
+    :func:`tbot.risk.portfolio.venues_disagree` applies when
+    ``rebuild_portfolio`` replays the same fills at boot. Pairing by contract
+    alone made the two readers of one ledger disagree. MEASURED on the live
+    store, read-only 2026-09-23: the replayed book was flat, while this reader
+    paired six Webull buys with the three 09:32:41 simulator sells (six MIXED
+    trips, -$61.72, at prices nobody paid) and reported all six real Webull
+    sells that closed them that afternoon as "a sell with no recorded buy".
+    The real round trips were in no tier at all (survivor 59).
+
+    A sell whose venue disagrees with every lot open at that moment is held
+    until the whole ledger is read. If the lot's own venue closed it later,
+    the foreign sell closed nothing and is an orphan named ``cross_venue``. If
+    nothing ever closed the lot, the foreign sell is the only close it has and
+    is paired with it as a ``MIXED`` trip -- held apart, never recorded, and
+    still found by ``cross_venue_artifacts``, which is what keeps a phantom
+    close from grading the lesson it belongs to. Orphaning it instead would
+    leave that decision with no round trip at all, and a lesson with no round
+    trip is graded on its own venue.
+
+    Unknown is not a disagreement: a lot or a sell with no recorded venue
+    pairs exactly as before, and lands in the ``UNKNOWN`` tier.
     """
     # Asked rather than assumed: this reader is pointed at archived ledgers, and
     # a missing column would be caught below as "could not read the trade
@@ -499,13 +553,35 @@ def load_round_trips(conn: sqlite3.Connection) -> tuple[list[RoundTrip], list[di
             ).fetchall()
         except sqlite3.Error as exc:
             log.warning("could not read the trade ledger: %s", exc)
-            return [], []
+            return None
         meta = _meta_by_order(conn)
+    # A lot is (price, fees, opened_at, meta, venue, order_id, row index). The
+    # row index is the ledger's own order, and it is how the cross-venue pass
+    # below asks "was this lot open when that sell happened".
     open_lots: dict[str, list[tuple]] = {}
-    trips: list[RoundTrip] = []
-    orphans: list[dict] = []
+    # Filed under (row index, contract number) and sorted at the end, so a trip
+    # paired in the cross-venue pass still comes out in the order its sell
+    # happened -- oldest first, as before.
+    trips: list[tuple[tuple[int, int], RoundTrip]] = []
+    orphans: list[tuple[tuple[int, int], dict]] = []
+    # Sells whose venue matched no lot open at that moment, held until the
+    # whole ledger has been read.
+    foreign: list[tuple] = []
 
-    for row in rows:
+    def _trip(lot: tuple, occ, price, fees, at, venue, order_id) -> RoundTrip:
+        e_price, e_fees, e_at, e_meta, e_venue, e_order, _row = lot
+        return RoundTrip(
+            occ_symbol=occ, quantity=1,
+            entry_price=e_price, exit_price=price,
+            entry_fees=e_fees, exit_fees=fees,
+            opened_at=e_at, closed_at=at,
+            why_bought=_why_bought(e_meta),
+            why_sold=_why_sold(meta.get(order_id, {})),
+            entry_venue=e_venue, exit_venue=venue,
+            entry_order_id=e_order, exit_order_id=order_id,
+        )
+
+    for i, row in enumerate(rows):
         if len(row) != 7:
             # A shape nobody wrote is a shape nobody can read. Reported, not
             # unpacked: an exception here reaches the handler and blanks the
@@ -529,12 +605,12 @@ def load_round_trips(conn: sqlite3.Connection) -> tuple[list[RoundTrip], list[di
             log.warning("fill on %s has an unusable filled_at (%r); recorded "
                         "as an orphan rather than dated by guesswork",
                         occ, filled_at)
-            orphans.append({
+            orphans.append(((i, 0), {
                 "occ_symbol": occ, "order_id": order_id,
                 "quantity": int(qty) if qty is not None else 0,
                 "price": price, "fees": fees, "venue": venue,
                 "reason": "unusable filled_at",
-            })
+            }))
             continue
         qty = int(qty)
         if qty > 0:
@@ -545,31 +621,53 @@ def load_round_trips(conn: sqlite3.Connection) -> tuple[list[RoundTrip], list[di
             for _ in range(qty):
                 open_lots.setdefault(occ, []).append(
                     (price, fees / qty, at, meta.get(order_id, {}), venue,
-                     order_id))
+                     order_id, i))
             continue
-        for _ in range(abs(qty)):
+        for n in range(abs(qty)):
             lots = open_lots.get(occ) or []
             if not lots:
-                orphans.append({
+                orphans.append(((i, n), {
                     "occ_symbol": occ, "order_id": order_id,
                     "closed_at": at.astimezone(ET).isoformat(),
                     "price": price, "venue": venue,
                     "note": "a sell with no recorded buy; the ledger and the "
                             "venue disagree about what was open",
-                })
+                }))
                 continue
-            e_price, e_fees, e_at, e_meta, e_venue, e_order = lots.pop(0)
-            trips.append(RoundTrip(
-                occ_symbol=occ, quantity=1,
-                entry_price=e_price, exit_price=price,
-                entry_fees=e_fees, exit_fees=fees / abs(qty),
-                opened_at=e_at, closed_at=at,
-                why_bought=_why_bought(e_meta),
-                why_sold=_why_sold(meta.get(order_id, {})),
-                entry_venue=e_venue, exit_venue=venue,
-                entry_order_id=e_order, exit_order_id=order_id,
-            ))
-    return trips, orphans
+            # The oldest lot THIS SELL'S VENUE could have held -- not simply
+            # the oldest lot, which is the pairing the book replay refuses.
+            k = next((j for j, lot in enumerate(lots)
+                      if not venues_disagree(lot[4], venue)), None)
+            if k is None:
+                foreign.append((i, n, occ, order_id, price, fees / abs(qty),
+                                at, venue, sorted({lot[4] for lot in lots})))
+                continue
+            trips.append(((i, n), _trip(lots.pop(k), occ, price,
+                                        fees / abs(qty), at, venue,
+                                        order_id)))
+
+    for i, n, occ, order_id, price, fees, at, venue, held_at in foreign:
+        # Only a lot that was already open when this sell happened, and that
+        # nothing at its own venue ever closed.
+        lots = open_lots.get(occ) or []
+        k = next((j for j, lot in enumerate(lots) if lot[6] < i), None)
+        if k is not None:
+            trips.append(((i, n), _trip(lots.pop(k), occ, price, fees, at,
+                                        venue, order_id)))
+            continue
+        orphans.append(((i, n), {
+            "occ_symbol": occ, "order_id": order_id,
+            "closed_at": at.astimezone(ET).isoformat(),
+            "price": price, "venue": venue,
+            "reason": CROSS_VENUE, "held_at": held_at,
+            "note": (f"a sell at {venue or VENUE_UNKNOWN} against lots held "
+                     f"at {', '.join(held_at)}, which that venue closed "
+                     f"itself; the replayed book refuses this fill too"),
+        }))
+
+    trips.sort(key=lambda pair: pair[0])
+    orphans.sort(key=lambda pair: pair[0])
+    return [t for _, t in trips], [o for _, o in orphans]
 
 
 def _totals(rows: list[RoundTrip]) -> dict:
