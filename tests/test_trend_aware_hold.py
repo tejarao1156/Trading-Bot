@@ -370,11 +370,28 @@ def test_a_trend_extended_hold_is_explained_on_the_dashboard():
     import pathlib as _pl
 
     import tbot.app as app_mod
-    import tbot.engine as eng
     import tbot.web.api as api_mod
+    from tests.test_the_hold_reason_write_was_guarded_only_by_a_grep import (
+        NOW,
+        OCC,
+        _book,
+        _engine,
+        _quote,
+        _rising_trail,
+        _snapshot,
+    )
 
-    eng_src = _pl.Path(eng.__file__).read_text()
-    assert "self.last_exit_look[pos.occ_symbol]" in eng_src, (
+    # The writer, run rather than grepped. The substring
+    # "self.last_exit_look[pos.occ_symbol]" also occurs in both VENUE MISMATCH
+    # writes, so a grep for it passed with the per-decision write deleted.
+    # Driving the exit stage on a trend-extended hold and reading what it wrote
+    # cannot.
+    snap = _snapshot(_quote(bid=1.08, ask=1.12))
+    eng = _engine(_book(), snap, mark=1.10)
+    _rising_trail(eng, up=True)
+    assert eng._run_exits(NOW, marks={OCC: 1.10}, snapshot=snap) == []
+    look = eng.last_exit_look.get(OCC)
+    assert look is not None and look[0] == "hold", (
         "the engine never records the exit decision it just made")
 
     app_src = _pl.Path(app_mod.__file__).read_text()
