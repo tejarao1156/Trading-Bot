@@ -75,12 +75,12 @@ def occ_symbol(root: str, expiry: dt.date, right: str, strike: float) -> str:
     ``"TSLA  260918C00370000"`` the OCC itself writes on a clearing record.
 
     **There were two spellings and they had never met.** Every producer above
-    the broker layer emits the unpadded form: ``parse_cboe`` passes the vendor's
-    own ``option`` field straight through, ``nasdaq_chain._occ`` builds one, and
-    ``yahoo_chain`` passes ``contractSymbol`` through. The padded form existed in
-    exactly two places, both inside ``broker/webull.py``, and neither was ever
-    compared against a chain symbol except through ``.replace(" ", "")`` -- which
-    is why nothing had failed yet.
+    the broker layer emits the unpadded form: ``parse_cboe`` stores the vendor's
+    own ``option`` field with any padding squeezed out, ``nasdaq_chain._occ``
+    builds one, and ``yahoo_chain`` passes ``contractSymbol`` through. The
+    padded form existed in exactly two places, both inside
+    ``broker/webull.py``, and neither was ever compared against a chain symbol
+    except through ``.replace(" ", "")`` -- which is why nothing had failed yet.
 
     It would have failed the moment ``reconcile`` started booking fills.
     ``Portfolio.positions`` is keyed on the raw ``Fill.occ_symbol`` and
@@ -201,6 +201,27 @@ class OptionQuote:
     of vega has to learn about ``None`` to express a distinction only the
     recorder acts on. Cboe publishes a vega on every row, so the default is
     True and a parser that computes none sets it False.
+    """
+
+    greeks_known: bool = True
+    """Whether ``delta``, ``gamma`` and ``theta`` are all figures the snapshot's
+    ``greeks_source`` produced, rather than a substituted zero.
+
+    The three greeks ``iv_known`` and ``vega_known`` left without a flag. A Cboe
+    row that omitted any of them stored ``_f``'s conservative 0.0 under a
+    snapshot declaring ``greeks_source="vendor"`` -- a vendor greek the vendor
+    never sent. The trading path already reads those zeros safely (a zero delta
+    falls out of every band, a zero gamma is excluded from GEX), so the zero
+    stays; this records that it is a substitution.
+
+    One flag for the three rather than three flags: they arrive together on
+    every row of the captured book and nothing downstream can use one of them
+    without the others. Set by ``parse_cboe`` only. Every other constructor
+    takes the default, which is the claim those rows were already making; a
+    parser whose solver can fail (``nasdaq_chain``, ``yahoo_chain``) does not
+    yet set it False on the rows where it did, and the per-contract recorder
+    does not yet write it as a column -- both outside the change that
+    introduced it.
     """
 
     last_trade_at: dt.datetime | None = None
@@ -1097,7 +1118,17 @@ def parse_cboe(
                  spot)
     quotes: list[OptionQuote] = []
     for row in data.get("options", []):
+        # One malformed row costs one row. `{"option": null}` used to reach
+        # `_squeeze` as None and raise AttributeError past the `except
+        # ValueError` below, out of the parser -- discarding the 4,700 good
+        # rows beside it and recording a Cboe failure every cycle the row
+        # persisted, which is three cycles from the only armed chain source
+        # being declared DEAD.
+        if not isinstance(row, dict):
+            continue
         sym = row.get("option", "")
+        if not isinstance(sym, str):
+            continue
         try:
             root, expiry, right, strike = parse_occ_symbol(sym)
         except ValueError:
@@ -1106,15 +1137,28 @@ def parse_cboe(
             continue
         quotes.append(
             OptionQuote(
-                occ_symbol=sym,
+                # The one canonical spelling, not the vendor's raw string.
+                # `_squeeze` lets the space-padded 21-character form *parse*,
+                # but storing it padded would name a different contract from
+                # every Portfolio key and ledger row above this adapter (see
+                # `occ_symbol`). The squeezed string is exactly what the
+                # pattern matched, so on the unpadded form Cboe sends today it
+                # is the vendor's own string, character for character.
+                occ_symbol=_squeeze(sym),
                 root=root,
                 expiry=expiry,
                 right=right,
                 strike=strike,
                 bid=_f(row, "bid"),
                 ask=_f(row, "ask"),
-                bid_size=_f(row, "bid_size"),
-                ask_size=_f(row, "ask_size"),
+                # None when unpublished, never `_f`'s zero: a size of zero is
+                # a displayed market nobody is on, and the simulator caps a
+                # fill at it. `sizes_known` reads None, and the quote overlay
+                # refills only a None -- so a zero here was an unknown that
+                # looked measured and that nothing downstream would repair.
+                # A published zero (215 rows of the capture) stays zero.
+                bid_size=_f(row, "bid_size") if _known(row, "bid_size") else None,
+                ask_size=_f(row, "ask_size") if _known(row, "ask_size") else None,
                 last=_f(row, "last_trade_price"),
                 volume=_f(row, "volume"),
                 open_interest=_f(row, "open_interest"),
@@ -1131,6 +1175,8 @@ def parse_cboe(
                 delta=_f(row, "delta"),
                 gamma=_f(row, "gamma"),
                 theta=_f(row, "theta"),
+                greeks_known=(_known(row, "delta") and _known(row, "gamma")
+                              and _known(row, "theta")),
                 vega=_f(row, "vega"),
                 vega_known=_known(row, "vega"),
                 # The same parser the underlying's print goes through, so a
