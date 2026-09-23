@@ -31,10 +31,11 @@ import datetime as dt
 import json
 import logging
 import sqlite3
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from tbot.broker.base import VENUE_UNKNOWN
 from tbot.market_calendar import ET
+from tbot.risk.portfolio import venues_disagree
 from tbot.storage.db import has_column, write_lock
 
 log = logging.getLogger(__name__)
@@ -120,6 +121,13 @@ That is not a venue disagreement of the ordinary kind -- it is half a trade
 that did not happen. The word is on the round trip, on `/api/trades`'s row and
 on `/api/pnl`'s tier, so it reaches a reader rather than sitting in a tier
 filter nobody opens.
+
+**Superseded that afternoon, and the pairing now says so.** The operator sold
+all six at Webull between 13:28 and 13:52 ET. Once the lot's own venue has
+closed it, the simulator's sell closed nothing: it is an ORPHAN carrying this
+word as its ``reason``, and the Webull trip is recorded. A MIXED trip is left
+only where nothing at the lot's own venue ever closed it. See
+:func:`read_round_trips`.
 """
 
 HELD_APART_REASONS = {
@@ -171,6 +179,26 @@ def cross_venue_note(trip: RoundTrip) -> str | None:
             f"{HELD_APART_REASONS[CROSS_VENUE]}")
 
 
+def phantom_close_note(trip: RoundTrip) -> str | None:
+    """Why the lesson for this trip's decision is not evidence, or ``None``.
+
+    Separate from :func:`cross_venue_note` on purpose. That one is about the
+    ROUND TRIP -- its two halves disagree, so its money is not money -- and
+    renders on the trade's row. This one is about the LESSON: the trip is
+    sound and recorded, but a foreign sell was booked against its lot first,
+    and a lesson settles when the book goes flat. Folding the two together
+    would mark a real Webull round trip "held apart" on the trades panel,
+    which is false about the money; leaving this one out re-admitted six
+    lessons priced by the simulator (review of e49813e, findings 1 and 2).
+    """
+    if not trip.phantom_close:
+        return None
+    return (f"a sell at another venue ({trip.phantom_close}) was booked "
+            f"against this lot before {trip.entry_venue or VENUE_UNKNOWN} "
+            f"closed it; the book went flat on that sell, so the lesson it "
+            f"settled was priced by a sale nobody paid and is not evidence")
+
+
 def artifact_of(trip: RoundTrip) -> str | None:
     """The named artifact on this round trip, or ``None`` when it is sound."""
     return CROSS_VENUE if is_cross_venue(trip) else None
@@ -185,7 +213,9 @@ __all__ = [
     "is_cross_venue",
     "load_round_trips",
     "order_details",
+    "phantom_close_note",
     "pnl_summary",
+    "read_round_trips",
 ]
 
 
@@ -228,6 +258,25 @@ class RoundTrip:
     module's matching rule.
 
     `None` when the ledger has no order event for that half.
+    """
+
+    phantom_close: str | None = None
+    """The order id of a sell at ANOTHER venue that was booked against this
+    lot while it was open, before its own venue closed it. ``None`` when no
+    such sell touched it.
+
+    It says nothing about this trip's money, which is what the lot's own venue
+    paid on both halves, and it does not move the trip out of its tier. It is
+    a fact about the DECISION: the book went flat on that foreign sell, which
+    is what settles a lesson, so the lesson filed for this decision was priced
+    by a sale nobody paid. MEASURED on the live store and a copy of
+    ``lessons.json`` 2026-09-23: all six 09-21 Webull ``opening_drive`` lessons
+    carry ``resolved_at`` 2026-09-22T13:32:41Z, the simulator's sell instant,
+    and ``realised_pnl`` -24, -23, -23, +3, +3, +3 -- the simulator's prices.
+    Pairing the real Webull sells made these trips RECORDED, and without this
+    field nothing in the ledger said the lesson was still the phantom's: the
+    learning loop re-admitted all six, three of them as wins where the venue
+    paid one. See :func:`phantom_close_note`.
     """
 
     @property
@@ -473,6 +522,59 @@ def load_round_trips(conn: sqlite3.Connection) -> tuple[list[RoundTrip], list[di
     Returns ``(trips, orphans)``. An orphan is a sell with no recorded buy: the
     ledger disagrees with the venue about what was open, which is a finding
     rather than a row to drop.
+
+    Never raises on an unreadable ledger: it logs and returns ``([], [])``,
+    because its direct callers are dashboard handlers that must not 500. A
+    caller that has to tell "no trades" from "could not read" -- every caller
+    that turns the answer into money -- uses :func:`read_round_trips`.
+    """
+    read = read_round_trips(conn)
+    return read if read is not None else ([], [])
+
+
+def read_round_trips(
+        conn: sqlite3.Connection) -> tuple[list[RoundTrip], list[dict]] | None:
+    """:func:`load_round_trips`, or ``None`` when the ledger could not be read.
+
+    **Unknown is not zero.** ``load_round_trips`` answers an unreadable ledger
+    with ``([], [])``, and ``join_round_trips`` took that at its word and
+    reported ``available=True`` with no trips -- so a missing table, a closed
+    connection or a disk error reached readiness and the learning loop as "no
+    ledgered money" rather than "the money is unknown" (BLIND-RUN-A 2026-09-22,
+    survivor 61). ``None`` is the signal, RETURNED rather than raised: a raise
+    here would reach every dashboard handler that reads this module.
+
+    **Paired by the venue the replay uses.** First-in-first-out per contract,
+    but a sell closes only a lot its own venue could have held -- the rule
+    :func:`tbot.risk.portfolio.venues_disagree` applies when
+    ``rebuild_portfolio`` replays the same fills at boot. Pairing by contract
+    alone made the two readers of one ledger disagree. MEASURED on the live
+    store, read-only 2026-09-23: the replayed book was flat, while this reader
+    paired six Webull buys with the three 09:32:41 simulator sells (six MIXED
+    trips, -$61.72, at prices nobody paid) and reported all six real Webull
+    sells that closed them that afternoon as "a sell with no recorded buy".
+    The real round trips were in no tier at all (survivor 59).
+
+    A sell whose venue disagrees with every lot open at that moment is held
+    until the whole ledger is read. If nothing ever closed the lot, the
+    foreign sell is the only close it has and is paired with it as a ``MIXED``
+    trip -- held apart, never recorded. Orphaning it instead would leave that
+    decision with no round trip at all, and a lesson with no round trip is
+    graded on its own venue.
+
+    If the lot's own venue closed it later, the foreign sell closed nothing
+    and is an orphan named ``cross_venue``, and the trip is recorded at the
+    lot's venue. **That is not the end of it for learning.** The book went
+    flat on the foreign sell first, and a lesson settles when the book goes
+    flat, so the lesson of the lot FIFO would have handed that sell was priced
+    by it. The trip carries the sell's order id as
+    :attr:`RoundTrip.phantom_close`, and ``cross_venue_artifacts`` withholds
+    the lesson by that. An earlier version of this fix said "the fallback
+    keeps that guard"; it kept it only while the venue never closed the lot,
+    and on the live ledger the venue closed all six (review of e49813e).
+
+    Unknown is not a disagreement: a lot or a sell with no recorded venue
+    pairs exactly as before, and lands in the ``UNKNOWN`` tier.
     """
     # Asked rather than assumed: this reader is pointed at archived ledgers, and
     # a missing column would be caught below as "could not read the trade
@@ -499,13 +601,39 @@ def load_round_trips(conn: sqlite3.Connection) -> tuple[list[RoundTrip], list[di
             ).fetchall()
         except sqlite3.Error as exc:
             log.warning("could not read the trade ledger: %s", exc)
-            return [], []
+            return None
         meta = _meta_by_order(conn)
+    # A lot is (price, fees, opened_at, meta, venue, order_id, row index,
+    # serial). The row index is the ledger's own order, and it is how the
+    # cross-venue pass below asks "was this lot open when that sell happened".
+    # The serial names ONE contract of a fill, so the pass can say which lot a
+    # foreign sell was booked against after that lot has been closed.
     open_lots: dict[str, list[tuple]] = {}
-    trips: list[RoundTrip] = []
-    orphans: list[dict] = []
+    serial = 0
+    # Filed under (row index, contract number) and sorted at the end, so a trip
+    # paired in the cross-venue pass still comes out in the order its sell
+    # happened -- oldest first, as before. The lot's serial rides along so a
+    # trip can be marked once the pass knows a phantom sell shadowed it.
+    trips: list[tuple[tuple[int, int], int, RoundTrip]] = []
+    orphans: list[tuple[tuple[int, int], dict]] = []
+    # Sells whose venue matched no lot open at that moment, held until the
+    # whole ledger has been read.
+    foreign: list[tuple] = []
 
-    for row in rows:
+    def _trip(lot: tuple, occ, price, fees, at, venue, order_id) -> RoundTrip:
+        e_price, e_fees, e_at, e_meta, e_venue, e_order, _row, _serial = lot
+        return RoundTrip(
+            occ_symbol=occ, quantity=1,
+            entry_price=e_price, exit_price=price,
+            entry_fees=e_fees, exit_fees=fees,
+            opened_at=e_at, closed_at=at,
+            why_bought=_why_bought(e_meta),
+            why_sold=_why_sold(meta.get(order_id, {})),
+            entry_venue=e_venue, exit_venue=venue,
+            entry_order_id=e_order, exit_order_id=order_id,
+        )
+
+    for i, row in enumerate(rows):
         if len(row) != 7:
             # A shape nobody wrote is a shape nobody can read. Reported, not
             # unpacked: an exception here reaches the handler and blanks the
@@ -529,12 +657,12 @@ def load_round_trips(conn: sqlite3.Connection) -> tuple[list[RoundTrip], list[di
             log.warning("fill on %s has an unusable filled_at (%r); recorded "
                         "as an orphan rather than dated by guesswork",
                         occ, filled_at)
-            orphans.append({
+            orphans.append(((i, 0), {
                 "occ_symbol": occ, "order_id": order_id,
                 "quantity": int(qty) if qty is not None else 0,
                 "price": price, "fees": fees, "venue": venue,
                 "reason": "unusable filled_at",
-            })
+            }))
             continue
         qty = int(qty)
         if qty > 0:
@@ -545,31 +673,79 @@ def load_round_trips(conn: sqlite3.Connection) -> tuple[list[RoundTrip], list[di
             for _ in range(qty):
                 open_lots.setdefault(occ, []).append(
                     (price, fees / qty, at, meta.get(order_id, {}), venue,
-                     order_id))
+                     order_id, i, serial))
+                serial += 1
             continue
-        for _ in range(abs(qty)):
+        for n in range(abs(qty)):
             lots = open_lots.get(occ) or []
             if not lots:
-                orphans.append({
+                orphans.append(((i, n), {
                     "occ_symbol": occ, "order_id": order_id,
                     "closed_at": at.astimezone(ET).isoformat(),
                     "price": price, "venue": venue,
                     "note": "a sell with no recorded buy; the ledger and the "
                             "venue disagree about what was open",
-                })
+                }))
                 continue
-            e_price, e_fees, e_at, e_meta, e_venue, e_order = lots.pop(0)
-            trips.append(RoundTrip(
-                occ_symbol=occ, quantity=1,
-                entry_price=e_price, exit_price=price,
-                entry_fees=e_fees, exit_fees=fees / abs(qty),
-                opened_at=e_at, closed_at=at,
-                why_bought=_why_bought(e_meta),
-                why_sold=_why_sold(meta.get(order_id, {})),
-                entry_venue=e_venue, exit_venue=venue,
-                entry_order_id=e_order, exit_order_id=order_id,
-            ))
-    return trips, orphans
+            # The oldest lot THIS SELL'S VENUE could have held -- not simply
+            # the oldest lot, which is the pairing the book replay refuses.
+            k = next((j for j, lot in enumerate(lots)
+                      if not venues_disagree(lot[4], venue)), None)
+            if k is None:
+                foreign.append((i, n, occ, order_id, price, fees / abs(qty),
+                                at, venue, sorted({lot[4] for lot in lots}),
+                                [lot[7] for lot in lots]))
+                continue
+            lot = lots.pop(k)
+            trips.append(((i, n), lot[7], _trip(lot, occ, price,
+                                                fees / abs(qty), at, venue,
+                                                order_id)))
+
+    # Lots a foreign sell has already been counted against, oldest first --
+    # paired with it as a MIXED trip, or shadowed by it below. One sold
+    # contract accounts for one lot, never two.
+    taken: set[int] = set()
+    shadowed: dict[int, str] = {}
+    for (i, n, occ, order_id, price, fees, at, venue, held_at,
+         open_then) in foreign:
+        # Only a lot that was already open when this sell happened, and that
+        # nothing at its own venue ever closed.
+        lots = open_lots.get(occ) or []
+        k = next((j for j, lot in enumerate(lots) if lot[6] < i), None)
+        if k is not None:
+            lot = lots.pop(k)
+            taken.add(lot[7])
+            trips.append(((i, n), lot[7], _trip(lot, occ, price, fees, at,
+                                                venue, order_id)))
+            continue
+        # Its own venue closed every lot this sell could have closed, so the
+        # sell closed nothing and is an orphan. But the BOOK went flat on it
+        # first, and a lesson settles when the book goes flat: the lesson of
+        # the lot FIFO would have handed it -- the oldest one open at that
+        # moment and not already accounted for -- was priced by this sale.
+        # That is the lot the merged guard held apart as MIXED, and it is
+        # still held apart from LEARNING, by name, through `phantom_close`.
+        # Without this the six live lessons came back as graded evidence the
+        # moment their real Webull sells paired (review of e49813e).
+        victim = next((s_ for s_ in open_then if s_ not in taken), None)
+        if victim is not None:
+            taken.add(victim)
+            shadowed[victim] = order_id
+        orphans.append(((i, n), {
+            "occ_symbol": occ, "order_id": order_id,
+            "closed_at": at.astimezone(ET).isoformat(),
+            "price": price, "venue": venue,
+            "reason": CROSS_VENUE, "held_at": held_at,
+            "note": (f"a sell at {venue or VENUE_UNKNOWN} against lots held "
+                     f"at {', '.join(held_at)}, which that venue closed "
+                     f"itself; the replayed book refuses this fill too"),
+        }))
+
+    trips.sort(key=lambda row: row[0])
+    orphans.sort(key=lambda pair: pair[0])
+    return ([replace(t, phantom_close=shadowed[lot]) if lot in shadowed else t
+             for _, lot, t in trips],
+            [o for _, o in orphans])
 
 
 def _totals(rows: list[RoundTrip]) -> dict:

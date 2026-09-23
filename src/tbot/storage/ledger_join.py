@@ -53,7 +53,7 @@ from tbot.storage.roundtrips import (
     SIMULATED_VENUES,
     UNKNOWN,
     RoundTrip,
-    load_round_trips,
+    read_round_trips,
     tier_of,
 )
 
@@ -103,8 +103,11 @@ class LedgerJoin:
         return list(self.by_decision.values())
 
 
-def _decision_of_order(conn: sqlite3.Connection) -> dict[str, str]:
+def _decision_of_order(conn: sqlite3.Connection) -> dict[str, str] | None:
     """``{order_id: decision_id}``, from the key the order was filed under.
+
+    ``None`` when ``order_events`` cannot be read, so the join can say the
+    money is unknown rather than that every trip was unkeyed.
 
     ``order_events.idempotency_key`` is UNIQUE, and ``record_order`` writes one
     row per order carrying ``order.idempotency_key`` -- the same string
@@ -119,8 +122,10 @@ def _decision_of_order(conn: sqlite3.Connection) -> dict[str, str]:
             "SELECT order_id, idempotency_key FROM order_events ORDER BY event_id"
         ).fetchall()
     except sqlite3.Error as exc:
+        # ``None``, not ``{}``. An empty map would file every trip as unkeyed
+        # and the join would still say it was available: unknown as zero.
         log.warning("could not read order keys for the ledger join: %s", exc)
-        return out
+        return None
     for row in rows:
         if len(row) != 2:
             log.warning("order_events row has %d columns, expected 2; skipped",
@@ -151,29 +156,110 @@ def join_round_trips(conn) -> LedgerJoin:
     if conn is None:
         return LedgerJoin(available=False)
     try:
-        trips, orphans = load_round_trips(conn)
+        read = read_round_trips(conn)
         keys = _decision_of_order(conn)
     except Exception:                       # a cycle never raises
         log.exception("could not join the trade ledger to the decision log")
         return LedgerJoin(available=False)
+    if read is None or keys is None:
+        # Both readers log their own reason. What they returned used to be
+        # ``[]`` and ``{}``, and this function reported that as an available
+        # ledger holding nothing -- the opposite fact to the one observed.
+        return LedgerJoin(available=False)
+    trips, orphans = read
 
-    by_decision: dict[str, RoundTrip] = {}
+    lots: dict[str, list[RoundTrip]] = {}
     unkeyed: list[RoundTrip] = []
     for trip in trips:
         did = keys.get(trip.entry_order_id or "")
         if not did:
             unkeyed.append(trip)
             continue
-        if did in by_decision:
-            # One decision cannot have opened two round trips: the decision id
-            # IS the order's idempotency key, and one order fills once. Two
-            # here would mean the ledger holds a duplicate, which is the thing
-            # idempotency exists to stop -- so it is reported and the first is
-            # kept rather than the later one silently winning.
+        held = lots.setdefault(did, [])
+        if held and held[0].entry_order_id != trip.entry_order_id:
+            # One decision cannot have opened two ORDERS: the decision id IS
+            # the order's idempotency key. Two here would mean the ledger holds
+            # a duplicate, which is the thing idempotency exists to stop -- so
+            # it is reported and the first order is kept rather than the later
+            # one silently winning.
             log.warning("decision %s matches more than one round trip; the "
                         "first is kept and the duplicate is reported", did)
             unkeyed.append(trip)
             continue
-        by_decision[did] = trip
+        # Several trips from ONE entry order are not a duplicate. The pairing
+        # is per contract, so a two-contract fill is two one-contract trips
+        # that share this order id, and keeping only the first credited the
+        # decision with half of what it made (survivor 60).
+        held.append(trip)
+    try:
+        by_decision = {did: _one_decision(held) for did, held in lots.items()}
+    except Exception:                       # a cycle never raises
+        # `_one_decision` compares stamps, and SQLite will hand back a naive
+        # one beside an aware one if that is what was written. This function
+        # is called outside any `try` by the readiness view, so it must not
+        # be the thing that raises.
+        log.exception("could not total a decision's round trips")
+        return LedgerJoin(available=False)
     return LedgerJoin(available=True, by_decision=by_decision,
                       unkeyed=unkeyed, orphans=list(orphans))
+
+
+def _joined(values: list[str | None]) -> str | None:
+    """One label for several halves: the value when they agree, every distinct
+    value joined by ``+`` when they do not, and ``None`` if any is unknown.
+
+    Unknown is never resolved to the favourable value, so one half with no
+    venue makes the whole decision's venue unknown. ``+`` is the separator
+    `venue_parts` already reads, so a disagreement stays a named disagreement
+    and `tier_of` holds the trip apart as MIXED.
+    """
+    if any(v is None for v in values):
+        return None
+    distinct = sorted(set(values))
+    return distinct[0] if len(distinct) == 1 else "+".join(distinct)
+
+
+def _one_decision(trips: list[RoundTrip]) -> RoundTrip:
+    """The round trips one entry order made, as ONE round trip of their size.
+
+    Money is summed, never sampled: fees add, and the prices are the
+    quantity-weighted means, so ``gross`` and ``net`` equal the sum over the
+    lots. It opens at the first lot's entry and closes at the last lot's exit,
+    because a decision's result is not known until its last contract is sold.
+    Venues and exit order ids are joined rather than one being picked, since
+    naming one half would be a false statement about the other.
+    """
+    if len(trips) == 1:
+        return trips[0]
+    qty = sum(t.quantity for t in trips)
+    last = max(trips, key=lambda t: t.closed_at)
+    entry_venue = _joined([t.entry_venue for t in trips])
+    exit_venue = _joined([t.exit_venue for t in trips])
+    if (len({(t.entry_venue, t.exit_venue) for t in trips}) > 1
+            and entry_venue is not None and entry_venue == exit_venue):
+        # Lots that disagree about where they happened can never add up to a
+        # one-venue trip. Two identical "a+b" labels would read as one, so the
+        # exit is stated unknown and the trip is held apart, never recorded.
+        exit_venue = None
+    return RoundTrip(
+        occ_symbol=_joined([t.occ_symbol for t in trips]) or trips[0].occ_symbol,
+        quantity=qty,
+        entry_price=sum(t.entry_price * t.quantity for t in trips) / qty,
+        exit_price=sum(t.exit_price * t.quantity for t in trips) / qty,
+        entry_fees=sum(t.entry_fees for t in trips),
+        exit_fees=sum(t.exit_fees for t in trips),
+        opened_at=min(t.opened_at for t in trips),
+        closed_at=last.closed_at,
+        why_bought=trips[0].why_bought,
+        why_sold=last.why_sold,
+        entry_venue=entry_venue,
+        exit_venue=exit_venue,
+        entry_order_id=trips[0].entry_order_id,
+        exit_order_id=_joined([t.exit_order_id for t in trips]),
+        # ANY lot, not all of them. One phantom-shadowed contract is enough
+        # for the book to have gone flat on a sale nobody paid, and `_joined`'s
+        # "unknown if any is unknown" would read a sound lot's ``None`` as
+        # "no phantom anywhere" -- the guard lost for a two-lot entry.
+        phantom_close="+".join(sorted({t.phantom_close for t in trips
+                                       if t.phantom_close})) or None,
+    )

@@ -1164,9 +1164,18 @@ class LearningLoop:
             return None
         if not join.available:
             return None
+        from tbot.storage.roundtrips import phantom_close_note
+
+        # A recorded trip whose lot a phantom sell was booked against first is
+        # sound MONEY and unsound EVIDENCE: its lesson was settled on the
+        # phantom. Recovering its venue here would hand `_classify` the very
+        # venue `withhold_cross_venue` withheld, and the lesson is graded
+        # again -- measured on the live record, opening_drive n 12 -> 18,
+        # wins 2 -> 5 (review of e49813e).
         return {did: str(trip.venue)
                 for did, trip in join.by_decision.items()
-                if tier_of(trip) == RECORDED and trip.venue}
+                if tier_of(trip) == RECORDED and trip.venue
+                and phantom_close_note(trip) is None}
 
     # --------------------------------------------- the cross-venue artifact
     @staticmethod
@@ -1218,7 +1227,7 @@ class LearningLoop:
         if conn is None:
             return None
         from tbot.storage.ledger_join import join_round_trips
-        from tbot.storage.roundtrips import cross_venue_note
+        from tbot.storage.roundtrips import cross_venue_note, phantom_close_note
 
         try:
             join = join_round_trips(conn)
@@ -1230,7 +1239,12 @@ class LearningLoop:
             return None
         found = {}
         for did, trip in join.by_decision.items():
-            note = cross_venue_note(trip)
+            # Two ways a lesson is the phantom's. The trip's halves disagree
+            # (nothing at the lot's venue ever closed it), or the trip is
+            # sound but a foreign sell was booked against its lot first and
+            # the lesson settled on that. The second is the live 2026-09-22
+            # shape once the operator's Webull sells were paired.
+            note = cross_venue_note(trip) or phantom_close_note(trip)
             if note is not None:
                 found[did] = note
         return found
