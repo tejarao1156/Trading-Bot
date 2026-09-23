@@ -249,7 +249,7 @@ def test_the_estimate_prices_the_query_that_is_issued(conn):
     rec = _Recorder(cost=1.0)
     c = _client(conn, rec, budget=10.0)
     params = timeseries_params("OPRA.PILLAR", "TSLA.OPT", "cbbo-1m",
-                               "2026-09-16T13:30", "2026-09-16T13:42",
+                               "2026-09-16T13:30Z", "2026-09-16T13:42Z",
                                stype_in="parent")
     c.billable("timeseries.get_range", **params)
     priced = next(p for e, p in rec.calls if e == "metadata.get_cost")
