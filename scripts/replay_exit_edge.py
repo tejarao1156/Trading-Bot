@@ -21,6 +21,12 @@ sessions actually printed -- ``0.5 + c/P`` -- and any exit edge has to beat it.
 that is not on this disk. It refuses, and prints the exact request the operator
 would have to make. It does not guess a strike from a price, infer an expiry, or
 run on unidentified contracts.
+
+**The exit code is the verdict.** ``0`` only for a published margin (or for
+``--floor-only`` and ``--build-map``, which conclude nothing about an edge);
+``1`` no cached slices; ``2`` refused for want of identity; ``3`` the fixture
+harness; ``4`` a real-identity run whose report published nothing, which is
+the normal case below the sample floor of thirty.
 """
 
 from __future__ import annotations
@@ -54,6 +60,14 @@ from tbot.research.opra_symbols import (
     build_symbol_map,
     load_resolver,
 )
+
+INSUFFICIENT_EXIT = 4
+"""A real-identity replay whose report published nothing. Deliberately not 0.
+
+The same code, for the same reason, as ``INSUFFICIENT_EXIT`` in
+``scripts/replay_recorded_book_exits.py``: a cron job, a CI step and a shell
+``&&`` read an exit code, and none of them reads a ``NO FINDING`` banner.
+"""
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -190,6 +204,18 @@ def main(argv: list[str] | None = None) -> int:
     if summary.report is not None:
         print(summary.report.summary())
         print(f"exit reasons: {summary.report.exit_reasons}")
+    # A real-identity run that published nothing -- below the sample floor, on a
+    # price tier nobody ranked, or with no report at all -- is not a successful
+    # measurement either. It used to fall through to 0, the same code as a
+    # published margin, while the sister script returns 4 for exactly this.
+    # The gate is `published`, the report's own verdict, not a count re-derived
+    # here: summarise() already refuses on every ground there is. The fixture
+    # harness is excluded: its report never publishes, by design, and it keeps
+    # its own code 3 so the two kinds of non-finding stay distinguishable.
+    if not fixture and (summary.report is None or not summary.report.published):
+        print("\nVERDICT: INSUFFICIENT. The report published no statistic; "
+              "this run measured the pipeline, not an edge.")
+        return INSUFFICIENT_EXIT
     # Non-zero on the harness path so a fixture run can never be mistaken for a
     # successful measurement by anything that reads an exit code.
     return 3 if fixture else 0
