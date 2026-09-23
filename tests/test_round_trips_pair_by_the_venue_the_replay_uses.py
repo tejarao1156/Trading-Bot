@@ -31,6 +31,7 @@ import sqlite3
 
 import pytest
 
+from tbot.broker.base import Fill, OrderStatus, PlacedOrder
 from tbot.learning.calibration import (
     SET_ASIDE_SPLIT_VENUE,
     grade_paths,
@@ -38,11 +39,13 @@ from tbot.learning.calibration import (
 )
 from tbot.learning.loop import LearningLoop
 from tbot.learning.reflection import Outcome, Reflection
+from tbot.risk.order import Leg, OrderIntent, Side
 from tbot.storage.db import connect, migrate
 from tbot.storage.ledger_join import join_round_trips, tier_of
 from tbot.storage.roundtrips import CROSS_VENUE, load_round_trips
-from tbot.storage.trades import rebuild_portfolio
+from tbot.storage.trades import rebuild_portfolio, record_order
 from tests.test_readiness_reads_the_ledger import FEES, _fill
+from tests.test_risk_rules import TRADING_TS, quote
 
 OCC = "TSLA260925C00402500"
 BOUGHT = dt.datetime(2026, 9, 21, 13, 49, 10, tzinfo=dt.UTC)
@@ -228,6 +231,87 @@ def test_a_phantom_sell_shadows_only_as_many_lots_as_it_sold(ledger):
     assert LearningLoop.recorded_venues(ledger) == {second: "webull"}
 
 
+def test_a_three_contract_phantom_sell_shadowed_the_same_lot_three_times(
+        ledger):
+    """The live 397.5C shape: three one-contract Webull lots, ONE simulator
+    sell of three contracts, then the real Webull sells.
+
+    Every contract of that sell is a separate phantom close and must shadow a
+    DIFFERENT lot. Every earlier test sold one contract per foreign sell, so a
+    reader that handed each contract the oldest lot again -- the first of the
+    lots open at that moment, ignoring the ones already accounted for --
+    passed them all, and the full suite with it. On a copy of the live ledger
+    that mutation halved the guard: 3 of 6 phantom-graded lessons re-admitted
+    at boot, two phantom wins among them, written back into ``lessons.json``
+    (independent verification of e6d47fa, B1).
+    """
+    # The live fills on this contract, read mode=ro 2026-09-23: Webull buys
+    # 1.07 / 0.85 / 1.02 on 09-21, `sim-595f0867` -3 @ 1.01 at 13:32:41Z on
+    # 09-22, Webull sells 0.99 / 0.98 / 0.93 from 17:28Z.
+    occ = "TSLA260925C00397500"
+    entries = (1.07, 0.85, 1.02)
+    dids = [f"entry|2026-09-21|{occ}:buy:1|1|{p:.2f}#0" for p in entries]
+    for k, (did, price) in enumerate(zip(dids, entries, strict=True)):
+        _fill(ledger, occ=occ, key=did, qty=1, price=price,
+              at=BOUGHT + dt.timedelta(hours=k), venue="webull")
+    _fill(ledger, occ=occ, key="exit|phantom", qty=-3, price=1.01,
+          at=PHANTOM, venue="simulator")
+    for k, price in enumerate((0.99, 0.98, 0.93)):
+        _fill(ledger, occ=occ, key=f"exit|real{k}", qty=-1, price=price,
+              at=REAL_SELL + dt.timedelta(minutes=k), venue="webull")
+
+    # The money reader: three recorded Webull trips, the phantom's three
+    # contracts reported as cross-venue orphans, and the book flat.
+    trips, orphans = load_round_trips(ledger)
+    assert [tier_of(t) for t in trips] == ["recorded"] * 3
+    assert [o["reason"] for o in orphans] == [CROSS_VENUE] * 3
+    assert rebuild_portfolio(ledger, 1000.0).open_positions == []
+
+    # Learning: every one of the three decisions is withheld by name, and
+    # none has its venue handed back for grading.
+    artifacts = LearningLoop.cross_venue_artifacts(ledger)
+    assert set(artifacts) == set(dids), (
+        f"a phantom sell of three contracts shadowed only {sorted(artifacts)}")
+    assert LearningLoop.recorded_venues(ledger) == {}
+    graded = _graded(ledger, [_phantom_lesson(d, realised=3.0) for d in dids])
+    assert graded.get("opening_drive", {}).get("n", 0) == 0
+    # And the reason is on each lot: one sold contract, one shadowed lot.
+    assert [t.phantom_close for t in trips] == ["simulator-exit|phantom"] * 3
+
+
+def test_a_lot_paired_with_one_phantom_sell_was_shadowed_by_another(ledger):
+    """One sold contract accounts for one lot, never two -- in both halves of
+    the cross-venue pass.
+
+    Two Webull lots; a simulator sell; Webull closes the older lot; a second
+    simulator sell. The first phantom sell is the only close the younger lot
+    ever had, so it is paired with it as a MIXED trip. The second phantom sell
+    then has nothing left that it could have closed. If the MIXED pairing is
+    not counted as taking the lot, the second sell ALSO shadows it, and one
+    lot is booked against two sold contracts.
+    """
+    older, younger = "entry|older", "entry|younger"
+    _fill(ledger, occ=OCC, key=older, qty=1, price=0.86, at=BOUGHT)
+    _fill(ledger, occ=OCC, key=younger, qty=1, price=0.90,
+          at=BOUGHT + dt.timedelta(minutes=1))
+    _fill(ledger, occ=OCC, key="exit|phantom1", qty=-1, price=0.62,
+          at=PHANTOM, venue="simulator")
+    _fill(ledger, occ=OCC, key="exit|real", qty=-1, price=0.60, at=REAL_SELL)
+    _fill(ledger, occ=OCC, key="exit|phantom2", qty=-1, price=0.55,
+          at=REAL_SELL + dt.timedelta(minutes=5), venue="simulator")
+
+    trips, orphans = load_round_trips(ledger)
+    by_entry = {t.entry_order_id: t for t in trips}
+    mixed = by_entry[f"webull-{younger}"]
+    assert tier_of(mixed) == "mixed"
+    assert mixed.exit_order_id == "simulator-exit|phantom1"
+    assert mixed.phantom_close is None, (
+        f"a lot already closed by one phantom sell was shadowed by "
+        f"{mixed.phantom_close} as well")
+    assert tier_of(by_entry[f"webull-{older}"]) == "recorded"
+    assert [o["order_id"] for o in orphans] == ["simulator-exit|phantom2"]
+
+
 def test_a_phantom_close_the_venue_never_answered_is_still_held_apart(ledger):
     """The other direction: pairing by venue must not LOSE the artifact.
 
@@ -333,6 +417,52 @@ def test_a_two_lot_entry_joins_all_of_its_money_to_its_decision(ledger,
     # And the reader that grades path money sees the whole of it.
     assert LearningLoop.round_trip_net(ledger)[did] == pytest.approx(
         100.0 - 2 * FEES)
+
+
+def _partly_filled(conn, *, key, legs):
+    """One order filled in several rows at different prices -- a partial fill
+    followed by the rest, which is the only shape where the lots of one order
+    disagree about price. ``legs`` is ``[(qty, price, at), ...]``."""
+    record_order(conn, PlacedOrder(
+        order_id=f"webull-{key}", idempotency_key=key,
+        status=OrderStatus.FILLED,
+        intent=OrderIntent(legs=[Leg(quote=quote(), side=Side.BUY)],
+                           quantity=sum(abs(q) for q, _, _ in legs),
+                           limit_price=legs[0][1],
+                           submitted_at=TRADING_TS, profit_target=1000.0),
+        submitted_at=TRADING_TS,
+        fills=[Fill(occ_symbol=OCC, quantity=q, price=p, fees=FEES,
+                    filled_at=at, venue="webull") for q, p, at in legs],
+        venue="webull"))
+
+
+def test_a_partly_filled_entry_was_priced_at_its_first_fill_only(ledger):
+    """Summing a decision's lots must weight every fill's PRICE, not only add
+    its fees.
+
+    Entry: 1 @ 1.00 then 1 @ 1.20, one order. Exit: 1 @ 1.50 then 1 @ 1.90,
+    one order. The decision bought at a mean of 1.10 and sold at a mean of
+    1.70 across two contracts: gross $120.00. Reading the first lot's prices
+    says 1.00 -> 1.50 and $100.00. The two spreads differ on purpose: with
+    equal spreads the first-lot error cancels in ``gross`` and hides. Every
+    other multi-lot test filled one order at one price, so this was untested
+    (independent verification of e6d47fa, N1). Latent live, where every entry
+    so far is one contract.
+    """
+    did = "entry|2026-09-22|TSLA260925C00402500:buy:2|2|1.00#0"
+    _partly_filled(ledger, key=did, legs=[
+        (1, 1.00, BOUGHT), (1, 1.20, BOUGHT + dt.timedelta(seconds=20))])
+    _partly_filled(ledger, key="exit|split", legs=[
+        (-1, 1.50, REAL_SELL), (-1, 1.90, REAL_SELL + dt.timedelta(seconds=20))])
+
+    trip = join_round_trips(ledger).by_decision[did]
+    assert trip.quantity == 2
+    assert trip.entry_price == pytest.approx(1.10)
+    assert trip.exit_price == pytest.approx(1.70)
+    assert trip.gross == pytest.approx(120.0)
+    assert trip.net == pytest.approx(120.0 - 4 * FEES)
+    assert LearningLoop.round_trip_net(ledger)[did] == pytest.approx(
+        120.0 - 4 * FEES)
 
 
 @pytest.mark.parametrize("simulator_first", [False, True],
