@@ -33,6 +33,7 @@ would silently go stale.
 from __future__ import annotations
 
 import datetime as dt
+import math
 from dataclasses import dataclass, replace
 from enum import StrEnum
 
@@ -174,6 +175,23 @@ SCHEDULES: list[FeeSchedule] = [
 ]
 
 
+def _cost(name: str, dollars: float) -> float:
+    """``dollars`` as a per-contract cost, or ``ValueError``.
+
+    Negative is refused, and so is anything that is not a finite number. The
+    second half is the one the first missed: ``nan < 0.0`` is False, so a NaN
+    commission or venue fee sailed through the negative check, every fill it
+    priced carried ``nan`` fees, and cash went NaN -- under a schedule that
+    still said ``venue_measured``. A NaN cash figure is worse than a refusal:
+    every comparison a risk gate makes against it is False.
+    """
+    value = float(dollars)
+    if not math.isfinite(value) or value < 0.0:
+        raise ValueError(
+            f"{name} must be a finite, non-negative number, got {dollars}")
+    return value
+
+
 # Not yet read. ``None`` means "ask config the first time a fee is priced",
 # which is how the ``commission_per_contract`` key finally gets read at all: it
 # was defined in DEFAULTS, wired into buy_fees and sell_fees, and consulted by
@@ -190,15 +208,15 @@ def set_commission_per_contract(dollars: float) -> None:
     directly by a caller that loaded config from an explicit environment rather
     than the process one.
 
-    A negative value is refused. A rebate is a genuine arrangement at some
-    venues, but a cost model that accepts a negative cost is one bad config
-    value away from paying itself to trade, and this module's whole job is to
-    stop simulated profit flattering a real account.
+    A negative or non-finite value is refused. A rebate is a genuine
+    arrangement at some venues, but a cost model that accepts a negative cost
+    is one bad config value away from paying itself to trade, and this
+    module's whole job is to stop simulated profit flattering a real account.
+    NaN is refused with it because ``nan < 0.0`` is False: it passed the
+    negative check alone and priced every later fill at ``nan``.
     """
     global _commission_per_contract
-    if dollars < 0.0:
-        raise ValueError(f"commission_per_contract must not be negative, got {dollars}")
-    _commission_per_contract = float(dollars)
+    _commission_per_contract = _cost("commission_per_contract", dollars)
 
 
 def commission_per_contract() -> float:
@@ -233,21 +251,20 @@ def schedule_for(trade_date: dt.date, *, commission: float | None = None,
     statement somebody made rather than an omission -- and that distinction is
     the whole reason the basis is carried at all.
 
-    A negative venue fee is refused for the same reason a negative commission
-    is: a cost model that accepts a negative cost is one bad value away from
-    paying itself to trade.
+    A negative or non-finite commission or venue fee is refused, explicit or
+    configured: a cost model that accepts a negative cost is one bad value away
+    from paying itself to trade, and one that accepts NaN turns cash into NaN.
     """
     applicable = [s for s in SCHEDULES if s.effective_from <= trade_date]
     if not applicable:
         raise ValueError(f"no fee schedule effective on {trade_date}")
     sched = max(applicable, key=lambda s: s.effective_from)
-    charge = commission_per_contract() if commission is None else commission
+    charge = (commission_per_contract() if commission is None
+              else _cost("commission", commission))
     if venue_fee is None:
         venue, basis = MEASURED_VENUE_FEE_PER_CONTRACT, FeeBasis.VENUE_MEASURED
     else:
-        if venue_fee < 0.0:
-            raise ValueError(f"venue_fee must not be negative, got {venue_fee}")
-        venue = float(venue_fee)
+        venue = _cost("venue_fee", venue_fee)
         basis = FeeBasis.SCHEDULE_ONLY if venue == 0.0 else FeeBasis.VENUE_MEASURED
     return replace(sched, commission_per_contract=charge,
                    venue_fee_per_contract=venue, basis=basis)
