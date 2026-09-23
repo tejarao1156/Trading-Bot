@@ -56,15 +56,17 @@ class FeeBasis(StrEnum):
 
     Carried so an **inferred** fee can never be read back as a measured one.
     The rates in ``SCHEDULES`` are published by a regulator or an exchange and
-    are the same for everybody; the venue's own per-contract charge is neither
-    published nor returned on any response this system reads, so it is inferred
-    from an account-level total and has to say so.
+    are the same for everybody; the venue's own per-contract charge is not
+    published, so it is inferred from an account-level total and has to say so.
 
     Two values, because two producers exist. A third -- the venue's own figure,
-    read per fill off the response that reported the fill -- is what to add on
-    the day a venue actually publishes one. It is deliberately **not** defined
-    here: an enum member with no producer is a claim that something can happen
-    which cannot, and the next reader would write a branch for it.
+    read per fill off the response that reported the fill -- now has a source:
+    the filled ``list_order_history`` row carries ``fees`` (see
+    :data:`MEASURED_VENUE_FEE_PER_CONTRACT`). It is still deliberately **not**
+    defined here, because nothing can yet carry it: a ``Fill`` has one ``fees``
+    number and no basis, so the adapter logs the venue's figure beside the
+    booked one rather than stamping a basis no reader would see. An enum member
+    with no consumer is a claim that something happens which does not.
     """
 
     SCHEDULE_ONLY = "schedule_only"
@@ -80,15 +82,27 @@ class FeeBasis(StrEnum):
 MEASURED_VENUE_FEE_PER_CONTRACT = 0.0200
 """What the venue took per contract *on top of* every rate in ``SCHEDULES``.
 
-**Inferred, not read.** No response this system receives carries a per-fill fee.
-The Webull SDK (3.0.0, 297 modules) does not contain the string "fee" anywhere;
-``list_order_open``, ``list_order_history`` and ``get_order_detail`` are the only
-order endpoints the adapter reads and none has ever been observed to publish one;
-``list_order_executions`` is HTTP 404 on US accounts. The single fee figure this
-venue was ever seen to emit is ``estimated_transaction_fee`` on ``preview_order``
--- an estimate, on an endpoint the adapter never calls, for an order that has not
-happened. So there is nothing being discarded: there is nothing to discard, and
-this constant exists because "unknown is not zero" cuts the other way too.
+**Inferred, not read -- and this paragraph used to say nothing could be read.**
+It said no response this system receives carries a per-fill fee, so there was
+nothing being discarded. That was written on 2026-09-19, before any filled row
+had been captured. The venue's own ``list_order_history`` row for a filled buy,
+captured read-only on 2026-09-21
+(``tests/test_the_venue_nests_the_order_one_level_below_the_row.py``,
+``LIVE_FILLED_BUY``), carries ``orders[0].fees`` = ``REGULATORY_FEE 0.02`` +
+``CLEARING_FEE 0.03``: **$0.05** on one contract, which this schedule charged
+**$0.0575**. The earlier checks still stand as far as they went -- the SDK
+contains no fee field of its own because it passes the venue's dict through, and
+``list_order_executions`` is HTTP 404 on US accounts.
+
+**The contradiction is recorded, not settled.** One filled row is one
+observation. Its $0.05 looks like pass-through regulatory and clearing charges,
+which the rows below already model (ORF 0.0125 + OCC 0.025), so this inferred
+$0.02 may double-count part of what the statement showed; or the statement's
+extra may be something the row does not itemise. The adapter now reads the
+venue's figure off every filled row and logs it beside the booked one
+(``webull._venue_reported_fees``), which is the per-fill evidence that can
+decide it. Until then this constant stays: it prices higher than the venue's own
+figure, so it loosens no budget, and "unknown is not zero" cuts this way too.
 
 **The measurement, 2026-09-15 to 2026-09-18.** Twenty-four Webull fills, one
 contract each, twelve buys and twelve sells. Their prices in this bot's own
