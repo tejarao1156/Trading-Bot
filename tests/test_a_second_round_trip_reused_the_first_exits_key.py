@@ -77,6 +77,30 @@ def test_a_second_round_trip_reused_the_first_exits_key():
         f"the stop reported {second[0]!r} and the position is still open")
 
 
+def _ledger_holding_the_entry(tmp_path, opened: dt.datetime):
+    """A ledger holding one opening fill at ``opened``, spelled as given."""
+    ledger = connect(tmp_path / "tbot.sqlite3")
+    migrate(ledger)
+    entry = PlacedOrder(
+        order_id="sim-entry", idempotency_key="entry|2026-09-14|x|1|2.28#0",
+        status=OrderStatus.FILLED,
+        intent=OrderIntent(legs=[Leg(quote=_q(), side=Side.BUY)],
+                           quantity=1, limit_price=2.28, submitted_at=opened),
+        submitted_at=opened,
+        fills=[Fill(occ_symbol=HELD, quantity=1, price=2.28, fees=0.04,
+                    filled_at=opened, spread_at_fill=0.10)])
+    assert record_order(ledger, entry)
+    return ledger
+
+
+def _exit_keys(pf, at: dt.datetime) -> list[str]:
+    """The keys a freshly started engine hands the venue for this book's exit."""
+    broker = _Recording(clock=at)
+    _engine(pf, _snap([_q()], at), broker=broker)._run_exits(
+        at, marks={HELD: CORRECTED}, snapshot=_snap([_q()], at))
+    return broker.keys
+
+
 def test_the_exit_key_is_the_same_after_a_restart(tmp_path):
     """The other direction: the round trip's identity must survive a replay.
 
@@ -84,36 +108,57 @@ def test_the_exit_key_is_the_same_after_a_restart(tmp_path):
     between submit and record reuses the key the lost order carried, so the
     venue returns that order instead of placing a second sell. An identity that
     changed on replay would turn a restart into a duplicate exit.
-    """
-    ledger = connect(tmp_path / "tbot.sqlite3")
-    migrate(ledger)
-    try:
-        opened = NOW - dt.timedelta(hours=1)
-        entry = PlacedOrder(
-            order_id="sim-entry", idempotency_key="entry|2026-09-14|x|1|2.28#0",
-            status=OrderStatus.FILLED,
-            intent=OrderIntent(legs=[Leg(quote=_q(), side=Side.BUY)],
-                               quantity=1, limit_price=2.28,
-                               submitted_at=opened),
-            submitted_at=opened,
-            fills=[Fill(occ_symbol=HELD, quantity=1, price=2.28, fees=0.04,
-                        filled_at=opened, spread_at_fill=0.10)])
-        assert record_order(ledger, entry)
 
-        live = _book()
-        live_broker = _Recording(clock=NOW)
-        _engine(live, _snap([_q()]), broker=live_broker)._run_exits(
-            NOW, marks={HELD: CORRECTED}, snapshot=_snap([_q()]))
+    The restarted process proposes the exit a minute *later* than the one that
+    crashed -- a restart is never instantaneous -- in the same session at the
+    same limit. Run at the same instant on both sides, an identity taken from
+    the clock or the cycle time (``round_trip=now``) matched itself and this
+    test passed with that defect in place (review of A-1, mutation M6).
+    """
+    ledger = _ledger_holding_the_entry(tmp_path, NOW - dt.timedelta(hours=1))
+    try:
+        live = _exit_keys(_book(), NOW)
 
         replayed = rebuild_portfolio(ledger, 500.0)
         assert replayed.positions[HELD].quantity == 1
-        boot_broker = _Recording(clock=NOW)
-        _engine(replayed, _snap([_q()]), broker=boot_broker)._run_exits(
-            NOW, marks={HELD: CORRECTED}, snapshot=_snap([_q()]))
+        booted = _exit_keys(replayed, NOW + dt.timedelta(minutes=1))
 
-        assert live_broker.keys and live_broker.keys == boot_broker.keys, (
-            "the replayed book derived a different exit key for the same "
-            "position, so a restart could place a second sell")
+        assert len(live) == 1 and live == booted, (
+            f"the replayed book keyed the exit {booted} for the position the "
+            f"crashed process sent under {live}, so a restart could place a "
+            "second sell")
+    finally:
+        ledger.close()
+
+
+def test_a_zone_spelled_differently_on_replay_changed_the_exit_key(tmp_path):
+    """One instant, two spellings: the key must not see the difference.
+
+    ``Portfolio.apply_fill`` takes ``opened_at`` from the opening fill's
+    ``filled_at`` exactly as the fill spelled it, and the ledger stores and
+    returns that offset unchanged (``fill.filled_at.isoformat()`` in,
+    ``fromisoformat`` out). The live book here opened on a fill stamped in
+    Eastern; the ledger row for the same fill is stamped in UTC, as any writer
+    that normalises would leave it. Keyed on the raw ``isoformat()`` the two are
+    different strings for one position, and a restart would send a second
+    sell. The same-offset restart test cannot see this (review of A-1, M8).
+    """
+    opened = NOW - dt.timedelta(hours=1)
+    ledger = _ledger_holding_the_entry(tmp_path, opened.astimezone(dt.UTC))
+    try:
+        live_book = _book(at=opened)
+        replayed = rebuild_portfolio(ledger, 500.0)
+        was, now_held = (live_book.positions[HELD].opened_at,
+                         replayed.positions[HELD].opened_at)
+        assert was == now_held and was.utcoffset() != now_held.utcoffset(), (
+            "the fixture no longer spells one instant in two zones")
+
+        live = _exit_keys(live_book, NOW)
+        booted = _exit_keys(replayed, NOW + dt.timedelta(minutes=1))
+
+        assert len(live) == 1 and live == booted, (
+            f"the same opening instant in another zone keyed the exit {booted} "
+            f"against {live}, so a restart could place a second sell")
     finally:
         ledger.close()
 
