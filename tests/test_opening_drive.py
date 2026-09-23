@@ -1095,6 +1095,77 @@ def test_the_drive_confidence_is_compared_to_the_acting_threshold(
         app.close()
 
 
+def test_the_ladder_ceiling_on_the_drive_was_only_ever_tested_at_l4(
+        tmp_path, drive_chain):
+    """The clamp under the capability ladder's ceiling was decoration.
+
+    Every drive test built its cycle at `Level.L4_FULL`, whose ceiling is 1.0,
+    and the one confidence assertion ran on the 0.55 prior. Replacing
+    `min(earned.confidence, level.confidence_ceiling)` with `earned.confidence`
+    passed the whole suite (3,890 green, measured twice by the audit's skeptics).
+
+    The state it guards is reachable, not hypothetical: a 30-of-30 graded
+    record earns 0.886 through the Wilson lower bound, above L3_REDUCED's 0.75.
+    L3 is not rare either -- `test_app.py` records every ledger order of one
+    live run stamped `capability_level: L3`.
+
+    Both directions, because a ceiling that refuses a legitimate trade degrades
+    the app: the same earned record at L4 still proposes, at its earned 0.886,
+    and at L3 under the default threshold it still proposes, held at 0.75.
+    """
+    from tbot.app import _opening_drive_intents
+    from tbot.engine import CycleResult
+    from tbot.learning.calibration import Calibration
+    from tbot.learning.earned import earned_confidence
+    from tbot.ops.health import Level
+    from tbot.web.api import DashboardState
+
+    record = {"n": 30, "wins": 30}
+    state = DashboardState()
+    state.intraday = _series(DAY, open_px=400.0, last_px=402.40)
+    state.calibration = Calibration(path_performance={"opening_drive": record})
+
+    base = load_config({})
+    earned = earned_confidence(
+        "opening_drive", 0.55, record,
+        break_even=float(base.get("drive_break_even", 0.70))).confidence
+    ceiling = Level.L3_REDUCED.confidence_ceiling
+    assert earned > ceiling, (
+        f"the fixture no longer earns past L3's ceiling ({earned:.3f}), so "
+        f"this test would prove nothing")
+
+    def _run(level: Level, config: dict, name: str):
+        result = CycleResult(at=_et(DAY, 9, 46), level=level, market_open=True)
+        intents = _opening_drive_intents(
+            drive_chain, result, config=config, state=state,
+            drive_log=OpeningDriveLog(path=tmp_path / f"{name}.json"),
+            surface=_drive_surface(drive_chain), asof=DAY,
+            view=_DriveView(0.90))
+        return intents, result
+
+    # The bar sits between the ceiling and what the record earned. At L3 the
+    # drive may not believe more than 0.75, so it must not clear 0.80.
+    high = base | {"learning_act_threshold": 0.80}
+    intents, result = _run(Level.L3_REDUCED, high, "l3-high")
+    assert not intents, (
+        f"an L3 cycle acted on {intents[0].meta['confidence']:.3f}, above the "
+        f"ladder's {ceiling:.2f} ceiling")
+    assert any("0.75" in e and "0.80" in e for e in result.errors), \
+        result.errors
+
+    # The control: the same record and bar at L4 do act, so the refusal above
+    # is the ladder and not the fixture or the threshold.
+    intents, result = _run(Level.L4_FULL, high, "l4-high")
+    assert intents, f"the L4 control proposed nothing; {result.errors}"
+    assert intents[0].meta["confidence"] == pytest.approx(earned)
+
+    # And under a bar the ceiling clears, L3 still trades -- held at the
+    # ceiling, not refused and not recorded above it.
+    intents, result = _run(Level.L3_REDUCED, base, "l3-default")
+    assert intents, f"L3 under the default bar proposed nothing; {result.errors}"
+    assert intents[0].meta["confidence"] == pytest.approx(ceiling)
+
+
 def test_the_drive_does_not_propose_when_the_data_cannot_price_a_trade(
         tmp_path, drive_chain):
     """Every other path returns None on an untradeable data reading -- both
