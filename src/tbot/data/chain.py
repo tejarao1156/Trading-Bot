@@ -1085,9 +1085,23 @@ def parse_cboe(
     underlying_last_ts = _last_trade_ts(data, tz)
     # `close` remains the fallback for `spot` alone. It is a usable stand-in for
     # "where the stock is" when the vendor omits the live field, and it is not a
-    # *print*, so it never reaches `underlying_last`. `_f` keeps the historical
-    # zero here: a zero spot is refused downstream by name.
+    # *print*, so it never reaches `underlying_last`.
     spot = underlying_last if underlying_last is not None else _f(data, "close")
+    if not (math.isfinite(spot) and spot > 0.0):
+        # Refused here, where the zero is made, and not "downstream by name" as
+        # this comment used to promise: only `freshmark._usable` ever did.
+        # `_f` flattens an absent close to 0.0, and measured on the 2026-09-03
+        # capture with both fields removed that shipped 4,720 quotes at
+        # spot=0.0 into `build_view`, which raised ZeroDivisionError in
+        # `repricer.build_surface` -- every cycle that book won, no entry could
+        # be proposed. `contracts.py` and `history.py` divide by the spot too.
+        # A chain with no price for the stock prices nothing. The router
+        # already records a source's exception as that source's failure and
+        # moves on, and `fetch_chain`'s replay branch turns it into
+        # SourceNotDue, so this never reaches the cycle.
+        raise ValueError(
+            "cboe payload carries no usable spot: neither current_price nor "
+            f"close is a positive price (close={data.get('close')!r})")
     if underlying_last is None:
         # Rare enough to be worth a line each time rather than a counter: it has
         # not been observed on this feed, and if it starts happening the payload
