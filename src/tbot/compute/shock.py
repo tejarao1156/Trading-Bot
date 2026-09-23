@@ -113,6 +113,17 @@ def read_shock(trail, now: dt.datetime, *,
         # Too thin to describe a move. Unknown is not zero, and a shock
         # declared from two ticks is a feed artefact more often than a shock.
         return None
+    # **A shock read from a trail nobody fed was published as current.**
+    # `SpotTrail.trend` gained this cut-off (A2-4) after a chain outage went on
+    # reporting a move 13 minutes after the last reading; this reads the same
+    # points and was left without it, so an outage straight after a >2% move
+    # kept the dashboard's shock chip lit for up to the whole window. The
+    # trail's own `STALE_AFTER_S`, not a second number, so the chip and the
+    # hold logic go quiet on the same reading. On a cycle whose fetch worked
+    # the engine notes and this reads on the same `now`, so it cannot bind.
+    stale_after_s = float(getattr(trail, "STALE_AFTER_S", 120.0))
+    if (now - window[-1][0]).total_seconds() > stale_after_s:
+        return None
     reference, spot = window[0][1], window[-1][1]
     if reference <= 0:
         return None
