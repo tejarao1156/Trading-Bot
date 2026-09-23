@@ -160,3 +160,44 @@ def test_close_never_claims_a_volatility_reweight_could_carry_a_hold_over_the_ba
     lifted = _state(_lifted_hold(), threshold=0.40)
     assert "never creates" in lifted.why or "never create" in lifted.why, \
         lifted.why
+
+
+def _close_legend():
+    """The CLOSE line of `buyLegend` in the served page, as the operator reads it."""
+    import re
+    from pathlib import Path
+    page = (Path(__file__).resolve().parents[1] / "src" / "tbot" / "web"
+            / "static" / "index.html").read_text(encoding="utf-8")
+    fn = re.search(r"function buyLegend\(.*?\n\}", page, re.S)
+    assert fn, "buyLegend is gone"
+    row = re.search(r'\["CLOSE",\s*"CLOSE",\s*`([^`]*)`\]', fn.group(0))
+    assert row, "the CLOSE line of the legend is gone"
+    return row.group(1)
+
+
+def test_the_close_legend_never_claims_a_volatility_reweight_could_carry_a_row_over_the_bar():
+    """The server string was corrected; the legend beside the table was not.
+
+    The legend is read on every render of the contracts and potential tables,
+    so leaving "within one volatility re-weight of it" there kept telling the
+    operator a favourable volatility read could produce an order -- the route
+    `apply_volatility` structurally cannot take.
+    """
+    desc = _close_legend()
+    assert "volatility" not in desc.lower(), desc
+    assert "re-weight" not in desc.lower(), desc
+
+
+def test_the_close_legend_does_not_define_close_as_only_under_the_bar():
+    """CLOSE now also holds a row that READS over the bar while the engine holds.
+
+    A legend that says CLOSE means "under 40%" beside a CLOSE row at 42%
+    contradicts itself; it must name the engine-holding case.
+    """
+    desc = _close_legend()
+    assert not desc.lstrip().lower().startswith("under"), desc
+    assert "hold" in desc.lower(), desc
+    # and the server's over-the-bar CLOSE really is at or over the bar, so the
+    # legend's second case describes a state the page does render
+    lifted = _state(_lifted_hold(), threshold=0.40)
+    assert lifted.state == "CLOSE" and lifted.confidence >= 0.40

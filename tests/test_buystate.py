@@ -70,10 +70,11 @@ def test_dry_run_says_would_buy_because_no_order_will_exist():
 
 
 def test_just_under_the_bar_reads_as_close_not_as_no():
-    """CLOSE is a bound, not a guess.
+    """CLOSE has a fixed width: a score of at least ``threshold / 1.10``.
 
-    `apply_volatility` is capped at 1.10, so `threshold / 1.10` is the weakest
-    score a favourable volatility read could still carry over the bar.
+    The 1.10 is `VOLATILITY_CEILING`, borrowed as a scale for "near" and
+    nothing more. It is not a route over the bar: the published score is
+    already post-volatility, and a re-weight never turns a hold into an order.
     """
     just_reachable = 0.44 / VOLATILITY_CEILING + 1e-6
     assert _state(signal=_signal(just_reachable)).state == "CLOSE"

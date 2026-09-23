@@ -1804,7 +1804,7 @@ function buyLegend(lim, stale){
   const rows = [
     ["HELD",   "HELD",  "already owned — the quantity is on the row"],
     ["BUYING",  top,    `scores ${t} or better right now, nothing blocking`],
-    ["CLOSE",  "CLOSE", `under ${t}, but within one volatility re-weight of it`],
+    ["CLOSE",  "CLOSE", `near ${t}: just under it, or reading over it while the engine holds — needs its own score to clear the bar on a later cycle`],
     ["WAITING","WAITING","potential — one thing outstanding, and the row names it"],
     ["NO",     "NO",    "cannot be bought this cycle at any confidence"],
     ["UNSCORED","—",    "not scored this cycle. Not scored is not the same as no"],
