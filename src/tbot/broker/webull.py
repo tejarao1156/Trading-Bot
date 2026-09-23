@@ -1464,20 +1464,41 @@ class WebullBroker(Broker):
 
     def _settle_unknown(self, coid: str, intent: OrderIntent, key: str,
                         ts: dt.datetime) -> PlacedOrder | None:
-        """Try once more to find out what became of an order we lost track of."""
+        """Try once more to find out what became of an order we lost track of.
+
+        A terminal answer is filed the way :meth:`_settle_one` files one --
+        :meth:`_recover`, under the venue's key, and handed back through
+        :meth:`_recovered_answer` -- and never through :meth:`_record`. This is
+        the second road out of the register and it had been left on the old
+        path. A lost order that was still working with a fill on an earlier
+        reconcile had that fill booked by ``Engine._book_discovered`` under
+        ``venue-fill|webull|<coid>``; ``_record`` then returned it here under
+        the engine's key, ``Portfolio.apply_order`` booked it again under
+        ``<engine key>:0``, and the book held 2 against 1 executed. Measured in
+        ``tests/test_settle_unknown_booked_twice.py``.
+
+        So a lost order is booked under one identity for its whole life, the
+        venue's, whichever road settles it. Nothing executed: the order comes
+        back under the engine's key, as before, and the key retires. Something
+        executed: the decision is refused as spent and the next ``reconcile``
+        books the fills, deduplicated against anything it already booked.
+        ``None`` still means the venue could not be read.
+        """
         order = self._poll(coid, intent, key, ts)
-        if order is not None and order.is_terminal:
-            self._forget_unsettled(coid)
-            self._record(order)
-            return order
-        deadline = self._monotonic() + max(
-            MIN_SUBMIT_BUDGET_S, min(self._cycle_budget_s, self._submit_budget_s))
-        order = self._cancel_and_confirm(coid, intent, key, ts, order, deadline)
-        if order is not None and order.is_terminal:
-            self._forget_unsettled(coid)
-            self._record(order)
-            return order
-        return None
+        if order is None or not order.is_terminal:
+            deadline = self._monotonic() + max(
+                MIN_SUBMIT_BUDGET_S,
+                min(self._cycle_budget_s, self._submit_budget_s))
+            order = self._cancel_and_confirm(coid, intent, key, ts, order,
+                                             deadline)
+        if order is None or not order.is_terminal:
+            return None
+        context = self._unsettled_context.get(coid)
+        self._recover(coid, key, replace(
+            order, idempotency_key=_reconciled_key(coid), discovered=True,
+            submitted_at=context.submitted_at if context is not None
+            else order.submitted_at))
+        return self._recovered_answer(key, coid)
 
     def _poll(self, coid: str, intent: OrderIntent, key: str,
               ts: dt.datetime) -> PlacedOrder | None:
