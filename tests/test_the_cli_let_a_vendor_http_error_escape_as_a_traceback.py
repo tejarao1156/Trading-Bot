@@ -141,16 +141,67 @@ def test_fetch_returns_5_and_the_reservation_still_counts_as_spent(
         == [("RESERVED", 2.5, 2.5)]
 
 
-def test_fetch_still_refuses_at_the_ceiling_with_exit_code_4(
-        tmp_path, monkeypatch, capsys):
-    """The new clause must not swallow the budget refusal, which is not an
-    HTTP error and keeps its own code."""
-    monkeypatch.setenv("TBOT_ALLOW_DATABENTO", "1")
-    monkeypatch.setattr(dbmod.DatabentoClient, "estimate_usd",
-                        lambda self, **params: 100.0)
+@pytest.mark.parametrize("second_estimate, expected_rc", [
+    # $7.00 reserves $8.75. On an empty ledger that fits the $10 ceiling, so
+    # only the $2.50 the failed request still holds can push it over.
+    (7.0, 4),
+    # $5.00 reserves $6.25: $2.50 + $6.25 = $8.75 fits, so it must go through.
+    # The refusal above has to come from the ledger, not from the CLI having
+    # become unable to fetch after a vendor error.
+    (5.0, 0),
+])
+def test_a_vendor_error_does_not_free_its_reservation_so_the_ceiling_still_holds(
+        tmp_path, monkeypatch, capsys, second_estimate, expected_rc):
+    """The failed request's reservation must keep counting at the ceiling.
 
-    def must_not_be_called(self, endpoint, params):
-        raise AssertionError("the socket opened past the ceiling")
-    monkeypatch.setattr(dbmod.DatabentoClient, "_get", must_not_be_called)
-    assert cli._fetch(_config(tmp_path), ARGS) == 4
-    assert "refused" in capsys.readouterr().err
+    Catching the HTTP error is the fix; releasing or zeroing the reservation
+    while doing it would be the mistake that makes the ceiling advisory -- the
+    vendor may have served the request, and unknown is not zero. So the
+    operator runs ``fetch``, it dies after the reservation, and they run it
+    again. The second run must be refused with exit code 4 exactly when the
+    failed request's $2.50 is what tips it over, and allowed when it is not.
+
+    Fails with the fix removed (the first run raises), with a clause that
+    frees the reservation (the second run is allowed), and with an over-broad
+    clause placed ahead of ``BudgetExceeded`` (the second run returns 5).
+    """
+    monkeypatch.setenv("TBOT_ALLOW_DATABENTO", "1")
+    cfg = _config(tmp_path)
+    estimates = iter([2.0, second_estimate])
+    monkeypatch.setattr(dbmod.DatabentoClient, "estimate_usd",
+                        lambda self, **params: next(estimates))
+
+    # First run: priced at $2.00, reserved at $2.50, then the vendor times out.
+    _vendor_unreachable(monkeypatch, httpx.ReadTimeout)
+    assert cli._fetch(cfg, ARGS) == 5
+    capsys.readouterr()
+
+    # Second run: the vendor now answers. On a refusal the socket must never
+    # open; on an allowed run it serves a body.
+    opened = []
+
+    def vendor_serves(self, endpoint, params):
+        opened.append(endpoint)
+        req = httpx.Request("GET", f"{dbmod.HIST_BASE}/{endpoint}")
+        return httpx.Response(200, request=req, content=b"ts,bid,ask\n")
+    monkeypatch.setattr(dbmod.DatabentoClient, "_get", vendor_serves)
+    out = tmp_path / "range.csv"
+    rc = cli._fetch(cfg, argparse.Namespace(**{**vars(ARGS), "out": str(out)}))
+    err = capsys.readouterr().err
+    assert rc == expected_rc, err
+
+    conn = connect(cfg["sqlite_path"])
+    try:
+        states = [r["state"] for r in conn.execute(
+            "SELECT state FROM databento_spend ORDER BY id").fetchall()]
+    finally:
+        conn.close()
+    if expected_rc == 4:
+        assert "refused" in err, err
+        assert opened == [], "the socket opened past the ceiling"
+        assert states == ["RESERVED", "REFUSED"]
+        assert not out.exists()
+    else:
+        assert opened == ["timeseries.get_range"]
+        assert states == ["RESERVED", "SETTLED"]
+        assert out.read_bytes() == b"ts,bid,ask\n"
