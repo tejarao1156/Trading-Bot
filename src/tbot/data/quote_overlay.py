@@ -207,15 +207,28 @@ class Overlay:
 
     @property
     def greek_set(self) -> dict[str, float] | None:
-        """The four required greeks plus vega when present, or ``None``."""
+        """The four required greeks plus vega when present, or ``None``.
+
+        Finite is not enough. An implied volatility at or below zero, a
+        negative gamma or a delta beyond +/-1 is not a market -- no solve
+        produces one -- so it is a vendor or parse fault, and the whole set
+        goes with it (whole or not at all). Before this guard an overlay of
+        ``iv=-0.5, delta=7.0, gamma=-3.0`` left as a vendor measurement with
+        ``iv_known=True``. ``theta`` has no sign test: a deep in-the-money
+        European put has a positive one. A negative ``vega`` is dropped on its
+        own, as though unsent, because vega is not required of the set and a
+        fault in it says nothing a required greek does not already say.
+        """
         got = {}
         for name in _REQUIRED_GREEKS:
             value = _finite(getattr(self, name))
             if value is None:
                 return None
             got[name] = value
+        if got["iv"] <= 0 or got["gamma"] < 0 or abs(got["delta"]) > 1:
+            return None
         vega = _finite(self.vega)
-        if vega is not None:
+        if vega is not None and vega >= 0:
             got["vega"] = vega
         return got
 
@@ -268,6 +281,49 @@ def _same_market(quote: OptionQuote, ov: Overlay) -> bool:
             and abs(ask - quote.ask) <= SAME_PRICE_TOLERANCE)
 
 
+def _different_market(quote: OptionQuote, ov: Overlay) -> bool:
+    """Whether the vendor *showed* a price this book does not quote.
+
+    Not the negation of :func:`_same_market`. That one asks for positive
+    agreement on both sides, which is what a size needs: a size is depth AT a
+    price level and means nothing without one. A greek set is a statement
+    about the contract, solved against the vendor's own market, so what
+    refuses it is evidence that the market was a different one -- a vendor
+    price, on either side, beyond the tolerance. A vendor that sent no price
+    at all has shown no such evidence. The one live adapter never produces
+    that overlay -- it drops a vendor row that lacks either side before
+    translating it -- so the case is reachable only from another source or a
+    test, and this module stays ignorant of which venue is asking.
+    """
+    for theirs, ours in ((_finite(ov.bid), quote.bid),
+                         (_finite(ov.ask), quote.ask)):
+        if theirs is not None and abs(theirs - ours) > SAME_PRICE_TOLERANCE:
+            return True
+    return False
+
+
+def _delta_fits_right(quote: OptionQuote, delta: float) -> bool:
+    """A call's delta is never negative and a put's never positive."""
+    if quote.right == "C":
+        return delta >= 0
+    if quote.right == "P":
+        return delta <= 0
+    return True
+
+
+def _open_interest(value: Any) -> float | None:
+    """A count of contracts outstanding, or ``None``.
+
+    Negative or fractional is not a count -- it is a fault, and taking it set
+    ``open_interest_known=True`` on a figure no exchange published. Zero is a
+    real answer (a contract with no exposure) and is kept.
+    """
+    oi = _finite(value)
+    if oi is None or oi < 0 or not oi.is_integer():
+        return None
+    return oi
+
+
 def apply_overlay(snap: ChainSnapshot, overlays: dict[str, Any], *,
                   asked: list[str] | None = None) -> tuple[ChainSnapshot,
                                                            OverlayReport]:
@@ -308,13 +364,30 @@ def apply_overlay(snap: ChainSnapshot, overlays: dict[str, Any], *,
         taken: dict[str, Any] = {}
         sources: list[tuple[str, str]] = []
 
+        # ---- is the vendor even quoting THIS market? -----------------------
+        # Judged BEFORE the greeks, because it decides three things: whether
+        # the vendor's depth may be borrowed and whether its clock may be
+        # believed (both need positive agreement, `same_market`), and whether
+        # its greeks describe our row (refused on a price it SHOWED that we do
+        # not quote, `_different_market`). A vendor at 9.00/9.50 against a
+        # book at 1.40/1.42 is not late -- it is quoting something else, and
+        # its size, its timestamp and its solve are all facts about that other
+        # market. This judgement once sat below the greek branch, so a 9.25-mid
+        # delta of 0.81 and iv of 0.95 were written onto the 1.41 row with
+        # `iv_known=True`, and the row passed `usable_for_repricing`.
+        same_market = _same_market(quote, ov)
+        if not same_market:
+            mismatch += 1
+
         # ---- the greeks, whole or not at all -----------------------------
         # Filled only where this book's own solve produced nothing. `iv <= 0`
         # is exactly that condition: `usable_for_repricing` already treats a
         # zero implied volatility as unusable, and `nasdaq_chain._build` sets
         # delta, gamma and theta to 0.0 on the same branch.
-        if quote.iv <= 0:
+        if quote.iv <= 0 and not _different_market(quote, ov):
             got = ov.greek_set
+            if got is not None and not _delta_fits_right(quote, got["delta"]):
+                got = None
             if got is not None:
                 taken.update(got)
                 # `greek_set` returns all four required greeks or nothing, so
@@ -331,22 +404,15 @@ def apply_overlay(snap: ChainSnapshot, overlays: dict[str, Any], *,
                 greeks += 1
 
         # ---- open interest, which is what most of the greek gap really is --
-        oi = _finite(ov.open_interest)
+        # Not gated on the market: a count of contracts outstanding is a fact
+        # about the contract, not about a price level, and it is T-1 by
+        # clearing on every venue alike.
+        oi = _open_interest(ov.open_interest)
         if not quote.open_interest_known and oi is not None:
             taken["open_interest"] = oi
             taken["open_interest_known"] = True
             sources.append(("open_interest", ov.source))
             ois += 1
-
-        # ---- is the vendor even quoting THIS market? -----------------------
-        # Judged ONCE, for the whole row, because it decides two different
-        # things: whether the vendor's depth may be borrowed, and whether the
-        # vendor's clock may be believed. A vendor at 9.00/9.50 against a book
-        # at 1.40/1.42 is not late -- it is quoting something else, and both
-        # its size and its timestamp are facts about that other market.
-        same_market = _same_market(quote, ov)
-        if not same_market:
-            mismatch += 1
 
         # ---- sizes, each side on its own, at a level both sources quote ---
         # Per side, because `sizes_known` is "bid_size is not None AND
