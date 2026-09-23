@@ -448,6 +448,36 @@ class ConsecutiveLossHalt(DrawdownHalt):
             "acknowledged_days": list(current.acknowledged_days),
         }, reason)
 
+    def land_pending(self) -> bool:
+        """Retry a halt held only in memory, on a cycle that does not arm.
+
+        ``True`` when one reached disk on this call. Silent and cheap on every
+        ordinary cycle, and it never raises.
+
+        :meth:`arm` retries the write only while the streak is still breached,
+        and ``Engine._consecutive_loss_gate`` calls it only then. But while the
+        halt stands the book can still *close* -- exits run -- and one exit in
+        profit on a later day breaks the streak. From that cycle ``arm`` is
+        never called again, so a halt that armed against an unwritable data
+        directory stayed in this process's memory for good: another process
+        read "not halted", the operator had nothing to clear, and a restart
+        lifted a halt that requires a person (BLIND-RUN-A 2026-09-22,
+        survivor 35). The drawdown latch closed the same hole from its own
+        non-arming branch, ``expire_acknowledgement``.
+
+        **``record()`` first, then persist**, for the reason that method gives:
+        ``record()`` is what notices an operator's clear written by a second
+        process and drops the memory latch. Persisting first would write the
+        stale latch back over the clear.
+        """
+        try:
+            self.record()
+            return self._persist_pending()
+        except Exception:
+            log.exception("the %s held in memory could not be retried; it is "
+                          "asked again next cycle", self.what)
+            return False
+
     def clear(self, *, by: str = "operator",
               now: dt.datetime | None = None) -> bool:
         """The operator's act. ``False`` if nothing was halted.
