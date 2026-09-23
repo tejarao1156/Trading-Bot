@@ -783,6 +783,61 @@ class Engine:
     leaves the book. Read by :meth:`exit_findings`.
     """
 
+    _unsent_exit_cycles: dict[str, tuple[int, str]] = field(default_factory=dict)
+    """Consecutive cycles the rules wanted out and no sell reached the venue.
+
+    The third sibling of :attr:`_unfilled_exit_cycles` and
+    :attr:`_deferred_exit_cycles`, for the routes neither of them sees: no
+    quote to build the sell from, a ``submit`` that raised, and an exit held
+    back because an earlier one's fate is unknown (see
+    :attr:`_exit_outcome_unknown`). Each of those wrote one ``log.info`` line
+    through ``_log_exit`` and nothing else -- a triggered stop that could not be
+    sent repeated every cycle while ``last_exit_look`` showed the ordinary rule
+    reason, as though it were being handled (BLIND-RUN-A 2026-09-22,
+    survivor 6).
+
+    OCC -> (count, the latest reason). Any cycle on which the position takes
+    another branch ends the run, so the count is honestly consecutive. Dropped
+    when the position leaves the book. **Across a restart:** gone, and
+    rebuilt from zero -- the condition, if it persists, is found again within
+    :data:`UNFILLED_EXIT_CYCLES` cycles. **Reader:** :meth:`exit_findings`,
+    once a cycle into ``result.errors`` -- the rejection table,
+    ``/api/blockers`` and ``shadow.DESK_BLOCKED_MARKERS``, which matches the
+    ``EXIT NOT SENT`` it writes.
+    """
+
+    _exit_outcome_unknown: set[str] = field(default_factory=set)
+    """Contracts whose last exit ``submit`` raised, until the venue is clear.
+
+    ``WebullBroker.submit`` raises "was sent and its outcome is unknown" when
+    the place, every poll and the cancel all fail, and that order may still be
+    working. Its refusal of a second placement is per client order id, and the
+    exit key carries the limit, so a one-cent move in the bid is a new id: a
+    second SELL_TO_CLOSE went out beside the first. With the standing-sell
+    switch off -- the live state -- ``_release_before_exit`` returns at once and
+    the contract-level question was never asked (BLIND-RUN-A 2026-09-22,
+    survivor 3).
+
+    So a contract in here is not sold again until ``resting_sell_on_contract``
+    positively says no sell rests on it. Any exception marks it, including a
+    refusal that sent nothing: the cost of that is one read of the open book on
+    the next exit, and a false negative is a naked short. A broker with no such
+    read is this process, and nothing it placed outlives a raise.
+
+    Memory only. **Across a restart** the adapter's own unsettled register is
+    lost as well, and the order it described reaches this book through
+    ``reconcile`` as a discovered one; a still-working order after a restart is
+    not covered here, and that is stated rather than implied.
+    """
+
+    _exit_stage_findings: list[str] = field(default_factory=list)
+    """Conditions the exit stage found this cycle, drained by :meth:`exit_findings`.
+
+    The same queue shape as :attr:`_late_venue_findings`, for findings that are
+    re-established every cycle they hold rather than events: a ``BOOK SHORT``
+    is appended on each cycle the book is short and drained on each read.
+    """
+
     _no_bid_cycles: dict[str, int] = field(default_factory=dict)
     """Consecutive open-session cycles a held contract has had no bid.
 
@@ -1482,7 +1537,15 @@ class Engine:
             # not from the clock: `list_order_history` can report an order from
             # a previous session, and charging that against today's budget would
             # spend a day that is already over.
-            self._charge_discovered_entry(pending, now)
+            #
+            # One order is one trade however many reconciles it takes to fill.
+            # Asked before anything below books, so "anything of this order
+            # already in the book" still means an earlier cycle's booking.
+            first_booking = not any(
+                self.portfolio.booked_under(f"{base}:{i}")
+                for i in range(len(order.fills)))
+            self._charge_discovered_entry(pending, now,
+                                          count_trade=first_booking)
             fill_keys: list[str | None] = [None] * len(fills)
             for i, _f in pending:
                 # Qualified by the cumulative this leg reaches, so a later,
@@ -1534,6 +1597,19 @@ class Engine:
             delta = cumulative - booked
             if delta <= 0:
                 continue
+            # A whole number of contracts is an ``int``. ``booked`` starts as
+            # a float and key tails parse as floats, so this delta was always
+            # one -- ``2 - 0.0`` is ``2.0`` -- and it flowed into
+            # ``Position.quantity`` and then into the exit's
+            # ``OrderIntent.quantity``, which the venue payload spells with
+            # ``str()``: a sell of "2.0" contracts, and an exit key spelled
+            # ``|2.0|`` live against ``|2|`` after a restart, which is two
+            # client order ids for one decision (BLIND-RUN-A 2026-09-22,
+            # survivor 4). A fractional delta is left exactly as it was: no
+            # listed option trades in fractions, and rounding a quantity the
+            # venue reported would be inventing one.
+            if float(delta).is_integer():
+                delta = int(delta)
             sign = 1 if f.quantity > 0 else -1
             out.append((i, replace(f, quantity=sign * delta)))
         return out
@@ -1695,7 +1771,8 @@ class Engine:
         return replace(fill, spread_at_fill=float(spread), spread_estimated=True)
 
     def _charge_discovered_entry(self, pending: list[tuple[int, Fill]],
-                                 now: dt.datetime) -> None:
+                                 now: dt.datetime, *,
+                                 count_trade: bool = True) -> None:
         """Charge a discovered *entry* against the day it was actually spent.
 
         R16's daily budget and the trade count restrain new risk, and a position
@@ -1703,6 +1780,13 @@ class Engine:
         day is the fill's own Eastern date rather than ``now``: the venue's
         history can report an order from a previous session, and charging that
         against today's budget would spend a day that is already over.
+
+        ``count_trade`` is ``False`` for an order this book has already booked
+        part of. The spend is per contract and is charged on every delta; the
+        trade count is per *order*, and charging it per delta counted a buy of
+        2 that filled 1 then 2 across two reconciles as two trades, closing the
+        daily trade limit early by one per growth (BLIND-RUN-A 2026-09-22,
+        survivor 9).
         """
         debit = sum(f.price * 100.0 * f.quantity for _i, f in pending
                     if f.quantity > 0)
@@ -1710,7 +1794,7 @@ class Engine:
             return
         day = next((market_date(f.filled_at) for _i, f in pending
                     if f.quantity > 0), market_date(now))
-        self._charge_entry(debit, day)
+        self._charge_entry(debit, day, count_trade=count_trade)
 
     def _note_discovery(self, result: CycleResult, order: PlacedOrder,
                         fill: Fill, key: str) -> None:
@@ -1765,7 +1849,9 @@ class Engine:
     # * :meth:`_check_venue_interlock`, once a cycle after reconcile, names
     #   every stranded position whether or not anything wants to trade it.
     # * :meth:`_venue_refusal`, on the entry and exit paths, refuses before
-    #   `broker.submit` is reached at all.
+    #   `broker.submit` is reached at all -- and on the standing-sell path,
+    #   before `protect` or `reprice_protection`, which place and amend sells
+    #   too and were the one route it did not cover.
     # * `Portfolio.apply_fill`, which raises rather than book a fill whose
     #   venue is not the position's, so a broker that lies about its own name
     #   still cannot write a phantom close.
@@ -2043,6 +2129,9 @@ class Engine:
             self._unfilled_exit_cycles.pop(occ, None)
         for occ in [o for o in self._deferred_exit_cycles if o not in held_now]:
             self._deferred_exit_cycles.pop(occ, None)
+        for occ in [o for o in self._unsent_exit_cycles if o not in held_now]:
+            self._unsent_exit_cycles.pop(occ, None)
+        self._exit_outcome_unknown &= held_now
         for pos in list(self.portfolio.open_positions):
             # Per position, not per stage.
             #
@@ -2056,7 +2145,41 @@ class Engine:
             # stage is recorded and the loop continues. It has to hold per
             # position too, because the exit stage exists precisely for when
             # things are going wrong.
+            #
+            # **Each run counter counts its own branch, consecutively.** Taken
+            # off here and put back only by the branch it counts, so any other
+            # outcome for this position this cycle ends the run. The interlock's
+            # counter used to be reset only by a successful release or the
+            # position leaving the book, so "EXIT NOT SENT ... the rules want
+            # out of it" went on being served every cycle after the rules said
+            # hold (BLIND-RUN-A 2026-09-22, survivor 8).
+            held_back = self._deferred_exit_cycles.pop(pos.occ_symbol, 0)
+            unsent = self._unsent_exit_cycles.pop(pos.occ_symbol, (0, ""))[0]
             try:
+                if pos.quantity < 0:
+                    # **This bot only ever sells to close.** A short in this
+                    # book is a ledger inconsistency -- an over-sell replayed
+                    # by `rebuild_portfolio`, whose `apply_fill` opens the
+                    # other side with the remainder -- and never a position to
+                    # manage. `should_exit` read it as a long, a gain on the
+                    # short fired as a stop, and a SELL of abs(quantity) went
+                    # out: the book went from -1 to -2 and the line said
+                    # "closed" (BLIND-RUN-A 2026-09-22, survivor 2). Nothing
+                    # is evaluated and nothing is sent; it is said every cycle
+                    # it stands.
+                    short = (
+                        f"BOOK SHORT: this book holds {pos.quantity} "
+                        f"{pos.occ_symbol} at {pos.venue or VENUE_UNKNOWN}. "
+                        f"This bot only sells to close, so no exit is "
+                        f"evaluated or sent against it; reconcile the "
+                        f"position by hand against the venue, which is "
+                        f"authoritative about what exists.")
+                    self.last_exit_look[pos.occ_symbol] = ("BOOK SHORT", short)
+                    self._exit_stage_findings.append(short)
+                    self._log_exit(closed, pos, None,
+                                   "REFUSED: BOOK SHORT; this bot only sells "
+                                   "to close")
+                    continue
                 quote = by_symbol.get(pos.occ_symbol)
                 mark = marks.get(pos.occ_symbol)
                 # Computed once and used twice, which is the whole point.
@@ -2125,6 +2248,10 @@ class Engine:
                 if quote is None:
                     # Nothing to price the exit against. Recorded rather than
                     # silently skipped: an unclosable position is a real problem.
+                    # And counted, because recorded was not read. See
+                    # `_unsent_exit_cycles`.
+                    self._unsent_exit_cycles[pos.occ_symbol] = (
+                        unsent + 1, "no quote to sell against")
                     self._log_exit(closed, pos, decision, "no quote to sell against")
                     continue
                 intent = OrderIntent(
@@ -2166,6 +2293,28 @@ class Engine:
                         f"{getattr(self.broker, 'venue', None) or VENUE_UNKNOWN}",
                         venue=pos.venue)
                     continue
+                # **Not beside an exit whose fate is unknown.** See
+                # `_exit_outcome_unknown`. Before the release, so a standing
+                # sell is not withdrawn on a cycle that is not going to sell.
+                if pos.occ_symbol in self._exit_outcome_unknown:
+                    resting = self._resting_on_contract(self.broker,
+                                                        pos.occ_symbol)
+                    if resting is False:
+                        self._exit_outcome_unknown.discard(pos.occ_symbol)
+                    else:
+                        waiting = (
+                            "an earlier exit on this contract raised at submit "
+                            "and its outcome is unknown, and "
+                            + ("the venue still shows a sell resting on it"
+                               if resting else
+                               "the venue's open orders could not be read")
+                            + "; no second sell is sent beside one that may "
+                            "still be live")
+                        self._unsent_exit_cycles[pos.occ_symbol] = (
+                            unsent + 1, waiting)
+                        self._log_exit(closed, pos, decision,
+                                       f"NOT SENT: {waiting}")
+                        continue
                 # **The standing sell comes off before ours goes on.**
                 #
                 # A venue-resident STOP_LOSS_LIMIT and this exit are two sells
@@ -2185,11 +2334,9 @@ class Engine:
                     # Counted, because an exit that is never submitted leaves
                     # no order for `_count_the_non_fill` to see. See
                     # `_deferred_exit_cycles`.
-                    self._deferred_exit_cycles[pos.occ_symbol] = (
-                        self._deferred_exit_cycles.get(pos.occ_symbol, 0) + 1)
+                    self._deferred_exit_cycles[pos.occ_symbol] = held_back + 1
                     self._log_exit(closed, pos, decision, blocked)
                     continue
-                self._deferred_exit_cycles.pop(pos.occ_symbol, None)
                 key = self._idempotency_key(intent, now, kind="exit",
                                             round_trip=pos.opened_at)
                 try:
@@ -2254,8 +2401,18 @@ class Engine:
                     # one that refused it. The position's own venue answers a
                     # different question here and would name the wrong party if
                     # the two ever differed.
-                    self._log_exit(closed, pos, decision,
-                                   f"submit failed: {type(exc).__name__}",
+                    #
+                    # The message, not only the class. The adapter raises three
+                    # different BrokerErrors here -- no time left and nothing
+                    # sent; an earlier order may still be live; the decision
+                    # already filled -- and their remedies are opposite. The
+                    # sibling branch below and the entry path already kept it
+                    # (BLIND-RUN-A 2026-09-22, survivor 10).
+                    failed = f"submit failed: {type(exc).__name__}: {exc}"
+                    self._exit_outcome_unknown.add(pos.occ_symbol)
+                    self._unsent_exit_cycles[pos.occ_symbol] = (unsent + 1,
+                                                                failed)
+                    self._log_exit(closed, pos, decision, failed,
                                    venue=getattr(self.broker, "venue", None))
             except Exception as exc:
                 log.exception("exit check failed for %s; other positions "
@@ -2325,6 +2482,8 @@ class Engine:
         # once, on the cycle it happened.
         out.extend(self._late_venue_findings)
         self._late_venue_findings.clear()
+        out.extend(self._exit_stage_findings)
+        self._exit_stage_findings.clear()
         for occ, n in sorted(self._unfilled_exit_cycles.items()):
             if n < UNFILLED_EXIT_CYCLES:
                 continue
@@ -2344,6 +2503,17 @@ class Engine:
                 f"could not be confirmed withdrawn. The position is still "
                 f"covered by that protective order and by nothing else, and "
                 f"the rules want out of it.")
+        for occ, (n, why) in sorted(self._unsent_exit_cycles.items()):
+            if n < UNFILLED_EXIT_CYCLES:
+                continue
+            # The third route, and the quietest: no order, no interlock, one
+            # log.info line a cycle. "EXIT NOT SENT" on purpose -- it is the
+            # phrase `shadow.DESK_BLOCKED_MARKERS` reads as "the desk wanted
+            # out and could not get out", which is exactly this.
+            out.append(
+                f"EXIT NOT SENT: {occ} -- the rules want out of it and no sell "
+                f"has reached the venue on {n} consecutive cycles. Latest "
+                f"reason: {why}. It is still open and still at risk.")
         return out
 
     @staticmethod
@@ -2362,6 +2532,15 @@ class Engine:
         different remedies, so they are different sentences.
         """
         if order.fills:
+            # By quantity, not by the presence of a fill. A 2-lot stop that
+            # sold 1 and had the remainder cancelled read "closed" with the
+            # book still holding 1 (BLIND-RUN-A 2026-09-22, survivor 7).
+            sold = sum(abs(f.quantity) for f in order.fills)
+            asked = order.intent.quantity
+            if asked and sold < asked:
+                return (f"PARTIAL: {sold:g} of {asked} sold; the remainder was "
+                        f"cancelled and the rest of the position is still "
+                        f"open")
             return "closed"
         if order.reject_reason:
             return f"REFUSED by the venue: {order.reject_reason}"
@@ -2835,6 +3014,30 @@ class Engine:
            instead, and a read that fails is UNKNOWN and places nothing.
         """
         occ = pos.occ_symbol
+        if pos.quantity <= 0:
+            # A SELL_TO_CLOSE against a lot this book is short is a second
+            # short. `_arm_protection` always skipped this; `_maintain_one`
+            # did not, and asked the venue for a sell of abs(-1) on a replayed
+            # over-sell (BLIND-RUN-A 2026-09-22, survivor 2). The exit stage
+            # names the BOOK SHORT every cycle it stands.
+            result.errors.append(
+                f"NO STANDING SELL for {occ}: the book holds {pos.quantity}, "
+                f"and this bot only sells to close.")
+            return
+        if self._venue_refusal(occ) is not None:
+            # **The third submit path, and it had no venue check.** Entries and
+            # exits refuse before `submit` when the lot is held somewhere this
+            # broker is not; `protect` did not, so in the same cycle the
+            # interlock said "no order for this contract is submitted" a
+            # STOP_LOSS_LIMIT sell was placed at a venue that does not hold
+            # the lot (BLIND-RUN-A 2026-09-22, survivor 5). The VENUE MISMATCH
+            # line itself is already in this cycle's record.
+            result.errors.append(
+                f"NO STANDING SELL for {occ}: the lot is held at "
+                f"{pos.venue or VENUE_UNKNOWN} and this process is wired to "
+                f"{getattr(broker, 'venue', None) or VENUE_UNKNOWN}; a "
+                f"standing sell goes only to the venue that holds the lot.")
+            return
         coid = self._protective_id(broker, pos.occ_symbol, pos.opened_at)
         if coid is None:
             return
@@ -3085,6 +3288,14 @@ class Engine:
             # Already at or above where the rules want it. A replace that
             # changes nothing is a round trip and a chance for the order to come
             # back rejected rather than amended.
+            return
+        if self._venue_refusal(occ) is not None:
+            # Amending a sell is sending one. Same gate as `_place_protection`,
+            # and the order is left exactly where it rests.
+            result.errors.append(
+                f"the standing sell for {occ} is not repriced: the lot is held "
+                f"at {pos.venue or VENUE_UNKNOWN} and this process is wired to "
+                f"{getattr(broker, 'venue', None) or VENUE_UNKNOWN}.")
             return
         reading = broker.reprice_protection(occ, pos.opened_at, stop, limit)
         self.protection[occ] = reading
@@ -3407,6 +3618,14 @@ class Engine:
             # and shut a whole undrawn $500 float on its first cycle.
             if streak.breached:
                 self.consecutive_loss_halt.arm(streak, dt.datetime.now(dt.UTC))
+            else:
+                # The other end of the episode, as `_drawdown_gate` has it.
+                # While the halt stands exits still run, and one that closes in
+                # profit breaks the streak -- after which `arm` is never called
+                # again, and it was the only thing that retried a write the
+                # data directory refused. A halt held in memory then never
+                # reached disk and a restart lifted it.
+                self.consecutive_loss_halt.land_pending()
             record = self.consecutive_loss_halt.record()
         except Exception as exc:
             log.exception("the consecutive losing days halt could not be read")
@@ -4238,7 +4457,8 @@ class Engine:
                         f"{order.idempotency_key}:{i}"))
         self._charge_entry(debit, market_date(now))
 
-    def _charge_entry(self, debit: float, day: dt.date) -> None:
+    def _charge_entry(self, debit: float, day: dt.date, *,
+                      count_trade: bool = True) -> None:
         """Put one entry's premium on one Eastern day's ledger.
 
         Split out of :meth:`_record_entry` so venue fill discovery can charge a
@@ -4250,7 +4470,8 @@ class Engine:
         if debit <= 0:
             return
         self._observe_day(day)
-        self._entries_by_day[day] = self._entries_by_day.get(day, 0) + 1
+        if count_trade:
+            self._entries_by_day[day] = self._entries_by_day.get(day, 0) + 1
         if day not in self._unmeasured_days:
             self._spend_by_day[day] = self._spend_by_day.get(day, 0.0) + debit
 
