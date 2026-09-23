@@ -398,18 +398,26 @@ def classify_timing(cluster: NewsCluster, *, now: dt.datetime | None = None,
     if _FORWARD_LOOKING.search(titles):
         return Timing.SCHEDULED
 
-    # Inside a known window, even an unusual-looking headline is coloured by the
-    # event everyone is waiting for. Class first: it is a set membership, while
-    # the window test walks the whole schedule.
-    if cluster.event_class in SCHEDULED_CLASSES and any(
-        e.contains(now) for e in schedule
-    ):
-        return Timing.SCHEDULED
-
     if cluster.event_class in SCHEDULED_CLASSES:
         return Timing.SCHEDULED
     if cluster.event_class in UNSCHEDULED_CLASSES:
         return Timing.UNSCHEDULED
+
+    # Inside a known window, a headline the classifier could not place is
+    # coloured by the event everyone is waiting for -- the job `MACRO_NOTE`
+    # gives the macro calendar. Until 2026-09-23 this branch tested
+    # SCHEDULED_CLASSES, which the line after it returned anyway, so it was
+    # dead and timing ignored the calendar entirely: an UNCLASSIFIED story
+    # three days before earnings or on an FOMC afternoon came back UNKNOWN.
+    # A class known to arrive without warning is decided above and is not
+    # overturned by the date; a recall in earnings week is still a surprise.
+    #
+    # It changes no order. Both callers pass this `now` to `is_in_event_window`
+    # as well, and `explain` blocks on the window alone, so every cluster this
+    # recolours was already BLOCKED -- pinned by
+    # `test_reading_the_calendar_refuses_no_trade_that_was_not_already_refused`.
+    if any(e.contains(now) for e in schedule):
+        return Timing.SCHEDULED
     return Timing.UNKNOWN
 
 
