@@ -693,8 +693,16 @@ def _is_rich(vols: dict[dt.date, VolReading] | None, expiry: dt.date) -> bool:
 def select_contract(snapshot: ChainSnapshot, reading: DriveReading, *,
                     asof: dt.date, config: dict,
                     vols: dict[dt.date, VolReading] | None = None,
+                    budget: float | None = None,
                     ) -> OptionQuote | None:
     """The one contract the lab may buy on this drive, or ``None``.
+
+    ``budget`` can only TIGHTEN :func:`lab_budget`, never loosen it: the caller
+    passes what the account can actually pay (``affordable_cap``, live float
+    equity) and the tighter of the two is used. ``lab_budget`` alone is built
+    from the declared capital, so on a drawn-down book it picked the one
+    contract R2 then refused, and the drive -- which offers exactly one --
+    traded nothing while a contract the account could buy sat in the band.
 
     Every hard constraint is applied **before** anything is compared: expiry
     floor and cap, side, liquidity, the delta band and the lab budget. Ranking
@@ -778,7 +786,11 @@ def select_contract(snapshot: ChainSnapshot, reading: DriveReading, *,
         return None
 
     right = "C" if reading.direction == "up" else "P"
-    budget = lab_budget(config)
+    # `lab_budget` FIRST: `min` keeps its first argument unless a later one is
+    # strictly less, so a NaN from a broken equity read falls back to the lab
+    # budget rather than admitting every ask (`ask * 100 > nan` is False).
+    budget = (lab_budget(config) if budget is None
+              else min(lab_budget(config), float(budget)))
     delta_lo = float(config["single_leg_delta_min"])
     delta_hi = float(config["single_leg_delta_max"])
     max_dte = int(config.get("max_dte", 45))

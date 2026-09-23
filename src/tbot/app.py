@@ -69,6 +69,7 @@ from tbot.compute.marketview import (
 from tbot.compute.opening_drive import (
     OPENING_DRIVE_CONFIDENCE,
     OpeningDriveLog,
+    lab_budget,
     read_drive,
     select_contract,
 )
@@ -2639,8 +2640,24 @@ def _opening_drive_intents(
     # strategy and the venue, since R10 is inert while `RuleContext` is built
     # without `front_iv` or `baseline_iv`.
     vols = view.vols if view is not None else None
+    # ONE budget, applied twice: to the contract chosen and to the price
+    # offered for it. It used to be two. `select_contract` checked the recorded
+    # ask against `lab_budget` ($125 on a $1,000 float) and `entry_limit` was
+    # handed the DESK's `max_cost_per_contract` ($250), so a shifted mark raised
+    # the limit past the budget with nothing left to refuse it. Live ledger
+    # 2026-09-17T15:59:44: recorded 1.22 raised to 1.48, filled at $1.46 --
+    # $146 against $125. Nothing downstream reads `lab_budget`.
+    #
+    # And the tighter of that and `affordable_cap`, which is live float equity
+    # -- the number R2 sizes off. `lab_budget` is built from the declared
+    # capital, so on a drawn-down book the drive picked its single contract
+    # against a budget R2 then refused. `affordable_cap` never raises, and
+    # `lab_budget` reads the same keys `select_contract` always read.
+    budget = min(lab_budget(config),
+                 affordable_cap(config, getattr(state, "portfolio", None),
+                                getattr(state, "marks", None)))
     quote = select_contract(snapshot, reading, asof=asof, config=config,
-                            vols=vols)
+                            vols=vols, budget=budget)
     if quote is None:
         result.errors.append(
             f"{reading.describe()}, and no contract in the nearest expiries is "
@@ -2659,12 +2676,23 @@ def _opening_drive_intents(
     # `marketable_limit("buy")` first and keeps its refusals whole, so this is
     # strictly the same gate plus the correction -- and pricing this path any
     # other way than the news path is the drift the docstring above forbids.
-    el = entry_limit(rp, view.mark(quote.occ_symbol) if view is not None else None,
-                     max_cost=config.get("max_cost_per_contract"))
+    mark = view.mark(quote.occ_symbol) if view is not None else None
+    el = entry_limit(rp, mark, max_cost=budget)
     if el is None:
-        # A normal outcome, not an error: the market is asking above fair value.
-        result.errors.append(f"{reading.describe()}, and {quote.occ_symbol} is "
-                             f"offered above fair value")
+        # A normal outcome, not an error. Two different ones, though, and the
+        # operator reading this line needs to know which: a limit refused by
+        # the budget is not a market asking above fair value. Clamping it to
+        # the budget instead would rest below the live ask and never fill.
+        over = entry_limit(rp, mark)
+        if over is not None:
+            result.errors.append(
+                f"{reading.describe()}, and {quote.occ_symbol}'s {over.basis} "
+                f"limit ${over.price * 100.0:.2f} is over the drive's "
+                f"${budget:.2f} budget")
+        else:
+            result.errors.append(f"{reading.describe()}, and "
+                                 f"{quote.occ_symbol} is offered above fair "
+                                 f"value")
         return []
     limit = el.price
     friction = quote.round_trip_friction()
