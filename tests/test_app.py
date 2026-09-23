@@ -395,7 +395,7 @@ def test_a_veto_on_the_news_leaves_the_chart_thesis_standing(snapshot, tmp_path,
 
         consulted = []
 
-        def _chart(chart, accuracy):
+        def _chart(chart, accuracy, **_ceiling_and_blackout):
             consulted.append("chart")
             return explain(0.20, direction="down", timing="unscheduled",
                            components={}, sources=["chart"], data=None)

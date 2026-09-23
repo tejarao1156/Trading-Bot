@@ -51,8 +51,12 @@ beside them.
 from __future__ import annotations
 
 import dataclasses
+import datetime as dt
 import logging
+import math
+from collections.abc import Mapping
 
+from tbot.compute.conviction import INSTRUMENT_READ_BY
 from tbot.compute.decision import apply_volatility, rank_contracts, sized_for_level
 from tbot.compute.marketview import MarketView, entry_limit
 from tbot.compute.money_gate import real_money_refusal
@@ -127,6 +131,8 @@ def propose_signal_desk(
     level,
     venue_is_remote: bool | None,
     readings_out: list | None = None,
+    last_fired: Mapping[str, tuple[dt.datetime, str]] | None = None,
+    refire_min_gap_min: float = 0.0,
 ) -> tuple[list[OrderIntent], str | None]:
     """Run every live signal once, independent of the news/chart thesis.
 
@@ -147,6 +153,14 @@ def propose_signal_desk(
     ("a cycle never raises"); the caller wraps this function itself as a
     second line of the same defence, so a defect here can cost this desk's
     own candidates and nothing else this cycle proposes.
+
+    ``last_fired`` is ``{tag: (filled_at, direction)}`` for this session's
+    fills, and ``refire_min_gap_min`` the gap a same-direction re-fire of one
+    tag must wait. Without it one RSI state was bought on three consecutive
+    60-second cycles (2026-09-18 14:16/14:17/14:18, one contract, keys that
+    differed only by a cent of limit) and the learning loop graded the three
+    lots as three independent observations. A different direction is new
+    information and is never held; ``None`` holds nothing.
     """
     if not bool(config.get("signal_desk_enabled", True)):
         return [], None
@@ -206,7 +220,7 @@ def propose_signal_desk(
             # recorded confidence stays the signal's own, uncapped claim.
             if float(getattr(reading, "ceiling", 1.0)) > level_ceiling:
                 reading = dataclasses.replace(reading, ceiling=level_ceiling)
-            cleared = (min(reading.confidence, getattr(reading, "ceiling", 1.0))
+            cleared = (_actable(reading, chart_cap=chart_cap)
                        >= act_threshold)
             reports.append(
                 f"{tag}: {reading.direction} {reading.confidence:.2f}"
@@ -223,6 +237,12 @@ def propose_signal_desk(
                     (tag, reading.direction, float(reading.confidence),
                      bool(cleared)))
             if not cleared:
+                continue
+            held = _refire_held(tag, reading.direction, now=view.now,
+                                last_fired=last_fired,
+                                min_gap_min=refire_min_gap_min)
+            if held is not None:
+                reports[-1] += f" (held: {held})"
                 continue
             if gate_refusal is not None:
                 # Read, reported, and stopped here -- never silently, and
@@ -244,11 +264,88 @@ def propose_signal_desk(
             if intent is not None:
                 intents.append(intent)
 
+    intents = _rotated(intents, now=view.now)
     prefix = "signal desk"
     if gate_refusal is not None:
         prefix += f" (paper-only, money-gated: {gate_refusal})"
     note = f"{prefix}: " + "; ".join(reports) if reports else None
     return intents, note
+
+
+def _actable(reading, *, chart_cap: float) -> float:
+    """The confidence ``score_contract`` can actually act on for this reading.
+
+    The ladder's ceiling, and -- for a reading whose instrument is the chart --
+    the chart cap, which ``combine_paths`` applies through
+    ``held_under_chart_cap`` before anything is ranked. The desk used to clear
+    on the raw number: with live money the cap is at most 0.8 of the bar
+    (0.32 against 0.40), so momentum and negative_gamma, both chart reads,
+    were reported and recorded as having cleared (`signal_reading.acted_on`
+    7 of 7) while no contract they scored could ever be actionable.
+    """
+    value = min(float(reading.confidence),
+                float(getattr(reading, "ceiling", 1.0)))
+    carried = getattr(reading, "carried_by", "news") or "news"
+    if INSTRUMENT_READ_BY.get(carried, carried) == "chart":
+        cap = float(chart_cap)
+        if not math.isfinite(cap) or cap <= 0.0:
+            return 0.0              # `combine_paths` refuses outright here
+        value = min(value, cap)
+    return value
+
+
+def _refire_held(tag: str, direction: str, *, now: dt.datetime,
+                 last_fired: Mapping[str, tuple[dt.datetime, str]] | None,
+                 min_gap_min: float) -> str | None:
+    """Why this tag may not fire again yet, or ``None`` if it may.
+
+    Same rule as ``OpeningDriveLog.blocked``: firing again on the same reading
+    is not a second observation, it is the first one in double size. A fill in
+    the other direction is new information and is never held.
+    """
+    if not last_fired or min_gap_min <= 0.0:
+        return None
+    prior = last_fired.get(tag)
+    if prior is None:
+        return None
+    at, prior_direction = prior
+    if prior_direction != direction:
+        return None
+    try:
+        since = (now - at).total_seconds() / 60.0
+    except (TypeError, ValueError):
+        # A stamp that cannot be compared cannot be shown to be old enough.
+        return "the last fill's time cannot be compared with this cycle's"
+    if since < min_gap_min:
+        return (f"filled {direction} {since:.0f}m ago; a re-entry on the same "
+                f"reading needs {min_gap_min:.0f}m")
+    return None
+
+
+def _rotated(intents: list[OrderIntent], *, now: dt.datetime) -> list[OrderIntent]:
+    """This cycle's intents with the signal order rotated by the minute.
+
+    Two tags that agree pick the same contract at the same limit, and the
+    engine's per-tick dedupe keeps the FIRST -- which was always the earlier
+    name in ``LIVE_SIGNALS``, so a later tag collected fills only on cycles its
+    predecessors were silent and its graded record measured list position,
+    not merit. Rotated deterministically on the clock, so a cycle is still
+    reproducible from its inputs and a mirror stays beside its parent.
+    """
+    if len(intents) < 2:
+        return intents
+    n = len(LIVE_SIGNALS)
+    try:
+        offset = int(now.timestamp() // 60) % n
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return intents
+    rank = {name: (i - offset) % n for i, name in enumerate(LIVE_SIGNALS)}
+
+    def key(intent: OrderIntent) -> int:
+        tag = str((intent.meta or {}).get("strategy", ""))
+        return rank.get(tag.removesuffix("_inverted"), n)
+
+    return sorted(intents, key=key)
 
 
 def _best_intent(reading, *, tag: str, rows: list, view: MarketView,
@@ -337,7 +434,15 @@ def _best_intent(reading, *, tag: str, rows: list, view: MarketView,
                 "limit_basis": el.basis,
                 "limit_recorded": el.recorded,
                 "limit_shift": el.shift,
-                "confidence": reading.confidence,
+                # The confidence the desk ACTED on -- the scored,
+                # volatility-weighted `sig.confidence` that made the contract
+                # actionable -- exactly as the news path, the opening drive and
+                # the lab books record theirs. It used to be the raw reading,
+                # so `record_decision` and the learning loop's calibration
+                # bands put desk trades on a different, higher scale (0.76
+                # recorded against 0.7151 scored). The reading stays, named.
+                "confidence": sig.confidence,
+                "reading_confidence": reading.confidence,
                 "agreement": sig.agreement,
                 "headline": f"signal desk: {tag} reads {reading.direction} "
                            f"{reading.confidence:.2f}",
