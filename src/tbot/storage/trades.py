@@ -258,7 +258,22 @@ def record_order(conn: sqlite3.Connection, order: PlacedOrder, *,
                  order.venue),
             )
             limit_price = limit_placed_by_us(order)
+            # The key each fill was booked under. The submit path books
+            # "{idempotency_key}:{leg}", and so does this by default. Venue
+            # discovery books a cumulative's *delta* under
+            # "{base}:{leg}:{cumulative}" and says so on the order
+            # (`engine.DiscoveredBooking.fill_keys`); writing its fills under
+            # the unqualified key dropped a remainder's row onto the partial's
+            # and made a replay unable to rebuild the book. `None` is a leg
+            # that booking did not apply, and nothing is written for it.
+            booked_as = getattr(order, "fill_keys", None)
             for i, fill in enumerate(order.fills):
+                if booked_as is None:
+                    fill_key = f"{order.idempotency_key}:{i}"
+                else:
+                    fill_key = booked_as[i] if i < len(booked_as) else None
+                    if fill_key is None:
+                        continue
                 cid = _contract_id(conn, fill.occ_symbol, underlying, now)
                 if cid is None:
                     continue
@@ -272,7 +287,7 @@ def record_order(conn: sqlite3.Connection, order: PlacedOrder, *,
                     (order.order_id, cid, fill.quantity, fill.price, fill.fees,
                      fill.spread_at_fill, fill.repriced_estimate,
                      fill.filled_at.isoformat(),
-                     f"{order.idempotency_key}:{i}", fill.venue,
+                     fill_key, fill.venue,
                      # Stored so a replay cannot launder an estimate into a
                      # measurement. The column may not exist on an archived
                      # ledger opened by a script that never migrated, which is
@@ -588,7 +603,9 @@ def rebuild_portfolio(conn: sqlite3.Connection, starting_cash: float):
     applied = 0
     refused: list[str] = []
     for _order_id, key, fill in load_fills(conn):
-        # The stored key itself, which is already "{idempotency_key}:{leg}".
+        # The stored key itself, which is already "{idempotency_key}:{leg}" --
+        # or, for a venue-discovered delta, "{base}:{leg}:{cumulative}", the
+        # key the live book used (`engine.DiscoveredBooking`).
         # Rebuilding it from the order id would reintroduce the per-process
         # counter the live path no longer uses, and the two sides would then
         # disagree about what has already been applied.

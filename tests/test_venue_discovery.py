@@ -558,7 +558,10 @@ def test_a_discovered_fill_replays_identically_after_a_restart(ledger):
     rows = load_fills(ledger)
     assert [(k, f.occ_symbol, f.quantity, f.price, f.venue, f.spread_estimated)
             for _oid, k, f in rows] == [
-        (f"{base}:0", OCC, 1, 1.22, "webull", True)], \
+        # Under the key the book used -- qualified by the cumulative -- so a
+        # replay holds what the live book holds. See
+        # test_a_discovered_remainder_reached_the_ledger_under_another_key.py.
+        (f"{base}:0:1", OCC, 1, 1.22, "webull", True)], \
         "the estimate was laundered into a measurement on the way to disk"
 
     replayed = rebuild_portfolio(ledger, 2000.0)
@@ -566,7 +569,7 @@ def test_a_discovered_fill_replays_identically_after_a_restart(ledger):
     assert replayed.cash == pytest.approx(eng.portfolio.cash)
     assert replayed.friction_spent(OPEN.date()) == pytest.approx(
         eng.portfolio.friction_spent(OPEN.date()))
-    assert replayed.has_fill(f"{base}:0")
+    assert replayed.has_fill(f"{base}:0:1")
 
     # And the ledger now answers for the venue's id, so the *next* process finds
     # the same key rather than minting another one.
