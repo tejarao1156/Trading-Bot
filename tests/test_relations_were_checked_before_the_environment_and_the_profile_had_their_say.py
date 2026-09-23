@@ -39,7 +39,7 @@ from __future__ import annotations
 
 import logging
 
-from tbot.config import load_config
+from tbot.config import enforce_profile, load_config
 from tbot.storage import config_sync
 from tbot.storage.config_table import RELATIONS, validate_overlay
 
@@ -132,17 +132,74 @@ def test_a_drive_window_still_in_order_after_the_env_and_profile_is_kept_as_aske
         "a legitimate window must not be refused")
 
 
-def test_every_relation_holds_in_a_default_merge_with_no_rows_refused():
-    """The defaults themselves and a no-op overlay are untouched in both profiles."""
+def test_every_relation_holds_in_a_default_merge_with_no_rows_refused(caplog):
+    """A recheck that refused rows still in order would silence legitimate settings.
+
+    The mistake this guards is the guard's own: a re-judgement that reverts a
+    row the orderings do NOT forbid -- every offered key, say, or a non-strict
+    pair at equality treated as strict. Each would put the built-in value back
+    under an operator's setting on every start and call it policy.
+
+    So every pair in ``RELATIONS`` is offered at a value that is NOT its
+    default (a row equal to the default is reverted to itself and proves
+    nothing), the three non-strict pairs exactly at equality, the strict drive
+    pair seven minutes apart and under prod's 28.0 ceiling. The expected
+    result is computed without the recheck -- the rows merged and the profile
+    enforced -- and the recheck must add nothing to it, in paper and in prod.
+    """
+    rows = {START: 20.0, END: 27.0,
+            "single_leg_delta_min": 0.3, "single_leg_delta_max": 0.3,
+            "spread_width_min": 40.0, "spread_width_max": 40.0,
+            "option_book_min_abs_delta": 0.25, "option_book_max_abs_delta": 0.25}
+    assert set(rows) == {k for rel in RELATIONS for k in rel[:2]}, (
+        "a pair added to RELATIONS must be offered here too")
+    assert {rel[:3] for rel in RELATIONS} >= {
+        ("single_leg_delta_min", "single_leg_delta_max", False),
+        ("spread_width_min", "spread_width_max", False),
+        ("option_book_min_abs_delta", "option_book_max_abs_delta", False)}
+
     for env in ({}, {"TBOT_PROFILE": "prod"}):
         config = load_config(env=env)
-        echo = {k: config[k] for rel in RELATIONS for k in rel[:2]}
-        merged = config_sync.apply_overlay(config, echo, env=env)
-        assert merged == config
+        assert all(config[k] != v for k, v in rows.items()), (
+            "a row equal to its default cannot show that it was kept")
+        accepted, complaints = validate_overlay(dict(rows), config)
+        assert (accepted, complaints) == (rows, []), "validate_overlay agrees"
+        expected = enforce_profile({**config, **rows}, env)
+
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="tbot.storage.config_sync"):
+            merged = config_sync.apply_overlay(config, accepted, env=env)
+
+        assert {k: merged[k] for k in rows} == rows, (
+            f"profile {env.get('TBOT_PROFILE', 'paper')}: a row in order was "
+            f"reverted by the recheck")
+        assert merged == expected
+        assert not any("refused" in r.getMessage() for r in caplog.records)
 
 
-def test_the_recheck_never_raises_on_a_value_it_cannot_compare():
-    """A cycle never raises, and this runs inside `build` at every start."""
-    config = load_config(env={})
-    merged = config_sync.apply_overlay(config, {START: None, END: "x"})
-    assert isinstance(merged, dict)
+def test_the_recheck_never_raises_on_a_value_it_cannot_compare(monkeypatch, caplog):
+    """A cycle never raises, and this runs inside `build` at every start.
+
+    ``_check_relations`` compares with ``<``; a value it cannot compare raises
+    ``TypeError`` from inside it. That is forced here rather than hoped for,
+    because ``_is_number`` screens every value the table can produce today and
+    a test that relied on it would pass with the guard deleted. The guard owes
+    three things: no traceback out of ``apply_overlay``, the merged
+    configuration (rows applied, prod's ceiling enforced) rather than one that
+    silently discards the table, and a line in the log saying the check did
+    not run.
+    """
+    def cannot_compare(*_args, **_kwargs):
+        raise TypeError("'<' not supported between instances of 'str' and 'float'")
+
+    monkeypatch.setattr(config_sync, "_check_relations", cannot_compare)
+    env = {"TBOT_PROFILE": "prod"}
+    config = load_config(env=env)
+    with caplog.at_level(logging.WARNING, logger="tbot.storage.config_sync"):
+        merged = config_sync.apply_overlay(config, {START: 20.0, END: 40.0}, env=env)
+
+    assert (merged[START], merged[END]) == (20.0, 28.0), (
+        "the rows stand and prod's ceiling still holds")
+    assert merged["profile"] == "prod"
+    assert any("could not re-check" in r.getMessage() and "TypeError" in r.getMessage()
+               for r in caplog.records), "a check that did not run says so"

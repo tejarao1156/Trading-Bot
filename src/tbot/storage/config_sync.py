@@ -200,7 +200,7 @@ def _keep_orderings(merged: dict[str, Any], config: Mapping[str, Any],
             else:
                 merged.pop(key, None)
         return enforce_profile(merged, env)
-    except Exception as exc:                        # pragma: no cover - guard
+    except Exception as exc:     # guard: see test_the_recheck_never_raises_*
         log.warning("could not re-check the settings orderings (%s); the "
                     "merged configuration stands", type(exc).__name__)
         return merged
