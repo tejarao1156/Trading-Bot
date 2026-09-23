@@ -297,7 +297,10 @@ def chart_path(regime, *, cap: float = 1.0) -> EvidencePath:
         strength = 0.50
         detail = "momentum and extension agree"
     else:
-        # 70 -> 0.50 rising to 90 -> 0.90; 30 -> 0.50 falling to 10 -> 0.90.
+        # 70 -> 0.56, 80 -> 0.74, capped at 0.90 from RSI ~88.9; mirrored below
+        # 50: 30 -> 0.56, 20 -> 0.74, capped at 0.90 from RSI ~11.1. These are
+        # scores before ``cap`` (chart_cap) is applied. The anchors are read
+        # back and checked by tests/test_conviction_chart_strength_doc.py.
         edge = abs(rsi - 50.0) / 50.0             # 0 at neutral, 1.0 at 0 or 100
         strength = min(0.90, 0.20 + edge * 0.90)
         detail = f"RSI {rsi:.0f}, momentum and extension agree"
