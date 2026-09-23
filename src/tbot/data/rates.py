@@ -119,6 +119,28 @@ the hot path.
 _URL = ("https://home.treasury.gov/resource-center/data-chart-center/"
         "interest-rates/daily-treasury-rates.csv/{year}/all")
 
+_BILL_YEARS = 1.0
+"""The longest tenor that counts as the front of the curve.
+
+A row is a curve only if it carries at least one point here, in the Treasury
+*bill* segment (the 52-week bill is the longest). Nearest-tenor matching means
+a row carrying only the thirty-year point would otherwise price a one-week
+option at the thirty-year rate and call it measured -- the audit lens produced
+exactly that, ``4.60% at 0.019y``, from a row with only ``30 Yr`` filled. The
+bound is a year rather than six months because a row with the front blank and
+the one-year bill present has always been accepted here and is still a
+bill-market rate.
+"""
+
+_PLAUSIBLE = (-0.01, 0.25)
+"""The band a published par yield must fall in to be read, as a fraction.
+
+Bills have printed at and fractionally below zero, and nothing in the Treasury's
+published history of this file approaches 25%. A cell outside it is a unit or
+format change -- ``380`` for ``3.80`` read as 380% -- and is dropped as unknown
+rather than loaded as a measurement.
+"""
+
 # Column heading to tenor in years, as the Treasury names them.
 _TENORS: dict[str, float] = {
     "1 Mo": 1 / 12, "1.5 Month": 1.5 / 12, "2 Mo": 2 / 12, "3 Mo": 0.25,
@@ -198,6 +220,11 @@ class TreasuryRates:
             headers={"User-Agent": "TSLA-PaperBot/0.1 (contact: aiteam@wybe.ai)"})
         self._curve: dict[float, float] = {}
         self._as_of: dt.date | None = None
+        # The newest published rows, newest first -- at most two, so an instant
+        # earlier on the newest row's own date is priced on the row that had
+        # already been published -- and the moment this process held them.
+        self._curves: list[tuple[dt.date | None, dict[float, float]]] = []
+        self._fetched_at: dt.datetime | None = None
         self._lock = threading.Lock()
         self._attempt_key: tuple[dt.date, bool] | None = None
         self._last_attempt: float | None = None
@@ -225,43 +252,80 @@ class TreasuryRates:
         reprices at the 4.00% default for the rest of the evening -- 19bp high
         against the 3.81% one-month rate measured 2026-09-08 -- while the real
         curve sits in the previous year's file.
+
+        The same empty file is also what the market's *own* year looks like
+        between 1 January and the Treasury's first posting of it, so a file
+        that answers with no usable row is followed by the previous year's.
         """
         y = year or market_date(dt.datetime.now(dt.UTC)).year
+        rows = self._fetch_rows(y)
+        if rows is None:
+            return False
+        picked = _pick_curves(rows)
+        if not picked:
+            # The file answered and carried no usable row. Between 1 January
+            # and the first posting of the new year that is the normal state of
+            # the market's own year -- the unpublished file answers 200 with no
+            # body -- while last year's final curve, a day or two old, sits in
+            # the previous file. A host failure (`None` above) is not retried:
+            # asking a down host twice buys nothing.
+            picked = self._usable_fallback(_pick_curves(
+                self._fetch_rows(y - 1) or []))
+        if not picked:
+            return False
+        # Taken after the body arrived: the rows were demonstrably published
+        # by now, whatever the Treasury's nominal posting hour says.
+        fetched_at = dt.datetime.now(dt.UTC)
+        # One swap, under the lock: a reader never sees a half-built curve,
+        # and never a curve paired with the wrong date.
+        with self._lock:
+            self._curves = picked
+            self._as_of, self._curve = picked[0]
+            self._fetched_at = fetched_at
+        return True
+
+    def _usable_fallback(self, picked: list[tuple[dt.date | None,
+                                                  dict[float, float]]]
+                         ) -> list[tuple[dt.date | None, dict[float, float]]]:
+        """The previous year's curves, or ``[]`` when taking them loses.
+
+        The same answering-but-unusable body arrives mid-year too -- a
+        transient empty 200 or an HTML maintenance page -- and the fallback
+        used to be taken regardless. It replaced a fresh measured curve with
+        last December's, which ``basis_for`` then labels the stale default,
+        while ``refresh`` reported success and so logged nothing; and at a
+        mid-year start the stale curve made ``_curve`` non-empty, disarming the
+        fifteen-minute retry for the session. So the fallback is taken only
+        when it could be a measurement and displaces nothing newer: dated, no
+        older than :data:`MAX_CURVE_AGE_DAYS` against today's market date, and
+        no older than the curve already held. Returning ``[]`` makes the
+        refresh a failure, which is what it was before the fallback existed:
+        the curve held stays, and an empty provider keeps retrying.
+        """
+        if not picked or picked[0][0] is None:
+            return []
+        newest = picked[0][0]
+        today = market_date(dt.datetime.now(dt.UTC))
+        if (today - newest).days > MAX_CURVE_AGE_DAYS:
+            return []
+        with self._lock:
+            held = self._as_of
+        if held is not None and newest < held:
+            return []
+        return picked
+
+    def _fetch_rows(self, year: int) -> list[dict] | None:
+        """The year file's rows, or ``None`` when the host did not answer."""
         try:
             resp = self._client.get(
-                _URL.format(year=y),
+                _URL.format(year=year),
                 params={"type": "daily_treasury_yield_curve",
-                        "field_tdr_date_value": str(y), "_format": "csv"})
+                        "field_tdr_date_value": str(year), "_format": "csv"})
             if resp.status_code != 200:
-                return False
-            rows = list(csv.DictReader(io.StringIO(resp.text)))
+                return None
+            return list(csv.DictReader(io.StringIO(resp.text)))
         except (httpx.HTTPError, csv.Error, UnicodeDecodeError):
-            return False
-        if not rows:
-            return False
-        # The file is newest-first; the first row with any usable rate wins.
-        for row in rows:
-            curve = {}
-            for label, years in _TENORS.items():
-                raw = (row.get(label) or "").strip()
-                if not raw:
-                    continue
-                try:
-                    curve[years] = float(raw) / 100.0
-                except ValueError:
-                    continue
-            if curve:
-                try:
-                    as_of = dt.datetime.strptime(row["Date"], "%m/%d/%Y").date()
-                except (KeyError, ValueError):
-                    as_of = None
-                # One swap, under the lock: a reader never sees a half-built
-                # curve, and never a curve paired with the wrong date.
-                with self._lock:
-                    self._curve = curve
-                    self._as_of = as_of
-                return True
-        return False
+            return None
 
     def rate_for(self, years: float) -> float:
         """The rate at the option's own tenor, or the default if none loaded.
@@ -289,24 +353,39 @@ class TreasuryRates:
           measurement this system will stand behind;
         * a curve older than :data:`MAX_CURVE_AGE_DAYS`, which means the fetch
           has been failing rather than that the market was closed;
-        * a curve dated *after* the instant being priced. A backtest or a
+        * a curve published *after* the instant being priced. A backtest or a
           replay may only read what had already been published, and today's
           curve in last month's session is a leak of the future, however small
-          the number.
+          the number. "Published" is the Treasury's posting hour on the
+          curve's own date, or the moment this process held it if that was
+          earlier; before it, the previous row the same fetch carried is used,
+          which is the curve the bot was actually pricing on at that instant.
         """
         t = max(years, 0.0)
         with self._lock:
-            curve, as_of = self._curve, self._as_of
-        if not curve:
+            curves, fetched_at = self._curves, self._fetched_at
+        if not curves:
             return RateBasis(DEFAULT_RATE, "default", None, t, None,
                              "no curve loaded")
-        if as_of is None:
+        newest = curves[0][0]
+        if newest is None:
             return RateBasis(DEFAULT_RATE, "default", None, t, None,
                              "the curve carries no date, so its age cannot be "
                              "checked")
         at = now or dt.datetime.now(dt.UTC)
-        age = (market_date(at) - as_of).days
-        if age < 0:
+        today = market_date(at)                 # a naive `at` raises here
+        # The newest row that had been published at `at`. Counting calendar
+        # days alone handed a curve posted at 16:00 on D to 09:35 on D -- a
+        # replay or research run that evening -- and labelled it measured.
+        as_of, curve = next(
+            ((d, c) for d, c in curves
+             if d is not None and at >= _available_from(d, fetched_at)),
+            curves[0])
+        age = (today - as_of).days
+        if age < 0 or at < _available_from(as_of, fetched_at):
+            # The calendar check stays on its own: a host clock behind the
+            # curve's date would otherwise let `fetched_at` vouch for a curve
+            # dated in the priced instant's future.
             return RateBasis(DEFAULT_RATE, "default", as_of, t, age,
                              f"the {as_of} curve postdates the instant "
                              f"being priced")
@@ -415,6 +494,65 @@ class TreasuryRates:
             return f"curve of {as_of} unusable: {front.reason}"
         return (f"Treasury curve {as_of}: {front.rate:.2%} at one month, "
                 f"{self.basis_for(1.0).rate:.2%} at one year")
+
+
+def _parse_curve(row: dict) -> dict[float, float]:
+    """One row's tenors, dropping blank, unparseable and implausible cells."""
+    curve: dict[float, float] = {}
+    lo, hi = _PLAUSIBLE
+    for label, years in _TENORS.items():
+        raw = (row.get(label) or "").strip()
+        if not raw:
+            continue
+        try:
+            value = float(raw) / 100.0
+        except ValueError:
+            continue
+        if lo <= value <= hi:
+            curve[years] = value
+    return curve
+
+
+def _pick_curves(rows: list[dict]) -> list[tuple[dt.date | None,
+                                                   dict[float, float]]]:
+    """The newest two dated curves, newest first, from a year file's rows.
+
+    By the ``Date`` column rather than by position: the file is served
+    newest-first today, and "first row wins" would load the oldest curve of
+    the year the day that ordering changes. A row counts only if it carries a
+    bill-segment tenor (:data:`_BILL_YEARS`). When no row carries a parseable
+    date, the first usable row is returned undated, exactly as before, and
+    ``basis_for`` refuses to call it measured.
+    """
+    dated: dict[dt.date, dict[float, float]] = {}
+    undated: dict[float, float] | None = None
+    for row in rows:
+        curve = _parse_curve(row)
+        if not curve or min(curve) > _BILL_YEARS:
+            continue
+        try:
+            as_of = dt.datetime.strptime(row["Date"], "%m/%d/%Y").date()
+        except (KeyError, TypeError, ValueError):
+            if undated is None:
+                undated = curve
+            continue
+        dated.setdefault(as_of, curve)
+    if dated:
+        return [(d, dated[d]) for d in sorted(dated, reverse=True)[:2]]
+    return [(None, undated)] if undated is not None else []
+
+
+def _available_from(as_of: dt.date, fetched_at: dt.datetime | None) -> dt.datetime:
+    """The first instant a curve dated ``as_of`` may be read at.
+
+    The Treasury's posting hour on that date, or the moment this process held
+    the curve if that was earlier: a curve in hand at 09:50 had demonstrably
+    been published by 09:50. The live path always prices at or after its own
+    fetch, so this never moves it off the curve it holds.
+    """
+    posted = dt.datetime.combine(as_of, dt.time(_PUBLICATION_HOUR_ET),
+                                 tzinfo=ET)
+    return posted if fetched_at is None else min(posted, fetched_at)
 
 
 def _spawn(fn) -> None:
