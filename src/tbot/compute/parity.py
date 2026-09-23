@@ -114,6 +114,17 @@ def implied_spot(quotes, now: dt.datetime, *, reference: float,
     for window in _WINDOWS:
         pairs: dict[tuple, dict] = {}
         for q in quotes:
+            if not q.is_standard:
+                # An adjusted series (root ``TSLA1``) delivers something other
+                # than 100 shares, so its ``C - P`` prices that deliverable,
+                # not the underlying. Keyed on (expiry, strike) alone it
+                # overwrote the standard mid or completed a standard pair. The
+                # audit reported a synthetic adjusted series moving a $370
+                # spot to $355.53 (not re-measured here), a 3.9% error inside
+                # the caller's 5% band, and the caller re-solves every greek
+                # in the book at this answer. The repricer, the surface and
+                # the broker already refuse these.
+                continue
             mid = getattr(q, "mid", None)
             if mid is None or mid <= 0 or not math.isfinite(mid):
                 continue
