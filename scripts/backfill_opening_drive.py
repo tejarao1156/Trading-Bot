@@ -20,8 +20,12 @@ resolution:
      Black-Scholes repricing at a stated, ASSUMED constant volatility, and
      labelled ``MODEL-REPRICED, ASSUMED IV`` throughout.
 
-Both are then run through ``tbot.learning.evidence.admits`` and the verdict is
-printed plainly, whatever it is.
+Neither is handed to ``tbot.learning.evidence.admits``. Part A is far below
+the 30-observation floor and is reported as insufficient. Part B's direction is
+read off the same close it exits at (see ``tbot/learning/backfill.py``), so it
+has no direction verdict to give: it used to print "evidence gate verdict:
+ADMITTED" off that look-ahead, including on a pure random walk, and now prints
+why there is none. Its payoff-shape numbers are still printed.
 
 Usage::
 
@@ -45,7 +49,7 @@ import httpx
 from tbot.compute.opening_drive import OPENING_DRIVE_CONFIDENCE
 from tbot.config import DEFAULTS
 from tbot.learning import backfill as bf
-from tbot.learning.evidence import admits
+from tbot.learning.evidence import MIN_INDEPENDENT
 
 _SA_URL = "https://stockanalysis.com/api/symbol/s/{symbol}/history"
 _UA = "Mozilla/5.0 (Macintosh) TSLA-PaperBot/0.1 (contact: aiteam@wybe.ai)"
@@ -83,8 +87,15 @@ def _fmt_pnl_stats(pcts: list[float]) -> str:
 
 
 def _report_part_a(trades: list) -> None:
+    """Report the real-ledger round trips **one venue at a time**.
+
+    A simulator round trip is a real ledger row at the simulator's modelled
+    fill prices; a Webull one is the venue's own. Pooling them into one win
+    rate blends tiers (CLAUDE.md 5), so each venue gets its own line and its
+    own count, and the venue is printed on every trade.
+    """
     print("=" * 78)
-    print("PART 2a -- REAL LEDGER REPLAY  (provenance: recorded)")
+    print("PART 2a -- REAL LEDGER REPLAY  (provenance: recorded, per venue)")
     print("=" * 78)
     resolved = [t for t in trades if t.resolved]
     open_ = [t for t in trades if not t.resolved]
@@ -96,18 +107,24 @@ def _report_part_a(trades: list) -> None:
         drive = "" if t.drive_direction is None else (
             f"  drive={t.drive_direction} move={_pct(t.drive_move)} "
             f"open={t.drive_session_open}")
-        print(f"  {t.entry_at:%Y-%m-%d %H:%M} {t.occ_symbol} {state}{pnl}{drive}")
-    n = len(resolved)
-    if n < 1:
+        print(f"  {t.entry_at:%Y-%m-%d %H:%M} [{t.venue}] {t.occ_symbol} x{t.quantity} "
+             f"{state}{pnl}{drive}")
+    if not resolved:
         print("evidence gate: INSUFFICIENT -- no resolved real trades yet")
         return
-    wins = sum(1 for t in resolved if t.win)
-    print(f"win rate: {wins}/{n} = {wins / n:.1%}  "
-         f"({_fmt_pnl_stats([t.pnl_pct for t in resolved if t.pnl_pct is not None])})")
-    print(f"n={n} is far below the 30-observation floor "
-         f"(CLAUDE.md, tbot.learning.evidence.MIN_INDEPENDENT). Reported as "
-         f"insufficient, which is the honest finding at this sample size --")
-    print("not forced through the gate.")
+    for venue in sorted({str(t.venue) for t in resolved}):
+        mine = [t for t in resolved if str(t.venue) == venue]
+        n = len(mine)
+        wins = sum(1 for t in mine if t.win)
+        label = " (simulator fill prices, a model)" if venue == "simulator" else ""
+        floor = (f"  INSUFFICIENT: n={n} is below the {MIN_INDEPENDENT}-observation "
+                 f"floor" if n < MIN_INDEPENDENT else "")
+        print(f"win rate [{venue}]{label}: {wins}/{n} = {wins / n:.1%}  "
+             f"({_fmt_pnl_stats([t.pnl_pct for t in mine if t.pnl_pct is not None])})"
+             f"{floor}")
+    print("Below the floor (CLAUDE.md, tbot.learning.evidence.MIN_INDEPENDENT) a "
+         "rate is reported as insufficient, not as a finding, and venues are "
+         "never pooled.")
 
 
 def _report_part_b(trades: list, claim, detail: dict) -> None:
@@ -146,12 +163,9 @@ def _report_part_b(trades: list, claim, detail: dict) -> None:
          "10 years of TSLA event dates was used here, so this is a stated "
          "limitation rather than a silent one. See the module docstring.")
     print()
-    if claim is None:
-        print("evidence gate: INSUFFICIENT / REFUSED --", detail.get("refused_reason"))
-        return
-    verdict = admits(claim)
-    print(f"evidence gate verdict: {'ADMITTED' if verdict.admitted else 'REFUSED'}")
-    print(f"  {verdict.reason}")
+    # `claim_from_drive_replay` never returns a Claim (its direction is read
+    # off the outcome), so there is no verdict to print -- only the reason.
+    print("evidence gate: NO VERDICT --", detail.get("refused_reason"))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -195,8 +209,10 @@ def main(argv: list[str] | None = None) -> int:
         _report_part_a(a_trades)
         base_rate = detail.get("base_rate", 0.5)
         break_even = detail.get("break_even") or 0.5
+        # The simulator's modelled fill prices are not the venue's record.
         real_claim = bf.claim_from_real_ledger(
-            a_trades, base_rate=base_rate, break_even=break_even)
+            [t for t in a_trades if t.venue != "simulator"],
+            base_rate=base_rate, break_even=break_even)
         if real_claim is None:
             print("evidence gate (real ledger): INSUFFICIENT -- 0 resolved "
                  "real trades")
