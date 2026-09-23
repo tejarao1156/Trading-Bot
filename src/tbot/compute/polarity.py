@@ -201,16 +201,20 @@ def direction_for_cluster(cluster) -> str:
     deliveries *report* is not bullish, a deliveries *beat* is, and the class is
     identical in both cases.
 
-    An explicit UNCLEAR in the prior is also an established answer, and final.
-    It used to fall through to the keywords, so "Tesla's top engineer departs"
-    (EXEC_CHANGE) resolved UP on the engine's path while ``deterministic_view``,
-    reading the same prior, held it unclear. A class absent from the prior is
-    the one the words decide.
+    An UNCLEAR prior is not final: it says the class alone does not decide,
+    and the words then do. Making it final was tried on 2026-09-23 and
+    reverted on review. ``news.classify`` files any headline with "CEO", "CFO",
+    "resign", "halted" or "price cut" under EXEC_CHANGE, HALT or PRICE_CHANGE,
+    so "Tesla shares jump after CEO Elon Musk buys $1 billion of stock" and
+    "production halted after arson attack" were held unclear, and
+    ``build_view`` skips an unclear cluster -- the second was on the bot's only
+    route to a put. The headline that prompted it, "Tesla's top engineer
+    departs", reads unclear from its words now that "top" needs an estimate.
     """
     from tbot.agents.panel import DIRECTIONAL_PRIOR
 
     prior = DIRECTIONAL_PRIOR.get(cluster.event_class)
-    if prior is not None:
+    if prior is not None and str(prior) in ("up", "down"):
         return str(prior)
     titles = " . ".join(i.title for i in cluster.items[:5])
     return read_polarity(titles).direction

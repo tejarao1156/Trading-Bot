@@ -13,13 +13,17 @@ Two ways it went wrong, both reproduced before the fix:
   estimates" read as *not beats* and resolved DOWN. The same scan used
   ``re.search``, so only the first occurrence of each word was read: in "did
   not miss once, then missed badly" the plain "missed" was never scored.
-* **Topic nouns were scored as direction, and an explicit UNCLEAR was
-  overridden.** Bare "growth", "top", "profit" and "fine" (which also matched
-  "fine-tune") carried a direction whatever surrounded them, and a class that
-  ``DIRECTIONAL_PRIOR`` explicitly marks UNCLEAR (EXEC_CHANGE, HALT,
-  PRICE_CHANGE) was still handed to the keyword reader -- so "Tesla's top
-  engineer departs" resolved UP while the LLM-free panel path, reading the same
-  prior, held it unclear.
+* **Topic nouns were scored as direction.** Bare "growth", "top", "profit" and
+  "fine" (which also matched "fine-tune") carried a direction whatever
+  surrounded them, so "Tesla's top engineer departs" resolved UP.
+
+And one repair that overreached, reverted on review: making an explicit UNCLEAR
+prior final. ``news.classify`` files any headline containing "CEO", "resign",
+"halted" or "price cut" under EXEC_CHANGE, HALT or PRICE_CHANGE, so finality
+held "Tesla shares jump after CEO Elon Musk buys $1 billion of stock" and
+"Berlin gigafactory production halted after arson attack" unclear. The second
+is on the bot's only route to a put. The lexicon fix alone already makes the
+departing engineer unclear.
 
 The second half of this file is requirement zero: none of this may stop a
 legitimately directional headline from resolving.
@@ -30,9 +34,9 @@ import datetime as dt
 
 import pytest
 
-from tbot.agents.panel import DIRECTIONAL_PRIOR, deterministic_view
+from tbot.agents.panel import DIRECTIONAL_PRIOR
 from tbot.compute.polarity import direction_for_cluster, read_polarity
-from tbot.data.news import EventClass, NewsCluster, NewsItem
+from tbot.data.news import EventClass, NewsCluster, NewsItem, classify
 
 AT = dt.datetime(2026, 9, 3, 13, 50, tzinfo=dt.UTC)
 
@@ -91,20 +95,59 @@ def test_every_headline_in_a_cluster_is_read_not_only_the_first_mention():
     assert direction_for_cluster(cluster) == "down"
 
 
-# ------------------------------- finding 2: explicit UNCLEAR, topic nouns
-@pytest.mark.parametrize("event", _EXPLICITLY_UNCLEAR, ids=str)
-def test_an_explicit_unclear_event_class_is_final_not_handed_to_the_keywords(event):
-    """The prior marks these classes UNCLEAR on purpose, and the LLM-free panel
-    path (``deterministic_view``) honours it. The trading path must agree with
-    it, or the dashboard's floor and the engine trade two different stories."""
-    cluster = _cluster("Tesla beats estimates, shares surge to a record", event=event)
-    assert str(deterministic_view(cluster, 0.9).direction) == "unclear"
-    assert direction_for_cluster(cluster) == "unclear"
+# ------------------------------------------------ finding 2: topic nouns
+@pytest.mark.parametrize("title, expected", [
+    ("Tesla shares jump after CEO Elon Musk buys $1 billion of stock", "up"),
+    ("Tesla stock surges as CEO Musk buys shares", "up"),
+    ("Tesla stock falls after CFO resigns", "down"),
+    ("Tesla's Berlin gigafactory production halted after arson attack", "down"),
+    ("Tesla cuts prices in China; shares slump", "down"),
+    ("Tesla raises prices of Model Y in US, shares climb", "up"),
+])
+def test_a_ceo_halt_or_price_headline_still_carries_the_direction_its_words_state(
+        title, expected):
+    """An UNCLEAR prior means the class alone does not decide, not that the
+    words may not. ``news.classify`` files these under EXEC_CHANGE, HALT and
+    PRICE_CHANGE because they contain "CEO", "CFO", "halted" or "price"; making
+    the prior final held every one unclear, and ``build_view`` skips an unclear
+    cluster, so the halt and the CFO exit lost the bot's only route to a put.
+    The class comes from the real classifier so this cannot drift from it."""
+    event = classify(title)
+    assert event in _EXPLICITLY_UNCLEAR, (event, "fixture no longer exercises the prior")
+    assert direction_for_cluster(_cluster(title, event=event)) == expected
 
 
-def test_the_top_engineer_departing_is_not_a_reason_to_buy_calls():
-    """The finding's own headline, end to end through the resolver."""
-    cluster = _cluster("Tesla's top engineer departs", event=EventClass.EXEC_CHANGE)
+def test_the_engine_keeps_its_put_route_for_a_halt_headline(snapshot):
+    """The same refusal, on the path that trades. A bearish HALT cluster above
+    the 0.40 floor must reach ``build_view`` as a DOWN news reading."""
+    from tbot.compute.marketview import NEWS_FLOOR, build_view
+    from tbot.data.news import score_cluster
+
+    at = snapshot.ingest_ts
+    title = "Tesla's Berlin gigafactory production halted after arson attack"
+    origins = ("reuters.com", "bloomberg.com", "cnbc.com", "wsj.com")
+    cluster = NewsCluster(
+        cluster_id="halt", event_class=classify(title),
+        items=[NewsItem(news_id=f"n{i}", source=o.split(".")[0], title=title,
+                        published_ts=at - dt.timedelta(minutes=5), origin_domain=o)
+               for i, o in enumerate(origins)])
+    assert cluster.event_class is EventClass.HALT
+    assert score_cluster(cluster, at, ceiling=1.0).confidence >= NEWS_FLOOR
+
+    view = build_view(snapshot, [cluster], now=at)
+    assert view.carried_by == "news"
+    assert view.reading.direction == "down"
+
+
+@pytest.mark.parametrize("event", [EventClass.EXEC_CHANGE, EventClass.UNCLASSIFIED],
+                         ids=str)
+def test_the_top_engineer_departing_is_not_a_reason_to_buy_calls(event):
+    """The finding's own headline, end to end through the resolver. The real
+    classifier files it UNCLASSIFIED; EXEC_CHANGE is what a human would call
+    it. Both are decided by the words, and "top" is not a direction."""
+    assert classify("Tesla's top engineer departs") in (EventClass.UNCLASSIFIED,
+                                                        EventClass.EXEC_CHANGE)
+    cluster = _cluster("Tesla's top engineer departs", event=event)
     assert direction_for_cluster(cluster) == "unclear"
 
 

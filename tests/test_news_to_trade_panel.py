@@ -363,13 +363,24 @@ def test_the_panel_does_not_show_a_put_for_a_cluster_whose_negation_leaked(
     assert story["chart"]["verdict"] == "with"
 
 
-def test_an_exec_change_story_is_unclear_on_the_panel_as_the_prior_says(
+def test_a_ceo_share_purchase_that_lifts_the_stock_reads_up_on_the_panel(
         snapshot, now):
-    """EXEC_CHANGE is explicitly UNCLEAR in the prior. The keyword reader used
-    to override that, so this card read UP and the panel told the operator a
-    departure was a reason to buy calls. The shares' move is the kind of word
-    the keywords would still score; the class says it does not decide."""
-    exit_ = _cluster(now, title="Tesla's top engineer departs, shares surge",
+    """EXEC_CHANGE is UNCLEAR in the prior because a change of executive has no
+    established direction, not because its headline cannot have one. The class
+    matches any "CEO", so making that prior final showed this card as unclear
+    and told the operator a stated rally was no reason to trade."""
+    buy = _cluster(now, title="Tesla shares jump after CEO Elon Musk buys $1 billion of stock",
+                   event=EventClass.EXEC_CHANGE)
+    story = _client(_state(snapshot, [buy], regime=RISING)).get(
+        ENDPOINT).json()["stories"][0]
+    assert story["direction"] == "up"
+    assert story["chart"]["verdict"] == "with"
+
+
+def test_a_top_engineer_departing_is_unclear_on_the_panel(snapshot, now):
+    """Bare "top" used to score bullish, so this card read UP and the panel told
+    the operator a departure was a reason to buy calls."""
+    exit_ = _cluster(now, title="Tesla's top engineer departs",
                      event=EventClass.EXEC_CHANGE)
     story = _client(_state(snapshot, [exit_], regime=RISING)).get(
         ENDPOINT).json()["stories"][0]
