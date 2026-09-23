@@ -224,9 +224,11 @@ LIVE = LabGates(
     # for the loosening itself rather than a second thing that changed.
     # Updated deliberately with the desk, 2026-09-17, on three values that had
     # drifted: act 0.44 -> 0.40, concurrent 1 -> 5, exposure 0.60 -> 0.95.
-    # `test_the_live_desk_settings_are_untouched_by_the_scheduled_books` is the
-    # drift detector that caught all three -- it asserts this block equals the
-    # shipped defaults, so editing the desk forces a decision here rather than
+    # `test_the_live_lab_profile_drift_detector_checked_two_of_eight_gates` is
+    # the drift detector: it compares every field below with `config.DEFAULTS`
+    # itself, not with literals. (The earlier detector checked two of the eight,
+    # so exposure 0.60 or OI 150 here left the lab suite green.) Editing the
+    # desk therefore forces a decision here rather than
     # leaving the lab's "live" control quietly describing a desk that no longer
     # exists. A frozen comparison is only honest while somebody is told it froze.
     act_threshold=0.40,
