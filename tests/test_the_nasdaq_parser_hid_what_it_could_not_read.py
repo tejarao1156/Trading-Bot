@@ -106,24 +106,38 @@ def test_a_zero_bid_nasdaq_contract_was_dropped_so_the_book_always_read_fully_tw
     Kept now, exactly as ``parse_cboe`` keeps it: the published prices stand,
     ``mid`` is ``None`` so nothing can price off it, and ``quotable()`` counts
     it against the book instead of never seeing it.
+
+    The put is the **300 strike, out of the money** against a 368.16 spot. An
+    earlier revision used the 370 put, which is in the money: a phantom mid of
+    0.025 sits below its intrinsic value, ``implied_vol`` refuses it, and the
+    no-volatility checks passed whether or not ``_build`` solved from a mid
+    that does not exist. Out of the money, 0.025 is solvable, so those checks
+    now fail if the phantom mid is ever computed.
     """
-    snap = _parse([_row(p_Bid="0.00", p_Ask="0.05", p_Last="0.03")])
+    snap = _parse([_row(strike="300.00", c_Bid="68.00", c_Ask="69.00",
+                        c_Last="68.50", p_Bid="0.00", p_Ask="0.05",
+                        p_Last="0.03")])
     rights = _by_right(snap)
     assert set(rights) == {"C", "P"}, (
         "a published zero bid was dropped, so quotable() equals quotes by "
         "construction and the two-sided share cannot fall below 100%")
     put = rights["P"]
+    assert put.strike == 300.0 and put.strike < SPOT, "the put must be OTM"
     assert (put.bid, put.ask) == (0.0, 0.05)
     assert put.mid is None, "a zero bid must never produce a price"
     assert len(snap.quotable()) == 1 and len(snap.quotes) == 2
 
     # Nothing was solved from a mid that does not exist, and the flags say so
     # rather than letting a zero read as a market-priced volatility.
-    assert put.iv == 0.0 and put.iv_known is False
+    assert put.iv == 0.0 and put.iv_known is False, (
+        "an implied volatility was solved from the phantom mid of a zero bid")
     assert put.vega_known is False
-    assert put.delta == 0.0 and put.gamma == 0.0
-    # Excluded from everything that prices.
-    assert put not in snap.usable_for_gex()
+    assert put.delta == 0.0 and put.gamma == 0.0 and put.vega == 0.0
+    # Excluded from everything that prices. Open interest is published and
+    # positive, so it is the zero gamma, not a missing OI, that excludes it.
+    assert put.open_interest > 0
+    assert put not in snap.usable_for_gex(), (
+        "an invented gamma from a zero-bid row entered the GEX sums")
     assert put not in snap.usable_for_repricing()
 
 
@@ -142,12 +156,31 @@ def test_a_held_contract_nobody_bids_for_vanished_from_the_nasdaq_book():
 
 
 def test_a_crossed_nasdaq_quote_was_dropped_instead_of_counted_against_the_book():
+    """A crossed pair is a published quote: kept, counted, and never solved.
+
+    9.90/9.80 has a midpoint of 9.85 that the 370 call would happily solve to
+    a volatility, so the checks below fail if ``_build`` ever computes a mid
+    without the ``ask >= bid`` test -- an invented gamma would then reach
+    ``usable_for_gex`` and the recorded book.
+    """
     snap = _parse([_row(c_Bid="9.90", c_Ask="9.80")])
     call = _by_right(snap).get("C")
     assert call is not None, "a crossed quote vanished instead of being measured"
     assert (call.bid, call.ask) == (9.90, 9.80)
     assert call.mid is None
     assert len(snap.quotable()) == 1
+
+    assert call.iv == 0.0 and call.iv_known is False, (
+        "an implied volatility was solved from the mid of a crossed quote")
+    assert call.vega_known is False
+    assert call.delta == 0.0 and call.gamma == 0.0 and call.vega == 0.0
+    assert call.open_interest > 0
+    assert call not in snap.usable_for_gex(), (
+        "an invented gamma from a crossed row entered the GEX sums")
+    assert call not in snap.usable_for_repricing()
+    # The put on the same strike row is two-sided and priced exactly as before.
+    put = _by_right(snap)["P"]
+    assert put.iv_known and put.gamma > 0 and put in snap.usable_for_gex()
 
 
 def test_a_two_sided_nasdaq_row_is_priced_exactly_as_before():
