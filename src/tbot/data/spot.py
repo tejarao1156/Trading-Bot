@@ -579,8 +579,16 @@ def parse_pyth(payload: object, *, feed_id: str) -> PythQuote | None:
     ts = block.get("publish_time")
     if isinstance(ts, bool) or not isinstance(ts, (int, float)) or ts <= 0:
         return None
-    return PythQuote(price=price, conf=conf,
-                     at=dt.datetime.fromtimestamp(float(ts), tz=dt.UTC),
+    try:
+        # A stamp the platform clock cannot hold (1e20, inf, nan -- which
+        # slips past `ts <= 0` -- or a year past 9999) is unusable like any
+        # other bad stamp, and must not escape `fetch`, which calls this
+        # outside its `try`.
+        at = dt.datetime.fromtimestamp(float(ts), tz=dt.UTC)
+    except (OverflowError, OSError, ValueError):
+        log.info("pyth publish_time is outside the platform clock; refused")
+        return None
+    return PythQuote(price=price, conf=conf, at=at,
                      feed_id=str(feed_id).strip().lower().removeprefix("0x"))
 
 
