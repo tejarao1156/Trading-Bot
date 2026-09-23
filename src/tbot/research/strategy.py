@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import asdict, dataclass, field
 from enum import StrEnum
 
@@ -188,12 +189,33 @@ RANK_WEIGHTS = {
 
 
 def _normalise(values: list[float]) -> list[float]:
+    """Scale to 0..1 across the field. An infinite value is the limit at that
+    end -- +inf scores 1.0 and -inf 0.0 -- and the finite ones are scaled among
+    themselves."""
     if not values:
         return []
-    lo, hi = min(values), max(values)
-    if hi == lo:
-        return [0.5] * len(values)
-    return [(v - lo) / (hi - lo) for v in values]
+    finite = [v for v in values if math.isfinite(v)]
+    lo, hi = (min(finite), max(finite)) if finite else (0.0, 0.0)
+
+    def one(v: float) -> float:
+        if v == math.inf:
+            return 1.0
+        if v == -math.inf:
+            return 0.0
+        return 0.5 if hi == lo else (v - lo) / (hi - lo)
+
+    return [one(v) for v in values]
+
+
+def _risk_adjusted(metrics: Metrics) -> float:
+    """The Sharpe to rank on. ``None`` from `compute_metrics` on a full sample
+    means every trade returned the same P&L: the ratio is undefined, not zero,
+    and its limit is +inf for a positive mean and -inf for a negative one.
+    Reading it as 0.0 ranked the steadiest winner below a noisy one."""
+    if metrics.sharpe is not None:
+        return metrics.sharpe
+    mean = metrics.expectancy or 0.0
+    return math.inf if mean > 0 else -math.inf if mean < 0 else 0.0
 
 
 def rank(
@@ -207,19 +229,28 @@ def rank(
     Anything below the sample floor is excluded rather than ranked. A leaderboard
     that mixes a 200-trade record with an 8-trade record is worse than no
     leaderboard, because the eye goes to the top row.
+
+    Anything `eliminate` removed is excluded too. Filtering on sample size alone
+    scored a book that had just been eliminated for losing money and put it in
+    the ranked prefix of the lab leaderboard; its row is still shown, unscored,
+    with its verdict.
     """
     robustness = robustness or {}
     eligible = [
         e for e in evaluations
-        if not e.metrics.insufficient and e.metrics.n_trades >= min_sample
+        if e.verdict is not Verdict.ELIMINATE
+        and not e.metrics.insufficient and e.metrics.n_trades >= min_sample
     ]
     if not eligible:
         return []
 
     perf = _normalise([e.metrics.total_pnl for e in eligible])
-    risk = _normalise([e.metrics.sharpe or 0.0 for e in eligible])
+    risk = _normalise([_risk_adjusted(e.metrics) for e in eligible])
     cons = _normalise([e.metrics.win_rate or 0.0 for e in eligible])
-    draw = _normalise([-(e.metrics.max_drawdown or 1.0) for e in eligible])
+    # 0.0 is a measured drawdown -- equity that never fell -- and `or 1.0` read
+    # it as a 100% one, the worst in the field. Only a missing figure takes 1.0.
+    draw = _normalise([-(1.0 if e.metrics.max_drawdown is None
+                         else e.metrics.max_drawdown) for e in eligible])
     robu = _normalise([robustness.get(e.spec.strategy_id, 0.5) for e in eligible])
 
     scored = []

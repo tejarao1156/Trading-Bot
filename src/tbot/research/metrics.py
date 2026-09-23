@@ -23,7 +23,6 @@ __all__ = [
     "Metrics",
     "TradeResult",
     "compute_metrics",
-    "deflated_sharpe",
     "max_drawdown",
     "wilson_interval",
 ]
@@ -78,50 +77,6 @@ def max_drawdown(equity: list[float]) -> float:
     return worst
 
 
-def deflated_sharpe(sharpe: float, n_trials: int, n_obs: int) -> float:
-    """Sharpe ratio discounted for the number of variants tested.
-
-    Testing 432 rule variants produces an expected maximum Sharpe near 3 under
-    the null hypothesis of no edge. Reporting the best cell's raw Sharpe is
-    therefore meaningless (EC-46). This applies the standard adjustment for the
-    expected maximum of ``n_trials`` draws.
-    """
-    if n_trials <= 1 or n_obs <= 1:
-        return sharpe
-    euler = 0.5772156649
-    expected_max = (
-        (1 - euler) * _z(1 - 1 / n_trials)
-        + euler * _z(1 - 1 / (n_trials * math.e))
-    )
-    return sharpe - expected_max / math.sqrt(n_obs)
-
-
-def _z(p: float) -> float:
-    """Inverse normal CDF, Acklam's rational approximation."""
-    p = min(max(p, 1e-12), 1 - 1e-12)
-    a = [-3.969683028665376e01, 2.209460984245205e02, -2.759285104469687e02,
-         1.383577518672690e02, -3.066479806614716e01, 2.506628277459239e00]
-    b = [-5.447609879822406e01, 1.615858368580409e02, -1.556989798598866e02,
-         6.680131188771972e01, -1.328068155288572e01]
-    c = [-7.784894002430293e-03, -3.223964580411365e-01, -2.400758277161838e00,
-         -2.549732539343734e00, 4.374664141464968e00, 2.938163982698783e00]
-    d = [7.784695709041462e-03, 3.224671290700398e-01, 2.445134137142996e00,
-         3.754408661907416e00]
-    plow, phigh = 0.02425, 1 - 0.02425
-    if p < plow:
-        q = math.sqrt(-2 * math.log(p))
-        return (((((c[0]*q+c[1])*q+c[2])*q+c[3])*q+c[4])*q+c[5]) / \
-               ((((d[0]*q+d[1])*q+d[2])*q+d[3])*q+1)
-    if p > phigh:
-        q = math.sqrt(-2 * math.log(1 - p))
-        return -(((((c[0]*q+c[1])*q+c[2])*q+c[3])*q+c[4])*q+c[5]) / \
-                ((((d[0]*q+d[1])*q+d[2])*q+d[3])*q+1)
-    q = p - 0.5
-    r = q * q
-    return (((((a[0]*r+a[1])*r+a[2])*r+a[3])*r+a[4])*r+a[5])*q / \
-           (((((b[0]*r+b[1])*r+b[2])*r+b[3])*r+b[4])*r+1)
-
-
 @dataclass(frozen=True, slots=True)
 class Metrics:
     """A strategy's record. ``None`` means the sample was too small to say."""
@@ -159,13 +114,18 @@ class Metrics:
         if self.insufficient:
             return f"n={self.n_trades} INSUFFICIENT ({self.reason})"
         lo, hi = self.win_rate_ci
+        # A record with no losing trade has no profit factor to divide out, and
+        # formatting that `None` as a number raised on exactly the record that
+        # looks best. Undefined prints as undefined.
+        pf = "n/a" if self.profit_factor is None else f"{self.profit_factor:.2f}"
+        dd = "n/a" if self.max_drawdown is None else f"{self.max_drawdown:.1%}"
         return (
             f"n={self.n_trades} [{self.provenance}] "
             f"pnl=${self.total_pnl:,.0f} "
             f"win={self.win_rate:.0%} ({lo:.0%}-{hi:.0%}) "
             f"exp=${self.expectancy:,.2f} "
-            f"pf={self.profit_factor:.2f} "
-            f"dd={self.max_drawdown:.1%}"
+            f"pf={pf} "
+            f"dd={dd}"
         )
 
 
