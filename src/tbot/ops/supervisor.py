@@ -34,6 +34,7 @@ position. Losing money to a duplicate is worse than staying down.
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import json
 import logging
@@ -134,8 +135,16 @@ class Checkpoint:
         self.path.parent.mkdir(parents=True, exist_ok=True)
 
     def save(self, state: dict) -> bool:
+        """Publish ``state`` atomically; False, never a raise, if it could not.
+
+        **A failed save removes its own temporary file.** It used not to, and
+        the likeliest cause of a failed save is a full disk: this runs every
+        cycle, so each 60-second cycle left another orphan ``*.tmp`` beside the
+        ledger and made the condition that caused the failure worse.
+        """
         payload = dict(state)
         payload["saved_at"] = dt.datetime.now(dt.UTC).isoformat()
+        tmp: str | None = None
         try:
             fd, tmp = tempfile.mkstemp(dir=self.path.parent, suffix=".tmp")
             with os.fdopen(fd, "w") as fh:
@@ -145,17 +154,33 @@ class Checkpoint:
             os.replace(tmp, self.path)
             return True
         except Exception as exc:                       # never fatal
+            if tmp is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)
             log.warning("checkpoint save failed: %s", exc)
             return False
 
     def load(self) -> dict:
+        """The last saved state, or ``{}`` if there is none that can be used.
+
+        **Valid JSON is not a checkpoint unless it is an object.** ``save`` only
+        ever writes one, but a file holding ``[1]`` used to come back as a list,
+        and the boot path's ``prior.get(...)`` raised before the supervisor
+        started -- a crash launchd relaunched into, since only the loop rewrites
+        the file. Anything but an object is treated as absent, like corruption.
+        """
         try:
             if not self.path.exists():
                 return {}
-            return json.loads(self.path.read_text())
+            data = json.loads(self.path.read_text())
         except Exception as exc:
             log.warning("checkpoint unreadable, starting fresh: %s", exc)
             return {}
+        if not isinstance(data, dict):
+            log.warning("checkpoint is a JSON %s, not an object; starting fresh",
+                        type(data).__name__)
+            return {}
+        return data
 
 
 # ------------------------------------------------------------------ supervisor
