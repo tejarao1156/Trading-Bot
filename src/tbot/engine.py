@@ -1411,6 +1411,14 @@ class Engine:
                 result.errors.append(entry_mismatch)
                 log.error("%s", entry_mismatch)
                 continue
+            # **Not beside an entry whose fate is unknown.** The entry twin of
+            # `_exit_outcome_unknown`. See `_lost_order_on`. Asked per
+            # candidate, after the one before it may have just been lost.
+            lost = self._lost_order_on(intent)
+            if lost is not None:
+                result.errors.append(lost)
+                log.warning("%s", lost)
+                continue
             # Marked before the attempt, not after: the outcome of the
             # attempt below is unknown until it returns (a timeout may have
             # reached the venue despite raising), and a second candidate on
@@ -3446,6 +3454,71 @@ class Engine:
                     f"-- most likely placed under an identity this position no "
                     f"longer has; the exit waits rather than put a second sell "
                     f"on the lot")
+        return None
+
+    def _lost_order_on(self, intent: OrderIntent) -> str | None:
+        """Why this entry may not go out beside a lost order, or ``None``.
+
+        ``WebullBroker.submit`` raises "was sent and its outcome is unknown"
+        when the place reached the venue and every poll and the cancel failed.
+        The adapter refuses to place **that decision** again, and a decision is
+        its client order id -- a digest of a key carrying the limit. The next
+        cycle's re-proposal of the same contract one cent higher was a new id,
+        so it went out: measured against the real adapter, limits 1.01 and 1.02
+        both placed, two DAY BUYs resting on one contract. The book holds
+        neither, so R2, R15 and R16 sized the second as though the first did
+        not exist, and both can fill (BLIND-RUN-BCD-CRITM, survivor 0). The
+        exit path had its twin closed as ``_exit_outcome_unknown``; the entry
+        path had no contract-level question at all.
+
+        So an entry leg whose contract **and side** match a leg of an order the
+        adapter still holds in its unsettled register is not sent. Side, because
+        a BUY beside a possibly-live SELL is not a duplicate and the exit path
+        already answers for lost sells. The hold lasts exactly as long as the
+        register holds the order: the reconcile that opens every cycle settles
+        it off the venue's own row, and if the lost order filled, those fills
+        are booked by ``_book_discovered`` before this is asked -- so the caps
+        see them.
+
+        **Writer:** ``WebullBroker._remember_unsettled``, from ``submit`` on
+        this stage and the exit stage; emptied by ``reconcile`` every cycle.
+        **Reader:** this, per candidate, into ``result.errors``, which
+        ``App._record_refusals`` writes to the rejection table beside the
+        cooling-off and venue-refusal lines. **Across a restart:** the register is
+        memory and is lost; a lost order that filled reaches the book through
+        ``reconcile`` as a discovered one, and one still *working* after a
+        restart is not covered here, stated rather than implied. **Venue:** the
+        question is asked of ``self.broker``, the one adapter this entry would
+        be submitted to. A broker with no register -- the simulator -- is this
+        process, loses nothing, and holds nothing back.
+
+        Never raises. A register that cannot be read holds the entry: an entry
+        is optional, and unknown is not "nothing lost".
+        """
+        ask = getattr(self.broker, "unsettled_legs", None)
+        if ask is None:
+            return None
+        try:
+            lost = ask()
+            for leg in intent.legs:
+                occ = leg.quote.occ_symbol.replace(" ", "").upper()
+                if (occ, leg.side) in lost:
+                    return (f"no entry in {leg.quote.occ_symbol}: an earlier "
+                            f"{leg.side.value.upper()} on this contract was "
+                            f"sent and its outcome is unknown, and the venue "
+                            f"has not yet settled it; no second order is sent "
+                            f"beside one that may still be live. It lifts on "
+                            f"the reconcile that reads the venue's answer")
+        except Exception as exc:
+            log.exception("the adapter's register of lost orders could not be "
+                          "read")
+            first = ", ".join(str(getattr(getattr(leg, "quote", None),
+                                          "occ_symbol", "?"))
+                              for leg in (getattr(intent, "legs", None) or []))
+            return (f"no entry in {first or '?'}: the adapter's register of orders "
+                    f"whose outcome is unknown could not be read "
+                    f"({type(exc).__name__}: {exc}); nothing is sent beside "
+                    f"an order that may still be live")
         return None
 
     @staticmethod
