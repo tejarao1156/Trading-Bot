@@ -24,6 +24,19 @@ The tests run the whole proposer the entry point builds, on the real Cboe
 fixture, so they exercise the line in `app.py` rather than `entry_limit` in
 isolation -- the existing live-path assertion in `test_app.py` checked the same
 inequality and passed throughout, because its fixture's mark is never shifted.
+
+Review found two more of the same shape in the first fix, and both are guarded
+here by name:
+
+* The budget on the offered price was applied AFTER `select_contract` had
+  ranked and returned its one contract -- "rank only what you can buy", one
+  step later. On a shifted tape the drive refused the contract it ranked first
+  and traded nothing while a cheaper one in the band fitted at its own shifted
+  price. The offered price is now a hard constraint inside selection.
+* `min(lab_budget, affordable_cap)` did not apply the lab fraction to live
+  float equity, so in a drawdown the lab path was handed the desk's WHOLE live
+  cap: $100 on a $400 float against a lab design of $50. `drive_budget` takes
+  the same fraction of both.
 """
 
 from __future__ import annotations
@@ -37,7 +50,11 @@ from tbot.app import _make_proposer, build
 from tbot.compute.freshmark import Mark
 from tbot.compute.marketview import MarketView
 from tbot.compute.opening_drive import STRATEGY as OPENING_DRIVE
-from tbot.compute.opening_drive import lab_budget, select_contract
+from tbot.compute.opening_drive import (
+    drive_budget,
+    lab_budget,
+    select_contract,
+)
 from tbot.config import load_config
 from tbot.data.bars import Bar, BarSeries
 from tbot.engine import CycleResult
@@ -60,22 +77,30 @@ def app(tmp_path):
     a.close()
 
 
-def _drive(app, snapshot, monkeypatch, *, mark_value: float | None = None):
+def _drive(app, snapshot, monkeypatch, *, mark_value: float | None = None,
+           spot_move: float | None = None):
     """Run the real proposer at 09:47 on a +0.50% open; return (intent, errors).
 
     ``mark_value`` replaces the view's mark for every contract with a SHIFTED
     one at that value -- what `shift_marks` produces on a tape that has moved
     since the 900-second-old book was printed.
+
+    ``spot_move`` shifts every contract by its own ``|delta| * move`` instead,
+    which is the shape a real move since the print has: a higher-delta contract
+    moves further than a lower-delta one.
     """
-    if mark_value is not None:
+    if mark_value is not None or spot_move is not None:
         real_mark = MarketView.mark
+        deltas = {q.occ_symbol: abs(q.delta or 0.0) for q in snapshot.quotes}
 
         def shifted(self, occ_symbol):
             m = real_mark(self, occ_symbol)
             if m is None:
                 return None
-            return Mark(value=mark_value, basis="shifted", effective_age_s=0.0,
-                        shift=mark_value - m.recorded, recorded=m.recorded)
+            value = (mark_value if mark_value is not None
+                     else m.recorded + deltas.get(occ_symbol, 0.0) * spot_move)
+            return Mark(value=value, basis="shifted", effective_age_s=0.0,
+                        shift=value - m.recorded, recorded=m.recorded)
         monkeypatch.setattr(MarketView, "mark", shifted)
 
     session = session_for(AT.date())
@@ -182,23 +207,46 @@ def config():
     return load_config({})
 
 
-def test_a_drawn_down_float_still_buys_the_contract_it_can_afford(config):
+def test_a_drawn_down_float_still_buys_the_contract_its_lab_fraction_affords(
+        config):
     """Requirement zero for the live-equity bound: it must move the choice to
-    what the account can buy, not refuse into silence.
+    what the lab's share of the account can buy, not refuse into silence.
 
-    Two calls in the band: delta 0.45 at $110, delta 0.30 at $90. At the
-    declared $1,000 the drive takes the 0.45 -- and on a $400 float R2 allows
-    $100 and refuses it. Bound by what the book can pay, the 0.30 is offered.
+    Three calls in the band: delta 0.45 at $110, 0.30 at $90, 0.20 at $70. On a
+    $600 float R2's live cap is $150 and the lab's half of it is $75, so the
+    0.20 is offered. The first fix bound the drive by `min(lab_budget,
+    affordable_cap)` = $125 here, and took the $110 contract -- 73% of the
+    desk's live cap for a path built never to reach full size.
     """
     expiry = DAY + dt.timedelta(days=2)
     dear = _quote(404.0, "C", expiry, bid=1.08, ask=1.10, delta=0.45)
-    cheap = _quote(408.0, "C", expiry, bid=0.88, ask=0.90, delta=0.30)
-    book = _snapshot([dear, cheap])
+    mid = _quote(408.0, "C", expiry, bid=0.88, ask=0.90, delta=0.30)
+    cheap = _quote(412.0, "C", expiry, bid=0.68, ask=0.70, delta=0.20)
+    book = _snapshot([dear, mid, cheap])
 
-    assert select_contract(book, _reading(), asof=DAY,
-                           config=config) is dear
+    live_cap = affordable_cap(config, Portfolio(starting_cash=600.0))
+    assert live_cap == pytest.approx(150.0)
+    budget = drive_budget(config, live_cap)
+    assert budget == pytest.approx(75.0)
+
+    assert select_contract(book, _reading(), asof=DAY, config=config) is dear
     assert select_contract(book, _reading(), asof=DAY, config=config,
-                           budget=100.0) is cheap
+                           budget=budget) is cheap
+
+
+def test_the_drive_budget_takes_the_lab_fraction_of_the_live_cap_too(config):
+    """`drive_budget` is `lab_budget` at the declared float and the same
+    fraction of the live cap below it -- never the live cap itself, and never
+    more than `lab_budget` however the book grows or the equity read fails."""
+    lab = lab_budget(config)
+    assert lab == pytest.approx(125.0)
+    assert drive_budget(config) == pytest.approx(lab)
+    assert drive_budget(config, 250.0) == pytest.approx(125.0)   # full float
+    assert drive_budget(config, 100.0) == pytest.approx(50.0)    # $400 float
+    assert drive_budget(config, 150.0) == pytest.approx(75.0)    # $600 float
+    assert drive_budget(config, 0.0) == 0.0                      # nothing left
+    for loose in (500.0, 1e9, float("inf"), float("nan")):
+        assert drive_budget(config, loose) == pytest.approx(lab), loose
 
 
 def test_the_drive_budget_argument_can_only_tighten_the_lab_budget(config):
@@ -215,13 +263,110 @@ def test_the_drive_budget_argument_can_only_tighten_the_lab_budget(config):
                                budget=loose) is None, loose
 
 
-def test_a_full_float_drive_is_unchanged_by_the_live_equity_bound(
+def test_a_drawn_down_float_handed_the_lab_the_desks_whole_live_cap(
         app, snapshot, monkeypatch):
-    """A book at its declared float ranks exactly as before: the tighter of
-    the two is still the lab budget, so the same contract at the same limit."""
-    app.dashboard.portfolio = Portfolio(starting_cash=1000.0)
+    """$600 of float equity: R2's live cap is $150, the lab's half of it $75.
+
+    The first fix's `min(lab_budget, affordable_cap)` = $125 here, so on the
+    real fixture the drive bought CHOSEN at $109 -- 73% of the desk's live cap,
+    in a drawdown, on the path whose budget "cannot reach full size by
+    construction". With the same fraction applied to both, CHOSEN is out and
+    the drive moves to what $75 buys.
+
+    The delta floor is lowered to 0.05 so the fixture has a liquid call under
+    $75 in CHOSEN's expiry (TSLA260909C00420000, 0.65/0.68, delta 0.0587); the
+    shipped band has none, and at the shipped band this float trades nothing,
+    which `test_a_drawn_down_float_picked_the_drive_contract_r2_would_refuse`
+    already holds at $400.
+    """
+    app.config["single_leg_delta_min"] = 0.05
+    app.dashboard.portfolio = Portfolio(starting_cash=600.0)
+    budget = drive_budget(app.config, affordable_cap(app.config,
+                                                     app.dashboard.portfolio))
+    assert budget == pytest.approx(75.0)
+
     intent, errors = _drive(app, snapshot, monkeypatch)
 
     assert intent is not None, errors
-    assert intent.legs[0].quote.occ_symbol == CHOSEN
-    assert intent.limit_price == pytest.approx(1.09)
+    assert intent.legs[0].quote.occ_symbol != CHOSEN, (
+        f"the drive bought ${intent.limit_price * 100.0:.2f} on a $600 float "
+        f"-- the desk's live cap, not the lab's ${budget:.2f} share of it")
+    assert intent.legs[0].quote.occ_symbol == "TSLA260909C00420000"
+    assert intent.limit_price * 100.0 <= budget
+
+
+def test_the_drive_ranked_a_contract_it_would_refuse_at_its_offered_price(
+        app, snapshot, monkeypatch):
+    """Rank only what you can buy -- at the price it would be offered.
+
+    A $3.665 spot move since the print, each contract shifted by its own
+    delta. CHOSEN (delta 0.0914) moves to 1.40 and its limit to $143, over
+    the $125 budget; TSLA260909C00420000 (delta 0.0587, the other liquid call
+    in the expiry once the floor is 0.05) moves to about 0.88 and fits. The
+    first fix checked the recorded asks when ranking, took CHOSEN, refused it
+    once priced, and traded nothing.
+    """
+    app.config["single_leg_delta_min"] = 0.05
+    unshifted, errors = _drive(app, snapshot, monkeypatch)
+    assert unshifted is not None, errors
+    assert unshifted.legs[0].quote.occ_symbol == CHOSEN   # the ranking prefers it
+
+    intent, errors = _drive(app, snapshot, monkeypatch, spot_move=3.665)
+
+    assert intent is not None, (
+        f"the drive refused its first-ranked contract once priced and never "
+        f"looked at the cheaper one in the band: {errors}")
+    assert intent.legs[0].quote.occ_symbol == "TSLA260909C00420000"
+    assert intent.meta["limit_basis"] == "shifted"
+    assert intent.limit_price * 100.0 <= lab_budget(app.config)
+
+
+def test_select_contract_ranks_on_the_offered_price_not_the_recorded_ask(
+        config):
+    """The reviewer's case, on synthetic quotes: a +$0.60 move since the print.
+
+    dear (ask 1.10, delta 0.45) is offered at 1.37 -- $137 over $125; cheap
+    (ask 0.90, delta 0.30) at 1.08. Judged on the recorded ask, dear is
+    ranked first and refused afterwards. Judged on the offered price, cheap is
+    chosen. And both directions of the fallback: a contract that cannot be
+    priced (``None``) is judged on its ask as before, and a non-finite price
+    never slips through `nan * 100 > budget` being False.
+    """
+    expiry = DAY + dt.timedelta(days=2)
+    dear = _quote(404.0, "C", expiry, bid=1.08, ask=1.10, delta=0.45)
+    cheap = _quote(408.0, "C", expiry, bid=0.88, ask=0.90, delta=0.30)
+    book = _snapshot([dear, cheap])
+    shifted = {dear.occ_symbol: 1.37, cheap.occ_symbol: 1.08}
+
+    assert select_contract(book, _reading(), asof=DAY, config=config) is dear
+    assert select_contract(book, _reading(), asof=DAY, config=config,
+                           offered=lambda q: shifted[q.occ_symbol]) is cheap
+    # Requirement zero: a price inside the budget leaves the ranking alone.
+    assert select_contract(book, _reading(), asof=DAY, config=config,
+                           offered=lambda q: q.ask) is dear
+    assert select_contract(book, _reading(), asof=DAY, config=config,
+                           offered=lambda q: None) is dear
+    assert select_contract(
+        book, _reading(), asof=DAY, config=config,
+        offered=lambda q: float("nan") if q is dear else q.ask) is cheap
+
+
+def test_the_offered_price_is_still_capped_when_selection_could_not_price_it(
+        app, snapshot, monkeypatch):
+    """The backstop: a contract selection judged on its recorded ask alone --
+    because `_offer` could not price it -- still meets the budget on the limit
+    actually offered, and is refused with the budget named."""
+    import tbot.app as tapp
+
+    real = tapp.select_contract
+
+    def unpriced(*args, offered=None, **kwargs):
+        return real(*args, **kwargs)
+    monkeypatch.setattr(tapp, "select_contract", unpriced)
+
+    intent, errors = _drive(app, snapshot, monkeypatch, mark_value=1.40)
+
+    assert intent is None, (
+        f"offered ${intent.limit_price * 100.0:.2f} against the drive's "
+        f"${lab_budget(app.config):.2f} budget")
+    assert any("budget" in e and CHOSEN in e for e in errors), errors

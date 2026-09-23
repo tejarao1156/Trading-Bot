@@ -61,6 +61,7 @@ from tbot.compute.freshmark import (
     uncorrected_note,
 )
 from tbot.compute.marketview import (
+    EntryLimit,
     build_view,
     chart_only_reading,
     entry_limit,
@@ -69,7 +70,7 @@ from tbot.compute.marketview import (
 from tbot.compute.opening_drive import (
     OPENING_DRIVE_CONFIDENCE,
     OpeningDriveLog,
-    lab_budget,
+    drive_budget,
     read_drive,
     select_contract,
 )
@@ -86,7 +87,7 @@ from tbot.data.bars import (
     YahooBarClient,
     yahoo_allowed,
 )
-from tbot.data.chain import ChainSnapshot
+from tbot.data.chain import ChainSnapshot, OptionQuote
 from tbot.data.chain_router import ChainRouter, SourceNotDue
 from tbot.data.fetch import Fetcher
 from tbot.data.nasdaq_chain import NasdaqChainClient
@@ -2648,24 +2649,67 @@ def _opening_drive_intents(
     # 2026-09-17T15:59:44: recorded 1.22 raised to 1.48, filled at $1.46 --
     # $146 against $125. Nothing downstream reads `lab_budget`.
     #
-    # And the tighter of that and `affordable_cap`, which is live float equity
-    # -- the number R2 sizes off. `lab_budget` is built from the declared
-    # capital, so on a drawn-down book the drive picked its single contract
-    # against a budget R2 then refused. `affordable_cap` never raises, and
-    # `lab_budget` reads the same keys `select_contract` always read.
-    budget = min(lab_budget(config),
-                 affordable_cap(config, getattr(state, "portfolio", None),
-                                getattr(state, "marks", None)))
+    # Measured against live float equity as well -- `affordable_cap`, the
+    # number R2 sizes off -- and at the SAME lab fraction, because `lab_budget`
+    # is built from the declared capital and a bare `min(lab_budget,
+    # affordable_cap)` hands the lab the desk's whole live cap in a drawdown.
+    # See `drive_budget`. `affordable_cap` never raises.
+    budget = drive_budget(config, affordable_cap(
+        config, getattr(state, "portfolio", None), getattr(state, "marks", None)))
+    now = snapshot.ingest_ts
+
+    def _offer(q: OptionQuote) -> EntryLimit | None:
+        """The limit ``q`` would be offered at, uncapped, priced exactly as the
+        chosen contract is priced below -- or ``None`` when it cannot be.
+
+        Handed to `select_contract` so the budget binds on the price offered
+        BEFORE ranking. Filtering after ranking refused the one contract the
+        drive picked and left a cheaper one in the band unexamined. Never
+        raises: this now prices contracts nothing used to price, and a raise
+        here would take the whole proposer -- the news path with it -- down
+        for the cycle. ``None`` sends the contract back to being judged on its
+        recorded ask, which is the behaviour before this existed.
+        """
+        try:
+            rq = reprice(q, surface=surface, live_spot=snapshot.spot, asof=asof,
+                         staleness_s=snapshot.data_age_s, now=now)
+            if rq is None:
+                return None
+            return entry_limit(
+                rq, view.mark(q.occ_symbol) if view is not None else None)
+        except Exception:
+            log.warning("drive: could not price %s against the budget; judged "
+                        "on its recorded ask", getattr(q, "occ_symbol", q),
+                        exc_info=True)
+            return None
+
+    def _offered(q: OptionQuote) -> float | None:
+        el = _offer(q)
+        return None if el is None else el.price
+
     quote = select_contract(snapshot, reading, asof=asof, config=config,
-                            vols=vols, budget=budget)
+                            vols=vols, budget=budget, offered=_offered)
     if quote is None:
-        result.errors.append(
-            f"{reading.describe()}, and no contract in the nearest expiries is "
-            f"inside the lab budget, the delta band, the liquidity gate and a "
-            f"tenor the surface does not call rich")
+        # Say WHICH constraint emptied the band. If the recorded asks alone
+        # leave a contract, the price offered is what refused it, and an
+        # operator reading "no contract is inside the budget" beside a $109
+        # ask would reasonably believe the budget was wrong.
+        blocked = select_contract(snapshot, reading, asof=asof, config=config,
+                                  vols=vols, budget=budget)
+        over = _offer(blocked) if blocked is not None else None
+        if blocked is not None and over is not None:
+            result.errors.append(
+                f"{reading.describe()}, and {blocked.occ_symbol}'s "
+                f"{over.basis} limit ${over.price * 100.0:.2f} is over the "
+                f"drive's ${budget:.2f} budget, with no other contract in the "
+                f"band inside it at the price it would be offered")
+        else:
+            result.errors.append(
+                f"{reading.describe()}, and no contract in the nearest expiries "
+                f"is inside the lab budget, the delta band, the liquidity gate "
+                f"and a tenor the surface does not call rich")
         return []
 
-    now = snapshot.ingest_ts
     rp = reprice(quote, surface=surface, live_spot=snapshot.spot, asof=asof,
                  staleness_s=snapshot.data_age_s, now=now)
     if rp is None:
@@ -2676,6 +2720,11 @@ def _opening_drive_intents(
     # `marketable_limit("buy")` first and keeps its refusals whole, so this is
     # strictly the same gate plus the correction -- and pricing this path any
     # other way than the news path is the drift the docstring above forbids.
+    #
+    # `max_cost=budget` stays although selection already applied the budget to
+    # this same price: it is the backstop for a contract `_offer` could not
+    # price, which selection judged on its recorded ask alone. Kept so the
+    # offered price meets the budget on every path, not only the usual one.
     mark = view.mark(quote.occ_symbol) if view is not None else None
     el = entry_limit(rp, mark, max_cost=budget)
     if el is None:
