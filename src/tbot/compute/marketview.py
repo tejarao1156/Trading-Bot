@@ -106,6 +106,7 @@ from tbot.compute.regime import Regime
 from tbot.compute.repricer import RepricedQuote, VolSurface, build_surface, round_to_tick
 from tbot.compute.timeto import market_date
 from tbot.compute.volatility import (
+    CHEAP_FACTOR,
     TRADING_DAYS,
     Richness,
     VolReading,
@@ -327,7 +328,7 @@ def structural_reading(vols: dict[dt.date, VolReading], chart: Regime | None,
     if front is None or front.richness is not Richness.CHEAP:
         return None
     return explain(
-        min(0.80, 0.80 * front.buyer_factor / 1.10, ceiling),
+        min(0.80, 0.80 * front.buyer_factor / CHEAP_FACTOR, ceiling),
         direction=direction, timing="unscheduled", components={},
         sources=["market structure"], data=accuracy,
         in_event_window=in_event_window, carried_by="structure",
