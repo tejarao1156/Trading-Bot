@@ -154,6 +154,12 @@ def build_surface(
     points: list[SurfacePoint] = []
     solved: dict[dt.date, float] = {}
     source: str | None = None
+    if not (math.isfinite(snap.spot) and snap.spot > 0.0):
+        # No price for the stock is no surface, not a ZeroDivisionError out of
+        # `build_view`. `parse_cboe` now refuses such a book where it is made;
+        # this covers every other parser. An empty surface is the existing
+        # "cannot supply a volatility" answer, and `reprice` returns None on it.
+        return VolSurface([], asof)
     if recompute:
         # One resolution per expiry rather than per contract: the tenor, and so
         # the rate, depends on the expiry alone.
@@ -240,11 +246,15 @@ class RepricedQuote:
         """A limit price inside the band.
 
         ``aggression`` 0 sits at the passive edge, 1 at the aggressive edge.
-        Rounded to the valid tick: $0.01 below $3.00, $0.05 at or above (EC-19).
+        Rounded to the valid tick: $0.01 below $3.00, $0.05 at or above (EC-19),
+        and in the direction that fills -- a buy up, a sell down, exactly as
+        :meth:`marketable_limit` does. The nearest tick can land a buy a cent
+        short, and that order rests forever while the strategy believes it is
+        in the market. A price already on a tick is not moved.
         """
         lo, hi = self.band
         px = lo + (hi - lo) * (aggression if side == "buy" else 1.0 - aggression)
-        return round_to_tick(px)
+        return round_to_tick(px, "up" if side == "buy" else "down")
 
     def marketable_limit(self, side: str, *, crossing: float = 1.0) -> float | None:
         """The limit needed to actually fill, or ``None`` if that is above fair value.
@@ -403,6 +413,13 @@ def reprice(
     escape hatch a research script needs, and it is also the one way left to
     reintroduce the mismatch, which is why it is labelled ``"caller"``.
     """
+    if not (math.isfinite(live_spot) and live_spot > 0.0):
+        # Measured unguarded on the 2026-09-03 capture: zero raised
+        # ZeroDivisionError, a negative or infinite spot raised ValueError in
+        # `math.log`, and NaN was worse -- it returned a RepricedQuote with
+        # theo, buffer and delta all NaN, which every comparison guard passes.
+        # None is this function's word for "cannot price this", never a guess.
+        return None
     log_m = math.log(quote.strike / live_spot)
     iv = surface.iv_for(quote.expiry, log_m, quote.right)
     if not iv or iv <= 0:
