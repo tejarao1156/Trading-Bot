@@ -1520,8 +1520,12 @@ def test_a_replayed_bucket_is_not_counted_twice(tmp_path, view):
     again = StrategyLab.build(cfg, journal_path=path, now=NOW)
     assert summarise(again.journal.rows)["cycles"] == 4, \
         "a replay double counted the heartbeat"
-    # And the same bucket, offered again, is refused on its key.
-    again.run_cycle(view, now=NOW + dt.timedelta(seconds=10))
+    # And the same segment, re-run from the same instant, is refused on its
+    # key. A *new* cycle after a restart inside a written bucket is a
+    # different segment and is counted: refusing it was the defect
+    # `test_a_restart_inside_a_flushed_bucket_loses_every_post_restart_cycle`
+    # names, which this assertion used to require.
+    again.run_cycle(view, now=NOW)
     again.flush_heartbeat()
     assert summarise(again.journal.rows)["cycles"] == 4, \
         "re-running a bucket that is already written added a second row"

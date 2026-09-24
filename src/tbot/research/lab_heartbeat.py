@@ -51,9 +51,30 @@ had a view. That is the distinction the operator was missing, and it is readable
 straight off the file with no interpretation.
 
 **Idempotent on a natural key**, like every other row in this journal: the key
-is the book and the bucket, and the row is appended once, when the bucket is
-closed by the first cycle of the next one. A retry, a restart mid-write or a
-replay cannot produce a second row for the same five minutes.
+is the book, the bucket and the first cycle this process folded into it, and
+the row is appended once, when the bucket is closed by the first cycle of the
+next one. A retry, a restart mid-write or a replay of the same instants is the
+same key and cannot produce a second row.
+
+The first cycle is in the key because a restart can land inside a bucket that
+was already written. A graceful stop flushes the open bucket, and the key used
+to be the book and the bucket alone -- so a process restarted inside the same
+five minutes wrote its row on a key the journal already held, the append was
+refused, and every cycle after the restart vanished, a ``traded`` and an
+``error`` among them. Measured on the live journal: 67 open rows against a
+heartbeat that said 62, the five missing entries all in buckets a restart had
+split. Two segments of one bucket are two rows, and :func:`summarise` adds
+them like any other two rows. Each row carries ``first`` beside ``ts`` so a
+bucket that covers only its last minute -- the survivor of a crash that lost
+the rest -- says so instead of reading as five minutes of coverage.
+
+**Read from another thread.** ``/api/lab`` is a sync endpoint, so it runs in a
+server worker thread while the trading loop's thread records beats. Reading the
+open buckets while ``record`` added keys raised ``dictionary changed size
+during iteration`` 98 times in two seconds in a probe: a 500 from the panel, or
+a false "no heartbeat recorded yet". :class:`Heartbeat` holds one lock across
+every read and write of its open buckets; the loop only ever waits for a reader
+to copy at most one row per book.
 
 **Replay is pure.** Nothing here is read back into a portfolio; a beat row is a
 record of a decision *not* taken. :func:`summarise` reads rows and calls nothing.
@@ -62,6 +83,7 @@ record of a decision *not* taken. :func:`summarise` reads rows and calls nothing
 from __future__ import annotations
 
 import datetime as dt
+import threading
 from collections import Counter
 from dataclasses import dataclass, field
 
@@ -227,6 +249,7 @@ class _Bucket:
     best_confidence: float | None = None
     opened: int = 0
     closed: int = 0
+    first: dt.datetime | None = None
     last: dt.datetime | None = None
 
     def add(self, beat: BookBeat, at: dt.datetime) -> None:
@@ -250,13 +273,21 @@ class _Bucket:
         # Sums, because these are events rather than states.
         self.opened += beat.opened
         self.closed += beat.closed
+        if self.first is None:
+            self.first = at
         self.last = at
 
     def row(self) -> dict:
+        first = self.first or self.start
         return {
-            "key": f"{self.book_id}|beat|{self.start:%Y%m%dT%H%M}",
+            # The first cycle is in the key, so a process restarted inside a
+            # bucket that was already flushed writes its own segment instead of
+            # being refused on the earlier one's key. See the module docstring.
+            "key": (f"{self.book_id}|beat|{self.start:%Y%m%dT%H%M}"
+                    f"|{first.astimezone(dt.UTC):%H%M%S%f}"),
             "event": "beat",
             "book": self.book_id,
+            "first": first.isoformat(),
             "ts": (self.last or self.start).isoformat(),
             "bucket": f"{self.start:%Y%m%dT%H%M}",
             "bucket_s": int(BUCKET_SECONDS),
@@ -288,6 +319,10 @@ class Heartbeat:
 
     bucket_s: float = BUCKET_SECONDS
     _open: dict[str, _Bucket] = field(default_factory=dict)
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False,
+                                  compare=False)
+    """Held across every read and write of ``_open``: the loop thread records
+    while a server worker reads :meth:`pending`. See the module docstring."""
 
     def record(self, beat: BookBeat, at: dt.datetime, *, gates: str = "live"
                ) -> list[dict]:
@@ -302,22 +337,24 @@ class Heartbeat:
         """
         start = bucket_key(at, self.bucket_s)
         done: list[dict] = []
-        current = self._open.get(beat.book_id)
-        if current is not None and current.start != start:
-            done.append(current.row())
-            current = None
-        if current is None:
-            current = _Bucket(book_id=beat.book_id, start=start, gates=gates,
-                              bar=beat.bar)
-            self._open[beat.book_id] = current
-        current.bar = beat.bar
-        current.add(beat, at)
+        with self._lock:
+            current = self._open.get(beat.book_id)
+            if current is not None and current.start != start:
+                done.append(current.row())
+                current = None
+            if current is None:
+                current = _Bucket(book_id=beat.book_id, start=start,
+                                  gates=gates, bar=beat.bar)
+                self._open[beat.book_id] = current
+            current.bar = beat.bar
+            current.add(beat, at)
         return done
 
     def flush(self) -> list[dict]:
         """Close every open bucket. For a shutdown, a test, or a dry evaluation."""
-        rows = [b.row() for b in self._open.values()]
-        self._open.clear()
+        with self._lock:
+            rows = [b.row() for b in self._open.values()]
+            self._open.clear()
         return rows
 
     def pending(self) -> list[dict]:
@@ -328,7 +365,8 @@ class Heartbeat:
         closed buckets would report the lab as idle for up to five minutes after
         every start, which is the same misreport in miniature.
         """
-        return [b.row() for b in self._open.values()]
+        with self._lock:
+            return [b.row() for b in self._open.values()]
 
 
 # --------------------------------------------------------------------- read
