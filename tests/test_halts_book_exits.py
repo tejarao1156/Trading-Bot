@@ -558,7 +558,7 @@ def test_the_event_guard_refuses_the_kink_it_was_written_for():
     pf = Portfolio(starting_cash=500.0)
     eng = engine_for(pf, snap, dry_run=True, marks=dict)
 
-    front, baseline = eng._term_structure(snap, dt.date(2026, 9, 3))
+    front, baseline, _curve = eng._term_structure(snap, dt.date(2026, 9, 3))
     assert front == pytest.approx(0.7258, abs=0.001)
     assert baseline == pytest.approx(0.4457, abs=0.001)
 

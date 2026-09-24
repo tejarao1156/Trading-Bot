@@ -13,6 +13,7 @@ losing money.
 from __future__ import annotations
 
 import datetime as dt
+import statistics
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, fields
 
@@ -56,6 +57,11 @@ class RuleContext:
     asof: dt.date
     front_iv: float | None = None       # nearest-expiry at-the-money implied vol
     baseline_iv: float | None = None    # the next expiries' at-the-money implied vol
+    # Every usable (expiry, implied) reading, ascending by expiry. Lets R10
+    # judge a candidate's OWN expiry against what is priced behind it, rather
+    # than only the term structure's own front -- which may be an expiry
+    # nobody can buy. See `Engine._term_structure`.
+    iv_curve: tuple[tuple[dt.date, float], ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -585,16 +591,60 @@ def r10_event_guard(intent: OrderIntent, ctx: RuleContext) -> Verdict:
     Measured on 2026-09-03: the next day's expiry priced 72.4% implied volatility
     against 43-46% for every later expiry. Buying that contract means paying a
     28-point event premium that collapses afterwards.
+
+    **Two tests, and the first is the one that matters.** The original rule
+    asked only whether the term structure's own front -- the nearest expiry
+    with a reading at all -- was kinked, and then refused any candidate
+    inside ``asof + 1`` day of it. On TSLA's Monday/Wednesday/Friday expiry
+    calendar the front reading is routinely a 0DTE expiry nobody can buy,
+    while the real, tradeable event premium sits on the first BUYABLE expiry
+    a day or two later -- which the fixed one-day window let straight
+    through, because it only ever asked about the calendar distance from
+    *today*, never about the candidate's own reading. Measured: Monday IV
+    0.90 (0DTE, unbuyable), Wednesday 0.75, Friday and the following Monday
+    both 0.45 -- Wednesday is 30 points above its own baseline and R10 used
+    to pass it (BLIND-RUN-REST2, survivor 104; the same fixed window also
+    let a kinked expiry two-plus days out through, survivor 0).
+
+    So the candidate's **own** reading is asked first, against the median of
+    what is priced behind *it* -- the same test, relocated to the expiry
+    actually being bought rather than assumed to be the nearest one. That
+    closes both gaps at once and needs no notion of "buyable" here: whatever
+    the universe filter upstream did or did not let through, this is the
+    last gate before a submit and it judges the contract in the order.
+
+    The **fallback** -- the original front/baseline test inside a fixed
+    window -- stays for when the candidate's own expiry has no reading in
+    the curve (a multi-leg spread whose legs straddle expiries with only
+    one measured, or ``iv_curve`` unavailable), so a candidate is never
+    judged by a number that was not measured for it.
     """
+    threshold = ctx.config.get("event_iv_kink_threshold", 0.15)
+    front = min(leg.quote.expiry for leg in intent.legs)
+    curve = ctx.iv_curve
+    if curve:
+        by_expiry: dict[dt.date, float] = {}
+        for e, iv in curve:
+            by_expiry.setdefault(e, iv)
+        own_iv = by_expiry.get(front)
+        if own_iv is not None:
+            behind = sorted(iv for e, iv in curve if e > front)
+            if len(behind) >= 2:
+                own_baseline = statistics.median(behind[:3])
+                own_kink = own_iv - own_baseline
+                if own_kink >= threshold:
+                    return Verdict.fail(
+                        "R10",
+                        f"{front.isoformat()} IV {own_iv:.1%} is "
+                        f"{own_kink:.1%} above the {own_baseline:.1%} median "
+                        f"of what is priced behind it; event premium",
+                    )
     if ctx.front_iv is None or ctx.baseline_iv is None:
         return Verdict.ok("R10", "no volatility term structure available")
     kink = ctx.front_iv - ctx.baseline_iv
-    threshold = ctx.config.get("event_iv_kink_threshold", 0.15)
     if kink < threshold:
         return Verdict.ok("R10")
-    front = min(leg.quote.expiry for leg in intent.legs)
-    nearest = min(ctx.asof + dt.timedelta(days=d) for d in range(0, 3))
-    if front <= nearest + dt.timedelta(days=1):
+    if front <= ctx.asof + dt.timedelta(days=1):
         return Verdict.fail(
             "R10", f"front-month IV kink {kink:.1%} above {threshold:.0%}; event premium"
         )

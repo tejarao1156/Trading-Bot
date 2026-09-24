@@ -873,6 +873,26 @@ class Portfolio:
         the ledger and the book disagreeing about an order that is one row in
         ``order_events``" is a rule this repository already holds on the
         discovery path.
+
+        **The key carries the leg's quantity**, qualified exactly the way
+        ``Engine._book_discovered`` qualifies a venue-discovered delta:
+        ``"{idempotency_key}:{i}:{quantity:g}"``. It used to be the bare
+        ``"{idempotency_key}:{i}"``, which books once and then answers every
+        later question about that leg as "fully booked" regardless of size --
+        ``Engine._unbooked_deltas`` reads an unqualified key as covering
+        *whatever cumulative it is asked about*, because a key written before
+        this qualifier existed carried no quantity to compare against. A
+        partial fill (1 of 2) booked this way, followed by the same order
+        later reporting FILLED 2 of 2 through reconcile -- which quotes this
+        process's own decision back, since ``reconcile`` returns this
+        process's live orders under their original idempotency key -- read
+        ``delta = cumulative - cumulative == 0`` every time, and the second
+        contract was never booked: the venue held 2, this book held 1, and
+        the exit stage sold only the one it knew about, for ever
+        (BLIND-RUN-REST2, survivor 101). Qualifying the key here closes the
+        gap at its source, and every reader of it already understands the
+        format -- ``booked_under`` matches a prefix, so ``"{key}:{i}"`` still
+        finds it.
         """
         for fill in order.fills:
             pos = self._book.positions.get(fill.occ_symbol)
@@ -887,7 +907,8 @@ class Portfolio:
             # genuinely new fill collided with a replayed one and was dropped
             # from the book without a word. The idempotency key is deterministic
             # and is what the ledger stores, so the two agree by construction.
-            if self.apply_fill(fill, fill_key=f"{order.idempotency_key}:{i}"):
+            key = f"{order.idempotency_key}:{i}:{abs(fill.quantity):g}"
+            if self.apply_fill(fill, fill_key=key):
                 applied += 1
         return applied
 
