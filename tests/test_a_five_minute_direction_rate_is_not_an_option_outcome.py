@@ -127,6 +127,35 @@ def test_a_rate_mixing_two_horizons_is_two_claims_not_one(conn):
     assert v.eligible is v.was_eligible
 
 
+def test_a_horizon_switch_does_not_refuse_a_tag_forever(conn):
+    """A review of this file's own fix (commit d22a6f2) found that making
+    `ready` require a single horizon across a tag's WHOLE history closed the
+    pooling bug by replacing it with a permanent one: a single reading graded
+    before an operator moved `signal_grading_horizon_min` -- editable, bounded
+    1..390 -- left this gate reporting "insufficient ... spans N horizons"
+    forever after, no matter how much clean, floor-clearing evidence
+    accumulated at the horizon actually in use. `_learned_block`
+    (tbot/web/api.py) calls `learned_rates` with no `market_date`, so it scans
+    a tag's entire history every cycle -- there was no window past which the
+    one old row would ever stop mattering.
+
+    This reproduces the review's own repro against the real production path:
+    one reading at 5 minutes, then far more than the floor's worth of clean
+    readings at 60 minutes.
+    """
+    _grade(conn, "momentum", 1, 1, horizon=5.0)
+    _grade(conn, "momentum", MIN_INDEPENDENT * 2, MIN_INDEPENDENT * 2,
+           horizon=60.0, start=T0 + dt.timedelta(days=1))
+
+    v = tag_eligibility(conn, config=ARMED, current={"momentum": False})["momentum"]
+    assert v.verdict == "eligible", (
+        "a single reading at a retired horizon refused this tag forever, "
+        "even after the floor was cleared many times over at the horizon "
+        "actually in use")
+    assert v.underlying_direction_horizon_min == 60.0
+    assert v.underlying_direction_observations == MIN_INDEPENDENT * 2
+
+
 def test_a_horizon_read_from_ungraded_rows_is_not_the_horizon_that_was_graded(conn):
     """The horizon must come from the rows that were COUNTED.
 
@@ -268,18 +297,47 @@ def test_the_gate_is_disarmed_unless_its_own_key_is_set(conn):
         assert TAG_ELIGIBILITY_KEY in v.reason
 
 
-def test_the_switch_takes_effect_at_boot_only_and_the_code_says_so():
-    """`settings.load` runs once, at app.py:3141, before the loop starts.
+def test_the_boot_only_citation_named_a_line_that_had_drifted():
+    """The docstring said ``settings.load`` ran at ``app.py:3141``; it ran at
+    3692 when an audit checked, and at 4023 when this was fixed. Line 3141 was
+    agent-read exception handling, and the old test asserted the stale string
+    was PRESENT, so correcting the citation failed the build.
 
-    A config flag that cannot change behaviour without a restart must say so
-    where somebody arming it will read it, or the next person will believe the
-    switch is live and act on that.
+    What must stay true is behavioural, so it is checked that way: the settings
+    table is loaded at exactly one call site in ``tbot/app.py``, inside the
+    function the docstring names, and the docstring cites no line number that
+    can drift out from under it again.
     """
-    src = pathlib.Path(lr_mod.__file__).read_text()
-    assert "app.py:3141" in src
-    assert "restart" in src
-    assert "DEFAULTS" in src, (
+    import ast
+    import re
+
+    import tbot.app as app_mod
+
+    doc = pathlib.Path(lr_mod.__file__).read_text()
+    assert "restart" in doc
+    assert "DEFAULTS" in doc, (
         "it must say the key is not declared, so nothing can set it yet")
+    assert not re.search(r"app\.py:\d+", doc), (
+        "a line-number citation into app.py drifts with every edit above it")
+
+    tree = ast.parse(pathlib.Path(app_mod.__file__).read_text())
+    sites: list[str] = []
+    for fn in tree.body:
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for node in ast.walk(fn):
+            if (isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "load"
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == "settings"):
+                sites.append(fn.name)
+    assert len(sites) == 1, f"settings.load is called from {sites}"
+    # Delimited, so ``tbot.app.build_application`` -- the name the old
+    # docstring gave, which does not exist -- cannot pass as ``build``.
+    assert f"``tbot.app.{sites[0]}``" in doc, (
+        f"the docstring must name the function that loads the settings "
+        f"table, which is {sites[0]!r}")
 
 
 def test_the_key_is_not_declared_anywhere_that_could_arm_it():
