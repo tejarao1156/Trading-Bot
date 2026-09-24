@@ -105,6 +105,45 @@ def test_the_chain_switch_armed_without_a_reader_raised_source_not_due(tmp_path)
         app.close()
 
 
+def test_the_armed_router_chose_webull_by_list_position_not_measured_quality(
+        tmp_path):
+    """Design §9-D2 (operator's binding decision over §2's first-past-the-bar
+    reading): "rank BOTH every cycle by measured quality ... No 'ask Webull
+    first, fall back to Cboe' ordering." Left unset, `ChainRouter.fetch`
+    (chain_router.py) returns on the FIRST fetcher that clears the bar --
+    `webull_chain`, inserted at index 0 -- so `cboe_delayed` is never even
+    asked as a full candidate on a cycle where Webull merely clears it,
+    exactly the "choose by position in a list" defect CLAUDE.md §2 forbids
+    and this design exists to remove from the primary/standby chain choice.
+
+    Mutation: dropping the `rank_every_cycle=webull_chain_armed` argument
+    from the `ChainRouter(...)` construction in `app.py` (reverting to the
+    field's own default, `False`) makes this fail."""
+    app = build(_env(tmp_path, TBOT_WEBULL_CHAIN="1"),
+               quotes_source=_FakeReader())
+    try:
+        assert app.dashboard.chain_router.rank_every_cycle is True, (
+            "the armed router still runs first-past-the-bar list-order "
+            "selection: webull_chain wins whenever it merely clears the "
+            "measured bar, and cboe_delayed is never compared that cycle")
+    finally:
+        app.close()
+
+
+def test_an_unarmed_router_kept_first_past_the_bar(tmp_path):
+    """Requirement zero: unarmed, the router must behave exactly as it did
+    before this design. `rank_every_cycle` must stay at its default `False`
+    so `nasdaq_chain`/`yahoo_chain` -- fallback sources meant to be asked
+    rarely (chain_router.py's own `rank_every_cycle` docstring) -- are not
+    turned into full candidates asked every cycle by a flag this design never
+    intended for them."""
+    app = build(_env(tmp_path))
+    try:
+        assert app.dashboard.chain_router.rank_every_cycle is False
+    finally:
+        app.close()
+
+
 def test_an_unarmed_host_registered_no_webull_chain_health_group(tmp_path):
     """`_register_sources` must not put `cboe_delayed` in a group with a peer
     that was never registered -- `group_members` already reads "no other

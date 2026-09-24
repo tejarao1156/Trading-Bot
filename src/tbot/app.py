@@ -4930,6 +4930,16 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
             raise SourceNotDue("; ".join(why) or "no Cboe chain source enabled")
         return None
 
+    # KNOWN GAP FOR G5 (design §4 row 1, docs/RUNBOOK-enable-webull-data.md §7):
+    # design §4's action table assigns deleting this wiring -- these two
+    # imports, `_yahoo`/`_nasdaq` below, and their two `fetchers` entries --
+    # to G4 (this file, WB-4). It was deliberately NOT done here: the paired
+    # deletions in `sources.py`/`nasdaq_chain.py`/`yahoo_chain.py` are G5's,
+    # none of those files are in WB-4's set, and cutting only this side first
+    # would orphan the still-registered specs and touch ~40 tests G5 owns.
+    # Zero live effect either way: both sources are OFF by default
+    # (terms-of-service rule) and `_register_sources` already treats a
+    # disabled source as never critical, so neither can pin the ladder.
     def _yahoo(now: dt.datetime) -> ChainSnapshot | None:
         """Yahoo's chain, when the operator has accepted its terms risk.
 
@@ -5120,6 +5130,22 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         fetchers=fetchers,
         publish_chosen=_publish,
         count_tradeable=_count_tradeable,
+        # Design §9-D2 (the operator's decision, binding over §2's
+        # first-past-the-bar reading): "rank BOTH every cycle by measured
+        # quality ... No 'ask Webull first, fall back to Cboe' ordering."
+        # `rank_every_cycle` defaults to False (chain_router.py) precisely so
+        # every OTHER caller of this router keeps first-past-the-bar -- this
+        # is the one call site (G4 wiring the armed router) its own docstring
+        # names as the setter. Left at the default, `fetch()` returns on the
+        # FIRST fetcher that clears the bar (webull_chain, inserted at index
+        # 0 above), so cboe_delayed would never even be asked as a full
+        # candidate on a cycle where Webull merely clears it -- exactly the
+        # "choose by position in a list" defect CLAUDE.md §2 forbids.
+        # Unarmed there is no `webull_chain` fetcher at all, so this stays
+        # False and the router behaves exactly as it did before this design
+        # (requirement zero) --
+        # test_an_unarmed_router_kept_first_past_the_bar.
+        rank_every_cycle=webull_chain_armed,
     )
 
     def _measure_quotes(snap: ChainSnapshot | None) -> ChainSnapshot | None:

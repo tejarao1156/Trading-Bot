@@ -234,3 +234,41 @@ p90 901-915s) still scores at roughly 0.71 -- right at the router's 0.70 bar
 -- so Cboe (or whichever standby is armed) keeps winning most cycles even
 armed, and that is the expected, safe outcome of an unentitled key, not a
 bug.
+
+---
+
+## 7. Known gap, disclosed for whoever runs G5 (design §4/§6)
+
+**`app.py`'s Nasdaq/Yahoo chain wiring was NOT removed by this build (G4/WB-4),
+even though design §4's action table assigns that specific deletion (imports
+at `app.py:95,113`; the `yahoo`/`nasdaq` client construction; the `_yahoo`/
+`_nasdaq` fetcher closures; their two router entries) to G4.** It is a
+deliberate, disclosed deviation, not an oversight the reviewer had to dig for:
+
+* The matching deletions in `sources.py` (the `yahoo_chain`/`nasdaq_chain`
+  `SourceSpec` rows), `nasdaq_chain.py` and `yahoo_chain.py` (the network
+  client classes) belong to **G5** per the same table (design §4/§6), and
+  none of those three files are in WB-4's file set.
+* Cutting only the `app.py` side now, ahead of G5, would orphan those specs
+  (still registered, no fetcher asking them) and would touch the ~40 test
+  files that exercise `YahooChainClient`/`NasdaqChainClient`/`"yahoo_chain"`/
+  `"nasdaq_chain"` directly against `sources.py`/`chain.py` rather than
+  through `app.build()` -- the design's own table assigns "delete the client
+  and spec assertions" in those tests to G5, not G4.
+* **Zero live behaviour difference today, either way.** `yahoo_chain` and
+  `nasdaq_chain` are both OFF by default (`_yahoo_allowed()`/
+  `_nasdaq_allowed()` in `sources.py` read `TBOT_ALLOW_YAHOO`/
+  `TBOT_ALLOW_NASDAQ`, both unset on this host, per the terms-of-service
+  rule), and `_register_sources` already computes
+  `critical=spec.critical and spec.enabled`, so a disabled source never pins
+  the capability ladder regardless of whether its `app.py` wiring is deleted
+  now or by G5. `_yahoo`/`_nasdaq` already raise `SourceNotDue` every cycle.
+
+**For G5: this is the row you still owe against `app.py`.** Delete
+`app.py:95,113` (the `YahooChainClient`/`NasdaqChainClient` imports), the
+`yahoo`/`nasdaq` construction near `_register_sources`, the `_yahoo`/
+`_nasdaq` fetcher closures, and their two entries in the `fetchers` list
+inside `build()`, together with the matching `sources.py`/`nasdaq_chain.py`/
+`yahoo_chain.py` removals and the test updates design §4's table lists for
+those files.
+
