@@ -2244,6 +2244,33 @@ def test_the_live_desk_settings_are_untouched_by_the_scheduled_books():
                 f"{spec.book_id} moved {key}, which belongs to the live desk")
 
 
+def test_the_live_lab_profile_drift_detector_checked_two_of_eight_gates():
+    """`lab_gates.LIVE` is the lab's control book: the desk's gates, restated.
+
+    Its comment promised a drift detector that "asserts this block equals the
+    shipped defaults". The detector asserted two of the eight fields, both
+    against literals, so moving the desk's exposure cap back to 0.60 or its
+    open-interest floor to 150 left the whole lab suite green while the "live"
+    control quietly ran gates the desk no longer used.
+
+    Every field is compared with ``DEFAULTS`` itself, and a field added to
+    :class:`LabGates` without a desk key named here fails rather than escaping.
+    """
+    from tbot.config import DEFAULTS
+    from tbot.research.lab_gates import LIVE, LabGates
+
+    desk_key = {"act_threshold": "learning_act_threshold"}
+    fields = [f.name for f in dataclasses.fields(LabGates) if f.name != "name"]
+    assert len(fields) == 8, f"LabGates grew a field; map it to the desk: {fields}"
+    drifted = {
+        f: (getattr(LIVE, f), DEFAULTS[desk_key.get(f, f)])
+        for f in fields
+        if getattr(LIVE, f) != DEFAULTS[desk_key.get(f, f)]
+    }
+    assert not drifted, (
+        f"lab LIVE no longer describes the desk (lab, desk): {drifted}")
+
+
 # ------------------------------------------------- correlated is not independent
 def test_no_more_than_three_scheduled_books_share_one_instant_and_side():
     """Twelve books in one minute are one market event written down twelve times.
