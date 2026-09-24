@@ -23,13 +23,39 @@ from functools import lru_cache
 
 from tbot.market_calendar import ET, session_for
 
-__all__ = ["EXPIRY_HOUR_ET", "expiry_moment", "market_date", "years_to_expiry"]
+__all__ = [
+    "EXPIRY_HOUR_ET",
+    "OVERNIGHT_SHARE",
+    "expiry_moment",
+    "market_date",
+    "sessions_to_expiry",
+    "years_to_expiry",
+]
 
 # US equity options cease trading at 16:00 Eastern on the expiration date.
 EXPIRY_HOUR_ET = 16
 
 _YEAR_SECONDS = 365.0 * 24.0 * 3600.0
 _MIN_SECONDS = 3600.0          # one hour: a division guard, not a model choice
+
+OVERNIGHT_SHARE = 0.30
+"""The share of a close-to-close session's variance that arrives overnight.
+
+Realised volatility here is close-to-close, so its unit -- one of 252 a year --
+is a whole interval from one close to the next, gap included. Once the bell has
+rung that interval's overnight gap has already happened, and only the intraday
+remainder is still ahead. Counting the remaining clock time of the session as
+if it carried the whole interval's variance is the optimistic reading for a
+buyer, and zero is not the unknown value.
+
+Measured 2026-09-23 on the stockanalysis.com daily TSLA bars the bot already
+uses (2,513 sessions, open and close), the gap's share of
+``gap^2 + intraday^2``: **0.27** over the last 252 sessions, **0.37** over the
+last 756 and over ten years, and across every 21-session window of the last
+three years p10 **0.17**, median **0.30**, p90 **0.63**. The median of the
+21-session windows, because 21 sessions is the window realised volatility is
+measured on. Not re-estimated live: the daily client returns closes alone.
+"""
 
 
 def market_date(ts: dt.datetime) -> dt.date:
@@ -86,3 +112,61 @@ def years_to_expiry(now: dt.datetime, expiry: dt.date) -> float:
         raise ValueError("timestamp must be timezone-aware")
     seconds = (expiry_moment(expiry) - now).total_seconds()
     return max(seconds, _MIN_SECONDS) / _YEAR_SECONDS
+
+
+_SESSION_SECONDS_FLOOR = 3600.0   # one hour of trading, mirroring _MIN_SECONDS
+
+
+@lru_cache(maxsize=512)
+def _whole_sessions_after(day: dt.date, expiry: dt.date) -> int:
+    """Sessions strictly after ``day`` up to and including ``expiry``.
+
+    From the exchange calendar, so a holiday counts nothing and a half day
+    counts one whole close-to-close interval. Cached: a chain has a dozen
+    expiries and the same ``day`` all session.
+    """
+    n = 0
+    d = day + dt.timedelta(days=1)
+    while d <= expiry:
+        if session_for(d) is not None:
+            n += 1
+        d += dt.timedelta(days=1)
+    return n
+
+
+def sessions_to_expiry(now: dt.datetime, expiry: dt.date, *,
+                       overnight_share: float = OVERNIGHT_SHARE) -> float:
+    """Close-to-close sessions of variance left before the expiration moment.
+
+    The clock realised volatility is annualised on (252 a year), where
+    :func:`years_to_expiry` is the calendar clock a published implied
+    volatility is solved on. Every whole session between today and the expiry
+    counts one. Today counts one before the open, because its overnight gap is
+    still ahead; in session it counts the intraday share of the clock time
+    left, ``(1 - overnight_share) x remaining / session length``; after the
+    close it counts nothing.
+
+    Intraday variance is taken as uniform through the session. It is not --
+    the first half hour carries more than its share -- so before noon this
+    overstates what is left, which is the optimistic side for a buyer and is
+    why ``VolReading`` refuses a CHEAP verdict this clock alone produces.
+
+    Floored at one trading hour, mirroring :func:`years_to_expiry`'s one-hour
+    floor, so an expiring contract cannot divide by zero.
+    """
+    if now.tzinfo is None:
+        raise ValueError("timestamp must be timezone-aware")
+    intraday = 1.0 - overnight_share
+    today = market_date(now)
+    total = 0.0
+    if today <= expiry:
+        session = session_for(today)
+        if session is not None:
+            length = (session.close - session.open).total_seconds()
+            if now < session.open:
+                total += 1.0
+            elif now < session.close:
+                total += intraday * (session.close - now).total_seconds() / length
+        total += _whole_sessions_after(today, expiry)
+    floor = intraday * _SESSION_SECONDS_FLOOR / (6.5 * 3600.0)
+    return max(total, floor)
