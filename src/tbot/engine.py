@@ -814,9 +814,11 @@ class Engine:
     working. Its refusal of a second placement is per client order id, and the
     exit key carries the limit, so a one-cent move in the bid is a new id: a
     second SELL_TO_CLOSE went out beside the first. With the standing-sell
-    switch off -- the live state -- ``_release_before_exit`` returns at once and
-    the contract-level question was never asked (BLIND-RUN-A 2026-09-22,
-    survivor 3).
+    switch off -- the live state -- ``_release_before_exit`` returned at once
+    and the contract-level question was never asked (BLIND-RUN-A 2026-09-22,
+    survivor 3). It now asks it through ``_orphaned_sell_on_the_lot``, but
+    lets the exit go on an unreadable book and skips contracts in here, which
+    is why this gate still exists: after an unknown outcome, unreadable waits.
 
     So a contract in here is not sold again until ``resting_sell_on_contract``
     positively says no sell rests on it. Any exception marks it, including a
@@ -854,6 +856,26 @@ class Engine:
     cycle of a one-sided print must not be enough to decide a contract is
     unsellable. Reset the moment the contract is priced again, or the quote
     stops being a clean no-bid.
+    """
+
+    _venue_answered_last_cycle: bool = False
+    """Whether the venue's own reading said it was reachable on the last tick.
+
+    The confirmation half of the L0 release in :meth:`tick`. A ladder can sit
+    at ``L0_HALTED`` on an open market with a reachable venue for no reason but
+    its own upgrade hysteresis -- the first cycle after the bell, or a held
+    contract whose mark flaps so the pending target never repeats -- and that
+    is not a halt. The release lets reconcile, exits and the standing sells run
+    then, but only once the venue has answered on **two** consecutive cycles,
+    so a venue that has just come back is still held one cycle exactly as
+    ``CapabilityLadder.evaluate`` holds it.
+
+    **Writer:** ``tick``, every cycle, open or shut, straight after
+    ``_venue_halt``. **Reader:** ``tick``, the same cycle, at the halt return.
+    **Across a restart:** ``False``, so the first cycle of a new process is held
+    exactly as it always was -- unknown is not a yes. **Which venue:** whatever
+    ``self.broker`` is; a broker that publishes no reading (the simulator) is
+    this process and always answers.
     """
 
     # ------------------------------------------------------------------ tick
@@ -898,13 +920,16 @@ class Engine:
             snapshot = self.last_snapshot
 
         news: list[NewsItem] = []
+        # Whether the poller actually answered this cycle. A skip or a raise
+        # leaves `last_clusters` as the last world that was read -- see step 3.
+        news_read = False
         spent = time.monotonic() - started
         if spent > self.ingest_deadline_s:
-            # Skipped, not failed, and said out loud. The news layer replays
-            # what each feed last returned, so one skipped poll costs a cycle
-            # of freshness rather than the whole news world -- and a cycle with
-            # no news simply has no news thesis, which is the conservative
-            # direction.
+            # Skipped, not failed, and said out loud. The poller is **not**
+            # called, so nothing replays here: this cycle's proposal has no
+            # news thesis, which is the conservative direction, and
+            # `last_clusters` keeps the last world that was read rather than
+            # being overwritten with an empty one (step 3).
             result.errors.append(
                 f"ingest over budget: the chain took {spent:.1f}s against a "
                 f"{self.ingest_deadline_s:.0f}s ingest budget, so news was not "
@@ -912,6 +937,7 @@ class Engine:
         else:
             try:
                 news = self.fetch_news(now)
+                news_read = True
             except Exception as exc:
                 result.errors.append(f"news: {type(exc).__name__}: {exc}")
             spent = time.monotonic() - started
@@ -986,6 +1012,10 @@ class Engine:
         # published every cycle through `VenueStatus`, which is where "is
         # Webull working" is answered at 3am.
         result.venue_halt = halt if market_open else None
+        # Two consecutive answers, or the hysteresis release below does not
+        # apply. See `_venue_answered_last_cycle`.
+        venue_confirmed = halt is None and self._venue_answered_last_cycle
+        self._venue_answered_last_cycle = halt is None
         level = self.ladder.evaluate(
             now, market_open=market_open,
             has_unpriceable_position=bool(unpriceable),
@@ -1000,7 +1030,15 @@ class Engine:
 
         # 3. Score the news regardless of level, so a halted bot still learns.
         clusters = cluster_items(news)
-        self.last_clusters = clusters
+        # Published only when the poller answered. On a skipped or failed poll
+        # this was overwritten with `[]`, so the dashboard and the Strategy Lab
+        # were handed an empty news world on every degraded cycle and recorded
+        # it as a quiet one. The world last read is kept instead, and it is
+        # visibly stale: the cycle's own errors say news was not polled, and
+        # every item carries its own published time. This cycle's proposal and
+        # `result.clusters` still use what this cycle read -- nothing.
+        if news_read:
+            self.last_clusters = clusters
         result.clusters = len(clusters)
         if clusters:
             result.top_confidence = max(
@@ -1030,7 +1068,36 @@ class Engine:
         #     the risk rules never sized.
         self._check_venue_interlock(result)
 
-        if not market_open or level.is_halted:
+        # L0 on an open market, with a venue that has answered on this cycle
+        # and the one before, is the ladder's upgrade hysteresis and nothing
+        # else. `is_halted` means "a shut market, or a venue that cannot be
+        # reached", and this is neither -- yet the return below was keyed on
+        # the level, not the cause, so the first cycle of every session skipped
+        # reconcile, exits and the standing sells, and a held contract whose
+        # mark flapped between cycles (target L4, then L1, then L4: never two
+        # identical upgrades in a row) kept them skipped for as long as it
+        # flapped, with nothing in the cycle record.
+        #
+        # Released to what L1_FROZEN permits -- reconcile, exits, protection,
+        # **no new risk** -- because the confirmation the ladder is waiting for
+        # is a confirmation to *open*, and closing is never gated on that.
+        # `result.level` still reports the ladder's L0: that is its reading.
+        hysteresis_hold = (market_open and level.is_halted and venue_confirmed)
+        acting = Level.L1_FROZEN if hysteresis_hold else level
+        if hysteresis_hold:
+            set_by = ""
+            try:
+                if self.ladder.history:
+                    set_by = f" (it was set by: {self.ladder.history[-1][2]})"
+            except Exception:
+                set_by = ""
+            result.errors.append(
+                f"{level.value} forbids opening while the ladder confirms its "
+                f"way up{set_by}; the market is open and the venue answers, so "
+                f"reconcile, exits and standing sells run this cycle and "
+                f"nothing is opened until the upgrade is confirmed")
+
+        if not market_open or acting.is_halted:
             # A halted desk says so, loudly, and names what is stranded by it.
             #
             # This return was silent, which is right for a closed market -- the
@@ -1153,7 +1220,7 @@ class Engine:
         # gated on ``may_close`` instead. A bot that loses a data feed and can
         # therefore no longer sell what it already holds has the failure exactly
         # backwards.
-        if level.may_close:
+        if acting.may_close:
             try:
                 result.exits = self._run_exits(now, marks, snapshot, started)
             except Exception as exc:
@@ -1181,7 +1248,8 @@ class Engine:
             #
             #     Inside ``may_close`` with the exits, and that costs nothing:
             #     every level except ``L0_HALTED`` answers True, and L0 returns
-            #     the cycle two hundred lines above this. What it buys is that
+            #     the cycle two hundred lines above this -- unless it is only
+            #     the ladder's hysteresis, when ``acting`` is L1. What it buys is that
             #     placing a closing order at the venue is gated exactly where
             #     closing a position in this process is, rather than in a second
             #     place that could drift away from it.
@@ -1285,7 +1353,12 @@ class Engine:
             # a considered decision not to trade looks like. A dead critical
             # source pins the ladder at L2_DEFENSIVE, whose `may_open` is False,
             # and that state can persist for a whole morning.
-            result.errors.append(self._why_not_opening(level, snapshot))
+            #
+            # A hysteresis hold has already said why, above, and the ladder's
+            # last reason ("market closed") would name a cause that no longer
+            # holds.
+            if not (hysteresis_hold and snapshot is not None):
+                result.errors.append(self._why_not_opening(level, snapshot))
             result.elapsed_s = time.monotonic() - started
             return result
 
@@ -1433,7 +1506,22 @@ class Engine:
                 # venue is left holding rather than what it briefly held.
                 order = self._cancel_remainder(order, result)
                 self._attempt_settled(key, order)
-                result.orders.append(order)
+                # Only an order that did something is this cycle's order.
+                # `result.orders` is what `summary()` prints as `ORDERS n`,
+                # what `traded` reads and what `app._record_refusals` files as
+                # a `buy` decision -- and it was appended unconditionally, so
+                # a venue refusing every entry read as a desk that was trading,
+                # and an identical re-proposal after a filled-and-closed round
+                # trip reported the morning's FILLED order again on every
+                # cycle. The book, the ledger and the protection below still
+                # see every order exactly as before: each is idempotent on the
+                # fill key, and this changes what is *reported*, not what is
+                # booked.
+                unreported = self._not_this_cycles_order(order)
+                if unreported is None:
+                    result.orders.append(order)
+                else:
+                    result.errors.append(unreported)
                 # Before the book is touched: what this order spent has to be
                 # counted while `_observe_day` can still tell an inherited
                 # position from the one about to be added.
@@ -3388,7 +3476,7 @@ class Engine:
         """
         broker = self._protective_venue()
         if broker is None:
-            return None
+            return self._orphaned_sell_on_the_lot(pos.occ_symbol)
         occ = pos.occ_symbol
         recorded = self._protected_since.get(occ)
         if recorded is not None and recorded != pos.opened_at:
@@ -3433,6 +3521,61 @@ class Engine:
         # under the same id that could not see it in the first place.
         return blocked if blocked is not None else self._nothing_else_rests(
             broker, occ)
+
+    def _orphaned_sell_on_the_lot(self, occ: str) -> str | None:
+        """With the standing sell switched off: is a sell still resting here?
+
+        ``_release_before_exit`` used to return ``None`` the moment
+        ``_protective_venue()`` did, which is every cycle the switch is off. But
+        the switch is a *process* setting and a protective sell is a DAY order
+        at the venue: turn the feature off and restart mid-session, and the stop
+        the armed process placed is still resting while this one sends its
+        SELL_TO_CLOSE beside it. One fills; the other is a naked short. With
+        the switch off ``_maintain_protection`` returns early too, so nothing
+        in this process would ever release it.
+
+        So the lot is asked the crude question -- any sell, by any id -- and
+        the exit waits **only on a positive answer**. That is deliberately
+        looser than the armed path, which also waits on an unreadable book:
+        with the switch off this process places no standing sell, the orphan is
+        the rare case, and holding every exit on a failed open-order read would
+        strand exits on a desk that has never used the feature. A read that
+        fails is logged and the exit goes, which is what it did before.
+
+        ``None`` in dry run (no exit is sent, so nothing is asked) and for a
+        broker with no such read (the simulator: nothing it placed can outlive
+        this process). One ``list_order_open`` round trip per exit attempt at
+        Webull, which is the cost of the question.
+        """
+        if self.dry_run:
+            return None
+        if occ in self._exit_outcome_unknown:
+            # The gate straight after this one asks the same question of the
+            # same lot, more strictly (an unreadable book waits there), and
+            # names the right suspect: our own lost exit, not an orphaned stop.
+            return None
+        ask = getattr(self.broker, "resting_sell_on_contract", None)
+        if not callable(ask):
+            return None
+        try:
+            resting = ask(occ)
+        except Exception as exc:
+            log.warning("the venue could not say whether a sell rests on %s "
+                        "(%s); standing sells are switched off, so the exit "
+                        "goes ahead", occ, type(exc).__name__)
+            return None
+        if resting is True:
+            return (f"a sell is already resting on {occ} at the venue -- most "
+                    f"likely a standing sell left by a process that had "
+                    f"{PROTECTIVE_ORDERS_KEY} on -- and with it off this "
+                    f"process will not withdraw it; the exit waits rather than "
+                    f"put a second sell on the lot. Cancel it at the venue, or "
+                    f"turn {PROTECTIVE_ORDERS_KEY} back on so it is released")
+        if resting is None:
+            log.warning("the venue's open orders could not be read for %s; "
+                        "standing sells are switched off, so the exit goes "
+                        "ahead", occ)
+        return None
 
     def _nothing_else_rests(self, broker, occ: str) -> str | None:
         """``None`` when the lot is clear. A sentence when it is not, or unknown.
@@ -3699,11 +3842,21 @@ class Engine:
                 arms = ("the ordinary halt level"
                         if record.resume_below is None
                         else f"${record.resume_below:,.2f}")
-                result.errors.append(
-                    f"DRAWDOWN ACKNOWLEDGED: the book is still breached "
-                    f"({state.describe()}) and trading continues because "
-                    f"{record.cleared_by or 'an operator'} cleared the halt at "
-                    f"{record.cleared_at}. It arms again below {arms}.")
+                line = (f"DRAWDOWN ACKNOWLEDGED: the book is still breached "
+                        f"({state.describe()}) and trading continues because "
+                        f"{record.cleared_by or 'an operator'} cleared the halt "
+                        f"at {record.cleared_at}. It arms again below {arms}.")
+                # **Once per cycle.** `tick` asks this gate at step 2 and again
+                # after the exits, both with `result`, and each call appended,
+                # so one fact was two cycle errors and two log lines. The
+                # later reading replaces the earlier one in place: it is the
+                # book after the exits, which is the one the entry gate used.
+                earlier = [i for i, e in enumerate(result.errors)
+                           if e.startswith("DRAWDOWN ACKNOWLEDGED:")]
+                if earlier:
+                    result.errors[earlier[0]] = line
+                else:
+                    result.errors.append(line)
             return None
         return (f"DRAWDOWN HALT: {record.reason or state.describe()} "
                 f"(now: {state.describe()})")
@@ -4666,6 +4819,47 @@ class Engine:
         """
         if order.is_terminal and not order.fills:
             self._retire_attempt(key)
+
+    def _not_this_cycles_order(self, order: PlacedOrder) -> str | None:
+        """Why an entry ``submit`` returned is not an order placed this cycle.
+
+        ``None`` means report it. A sentence means it goes to the cycle's
+        errors instead of ``result.orders``. Two cases, and both leave the
+        venue and the book exactly as they were:
+
+        * **Finished with nothing filled** -- REJECTED, or cancelled unfilled.
+          It bought nothing, so it is a refusal, and the venue's own
+          ``reject_reason`` is the part an operator needs.
+        * **Handed back by the venue's dedupe.** ``_attempt_settled`` keeps a
+          filled decision's key for the session, so an identical re-proposal
+          gets the already-filled order back and nothing is placed. Recognised
+          by every one of its fills already being in the book under the key
+          ``Portfolio.apply_order`` books it with. That is also why a fill lost
+          to a crash still reports: the book does not hold it yet.
+
+        Must be asked **before** ``apply_order``, and never raises: it sits
+        inside the submit ``try``, where an exception would skip the booking
+        of a real fill. A failure reports the order, which is what this code
+        did before it existed.
+        """
+        try:
+            occ = order.intent.legs[0].quote.occ_symbol
+            if order.is_terminal and not order.fills:
+                why = f": {order.reject_reason}" if order.reject_reason else ""
+                return (f"{occ}: the entry filled nothing -- the venue "
+                        f"finished it {order.status.value}{why}; nothing was "
+                        f"bought")
+            if order.fills and all(
+                    self.portfolio.has_fill(f"{order.idempotency_key}:{i}")
+                    for i in range(len(order.fills))):
+                return (f"{occ}: not bought again -- this identical contract, "
+                        f"size and limit already filled this session as order "
+                        f"{order.order_id}, and the venue handed that order "
+                        f"back; nothing was placed")
+        except Exception:
+            log.exception("could not classify the order submit returned; it "
+                          "is reported as placed")
+        return None
 
     def _retire_attempt(self, key: str) -> None:
         """Advance the attempt for ``key``'s decision, so the next key differs."""
