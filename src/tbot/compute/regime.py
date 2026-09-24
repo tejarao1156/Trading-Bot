@@ -277,7 +277,10 @@ def read_regime(
             momentum=Momentum.UNKNOWN, extension=Extension.UNKNOWN,
             rsi=None, macd_line=None, macd_signal=None, macd_histogram=None,
             bars_used=len(closes),
-            notes=[f"only {len(closes)} bars; recursive indicators need 250 to converge"],
+            # The gate's own constant, so the explanation cannot drift from
+            # the threshold again: this said 250 while the gate was 200.
+            notes=[f"only {len(closes)} bars; the chart needs {MIN_BARS} "
+                   f"for the recursive indicators to converge"],
         )
 
     r_values = rsi(closes, rsi_period)

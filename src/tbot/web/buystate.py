@@ -35,6 +35,7 @@ import logging
 from dataclasses import dataclass, field
 
 from tbot.compute.decision import ContractSignal
+from tbot.compute.volatility import CHEAP_FACTOR
 from tbot.risk.rules import passes_liquidity
 
 log = logging.getLogger(__name__)
@@ -48,8 +49,11 @@ __all__ = [
     "index_signals",
 ]
 
-VOLATILITY_CEILING = 1.10
+VOLATILITY_CEILING = CHEAP_FACTOR
 """The width of CLOSE: a score of at least ``threshold / 1.10``.
+
+Imported, not retyped: a copy of 1.10 here outlived nothing and was pinned by
+nothing, so the factor could move and this band would not.
 
 The number is `VolReading.buyer_factor`'s upper bound, borrowed as a scale for
 "near" and nothing more. It is **not** a route over the bar, and this docstring
