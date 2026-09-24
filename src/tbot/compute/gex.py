@@ -64,7 +64,7 @@ from itertools import pairwise
 
 from tbot.compute.greeks import bs_gamma
 from tbot.compute.repricer import VolSurface, build_surface
-from tbot.compute.timeto import market_date, years_to_expiry
+from tbot.compute.timeto import expiry_moment, market_date, years_to_expiry
 from tbot.data.chain import ChainSnapshot, OptionQuote
 from tbot.data.rates import current_rate
 from tbot.market_calendar import ET, is_trading_day
@@ -98,6 +98,9 @@ __all__ = [
 # This value is a modelling choice with a visible effect on the flip level, not
 # a fact about the market — see :func:`flip_sensitivity`.
 MIN_DTE_DAYS = 365.0 / 262.0
+
+FLIP_FLOORS: tuple[float, ...] = (0.5, 1.0, MIN_DTE_DAYS, 2.0)
+"""The near-expiry floors, in days, that the flip band is read across."""
 
 DEALER_SIGN_ASSUMPTION = (
     "calls positive, puts negative, which assumes dealers are long calls and "
@@ -311,6 +314,18 @@ class Coverage:
     oi_zero: int
     """Rows the source published a genuine zero open interest for. No exposure exists."""
 
+    expired: int = 0
+    """Rows with open interest whose expiration moment had already passed.
+
+    A snapshot taken after the close on an expiry day still carries that day's
+    series until the vendor drops it overnight. Those contracts no longer exist,
+    so they carry no exposure and are left out of :attr:`positionable` -- they
+    are not a gap in the map, and the reading is not a floor on their account.
+    Counted rather than dropped silently. Measured on the 2026-09-03 capture
+    re-stamped to 17:00 ET on 2026-09-04: 211 rows, which had been priced as if
+    ``MIN_DTE_DAYS`` remained and were half the net, $741.8M against $377.4M.
+    """
+
     @property
     def fraction_of_quotes(self) -> float:
         """Priced rows over every row in the book, the historic ``coverage``."""
@@ -341,6 +356,8 @@ class Coverage:
             parts.append(f"{self.no_iv} excluded with no usable IV, so the total is a floor")
         if self.oi_unpublished:
             parts.append(f"{self.oi_unpublished} excluded with unpublished open interest")
+        if self.expired:
+            parts.append(f"{self.expired} expired before this reading and excluded")
         return "; ".join(parts)
 
 
@@ -451,7 +468,15 @@ def priced_rows(
 
     oi_unpublished = sum(1 for q in rows if not q.open_interest_known)
     oi_zero = sum(1 for q in rows if q.open_interest_known and q.open_interest <= 0)
-    live = [q for q in rows if q.open_interest_known and q.open_interest > 0]
+    held = [q for q in rows if q.open_interest_known and q.open_interest > 0]
+    # A contract past its expiration moment no longer exists. `years_to_expiry`
+    # floors it to an hour and the floor below lifts that to `min_dte_days`, so
+    # without this it was priced as if a whole business day remained. Both
+    # bases, because an expired contract has no exposure on either. `at` is
+    # aware wherever a production path reaches here -- the recomputed basis
+    # already raises on a naive one through `years_to_expiry`.
+    live = [q for q in held if expiry_moment(q.expiry) > at]
+    expired = len(held) - len(live)
 
     if basis is GammaBasis.VENDOR:
         out = [
@@ -461,7 +486,7 @@ def priced_rows(
         return out, Coverage(
             quotes=len(rows), positionable=len(live), priced=len(out),
             vendor_iv=len(out), fitted_iv=0, no_iv=len(live) - len(out),
-            oi_unpublished=oi_unpublished, oi_zero=oi_zero,
+            oi_unpublished=oi_unpublished, oi_zero=oi_zero, expired=expired,
         )
 
     # The tenor and the rate depend on the expiry alone, never on the strike or
@@ -517,7 +542,7 @@ def priced_rows(
     return out, Coverage(
         quotes=len(rows), positionable=len(live), priced=len(out),
         vendor_iv=vendor_iv, fitted_iv=fitted_iv, no_iv=no_iv,
-        oi_unpublished=oi_unpublished, oi_zero=oi_zero,
+        oi_unpublished=oi_unpublished, oi_zero=oi_zero, expired=expired,
     )
 
 
@@ -611,17 +636,21 @@ class GexResult:
 
     @property
     def call_wall(self) -> float | None:
-        """Strike with the largest positive call gamma concentration."""
-        if not self.by_strike:
-            return None
-        return max(self.by_strike, key=lambda s: s.call_gex).strike
+        """Strike with the largest positive call gamma concentration.
+
+        ``None`` when no strike carries any call exposure. An argmax over all
+        zeros is the first strike: on the 2026-09-03 capture's puts alone it
+        named $5.00 as the call wall, with $0.00 of call exposure behind it,
+        while :func:`walls_for_expiry` on the same rows said ``None``.
+        """
+        calls = [s for s in self.by_strike if s.call_gex > 0]
+        return max(calls, key=lambda s: s.call_gex).strike if calls else None
 
     @property
     def put_wall(self) -> float | None:
-        """Strike with the most negative put gamma concentration."""
-        if not self.by_strike:
-            return None
-        return min(self.by_strike, key=lambda s: s.put_gex).strike
+        """Strike with the most negative put gamma concentration, or ``None``."""
+        puts = [s for s in self.by_strike if s.put_gex < 0]
+        return min(puts, key=lambda s: s.put_gex).strike if puts else None
 
     @property
     def coverage(self) -> float:
@@ -860,7 +889,16 @@ def zero_gamma_level(profile: list[tuple[float, float]]) -> float | None:
     Returns ``None`` when the profile does not change sign in range, which is a
     real answer, not a failure: it means the book is one-signed across the whole
     span examined.
+
+    A profile that is zero at every point is also ``None``: that is a book in
+    which nothing could be priced, not a flip. It used to return the first grid
+    point, because that point's exposure was exactly zero. Measured on the
+    2026-09-03 capture with every open interest unpublished, that published a
+    flip of $328.07 -- ``spot * 0.88`` -- with a zero-width band, and
+    ``storage/history.py`` and ``/api/market`` both carried it.
     """
+    if all(g == 0 for _, g in profile):
+        return None
     for (s0, g0), (s1, g1) in pairwise(profile):
         if g0 == 0:
             return s0
@@ -873,7 +911,7 @@ def flip_sensitivity(
     snap: ChainSnapshot,
     asof,
     *,
-    floors: tuple[float, ...] = (0.5, 1.0, MIN_DTE_DAYS, 2.0),
+    floors: tuple[float, ...] = FLIP_FLOORS,
     **kwargs,
 ) -> dict[float, float | None]:
     """Flip level under several near-expiry conventions.
@@ -887,12 +925,20 @@ def flip_sensitivity(
     on the floor, and refitting it four times cost 3.7 ms each on the
     4,720-row capture for four identical answers.
     """
+    return {
+        floor: zero_gamma_level(profile)
+        for floor, profile in _profiles_by_floor(snap, asof, floors, **kwargs).items()
+    }
+
+
+def _profiles_by_floor(
+    snap: ChainSnapshot, asof, floors: tuple[float, ...], **kwargs,
+) -> dict[float, list[tuple[float, float]]]:
+    """One gamma profile per near-expiry floor, sharing one fitted surface."""
     if kwargs.get("surface") is None and kwargs.get("fill_missing_iv", True):
         kwargs["surface"] = build_surface(snap, market_date(snap.snapshot_ts))
-    return {
-        floor: zero_gamma_level(gamma_profile(snap, asof, min_dte_days=floor, **kwargs))
-        for floor in floors
-    }
+    return {floor: gamma_profile(snap, asof, min_dte_days=floor, **kwargs)
+            for floor in floors}
 
 
 # ---------------------------------------------------------------- regime read
@@ -939,6 +985,17 @@ class RegimeRead:
     is_floor: bool = False
     """Whether rows with real exposure could not be priced, making ``net_gex`` a floor."""
 
+    no_flip_floors: tuple[float, ...] = ()
+    """The near-expiry floors under which no flip was found inside the profile's range.
+
+    They are not in :attr:`flip_low`..:attr:`flip_high`, so the band is made of
+    the other floors alone, and the reading names them rather than letting a
+    band of one convention pass for a band of four.
+    """
+
+    floors_examined: int = 0
+    """How many floors the band was read across, for "no flip under 3 of 4"."""
+
     @property
     def distance(self) -> float | None:
         """Spot's distance from the flip, as a fraction. Negative means below."""
@@ -984,11 +1041,24 @@ class RegimeRead:
         return self.regime is not GammaRegime.UNKNOWN and self.agrees
 
     def describe(self) -> str:
+        dropped = ""
+        if self.no_flip_floors:
+            names = ", ".join(f"{f:.2f}" for f in self.no_flip_floors)
+            of = f" of {self.floors_examined}" if self.floors_examined else ""
+            dropped = (f"; no flip in range under {len(self.no_flip_floors)}{of} "
+                       f"near-expiry floors ({names} days)")
         if self.regime is GammaRegime.UNKNOWN:
             if self.flip is None:
                 return "gamma regime unknown: no flip level in range"
+            if (self.no_flip_floors and self.flip_low is not None
+                    and self.flip_high is not None
+                    and not self.flip_low <= self.spot <= self.flip_high):
+                return (f"gamma regime unknown: the near-expiry floors disagree -- flip "
+                        f"${self.flip_low:.2f}-${self.flip_high:.2f} under some, while "
+                        f"the others find no flip and do not read the book the same "
+                        f"way at spot ${self.spot:.2f}{dropped}")
             return (f"gamma regime unknown: flip ${self.flip_low:.2f}-${self.flip_high:.2f} "
-                    f"straddles spot ${self.spot:.2f}")
+                    f"straddles spot ${self.spot:.2f}{dropped}")
         side = "above" if self.regime is GammaRegime.POSITIVE else "below"
         # The band goes out with every reading, not only when it straddles spot.
         # It was computed on every read and printed on none of them, so a
@@ -1001,7 +1071,8 @@ class RegimeRead:
                     f", {self.uncertainty or 0:.1%} of spot]")
         base = (f"{self.regime} gamma: spot ${self.spot:.2f} is {side} the flip "
                 f"at ${self.flip:.2f}{band} ({abs(self.distance or 0):.1%} away), "
-                f"dealers {'dampen' if self.regime is GammaRegime.POSITIVE else 'amplify'} moves")
+                f"dealers {'dampen' if self.regime is GammaRegime.POSITIVE else 'amplify'} moves"
+                f"{dropped}")
         if not self.agrees:
             base += (f" — but net GEX is ${self.net_gex / 1e6:+.0f}M, which says the "
                      f"opposite; the two measures disagree")
@@ -1038,12 +1109,15 @@ def read_gamma_regime(
     # The snapshot's own timestamp, not the wall clock: the profile has to be
     # priced at the instant the quotes were observed, or a delayed feed is
     # decayed by however long it took to arrive.
-    levels = [v for v in flip_sensitivity(snap, asof, now=snap.snapshot_ts,
-                                          surface=surface).values()
-              if v is not None]
+    profiles = _profiles_by_floor(snap, asof, FLIP_FLOORS, now=snap.snapshot_ts,
+                                  surface=surface)
+    flips = {floor: zero_gamma_level(p) for floor, p in profiles.items()}
+    levels = [v for v in flips.values() if v is not None]
+    no_flip = tuple(floor for floor, v in flips.items() if v is None)
     if not levels:
         return RegimeRead(GammaRegime.UNKNOWN, s, None, None, None, g.total, g.coverage,
-                          assumptions=g.assumptions, is_floor=g.is_floor)
+                          assumptions=g.assumptions, is_floor=g.is_floor,
+                          no_flip_floors=no_flip, floors_examined=len(flips))
     lo, hi = min(levels), max(levels)
     mid = sorted(levels)[len(levels) // 2]
     if lo <= s <= hi:
@@ -1052,8 +1126,38 @@ def read_gamma_regime(
         regime = GammaRegime.POSITIVE
     else:
         regime = GammaRegime.NEGATIVE
+    # A floor with no flip in range is not a blank to filter out: its book is
+    # one-signed across the whole grid, which reads the regime at spot
+    # directly. The band used to be the floors that crossed and nothing else,
+    # so "three of four conventions find no flip" published as a tight,
+    # determined band of one. Where a one-signed floor contradicts the band --
+    # or cannot say -- the conventions disagree and the regime is not
+    # determined. Where it agrees, the regime stands. This can only move a
+    # reading to UNKNOWN, never create one, and it leaves a book on which every
+    # floor crosses exactly as it was.
+    if regime is not GammaRegime.UNKNOWN and any(
+            _one_signed_regime(profiles[floor], s) is not regime for floor in no_flip):
+        regime = GammaRegime.UNKNOWN
     return RegimeRead(regime, s, mid, lo, hi, g.total, g.coverage,
-                      assumptions=g.assumptions, is_floor=g.is_floor)
+                      assumptions=g.assumptions, is_floor=g.is_floor,
+                      no_flip_floors=no_flip, floors_examined=len(flips))
+
+
+def _one_signed_regime(profile: list[tuple[float, float]], spot: float) -> GammaRegime:
+    """The regime at ``spot`` read off a profile that never crosses zero.
+
+    No crossing in range means the book is one-signed across the whole grid,
+    which is a reading of the regime at ``spot`` in its own right -- provided
+    ``spot`` lies on the grid and the profile is not zero throughout. Anything
+    else is ``UNKNOWN``.
+    """
+    if not profile or not (profile[0][0] <= spot <= profile[-1][0]):
+        return GammaRegime.UNKNOWN
+    if all(g > 0 for _, g in profile):
+        return GammaRegime.POSITIVE
+    if all(g < 0 for _, g in profile):
+        return GammaRegime.NEGATIVE
+    return GammaRegime.UNKNOWN
 
 
 # ------------------------------------------------------------------- walls
