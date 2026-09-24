@@ -573,6 +573,52 @@ def test_r17_allows_a_contract_that_expires_before_the_announcement():
     assert r17_no_premium_across_earnings(before, ctx()).passed
 
 
+def test_r17_refuses_a_new_position_inside_an_fomc_release_window():
+    """TI-5 (BLIND-RUN-BCD-W6 survivors[42]): the macro branch of R17 --
+    rules.py:855-871, refusing new premium for 13:30-15:30 ET around an FOMC
+    statement -- had no test anywhere in the suite. A mutant that replaced its
+    ``if event is not None and event.kind == "macro":`` guard with ``if False:``
+    left all 3,800+ tests green, which is indistinguishable from the calendar
+    silently having stopped mattering: exactly the failure mode R17's earnings
+    half already paid to learn about (events.py's own docstring: "Until
+    2026-09-15 there was no guard on it at all ... Nothing raised ... a rule
+    that has stopped working reads exactly like a rule with nothing to
+    object to").
+
+    This does not touch the earnings/deliveries blackout above it -- that is
+    covered by the two tests above this one -- only the macro branch, which is
+    a different code path with its own message ("release window").
+    """
+    from tbot.data.events import MACRO_SCHEDULE
+    from tbot.risk.rules import r17_no_premium_across_earnings
+
+    fomc = next(e for e in MACRO_SCHEDULE if "FOMC" in e.name)
+    v = r17_no_premium_across_earnings(single_leg(), ctx(now=fomc.when))
+    assert not v.passed, "a new position was allowed inside the FOMC statement window"
+    assert "release window" in v.detail
+
+
+def test_r17_refuses_a_contract_expiring_on_the_announcement_date_itself():
+    """TI-6 (BLIND-RUN-BCD-W6 survivors[43]): the boundary at rules.py:913,
+    ``leg.quote.expiry >= announced_on``, had no test at the boundary itself --
+    the two tests above this one use +2 days and -5 days. A mutant that
+    weakened ``>=`` to ``>`` left the full suite green, which would let a
+    contract expiring on the announcement date itself (still held *through*
+    the after-the-close announcement, per the docstring above
+    ``announced_on``) trade past R17 -- the same exposure the earnings-day
+    Eastern-conversion fix at that line already exists to catch.
+    """
+    from tbot.data.events import TSLA_SCHEDULE
+    from tbot.risk.rules import r17_no_premium_across_earnings
+
+    nxt = next(e for e in TSLA_SCHEDULE if e.kind == "earnings")
+    announced_on = nxt.when.astimezone(ET).date()
+    same_day = single_leg(quote=quote(expiry=announced_on))
+    v = r17_no_premium_across_earnings(same_day, ctx())
+    assert not v.passed, "a contract expiring ON the announcement date was allowed through"
+    assert "announcement" in v.detail
+
+
 def test_r18_refuses_buying_an_option_that_expires_today():
     """Bogousslavsky and Muravyev (2025), 2.4 million verified brokerage round
     trips: 0DTE trades lose 4.71% relative to other option trades, t = -10.09,
