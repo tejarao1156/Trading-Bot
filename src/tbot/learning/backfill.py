@@ -99,6 +99,7 @@ log = logging.getLogger(__name__)
 __all__ = [
     "ASSUMED_FRICTION_USD",
     "ASSUMED_IV",
+    "DIRECTION_FROM_OUTCOME",
     "ENTRY_OFFSET_MIN",
     "MODELED",
     "REAL",
@@ -210,14 +211,21 @@ def replay_real_ledger(conn: sqlite3.Connection, *,
                        strategy: str = "opening_drive") -> list[RealTrade]:
     """Reconstruct every real round trip for ``strategy`` from the live ledger.
 
-    A round trip is a long (``qty > 0``) fill on a contract followed by the
-    next short (``qty < 0``) fill on the *same* ``occ_symbol`` -- FIFO by
-    ``filled_at``, which is exact here because this strategy buys one contract
-    at a time (``opening_drive.select_contract`` returns a single quote and
-    ``_sized_for_level`` has never sized the drive above one on the live
-    ledger). An entry with no matching exit yet is still returned, with
-    ``resolved=False`` and every exit field ``None`` -- an open position is
-    real information, not a row to omit.
+    A round trip is a long (``qty > 0``) fill closed by later short
+    (``qty < 0``) fills on the *same* ``occ_symbol`` **at the same venue** --
+    FIFO by ``filled_at``, contract by contract. A short fill of ``-N`` closes
+    N contracts from the oldest open lots at its venue, and one row is returned
+    per (entry lot, exit fill) pair with ``quantity`` the contracts it matched.
+    A simulator fill never closes a Webull lot: on 2026-09-22 a simulator exit
+    of qty -1/-2/-3 did exactly that on the live ledger, the Webull lots were
+    reported at simulator prices and the three real Webull closes vanished.
+    Every lot is queued whatever its strategy, because an exit sells the oldest
+    lot at its venue whoever bought it; only ``strategy``'s lots are returned.
+    An entry with contracts still unmatched is returned with ``resolved=False``
+    and every exit field ``None`` -- an open position is real information, not
+    a row to omit. ``venue`` on each row is where both legs filled; a row with
+    ``venue="simulator"`` carries the simulator's modelled fill prices and a
+    reader must not blend it with a venue's (the CLI reports them apart).
 
     The drive's own reading at entry is read from ``order_events.meta.drive``,
     written once at decision time, never recomputed -- exactly as instructed:
@@ -231,59 +239,67 @@ def replay_real_ledger(conn: sqlite3.Connection, *,
                ON oc.contract_id = f.contract_id
             ORDER BY f.filled_at ASC""").fetchall()
 
-    open_legs: dict[str, list[sqlite3.Row]] = {}
+    # One FIFO queue per (venue, contract): a position exists at one venue, so
+    # an exit can only close a lot bought there. Keyed on the contract alone,
+    # a simulator exit closed three Webull lots on the live ledger at the
+    # simulator's prices and the real Webull closes were dropped. Each queue
+    # entry is [row, contracts still open, belongs to `strategy`]. EVERY long
+    # lot is queued, whatever
+    # its strategy, because an exit sells the oldest lot at that venue whoever
+    # bought it; only this strategy's lots are reported.
+    open_legs: dict[tuple[str | None, str], list[list]] = {}
     trades: list[RealTrade] = []
-    for r in rows:
-        meta = _entry_meta(conn, r["order_id"])
-        if r["qty"] > 0:
-            if str(meta.get("strategy") or meta.get("carried_by") or "") != strategy:
-                continue
-            open_legs.setdefault(r["occ_symbol"], []).append(r)
-            continue
-        # A short fill. Match it to the oldest still-open long on the same
-        # contract (FIFO), and only report the pair if the entry belongs to
-        # this strategy -- an exit fill carries no strategy label of its own.
-        queue = open_legs.get(r["occ_symbol"])
-        if not queue:
-            continue
-        entry = queue.pop(0)
+
+    def _mine(entry: sqlite3.Row) -> bool:
+        meta = _entry_meta(conn, entry["order_id"])
+        return str(meta.get("strategy") or meta.get("carried_by") or "") == strategy
+
+    def _trade(entry: sqlite3.Row, qty: int, exit_row: sqlite3.Row | None) -> RealTrade:
         entry_meta = _entry_meta(conn, entry["order_id"])
         drive = entry_meta.get("drive") or {}
         entry_price = float(entry["price"])
-        exit_price = float(r["price"])
-        qty = int(entry["qty"])
-        pnl_dollars = (exit_price - entry_price) * 100.0 * qty
-        pnl_pct = exit_price / entry_price - 1.0 if entry_price else None
-        trades.append(RealTrade(
-            provenance=REAL, occ_symbol=r["occ_symbol"], right=r["right"],
-            strike=float(r["strike"]), expiry=dt.date.fromisoformat(r["expiry"]),
+        resolved = exit_row is not None
+        exit_price = float(exit_row["price"]) if resolved else None
+        pnl_dollars = ((exit_price - entry_price) * 100.0 * qty) if resolved else None
+        pnl_pct = (exit_price / entry_price - 1.0) if resolved and entry_price else None
+        return RealTrade(
+            provenance=REAL, occ_symbol=entry["occ_symbol"], right=entry["right"],
+            strike=float(entry["strike"]),
+            expiry=dt.date.fromisoformat(entry["expiry"]),
             entry_at=dt.datetime.fromisoformat(entry["filled_at"]),
             entry_price=entry_price, venue=entry["venue"],
-            exit_at=dt.datetime.fromisoformat(r["filled_at"]),
+            exit_at=dt.datetime.fromisoformat(exit_row["filled_at"]) if resolved else None,
             exit_price=exit_price, quantity=qty,
             drive_direction=drive.get("direction"), drive_move=drive.get("move"),
             drive_session_open=drive.get("session_open"),
-            confidence=entry_meta.get("confidence"), resolved=True,
+            confidence=entry_meta.get("confidence"), resolved=resolved,
             pnl_dollars=pnl_dollars, pnl_pct=pnl_pct,
-            win=(pnl_dollars > 0)))
+            win=(pnl_dollars > 0) if resolved else None)
+
+    for r in rows:
+        key = (r["venue"], r["occ_symbol"])
+        if r["qty"] > 0:
+            open_legs.setdefault(key, []).append([r, int(r["qty"]), _mine(r)])
+            continue
+        # A short fill sells abs(qty) contracts, oldest lot at its own venue
+        # first. An exit with nothing open at its venue closes nothing here.
+        to_close = abs(int(r["qty"]))
+        queue = open_legs.get(key) or []
+        while to_close > 0 and queue:
+            lot = queue[0]
+            matched = min(to_close, lot[1])
+            if lot[2]:
+                trades.append(_trade(lot[0], matched, r))
+            lot[1] -= matched
+            to_close -= matched
+            if lot[1] == 0:
+                queue.pop(0)
 
     # Anything left in `open_legs` is a position with no exit yet.
-    for symbol, queue in open_legs.items():
-        for entry in queue:
-            entry_meta = _entry_meta(conn, entry["order_id"])
-            drive = entry_meta.get("drive") or {}
-            trades.append(RealTrade(
-                provenance=REAL, occ_symbol=symbol, right=entry["right"],
-                strike=float(entry["strike"]),
-                expiry=dt.date.fromisoformat(entry["expiry"]),
-                entry_at=dt.datetime.fromisoformat(entry["filled_at"]),
-                entry_price=float(entry["price"]), venue=entry["venue"],
-                exit_at=None, exit_price=None, quantity=int(entry["qty"]),
-                drive_direction=drive.get("direction"),
-                drive_move=drive.get("move"),
-                drive_session_open=drive.get("session_open"),
-                confidence=entry_meta.get("confidence"), resolved=False,
-                pnl_dollars=None, pnl_pct=None, win=None))
+    for queue in open_legs.values():
+        for entry, remaining, mine in queue:
+            if mine:
+                trades.append(_trade(entry, remaining, None))
 
     trades.sort(key=lambda t: t.entry_at)
     return trades
@@ -291,11 +307,16 @@ def replay_real_ledger(conn: sqlite3.Connection, *,
 
 def claim_from_real_ledger(trades: list[RealTrade], *, base_rate: float,
                            break_even: float) -> Claim | None:
-    """A :class:`Claim` for the real ledger, or ``None`` below the sample floor.
+    """A :class:`Claim` for the real ledger, or ``None`` with nothing resolved.
 
-    ``None`` rather than a Claim with a fabricated field, because CLAUDE.md is
-    explicit here: "report insufficient honestly rather than force a verdict".
-    The caller is expected to report that directly -- see the CLI report.
+    ``None`` only when there is not one resolved trade to count -- a Claim
+    with ``n=0`` would be a fabricated field. Below the 30-observation floor
+    this still returns a Claim with its true ``n``, and it is
+    :func:`tbot.learning.evidence.admits` that refuses it as insufficient: the
+    floor is enforced in one place, not re-implemented here. (This docstring
+    previously promised ``None`` below the floor, which the code never did.)
+    ``drift_removed=False`` also means ``admits`` refuses it at any ``n`` until
+    a real-ledger drift is measured.
     """
     resolved = [t for t in trades if t.resolved and t.win is not None]
     if len(resolved) < 1:
@@ -479,29 +500,39 @@ def _break_even_from_sample(trades: list[ModeledTrade]) -> float | None:
     return avg_loss / (avg_win + avg_loss)
 
 
+DIRECTION_FROM_OUTCOME = (
+    "the replay's direction is read off the outcome: the close that picks "
+    "call or put is the price the position is sold at, so no win rate from it "
+    "is evidence that the rule picks direction (see the module docstring)")
+"""Why :func:`claim_from_drive_replay` never returns a :class:`Claim`."""
+
+
 def claim_from_drive_replay(trades: list[ModeledTrade]) -> tuple[Claim | None, dict]:
-    """Assemble the :class:`Claim` for the daily-bar backfill.
+    """The daily-bar backfill's numbers, and **never** a direction Claim.
 
-    Returns ``(claim, detail)``. ``claim`` is ``None`` when a break-even could
-    not be computed (a one-sided sample -- see :func:`_break_even_from_sample`)
-    or the independent count is below :data:`tbot.learning.evidence.MIN_INDEPENDENT`;
-    ``detail`` always carries the raw numbers so the caller can report why,
-    per "refusing to conclude is a valid outcome".
+    Returns ``(None, detail)`` on every input. This used to return a
+    :class:`Claim` marked ``out_of_sample=True`` whenever a break-even could be
+    computed, and :func:`tbot.learning.evidence.admits` ADMITTED it: the audit
+    of 2026-09-22 put a 2,500-day zero-drift random walk through it and got
+    "lower bound 71.2% clears both the 67.5% base rate ... over 2310
+    independent observations". Nothing picks direction on a random walk; that
+    was the look-ahead the module docstring describes. The replay's outcome was
+    known when its direction was chosen, which is the one thing
+    ``out_of_sample`` asks, so there is no honest Claim to build and none is.
 
-    * ``n`` / independent count: :func:`tbot.learning.evidence.independent_windows`
+    ``detail`` always carries the raw numbers -- they still describe the
+    modelled option's payoff shape, which is what the replay is good for -- and
+    ``detail["refused_reason"]`` says why there is no verdict, per "refusing to
+    conclude is a valid outcome".
+
+    * ``n`` / ``independent_n``: :func:`tbot.learning.evidence.independent_windows`
       with ``hold_bars=1``, because this replay's entry and exit never cross a
       day boundary (see the module docstring) -- so firing days are already
-      non-overlapping and this call is an identity, kept for the same reason
-      CLAUDE.md asks: "read it and use it, do not re-invent a different bar".
+      non-overlapping and this call is an identity.
     * ``base_rate``: the win rate of the SAME drift-removed Black-Scholes
-      replay applied to every day regardless of whether the threshold fired --
-      "an edge is measured against what doing nothing would have achieved".
+      replay applied to every day regardless of whether the threshold fired.
     * ``break_even``: :func:`_break_even_from_sample`, over the fired sample's
-      own win/loss dollar sizes.
-    * ``out_of_sample=True``: a single, pre-specified rule (the live drive's
-      own threshold and direction, unchanged) replayed against data it was
-      never fit to -- not a search across many rules for the best-looking one.
-    * ``drift_removed=True``: see the module docstring's drift-removal section.
+      own win/loss dollar sizes; ``None`` on a one-sided sample.
     """
     fired = [t for t in trades if t.fires]
     unconditioned_wins = sum(1 for t in trades if t.win)
@@ -516,14 +547,9 @@ def claim_from_drive_replay(trades: list[ModeledTrade]) -> tuple[Claim | None, d
         "base_rate": base_rate, "break_even": break_even,
         "total_days": len(trades),
     }
+    detail["refused_reason"] = DIRECTION_FROM_OUTCOME
     if break_even is None:
-        detail["refused_reason"] = ("break-even could not be computed: the "
-                                    "fired sample is one-sided (all wins or "
-                                    "all losses)")
-        return None, detail
-    claim = Claim(
-        name="opening_drive (10y daily-bar replay)", wins=wins, n=independent_n,
-        base_rate=base_rate, break_even=break_even, hypotheses_tested=1,
-        out_of_sample=True, drift_removed=True,
-    )
-    return claim, detail
+        detail["refused_reason"] += ("; also, break-even could not be computed: "
+                                     "the fired sample is one-sided (all wins "
+                                     "or all losses)")
+    return None, detail
