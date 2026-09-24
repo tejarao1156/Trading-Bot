@@ -282,6 +282,46 @@ def _hit_rate(rows: list[Reflection]) -> float:
     return sum(1 for r in rows if r.outcome.was_right_directionally) / len(rows)
 
 
+def _independent(rows: list[Reflection]) -> list[Reflection]:
+    """The non-overlapping subset of ``rows``, by HOLDING WINDOW.
+
+    A path's ``n`` counted lots, not independent windows: ``entry = {"n":
+    len(rows), ...}`` fed straight into a Wilson bound and, through
+    :func:`tbot.learning.earned.earned_confidence`, into
+    ``MIN_INDEPENDENT`` -- which ``tbot.learning.evidence`` documents as
+    counting INDEPENDENT observations, the exact distinction CLAUDE.md names:
+    "344 overlapping windows... were 15 independent ones." Concurrent lots
+    held over one window -- five ``opening_drive`` lots opened 2026-09-21 and
+    all settled together 2026-09-22T13:32:41 -- each counted separately toward
+    the 30-observation floor and narrowed the interval as if they were five
+    independent trials of the same coin, when they are one trial repeated
+    five times over.
+
+    This is the same interval-scheduling sweep as
+    :func:`tbot.learning.shadow.independent_rows`, applied to the window a
+    ``Reflection`` itself carries rather than to a ``PredictionRow``'s
+    ``cycle_at``/``resolve_after``: ``outcome.holding_s`` is the REALISED hold
+    -- ``loop.py``'s ``(ended_at - entry["at"]).total_seconds()`` -- and
+    ``resolved_at`` is the record time closest to that exit this dataclass
+    keeps, so ``[resolved_at - holding_s, resolved_at)`` is the trade's own
+    observed window, exact rather than assumed. Sort by end, keep a window
+    only when it starts at or after the last KEPT window's end -- deterministic,
+    because ``sorted`` is stable and the key is values, never the rows.
+    """
+    ordered = sorted(
+        rows,
+        key=lambda r: (r.resolved_at,
+                       r.resolved_at - dt.timedelta(seconds=r.outcome.holding_s)))
+    kept: list[Reflection] = []
+    frontier: dt.datetime | None = None
+    for r in ordered:
+        start = r.resolved_at - dt.timedelta(seconds=r.outcome.holding_s)
+        if frontier is None or start >= frontier:
+            kept.append(r)
+            frontier = r.resolved_at
+    return kept
+
+
 GRADED = "graded"
 SET_ASIDE_SIMULATED = "set_aside_simulated"
 SET_ASIDE_SPLIT_VENUE = "set_aside_split_venue"
@@ -521,7 +561,17 @@ def _grade(tiered: dict[str, dict], *,
             # the set-aside counters of the paths that do have one, and
             # through `restate_path_performance`'s dropped list.
             continue
-        wins = sum(1 for r in rows if r.outcome.was_right_directionally)
+        # `n` and `wins` grade the INDEPENDENT subset, not every lot. Five
+        # concurrent `opening_drive` lots held over one 2026-09-21/22 window
+        # are one trial of the strategy repeated five times, not five trials
+        # -- counting all five inflated `n` toward the 30-observation floor
+        # and narrowed the Wilson bound as if they disagreed with chance five
+        # times over instead of once. See :func:`_independent`. `lots` keeps
+        # the raw count: provenance travels with the result, and how many
+        # lots a window was held over is itself evidence for an operator
+        # deciding whether to supply more fills.
+        indep = _independent(rows)
+        wins = sum(1 for r in indep if r.outcome.was_right_directionally)
         # Costs are None when they were not measured, and a None must not be
         # read as a zero: "this trade cost nothing" and "nobody measured what
         # this trade cost" are opposite claims, and only one of them is ever
@@ -550,7 +600,8 @@ def _grade(tiered: dict[str, dict], *,
         else:
             net, net_source = round(sum(joined), 2), "ledger"
         set_aside = {b: bucket[b] for b in SET_ASIDE_BUCKETS}
-        entry = {"n": len(rows), "wins": wins, "net_after_costs": net,
+        entry = {"n": len(indep), "wins": wins, "lots": len(rows),
+                 "net_after_costs": net,
                  "net_source": net_source, "ledgered": len(joined),
                  "priced": len(priced),
                  # THIS path's provenance, never the calibration's. How many
@@ -563,16 +614,16 @@ def _grade(tiered: dict[str, dict], *,
                  "venue_disagreed": bucket["venue_disagreed"],
                  "set_aside": sum(set_aside.values()),
                  **set_aside}
-        if len(rows) < MIN_PATH_SAMPLE:
+        if len(indep) < MIN_PATH_SAMPLE:
             entry["verdict"] = "insufficient"
-            entry["needs"] = MIN_PATH_SAMPLE - len(rows)
+            entry["needs"] = MIN_PATH_SAMPLE - len(indep)
         else:
-            lo, hi = wilson_interval(wins, len(rows))
+            lo, hi = wilson_interval(wins, len(indep))
             # "positive" requires beating chance *and* being net positive after
             # costs. A path that is right more often than not and still loses
             # money to friction has not earned anything, and on this universe
             # -- $15-46 a round trip -- that is the common case.
-            entry.update(win_rate=round(wins / len(rows), 4),
+            entry.update(win_rate=round(wins / len(indep), 4),
                          ci_low=round(lo, 4), ci_high=round(hi, 4),
                          verdict=("unproven" if net is None
                                   else "positive" if lo > 0.5 and net > 0

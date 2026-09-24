@@ -70,7 +70,12 @@ def test_the_refusal_that_is_real_lives_in_the_calibrators_verdict():
 
     at = dt.datetime(2026, 9, 18, 14, tzinfo=dt.UTC)
     rows = [
-        Reflection(decision_id=f"d{i}", resolved_at=at, direction="up",
+        # Spaced beyond the one-minute hold, so these are MIN_PATH_SAMPLE
+        # INDEPENDENT windows rather than one overlapping block that
+        # `_independent` would collapse to n=1, leaving the path on
+        # `insufficient` and proving nothing about the verdict branch.
+        Reflection(decision_id=f"d{i}",
+                   resolved_at=at + dt.timedelta(minutes=5 * i), direction="up",
                    event_class="STRUCTURAL", sources=("chart",),
                    venue="webull",
                    outcome=Outcome(realised_pnl=10.0, friction=1.0, fees=0.05,

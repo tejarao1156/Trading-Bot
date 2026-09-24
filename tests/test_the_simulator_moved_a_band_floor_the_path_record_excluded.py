@@ -109,6 +109,39 @@ def test_a_lesson_the_ledger_has_no_round_trip_for_moved_the_band_floor():
     assert cal.class_direction == CLASSES
 
 
+def test_a_split_venue_round_trip_moved_a_band_floor():
+    """The largest withheld bucket on the live record, and it had no test.
+
+    A round trip whose two halves execute at two different venues cannot
+    yield ONE venue -- `RoundTrip.venue` renders `"a->b"` for a split fill,
+    which is not a venue name in `SIMULATED_VENUES` or out of it. No venue on
+    the lesson (`venue_of` carries no entry for it) and the ledger's OWN tier
+    is `recorded`, never `simulated`: `_classify` files that as
+    `SET_ASIDE_SPLIT_VENUE`, evidence about neither venue.
+
+    Read-only live replay, 2026-09-22: 6 of the live record's withheld
+    lessons are exactly this bucket -- the `withhold_cross_venue` phantom-close
+    lots -- against 3 `set_aside_no_fills` and 1 `set_aside_simulated`. It is
+    the largest withheld bucket, and mutating `calibrate`'s ``learns_from`` to
+    include ``SET_ASIDE_SPLIT_VENUE`` passed every OTHER calibration test in
+    this repo: none of them builds a lesson with no venue at either store
+    while the ledger's own tier is non-simulated. This one does.
+    """
+    rows = [_lesson(i, venue=None) for i in range(N)]
+    cal = _run(rows, venue_of={},
+               ledger_tier_of={r.decision_id: "recorded" for r in rows})
+    assert cal.band_floors == BANDS, (
+        f"a band floor moved on split-venue evidence: {cal.band_floors}")
+    assert cal.source_weights == SOURCES, (
+        f"a source weight moved on split-venue evidence: {cal.source_weights}")
+    assert cal.class_direction == CLASSES, (
+        f"a class prior was overturned on split-venue evidence: "
+        f"{cal.class_direction}")
+    assert not cal.is_learning, (
+        f"split-venue evidence alone reported as learning: "
+        f"{_learned_keys(cal)}")
+
+
 def test_the_simulator_diluted_a_live_band_below_its_floor_decision():
     """Mixed: 30 live winners, 40 simulator losers in the same band.
 

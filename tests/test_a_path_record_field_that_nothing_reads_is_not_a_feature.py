@@ -65,6 +65,17 @@ NOT_DRAWN = {
     # string beside the set-aside total rather than as four separate numbers.
     "ledgered": "folded into the net's provenance string",
     "priced": "folded into the net's provenance string",
+    # `n` is the INDEPENDENT window count -- concurrent lots held over one
+    # window are one trial repeated, not several, and `n` is what gates the
+    # floor and feeds the Wilson bound through `earned_confidence`. `lots` is
+    # the raw graded count behind it, kept so the two questions ("how much is
+    # known" vs "how many fills produced it") stay answerable separately
+    # rather than one silently standing in for the other -- but it is a
+    # magnitude check on `n`, not a new claim, and drawing a second count
+    # beside `n/needs graded` would read as a second sample size rather than
+    # as what it is.
+    "lots": "the raw lot count `n` (independent windows) is measured from; "
+           "see `_independent` in calibration.py",
 }
 
 
