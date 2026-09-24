@@ -83,7 +83,10 @@ class TagScore:
     call are different questions -- and :mod:`tbot.learning.learned_rate`
     refuses to call such a pool a learned rate. It exists because
     ``signal_grading_horizon_min`` is an editable setting: move it and every
-    tag's record spans two horizons from that cycle on.
+    tag's record spans two horizons from that cycle on -- until
+    ``score_by_tag``'s ``horizon_window`` sees enough recent single-horizon
+    evidence to drop the retired one and recover, which is what keeps this a
+    real, if temporary, warning rather than a permanent one.
     """
 
     @property
@@ -268,8 +271,27 @@ def resolve_reading(conn: sqlite3.Connection, row: ReadingRow, *,
     return True
 
 
-def score_by_tag(conn: sqlite3.Connection, *, market_date: dt.date | None = None
-                 ) -> list[TagScore]:
+def _independent(items: list[tuple[dt.datetime, float, int]]
+                 ) -> list[tuple[dt.datetime, float, int]]:
+    """The greedy left-to-right pass that selects non-overlapping readings.
+
+    Only readings at least ``horizon_min`` apart are counted as independent --
+    see :func:`score_by_tag`. Pulled out so the horizon-recovery window below
+    can re-run the same selection over a narrowed row set rather than
+    approximate it by filtering an already-selected list, which would not
+    reproduce what a fresh pass over that narrower set actually picks.
+    """
+    selected: list[tuple[dt.datetime, float, int]] = []
+    last: dt.datetime | None = None
+    for at, horizon, correct in items:
+        if last is None or (at - last).total_seconds() >= horizon * 60:
+            selected.append((at, horizon, correct))
+            last = at
+    return selected
+
+
+def score_by_tag(conn: sqlite3.Connection, *, market_date: dt.date | None = None,
+                 horizon_window: int | None = None) -> list[TagScore]:
     """Each signal's graded record, with an honest independent count.
 
     **The independent count is the point.** Readings taken every cycle on a
@@ -278,6 +300,34 @@ def score_by_tag(conn: sqlite3.Connection, *, market_date: dt.date | None = None
     error which once made a z of 5.36 out of about fifteen real observations.
     Only readings at least ``horizon_min`` apart are counted as independent, and
     a greedy left-to-right pass over the ordered readings is what selects them.
+
+    ``horizon_window`` recovers a tag whose lifetime spans more than one
+    ``signal_grading_horizon_min`` -- an editable, bounded (1..390) setting --
+    without ever blending two horizons into one number.
+
+    **The bug this exists to fix.** Before this parameter, a tag's
+    ``horizons`` was read off its WHOLE history: one row graded at 5 minutes
+    on day 0, then months of clean readings at 60 minutes, and every one of
+    those months still reported "no rate -- spans 5, 60 min", forever, because
+    the one old row never ages out. A statistic that can never recover is
+    worse than the two-horizon pooling bug it replaced, which at least
+    eventually settled on whichever horizon dominated (silently and wrongly --
+    but it moved; this stood still).
+
+    **What it does not do.** It never blends two horizons' win/loss counts.
+    It looks at only the most recent ``horizon_window`` INDEPENDENT readings --
+    exactly the sample floor this score exists to clear -- and asks whether
+    that recent window is a single claim:
+
+    * If the tag has only ever been graded at one horizon, nothing changes.
+    * If the recent window still spans more than one horizon -- the switch
+      just happened, or the setting is flapping -- this reports exactly as it
+      did before: every horizon the tag has ever seen, not ready.
+    * If the recent window agrees on one horizon, the tag is scored on its
+      WHOLE record at that horizon (not capped at the window) -- so a tag
+      stable for months after one old switch is not capped at the floor
+      forever; only the readings from a horizon it no longer uses are
+      dropped, and nothing from the resolved horizon is discarded.
     """
     # `correct IS NOT NULL` is load-bearing. A reading closed out by
     # `expire_stale_readings` is `resolved = 1` with a NULL verdict, and the
@@ -301,15 +351,24 @@ def score_by_tag(conn: sqlite3.Connection, *, market_date: dt.date | None = None
 
     out = []
     for tag, items in sorted(by_tag.items()):
-        wins = sum(c for _, _, c in items)
-        ind_n = ind_w = 0
-        last: dt.datetime | None = None
-        for at, horizon, correct in items:
-            if last is None or (at - last).total_seconds() >= horizon * 60:
-                ind_n += 1
-                ind_w += correct
-                last = at
-        out.append(TagScore(tag=tag, n=len(items), wins=wins,
-                            independent=ind_n, independent_wins=ind_w,
-                            horizons=tuple(sorted({h for _, h, _ in items}))))
+        full_horizons = tuple(sorted({h for _, h, _ in items}))
+        use_items, horizons = items, full_horizons
+
+        if horizon_window and len(full_horizons) > 1:
+            tail = _independent(items)[-horizon_window:]
+            tail_horizons = {h for _, h, _ in tail}
+            if len(tail_horizons) == 1:
+                current = next(iter(tail_horizons))
+                use_items = [it for it in items if it[1] == current]
+                horizons = (current,)
+            # else: the recent window is still genuinely mixed -- fall
+            # through and score the full, unwindowed record, which is what
+            # makes it print as spanning every horizon it has ever seen.
+
+        selected = _independent(use_items)
+        wins = sum(c for _, _, c in use_items)
+        out.append(TagScore(tag=tag, n=len(use_items), wins=wins,
+                            independent=len(selected),
+                            independent_wins=sum(c for _, _, c in selected),
+                            horizons=horizons))
     return out

@@ -130,17 +130,27 @@ class LearnedRate:
 
 def learned_rates(conn: sqlite3.Connection, *,
                   market_date: dt.date | None = None,
-                  hypotheses_tested: int = 1) -> dict[str, LearnedRate]:
+                  hypotheses_tested: int = 1,
+                  horizon_window: int = MIN_INDEPENDENT) -> dict[str, LearnedRate]:
     """Every tag's graded directional rate, keyed by tag.
 
     ``hypotheses_tested`` widens the interval for the number of tags being
     compared at once. Ten signals graded together and the best one reported is
     the multiple-comparisons trap, and the honest correction is to pay for it
     here rather than to notice it later.
+
+    ``horizon_window`` is passed straight to :func:`score_by_tag`, which is
+    where the recovery it enables is implemented and explained. Defaulted to
+    the sample floor itself -- the same ``horizon_window`` many INDEPENDENT
+    readings that ``ready`` already requires -- rather than a second, unrelated
+    constant: a tag needs exactly that much recent single-horizon evidence to
+    ever be `ready` at all, so it is also exactly how much recent evidence
+    decides whether an old, retired horizon still counts against it.
     """
     out: dict[str, LearnedRate] = {}
     z = _z_for(max(1, int(hypotheses_tested)))
-    for s in score_by_tag(conn, market_date=market_date):
+    for s in score_by_tag(conn, market_date=market_date,
+                          horizon_window=horizon_window):
         n, wins = s.independent, s.independent_wins
         # One horizon or no rate. The floor alone let two sub-floor claims at
         # different horizons pool their way past it.

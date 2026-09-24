@@ -98,6 +98,65 @@ def test_the_score_carries_the_horizons_its_counted_rows_were_graded_at(conn):
     assert by_tag["slow"].horizons == (30.0,)
 
 
+def test_a_stray_reading_at_a_retired_horizon_did_not_block_a_rate_forever(conn):
+    """The fix above (carrying `horizons` off a tag's WHOLE history) closed
+    the pooling bug by making `ready` require a single horizon across every
+    row a tag has ever been graded on -- which meant one reading taken before
+    an operator moved `signal_grading_horizon_min` (an editable, bounded
+    1..390 setting) blocked that tag forever afterward, no matter how much
+    clean evidence piled up at the horizon actually in use. The one old row
+    never aged out.
+
+    `score_by_tag`'s `horizon_window` fixes this: once the most recent
+    `horizon_window` INDEPENDENT readings agree on one horizon, the tag is
+    scored on its whole record at THAT horizon, dropping only the retired
+    one -- not capped back down to the window.
+    """
+    _grade(conn, "momentum", 1, 1, horizon=5.0)
+    _grade(conn, "momentum", MIN_INDEPENDENT + 5, MIN_INDEPENDENT + 5,
+           horizon=60.0, start=T0 + dt.timedelta(days=1))
+
+    unwindowed = {s.tag: s for s in score_by_tag(conn)}["momentum"]
+    assert unwindowed.horizons == (5.0, 60.0), (
+        "sanity: the raw record really does span two horizons")
+
+    windowed = {s.tag: s for s in
+                score_by_tag(conn, horizon_window=MIN_INDEPENDENT)}["momentum"]
+    assert windowed.horizons == (60.0,), (
+        "a single retired-horizon reading is still naming this tag's horizon")
+    assert windowed.independent == MIN_INDEPENDENT + 5, (
+        "recovery capped the record back down to the window instead of "
+        "keeping the full clean history at the current horizon")
+    assert windowed.n == MIN_INDEPENDENT + 5
+
+    r = learned_rates(conn)["momentum"]
+    assert r.ready is True, (
+        "a stray reading at a horizon this tag no longer uses blocked its "
+        "rate forever, even after the floor was cleared many times over at "
+        "the horizon actually in use")
+    assert r.horizon_min == 60.0
+
+
+def test_a_horizon_switch_still_visible_in_the_recent_window_is_not_recovered_early(conn):
+    """The other direction of the fix above: recovery must not fire while the
+    tag's most RECENT readings still straddle two horizons -- only once they
+    agree. Firing early would let two claims blend into one "learned" number,
+    which is the original pooling bug this file exists to stop, arriving back
+    through the fix meant to relax it."""
+    half = MIN_INDEPENDENT // 2 + 1
+    _grade(conn, "momentum", half, half, horizon=5.0)
+    _grade(conn, "momentum", half, half, horizon=60.0,
+           start=T0 + dt.timedelta(days=1))
+
+    windowed = {s.tag: s for s in
+                score_by_tag(conn, horizon_window=MIN_INDEPENDENT)}["momentum"]
+    assert windowed.horizons == (5.0, 60.0), (
+        "recovery fired while the recent window still mixed two horizons")
+
+    r = learned_rates(conn)["momentum"]
+    assert r.ready is False
+
+
 def test_describing_a_ready_rate_with_no_horizon_raised_in_the_panel():
     """``describe()`` is called by the dashboard's learned panel OUTSIDE its
     try. A ready rate built without horizons -- every caller that predates the

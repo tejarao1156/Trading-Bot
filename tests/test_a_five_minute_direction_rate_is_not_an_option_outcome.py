@@ -127,6 +127,35 @@ def test_a_rate_mixing_two_horizons_is_two_claims_not_one(conn):
     assert v.eligible is v.was_eligible
 
 
+def test_a_horizon_switch_does_not_refuse_a_tag_forever(conn):
+    """A review of this file's own fix (commit d22a6f2) found that making
+    `ready` require a single horizon across a tag's WHOLE history closed the
+    pooling bug by replacing it with a permanent one: a single reading graded
+    before an operator moved `signal_grading_horizon_min` -- editable, bounded
+    1..390 -- left this gate reporting "insufficient ... spans N horizons"
+    forever after, no matter how much clean, floor-clearing evidence
+    accumulated at the horizon actually in use. `_learned_block`
+    (tbot/web/api.py) calls `learned_rates` with no `market_date`, so it scans
+    a tag's entire history every cycle -- there was no window past which the
+    one old row would ever stop mattering.
+
+    This reproduces the review's own repro against the real production path:
+    one reading at 5 minutes, then far more than the floor's worth of clean
+    readings at 60 minutes.
+    """
+    _grade(conn, "momentum", 1, 1, horizon=5.0)
+    _grade(conn, "momentum", MIN_INDEPENDENT * 2, MIN_INDEPENDENT * 2,
+           horizon=60.0, start=T0 + dt.timedelta(days=1))
+
+    v = tag_eligibility(conn, config=ARMED, current={"momentum": False})["momentum"]
+    assert v.verdict == "eligible", (
+        "a single reading at a retired horizon refused this tag forever, "
+        "even after the floor was cleared many times over at the horizon "
+        "actually in use")
+    assert v.underlying_direction_horizon_min == 60.0
+    assert v.underlying_direction_observations == MIN_INDEPENDENT * 2
+
+
 def test_a_horizon_read_from_ungraded_rows_is_not_the_horizon_that_was_graded(conn):
     """The horizon must come from the rows that were COUNTED.
 
