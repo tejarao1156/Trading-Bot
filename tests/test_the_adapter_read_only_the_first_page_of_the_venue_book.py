@@ -109,6 +109,30 @@ def test_a_book_longer_than_the_page_cap_is_unread_not_short():
     assert len(venue.open_keys) == MAX_BOOK_PAGES
 
 
+def test_a_history_past_the_page_cap_lost_the_pages_it_did_read():
+    """Survivor 4, recheck. The first cut of this fix raised past the page
+    cap on the history read exactly like the open-book read, which threw away
+    *every* row it had collected -- pages one through five included -- rather
+    than only the pages past the cap it never reached. A fill on page one is
+    real regardless of what is on page six; only ``history_ok`` may go False,
+    never the rows already in hand, because the old one-page-only reader would
+    still have found this fill and the new one must not do worse.
+    """
+    fill_page = {"data": [LIVE_FILLED_BUY], "pagination_key": "page-1"}
+    filler_pages = [{"data": [_stop(0)], "pagination_key": f"page-{i + 2}"}
+                    for i in range(MAX_BOOK_PAGES + 3)]
+    venue = PagedVenue(open_pages=[{"data": []}],
+                       history_pages=[fill_page, *filler_pages])
+
+    found = adapter(venue).reconcile()
+
+    coids = {o.order_id for o in found}
+    assert LIVE_FILLED_BUY["client_order_id"] in coids, \
+        "a fill on the first page of history was thrown away because a " \
+        "later page ran past the page cap"
+    assert len(venue.history_keys) == MAX_BOOK_PAGES
+
+
 def test_a_key_the_venue_repeats_does_not_loop():
     venue = PagedVenue(open_pages=[
         {"data": [_stop(0)], "pagination_key": "page-1"},

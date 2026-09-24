@@ -377,12 +377,45 @@ was never seen is not a book with nothing on its sixth page. Each page is a
 round trip against a cycle whose budget this module already rations, and an
 account of this size has never had more than a handful of open orders.
 
+**Unreadable does not mean the pages already read are thrown away.**
+:meth:`WebullBroker._read_book` raises :class:`_BookOverrun`, carrying the rows
+of every page it did follow, and the two callers use that on purpose
+differently. The open-book read (``reconcile``, ``_read_open_rows``) still
+answers as fully unreadable -- ``resting_sell_on_contract`` needs a *complete*
+book to say a contract has no standing sell, and a partial one that happens to
+be missing the one page with the order on it is exactly the gap that licenses a
+second sell. The history read is discovery, not a gate: a fill on page one is a
+fill whether or not page six was ever reached, so ``reconcile`` keeps the rows
+`_BookOverrun` carries and only sets ``history_ok`` to ``False`` -- which is
+already the code for "do not treat silence as absence" that a skipped or failed
+history read produces. Found by review of REST-1 (BLIND-RUN-REST survivor 4,
+recheck): the first cut of this fix raised past the cap on both reads and threw
+every row away, including page one, which regressed a live account whose
+history was proven still growing on 2026-09-22/23 -- strictly worse than the
+one-page read it replaced.
+
 ``start_time`` is **not** passed to ``list_order_history``, although an
 unsettled order older than the venue's default window would be missed without
 it. Its format (``yyyy-MM-dd'T'HH:mm:ss.SSSZ`` per the SDK) has never been sent
 to this venue, and a wrong one is an HTTP 417 on every cycle -- a history read
 that never succeeds, which is strictly worse than the gap it would close.
 """
+
+
+class _BookOverrun(BrokerError):
+    """A book read stopped at :data:`MAX_BOOK_PAGES`, carrying what it read.
+
+    Not a plain :class:`BrokerError`: a caller for whom the pages already
+    followed are still worth something (history, which is discovery, not a
+    gate) needs them back. A caller for whom nothing short of the whole book
+    will do (the open book, which proves absence) can still treat this like
+    any other unreadable result -- it *is* one, via inheritance.
+    """
+
+    def __init__(self, message: str, rows: list[Mapping[str, Any]]) -> None:
+        super().__init__(message)
+        self.rows = rows
+
 
 UNSETTLED_ABSENT_CONFIRMATIONS = 3
 """How many conclusive reads in a row before an unsettled id is declared gone.
@@ -2772,12 +2805,18 @@ class WebullBroker(Broker):
                    ) -> list[Mapping[str, Any]]:
         """Every row of one paginated book read, or :class:`BrokerError`.
 
-        Raises rather than returning what it has when a page is unreadable or
-        the book runs past :data:`MAX_BOOK_PAGES`: a partial book is not a
-        short one, and every caller already treats a raise as "not read".
-        Stops on a page with no key, a page with no rows (an empty page cannot
-        be hiding a later one worth a round trip), or a key it has already
-        followed, which would otherwise loop.
+        Raises when a page itself is unreadable -- a network failure or a body
+        :meth:`_book_rows` does not recognise -- because a page that failed to
+        parse cannot be trusted to say whether it, or anything after it, was
+        empty. Stops (returns normally) on a page with no key, a page with no
+        rows (an empty page cannot be hiding a later one worth a round trip),
+        or a key it has already followed, which would otherwise loop.
+
+        Past :data:`MAX_BOOK_PAGES` it raises :class:`_BookOverrun` instead of
+        a plain :class:`BrokerError`, carrying every row the pages it *did*
+        follow returned. Those pages answered; only the ones past the cap did
+        not, and a caller for whom that partial answer is still useful
+        (history) can read `.rows` off the exception instead of losing them.
         """
         rows: list[Mapping[str, Any]] = []
         key: str | None = None
@@ -2792,9 +2831,10 @@ class WebullBroker(Broker):
                 return rows
             followed.add(nxt)
             key = nxt
-        raise BrokerError(
+        raise _BookOverrun(
             f"webull: the book runs past {MAX_BOOK_PAGES} pages; an unread "
-            f"page is not an empty one, so this read is refused whole")
+            f"page is not an empty one, so the page cap is not treated as "
+            f"the end of the book", rows)
 
     @classmethod
     def _book_rows(cls, body: Any) -> list[Mapping[str, Any]]:
@@ -3086,6 +3126,21 @@ class WebullBroker(Broker):
             try:
                 rows.extend(self._read_book(self._history_page))
                 history_ok = True
+            except _BookOverrun as exc:
+                # Past the cap, not unread: the pages `_read_book` did follow
+                # answered, and a fill on one of them is a fill regardless of
+                # what is past page five. Discarding rows 1-5 because page 6
+                # was never reached would make history discovery strictly
+                # worse than the single-page read it replaced -- survivor 4,
+                # recheck. `history_ok` stays False, which is already the
+                # signal `_settle_unsettled_inner` reads as "silence here does
+                # not mean absence": the incompleteness is recorded, not the
+                # rows.
+                rows.extend(exc.rows)
+                log.warning("webull order history read stopped past %d pages "
+                            "during reconcile; keeping the %d row(s) already "
+                            "read, history_ok stays False: %s",
+                            MAX_BOOK_PAGES, len(exc.rows), exc)
             except Exception as exc:
                 # History is context, not the gate. Open orders are what decide
                 # whether something is working right now, and those were read.

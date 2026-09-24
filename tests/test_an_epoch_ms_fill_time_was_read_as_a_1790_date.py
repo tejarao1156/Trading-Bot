@@ -54,9 +54,36 @@ def test_the_zoned_iso_fill_time_the_venue_sends_is_read():
 
 
 def test_the_live_row_still_reads_its_own_fill_time():
-    """The other direction: the recorded live row, both fields present."""
+    """The other direction: the recorded live row, both fields present.
+
+    Not a test of field *order* -- on this fixture ``filled_time`` and
+    ``filled_time_at`` decode to the same instant, so it passes whichever one
+    ``_FILLED_TIME_FIELDS`` reads first. It stays as a regression test against
+    the real recorded shape; :func:`test_filled_time_at_is_preferred_over_a_disagreeing_filled_time`
+    below is what actually guards the order.
+    """
     got = WebullBroker._filled_at(LIVE_FILLED_BUY, FALLBACK)
     assert got == dt.datetime(2026, 9, 21, 18, 21, 47, 276000, tzinfo=dt.UTC)
+
+
+def test_filled_time_at_is_preferred_over_a_disagreeing_filled_time():
+    """The field-order claim, actually exercised.
+
+    Review of REST-1 moved ``filled_time`` back to the front of
+    ``_FILLED_TIME_FIELDS`` and found ``test_the_live_row_still_reads_its_own_fill_time``
+    (and the rest of this file) still green: the live fixture's two fields
+    happen to name the same instant, so nothing there can tell which field was
+    actually read. Here they disagree -- ``filled_time_at`` says 2026-09-21,
+    ``filled_time`` (epoch ms) says a date almost three years earlier -- so
+    only reading ``filled_time_at`` first produces the assertion below.
+    """
+    got = WebullBroker._filled_at(
+        _row(filled_time_at="2026-09-21T18:21:47.276Z",
+             filled_time="1700000000000"),
+        FALLBACK)
+    assert got == dt.datetime(2026, 9, 21, 18, 21, 47, 276000, tzinfo=dt.UTC), \
+        "filled_time (epoch ms) was read ahead of filled_time_at when both " \
+        "fields were present and disagreed"
 
 
 def test_an_iso_stamp_with_no_zone_still_falls_back():
