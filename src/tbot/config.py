@@ -8,6 +8,16 @@ did not intend, which is the failure mode this guards against.
 
 Empty strings are ignored, because an unset variable in a ``.env`` file arrives
 as ``""`` and must not clobber a default.
+
+A value that *parses* and means nothing -- ``nan``, a negative count, a zero
+cadence, ``csh`` for an account type, ``3pm`` for a clock time -- is a second
+class, and it does **not** raise. :func:`load_config` runs at boot, in the
+dashboard and inside default factories, and a raise added there is a launchd
+restart loop for as long as the ``.env`` is wrong. Such a value is refused at
+ERROR naming the variable, and whichever reading is TIGHTER stands in its
+place: usually the shipped default, the stricter ``cash`` for an account type,
+and for a negative limit the negative itself, which refuses every trade that
+limit governs. See :func:`_refuse_meaningless` and :data:`_CEILINGS`.
 """
 
 from __future__ import annotations
@@ -15,6 +25,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import re
 from collections.abc import Mapping
 from typing import Any
 
@@ -517,7 +528,18 @@ DEFAULTS: dict[str, Any] = {
     # and does not clear 0.40 either.
     #
     # Ignored entirely once learning_mode is false, where the operator's 0.75
-    # stands. Confidence itself is no longer a constant per strategy either --
+    # stands. **Prod does not change it.** Learning stays on permanently at the
+    # operator's request and `PROD_CEILINGS` clamps only keys where lower is
+    # safer, so a prod host acts at this 0.40 too -- the desk AND the opening
+    # drive, which `app._opening_drive_intents` compares to the same threshold.
+    # A prod floor of 0.75 was proposed (audit W4, 2026-09-23) and not built:
+    # the drive's prior is `OPENING_DRIVE_CONFIDENCE` 0.55, which its graded
+    # record can move only past the sample floor, so that floor would stop the
+    # one strategy prod is designed around ("one contract, once a day") and
+    # prod would trade nothing. Which bar real money acts at is the operator's
+    # decision, and it is open.
+    #
+    # Confidence itself is no longer a constant per strategy either --
     # see `tbot.learning.earned`, which lets a path's own graded record move
     # what it acts on, upward only through a Wilson lower bound.
     "learning_act_threshold": 0.40,
@@ -544,8 +566,20 @@ DEFAULTS: dict[str, Any] = {
     # 0.80 of the threshold in force, so lowering the bar cannot leave this
     # standing above it and raising this by hand cannot lift it past the bar.
     "chart_cap": 0.35,
-    # 50%, and it is set **equal to `drawdown_halt_fraction` on purpose**, which
-    # is the whole reconciliation between the two brakes.
+    # 50%. In PROD it is **equal to `drawdown_halt_fraction`** (both clamped to
+    # 0.30 by `PROD_CEILINGS`), which is the whole reconciliation between the
+    # two brakes. On PAPER it is not: since the 2026-09-15 paper/prod split the
+    # paper halt is 0.80 so a learning run is not truncated on money it has
+    # already decided it can lose, and this stays 0.50. So on paper the bleed
+    # described below IS possible -- a day stopped by this switch leaves float
+    # equity well above the 0.80 halt's level, and the next day resets it --
+    # and what stops it
+    # is the consecutive-losing-days halt below, whose 0.10 of the float sits
+    # well under what trips this switch, so a stopped day normally qualifies.
+    # `test_the_brake_ordering_guard_overrode_the_shipped_values_it_claimed_to_check`
+    # holds that ordering on the shipped values of both profiles.
+    #
+    # Why equal is the design where the halt must not be outrun:
     #
     # They are different controls. This one is daily: it halts when the day's
     # realised loss plus friction reaches this fraction of *float equity*, and
@@ -561,13 +595,24 @@ DEFAULTS: dict[str, Any] = {
     # day was allowed to reach it. Two brakes that between them let the account
     # bleed out is worse than either alone.
     #
-    # At 0.50 the daily brake cannot stop short of the halt. A day's loss of 50%
+    # At equal fractions (0.50 / 0.50 when this was written) the argument was
+    # that the daily brake cannot stop short of the halt. A day's loss of 50%
     # of float equity leaves float equity halved, and float equity never exceeds
     # the float by more than an unrealised gain, so halving it lands at or below
     # `float x 0.50` -- the cumulative halt level -- and the halt latches on the
     # same cycle. The daily switch is then what it should be: the thing that
     # stops the *rest of today* in the cases the cumulative halt does not cover,
     # and never the thing that hides a drawdown from it.
+    #
+    # RECORDED CONTRADICTION, 2026-09-23, not yet settled: that arithmetic
+    # divides the day's loss by the equity the day STARTED with, and
+    # `Engine._kill_switch` divides it by float equity AFTER the loss
+    # (`Portfolio.day_loss_fraction(day, equity=float_equity(marks))`), so a
+    # fraction k fires at k/(1+k) of the starting equity. Measured on a fresh
+    # $1,000 prod book: one round trip 3.00 -> 0.60 loses $240, reads 0.316
+    # against the 0.30 switch and fires, while float equity $760 is still above
+    # the $700 halt level and `breached` is False. Equal fractions narrow the
+    # bleed; they do not close it.
     #
     # `config_table.BOUNDS` caps this key at 0.50, so it cannot be raised above
     # the halt from a settings row either.
@@ -963,6 +1008,26 @@ of the move -- against twenty on stage, which is not a target but the absence of
 one.
 """
 
+_PROD_BRAKES = frozenset({"drawdown_halt_fraction",
+                          "kill_switch_daily_loss_fraction"})
+"""The prod ceilings where a *negative* number means no limit rather than a tight one.
+
+``drawdown.float_state`` puts the halt level at minus infinity unless
+``fraction > 0``, and ``Engine._kill_switch`` fires only on
+``lost >= fraction > 0``. A sign typo -- ``-0.3`` for ``0.3`` -- switches either
+off exactly as a NaN does, and the plain clamp (``asked > ceiling``) does not
+catch it: a negative is arithmetically less than the ceiling, so it read as
+tighter. This set says the opposite is true for these two keys, and the clamp
+treats a negative as looser than any ceiling.
+
+Zero is deliberately **not** included. It is the host's documented way to
+switch either brake off, on paper and on prod alike (survivor 36,
+2026-09-22): an operator who sets it explicitly said so, and it is not the
+silent typo this clamp exists to catch. Only what is *less* than zero is
+caught here; :func:`_refuse_meaningless` is what keeps an explicit zero
+elsewhere in the file from being confused with one that arrived by typo.
+"""
+
 _BOOL_TRUE = frozenset({"true", "1", "yes", "on"})
 _BOOL_FALSE = frozenset({"false", "0", "no", "off"})
 
@@ -1069,6 +1134,164 @@ def _coerce(env_name: str, raw: str, reference: Any, key: str = "") -> Any:
     return raw
 
 
+_ACCOUNT_TYPES = frozenset({"margin", "cash"})
+_CLOCK = re.compile(r"^\s*([01]?\d|2[0-3]):([0-5]\d)\s*$")
+_POSITIVE_ONLY = frozenset({"cycle_seconds"})
+"""Keys where zero has no reading at all. ``cycle_seconds=0`` is a spin loop.
+
+Deliberately short. Zero has a reading for most keys --
+``drawdown_halt_fraction`` and ``kill_switch_daily_loss_fraction`` 0 switch a
+brake off on paper, ``max_concurrent_positions`` 0 refuses every entry -- and
+refusing it would put the shipped default, sometimes a LOOSER number, in place
+of what the operator wrote. (Not every zero is tight: R16 asks ``if budget``,
+``if max_trades`` and ``if max_contract``, so 0 on ``daily_trading_budget``,
+``max_trades_per_day`` or ``max_cost_per_contract`` is *no* limit. That was so
+before this check existed and is not this check's to change.)
+"""
+
+_CEILINGS = frozenset({
+    "capital",
+    "max_position_fraction",
+    "max_cost_per_contract",
+    "daily_trading_budget",
+    "max_trades_per_day",
+    "max_concurrent_positions",
+    "max_total_exposure_fraction",
+    "max_spread_fraction",
+    "daily_friction_budget_fraction",
+    "spread_width_max",
+    "max_underlying_staleness_s",
+    "max_chain_staleness_s",
+    "opening_drive_max_cost_fraction",
+    "opening_drive_max_fires_per_day",
+    "opening_drive_end_min",
+    "opening_drive_max_bar_age_s",
+    "max_dte",
+    "single_leg_delta_max",
+    "option_book_max_dte",
+    "llm_spend_ceiling_usd",
+    "llm_daily_call_cap",
+    "databento_budget_usd",
+})
+"""Limits where a larger number is looser, and a negative one refuses everything.
+
+A sign typo here is kept **as written**, at ERROR, never replaced by the shipped
+default. The default is a PAPER number and usually far looser than whatever the
+operator meant: ``TBOT_MAX_POSITION_FRACTION=-0.1`` meant to tighten the cap to
+10%, and substituting 0.25 made a prod host trade real money at 25%, a $900
+budget and twenty trades a day off one ERROR line. As written, each of these
+refuses every trade it governs, which the operator sees at once. Each reader
+was traced, not assumed: R2 ``net_debit > equity * frac``; R16 ``if
+max_contract`` / ``if budget`` / ``if max_trades`` (a negative is truthy, and
+every cost or count exceeds it); R15 ``open >= max_open`` and ``deployed +
+debit > equity * max_total``; R3 ``spread_fraction > max_spread``; R5 against
+``spread_width_max``; R7 ``basis * frac`` with ``basis = min(equity,
+capital)``; R9 ``quote_age_s > max_c``; the opening drive's budget
+``capital * max_position_fraction * max_cost_fraction``, its window end
+``open + end_min``, its bar age, and its fire count ``max(1, limit)``.
+
+Six more, added 2026-09-24 (audit W4, survivor B1: these were still taking the
+looser default on a negative, the exact failure this dict exists to stop --
+measured, ``TBOT_MAX_DTE=-7`` loaded as 45 and ``TBOT_DATABENTO_BUDGET_USD=-10``
+as $100). Each reader traced the same way: ``compute.contracts.week_table`` and
+the candidate scan at ``app.py`` read ``0 <= dte <= max_dte``, always False for
+a negative ceiling; R4 reads ``single_leg_delta_max`` as the top of
+``lo <= abs(delta) <= hi``, and every delta is ``>= 0``; ``storage.option_book``
+reads ``option_book_max_dte`` the same way as ``max_dte``; ``llm.router``
+refuses a paid model at ``spend_today >= spend_ceiling_usd``, true at once for
+any non-positive ceiling; ``agents.panel`` allows a call at
+``calls_today < max_calls_per_day``, false at once if that is not positive;
+``data.databento`` refuses a request at ``already + reserved > budget_usd``,
+true for any request once the budget itself is negative.
+
+Zero is NOT offered as the stand-in: R16's truthiness tests read 0 as no limit
+at all, so "the tightest reading" of a negative budget is the negative itself.
+Minus infinity is the one negative not kept -- ``equity * -inf`` is NaN at zero
+equity and NaN passes every comparison -- and reads as -1, which refuses the
+same things and stays finite.
+
+Keys outside this set take the default on a negative, because there a negative
+is the LOOSE reading: a negative floor (``min_premium``, ``min_open_interest``)
+or threshold (``learning_act_threshold``) admits everything, a negative brake
+is off, and a negative cadence or timeout is a spin loop or a ``ValueError``
+inside ``sleep``/``settimeout``.
+"""
+
+
+def _refuse_meaningless(env_name: str, key: str, value: Any) -> Any:
+    """Return ``value``, or what stands in for it when it parses and means nothing.
+
+    ``config_table.BOUNDS`` is **not** applied here. It is the range a shared
+    settings row may ask for, and the host is allowed more than a row: a $50
+    float, a one-second cadence and a zero brake all have a reading, and
+    clamping them to a row's floor would loosen some of them. Refused here is
+    only what no reading can be given:
+
+    * a non-finite number -- every comparison against NaN is False, which is how
+      ``nan`` switched the drawdown halt off (``fraction > 0``);
+    * a negative number -- no numeric key in :data:`DEFAULTS` has a meaning
+      below zero. On a limit in :data:`_CEILINGS` it is logged and **kept**,
+      because there it refuses everything and the default would loosen it;
+      elsewhere the default stands, because there the negative is the loose
+      reading;
+    * zero for a key in :data:`_POSITIVE_ONLY`;
+    * an account type that is neither ``margin`` nor ``cash``. R1 asks
+      ``account_type == "cash"``, so ``csh`` was a margin account that proposed
+      spreads a cash venue refuses. It is read as ``cash``: the reading that can
+      only refuse a spread, never propose one the account cannot hold;
+    * an ``expiry_no_open_after`` that is not ``HH:MM`` -- R11 ints both halves
+      at trade time, so ``3pm`` loaded and failed inside the risk engine.
+
+    A key in :data:`NAN_REFUSED_DOWNSTREAM` is exempt from the NaN rule above:
+    ``_coerce`` has already left its NaN alone, deliberately and at ERROR,
+    because that key's default is an assumed cost of zero and its consumer
+    refuses a NaN itself where the cost is priced. Re-defaulting it here would
+    reopen exactly the regression ``test_a_nan_commission_fell_back_to_free_trading``
+    guards: an unreadable commission read as "this account trades for free".
+
+    Never raises, and logs at ERROR, because the ``.env`` is what to repair.
+    """
+    default = DEFAULTS[key]
+    replacement: Any = default
+    if isinstance(default, bool):
+        return value
+    if isinstance(default, (int, float)):
+        if (key in NAN_REFUSED_DOWNSTREAM and isinstance(value, float)
+                and math.isnan(value)):
+            return value
+        if key in _CEILINGS and value < 0:
+            # Kept, not defaulted: see _CEILINGS. Only -inf is swapped, for a
+            # finite negative that refuses the same trades.
+            replacement = value if math.isfinite(value) else type(default)(-1)
+            why = ("is negative, which for this limit refuses every trade it "
+                   "governs. Kept that way rather than replaced by the shipped "
+                   f"default {default!r}, which may be looser than what was "
+                   "meant")
+        elif not math.isfinite(value):
+            why = "is not a finite number"
+        elif value < 0:
+            why = "is negative, and no setting here has a meaning below zero"
+        elif value == 0 and key in _POSITIVE_ONLY:
+            why = "is zero, which for this key is a loop with no wait in it"
+        else:
+            return value
+    elif key == "account_type":
+        normal = str(value).strip().lower()
+        if normal in _ACCOUNT_TYPES:
+            return normal
+        why = f"is not one of {sorted(_ACCOUNT_TYPES)}"
+        replacement = "cash"
+    elif key == "expiry_no_open_after":
+        if _CLOCK.match(str(value)):
+            return value
+        why = "is not a 24-hour HH:MM clock time"
+    else:
+        return value
+    log.error("%s=%r %s; using %r. Repair the environment -- this value was "
+              "not obeyed as written", env_name, value, why, replacement)
+    return replacement
+
+
 def env_set_keys(env: dict[str, str] | None = None) -> frozenset[str]:
     """The config keys an operator has explicitly set in the environment.
 
@@ -1166,8 +1389,20 @@ def load_config(env: dict[str, str] | None = None) -> dict[str, Any]:
         raw = source[env_name]
         if raw == "":
             continue
+        # Three layers, composed inner to outer: `_coerce` parses and, for a
+        # float, replaces NaN with the default at ERROR (except a key in
+        # NAN_REFUSED_DOWNSTREAM, which keeps its NaN for the consumer to
+        # refuse). `_refuse_meaningless` then catches what still parses and
+        # means nothing -- a negative, a zero cadence, an unreadable enum or
+        # clock -- keeping a negative AS WRITTEN on a `_CEILINGS` limit rather
+        # than loosening it to the default. `_in_range` is the one bound
+        # narrower than "has a meaning at all": today just
+        # `drawdown_halt_fraction`, closed at both ends, so `8` typed for `0.8`
+        # is caught even though it is positive and finite.
         cfg[key] = _in_range(env_name, key,
-                             _coerce(env_name, raw, DEFAULTS[key], key))
+                             _refuse_meaningless(
+                                 env_name, key,
+                                 _coerce(env_name, raw, DEFAULTS[key], key)))
 
     if not cfg["sqlite_path"]:
         cfg["sqlite_path"] = os.path.join(cfg["data_dir"], "tbot.sqlite3")
@@ -1209,10 +1444,24 @@ def enforce_profile(cfg: dict[str, Any],
             return cfg
         for key, ceiling in PROD_CEILINGS.items():
             asked = cfg.get(key)
-            # `not asked <= ceiling` rather than `asked > ceiling`: the two
-            # differ only for NaN, and `nan > 0.30` is False, so a NaN walked
-            # under the ceiling this loop exists to impose.
-            if isinstance(asked, (int, float)) and not asked <= ceiling:
+            if not isinstance(asked, (int, float)):
+                continue
+            # `asked > ceiling` alone is False for NaN and for every negative
+            # number, and on the two brakes a *negative* also means NO limit:
+            # the halt level becomes minus infinity and the kill switch asks
+            # `lost >= fraction > 0`. So nan and -0.3 on a prod host switched
+            # them off without a word while inf was clamped. Zero is excluded
+            # from `_PROD_BRAKES`'s check on purpose -- see its docstring --
+            # and stays a real value for the counts, where it is the tightest
+            # setting there is.
+            # (In practice `load_config` no longer hands this a raw NaN or a
+            # negative brake -- `_refuse_meaningless` already defaulted it --
+            # but `enforce_profile` is also called directly, on a settings
+            # overlay that never passed through that layer, so the checks stay
+            # here too.)
+            loose = (not math.isfinite(asked) or asked > ceiling
+                     or (key in _PROD_BRAKES and asked < 0))
+            if loose:
                 log.warning(
                     "prod: %s=%s is looser than the %s ceiling; using %s. Prod "
                     "limits may be tightened, never widened", key, asked,
