@@ -106,6 +106,24 @@ The standing rule -- nothing adapts below thirty observations, and a statistic
 under the floor is reported as insufficient rather than as a finding.
 """
 
+MIN_INTERVAL_S = 10.0
+"""The shortest gap between polls. The feed's content changes every 900s and the
+bot polls every 60s; nothing is learned by asking faster than this."""
+
+NOT_REGULAR_TAPE = frozenset({"pre-market", "after-hours", "closed", "unknown", ""})
+"""``live_session`` values that are not the regular tape, compared lower-cased.
+
+The quote client reports the vendor's extended-session name (``es``) when one
+exists and its market state (``ms``) otherwise. Measured against the live
+endpoint at 17:01 ET on 2026-09-23: ``"ms":"closed","e":true,
+"es":"After-hours"``; ``"Pre-market"`` and ``"closed"`` are recorded in
+``tbot/data/quote.py``; ``"unknown"`` and empty are the client's own words for
+no answer. The regular session's own label is deliberately *not* required:
+this was written after the close and could not be read from the live endpoint,
+and a guessed spelling that turned out wrong would have refused every real row
+and left the probe unable ever to conclude. The exchange calendar check in
+:func:`_live_is_regular_tape` is what places a row inside the session."""
+
 FIELDS = ["wall_utc", "cboe_file_ts", "cboe_last_trade_time_et",
           "cboe_current_price", "cboe_close", "cboe_parity_spot",
           "cboe_quotable", "live_last", "live_session", "live_stale"]
@@ -129,25 +147,34 @@ def _fetch_cboe(now: dt.datetime) -> dict | None:
     except ValueError:
         print("  cboe payload was not JSON", file=sys.stderr)
         return None
-    snap = parse_cboe(payload, ingest_ts=now)
-    parity = implied_spot(snap.quotes, snap.snapshot_ts,
-                          reference=snap.spot) if snap.spot > 0 else None
-    return {
-        "cboe_file_ts": snap.snapshot_ts.isoformat(),
-        # The vendor's own claim about when `current_price` was true, left in
-        # Eastern because that is the zone it was published in and converting it
-        # here would hide the thing being measured.
-        "cboe_last_trade_time_et": (
-            snap.underlying_last_ts.astimezone(ET).isoformat()
-            if snap.underlying_last_ts else ""),
-        # Unknown stays empty rather than becoming a zero: a zero underlying is
-        # the single most expensive substitution available here.
-        "cboe_current_price": ("" if snap.underlying_last is None
-                               else f"{snap.underlying_last:.4f}"),
-        "cboe_close": f"{payload.get('data', {}).get('close', '')}",
-        "cboe_parity_spot": "" if parity is None else f"{parity:.4f}",
-        "cboe_quotable": len(snap.quotable()),
-    }
+    # Well-formed JSON is not a chain. A throttle body, ``{"data": null}`` or a
+    # list raised KeyError/TypeError out of here, and ``collect`` calls this
+    # unguarded, so one such 200 ended an hour-long in-session run before
+    # ``report`` ran. The poll is skipped instead; the next one is a minute away.
+    try:
+        snap = parse_cboe(payload, ingest_ts=now)
+        parity = implied_spot(snap.quotes, snap.snapshot_ts,
+                              reference=snap.spot) if snap.spot > 0 else None
+        return {
+            "cboe_file_ts": snap.snapshot_ts.isoformat(),
+            # The vendor's own claim about when `current_price` was true, left
+            # in Eastern because that is the zone it was published in and
+            # converting it here would hide the thing being measured.
+            "cboe_last_trade_time_et": (
+                snap.underlying_last_ts.astimezone(ET).isoformat()
+                if snap.underlying_last_ts else ""),
+            # Unknown stays empty rather than becoming a zero: a zero underlying
+            # is the single most expensive substitution available here.
+            "cboe_current_price": ("" if snap.underlying_last is None
+                                   else f"{snap.underlying_last:.4f}"),
+            "cboe_close": f"{payload.get('data', {}).get('close', '')}",
+            "cboe_parity_spot": "" if parity is None else f"{parity:.4f}",
+            "cboe_quotable": len(snap.quotable()),
+        }
+    except Exception as exc:
+        print(f"  cboe payload was not a chain: {type(exc).__name__}",
+              file=sys.stderr)
+        return None
 
 
 def _fetch_live(client, now: dt.datetime) -> dict:
@@ -158,7 +185,16 @@ def _fetch_live(client, now: dt.datetime) -> dict:
             "live_stale": int(q.is_stale)}
 
 
-def collect(minutes: float, interval: float, out: Path) -> Path:
+def collect(minutes: float, interval: float, out: Path, *,
+            session_close: dt.datetime | None = None) -> Path:
+    """Poll until ``minutes`` have passed or the regular session closes.
+
+    ``main`` checks the session once, at start; ``--minutes 60`` begun at 15:30
+    would otherwise poll until 16:30 and pair a frozen book with after-hours
+    prints. ``interval`` is floored at :data:`MIN_INTERVAL_S` so that
+    ``--interval 0`` cannot poll cdn.cboe.com in a tight loop.
+    """
+    interval = max(interval, MIN_INTERVAL_S)
     client = StockAnalysisQuoteClient()
     out.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + minutes * 60.0
@@ -168,6 +204,12 @@ def collect(minutes: float, interval: float, out: Path) -> Path:
         w.writeheader()
         while time.monotonic() < deadline:
             now = dt.datetime.now(dt.UTC)
+            if session_close is not None and now >= session_close:
+                close_et = session_close.astimezone(ET)
+                print(f"  the regular session closed at {close_et:%H:%M} ET; "
+                      f"stopping rather than pairing a frozen book with "
+                      f"after-hours prints")
+                break
             row = {"wall_utc": now.isoformat()}
             cboe = _fetch_cboe(now)
             if cboe is not None:
@@ -202,12 +244,44 @@ def _f(row: dict, key: str) -> float | None:
         return None
 
 
+def _live_is_regular_tape(row: dict) -> bool:
+    """Whether the row's live print is a fresh regular-session trade.
+
+    Three conditions, all required. ``live_stale`` must be ``"0"``: stale and
+    unknown are both refused. ``live_session`` must not name an extended
+    session, a closed market or no answer at all (:data:`NOT_REGULAR_TAPE`):
+    a vendor still flagging pre-market at 09:31 serves its pre-market print as
+    ``last``. And the wall clock must sit inside that day's regular session by
+    the exchange calendar, which covers a vendor slow to flip its label at the
+    close and a run left polling past it.
+    """
+    if str(row.get("live_stale", "")) != "0":
+        return False
+    if str(row.get("live_session") or "").strip().lower() in NOT_REGULAR_TAPE:
+        return False
+    try:
+        wall = dt.datetime.fromisoformat(row.get("wall_utc") or "")
+    except ValueError:
+        return False
+    if wall.tzinfo is None:          # a naive stamp has no session to sit in
+        return False
+    session = session_for(wall.astimezone(ET).date())
+    return session is not None and session.contains(wall)
+
+
 def report(path: Path) -> None:
     rows = _rows(path)
-    paired = [r for r in rows
+    priced = [r for r in rows
               if _f(r, "cboe_current_price") is not None
               and _f(r, "live_last") is not None]
+    # Only the regular tape is paired. A stale print, an extended-session print
+    # or one taken after the close is a price nothing current stands behind,
+    # and pairing it with Cboe's frozen current_price biases the lag fit.
+    paired = [r for r in priced if _live_is_regular_tape(r)]
     print(f"\n{len(rows)} rows, {len(paired)} with both a Cboe price and a live one")
+    if len(priced) > len(paired):
+        print(f"  {len(priced) - len(paired)} more excluded: the live print was "
+              f"stale, from an extended session, or outside the regular session")
 
     if len(paired) < SAMPLE_FLOOR:
         print(f"\nINSUFFICIENT: {len(paired)} paired observations against a floor "
@@ -328,7 +402,8 @@ def main() -> int:
               f"cannot be distinguished from the close. Run this after the open.")
         return 1
 
-    report(collect(args.minutes, args.interval, args.out))
+    report(collect(args.minutes, args.interval, args.out,
+                   session_close=session.close))
     return 0
 
 
