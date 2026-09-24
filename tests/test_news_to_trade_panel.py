@@ -412,17 +412,22 @@ def test_an_unread_chart_is_labelled_rather_than_scored(snapshot, now):
     assert "no chart read" in _render(body, "n2tCard(x.stories[0],x)")
 
 
-def test_an_unmeasured_flow_factor_says_what_was_assumed_in_its_place(now):
+def test_a_flow_factor_measured_with_no_chain_fails_rather_than_skips(now):
     """Unknown is not zero and it is not the old optimistic 0.95.
 
     `/api/blockers` decides what an unmeasurable flow factor is carried through
     the product at, and states it. This reads that decision rather than making
     a second one, and the page prints the word "assumed" beside it.
+
+    This test used to skip whenever the flow factor came back measured. The
+    fixture has no chain snapshot, so there is nothing to measure flow against,
+    and a measured value here is an invented one: the skip hid exactly that
+    regression and reported it as SKIPPED with exit 0.
     """
     body = _client(_state(None, [_cluster(now)])).get(ENDPOINT).json()
     flow = body["flow"]
-    if flow["measured"]:
-        pytest.skip("this fixture measured a flow factor; nothing to assume")
+    assert flow["measured"] is False, (
+        "a flow factor was reported as measured with no chain to measure it on")
     assert flow["value"] is None
     assert flow["used"] is not None
     assert flow["used"] != 0.95
@@ -483,19 +488,27 @@ def test_an_archive_is_not_reported_as_breaking_news(snapshot):
     assert body["considered"] == 0
 
 
-def test_social_chatter_alone_is_named_rather_than_left_blank(snapshot, now):
+def test_a_stocktwits_only_cluster_on_the_stories_panel_fails_rather_than_skips(
+        snapshot, now):
     """StockTwits alone produced most of the recent volume in live testing, and
     at a 0.20 reliability prior it can never clear an action threshold. A panel
-    that goes blank on a day of pure chatter hides the reason it is blank."""
-    chatter = _cluster(now, origins=("stocktwits",), event=EventClass.UNCLASSIFIED,
-                       title="TSLA to the moon")
+    that goes blank on a day of pure chatter hides the reason it is blank.
+
+    This test used to open with ``if body["stories"]: pytest.skip(...)``, and a
+    chatter cluster on the stories panel is exactly the regression it exists to
+    catch. With ``NewsCluster.is_social_only`` forced to False the chatter
+    reached the panel, the test reported SKIPPED and the suite exited 0. The
+    fixture is pinned to a social-only source here instead, so if the
+    classification drifts the test fails and says which half moved.
+    """
     chatter = NewsCluster(cluster_id="s1", event_class=EventClass.UNCLASSIFIED,
                           items=[NewsItem(news_id="s", source="stocktwits",
                                           title="TSLA to the moon",
                                           published_ts=now - dt.timedelta(minutes=2))])
+    assert chatter.sources == {"stocktwits"}, (
+        "the fixture no longer reads as a StockTwits-only cluster")
     body = _client(_state(snapshot, [chatter])).get(ENDPOINT).json()
-    if body["stories"]:
-        pytest.skip("this fixture's source is not classified as social-only")
+    assert not body["stories"], "a stocktwits-only cluster reached the stories panel"
     assert "social chatter" in body["note"]
 
 
