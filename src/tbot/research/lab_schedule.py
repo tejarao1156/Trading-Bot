@@ -33,9 +33,13 @@ would reach thirty "observations" in three sessions of the same afternoon.
 
 So a scheduled book fires **at most once a session**, which forces a book's own
 thirty trades to come from thirty different sessions -- comfortably past
-`MIN_TRADING_DAYS`. Across books, the instant is separated too: no two scheduled
-books may share an entry minute *and* a side, because two books buying the same
-side at the same instant with the same gates are one trade written down twice.
+`MIN_TRADING_DAYS`. Across books the instant is capped, not separated: at most
+`lab.MAX_SCHEDULED_PER_INSTANT` (three) scheduled books may share an entry
+minute *and* a side, and books that do share one must differ in the order they
+would place or in how long they hold it, because two books buying the same
+contract at the same instant with the same hold are one trade written down
+twice. The roster uses the cap -- three call books each at 09:46, 11:00 and
+12:30 -- so those are three positions on one instant, not three instants.
 
 What is **not** claimed is that twelve scheduled observations in one session are
 twelve independent draws. They are not; they are twelve positions in one day's
