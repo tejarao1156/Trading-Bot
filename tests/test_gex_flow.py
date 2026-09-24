@@ -573,18 +573,29 @@ def test_interval_flow_refuses_to_mix_sources(snapshot):
         interval_flow(snapshot, other, SNAP_ASOF)
 
 
-def test_interval_flow_clamps_restated_volume(snapshot):
-    """EC-30: a vendor restating volume lower must clamp to zero, and say so."""
+def test_interval_flow_reports_a_restatement_instead_of_erasing_it(snapshot):
+    """EC-30, both halves: a lower restated volume clamps to zero AND is said.
+
+    BLIND-RUN-BCD-W3 survivor compute-market#16: the old code set `dv = 0` for
+    a restated row and then dropped it on the very next line (`if dv <= 0:
+    continue`), so `FlowRow.restated` could never reach a caller. A table with
+    the row simply gone is indistinguishable from a contract nobody traded --
+    the docstring's promise that a restatement is "clamped to zero and
+    reported" was false for the reported half.
+    """
     import dataclasses
 
     inflated = dataclasses.replace(
         snapshot,
+        snapshot_ts=snapshot.snapshot_ts - _dt.timedelta(minutes=5),
         quotes=[dataclasses.replace(q, volume=q.volume + 1000) for q in snapshot.quotes],
     )
-    # inflated -> original is a decrease, so every delta is negative
+    # inflated -> original is a decrease, so every delta is negative.
     f = interval_flow(inflated, snapshot, SNAP_ASOF)
     assert f.total_premium == 0
-    assert f.rows == []
+    assert f.rows, "a restatement must be reported, not erased"
+    assert all(r.restated for r in f.rows)
+    assert all(r.delta_volume == 0.0 and r.premium == 0.0 for r in f.rows)
 
 
 def test_interval_flow_measures_the_increment(snapshot):
@@ -592,10 +603,82 @@ def test_interval_flow_measures_the_increment(snapshot):
 
     grown = dataclasses.replace(
         snapshot,
+        snapshot_ts=snapshot.snapshot_ts + _dt.timedelta(minutes=5),
         quotes=[dataclasses.replace(q, volume=q.volume + 10) for q in snapshot.quotes],
     )
     f = interval_flow(snapshot, grown, SNAP_ASOF, max_dte=7)
     assert all(r.delta_volume == 10 for r in f.rows)
+
+
+def test_unpublished_put_volume_is_not_read_as_a_measured_zero_ratio():
+    """BLIND-RUN-BCD-W3 survivor compute-market#14: unknown is not zero.
+
+    A stand-in 0.0 for a put whose volume the source never published must not
+    be read as "no puts traded" -- the put/call ratio and the call-premium
+    share must say unknown, not report a floor as a measurement.
+    """
+    import dataclasses
+
+    near = _dt.date(2026, 9, 18)
+    call = dataclasses.replace(_q(strike=350.0, right="C", expiry=near), volume=600.0)
+    put = dataclasses.replace(
+        _q(strike=350.0, right="P", expiry=near), volume=0.0, volume_known=False
+    )
+    f = compute_flow(_snap_with([call, put]), _dt.date(2026, 9, 4), max_dte=30)
+    assert f.call_volume == 600.0
+    assert f.put_volume == 0.0
+    assert f.put_volume_unknown == 1
+    assert f.put_call_volume_ratio is None, (
+        "an unpublished put volume must not be reported as a measured "
+        "zero put/call ratio"
+    )
+    assert f.call_premium_share is None
+
+
+def test_interval_flow_does_not_invent_an_interval_for_a_contract_missing_from_before():
+    """BLIND-RUN-BCD-W3 survivor compute-market#17: unknown is not zero, again.
+
+    A contract absent from the earlier snapshot (a partial fetch, a series
+    newly listed between polls) has no prior reading to subtract from. Reading
+    the missing prior as 0.0 reported that contract's entire cumulative volume
+    as one interval's flow -- the exact cumulative-as-interval error this
+    module exists to prevent.
+    """
+    import dataclasses
+
+    near = _dt.date(2026, 9, 18)
+    known = _q(strike=350.0, right="C", expiry=near)
+    known_prev = dataclasses.replace(known, volume=100.0)
+    known_curr = dataclasses.replace(known, volume=110.0)
+    new_contract = dataclasses.replace(
+        known, occ_symbol="TSLA260918C00999000", strike=999.0, volume=50_000.0
+    )
+    prev = _snap_with([known_prev], ts=_dt.datetime(2026, 9, 4, 14, 55, tzinfo=_dt.UTC))
+    curr = _snap_with([known_curr, new_contract], ts=_dt.datetime(2026, 9, 4, 15, 0, tzinfo=_dt.UTC))
+    f = interval_flow(prev, curr, _dt.date(2026, 9, 4), max_dte=30)
+    reported = {r.quote.occ_symbol: r.delta_volume for r in f.rows}
+    assert reported == {known.occ_symbol: 10.0}, (
+        "a contract absent from the earlier snapshot must not report its "
+        "cumulative volume as this interval's flow"
+    )
+
+
+def test_interval_flow_refuses_snapshots_out_of_order():
+    near = _dt.date(2026, 9, 18)
+    q = _q(strike=350.0, right="C", expiry=near)
+    later = _snap_with([q], ts=_dt.datetime(2026, 9, 4, 15, 0, tzinfo=_dt.UTC))
+    earlier = _snap_with([q], ts=_dt.datetime(2026, 9, 4, 14, 55, tzinfo=_dt.UTC))
+    with pytest.raises(ValueError, match="chronological order"):
+        interval_flow(later, earlier, _dt.date(2026, 9, 4))
+
+
+def test_interval_flow_refuses_snapshots_from_different_market_dates():
+    near = _dt.date(2026, 9, 18)
+    q = _q(strike=350.0, right="C", expiry=near)
+    day1 = _snap_with([q], ts=_dt.datetime(2026, 9, 4, 20, 0, tzinfo=_dt.UTC))
+    day2 = _snap_with([q], ts=_dt.datetime(2026, 9, 5, 14, 0, tzinfo=_dt.UTC))
+    with pytest.raises(ValueError, match="market date"):
+        interval_flow(day1, day2, _dt.date(2026, 9, 4))
 
 
 # ------------------------------------------------- gamma regime, read honestly
