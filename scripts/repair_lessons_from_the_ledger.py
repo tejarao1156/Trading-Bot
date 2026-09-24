@@ -19,10 +19,25 @@ WHY IT JOINS THE LEDGER RATHER THAN DIVIDING BY A LOT COUNT. See
 sequential re-entries that happen to share a baseline, and the live file
 contains both. FIFO pairing has no such ambiguity and is exact per lot.
 
-THE HAZARD, STATED. The running bot holds these lessons in memory and rewrites
-the whole file on its next ``save()``. Applying this while the loop is live
-will be silently clobbered. Stop the bot first, or accept that the repair lasts
-until the next resolved lesson.
+THE HAZARD, NOW ENFORCED. The running bot holds these lessons in memory and
+rewrites the whole file on its next ``save()``. Applying this while the loop is
+live is a race with two losers: the bot's next save silently reverts the
+repair, or this save -- built from a snapshot loaded moments earlier --
+reverts a lesson the bot resolved in between. Either way this script used to
+print ``APPLIED``. The hazard was stated here in prose and not enforced: the
+script never looked at ``tbot.lock``, which the live service holds.
+
+``--apply`` now takes the bot's own single-instance lock
+(``tbot.ops.instance_lock``) on the directory holding the lessons -- and on the
+configured data directory, when the lessons are the configured ones -- BEFORE
+it loads, and holds it through the save. A bot that holds either directory
+refuses the write, loudly and with a non-zero exit. A bot that starts while
+the repair runs is kept out until the repair lets go (the service waits, then
+retries on its own) and then loads the repaired file. A dry run takes
+no lock and is never refused: it writes nothing, and it is the operator's only
+way to look at a live bot's lessons. Taking the lock writes the holder record
+into ``tbot.lock``; that and ``lessons.json`` (with its ``.bak``) are the only
+files ``--apply`` can write.
 
 A SECOND HAZARD, NOW CLOSED. This pass used to stamp ``pool_lots = 1`` on every
 decision it could join, including lots whose lesson was still inside its
@@ -54,6 +69,51 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from tbot.config import load_config
 from tbot.learning.backfill import read_only_connect
 from tbot.learning.loop import LearningLoop
+from tbot.ops.instance_lock import (
+    AlreadyRunning,
+    InstanceLock,
+    LockUnavailable,
+    LockUnsupported,
+)
+
+
+def _lock_dirs(lessons: Path, cfg: dict) -> list[Path]:
+    """Every data directory a bot writing ``lessons`` would have locked.
+
+    The bot locks ``cfg["data_dir"]`` and keeps its lessons beside its ledger
+    (``sqlite_path.with_name("lessons.json")``). In the default layout those
+    are one directory; a configured ``sqlite_path`` elsewhere splits them, and
+    then only the data directory's lock names the running bot. So: the lessons'
+    own directory always, and the configured data directory as well when these
+    are the configured lessons. A directory that does not exist has no bot.
+    """
+    dirs = [lessons.resolve().parent]
+    configured = Path(cfg["sqlite_path"]).with_name("lessons.json")
+    data_dir = Path(cfg["data_dir"])
+    if lessons.resolve() == configured.resolve() and data_dir.is_dir():
+        dirs.append(data_dir.resolve())
+    return list(dict.fromkeys(dirs))
+
+
+def _take_locks(dirs: list[Path]) -> list[InstanceLock] | None:
+    """Every lock, or none of them and the reason printed. Never raises."""
+    held: list[InstanceLock] = []
+    for d in dirs:
+        try:
+            held.append(InstanceLock(d).acquire())
+        except (AlreadyRunning, LockUnavailable, LockUnsupported) as exc:
+            for lock in held:
+                lock.release()
+            print("REFUSED: --apply needs the bot stopped, and it could not be "
+                  "shown to be.\n"
+                  "    A running bot rewrites lessons.json from memory on its "
+                  "next save, so the repair would be reverted -- or would "
+                  "revert a lesson the bot just resolved.\n"
+                  f"    {exc}\n"
+                  "    Stop the bot first (a dry run is always allowed). "
+                  "Nothing was written.")
+            return None
+    return held
 
 
 def main() -> int:
@@ -71,6 +131,22 @@ def main() -> int:
         print(f"no lessons at {lessons}")
         return 1
 
+    # Taken BEFORE load and held through save, so the snapshot this writes
+    # back is the file as it stood with no bot able to change it in between.
+    locks: list[InstanceLock] = []
+    if args.apply:
+        taken = _take_locks(_lock_dirs(lessons, cfg))
+        if taken is None:
+            return 1
+        locks = taken
+    try:
+        return _repair(args, lessons)
+    finally:
+        for lock in locks:
+            lock.release()
+
+
+def _repair(args: argparse.Namespace, lessons: Path) -> int:
     loop = LearningLoop(path=lessons)
     restored = loop.load()
     print(f"{restored} resolved lesson(s) read from {lessons}")
@@ -96,11 +172,23 @@ def main() -> int:
               f"ledger and were LEFT ALONE:")
         for did in report["unjoinable"]:
             print(f"  {did}")
+    # The ledger joined these perfectly well: one half was filled at one venue
+    # and the other at another (six live lots, bought at Webull and "sold" by
+    # an in-process simulator on 2026-09-22), so the ledger's price is not a
+    # price anyone paid and the repair refuses it. They used to be counted in
+    # "lessons read" and then never mentioned again.
+    if report["cross_venue"]:
+        print(f"{len(report['cross_venue'])} lesson(s) opened and closed at "
+              f"different venues and were LEFT ALONE -- the ledger's price for "
+              f"them is not one a venue paid:")
+        for row in report["cross_venue"]:
+            print(f"  {row['decision_id']}  {row['venue']}  {row['why']}")
 
     if not args.apply:
         print(f"\nDRY RUN: {len(report['changed'])} lesson(s) would change. "
-              f"Re-run with --apply to write, and stop the bot first -- a "
-              f"running loop rewrites this file from memory on its next save.")
+              f"Re-run with --apply to write, with the bot stopped -- a "
+              f"running loop rewrites this file from memory on its next save, "
+              f"so --apply refuses while one holds the directory.")
         return 0
 
     # `save` keeps the previous good file beside it as `.bak`, which is the

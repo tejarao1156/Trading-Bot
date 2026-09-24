@@ -153,6 +153,9 @@ class TrialRegistry:
 
     path: Path | None = None
     trials: dict[str, dict] = field(default_factory=dict)
+    # True while the file at `path` exists and could not be read. `save` then
+    # refuses to write, because the file holds history this process cannot see.
+    load_failed: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.path is not None:
@@ -216,14 +219,23 @@ class TrialRegistry:
         return key
 
     def verdict(self, observed_sharpe: float, n_observations: int) -> dict:
-        """What the count does to a claimed result."""
-        bench = expected_max_sharpe_from_noise(self.n)
+        """What the count does to a claimed result.
+
+        ``observed_sharpe`` is per observation, the unit `deflated_sharpe`
+        reads, so the benchmark is taken over `sharpe_estimate_variance` -- the
+        same pairing `readiness` uses. At the default variance of 1.0 the bar
+        for fifty configurations is 2.28 per observation, which no per-trade
+        record reaches, and the verdict would be measuring the units.
+        """
+        variance = sharpe_estimate_variance(observed_sharpe, n_observations)
+        bench = expected_max_sharpe_from_noise(self.n, variance=variance)
         return {
             "n_trials": self.n,
             "noise_benchmark_sharpe": round(bench, 3),
             "observed_sharpe": round(observed_sharpe, 3),
             "deflated_sharpe": round(
-                deflated_sharpe(observed_sharpe, self.n, n_observations), 4),
+                deflated_sharpe(observed_sharpe, self.n, n_observations,
+                                variance=variance), 4),
             "min_backtest_years": round(minimum_backtest_length(self.n), 2),
             "beats_noise": observed_sharpe > bench,
         }
@@ -233,17 +245,39 @@ class TrialRegistry:
         if self.path is None or not self.path.exists():
             return False
         try:
-            self.trials = json.loads(self.path.read_text())
-            return True
+            data = json.loads(self.path.read_text())
+            # Valid JSON of the wrong shape is as unreadable as a torn file:
+            # `[1,2,3]` loaded as N=3 and the next `record` raised out of app
+            # startup, and `null` made `.n` itself raise.
+            if not isinstance(data, dict) or not all(
+                    isinstance(row, dict) for row in data.values()):
+                raise ValueError(
+                    f"expected an object of rows, found {type(data).__name__}")
         except (OSError, ValueError) as exc:
             # Never silently start a fresh count: an empty registry claims
             # nothing was ever tried, which is the exact misreport this exists
-            # to prevent.
-            log.error("trial registry unreadable, N is understated: %s", exc)
+            # to prevent. And never write over the file either: the next
+            # `record` would replace every row with the few this process added,
+            # which is the same reset made permanent -- measured, 45 rows to 1
+            # on the first start after a torn write. The file is left exactly
+            # as found, and this error is logged on every start until a person
+            # repairs or removes it.
+            log.error("trial registry unreadable, N is understated and it "
+                      "will not be written until %s is repaired: %s",
+                      self.path, exc)
+            self.load_failed = True
             return False
+        self.trials = data
+        self.load_failed = False
+        return True
 
     def save(self) -> bool:
         if self.path is None:
+            return False
+        if self.load_failed:
+            log.error("refusing to overwrite the unreadable trial registry %s; "
+                      "this process's %d configurations are held in memory only",
+                      self.path, self.n)
             return False
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)

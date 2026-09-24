@@ -38,7 +38,9 @@ from tbot.research.option_book_replay import (
 from tbot.storage.option_book import DIR_NAME, SCHEMA
 from tbot.storage.roundtrips import RoundTrip
 
-# 2026-09-18 is a Thursday and a full session: 09:30-16:00 ET = 13:30-20:00 UTC.
+# 2026-09-18 is a Friday and a full session: 09:30-16:00 ET = 13:30-20:00 UTC.
+# SESSION + 1 day is a Saturday with no session, so a day-after test needs a
+# Thursday; see test_recorded_book_replay_clock_and_tiers.py.
 SESSION = dt.date(2026, 9, 18)
 OPEN = dt.datetime(2026, 9, 18, 13, 30, tzinfo=dt.UTC)
 OCC = "TSLA260921C00375000"

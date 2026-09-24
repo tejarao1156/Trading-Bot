@@ -1,4 +1,5 @@
 """Metrics that refuse to overclaim, and the Arena pipeline."""
+import dataclasses
 import random
 
 import pytest
@@ -7,7 +8,6 @@ from tbot.research.metrics import (
     MIN_SAMPLE,
     TradeResult,
     compute_metrics,
-    deflated_sharpe,
     max_drawdown,
     wilson_interval,
 )
@@ -137,11 +137,34 @@ def test_max_drawdown_of_a_rising_curve_is_zero():
     assert max_drawdown([100, 110, 120]) == 0.0
 
 
-def test_deflated_sharpe_discounts_for_the_number_of_trials():
-    """EC-46: 432 variants produce an expected maximum Sharpe near 3 under the null."""
-    raw = 2.0
-    assert deflated_sharpe(raw, n_trials=432, n_obs=250) < raw
-    assert deflated_sharpe(raw, n_trials=1, n_obs=250) == raw
+def test_metrics_has_no_second_deflated_sharpe_that_returns_a_sharpe_not_a_probability():
+    """Two functions shared the name `deflated_sharpe`: the one in `trials`
+    returns a probability, and is what readiness gates on; the one here returned
+    an adjusted Sharpe, and nothing but its own test imported it. A caller that
+    imported the wrong one would compare a Sharpe against 0.95 as if it were a
+    probability. The discount for the number of trials lives in `trials`."""
+    import tbot.research.metrics as metrics
+
+    assert not hasattr(metrics, "deflated_sharpe")
+    assert "deflated_sharpe" not in metrics.__all__
+
+
+def test_summary_of_a_record_with_no_losing_trade_does_not_crash():
+    """Thirty winning trades leave the profit factor undefined (no losses to
+    divide by) and `summary()` formatted that ``None`` with ``:.2f``, raising
+    TypeError on the strongest-looking record there is. Undefined is printed
+    as undefined, not as a number."""
+    m = compute_metrics([trade(10) for _ in range(30)])
+    assert m.profit_factor is None
+    text = m.summary()
+    assert "pf=n/a" in text
+    assert "dd=0.0%" in text
+    assert "S1" in Evaluation(spec=spec(), metrics=m).summary()
+
+
+def test_summary_of_a_record_with_losses_still_prints_the_profit_factor():
+    m = compute_metrics([trade(30) for _ in range(20)] + [trade(-20) for _ in range(10)])
+    assert f"pf={m.profit_factor:.2f}" in m.summary()
 
 
 # ----------------------------------------------------------------- testability
@@ -248,6 +271,71 @@ def test_ranking_orders_by_score():
 
 def test_ranking_an_empty_field_returns_nothing():
     assert rank([]) == []
+
+
+def test_ranking_does_not_score_an_eliminated_book():
+    """`rank` is step 5, "score survivors", and filtered on sample size alone:
+    a book `eliminate` had just removed for losing money came back with a score
+    of 0.19 in the ranked prefix of the live lab leaderboard beside two KEEP
+    books, and when every sufficient book was eliminated one of them held row 1."""
+    rng = random.Random(4)
+    keep = Evaluation(spec=spec("KEEP"), verdict=Verdict.KEEP,
+                      metrics=compute_metrics([trade(rng.uniform(20, 50))
+                                               for _ in range(60)]))
+    gone_m = compute_metrics([trade(rng.uniform(-15, 5)) for _ in range(60)])
+    gone_v, _ = eliminate(gone_m)
+    assert gone_v is Verdict.ELIMINATE
+    gone = Evaluation(spec=spec("GONE"), metrics=gone_m, verdict=gone_v)
+    assert [e.spec.strategy_id for e in rank([keep, gone])] == ["KEEP"]
+    assert rank([gone]) == []
+
+
+def test_ranking_still_scores_every_book_that_was_not_eliminated():
+    """The other direction: KEEP and REVIEW books with a full sample are ranked."""
+    rng = random.Random(5)
+    keep = Evaluation(spec=spec("K"), verdict=Verdict.KEEP,
+                      metrics=compute_metrics([trade(rng.uniform(20, 50))
+                                               for _ in range(60)]))
+    review = Evaluation(spec=spec("R"), verdict=Verdict.REVIEW,
+                        metrics=compute_metrics([trade(rng.uniform(10, 40))
+                                                 for _ in range(60)]))
+    assert {e.spec.strategy_id for e in rank([keep, review])} == {"K", "R"}
+
+
+def _mixed_metrics():
+    rng = random.Random(6)
+    return compute_metrics([trade(rng.uniform(-10, 30)) for _ in range(60)])
+
+
+def test_a_book_that_never_drew_down_scores_best_on_drawdown_not_worst():
+    """`-(max_drawdown or 1.0)` read a measured drawdown of 0.0 -- equity that
+    never fell -- as falsy and scored it as a 100% drawdown, the worst in the
+    field. Everything else equal, no drawdown must outrank some drawdown."""
+    base = _mixed_metrics()
+    flat = Evaluation(spec=spec("FLAT"), metrics=dataclasses.replace(base, max_drawdown=0.0))
+    dips = Evaluation(spec=spec("DIPS"), metrics=dataclasses.replace(base, max_drawdown=0.1))
+    ranked = rank([dips, flat])
+    assert ranked[0].spec.strategy_id == "FLAT"
+    assert ranked[0].score > ranked[1].score
+
+
+def test_an_undefined_sharpe_from_zero_variance_is_not_scored_as_zero():
+    """`sharpe or 0.0` read a Sharpe that is undefined because every trade made
+    the same profit as a Sharpe of zero, ranking the steadiest winner below a
+    noisy one. Zero variance with a positive mean is the limit of a rising
+    Sharpe, and with a negative mean the limit of a falling one."""
+    base = _mixed_metrics()
+    assert base.sharpe is not None and base.sharpe > 0
+    steady = Evaluation(spec=spec("STEADY"),
+                        metrics=dataclasses.replace(base, sharpe=None))
+    noisy = Evaluation(spec=spec("NOISY"), metrics=base)
+    ranked = rank([noisy, steady])
+    assert ranked[0].spec.strategy_id == "STEADY"
+
+    sinking = Evaluation(spec=spec("SINK"),
+                         metrics=dataclasses.replace(base, sharpe=None, expectancy=-5.0))
+    ranked = rank([noisy, sinking])
+    assert ranked[0].spec.strategy_id == "NOISY"
 
 
 # ------------------------------------------------------------------ diversity
