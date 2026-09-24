@@ -117,6 +117,119 @@ def disarm_the_venue(monkeypatch) -> None:
     monkeypatch.setattr(tbot.app, "_WEBULL_ARMED_AT_START", False)
 
 
+WEBULL_DATA_SWITCHES = ("TBOT_WEBULL_QUOTES", "TBOT_WEBULL_CHAIN")
+"""The two host switches that arm the Webull DATA reader (design section 5)."""
+
+WEBULL_DATA_SETTINGS = ("WEBULL_DATA_APP_KEY", "WEBULL_DATA_APP_SECRET",
+                        "WEBULL_DATA_ENDPOINT", "WEBULL_DATA_REGION")
+"""Every ``WEBULL_DATA_*`` name the reader reads. Blanked by name as well as
+by prefix, so a key that is absent now cannot be filled in later by
+``load_dotenv``, which only fills names that are absent."""
+
+
+def blank_webull_data(monkeypatch) -> None:
+    """The body of ``_no_ambient_webull_data`` below, callable on its own.
+
+    Present-but-empty rather than deleted, for the reason the OpenRouter and
+    venue fixtures above give: ``build`` calls ``load_dotenv``, which fills in
+    any key that is *absent*, so a delete would be undone from the operator's
+    ``.env`` inside the very call this exists to protect. An empty switch is
+    off (``armed_for``), empty credentials make ``from_env`` return ``None``,
+    and an empty endpoint is the sandbox default.
+    """
+    names = set(WEBULL_DATA_SWITCHES) | set(WEBULL_DATA_SETTINGS)
+    names |= {k for k in os.environ if k.startswith("WEBULL_DATA_")}
+    for name in sorted(names):
+        monkeypatch.setenv(name, "")
+
+
+@pytest.fixture(autouse=True)
+def _no_ambient_webull_data(monkeypatch):
+    """No test arms the Webull DATA reader from this machine's environment.
+
+    Measured by the WB-2 round-4 verifier: ``tests/test_measure_webull_chain.py``
+    executed its script at collection, and the script ran python-dotenv's
+    ``load_dotenv`` over the operator's real ``.env`` at import. That put
+    ``TBOT_WEBULL_QUOTES`` and the ``WEBULL_DATA_*`` pair into ``os.environ``
+    for the whole session -- before any fixture, so ``_pristine_environment``
+    restored every test to an environment that already held them -- and 18
+    ``from_env`` calls across 9 unrelated tests built an armed reader for
+    ``api.webull.com``, which is also the real-money order host. Nothing
+    dialled it in that run; nothing in the suite stopped it either.
+
+    The disarm above covers the trading switch only. This covers the data
+    reader's two switches and every ``WEBULL_DATA_*`` setting, whatever put
+    them there. A test that is about arming sets them itself, through
+    ``monkeypatch``, after this has run.
+    """
+    blank_webull_data(monkeypatch)
+
+
+def watch_webull_readers(monkeypatch) -> list[str]:
+    """Record every Webull DATA reader built from what the test inherited.
+
+    The body of ``_no_inherited_production_webull_reader`` below, callable on
+    its own. Returns the list it appends to; the fixture fails the test when
+    it is not empty.
+
+    "Inherited" is judged against the environment as the test *found* it,
+    after the blanking above: a reader whose endpoint is not the sandbox and
+    equals the inherited ``WEBULL_DATA_ENDPOINT``, or whose key equals a
+    non-empty inherited ``WEBULL_DATA_APP_KEY``, was armed by something the
+    test did not set. A test that passes its own mapping, constructs the
+    reader with its own arguments, or ``monkeypatch.setenv``\\s the endpoint
+    has set it itself, and none of those can match an inherited empty value.
+    Wrapped at ``__init__`` rather than ``from_env`` so a reader built
+    directly from ``os.environ`` (as ``scripts/compare_webull_chain.py`` does)
+    is watched as well.
+    """
+    import functools
+
+    from tbot.data.webull_quotes import DEFAULT_DATA_ENDPOINT, WebullQuotes
+
+    inherited_endpoint = os.environ.get("WEBULL_DATA_ENDPOINT", "").strip()
+    inherited_key = os.environ.get("WEBULL_DATA_APP_KEY", "").strip()
+    violations: list[str] = []
+    real_init = WebullQuotes.__init__
+
+    @functools.wraps(real_init)
+    def watched_init(self, *args, **kwargs):
+        real_init(self, *args, **kwargs)
+        endpoint = str(getattr(self, "_endpoint", "")).strip()
+        key = str(getattr(self, "_app_key", "")).strip()
+        if endpoint != DEFAULT_DATA_ENDPOINT and endpoint == inherited_endpoint:
+            violations.append(
+                f"a Webull DATA reader was built for {endpoint!r}, a "
+                "non-sandbox host this test inherited rather than set")
+        elif inherited_key and key == inherited_key:
+            violations.append(
+                f"a Webull DATA reader for {endpoint!r} was built from "
+                "credentials this test inherited rather than set")
+
+    monkeypatch.setattr(WebullQuotes, "__init__", watched_init)
+    return violations
+
+
+@pytest.fixture(autouse=True)
+def _no_inherited_production_webull_reader(monkeypatch, _no_ambient_webull_data):
+    """Fail any test that builds a Webull DATA reader it did not ask for.
+
+    The blanking fixture above is the prevention; this is the alarm for the
+    day it stops being enough -- a new ``WEBULL_DATA_*`` name the reader
+    learns to read, a fixture renamed, a module that loads ``.env`` somewhere
+    nobody looked. It depends on the blanking fixture by name so the
+    environment it compares against is the one the test actually started
+    with. ``tests/test_webull_chain_suite_isolation.py::
+    test_collecting_the_suite_armed_a_production_webull_reader`` holds both
+    of them to account, in a separate pytest process, against an
+    operator-shaped ``.env`` with dummy values.
+    """
+    violations = watch_webull_readers(monkeypatch)
+    yield
+    if violations:
+        pytest.fail("; ".join(violations), pytrace=False)
+
+
 @pytest.fixture(scope="session")
 def chain_bytes() -> bytes:
     return gzip.open(CHAIN_GZ, "rb").read()

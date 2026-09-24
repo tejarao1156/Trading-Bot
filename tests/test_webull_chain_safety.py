@@ -84,3 +84,43 @@ def test_the_chain_builder_reads_no_webull_credential_directly():
     assert "WEBULL_" not in src, (
         "the chain builder references a Webull credential or endpoint "
         "variable directly, instead of only through the reader it is handed")
+
+
+def test_an_unarmed_bot_built_the_chain_builder_or_its_reader(
+    tmp_path, monkeypatch,
+):
+    """Requirement zero: with the switches off -- the shipped default -- the
+    bot must behave exactly as before this builder existed. Assembling the
+    application on an unarmed host constructs no chain builder and no Webull
+    DATA reader, and the chain router asks only the sources it asked before.
+
+    Construction is watched rather than imports, so this stays true when the
+    wiring group (G4) imports the builder behind ``TBOT_WEBULL_CHAIN``."""
+    from tbot.app import build
+    from tbot.data import webull_chain
+    from tbot.data.webull_quotes import WebullQuotes
+
+    built: list[str] = []
+    real_builder, real_reader = (webull_chain.WebullChainBuilder.__init__,
+                                 WebullQuotes.__init__)
+
+    def watch_builder(self, *a, **k):
+        built.append("builder")
+        real_builder(self, *a, **k)
+
+    def watch_reader(self, *a, **k):
+        built.append("reader")
+        real_reader(self, *a, **k)
+
+    monkeypatch.setattr(webull_chain.WebullChainBuilder, "__init__",
+                        watch_builder)
+    monkeypatch.setattr(WebullQuotes, "__init__", watch_reader)
+
+    app = build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true"})
+    try:
+        names = [name for name, _fetch in app.dashboard.chain_router.fetchers]
+    finally:
+        app.close()
+    assert built == [], f"an unarmed host constructed: {built}"
+    assert "webull_chain" not in names, (
+        f"an unarmed host's chain router asks {names}")

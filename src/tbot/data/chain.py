@@ -229,7 +229,9 @@ class OptionQuote:
     hard-coded 900 seconds `ChainSnapshot.assumed_delay_s` stands in with.
 
     A *primary* source that stamps its own rows -- ``webull_chain`` is the one
-    in this tree -- writes this on every quotable row too, for the same
+    in this tree -- writes this too, on every row the vendor answered WITH a
+    ``quote_time`` (hot or warm; a row answered without one keeps ``None``,
+    never a stamp borrowed from the cycle's clock), for the same
     reason and by the same field: there is no second producer here, "a second
     source stamped this contract" and "the book's own source stamped this
     contract" are the same fact from this attribute's point of view, and
@@ -326,10 +328,13 @@ class OptionQuote:
         measurement that came back *better* than the assumption does not bind.
 
         On a primary book that stamps its own rows (``webull_chain``), this is
-        also True on every quotable row and ``ChainSnapshot.age_is_measured``
-        is True on the book as a whole -- "a second source" and "the book's
-        own source" collapse to one producer, and the property still answers
-        the same question: was *this contract* stamped, whoever stamped it.
+        True on every row the vendor stamped -- "a second source" and "the
+        book's own source" collapse to one producer, and the property still
+        answers the same question: was *this contract* stamped, whoever
+        stamped it. It says nothing about the book as a whole:
+        ``ChainSnapshot.age_is_measured`` is False on such a book whenever a
+        declared delay worse than the measured stamps decided its age
+        (``age_basis == "declared_delay"``), with every row still stamped.
         """
         return self.quoted_at is not None
 
@@ -435,9 +440,10 @@ class ChainSnapshot:
     age_basis: str | None = None
     """Which evidence :attr:`data_age_s` actually rests on, when a producer
     states it: ``"measured_stamps"`` (the median vendor stamp alone, with no
-    declared delay involved, or one not worse than the stamp) or
-    ``"declared_delay"`` (a vendor-declared delay that matched or beat the
-    measured stamp, or stood in for one that never arrived). ``None`` when a
+    declared delay involved, or one not worse than the stamp -- an equal one
+    included) or ``"declared_delay"`` (a vendor-declared delay strictly worse
+    than the measured stamp, or standing in for one that never arrived).
+    ``None`` when a
     producer has not said -- every source in this tree predating this field
     leaves it at that default, and nothing about their behaviour changes.
 
@@ -771,8 +777,9 @@ class ChainSnapshot:
         under consideration and the rest of the book keeps its assumed age. A
         primary source that stamps every row it answers about -- there is one
         in this tree, ``webull_chain`` -- has no such ceiling: its hot band is
-        asked in full every cycle, and this property is how a caller tells
-        "every row I have was measured" from "twenty of two thousand were".
+        asked every cycle (a cycle that answers under 90% of it ships no book
+        at all), and this property is how a caller tells "every row I have
+        was measured" from "twenty of two thousand were".
         """
         return [q for q in self.quotes if q.quoted_at is not None]
 

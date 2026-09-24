@@ -27,8 +27,9 @@ hundreds of contracts. *Hot* is the tradeable band, asked every cycle, plus
 every held position regardless of where its delta has drifted -- a position
 already open must never go unquoted because its delta wandered out of the
 scanning band. *Warm* is the wider research band, both legs of every strike
-GEX needs, swept a handful of batches at a time so a full pass takes about five
-cycles rather than one that blows the budget.
+GEX needs, swept a handful of batches at a time -- whatever the hot band
+leaves of the endpoint's rate limit -- so a full pass takes several cycles
+rather than one that blows the budget (see :data:`WARM_REQUESTS_PER_CYCLE`).
 
 **Every field in the assembled book comes from Webull alone.** "Never mix
 sources inside one snapshot" -- a Cboe standby cycle is a *different* snapshot,
@@ -168,9 +169,13 @@ chain minus some rows" -- the missing rows are exactly the ones a slow or
 struggling venue is least able to answer, which is not a random sample."""
 
 WARM_REQUESTS_PER_CYCLE = 6
-"""Warm batches (of :data:`SYMBOLS_PER_REQUEST`) asked per cycle, stalest
-first. At 582 measured warm contracts (F4) that is 30 batches, so a full sweep
-takes about five cycles -- roughly five minutes at a 60-second cadence."""
+"""The most warm batches (of :data:`SYMBOLS_PER_REQUEST`) asked per cycle,
+stalest first. A ceiling, not a rate: warm gets only what the hot band leaves
+of :data:`SNAPSHOT_REQUESTS_PER_60S`. At 582 measured warm contracts (F4) that
+is 30 batches -- about five cycles at the full six. Under the sandbox figure
+of 24 a 60 s window, a 21-batch hot band leaves 3, so the same sweep takes
+about ten cycles (WB-2 verifier round 4 measured 21 hot + 3 warm in steady
+state on the fixture)."""
 
 WARM_MAX_AGE_S = 900.0
 """A warm row this old is dropped from the assembled book rather than shown.
@@ -225,6 +230,21 @@ _WARM_LISTING_PAGES_PER_CYCLE = 2
 """Pages of a listing refresh fetched per cycle while an older listing keeps
 serving requests. Small on purpose: a warm refresh must never compete with the
 hot band for the cycle's budget."""
+
+_AGE_CONTRADICTION_S = 60.0
+"""A measured stamp age and a declared delay further apart than this are a
+contradiction the cycle logs, whichever of the two wins (design section 1)."""
+
+_SPOT_PAIRING_MAX_AGE_S = 60.0
+"""When parity refuses, the stock print may be the book's spot only when the
+hot book AND the print are each at most this old (design section 1, "stock
+price only when the book's median age <= 60 s"; the print's own age is the
+same rule from the other side)."""
+
+_PRIOR_SPOT_MAX_AGE_S = 300.0
+"""How old the previous book's spot may be and still steer SELECTION when
+this cycle's stock snapshot fails (design section 1, "under 5 min old"). It
+never reaches a book."""
 
 COLD_IV = 0.76
 """The volatility used to estimate delta when nothing else is known -- no
@@ -421,26 +441,37 @@ class SelectionBand:
     The hot band is the traded band (``config.single_leg_delta_min/max``
     0.08-0.65) widened for delta drift between cycles. The warm band starts
     from the recorded research band (``config.option_book_min/max_abs_delta``
-    0.02-0.70), with its floor widened further, to 0.01, for the same reason
+    0.02-0.70), with its floor widened further, to 0.007, for the same reason
     the hot band already carries a margin: estimated delta, not vendor delta,
     decides selection until a contract has actually been answered once, and a
     flat-volatility Black-Scholes estimate is a worse guess than the vendor's
     own (skewed) one, worst exactly where it matters for GEX -- the most
     delta-sensitive, nearest-dated contracts.
 
-    **0.01, not 0.02, and measured the same way as :data:`COLD_IV`.** Run the
-    full cold-start-and-warm-sweep scenario against the captured 2026-09-03
-    book (the same fixture COLD_IV is measured on) and sweep this floor down
-    from the recorded 0.02: at 0.02 the reconstructed gamma flip misses the
-    design's G2 acceptance gate (design section 6, "within $2 of $343.53") by
-    $2.39, because 40 of 992 both-legs contracts -- 18 of them the single
-    most delta-sensitive next-day-expiry contract -- are never selected into
-    either tier at all, so no vendor delta for them is ever observed to
-    correct the estimate on a later cycle. 0.01 is the first two-decimal step
-    whose reconstructed flip clears the $2 gate (a $1.80 gap, measured); 0.011
-    does not (a $2.02 gap, measured) -- so this is not an arbitrarily wide
-    margin, it is the smallest one the fixture measures to work, the same
-    discipline :data:`COLD_IV`'s own docstring describes.
+    **0.007, not 0.02, and measured the same way as :data:`COLD_IV`.** Run
+    the full cold-start-and-warm-sweep scenario against the captured
+    2026-09-03 book (the same fixture COLD_IV is measured on) and sweep this
+    floor down from the recorded 0.02: at 0.02 the reconstructed gamma flip
+    misses the design's G2 acceptance gate (design section 6, "within $2 of
+    $343.53") by $2.39, because 40 of 992 both-legs contracts -- 18 of them
+    the single most delta-sensitive next-day-expiry contract -- are never
+    selected into either tier at all, so no vendor delta for them is ever
+    observed to correct the estimate on a later cycle.
+
+    Round 5 re-measured it. The round-4 floor, 0.01, cleared the gate ($1.80)
+    only while the warm pass overwrote each expiry's at-the-money IV with a
+    median over the in-the-money warm legs alone (see ``_learn_atm_iv``): a
+    defect whose side effect was a higher, wider cold estimate. With the IV
+    taken over every near-the-money row held, as the design specifies ("that
+    expiry's median at-the-money IV from the last Webull book"), 0.01 gives a
+    $2.33 gap after 8 cycles and $2.06 in steady state; 0.008 gives $2.05 and
+    $2.07; 0.007 is the first step of 0.001 that clears it -- $1.81 after 8
+    cycles, $1.85 at 12, 20 and 30 (measured with the acceptance scenario
+    below). It costs 10 more warm contracts (930 against 920 in steady
+    state). This is the smallest floor the fixture measures to work, not an
+    arbitrarily wide margin, and it is one book (n=1): a fit to that book,
+    stated as such, the same discipline :data:`COLD_IV`'s own docstring
+    describes.
     ``tests/test_webull_chain_builder.py::test_a_full_cold_start_and_warm_sweep_reproduce_the_measured_book``
     is what locks this: it asserts the design's own $2 bound directly (not a
     widened one), so a change to this floor that drifts back toward 0.02
@@ -453,7 +484,7 @@ class SelectionBand:
     hot_delta_min: float = 0.06
     hot_delta_max: float = 0.70
     hot_max_dte: int = 45
-    warm_delta_min: float = 0.01
+    warm_delta_min: float = 0.007
     warm_delta_max: float = 0.70
     warm_max_dte: int = 60
 
@@ -509,18 +540,25 @@ def select_universe(
     held: Iterable[str],
     band: SelectionBand = _DEFAULT_BAND,
     last_delta: Mapping[str, tuple[float, dt.datetime]] | None = None,
+    underlying: str = "TSLA",
 ) -> Universe:
     """Split a listing into the hot and warm tiers for this cycle.
 
     Pure: no network, no clock beyond the ``now`` it is handed, so it can be
     tested against a captured listing rather than against a vendor. Held
-    positions enter the hot tier regardless of their current delta or DTE --
-    a contract already owned must never go unquoted because its delta drifted
-    out of the scanning band (design section 1, "the held open positions
-    first"). Everything else is ordered by days to expiry, then closeness to
-    the reference spot, then symbol, so the order is deterministic and cheap
-    contracts near the money are asked about first when the cycle runs short
-    on budget.
+    positions enter the hot tier first, regardless of their current delta or
+    DTE -- a contract already owned must never go unquoted because its delta
+    drifted out of the scanning band (design section 1, "the held open
+    positions first"). That includes a held contract the listing does not
+    carry at all (a status other than LISTING, or a schema drift under this
+    module's unread-schema caveat): its identity comes from its own OCC
+    symbol, exactly as a listing row's does. Two exceptions, both because
+    the contract cannot belong in this book: a root other than
+    ``underlying`` (or a non-standard one), and an expiry before the
+    market's own date. Everything else is ordered by days to expiry, then
+    closeness to the reference spot, then symbol, so the order is
+    deterministic and cheap contracts near the money are asked about first
+    when the cycle runs short on budget.
     """
     last_delta = last_delta or {}
     asof = market_date(now)
@@ -529,9 +567,22 @@ def select_universe(
     hot_rows: list[ListingRow] = []
     seen: set[str] = set()
     for row in listing:
-        if row.occ_symbol in held_set and row.occ_symbol not in seen:
+        # Not before the market's own date: yesterday's in-memory listing
+        # keeps serving while today's refresh pages (design section 1), so
+        # an expired contract can be in `listing`, and asking about it only
+        # spends a hot slot no answer can fill.
+        if (row.occ_symbol in held_set and row.occ_symbol not in seen
+                and row.expiry >= asof):
             hot_rows.append(row)
             seen.add(row.occ_symbol)
+    for sym in sorted(held_set - seen):
+        row = _listing_row({"symbol": sym})
+        if (row is None or not row.root.isalpha()
+                or row.root.upper() != underlying.upper()
+                or row.expiry < asof):
+            continue
+        hot_rows.append(row)
+        seen.add(row.occ_symbol)
 
     candidates: list[ListingRow] = []
     for row in listing:
@@ -682,10 +733,18 @@ class WebullChainBuilder:
         self._warm_refresh_raw: list[dict[str, Any]] = []
         self._warm_refresh_started = False
 
-        # -- per-contract memory, used only to steer next cycle's selection --
+        # -- per-contract memory, used only to steer next cycle's selection.
+        # Pruned every cycle (`_prune_memory`): the builder lives for the
+        # whole process, and a map keyed by every contract ever listed grows
+        # for as long as the bot runs. --
         self._last_delta: dict[str, tuple[float, dt.datetime]] = {}
         self._atm_iv_by_expiry: dict[dt.date, float] = {}
-        self._last_stock_print: tuple[StockPrint, dt.datetime] | None = None
+        # The previous SHIPPED book's spot and the cycle it shipped on: the
+        # design's fallback reference for SELECTION when this cycle's stock
+        # snapshot fails (section 1). Never copied into a book.
+        self._last_book_spot: tuple[float, dt.datetime] | None = None
+        # Requests sent this cycle, every endpoint: the per-cycle log line.
+        self._cycle_requests = 0
 
         # -- introspection only, for scripts/measure_webull_chain.py (design
         # section 7's arming gate). Never read by `fetch` itself, and never
@@ -693,13 +752,21 @@ class WebullChainBuilder:
         # is hot and warm rows mixed with no tag saying which is which, so a
         # measurement that must be restricted to HOT rows (M1) or that needs
         # last cycle's ask/answer counts (M3) has nowhere else to read them
-        # from. Set on every attempted cycle, successful or refused, so a
-        # refused cycle's coverage is still observable. --
+        # from. Reset to None at the start of every cycle `fetch` actually
+        # runs (not a memoised repeat), and set once that cycle has asked its
+        # hot band -- so a cycle refused on coverage is still observable,
+        # and a cycle that raised or returned before asking reads None rather
+        # than the previous cycle's counts. --
         self.last_cycle_stats: dict[str, Any] | None = None
 
-        # -- the warm sweep cache and its staleness clock --
+        # -- the warm sweep cache and its staleness clocks. `_warm_last_asked`
+        # orders the sweep (stalest-asked first); `_warm_received_at` is when
+        # the cached answer ARRIVED, the only honest age for an answer the
+        # vendor did not stamp. The two differ whenever a symbol is re-asked
+        # and not answered. --
         self._warm_cache: dict[str, VendorQuote] = {}
         self._warm_last_asked: dict[str, dt.datetime] = {}
+        self._warm_received_at: dict[str, dt.datetime] = {}
 
         # -- the per-cycle memo (design section 1, "a second fetch(now) with
         # the same now asks nothing") --
@@ -711,11 +778,17 @@ class WebullChainBuilder:
     def fetch(self, now: dt.datetime) -> ChainSnapshot | None:
         """One cycle's book, or ``None`` on a degraded cycle.
 
-        Raises :class:`~tbot.data.chain_router.SourceNotDue` when the reader's
-        breaker is open or the listing has not finished loading -- "nothing
-        was asked" cases the router must not record as a failure. Every other
-        exception is caught and logged: "a cycle never raises" applies to this
-        source exactly as to every other one.
+        Raises :class:`~tbot.data.chain_router.SourceNotDue` -- the "nothing
+        was asked" cases the router must not record as a failure -- when the
+        reader's breaker is open (including one that opened on an unreadable
+        listing page), when a cold listing ran out of budget or of its
+        endpoint's rolling rate limit part-way through paging, and when no
+        reference spot exists for selection (this cycle's stock snapshot
+        failed and no book has shipped in the last 5 minutes). Raises
+        ``ValueError``, before anything is asked, for a naive ``now``: a
+        caller bug, not a venue state. The router catches both. Every other
+        exception is caught and logged and the cycle returns ``None``: "a
+        cycle never raises" applies to this source exactly as to every other.
         """
         if now.tzinfo is None:
             raise ValueError("webull chain: now must be timezone-aware")
@@ -723,6 +796,8 @@ class WebullChainBuilder:
             if self._memo_exc is not None:
                 raise self._memo_exc
             return self._memo_result
+        self.last_cycle_stats = None
+        self._cycle_requests = 0
         try:
             result = self._fetch_uncached(now)
         except SourceNotDue as exc:
@@ -768,11 +843,13 @@ class WebullChainBuilder:
         if ref_spot is None:
             raise SourceNotDue(
                 "webull stock snapshot: no reference spot available")
+        self._prune_memory(listing, now)
 
         held = frozenset(self._held_provider()) if self._held_provider else (
             frozenset())
         universe = select_universe(listing, ref_spot, self._atm_iv_by_expiry,
-                                   now, held, self._band, self._last_delta)
+                                   now, held, self._band, self._last_delta,
+                                   underlying=self._underlying)
 
         hot_answers, _hot_asked = self._ask(
             [r.occ_symbol for r in universe.hot], budget_left, now,
@@ -792,7 +869,8 @@ class WebullChainBuilder:
         # it fetches would ever be remembered, so the next cycle re-asks the
         # identical, still-too-wide estimate forever. Harmless (a no-op) when
         # `hot_answers` is empty, so this runs unconditionally.
-        self._update_caches(hot_answers, now, ref_spot)
+        self._learn_deltas(hot_answers, received_at=None, now=now)
+        self._learn_atm_iv(hot_answers, ref_spot)
         answered_hot = sum(1 for r in universe.hot
                            if r.occ_symbol in hot_answers)
         # `asked_hot == 0` is NOT folded into a `0/0` division reaching a
@@ -853,17 +931,26 @@ class WebullChainBuilder:
         for sym in warm_asked:
             self._warm_last_asked[sym] = now
         self._warm_cache.update(warm_answers)
+        for sym in warm_answers:
+            self._warm_received_at[sym] = now
         self._prune_warm_cache(frozenset(r.occ_symbol for r in universe.warm),
                                now)
         self.last_cycle_stats["warm_asked"] = len(warm_asked)
         self.last_cycle_stats["warm_answered"] = len(warm_answers)
 
-        # `hot_answers` was already cached above, before the coverage check.
-        # The warm cache is re-run through here every cycle (not just when
-        # freshly asked) so `_atm_iv_by_expiry` stays derived from every row
-        # currently held, not only the ones this cycle's sweep happened to
-        # touch.
-        self._update_caches(self._warm_cache, now, ref_spot)
+        # `hot_answers` was already learned from above, before the coverage
+        # check. The warm cache is re-read every cycle, not only when freshly
+        # asked, but each cached delta keeps the instant it was OBSERVED --
+        # the vendor's stamp, or for an unstamped answer the cycle it
+        # arrived on -- never this cycle's `now`: re-dating it every cycle
+        # kept a many-minutes-old delta inside DELTA_CACHE_MAX_AGE_S forever.
+        self._learn_deltas(self._warm_cache,
+                           received_at=self._warm_received_at, now=now)
+        # At-the-money IV per expiry from EVERY near-the-money row now held:
+        # this cycle's hot answers and the warm cache together. A warm-only
+        # pass here used to overwrite, per expiry, the median the hot pass
+        # had just computed -- discarding this cycle's own observations.
+        self._learn_atm_iv({**self._warm_cache, **hot_answers}, ref_spot)
 
         ingest_ts = self._wall_clock()
         quotable_hot = [a for a in hot_answers.values()
@@ -925,24 +1012,66 @@ class WebullChainBuilder:
 
         spot = implied_spot(hot_quotes, snapshot_ts, reference=ref_spot)
         if spot is None:
-            if hot_age_s <= 60.0:
-                spot = ref_spot
-            else:
+            if stock_print is None:
+                # The only reference this cycle is a PREVIOUS book's spot,
+                # which the design allows for selection only (section 1).
+                # Shipping it as this book's spot would present a number
+                # from minutes ago as this cycle's underlying.
+                log.warning(
+                    "webull_chain: parity refused and this cycle has no "
+                    "stock print; refusing rather than shipping a previous "
+                    "cycle's spot as this book's")
+                return None
+            print_age_s = (
+                (now - stock_print.quote_time).total_seconds()
+                if stock_print.quote_time is not None else None)
+            if hot_age_s > _SPOT_PAIRING_MAX_AGE_S:
                 log.warning(
                     "webull_chain: parity refused and the hot book is "
                     "%.0fs old -- refusing to pair a delayed book with a "
                     "live stock print", hot_age_s)
                 return None
+            if print_age_s is None or print_age_s > _SPOT_PAIRING_MAX_AGE_S:
+                # The mirror case: a fresh book and a print that is old, or
+                # of unknown age. Two instants in one snapshot either way.
+                log.warning(
+                    "webull_chain: parity refused and the stock print is %s "
+                    "-- refusing to make it a fresh book's spot",
+                    "unstamped" if print_age_s is None
+                    else f"{print_age_s:.0f}s old")
+                return None
+            spot = stock_print.price
 
+        # The book's own underlying is THIS cycle's stock print or nothing:
+        # unknown is not a previous cycle's print.
+        underlying_last = underlying_last_ts = None
         underlying_realtime: bool | None = None
-        if stock_print.quote_time is not None:
-            age = (now - stock_print.quote_time).total_seconds()
-            underlying_realtime = age <= MAX_PYTH_STAMP_AGE_S
+        stock_age_s: float | None = None
+        if stock_print is not None:
+            underlying_last = stock_print.price
+            underlying_last_ts = stock_print.quote_time
+            if stock_print.quote_time is not None:
+                stock_age_s = (now - stock_print.quote_time).total_seconds()
+                underlying_realtime = stock_age_s <= MAX_PYTH_STAMP_AGE_S
 
+        self._last_book_spot = (spot, now)
+        declared = [a.delay_minutes for a in quotable_hot
+                    if a.delay_minutes is not None]
         log.info(
-            "webull_chain: hot %d/%d warm %d/%d age %.0fs spot %.2f",
-            answered_hot, asked_hot, len(warm_answers), len(warm_to_ask),
-            hot_age_s, spot)
+            "webull_chain: hot %d/%d warm %d/%d, %d requests in %.2fs, "
+            "age %.0fs (%s: measured %s, declared %s), stock %s, "
+            "spot %.2f",
+            answered_hot, asked_hot, len(warm_answers), len(warm_asked),
+            self._cycle_requests, self._clock() - started, hot_age_s,
+            age_basis,
+            # An unstamped book has no measured age; its `snapshot_ts` is
+            # the ingest instant, so the arithmetic would print "0s".
+            (f"{measured_age_s:.0f}s" if stamps else "none"),
+            (f"{statistics.median(declared) * 60.0:.0f}s" if declared
+             else "none"),
+            (f"{stock_age_s:.0f}s" if stock_age_s is not None
+             else "unstamped" if stock_print is not None else "none"),
+            spot)
 
         return ChainSnapshot(
             source=SOURCE_NAME,
@@ -953,8 +1082,8 @@ class WebullChainBuilder:
             publisher_stamped=publisher_stamped,
             assumed_delay_s=assumed_delay_s,
             age_basis=age_basis,
-            underlying_last=stock_print.price,
-            underlying_last_ts=stock_print.quote_time,
+            underlying_last=underlying_last,
+            underlying_last_ts=underlying_last_ts,
             underlying_realtime=underlying_realtime,
             greeks_source="vendor",
         )
@@ -1001,6 +1130,7 @@ class WebullChainBuilder:
                 break
             asked.extend(batch)
             self._snapshot_limiter.record(now)
+            self._cycle_requests += 1
             answered = self._reader.snapshot(batch)
             for sym, ans in answered.items():
                 out[sym] = ans
@@ -1031,20 +1161,56 @@ class WebullChainBuilder:
                 # is not ageless -- `WARM_MAX_AGE_S` only pruned rows that
                 # carried a stamp, so a row that never had one stayed in the
                 # book forever (measured: 60 minutes after it last answered).
-                # Age it by when this builder last ASKED about it instead:
-                # the one clock this builder does control, and the
+                # Age it by when its answer ARRIVED: the one clock this
+                # builder controls that dates the answer itself, and the
                 # conservative one, since the row could be older than that.
-                asked_at = self._warm_last_asked.get(sym)
-                age = ((now - asked_at).total_seconds()
-                       if asked_at is not None else None)
-            if age is not None and age > self._warm_max_age_s:
+                # Not by when the symbol was last ASKED: the sweep re-asks
+                # a symbol whether or not the venue answers, so a row
+                # answered once and never again had its age reset every
+                # cycle and was never pruned. A cached answer with no
+                # arrival time has an unknown age, and unknown is not young.
+                received_at = self._warm_received_at.get(sym)
+                age = ((now - received_at).total_seconds()
+                       if received_at is not None else float("inf"))
+            if age > self._warm_max_age_s:
                 del self._warm_cache[sym]
 
-    def _update_caches(self, answers: Mapping[str, VendorQuote],
-                        now: dt.datetime, ref_spot: float) -> None:
+    def _prune_memory(self, listing: Sequence[ListingRow],
+                      now: dt.datetime) -> None:
+        """Drop per-contract memory nothing can use any more.
+
+        A delta older than :data:`DELTA_CACHE_MAX_AGE_S` is never read again
+        (:func:`_estimate_delta` ignores it), an expired expiry is never
+        selected again, and a symbol that has left the listing is never
+        asked again. Without this the maps grow by every contract ever
+        listed for as long as the process lives.
+        """
+        today = market_date(now)
+        listed = frozenset(r.occ_symbol for r in listing)
+        for sym, (_value, observed_at) in list(self._last_delta.items()):
+            if (now - observed_at).total_seconds() > DELTA_CACHE_MAX_AGE_S:
+                del self._last_delta[sym]
+        for expiry in [e for e in self._atm_iv_by_expiry if e < today]:
+            del self._atm_iv_by_expiry[expiry]
+        for clock in (self._warm_last_asked, self._warm_received_at):
+            for sym in [s for s in clock if s not in listed]:
+                del clock[sym]
+
+    def _learn_deltas(self, answers: Mapping[str, VendorQuote], *,
+                      received_at: Mapping[str, dt.datetime] | None,
+                      now: dt.datetime) -> None:
+        """Cache each answer's vendor delta with the instant it was observed:
+        the vendor's own stamp or, for an unstamped answer, the cycle it
+        arrived on -- ``now`` when ``received_at`` is ``None`` (answers that
+        arrived this cycle), otherwise its entry there. An unstamped answer
+        with no arrival time is not cached: its age is unknown. Never
+        re-dated by a later cycle that did not observe it."""
         for sym, ans in answers.items():
             q = ans.quote
-            observed_at = ans.quote_time or now
+            observed_at = ans.quote_time or (
+                now if received_at is None else received_at.get(sym))
+            if observed_at is None:
+                continue
             # `q.delta == q.delta` excludes NaN. `q.delta != 0.0` excludes
             # the reader's own "field omitted" sentinel (CLAUDE.md, "unknown
             # is not zero"): G1's reader builds `delta=_f(row, "delta") or
@@ -1060,13 +1226,19 @@ class WebullChainBuilder:
             # Black-Scholes cleanly when nothing is cached.
             if q.delta == q.delta and q.delta != 0.0:
                 self._last_delta[sym] = (q.delta, observed_at)
-        # At-the-money implied volatility per expiry, from whatever this cycle
-        # answered *near the reference spot* -- used only to estimate a delta
-        # for a contract nobody has quoted yet (select_universe's cold path).
-        # Restricted to strikes within 10% of spot deliberately: this
-        # underlying's volatility skews with moneyness, so a median across the
-        # whole answered set (wings included) is not an at-the-money figure
-        # and estimates a wing's own delta worse than the fixed COLD_IV does.
+
+    def _learn_atm_iv(self, answers: Mapping[str, VendorQuote],
+                      ref_spot: float) -> None:
+        """At-the-money implied volatility per expiry, from the answers held
+        *near the reference spot* -- used only to estimate a delta for a
+        contract nobody has quoted yet (select_universe's cold path).
+        Restricted to strikes within 10% of spot deliberately: this
+        underlying's volatility skews with moneyness, so a median across the
+        whole answered set (wings included) is not an at-the-money figure
+        and estimates a wing's own delta worse than the fixed COLD_IV does.
+        The caller passes every row it holds for the expiries it wants
+        re-derived; an expiry with no near-the-money row keeps its previous
+        figure."""
         by_expiry: dict[dt.date, list[float]] = {}
         for ans in answers.values():
             q = ans.quote
@@ -1128,19 +1300,38 @@ class WebullChainBuilder:
             return True, 0.0, "measured_stamps"
         declared_delay_s = statistics.median(delays) * 60.0
         measured_age_s = max(0.0, (ingest_ts - snapshot_ts).total_seconds())
-        if declared_delay_s <= measured_age_s:
+        declared_wins = declared_delay_s > measured_age_s
+        if abs(declared_delay_s - measured_age_s) > _AGE_CONTRADICTION_S:
+            # Logged whichever side wins (design section 1, "a contradiction
+            # > 60 s is logged"): a feed declaring real time while its stamps
+            # are minutes old is as much a contradiction as the reverse, and
+            # only the reverse used to be said out loud.
+            log.warning(
+                "webull_chain: measured stamp age (%.0fs) and declared delay "
+                "(%.0fs) disagree by %.0fs; the book carries the worse, the "
+                "%s reading (N1, worse-of)", measured_age_s, declared_delay_s,
+                abs(declared_delay_s - measured_age_s),
+                "declared" if declared_wins else "measured")
+        if not declared_wins:
             return True, 0.0, "measured_stamps"
-        log.warning(
-            "webull_chain: declared delay (%.0fs) is WORSE than the "
-            "measured stamp age (%.0fs); the declared reading is what the "
-            "book carries (N1, worse-of)", declared_delay_s, measured_age_s)
         return False, declared_delay_s - measured_age_s, "declared_delay"
 
     # -------------------------------------------------------- reference spot
     def _reference_spot(
         self, now: dt.datetime, budget_left: Callable[[], float],
     ) -> tuple[float | None, StockPrint | None]:
+        """``(reference spot for selection, THIS cycle's stock print)``.
+
+        The print is this cycle's or ``None`` -- never a previous cycle's.
+        When this cycle's stock snapshot fails, design section 1 allows "the
+        previous Webull book's spot for selection only, provided it is under
+        5 min old": that is the first element alone, and nothing about it
+        reaches the book. The round-4 builder kept the previous stock PRINT
+        instead and shipped it as the book's ``underlying_last`` and, when
+        parity refused, as its ``spot`` -- a print up to five minutes old
+        presented as this cycle's underlying."""
         if budget_left() > 0:
+            self._cycle_requests += 1
             try:
                 snap = self._reader.stock_snapshot(self._underlying)
             except Exception:
@@ -1148,12 +1339,11 @@ class WebullChainBuilder:
                               "as unavailable")
                 snap = None
             if snap is not None and snap.price == snap.price and snap.price > 0:
-                self._last_stock_print = (snap, now)
                 return snap.price, snap
-        if self._last_stock_print is not None:
-            prior, observed_at = self._last_stock_print
-            if (now - observed_at).total_seconds() <= 300.0:
-                return prior.price, prior
+        if self._last_book_spot is not None:
+            prior_spot, shipped_at = self._last_book_spot
+            if (now - shipped_at).total_seconds() <= _PRIOR_SPOT_MAX_AGE_S:
+                return prior_spot, None
         return None, None
 
     # ------------------------------------------------------------- listing
@@ -1266,6 +1456,7 @@ class WebullChainBuilder:
                     f"webull listing loading: page {page_n} rate-limited")
             result = self._reader.list_contracts(self._underlying, cursor)
             self._listing_limiter.record(now)
+            self._cycle_requests += 1
             if result is None:
                 self._cold_cursor = cursor
                 self._cold_partial_raw = pages_raw
@@ -1345,6 +1536,7 @@ class WebullChainBuilder:
                 break
             result = self._reader.list_contracts(self._underlying, cursor)
             self._listing_limiter.record(now)
+            self._cycle_requests += 1
             if result is None:
                 # An unreadable page must never latch this refresh shut for
                 # the rest of the market date. Setting `_warm_refresh_started`

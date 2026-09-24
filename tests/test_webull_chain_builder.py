@@ -701,8 +701,10 @@ def test_an_unstamped_warm_row_never_aged_out_of_the_cache(tmp_path):
     """``WARM_MAX_AGE_S`` only pruned rows that carried a vendor
     ``quote_time`` -- a row the vendor answered with NO stamp at all stayed
     in the warm cache forever (measured: 60 minutes after it last
-    answered). An unstamped row is aged by when this builder last ASKED
-    about it instead, the one clock it does control."""
+    answered). An unstamped row is aged by when its answer ARRIVED
+    instead, the one clock this builder controls that dates the answer
+    (round 5: not by when it was last ASKED -- see
+    ``test_an_unanswered_re_ask_kept_an_unstamped_warm_row_alive``)."""
     reader = FakeReader()
     builder = _builder(reader, tmp_path, warm_max_age_s=100.0)
 
@@ -712,8 +714,8 @@ def test_an_unstamped_warm_row_never_aged_out_of_the_cache(tmp_path):
         builder._warm_cache[sym] = VendorAnswer(
             _q(sym, "TSLA", EXPIRY, "C", strike, delta=0.03),
             quote_time=None)  # answered, but the vendor sent no stamp
-    builder._warm_last_asked[stale_sym] = NOW - dt.timedelta(seconds=200)
-    builder._warm_last_asked[fresh_sym] = NOW - dt.timedelta(seconds=10)
+    builder._warm_received_at[stale_sym] = NOW - dt.timedelta(seconds=200)
+    builder._warm_received_at[fresh_sym] = NOW - dt.timedelta(seconds=10)
 
     builder._prune_warm_cache(frozenset({stale_sym, fresh_sym}), NOW)
 
@@ -1106,7 +1108,9 @@ def test_a_full_cold_start_and_warm_sweep_reproduce_the_measured_book(
     CLAUDE.md warns against ("a test that passed with the defect
     reinstated"). The actual fix is in :data:`~tbot.data.webull_chain.
     SelectionBand.warm_delta_min`'s docstring: the warm band's floor is
-    measured down to 0.01 (from the recorded 0.02) by the same
+    measured down to 0.007 (from the recorded 0.02; 0.01 until round 5, when
+    fixing the at-the-money IV overwrite moved the flip to $2.33 and the
+    floor was re-measured rather than this bound widened) by the same
     sweep-and-measure discipline as :data:`COLD_IV`, which lets enough of
     those 40 contracts back into the warm tier -- and therefore lets a real
     vendor delta for them get observed and cached on the next cycle -- to
@@ -1199,3 +1203,554 @@ def test_a_full_cold_start_and_warm_sweep_reproduce_the_measured_book(
     assert len(covered) / len(trade_band) >= 0.99, (
         "the traded band itself (not just the wider warm sweep) lost "
         "coverage after a full warm sweep")
+
+
+# ======================================= round 5: the whole-module re-read
+_PAIRED_STRIKES = (92.0, 94.0, 96.0, 98.0, 100.0, 102.0, 104.0, 106.0, 108.0)
+
+
+def _paired_book(clock: dict, *, age_s: float = 2.0,
+                 delay_minutes: float | None = None, rights=("C", "P"),
+                 iv: float = 0.50) -> tuple[list[dict], dict]:
+    """A hot band parity can solve (a call and a put at nine strikes around
+    100), every answer stamped ``age_s`` before the clock box's CURRENT
+    instant, so a test that advances ``clock["t"]`` gets fresh stamps on the
+    next cycle without rebuilding the reader."""
+    rows, answers = [], {}
+    for strike in _PAIRED_STRIKES:
+        for right in rights:
+            sym = f"TSLA261020{right}00{int(strike * 1000):06d}"
+            rows.append(_raw(sym))
+            quote = _q(sym, "TSLA", EXPIRY, right, strike, delta=0.50, iv=iv)
+            answers[sym] = (lambda q=quote: VendorAnswer(
+                q, clock["t"] - dt.timedelta(seconds=age_s), delay_minutes))
+    return rows, answers
+
+
+def _stock(clock: dict, *, age_s: float = 1.0, price: float = 100.0):
+    return StockPrint(price=price, bid=price - 0.1, ask=price + 0.1,
+                      quote_time=clock["t"] - dt.timedelta(seconds=age_s))
+
+
+def test_a_refused_cycle_reported_the_previous_cycles_stats(tmp_path):
+    """``last_cycle_stats`` describes THIS cycle or nothing.
+
+    It was only ever overwritten once a cycle reached its hot ask, so a
+    cycle that raised ``SourceNotDue`` (breaker open, listing still loading,
+    no reference spot) or returned before asking left the previous cycle's
+    counts in place, and ``scripts/measure_webull_chain.py`` counted that
+    earlier cycle's coverage and listing size a second time (WB-2 verifier
+    round 3 N4, round 4 N3). Stale state after a failed request."""
+    clock = {"t": NOW}
+    rows, answers = _paired_book(clock)
+    reader = FakeReader(listing_pages=[rows], answers=answers,
+                        stock=_stock(clock))
+    builder = _builder(reader, tmp_path, wall_clock=lambda: clock["t"])
+
+    assert builder.fetch(NOW) is not None
+    assert builder.last_cycle_stats is not None
+
+    clock["t"] = NOW + dt.timedelta(seconds=60)
+    reader.breaker = "api.sandbox.webull.com: breaker open (600s)"
+    with pytest.raises(SourceNotDue):
+        builder.fetch(clock["t"])
+    assert builder.last_cycle_stats is None, (
+        "a cycle that asked nothing still reported the previous cycle's "
+        f"stats: {builder.last_cycle_stats!r}")
+
+
+def test_a_stale_stock_print_was_shipped_as_this_cycles_underlying(tmp_path):
+    """When this cycle's stock snapshot fails, the fallback is for SELECTION
+    only (design section 1: "the previous Webull book's spot for selection
+    only, provided it is under 5 min old").
+
+    The round-4 builder instead carried the prior stock PRINT, up to 300 s
+    old, into the book as ``underlying_last`` -- and, when parity refused on
+    a fresh book, as the book's ``spot`` itself: a print from minutes ago
+    presented as this cycle's underlying (round-3 N5, round-4 N3)."""
+    clock = {"t": NOW}
+    rows, answers = _paired_book(clock)
+    reader = FakeReader(listing_pages=[rows], answers=answers,
+                        stock=_stock(clock))
+    builder = _builder(reader, tmp_path, wall_clock=lambda: clock["t"])
+    first = builder.fetch(NOW)
+    assert first is not None and first.underlying_last == pytest.approx(100.0)
+
+    # The stock snapshot fails; the option book is still fresh and parity
+    # still solves. Selection may lean on the previous book's spot, but the
+    # book must not claim a stock print it did not get this cycle.
+    clock["t"] = NOW + dt.timedelta(seconds=60)
+    reader.stock = None
+    second = builder.fetch(clock["t"])
+    assert second is not None, (
+        "the previous book's spot (60s old) should have served selection")
+    assert second.underlying_last is None, (
+        f"underlying_last={second.underlying_last!r}: a stock print from a "
+        "previous cycle was shipped as this cycle's")
+    assert second.underlying_last_ts is None
+    assert second.underlying_realtime is None
+
+    # Past five minutes there is nothing left to select with.
+    clock["t"] = NOW + dt.timedelta(seconds=60 + 301)
+    with pytest.raises(SourceNotDue):
+        builder.fetch(clock["t"])
+
+    # Parity refuses (calls only) on a fresh book: the round-4 builder used
+    # the old print as the book's SPOT. With no print this cycle, no book.
+    clock2 = {"t": NOW}
+    call_rows, call_answers = _paired_book(clock2, rights=("C",))
+    reader2 = FakeReader(listing_pages=[call_rows], answers=call_answers,
+                         stock=_stock(clock2))
+    builder2 = _builder(reader2, tmp_path / "calls",
+                        wall_clock=lambda: clock2["t"])
+    assert builder2.fetch(NOW) is not None, (
+        "the scenario needs a first book (fresh, stock-print spot)")
+    clock2["t"] = NOW + dt.timedelta(seconds=60)
+    reader2.stock = None
+    assert builder2.fetch(clock2["t"]) is None, (
+        "parity refused and there was no stock print this cycle, yet a book "
+        "shipped -- its spot can only have been a previous cycle's print")
+
+
+def test_a_live_book_was_paired_with_a_stale_stock_print(tmp_path):
+    """The mirror of ``test_a_delayed_book_was_paired_with_a_live_spot``.
+
+    When parity refuses, the stock print may stand in as the book's spot
+    only if the book is fresh (<= 60 s). The print's OWN age was never
+    checked: a ten-minute-old print, or one with no stamp at all, became
+    the spot of a two-second-old book -- two instants, one snapshot."""
+    def spot_for(stock_age_s, sub):
+        clock = {"t": NOW}
+        rows, answers = _paired_book(clock, rights=("C",))  # parity refuses
+        stock = (StockPrint(price=100.0, bid=99.9, ask=100.1, quote_time=None)
+                 if stock_age_s is None else _stock(clock, age_s=stock_age_s))
+        reader = FakeReader(listing_pages=[rows], answers=answers, stock=stock)
+        return _builder(reader, tmp_path / sub).fetch(NOW)
+
+    fresh = spot_for(1.0, "fresh")
+    assert fresh is not None and fresh.spot == pytest.approx(100.0), (
+        "the contrast: a fresh print beside a fresh book is the documented "
+        "fallback")
+    assert spot_for(600.0, "stale") is None, (
+        "a ten-minute-old stock print became the spot of a fresh book")
+    assert spot_for(None, "unstamped") is None, (
+        "a stock print of unknown age became the spot of a fresh book")
+
+
+def test_a_declared_delay_equal_to_the_measured_age_was_labelled_declared(
+    tmp_path,
+):
+    """Worse-of means strictly worse. A declared delay that only EQUALS the
+    measured age did not decide anything the measurement had not already
+    decided, so the book is measured (``age_basis`` "measured_stamps",
+    ``publisher_stamped`` True), as ``ChainSnapshot.age_basis`` documents."""
+    clock = {"t": NOW}
+    rows, answers = _paired_book(clock, age_s=900.0, delay_minutes=15.0)
+    reader = FakeReader(listing_pages=[rows], answers=answers,
+                        stock=_stock(clock))
+    snap = _builder(reader, tmp_path).fetch(NOW)
+    assert snap is not None
+    assert snap.age_basis == "measured_stamps"
+    assert snap.publisher_stamped is True
+
+
+def test_an_old_stock_print_was_flagged_realtime(tmp_path):
+    """``underlying_realtime`` is the print's own measured age against
+    ``spot.MAX_PYTH_STAMP_AGE_S`` (30 s): True inside it, False past it, and
+    None when the vendor sent no stamp -- never True by default."""
+    def realtime_for(age_s, sub):
+        clock = {"t": NOW}
+        rows, answers = _paired_book(clock)
+        stock = (StockPrint(price=100.0, bid=99.9, ask=100.1, quote_time=None)
+                 if age_s is None else _stock(clock, age_s=age_s))
+        reader = FakeReader(listing_pages=[rows], answers=answers, stock=stock)
+        snap = _builder(reader, tmp_path / sub).fetch(NOW)
+        assert snap is not None
+        return snap.underlying_realtime
+
+    assert realtime_for(5.0, "fresh") is True
+    assert realtime_for(120.0, "old") is False, (
+        "a two-minute-old stock print was flagged real-time")
+    assert realtime_for(None, "unstamped") is None, (
+        "an unstamped stock print was given a real-time verdict")
+
+
+def test_a_held_contract_missing_from_the_listing_went_unquoted():
+    """A held position is quoted even when the listing does not carry it.
+
+    ``select_universe`` only added held contracts it found in the listing,
+    so a position whose contract the listing filtered out (a status other
+    than LISTING, a schema drift under F9's unread-schema caveat) was never
+    asked about, and its mark back-filled from an older book (round-3 N3).
+    Only the builder's own underlying is added: a held position in another
+    root must never enter a TSLA book, and an expired one cannot be quoted."""
+    listed = ListingRow("TSLA261020C00100000", "TSLA", EXPIRY, "C", 100.0)
+    missing = "TSLA261020C00010000"          # deep ITM, and not listed
+    other_root = "AAPL261020C00100000"
+    expired = "TSLA260918C00100000"          # before NOW's market date
+    # Yesterday's in-memory listing still serves while today's refresh
+    # pages, so an expired contract CAN be in the listing a cycle sees.
+    expired_listed = ListingRow("TSLA260923C00100000", "TSLA",
+                                dt.date(2026, 9, 23), "C", 100.0)
+
+    universe = select_universe([listed, expired_listed], 100.0, {}, NOW,
+                               held=[missing, other_root, expired,
+                                     expired_listed.occ_symbol])
+    hot = {r.occ_symbol for r in universe.hot}
+    assert missing in hot, (
+        "a held contract absent from the listing was never asked about")
+    assert other_root not in hot
+    assert expired not in hot
+    assert expired_listed.occ_symbol not in hot, (
+        "an expired held contract was asked about: no answer can come, and "
+        "the empty slot only lowers the hot band's coverage")
+    assert universe.hot[0].occ_symbol == missing, "held first"
+
+
+def test_an_unanswered_re_ask_kept_an_unstamped_warm_row_alive(tmp_path):
+    """An unstamped warm row ages from when it was ANSWERED, not asked.
+
+    The round-4 prune aged an unstamped row by ``_warm_last_asked``. The
+    sweep re-asks a warm symbol whether or not the venue answers, so a row
+    answered once and never again had its age reset every cycle and stayed
+    in the book indefinitely, older than ``WARM_MAX_AGE_S`` -- stale state
+    kept alive by the very requests that failed to refresh it."""
+    clock = {"t": NOW}
+    rows, answers = _paired_book(clock)
+    wing = "TSLA261020C00150000"   # far OTM: warm band only
+    rows.append(_raw(wing))
+    answers[wing] = VendorAnswer(
+        _q(wing, "TSLA", EXPIRY, "C", 150.0, bid=0.20, ask=0.25, delta=0.03),
+        None)                       # answered, with no vendor stamp
+    reader = FakeReader(listing_pages=[rows], answers=answers,
+                        stock=_stock(clock))
+    builder = _builder(reader, tmp_path, warm_max_age_s=100.0,
+                       wall_clock=lambda: clock["t"])
+
+    first = builder.fetch(NOW)
+    assert first is not None and wing in {q.occ_symbol for q in first.quotes}
+    del reader.answers[wing]        # the venue stops answering for it
+
+    snap = None
+    for k in (1, 2, 3):
+        clock["t"] = NOW + dt.timedelta(seconds=60 * k)
+        snap = builder.fetch(clock["t"])
+        assert snap is not None
+    asked_last = set(reader.snapshot_calls[-1]) | {
+        s for batch in reader.snapshot_calls[-2:] for s in batch}
+    assert wing in asked_last, "the scenario needs the wing re-asked"
+    assert wing not in {q.occ_symbol for q in snap.quotes}, (
+        "an unstamped warm row answered 180s ago, against a 100s "
+        "WARM_MAX_AGE_S, was still in the book because it kept being asked")
+
+
+def test_an_unstamped_warm_delta_was_refreshed_as_new_every_cycle(tmp_path):
+    """A cached vendor delta keeps the instant it was OBSERVED.
+
+    Every cycle re-ran the whole warm cache through the delta cache with
+    ``observed_at = quote_time or now``, so an unstamped warm answer's delta
+    was re-dated to the current cycle each time and never passed
+    ``DELTA_CACHE_MAX_AGE_S``: a delta from many minutes ago steered
+    selection as though it had just been observed."""
+    clock = {"t": NOW}
+    rows, answers = _paired_book(clock)
+    wing = "TSLA261020C00150000"
+    rows.append(_raw(wing))
+    answers[wing] = VendorAnswer(
+        _q(wing, "TSLA", EXPIRY, "C", 150.0, bid=0.20, ask=0.25, delta=0.03),
+        None)
+    reader = FakeReader(listing_pages=[rows], answers=answers,
+                        stock=_stock(clock))
+    builder = _builder(reader, tmp_path, wall_clock=lambda: clock["t"])
+
+    assert builder.fetch(NOW) is not None
+    assert builder._last_delta[wing][1] == NOW
+    del reader.answers[wing]
+
+    for seconds in (300, 700):
+        clock["t"] = NOW + dt.timedelta(seconds=seconds)
+        assert builder.fetch(clock["t"]) is not None
+
+    _value, observed_at = builder._last_delta.get(wing, (None, NOW))
+    assert observed_at == NOW, (
+        f"a delta answered at {NOW:%H:%M:%S} is dated {observed_at:%H:%M:%S}"
+        " -- re-dated by a cycle that never observed it")
+
+
+def test_a_wing_sweeps_iv_overwrote_this_cycles_at_the_money_iv(tmp_path):
+    """The at-the-money IV per expiry is the median over EVERY near-the-money
+    row the builder holds, not whichever pass wrote last.
+
+    The hot pass computed it from this cycle's hot answers, and the warm
+    pass then overwrote the same expiry with a median over the warm cache
+    alone -- the in-the-money legs a delta filter left out of hot -- so
+    this cycle's hot observations for that expiry were thrown away."""
+    clock = {"t": NOW}
+    rows, answers = _paired_book(clock, iv=0.50)
+    for strike in (90.0, 91.0):
+        put = f"TSLA261020P00{int(strike * 1000):06d}"
+        call = f"TSLA261020C00{int(strike * 1000):06d}"
+        rows += [_raw(put), _raw(call)]
+        answers[put] = VendorAnswer(
+            _q(put, "TSLA", EXPIRY, "P", strike, delta=-0.30, iv=0.50),
+            NOW - dt.timedelta(seconds=2))
+        # In-the-money calls within 10% of spot: warm, not hot, at COLD_IV.
+        answers[call] = VendorAnswer(
+            _q(call, "TSLA", EXPIRY, "C", strike, delta=0.75, iv=0.90),
+            NOW - dt.timedelta(seconds=2))
+    reader = FakeReader(listing_pages=[rows], answers=answers,
+                        stock=_stock(clock))
+    builder = _builder(reader, tmp_path, wall_clock=lambda: clock["t"])
+
+    snap = builder.fetch(NOW)
+    assert snap is not None
+    warm_asked = {s for batch in reader.snapshot_calls[1:] for s in batch}
+    assert "TSLA261020C00090000" in warm_asked, (
+        "the scenario needs the in-the-money calls in the WARM pass")
+    assert builder._atm_iv_by_expiry[EXPIRY] == pytest.approx(0.50), (
+        f"ATM IV {builder._atm_iv_by_expiry[EXPIRY]:.2f}: the warm pass "
+        "replaced this cycle's hot at-the-money IV instead of joining it")
+
+
+def test_a_measured_age_that_contradicted_the_declared_delay_went_unlogged(
+    tmp_path, caplog,
+):
+    """The module docstring promised that a disagreement of more than 60 s
+    between the measured stamp age and the declared delay is logged "either
+    way, win or lose" (design section 1). The code logged only when the
+    DECLARED delay won, so a feed declaring real time while its stamps were
+    five minutes old said nothing at all."""
+    clock = {"t": NOW}
+    rows, answers = _paired_book(clock, age_s=300.0, delay_minutes=0.0)
+    reader = FakeReader(listing_pages=[rows], answers=answers,
+                        stock=_stock(clock))
+    builder = _builder(reader, tmp_path)
+
+    with caplog.at_level("WARNING", logger="tbot.data.webull_chain"):
+        snap = builder.fetch(NOW)
+    assert snap is not None and snap.age_basis == "measured_stamps"
+    said = [r.getMessage() for r in caplog.records if "disagree" in r.getMessage()]
+    assert said, (
+        "a 300s measured age against a declared 0-minute delay was not "
+        "logged as a contradiction")
+
+    # And inside 60 s it is not a contradiction worth a warning.
+    caplog.clear()
+    clock2 = {"t": NOW}
+    rows2, answers2 = _paired_book(clock2, age_s=3.0, delay_minutes=0.0)
+    reader2 = FakeReader(listing_pages=[rows2], answers=answers2,
+                         stock=_stock(clock2))
+    with caplog.at_level("WARNING", logger="tbot.data.webull_chain"):
+        assert _builder(reader2, tmp_path / "agree").fetch(NOW) is not None
+    assert not [r for r in caplog.records if "disagree" in r.getMessage()]
+
+
+def test_the_cycle_line_reported_warm_coverage_against_symbols_never_asked(
+    tmp_path, caplog,
+):
+    """The per-cycle log line is this source's reader (design section 1,
+    "the log is the reader"): requests, seconds, hot and warm coverage,
+    measured versus declared age, stock age.
+
+    It divided warm answers by the symbols the cycle INTENDED to ask, not
+    the ones it dispatched, so a budget-cut sweep read as a venue that
+    ignored most of what it was asked. And it carried neither the request
+    count, nor which age decided the book, nor the stock print's age."""
+    clock = {"t": NOW}
+    rows, answers = _paired_book(clock)
+    warm_expiry = NOW.date() + dt.timedelta(days=50)
+    for strike in range(80, 140):
+        sym = f"TSLA{warm_expiry:%y%m%d}C00{strike * 1000:06d}"
+        rows.append(_raw(sym))
+        answers[sym] = VendorAnswer(
+            _q(sym, "TSLA", warm_expiry, "C", float(strike), delta=0.40),
+            NOW - dt.timedelta(seconds=2))
+    reader = FakeReader(listing_pages=[rows], answers=answers,
+                        stock=_stock(clock, age_s=4.0))
+    tick = {"t": 0.0}
+    reader.on_snapshot = lambda _b: tick.__setitem__("t", tick["t"] + 0.3)
+    builder = _builder(reader, tmp_path, budget_s=0.8,
+                       clock=lambda: tick["t"], warm_requests_per_cycle=10)
+
+    with caplog.at_level("INFO", logger="tbot.data.webull_chain"):
+        snap = builder.fetch(NOW)
+    assert snap is not None
+    lines = [r.getMessage() for r in caplog.records
+             if r.getMessage().startswith("webull_chain: hot ")]
+    assert len(lines) == 1, lines
+    line = lines[0]
+    warm_dispatched = sum(len(b) for b in reader.snapshot_calls[1:])
+    import re
+    m = re.search(r"warm (\d+)/(\d+)", line)
+    assert m is not None, line
+    assert int(m.group(2)) == warm_dispatched, (
+        f"{line!r}: warm coverage is divided by symbols never asked "
+        f"({warm_dispatched} were dispatched)")
+    requests = len(reader.snapshot_calls) + len(reader.list_calls) + reader.stock_calls
+    assert f"{requests} requests" in line, line
+    assert "measured_stamps" in line, line
+    assert "stock 4s" in line, line
+
+
+def test_the_per_contract_memory_grew_without_bound(tmp_path):
+    """The builder lives for the whole process. Its per-contract maps --
+    cached deltas, at-the-money IV per expiry, when each warm symbol was
+    last asked or answered -- were never pruned, so every contract ever
+    listed stayed in memory for the life of the bot (round-2/3/4 N7).
+    Entries nothing can use any more go: an expired expiry, a delta past
+    ``DELTA_CACHE_MAX_AGE_S``, a symbol no longer in the listing."""
+    clock = {"t": NOW}
+    rows, answers = _paired_book(clock)
+    reader = FakeReader(listing_pages=[rows], answers=answers,
+                        stock=_stock(clock))
+    builder = _builder(reader, tmp_path, wall_clock=lambda: clock["t"])
+    gone_expiry = dt.date(2026, 9, 18)
+    delisted = "TSLA260918C00100000"
+    builder._atm_iv_by_expiry[gone_expiry] = 0.6
+    builder._last_delta[delisted] = (0.4, NOW - dt.timedelta(hours=2))
+    builder._warm_last_asked[delisted] = NOW - dt.timedelta(hours=2)
+    builder._warm_received_at[delisted] = NOW - dt.timedelta(hours=2)
+
+    assert builder.fetch(NOW) is not None
+    assert gone_expiry not in builder._atm_iv_by_expiry
+    assert delisted not in builder._last_delta
+    assert delisted not in builder._warm_last_asked
+    assert delisted not in builder._warm_received_at
+
+
+def test_a_non_standard_or_unlisted_contract_entered_the_listing(tmp_path):
+    """Design section 1 keeps a listing row only when it is the right root,
+    ``def_type`` STANDARD, multiplier 100, status LISTING and not already
+    expired against the market's own date. Only the root was tested, so any
+    of the other four could be deleted with the suite still green (WB-2
+    verifier round 4, N1). An unknown multiplier is not 100."""
+    kept = _raw("TSLA261020C00100000")
+    rejected = [
+        _raw("TSLA260923C00100000"),                           # expired
+        _raw("TSLA261020C00101000", def_type="ADJUSTED"),
+        _raw("TSLA261020C00102000", multiplier=10),
+        _raw("TSLA261020C00103000", status="DELISTED"),
+        {**_raw("TSLA261020C00104000"), "multiplier": None},  # unknown
+    ]
+    reader = FakeReader(listing_pages=[[kept, *rejected]])
+    rows = _builder(reader, tmp_path)._ensure_listing(NOW, lambda: 10.0)
+    assert {r.occ_symbol for r in rows} == {"TSLA261020C00100000"}, (
+        f"kept {sorted(r.occ_symbol for r in rows)}")
+
+
+def test_a_half_paged_listing_refresh_replaced_the_complete_one(tmp_path):
+    """A warm refresh pages two a cycle while the old listing keeps serving;
+    the new one is swapped in only when it is complete (design section 1).
+    Serving a half-paged listing drops every contract on the pages not yet
+    read -- near expiries are on LATER pages (F7)."""
+    open_now = dt.datetime(2026, 9, 24, 13, 30, tzinfo=dt.UTC)
+    a, b, c = (_raw("TSLA261020C00100000"), _raw("TSLA261020C00110000"),
+               _raw("TSLA261020C00120000"))
+    reader = FakeReader(listing_pages=[[a]])
+    builder = _builder(reader, tmp_path, listing_max_age_s=3600.0)
+    assert {r.occ_symbol for r in builder._ensure_listing(open_now, lambda: 10.0)} == {
+        "TSLA261020C00100000"}
+
+    # The refreshed listing's FIRST page differs from the old listing, so a
+    # refresh swapped in after any page but the last is visible.
+    reader.listing_pages = [[b], [a], [c]]
+    later = open_now + dt.timedelta(hours=2)
+    mid = builder._ensure_listing(later, lambda: 10.0)
+    assert {r.occ_symbol for r in mid} == {"TSLA261020C00100000"}, (
+        "a refresh with one page still unread replaced the complete listing")
+    done = builder._ensure_listing(later + dt.timedelta(minutes=1), lambda: 10.0)
+    assert {r.occ_symbol for r in done} == {
+        "TSLA261020C00100000", "TSLA261020C00110000", "TSLA261020C00120000"}
+
+
+def test_a_request_was_issued_after_the_budget_was_already_spent(tmp_path):
+    """The budget is checked BEFORE each request. A stock snapshot that eats
+    the whole budget leaves nothing for the hot band: not one snapshot
+    request may go out. Checking after each request instead sends one
+    request past the budget every cycle (round-2/4 N1: the existing
+    slow-venue test could not tell the two apart)."""
+    clock = {"t": NOW}
+    rows, answers = _paired_book(clock)
+    tick = {"t": 0.0}
+
+    class SlowStock(FakeReader):
+        def stock_snapshot(self, symbol):
+            tick["t"] += 10.0
+            return super().stock_snapshot(symbol)
+
+    reader = SlowStock(listing_pages=[rows], answers=answers,
+                       stock=_stock(clock))
+    builder = _builder(reader, tmp_path, budget_s=6.0, clock=lambda: tick["t"])
+    assert builder.fetch(NOW) is None
+    assert reader.snapshot_calls == [], (
+        f"{len(reader.snapshot_calls)} snapshot request(s) went out after "
+        "the budget was already spent")
+
+
+def test_a_listing_page_through_ignored_the_published_rate_limit(tmp_path):
+    """The option-contract LIST endpoint has its own 24-per-60s cap
+    (design section 10). A cold page-through longer than that stops and
+    resumes next window, recorded as not asked -- it never sends the 25th."""
+    pages = [[_raw(f"TSLA261020C00{100 + i:03d}000")] for i in range(30)]
+    reader = FakeReader(listing_pages=pages)
+    builder = _builder(reader, tmp_path, budget_s=600.0)
+    with pytest.raises(SourceNotDue):
+        builder._ensure_listing(NOW, lambda: 600.0)
+    assert len(reader.list_calls) == 24, (
+        f"{len(reader.list_calls)} listing requests in one 60s window")
+
+
+def test_a_naive_now_was_accepted_as_utc(tmp_path):
+    """A naive ``now`` is an error, not a default to UTC (CLAUDE.md section
+    1), and it is refused before anything is asked."""
+    reader = FakeReader(listing_pages=[[_raw("TSLA261020C00100000")]])
+    with pytest.raises(ValueError):
+        _builder(reader, tmp_path).fetch(NOW.replace(tzinfo=None))
+    assert not reader.list_calls and not reader.snapshot_calls
+
+
+def test_a_listing_from_last_night_was_reused_after_midnight(tmp_path):
+    """A persisted listing is reused after a restart only for the SAME market
+    date. At 21:30 Eastern a listing is written for that session; a restart
+    at 00:30 Eastern is three hours later -- inside ``LISTING_MAX_AGE_S`` --
+    but a new market date, and yesterday's listing still holds the contracts
+    that expired yesterday (round-3/4 N6: only the age half was tested)."""
+    evening = dt.datetime(2026, 9, 24, 1, 30, tzinfo=dt.UTC)   # 21:30 ET 9/23
+    after_midnight = dt.datetime(2026, 9, 24, 4, 30, tzinfo=dt.UTC)  # 00:30 ET
+    assert market_date(evening) != market_date(after_midnight)
+
+    reader1 = FakeReader(listing_pages=[[_raw("TSLA260923C00100000")]])
+    _builder(reader1, tmp_path)._ensure_listing(evening, lambda: 10.0)
+
+    reader2 = FakeReader(listing_pages=[[_raw("TSLA261016C00110000")]])
+    rows = _builder(reader2, tmp_path)._ensure_listing(after_midnight,
+                                                       lambda: 10.0)
+    assert reader2.list_calls, (
+        "last night's persisted listing was reused on a new market date")
+    assert {r.occ_symbol for r in rows} == {"TSLA261016C00110000"}
+
+
+def test_an_even_count_median_age_took_the_fresher_middle_row():
+    """On an even count the book's median stamp is the OLDER middle row --
+    the conservative side, never the fresher one."""
+    from tbot.data.webull_chain import _median_ts
+
+    older, newer = NOW - dt.timedelta(seconds=90), NOW - dt.timedelta(seconds=10)
+    assert _median_ts([newer, older]) == older
+    assert _median_ts([NOW, newer, older, NOW]) == newer
+
+
+def test_a_reader_that_broke_its_never_raises_promise_crashed_the_cycle(
+    tmp_path,
+):
+    """The reader protocol promises never to raise. If one does anyway, the
+    builder records it and returns ``None`` -- a cycle never raises."""
+    clock = {"t": NOW}
+    rows, answers = _paired_book(clock)
+
+    class Broken(FakeReader):
+        def snapshot(self, symbols):
+            raise RuntimeError("a reader that broke its promise")
+
+    reader = Broken(listing_pages=[rows], answers=answers, stock=_stock(clock))
+    assert _builder(reader, tmp_path).fetch(NOW) is None

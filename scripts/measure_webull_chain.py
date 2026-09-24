@@ -47,7 +47,10 @@ Usage::
 Requires ``TBOT_WEBULL_CHAIN`` (or ``TBOT_WEBULL_QUOTES``) and the
 ``WEBULL_DATA_APP_KEY`` / ``WEBULL_DATA_APP_SECRET`` pair, exactly as
 ``tbot.data.webull_quotes`` reads them. Without them, this prints why and
-exits without asking anything.
+exits without asking anything. They are read from the process environment
+and, inside :func:`main` only, from the repository's ``.env`` through the
+bot's own loader -- never at import, and never with a different parser from
+the one the bot uses (see :func:`_load_env`).
 
 **Where the listing persists.** By default this writes its (private, never
 the bot's own) listing cache under a temporary directory it removes itself
@@ -73,16 +76,30 @@ import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 
-try:
-    from dotenv import load_dotenv
-    load_dotenv(pathlib.Path(__file__).resolve().parent.parent / ".env")
-except Exception:                                             # pragma: no cover
-    pass
-
 from tbot.compute.timeto import market_date
 from tbot.data.webull_chain import SYMBOLS_PER_REQUEST, WebullChainBuilder
 
 log = logging.getLogger("measure_webull_chain")
+
+ENV_FILE = pathlib.Path(__file__).resolve().parents[1] / ".env"
+"""The repository's own ``.env``, read by :func:`main` and never at import."""
+
+
+def _load_env(path: pathlib.Path) -> int:
+    """Read ``path`` into the environment with the BOT'S OWN loader.
+
+    Called from :func:`main` only. This module used to run python-dotenv's
+    ``load_dotenv`` at import, and ``tests/test_measure_webull_chain.py``
+    imported it at collection -- so a suite run put the operator's Webull
+    DATA switch, keys and ``api.webull.com`` into ``os.environ`` for every
+    test that followed (WB-2 verifier round 4, B1). And python-dotenv strips
+    an inline comment where the bot's loader deliberately does not, so on the
+    operator's line 43 this script would have dialled the production host the
+    bot itself refuses (round 4, N6). One loader, one answer, read only when
+    someone actually runs the script."""
+    from tbot.storage.postgres import load_dotenv
+
+    return load_dotenv(path)
 
 REQUIRED_READER_METHODS = ("list_contracts", "stock_snapshot", "breaker_reason")
 """The design's build group G1 adds these to the credentialed reader. Until
@@ -465,6 +482,7 @@ def main() -> int:
     args = ap.parse_args()
 
     logging.basicConfig(level=logging.WARNING)
+    _load_env(ENV_FILE)
 
     if args.data_dir is not None:
         report = run(args.cycles, args.interval_s, args.data_dir)
