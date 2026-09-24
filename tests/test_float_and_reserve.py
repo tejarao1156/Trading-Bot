@@ -11,6 +11,7 @@ Each test is named after the mistake it prevents.
 import dataclasses
 import datetime as dt
 import json
+import math
 
 import pytest
 
@@ -1062,3 +1063,63 @@ def test_no_book_yet_falls_back_to_the_declared_float():
     cfg.update(capital=500.0, max_position_fraction=0.50,
                max_cost_per_contract=250.0)
     assert affordable_cap(cfg, None) == 250.0
+
+
+def test_the_proposer_ranked_a_contract_r2_would_then_reject_on_a_marked_up_winner():
+    """R2 moved to the book at cost on 2026-09-23; the cap has to move with it.
+
+    One $200 contract, marked to $400, on an $847.72 float. R2's basis is
+    ``cash + held cost`` -- unmoved by the mark, $847.72 exactly here, so its
+    cap is 25% of that, $211.93. `affordable_cap` read `float_equity(marks)`
+    alone, the marked $1,047.72, and offered $250 -- above what R2 would ever
+    allow, so the desk's one ranked candidate for the signal was spent on a
+    contract R2 refused every cycle, and the cheaper one behind it was never
+    proposed. That is "rank only what you can buy" again, reached from the cap
+    rather than from the ranking.
+    """
+    from tbot.app import affordable_cap
+    from tbot.risk.order import AccountState
+    from tbot.risk.rules import RuleContext, r2_max_position
+
+    cfg = dict(LIVE)
+    cfg["capital"] = 1000.0
+    cfg["max_position_fraction"] = 0.25
+    cfg["max_cost_per_contract"] = 250.0
+
+    pf = Portfolio(starting_cash=847.72, float_amount=1000.0)
+    pf.apply_fill(_fill("WINNER", 1, 2.00, 0))            # a $200 lot
+    marks = {"WINNER": 4.00}                              # marked to $400
+
+    cap = affordable_cap(cfg, pf, marks=marks)
+    assert cap == pytest.approx(211.93, abs=0.01), \
+        "the cap must match R2's basis (cash + held cost), not the marked figure"
+
+    held = {p.occ_symbol: p.cost_basis() for p in pf.open_positions}
+    account = AccountState(
+        equity=pf.float_equity(marks), cash=pf.float_cash,
+        buying_power=max(pf.float_cash, 0.0),
+        maintenance_excess=max(pf.float_cash, 0.0),
+        held_cost_by_occ=held)
+    ctx = RuleContext(account=account, config=cfg, now=OPEN, asof=OPEN.date())
+
+    # A contract priced at exactly what `affordable_cap` says can be bought:
+    # R2 must not refuse it -- that is the whole point of "rank only what you
+    # can buy". Before the fix this cap was $250, and a contract priced there
+    # is exactly the one the bug offered and R2 refused every cycle. Floored to
+    # the cent so the net debit never rounds a penny past the cap itself.
+    ask = math.floor(cap * 100.0) / 10000.0
+    q = quote(bid=ask - 0.02, ask=ask, last=ask - 0.01, occ_symbol="CANDIDATE")
+    intent = OrderIntent(legs=[Leg(quote=q, side=Side.BUY)], quantity=1,
+                         limit_price=ask, submitted_at=OPEN,
+                         profit_target=1e9, quote_age_s=60.0, underlying_age_s=5.0)
+    v = r2_max_position(intent, ctx)
+    assert v.passed, v
+
+    old_buggy_ask = 2.50   # what `affordable_cap` offered before this fix
+    bug_q = quote(bid=old_buggy_ask - 0.02, ask=old_buggy_ask,
+                 last=old_buggy_ask - 0.01, occ_symbol="CANDIDATE")
+    bug_intent = OrderIntent(legs=[Leg(quote=bug_q, side=Side.BUY)], quantity=1,
+                             limit_price=old_buggy_ask, submitted_at=OPEN,
+                             profit_target=1e9, quote_age_s=60.0, underlying_age_s=5.0)
+    assert not r2_max_position(bug_intent, ctx).passed, \
+        "the pre-fix cap ($250) must still be a contract R2 refuses on this book"

@@ -958,6 +958,21 @@ def affordable_cap(config: dict, portfolio: object | None = None,
     first cycle of a fresh process, and every test that builds a proposer
     without one. That is different from a book with nothing left in it, which
     is the case immediately below.
+
+    **The basis is the same one R2 sizes the position cap on, never more than
+    it.** Until 2026-09-24 this read ``float_equity(marks)`` alone -- marked --
+    while R2 was moved to ``min(equity, cash + held cost)`` on 2026-09-23 to
+    stop an unrealised gain from loosening the per-position cap. Left
+    unmatched, the two drifted: with one winner marked up, this function still
+    offered the marked cap, the desk's one ranked candidate for a signal spent
+    itself on a contract R2 then refused every cycle, and the cheaper
+    affordable contract behind it was never proposed -- "rank only what you can
+    buy" again, this time from the cap side rather than the ranking side.
+    Measured: an $847.72 float holding one $200 contract marked to $400 offered
+    a $250 cap while R2's basis was $212 (25% of $847.72 at cost). The lesser of
+    the two, so a drawn-down book is unaffected -- an unrealised *loss* already
+    tightens both sides immediately, which is the case the function above this
+    exists to fix.
     """
     frac = float(config["max_position_fraction"])
     hard = float(config.get("max_cost_per_contract", 1e9))
@@ -965,6 +980,7 @@ def affordable_cap(config: dict, portfolio: object | None = None,
     if portfolio is not None:
         try:
             live = float(portfolio.float_equity(marks or None))
+            live = min(live, float(portfolio.float_equity(None)))
         except Exception:
             live = base                      # never raises: a cap is not a place to fail
         else:
