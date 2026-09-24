@@ -58,18 +58,51 @@ declared set of fields, printed with the result. A hand-written second body
 would be a parallel predicate: the leg construction, the OCC round-trip guard,
 the non-standard-root refusal and the tick rounding all live in the adapter, and
 previewing anything else would prove nothing about the order that would be sent.
-When ``protect()`` lands in step 4 and builds these bodies itself, the override
-tables below are the thing to delete.
+``protect()``'s own builder, ``_protective_payload``, now exists, and P1 is
+checked against it field for field before anything is sent (exit 7 on any
+difference); the override tables below are what that check keeps honest.
 
 Exit codes
 ----------
 ``0`` the run completed and the open-order book was provably identical before
-and after. ``1`` the baseline P0 was refused, so nothing below it is
-interpretable. ``2`` credentials are missing. ``3`` the open-order book could
-not be read at one end, so "unchanged" cannot be claimed -- unknown is never
-zero and never "nothing happened". ``4`` the book *changed*: something rested
-that nobody placed, which outranks every other outcome. ``5`` the prices given
-do not describe a protective order and nothing was sent.
+and after. That alone licenses "nothing this run created is resting"; the
+printed reading says "placed nothing" only when the order history was *also*
+read at both ends and was identical, and says what was not compared when it was
+not. ``1`` the baseline P0 was refused, so nothing below it is interpretable.
+``2`` credentials are missing. ``3`` the open-order book could not be read at
+one end, so "unchanged" cannot be claimed -- unknown is never zero and never
+"nothing happened". ``4`` the open orders *or the order history* changed:
+something was placed that nobody placed, which outranks every other outcome.
+``5`` the prices, quantity or contract given cannot be built into the orders
+this run previews, and nothing was sent. ``6`` a bot holds this data directory,
+or whether one does could not be determined, and nothing was read or sent.
+``7`` the stop probe no longer equals the body ``protect()`` sends, and nothing
+was sent.
+
+What "unchanged" is measured on
+-------------------------------
+Every page of ``list_order_open`` and every page of ``list_order_history``,
+before and after, each reduced to identity and state. The open book alone was
+not enough: an order that a preview created and that then filled, was rejected
+or was cancelled between the two reads leaves no open row, and the script used
+to print "placed nothing" over it. Order history is where a terminal order
+shows up (``WebullBroker.reconcile`` reads it for the same reason). Positions
+are **not** read: the position response has never been observed from this
+account, so its identity fields would be guessed, and a fill that moves a
+position is an order the history already carries.
+
+A 200 is not an order list. A body that is not recognisably one of the shapes
+the adapter has observed (``{"data": [...]}`` and its three siblings, or a bare
+list of rows) makes that read UNKNOWN; it is never an empty book.
+
+Not while the bot is running
+----------------------------
+The fingerprint covers every order on the account, so the launchd bot's own
+DAY limits, placed and cancelled between the two reads, would read as a changed
+book -- a false accusation against the venue -- or a bot cancel could mask an
+order a preview created. The script therefore refuses, before any read or
+preview, while ``<data_dir>/tbot.lock`` is held, and also when whether it is
+held cannot be determined.
 
 Reads ``WEBULL_APP_KEY``, ``WEBULL_APP_SECRET``, ``WEBULL_ACCOUNT_ID`` and
 ``WEBULL_ENDPOINT`` from the environment or ``.env``. It never prints any of
@@ -89,6 +122,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from tbot.broker.base import BrokerError
 from tbot.broker.webull import (
     _FILLED_QTY_FIELDS,
     _ORDER_ID_FIELDS,
@@ -99,7 +133,9 @@ from tbot.broker.webull import (
 )
 from tbot.compute.repricer import round_to_tick, tick_size
 from tbot.compute.timeto import market_date
+from tbot.config import load_config
 from tbot.data.chain import OptionQuote, parse_occ_symbol
+from tbot.ops import instance_lock
 from tbot.risk.order import Leg, OrderIntent, Side
 from tbot.storage.postgres import load_dotenv
 
@@ -131,6 +167,8 @@ EXIT_NO_CREDENTIALS = 2
 EXIT_BOOK_UNKNOWN = 3
 EXIT_BOOK_CHANGED = 4
 EXIT_UNUSABLE_PRICES = 5
+EXIT_BOT_RUNNING = 6
+EXIT_PROBE_DRIFT = 7
 
 BASELINE = "P0"
 
@@ -199,9 +237,15 @@ def protective_prices(entry_limit: float, stop: float | None,
                       stop_limit: float | None) -> tuple[float, float]:
     """The trigger and the offer for a protective sell, on the tick grid.
 
-    Both round **down**, which is the direction that fills for a sell. The
-    defaults are a minus-50% trigger and an offer one tick beneath it; neither is a
-    rule, and neither is read by anything but this script.
+    Rounded the way ``WebullBroker._protective_payload`` -- the body
+    ``protect()`` sends -- rounds them, because previewing any other price
+    proves nothing about the order that would rest. The offer rounds **down**,
+    the direction that fills for a sell. The trigger rounds **up**, the
+    direction that fires sooner. It used to round down as well, so ``--stop
+    0.715`` previewed 0.71 while ``protect()`` would send 0.72. The defaults are
+    a minus-50% trigger (half the entry, rounded down) and an offer one tick
+    beneath the trigger; neither is a rule, and neither is read by anything but
+    this script.
 
     Two refusals, both before anything is sent:
 
@@ -209,30 +253,38 @@ def protective_prices(entry_limit: float, stop: float | None,
       triggers and then offers, so on a sell an offer above the trigger can
       never fill at the moment it fires -- the order would rest unfilled by
       construction, which is protection that is decorative.
-    * a price that is not a positive finite number is not a price. A preview
-      refused for arithmetic would be recorded as the venue refusing the order
-      *type*, which is the uninterpretable answer this whole step exists to
-      avoid.
+    * a price that is not a positive finite number is not a price -- checked
+      on the entry limit too, and on both prices again **after** rounding,
+      because ``0.004`` is positive and rounds to ``0.00``, and ``inf`` does
+      not round at all (``OverflowError``). A preview refused for arithmetic
+      would be recorded as the venue refusing the order *type*, which is the
+      uninterpretable answer this whole step exists to avoid.
 
     Rounding matters for the same reason it matters in the engine: US options
     tick at $0.01 below $3.00 and $0.05 at or above (EC-19), and ``0.29 / 0.01``
     is 28.999999999999996 in binary floating point, which once took an on-tick
     $0.29 sell limit to $0.28.
     """
+    _require_price("entry limit", entry_limit)
     if stop is None:
         stop = round_to_tick(entry_limit * _DEFAULT_STOP_FRACTION, "down")
+    _require_price("stop", stop)
+    stop = _require_price("stop", round_to_tick(stop, "up"))
     if stop_limit is None:
         stop_limit = round_to_tick(stop - tick_size(stop), "down")
-    for label, value in (("stop", stop), ("stop limit", stop_limit)):
-        if not math.isfinite(value) or value <= 0:
-            raise ValueError(f"{label} {value!r} is not a price; nothing was sent")
-    stop = round_to_tick(stop, "down")
-    stop_limit = round_to_tick(stop_limit, "down")
+    _require_price("stop limit", stop_limit)
+    stop_limit = _require_price("stop limit", round_to_tick(stop_limit, "down"))
     if stop_limit > stop:
         raise ValueError(
             f"a protective sell cannot offer at {stop_limit:.2f} above its own "
             f"trigger at {stop:.2f}: it would rest unfilled the moment it fired")
     return stop, stop_limit
+
+
+def _require_price(label: str, value: float) -> float:
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{label} {value!r} is not a price; nothing was sent")
+    return value
 
 
 def probe_body(bases: Mapping[str, Mapping[str, Any]], probe: Probe) -> dict[str, Any]:
@@ -332,9 +384,103 @@ def run_probe(api: Any, account_id: str, body: Mapping[str, Any],
     return ProbeResult(probe, sent, ACCEPTED, status, _summarise(parsed), parsed)
 
 
+_ORDER_LIST_FIELDS = ("orders", "data", "items", "order_list")
+"""The wrappers ``WebullBroker._order_rows`` knows, and no fifth."""
+
+_MAX_PAGES = 50
+"""More pages than this is a paging loop, or a book no hand-run preview should
+be certifying; either way the read is UNKNOWN."""
+
+_PAGING_WORDS = ("pagination", "next", "has_more", "hasmore")
+
+
+def _is_order_list(body: Any) -> bool:
+    """Whether a 200 body is recognisably an order list, empty or not.
+
+    ``_order_rows`` answers ``[]`` for any mapping it does not recognise. Here
+    that turned a ``{"code": "SESSION_EXPIRED"}`` on HTTP 200 into "no open
+    orders" at both ends, and the script printed "this run placed nothing" on
+    two reads that never returned an order list.
+    """
+    if isinstance(body, list):
+        return all(isinstance(r, Mapping) for r in body)
+    if not isinstance(body, Mapping):
+        return False
+    for key in _ORDER_LIST_FIELDS:
+        value = body.get(key)
+        if isinstance(value, list):
+            return all(isinstance(r, Mapping) for r in value)
+        if isinstance(value, Mapping):
+            return True
+    return False
+
+
+def _next_page(body: Any) -> str | None:
+    """The key for the next page, or ``None`` on the last one.
+
+    The SDK documents ``pagination_key`` as coming "from the previous page
+    response; not returned on the last page". Where in the response it sits has
+    not been observed from this account -- every live read so far was a single
+    empty page -- so it is read at the top level, and any *other* truthy
+    paging-shaped field is a protocol this code cannot follow. That raises, and
+    the read is UNKNOWN rather than a first page mistaken for the book.
+    """
+    if not isinstance(body, Mapping):
+        return None
+    for name, value in body.items():
+        lowered = str(name).lower()
+        if (name != "pagination_key" and value
+                and any(word in lowered for word in _PAGING_WORDS)):
+            raise ValueError(f"an unfamiliar paging field {name!r} is set")
+    key = body.get("pagination_key")
+    return str(key) if key else None
+
+
+def _read_orders(broker: WebullBroker, label: str,
+                 call: Any) -> list[Mapping[str, Any]] | None:
+    """Every page of one order list, or ``None`` when any page is unreadable."""
+    rows: list[Mapping[str, Any]] = []
+    seen: set[str] = set()
+    key: str | None = None
+    try:
+        for _ in range(_MAX_PAGES):
+            body = broker._body(call(key))
+            if not _is_order_list(body):
+                shape = (sorted(map(str, body)) if isinstance(body, Mapping)
+                         else type(body).__name__)
+                print(f"  the {label} answered with something that is not an "
+                      f"order list ({shape}): UNKNOWN, not empty")
+                return None
+            rows.extend(broker._order_rows(body))
+            key = _next_page(body)
+            if key is None:
+                return rows
+            if key in seen:
+                print(f"  the {label} repeated a pagination key: UNKNOWN")
+                return None
+            seen.add(key)
+    except Exception as exc:
+        print(f"  the {label} could not be read: {type(exc).__name__}: {exc}")
+        return None
+    print(f"  the {label} ran past {_MAX_PAGES} pages: UNKNOWN")
+    return None
+
+
+def _fingerprint(rows: Sequence[Mapping[str, Any]]) -> tuple[str, ...]:
+    out = []
+    for row in rows:
+        out.append("|".join((
+            _text(row, ("client_order_id", "clientOrderId")) or "?",
+            _text(row, _ORDER_ID_FIELDS) or "?",
+            (_text(row, _STATUS_FIELDS) or "?").upper(),
+            _text(row, _FILLED_QTY_FIELDS) or "?",
+        )))
+    return tuple(sorted(out))
+
+
 def open_order_fingerprint(broker: WebullBroker,
                            account_id: str) -> tuple[str, ...] | None:
-    """The venue's open orders, reduced to what "unchanged" has to mean.
+    """The venue's open orders, every page, reduced to what "unchanged" means.
 
     Identity and state, not the whole row: a venue is free to restamp an
     ``updated_time`` on a row nobody touched, and a fingerprint that moved for
@@ -346,21 +492,34 @@ def open_order_fingerprint(broker: WebullBroker,
     ``None`` is UNKNOWN and is never an empty tuple. An empty tuple is the
     positive claim that this account has no open orders.
     """
-    try:
-        rows = broker._order_rows(
-            broker._body(broker._api().list_order_open(account_id)))
-    except Exception as exc:
-        print(f"  the open-order list could not be read: {type(exc).__name__}: {exc}")
-        return None
-    out = []
-    for row in rows:
-        out.append("|".join((
-            _text(row, ("client_order_id", "clientOrderId")) or "?",
-            _text(row, _ORDER_ID_FIELDS) or "?",
-            (_text(row, _STATUS_FIELDS) or "?").upper(),
-            _text(row, _FILLED_QTY_FIELDS) or "?",
-        )))
-    return tuple(sorted(out))
+    def call(key: str | None) -> Any:
+        # `_api()` inside the call, so a client that cannot be built is an
+        # unreadable book rather than an exception out of the fingerprint.
+        api = broker._api()
+        if key is None:
+            return api.list_order_open(account_id)
+        return api.list_order_open(account_id, pagination_key=key)
+
+    rows = _read_orders(broker, "open-order list", call)
+    return None if rows is None else _fingerprint(rows)
+
+
+def order_history_fingerprint(broker: WebullBroker,
+                              account_id: str) -> tuple[str, ...] | None:
+    """The order history, every page, fingerprinted like the open book.
+
+    This is where an order that was placed and then filled, rejected or
+    cancelled between the two reads shows up; the open book cannot see it.
+    Called with no time window, exactly as ``reconcile`` calls it live.
+    """
+    def call(key: str | None) -> Any:
+        api = broker._api()
+        if key is None:
+            return api.list_order_history(account_id)
+        return api.list_order_history(account_id, pagination_key=key)
+
+    rows = _read_orders(broker, "order history", call)
+    return None if rows is None else _fingerprint(rows)
 
 
 def compare_book(before: tuple[str, ...] | None,
@@ -376,6 +535,10 @@ class Experiment:
     before: tuple[str, ...] | None
     after: tuple[str, ...] | None
     book: str
+    history: str = BOOK_UNKNOWN
+    """Order history, before against after. UNKNOWN withdraws "placed nothing"."""
+    interrupted: str | None = None
+    """What stopped the run early, or ``None`` when every probe answered."""
 
 
 def run_experiment(broker: WebullBroker, account_id: str,
@@ -400,11 +563,20 @@ def run_experiment(broker: WebullBroker, account_id: str,
               "book afterwards would prove nothing. Nothing was sent.")
         return Experiment((), None, None, BOOK_UNKNOWN)
     print(f"  {len(before)} open order(s)")
+    # Read, not gated on. An unreadable history leaves the open book's
+    # comparison intact and withdraws only the broader "placed nothing" claim,
+    # which `interpret` then says in so many words.
+    history_before = order_history_fingerprint(broker, account_id)
+    if history_before is not None:
+        print(f"  {len(history_before)} order(s) in the history")
 
     api = broker._api()
     results: list[ProbeResult] = []
+    current: Probe | None = None
+    aborted: BaseException | None = None
     try:
         for probe in probes:
+            current = probe
             body = probe_body(bases, probe)
             print(f"\n{probe.name}: {probe.question}")
             print(json.dumps(body, indent=2))
@@ -413,21 +585,49 @@ def run_experiment(broker: WebullBroker, account_id: str,
                   f"{'HTTP ' + str(result.status_code) if result.status_code else ''} "
                   f"{result.detail}")
             results.append(result)
-    finally:
-        # ALWAYS, and this is the whole point of the block.
-        #
-        # Previews have already been sent by the time anything in that loop can
-        # raise. Without the finally the second book read never happens,
-        # compare_book never runs, and the operator gets a bare traceback
-        # instead of this script's own verdict -- on the one question that
-        # outranks every other here, which is whether the account changed.
-        #
-        # "Unknown" is never "unchanged": a run that cannot read the book at
-        # one end says so and exits non-zero, rather than reporting a clean
-        # comparison it did not make.
-        print("\nreading the venue's open orders again ...")
-        after = open_order_fingerprint(broker, account_id)
-    return Experiment(tuple(results), before, after, compare_book(before, after))
+    except BaseException as exc:
+        # Re-raised below, AFTER the verdict. Ctrl-C during a slow preview is a
+        # BaseException, which run_probe deliberately does not catch.
+        aborted = exc
+
+    # ALWAYS, and this is the whole point of the block.
+    #
+    # Previews have already been sent by the time anything in that loop can
+    # raise. Without this the second book read never happens, compare_book
+    # never runs, and the operator gets a bare traceback instead of this
+    # script's own verdict -- on the one question that outranks every other
+    # here, which is whether the account changed. This used to be a `finally`,
+    # which did read the book again and then let the exception carry the
+    # reading away unprinted.
+    #
+    # "Unknown" is never "unchanged": a run that cannot read the book at one
+    # end says so and exits non-zero, rather than reporting a clean comparison
+    # it did not make.
+    print("\nreading the venue's open orders and order history again ...")
+    after = open_order_fingerprint(broker, account_id)
+    history_after = order_history_fingerprint(broker, account_id)
+    interrupted = None
+    if aborted is not None:
+        interrupted = (
+            f"during {current.name if current is not None else 'setup'}, after "
+            f"{len(results)} of {len(probes)} previews had answered: "
+            f"{type(aborted).__name__}: {aborted}")
+    exp = Experiment(tuple(results), before, after, compare_book(before, after),
+                     compare_book(history_before, history_after), interrupted)
+    if aborted is not None:
+        print(f"\nTHE RUN WAS INTERRUPTED {interrupted}")
+        print_verdict(exp)
+        raise aborted
+    return exp
+
+
+def print_verdict(exp: Experiment) -> None:
+    """The table and the reading, for a run that is not going to return."""
+    print()
+    print(render_table(exp))
+    print()
+    for line in interpret(exp):
+        print(f"* {line}")
 
 
 def _cell(body: Mapping[str, Any], key: str) -> str:
@@ -464,6 +664,7 @@ def render_table(exp: Experiment) -> str:
         lines.append(f"  {r.probe.name}  {r.probe.question}")
     lines.append("")
     lines.append(f"open-order book across the run: {exp.book}")
+    lines.append(f"order history across the run: {exp.history}")
     return "\n".join(lines)
 
 
@@ -547,6 +748,11 @@ def interpret(exp: Experiment) -> list[str]:
                    "refused, which settles the contradiction on that page in "
                    "favour of the sentence that says MARKET is unsupported."))
 
+    if exp.interrupted is not None:
+        lines.append(
+            f"This run was INTERRUPTED {exp.interrupted}. The probe in flight "
+            f"may have reached the venue; the readings below were taken after "
+            f"it.")
     if exp.book == BOOK_CHANGED:
         lines.append(
             "THE OPEN-ORDER BOOK CHANGED ACROSS THIS RUN. Something rested that "
@@ -559,16 +765,31 @@ def interpret(exp: Experiment) -> list[str]:
             "it is UNKNOWN whether anything was placed -- which is not the same "
             "as nothing having been. Read the account by hand before treating "
             "any answer above as evidence.")
+    elif exp.history == BOOK_CHANGED:
+        lines.append(
+            "THE ORDER HISTORY CHANGED ACROSS THIS RUN while the open orders "
+            "did not: an order was placed and then filled, rejected or "
+            "cancelled between the two reads. Go and look at the account's "
+            "orders and positions by hand now. Nothing else in this output "
+            "matters until that is explained.")
+    elif exp.history == BOOK_UNKNOWN:
+        lines.append(
+            "The open-order book was identical before and after, so nothing "
+            "this run could have created is resting. The order history could "
+            "not be read at one end, so an order placed and then filled, "
+            "rejected or cancelled between the reads is not ruled out: this "
+            "run is not evidence that nothing was placed. Read the account's "
+            "order history by hand.")
     else:
         lines.append(
-            "The open-order book was identical before and after, so this run "
-            "placed nothing.")
+            "The open orders and the order history were both identical before "
+            "and after, so this run placed nothing.")
     return lines
 
 
 def exit_code(exp: Experiment) -> int:
     """The book outranks the answers, because it is the part about money."""
-    if exp.book == BOOK_CHANGED:
+    if exp.book == BOOK_CHANGED or exp.history == BOOK_CHANGED:
         return EXIT_BOOK_CHANGED
     if exp.book == BOOK_UNKNOWN:
         return EXIT_BOOK_UNKNOWN
@@ -591,6 +812,104 @@ def _default_occ() -> str:
     return f"TSLA{friday:%y%m%d}C00400000"
 
 
+def _configured_data_dir() -> str | None:
+    """The bot's data directory from the configuration, or ``None`` if unreadable."""
+    try:
+        return str(load_config()["data_dir"])
+    except Exception as exc:
+        print(f"  the configuration could not be read: {type(exc).__name__}: {exc}")
+        return None
+
+
+def bot_holding_the_account(data_dirs: Sequence[str | None]) -> str | None:
+    """Why this run must not start, or ``None`` when no bot holds these directories.
+
+    ``instance_lock.peek`` answers FREE, HELD or UNDETERMINED, and only FREE
+    lets the run proceed: "I could not tell whether a bot is running" leads to
+    the same false verdict as a bot that is, so it is refused the same way. A
+    directory the configuration could not name is UNDETERMINED too.
+    """
+    for data_dir in dict.fromkeys(data_dirs):
+        if data_dir is None:
+            return "the data directory could not be determined"
+        seen = instance_lock.peek(data_dir)
+        if seen.state != instance_lock.FREE:
+            return f"{data_dir}: {seen.describe()}"
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class Bodies:
+    bases: Mapping[str, Mapping[str, Any]]
+    protective: Mapping[str, Any]
+    """``_protective_payload``'s body -- what ``protect()`` would rest -- under
+    the same client order id as the protect base. P1 must equal it."""
+
+
+def build_bodies(broker: WebullBroker, occ: str, *, entry_limit: float,
+                 stop: float, offer: float, quantity: int) -> Bodies:
+    """The adapter's bodies for this run, built by the adapter and nobody else.
+
+    ``_order_payload`` builds the two bases, so what is previewed is exactly
+    what would be placed; a hand-written body here would be a parallel
+    predicate and could drift from the one that trades. ``_protective_payload``
+    builds the standing sell, and the stop probe is checked against it by
+    :func:`drift_from_protect` -- the check whose absence let P1 preview a stop
+    rounded the other way from the one ``protect()`` sends.
+
+    The quote carries the contract and the operator's limit and nothing else:
+    sizes are None because none were read, and the greeks are zero because
+    they are not used to build an order. Nothing downstream sees it -- it
+    exists only so ``_order_payload`` has the shape it takes in the engine.
+    """
+    root, expiry, right, strike = parse_occ_symbol(occ)
+
+    def _quote(price: float) -> OptionQuote:
+        return OptionQuote(
+            occ_symbol=occ, root=root, expiry=expiry, right=right, strike=strike,
+            bid=price, ask=price, bid_size=None, ask_size=None,
+            last=price, volume=0.0, open_interest=0.0, iv=0.0,
+            delta=0.0, gamma=0.0, theta=0.0, vega=0.0,
+            volume_known=False, open_interest_known=False,
+        )
+
+    entry = OrderIntent(legs=[Leg(quote=_quote(entry_limit), side=Side.BUY)],
+                        quantity=quantity, limit_price=entry_limit,
+                        submitted_at=dt.datetime.now(dt.UTC))
+    protect = OrderIntent(legs=[Leg(quote=_quote(offer), side=Side.SELL)],
+                          quantity=quantity, limit_price=offer,
+                          submitted_at=dt.datetime.now(dt.UTC))
+    # Placeholder client order ids, 32 characters like every other one this
+    # adapter sends. Deliberately *not* the sha256("protect|...") identity the
+    # standing sell will use: that id names a real resting order against a real
+    # position, and minting one here would put a string at the venue's preview
+    # endpoint that a later reconcile could mistake for an order it placed.
+    protect_coid = "protect" + "0" * 25
+    bases = {
+        BASE_ENTRY: broker._order_payload(entry, "preview" + "0" * 25),
+        BASE_PROTECT: broker._order_payload(protect, protect_coid),
+    }
+    protective = broker._protective_payload(
+        broker._protective_contract(occ), protect_coid, quantity, stop, offer)
+    return Bodies(bases, protective)
+
+
+def drift_from_protect(bases: Mapping[str, Mapping[str, Any]],
+                       probes: Sequence[Probe],
+                       protective: Mapping[str, Any]) -> set[str]:
+    """The fields in which P1 differs from the body ``protect()`` sends.
+
+    Empty is the only answer that lets the run proceed. P1 is the question
+    "does this account accept the standing sell", and it is only that question
+    while it is that body; a difference in any field -- the stop's rounding
+    direction was the first -- makes it a question about an order nobody sends.
+    """
+    p1 = next(p for p in probes if p.name == "P1")
+    body = probe_body(bases, p1)
+    return {k for k in set(body) | set(protective)
+            if body.get(k) != protective.get(k)}
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--occ", default=None, help="OCC symbol to preview")
@@ -605,7 +924,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--quantity", type=int, default=1)
     args = ap.parse_args(argv)
 
+    # The data directory as the bot itself would resolve it: `app.build` reads
+    # the configuration BEFORE `.env`, so read it both ways and check both.
+    dirs = [_configured_data_dir()]
     load_dotenv()
+    dirs.append(_configured_data_dir())
     creds = webull_credentials(os.environ)
     if creds is None:
         print("WEBULL_APP_KEY, WEBULL_APP_SECRET and WEBULL_ACCOUNT_ID must all "
@@ -613,13 +936,25 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_NO_CREDENTIALS
 
     try:
+        if args.quantity < 1:
+            raise ValueError(f"quantity {args.quantity} is not an order size")
         stop, offer = protective_prices(args.limit, args.stop, args.stop_limit)
-    except ValueError as exc:
+        occ = args.occ or _default_occ()
+        root, expiry, right, strike = parse_occ_symbol(occ)
+    except (ValueError, OverflowError) as exc:
         print(f"REFUSED before anything was sent: {exc}")
         return EXIT_UNUSABLE_PRICES
 
-    occ = args.occ or _default_occ()
-    root, expiry, right, strike = parse_occ_symbol(occ)
+    # Before any read or preview. The fingerprint covers every order on the
+    # account, so a bot trading it between the two reads makes the verdict a
+    # statement about the bot rather than about preview_order.
+    running = bot_holding_the_account(dirs)
+    if running is not None:
+        print(f"REFUSED before anything was read or sent: a bot may be trading "
+              f"this account ({running}). Its own orders would move the book "
+              f"this run compares. Stop it first, or run this where it is not.")
+        return EXIT_BOT_RUNNING
+
     print(f"endpoint {creds['endpoint']}  region {creds['region']}  "
           f"account <redacted>")
     print(f"contract {occ}  =  {root} {expiry} {strike:g} "
@@ -628,43 +963,22 @@ def main(argv: list[str] | None = None) -> int:
           f"offering at {offer:.2f}  quantity {args.quantity}")
 
     broker = WebullBroker(**creds)
-
-    # The adapter's own payload builder, so what is previewed is exactly what
-    # would be placed. A second hand-written body here would be a parallel
-    # predicate and could drift from the one that trades.
-    #
-    # The quote carries the contract and the operator's limit and nothing else:
-    # sizes are None because none were read, and the greeks are zero because
-    # they are not used to build an order. Nothing downstream sees it -- it
-    # exists only so `_order_payload` has the shape it takes in the engine.
-    def _quote(price: float) -> OptionQuote:
-        return OptionQuote(
-            occ_symbol=occ, root=root, expiry=expiry, right=right, strike=strike,
-            bid=price, ask=price, bid_size=None, ask_size=None,
-            last=price, volume=0.0, open_interest=0.0, iv=0.0,
-            delta=0.0, gamma=0.0, theta=0.0, vega=0.0,
-            volume_known=False, open_interest_known=False,
-        )
-
-    entry = OrderIntent(legs=[Leg(quote=_quote(args.limit), side=Side.BUY)],
-                        quantity=args.quantity, limit_price=args.limit,
-                        submitted_at=dt.datetime.now(dt.UTC))
-    protect = OrderIntent(legs=[Leg(quote=_quote(offer), side=Side.SELL)],
-                          quantity=args.quantity, limit_price=offer,
-                          submitted_at=dt.datetime.now(dt.UTC))
-    # Placeholder client order ids, 32 characters like every other one this
-    # adapter sends. Deliberately *not* the sha256("protect|...") identity the
-    # standing sell will use: that id names a real resting order against a real
-    # position, and minting one here would put a string at the venue's preview
-    # endpoint that a later reconcile could mistake for an order it placed.
-    bases = {
-        BASE_ENTRY: broker._order_payload(entry, "preview" + "0" * 25),
-        BASE_PROTECT: broker._order_payload(protect, "protect" + "0" * 25),
-    }
+    try:
+        built = build_bodies(broker, occ, entry_limit=args.limit, stop=stop,
+                             offer=offer, quantity=args.quantity)
+    except (ValueError, OverflowError, BrokerError) as exc:
+        print(f"REFUSED before anything was sent: {exc}")
+        return EXIT_UNUSABLE_PRICES
+    probes = build_probes(built.protective["stop_price"])
+    drift = drift_from_protect(built.bases, probes, built.protective)
+    if drift:
+        print(f"REFUSED before anything was sent: the stop probe P1 differs from "
+              f"the body protect() sends in {sorted(drift)}. Previewing it would "
+              f"measure an order nobody places.")
+        return EXIT_PROBE_DRIFT
 
     print("\nasking the venue to preview five bodies -- nothing is placed ...")
-    exp = run_experiment(broker, creds["account_id"], bases,
-                         build_probes(f"{stop:.2f}"))
+    exp = run_experiment(broker, creds["account_id"], built.bases, probes)
     print()
     print(render_table(exp))
     print()
