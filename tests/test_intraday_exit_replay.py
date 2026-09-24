@@ -106,7 +106,7 @@ def test_the_replay_buys_at_the_ask_and_sells_at_the_bid(tmp_path):
     ``test_the_mid_to_mid_giveback_is_measured_rather_than_asserted_in_prose``.
     """
     result = _run(tmp_path, [
-        _row(0, 1, 0.98, 1.00),                    # entry decided here
+        _row(0, 1, 0.99, 1.01),                    # entry decided here, at the limit it fills at
         _row(1, 1, 0.99, 1.01),                    # BUY fills at 1.01, the ask
         _row(2, 1, 1.60, 1.64),                    # +60% on the mid -> TARGET
         _row(3, 1, 1.55, 1.59),                    # SELL fills at 1.55, the bid
@@ -134,7 +134,7 @@ def test_a_decision_on_this_minute_never_fills_on_this_minute(tmp_path):
     filled on that same 1.60 bid books the best price of the move, every time.
     """
     result = _run(tmp_path, [
-        _row(0, 1, 0.98, 1.00),
+        _row(0, 1, 0.99, 1.01),
         _row(1, 1, 0.99, 1.01),
         _row(2, 1, 1.60, 1.64),                    # the target is SEEN here ...
         _row(3, 1, 1.55, 1.59),                    # ... and FILLED here
@@ -169,7 +169,7 @@ def test_the_replay_calls_the_live_should_exit_rather_than_a_copy_of_it(tmp_path
     replay_mod.should_exit = spy
     try:
         _run(tmp_path, [
-            _row(0, 1, 0.98, 1.00),
+            _row(0, 1, 0.99, 1.01),
             _row(1, 1, 0.99, 1.01),
             _row(2, 1, 1.60, 1.64),
             _row(3, 1, 1.55, 1.59),
@@ -195,7 +195,7 @@ def test_the_stop_is_measured_on_a_price_the_position_can_be_sold_at(tmp_path):
     """
     # mid 0.53 is -47.5% on a 1.01 entry; the bid at 0.48 is -52.5%.
     result = _run(tmp_path, [
-        _row(0, 1, 0.98, 1.00),
+        _row(0, 1, 0.99, 1.01),
         _row(1, 1, 0.99, 1.01),
         _row(2, 1, 0.48, 0.58),
         _row(3, 1, 0.47, 0.57),
@@ -230,7 +230,7 @@ def test_an_exit_with_no_bid_to_sell_into_is_not_booked_as_a_fill(tmp_path):
     market has gone away.
     """
     result = _run(tmp_path, [
-        _row(0, 1, 0.98, 1.00),
+        _row(0, 1, 0.99, 1.01),
         _row(1, 1, 0.99, 1.01),
         _row(2, 1, None, 1.05),                     # no mid -> UNPRICEABLE
         _row(3, 1, None, 1.05),                     # still nothing to sell into
@@ -570,7 +570,7 @@ def test_the_end_of_data_flatten_never_sells_on_the_minute_the_buy_filled(
     never closed, which is what it is.
     """
     result = _run(tmp_path, [
-        _row(0, 1, 0.98, 1.00),                     # entry decided here
+        _row(0, 1, 0.99, 1.01),                     # entry decided here
         _row(1, 1, 0.99, 1.01),                     # BUY fills -- and the file ends
     ])
     assert result.trades == [], (
@@ -590,14 +590,14 @@ def test_a_data_end_close_is_not_counted_as_a_win_or_a_loss(tmp_path):
     break-even and the margin.
     """
     result = _run(tmp_path, [
-        _row(0, 1, 0.98, 1.00),
+        _row(0, 1, 0.99, 1.01),
         _row(1, 1, 0.99, 1.01),                     # BUY at 1.01
-        _row(2, 1, 1.60, 1.64),                     # the file ends here
+        _row(2, 1, 1.16, 1.24),                     # up, but under the 50% target -- the file ends here
     ])
     trade, = result.trades
     assert trade.exit_reason == DATA_END
     assert trade.held_minutes == pytest.approx(1.0)
-    assert trade.pnl > 50.0                          # a healthy win, on paper
+    assert trade.pnl > 10.0                          # a healthy win, on paper
 
     report = summarise(result.trades, sessions=(SESSION,), config=CFG)
     assert report.n_trades == 0
@@ -627,7 +627,7 @@ def test_an_exit_that_could_not_fill_does_not_keep_its_original_reason(tmp_path)
     13:34 against a market with no mid, is UNPRICEABLE.
     """
     result = _run(tmp_path, [
-        _row(0, 1, 0.98, 1.00),
+        _row(0, 1, 0.99, 1.01),
         _row(1, 1, 0.99, 1.01),                     # BUY at 1.01
         _row(2, 1, 0.48, 0.52),                     # -52% on the bid -> STOP
         _row(3, 1, None, 1.05),                     # no bid: the exit cannot fill
@@ -662,7 +662,7 @@ def test_every_open_position_is_put_to_should_exit_on_every_minute(tmp_path):
     replay_mod.should_exit = counting
     try:
         result = _run(tmp_path, [
-            _row(0, 1, 0.98, 1.00),
+            _row(0, 1, 0.99, 1.01),
             _row(1, 1, 0.99, 1.01),                 # BUY fills on 13:32
             _row(2, 1, 0.48, 0.52),                 # STOP decided on 13:33
             _row(3, 1, None, 1.05),                 # no fill -- and re-decided
@@ -798,7 +798,7 @@ def test_fees_are_the_measured_rate_not_the_old_one(tmp_path):
     assert sched.buy_fees(1) != pytest.approx(0.0375)
 
     result = _run(tmp_path, [
-        _row(0, 1, 0.98, 1.00),
+        _row(0, 1, 0.99, 1.01),
         _row(1, 1, 0.99, 1.01),
         _row(2, 1, 1.60, 1.64),
         _row(3, 1, 1.55, 1.59),
@@ -809,11 +809,14 @@ def test_fees_are_the_measured_rate_not_the_old_one(tmp_path):
 
 
 def test_the_break_even_floor_needs_no_contract_identity_at_all(tmp_path):
-    """``0.5 + c/P`` is two prices, so it is the one thing the cache can answer.
+    """``loss / (win + loss)`` is two prices, so it is the one thing the cache
+    can answer.
 
-    A $1.00 ask with a $0.02 spread and $0.12 of round-trip fees needs
-    0.5 + 2.12/100 = 52.1% of trades to win before the exit ladder's own
-    geometry breaks even.
+    A $1.00 ask, a $0.02 spread (so a $1.00 exit half-spread) and the round-trip
+    fees give ``win = 0.5*100 - 1.0 - fees`` and ``loss = 0.5*100 + fees`` at the
+    shipped 0.5/0.5 geometry, so the break-even is ``loss / (win + loss))``. Only
+    the EXIT half-spread is an extra cost -- the entry half is already inside the
+    $1.00 ask this is measured from.
     """
     floor = measure_break_even_floor(
         _session(tmp_path, [_row(0, 1, 0.98, 1.00), _row(1, 1, 0.98, 1.00)]),
@@ -821,8 +824,10 @@ def test_the_break_even_floor_needs_no_contract_identity_at_all(tmp_path):
     assert floor.eligible_contract_minutes == 2
     assert floor.distinct_eligible_contracts == 1
     fees = schedule_for(SESSION).buy_fees(1) + schedule_for(SESSION).sell_fees(1, 100.0)
-    assert floor.p50 == pytest.approx(0.5 + (2.0 + fees) / 100.0)
-    assert 0.52 < floor.p50 < 0.53
+    win = 0.5 * 100.0 - 1.0 - fees
+    loss = 0.5 * 100.0 + fees
+    assert floor.p50 == pytest.approx(loss / (win + loss))
+    assert 0.50 < floor.p50 < 0.51
 
 
 def test_the_mid_to_mid_giveback_is_measured_rather_than_asserted_in_prose(
@@ -1138,25 +1143,344 @@ def test_with_no_theta_the_decay_guard_closes_everything_at_66_minutes(tmp_path)
 def test_every_divergence_from_the_live_path_is_stated_on_the_result(tmp_path):
     """Where the replay cannot mirror live it says so, rather than differing.
 
-    Ten of them now, and the count is not written here as a literal: it is
-    ``len(_GATE_NOTES)`` plus the six divergences that are not about a rule, so
-    a gate note added without a divergence fails this instead of quietly
-    shortening the list. The two that matter most are that the entry is
-    unselected and that these quotes are not the 900-second-old book the live
-    bot decides on.
+    Twelve of them now, and the count is not written here as a literal: it is
+    ``len(_GATE_NOTES)`` plus the eight divergences that are not about a rule
+    (the theta charge, the live decay-ceiling filter this replay does not
+    apply, the engine's kill switch/drawdown/cooling-off gates, and the four
+    that were already here), so a gate note added without a divergence fails
+    this instead of quietly shortening the list. The two that matter most are
+    that the entry is unselected and that these quotes are not the
+    900-second-old book the live bot decides on.
     """
     result = _run(tmp_path, [_row(0, 1, 0.98, 1.00), _row(1, 1, 0.99, 1.01)])
     assert result.divergences == DIVERGENCES
-    assert len(DIVERGENCES) == len(replay_mod._GATE_NOTES) + 6, (
+    assert len(DIVERGENCES) == len(replay_mod._GATE_NOTES) + 8, (
         "a gate note was added or removed without the divergence list moving "
         "with it")
     joined = " ".join(DIVERGENCES)
     for expected in ("neutral by construction", "open-interest", "delta band",
                      "theta=None", "65.7 trading minutes", "900 seconds old",
-                     "T+1", "data_end", "not the live account"):
+                     "T+1", "data_end", "not the live account",
+                     "decay exceeds theta_budget", "_kill_switch",
+                     "_cooling_off"):
         assert expected in joined, f"no divergence mentions {expected!r}"
     report = summarise(result.trades, sessions=(SESSION,), config=CFG)
     assert report.divergences == DIVERGENCES
+
+
+# =============================================================================
+# W6-12: survivors[53..69] of docs/audit/BLIND-RUN-BCD-W6.json (unit
+# "replay-exit", index 0..16). Each test below is named after the finding it
+# closes.
+# =============================================================================
+
+def test_a_buy_limit_never_fills_above_the_price_it_was_approved_at(tmp_path):
+    """A buy limit approved at ask 1.00 must never fill above it.
+
+    ``pending_entry`` used to carry only ``(iid, identity)``: the approved
+    limit was gone by the fill minute, and the fill loop bought at whatever
+    the next minute's ask happened to be. A live-cache probe found 6 of 7
+    fills above their approved limit, e.g. a $1.40 limit filled at $1.66.
+    CLAUDE.md: limit orders only.
+    """
+    result = _run(tmp_path, [
+        _row(0, 1, 0.98, 1.00),      # approved here, limit = 1.00
+        _row(1, 1, 1.10, 1.12),      # the ask jumped; the file ends here
+    ])
+    assert result.unclosed == 0, (
+        "a buy limit approved at 1.00 filled at a higher ask and now sits "
+        "open, unclosed")
+
+
+def test_the_live_decay_ceiling_filter_is_disclosed_as_a_divergence():
+    """``app._candidate_universe`` refuses every contract on assumed decay alone.
+
+    ``theta_budget * SESSION_HOURS / max_hold_hours`` = 65% of premium a day
+    at the shipped defaults, and cbbo-1m's ``assumed_daily_decay`` charge is
+    118.8% -- above it for every contract carried here. The live filter would
+    refuse every contract this replay ranks, and nothing said so.
+    """
+    joined = " ".join(DIVERGENCES)
+    assert "decay exceeds theta_budget*SESSION_HOURS/max_hold_hours" in joined
+    assert "65%" in joined
+
+
+def test_an_entry_never_fills_against_an_ask_with_nothing_displayed(tmp_path):
+    """The entry fill loop re-checked affordability at T+1 but never size.
+
+    A candidate approved against a sized ask can have that size vanish by the
+    fill minute -- cap at displayed size, or it is not a fill any venue would
+    give.
+    """
+    result = _run(tmp_path, [
+        _row(0, 1, 0.98, 1.00),
+        _row(1, 1, 0.98, 1.00, asz=0),   # same price, but nothing offered
+    ])
+    assert result.unclosed == 0, (
+        "a buy filled against an ask with zero displayed size")
+
+
+def test_an_exit_never_fills_against_a_bid_with_nothing_displayed(tmp_path):
+    """A ladder decision must not fill against a bid with zero displayed size.
+
+    The entry side already refused an ask with zero size; the exit fill loop
+    trusted the bid's PRICE without ever checking its SIZE, so a stop or a
+    target could "fill" against a bid nothing was actually offered on.
+    """
+    result = _run(tmp_path, [
+        _row(0, 1, 0.98, 1.00),
+        _row(1, 1, 0.98, 1.00),                       # BUY fills
+        _row(2, 1, 0.30, 0.34),                        # -70% -> STOP decided
+        _row(3, 1, 0.30, 0.34, bsz=0),                 # nothing displayed on the bid
+        _row(4, 1, 1.60, 1.64),                        # a sized bid returns
+    ])
+    trade, = result.trades
+    assert result.unfilled_exit_minutes >= 1, (
+        "a stop filled against a bid with zero displayed size")
+    assert trade.exit_bid == pytest.approx(1.60), (
+        "the stop filled at the size-zero bid instead of waiting for a sized one")
+    assert trade.closed_at == dt.datetime(2026, 9, 11, 13, 35, tzinfo=dt.UTC)
+
+
+def test_a_ladder_decision_taken_on_the_last_minute_is_never_filled_off_its_own_bar(
+        tmp_path):
+    """A STOP decided on the recording's very last minute has no T+1 to fill on.
+
+    The end-of-recording flatten used to sell it anyway at that same minute's
+    bid, pricing the decision and the sale out of ONE quote -- the same-bar
+    fill this whole module is arranged to prevent.
+    """
+    result = _run(tmp_path, [
+        _row(0, 1, 0.98, 1.00),
+        _row(1, 1, 0.98, 1.00),                        # BUY fills
+        _row(2, 1, 0.48, 0.52),                        # STOP decided -- and the file ends
+    ])
+    assert result.trades == [], (
+        "a same-minute decision was filled off its own bar at the end of the "
+        "recording")
+    assert result.unclosed == 1
+
+
+def test_the_end_of_data_flatten_uses_the_last_two_sided_quote_not_the_last_minute(
+        tmp_path):
+    """A contract that goes one-sided for the recording's final minute still
+    had a real market a minute earlier, and ``_DATA_END_NOT_A_DECISION`` says a
+    position "is closed at the last minute it has a two-sided market on" --
+    not silently reported as never closed.
+    """
+    result = _run(tmp_path, [
+        _row(0, 1, 0.98, 1.00),
+        _row(1, 1, 0.98, 1.00),                        # BUY fills
+        _row(2, 1, 1.16, 1.24),                         # two-sided, +19% -- no decision
+        _row(3, 1, None, 1.24),                         # one-sided: the bid is gone
+    ])
+    trade, = result.trades
+    assert trade.exit_reason == DATA_END
+    assert trade.exit_bid == pytest.approx(1.16)
+    assert trade.closed_at == dt.datetime(2026, 9, 11, 13, 33, tzinfo=dt.UTC)
+
+
+def test_unclosed_positions_are_carried_onto_the_published_report(tmp_path):
+    """A position the recording never closed at all must not vanish from the
+    report: it is the likeliest loser, and dropping it silently is the
+    survivorship bias CLAUDE.md's data-honesty section warns about.
+    """
+    result = _run(tmp_path, [
+        _row(0, 1, 0.98, 1.00),
+        _row(1, 1, 0.98, 1.00),                        # BUY fills -- and the file ends
+    ])
+    assert result.unclosed == 1
+    report = summarise(result.trades, sessions=(SESSION,), config=CFG,
+                       unclosed=result.unclosed)
+    assert report.unclosed == 1
+    assert "never closed" in report.summary()
+
+
+def test_a_failed_sessions_own_config_and_day_are_excluded_from_the_report(
+        tmp_path):
+    """CLAUDE.md rule 5: a degraded period is excluded, not a market condition.
+
+    A session that raised used to be counted in "N round trips over K recorded
+    sessions" -- it contributed zero trips because it never ran -- and printed
+    the shipped-default DIVERGENCES regardless of the run's own configuration.
+    """
+    rows = [_row(0, 1, 0.98, 1.00), _row(1, 1, 0.98, 1.00),
+            _row(2, 1, 1.60, 1.64), _row(3, 1, 1.55, 1.59)]
+    _session(tmp_path, rows, name="a.bin")
+    base = OPEN_NS + 5 * 24 * 3600 * 10**9
+    later = [_row(0, 1, 0.98, 1.00, base=base), _row(1, 1, 0.98, 1.00, base=base),
+             _row(2, 1, 1.60, 1.64, base=base), _row(3, 1, 1.55, 1.59, base=base)]
+    (tmp_path / "b.bin").write_text(CBBO_HEADER + "\n" + "\n".join(later) + "\n")
+
+    custom = replace(CFG, min_open_interest=7)
+    calls = {"n": 0}
+    real = replay_mod.replay_session
+
+    def flaky(session, resolver, **kw):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("a decoder blew up")
+        return real(session, resolver, **kw)
+
+    replay_mod.replay_session = flaky
+    try:
+        summary = replay_cached_sessions(
+            FixtureResolver.from_symbols({1: SYMBOL}), directory=tmp_path,
+            config=custom, with_trend=False)
+    finally:
+        replay_mod.replay_session = real
+
+    assert len(summary.sessions) == 2
+    assert summary.report.failed_sessions != ()
+    assert len(summary.report.sessions) == 1, (
+        "a failed session was counted in the report's own session tally")
+    failed = next(s for s in summary.sessions if s.anomalies)
+    assert "floor of 7 is NOT applied" in " ".join(failed.divergences), (
+        "the failed session printed the shipped default divergences instead "
+        "of the run's own configuration")
+
+
+def test_friction_spent_today_counts_what_this_minute_already_committed():
+    """R7's budget must see what THIS minute has already committed, not just
+    what has already filled: ``account_state``'s own docstring says half the
+    spread is what the coming buy fill will charge, but the return used to
+    omit it entirely.
+    """
+    book = replay_mod._ReplayBook.opened(CFG)
+    at = dt.datetime(2026, 9, 11, 14, tzinfo=dt.UTC)
+    clean = book.account_state(at, {})
+    assert clean.friction_spent_today == pytest.approx(0.0)
+
+    provisional = book.account_state(
+        at, {}, committed={SYMBOL: 100.0},
+        committed_friction={SYMBOL: 12.5})
+    assert provisional.friction_spent_today == pytest.approx(12.5), (
+        "the day's already-committed half-spreads are not counted toward "
+        "R7's friction budget")
+
+
+def test_the_live_engine_gates_are_disclosed_as_a_divergence():
+    """The live engine also gates entries through ``_kill_switch``,
+    ``_drawdown_gate`` and ``_cooling_off``; this replay applies none of them,
+    and nothing said so.
+    """
+    joined = " ".join(DIVERGENCES)
+    assert "_kill_switch" in joined
+    assert "_drawdown_gate" in joined
+    assert "_cooling_off" in joined
+
+
+def test_the_divergence_notes_theta_minutes_follow_the_runs_own_rules():
+    """"65.7 trading minutes" was a literal, correct only for the shipped
+    ``ExitRules``. A run configured with a different ``theta_budget`` or
+    ``assumed_daily_decay`` used to go on quoting the shipped figure.
+    """
+    custom = live_exits.ExitRules(theta_budget=0.10, assumed_daily_decay=1.0)
+    minutes = 0.10 * replay_mod.SESSION_HOURS / 1.0 * 60.0
+    notes = " ".join(replay_mod._divergences(CFG, custom))
+    assert f"{minutes:.1f} trading minutes" in notes
+    assert "65.7 trading minutes" not in notes
+
+
+def test_zero_trades_is_never_reported_as_a_fixture_identity_problem():
+    """No trades at all is not an identity problem; there is no identity to
+    judge. The old message sent an operator to buy a symbol map when the real
+    cause was zero candidates ever closing.
+    """
+    report = summarise([], sessions=(SESSION,), config=CFG)
+    assert not report.published
+    assert "no round trips closed" in report.reason
+    assert "fixture" not in report.reason
+    assert "vendor_map" not in report.reason
+
+
+def test_the_published_margin_labels_its_standard_error_as_win_rate_only():
+    """The standard error is binomial on the win rate alone; break-even's own
+    sampling error is not included, and the printed text used to leave that
+    unsaid, letting a reader treat "X SE from zero" as more certain than it is.
+    """
+    trades = ([_fake_trade(+87.42)] * 12 + [_fake_trade(-27.30)] * 28)
+    report = summarise(trades, sessions=(SESSION,), config=CFG)
+    assert "win-rate SE only" in report.summary()
+
+    stats, _why = replay_mod.margin_arithmetic([t.pnl for t in trades])
+    assert "win-rate SE only" in stats.describe()
+
+
+def test_the_break_even_floor_follows_the_ladders_own_target_and_stop_fractions(
+        tmp_path):
+    """A run configured away from the shipped 0.5/0.5 geometry must measure its
+    OWN break-even, not a fixed ``0.5 + spread/premium`` literal that charged
+    the whole round-trip spread on both the win and the loss side.
+    """
+    custom_rules = live_exits.ExitRules(target_fraction=0.30, stop_fraction=0.20)
+    floor = measure_break_even_floor(
+        _session(tmp_path, [_row(0, 1, 0.98, 1.00), _row(1, 1, 0.98, 1.00)]),
+        config=CFG, rules=custom_rules)
+    fees = schedule_for(SESSION).buy_fees(1) + schedule_for(SESSION).sell_fees(1, 100.0)
+    win = 0.30 * 100.0 - 1.0 - fees
+    loss = 0.20 * 100.0 + fees
+    assert floor.p50 == pytest.approx(loss / (win + loss))
+
+
+def test_an_already_expired_identity_is_never_ranked(tmp_path):
+    """``JsonMapResolver`` has no session awareness; if it ever maps an id to
+    an already-expired contract, R18 and R11 only test ``expiry == today`` and
+    neither refuses a negative DTE. ``_eligible``'s own tenor window is the
+    floor that catches it.
+    """
+    expired = "TSLA260904C00370000"                  # expired before SESSION
+    rows = [_row(m, 1, 0.98, 1.00) for m in range(4)]
+    result = _run(tmp_path, rows, symbols={1: expired})
+    assert result.trades == []
+    assert result.entry_candidates == 0, (
+        "an already-expired contract was ranked as an entry candidate")
+
+
+def test_the_replay_books_day_counters_are_not_a_decoration():
+    """``entries_by_day`` and ``spend_by_day`` are what let R16's daily trade
+    count and R16's daily spend budget bind ACROSS minutes, not just within
+    one -- a mutation removing either update passed the whole related suite.
+    """
+    book = replay_mod._ReplayBook.opened(CFG)
+    at = dt.datetime(2026, 9, 11, 14, tzinfo=dt.UTC)
+    before = book.account_state(at, {})
+    assert before.trades_today == 0
+    assert before.spent_today == pytest.approx(0.0)
+
+    book.fill(symbol=SYMBOL, qty=1, price=1.00, fees=0.06, at=at, spread=0.02)
+    after = book.account_state(at, {})
+    assert after.trades_today == 1, (
+        "entries_by_day did not advance on a fill")
+    assert after.spent_today == pytest.approx(100.0), (
+        "spend_by_day did not advance on a fill")
+
+
+def test_the_eligible_universe_never_admits_a_zero_ask_size_quote():
+    """``_price_eligible``'s displayed-size check has to cover BOTH sides
+    independently: a quote with ``ask_size=0`` (bid sized) must never be
+    eligible, the same as one with ``bid_size=0`` (ask sized).
+    """
+    at = dt.datetime(2026, 9, 11, 14, tzinfo=dt.UTC)
+    zero_ask = MinuteQuote(instrument_id=1, minute_close=at, bid=0.98, ask=1.00,
+                           bid_size=50, ask_size=0)
+    assert not replay_mod._price_eligible(zero_ask, CFG), (
+        "a quote with nothing displayed on the ask was ranked as eligible")
+
+
+def test_the_fill_time_affordability_recheck_still_runs_as_defense_in_depth():
+    """This check is now subsumed by the T+1 limit fix (the same finding group,
+    "a buy limit never fills above the price it was approved at"): a fill can
+    never price above its own decision-time ask, which itself already cleared
+    the cap. It stays as defense in depth -- if the limit check is ever
+    weakened, this is the second wall -- so its removal is still a regression.
+    Pinned structurally, since no live scenario can any longer observe its
+    absence behaviourally.
+    """
+    src = Path(replay_mod.__file__).read_text()
+    fill_loop = src[src.index("for iid, identity, limit_price in pending_entry"):
+                    src.index("pending_entry = []")]
+    assert "max_cost_per_contract" in fill_loop
 
 
 def test_the_replay_touches_no_sql_so_no_iso_string_can_be_compared_as_text():
