@@ -53,9 +53,15 @@ def test_a_record_with_negative_wins_does_not_demote_the_strategy_to_zero():
 
 
 def test_a_record_with_a_negative_count_acts_on_its_prior():
+    """n < 0 is also below MIN_INDEPENDENT, so the floor check alone would
+    give the same confidence/adapted verdict -- assert the reason too, so
+    this test actually distinguishes the inconsistency guard firing first
+    from the floor check catching it instead (removing the guard changes
+    the reason even though confidence/adapted stay the same)."""
     e = earned_confidence("x", PRIOR, {"n": -30, "wins": -40}, break_even=BE)
     assert e.confidence == PRIOR
     assert e.adapted is False
+    assert "inconsistent" in e.reason
 
 
 @pytest.mark.parametrize("field", ["n", "wins"])
