@@ -131,6 +131,30 @@ the pair: ``WEBULL_DATA_APP_KEY`` is 21 characters and
 ``WEBULL_DATA_APP_SECRET`` 24, against the working TRADING pair's 35 and 32.
 Fixing the typo turns "cannot resolve" into "401". That is a better error, not
 a working source.
+
+---
+
+**Two more read-only methods, added for the primary-chain design
+(`docs/audit/DESIGN-webull-primary-chain.md` G1), and nothing else.** The
+chain builder (`webull_chain.py`, a separate module, G2) needs the option
+listing and the equity print; this file is the only one with a route to
+either, so :meth:`WebullQuotes.list_contracts` and
+:meth:`WebullQuotes.stock_snapshot` live beside :meth:`snapshot` rather than
+in a second client that would duplicate the credential handling, the breaker
+and the safety constraint above. Nothing about the safety argument changes:
+both are read operations on ``DataClient``, no ``TradeClient`` is imported,
+and the AST tests that guard this file cover the whole module, not one
+method.
+
+**``TBOT_WEBULL_CHAIN`` is a second, separate arm switch.** Design §5: one
+reader instance is built when *either* ``TBOT_WEBULL_QUOTES`` or
+``TBOT_WEBULL_CHAIN`` is set on the host, so the overlay and the chain share
+one instance and therefore one per-host breaker -- a rate limit tripped by
+the chain's listing calls must also stop the overlay's snapshot calls, and
+the reverse. :func:`armed_for` is the one function that answers "which of the
+two was asked for", read by both this class and, per the design, by
+``app.py``; keeping that answer in one place is what stops the question ever
+having two answers.
 """
 
 from __future__ import annotations
@@ -152,7 +176,11 @@ __all__ = [
     "BREAKER_THRESHOLD",
     "DEFAULT_DATA_ENDPOINT",
     "MAX_SYMBOLS_PER_REQUEST",
+    "RATE_LIMIT_HTTP_STATUS",
+    "TBOT_WEBULL_CHAIN",
+    "StockPrint",
     "WebullQuotes",
+    "armed_for",
     "endpoint_problem",
     "overlay_from_snapshot",
     "quote_from_snapshot",
@@ -167,6 +195,41 @@ Read from the environment rather than from configuration, and read the same way
 `TBOT_ALLOW_WEBULL` is: a value in a settings table is a value a deploy can
 carry to a machine that never agreed to it. Arming a venue is a host action.
 """
+
+TBOT_WEBULL_CHAIN = "TBOT_WEBULL_CHAIN"
+"""The chain builder's own switch (design §5), read the same way as `ARM_KEY`.
+
+Kept as a second name rather than reusing `ARM_KEY`, because `armed_for`
+below has to be able to say which of "the overlay" and "the chain" a host
+actually asked for even though, once either is set, `from_env` builds the one
+reader both features share.
+"""
+
+
+def armed_for(env: dict | None = None) -> frozenset[str]:
+    """Which of ``{"quotes", "chain"}`` this host's environment switches on.
+
+    Both switches are read exactly like `TBOT_ALLOW_WEBULL`: a non-empty
+    string arms, anything else -- absent, ``""``, whitespace -- does not. This
+    is the one place that decision is made; `WebullQuotes.from_env` and
+    (per design §5) `app.py` both read it rather than each re-deriving it, so
+    "is this host armed for the chain" cannot have two different answers.
+
+    The two names stay in the *returned set* even though `from_env` collapses
+    them into one built reader -- "arming the chain switch also arms the
+    overlay" is a true and deliberate consequence of sharing one instance and
+    one per-host breaker (design §5), but a caller that only asked for the
+    chain should still be able to tell that quotes were never explicitly
+    requested.
+    """
+    e = os.environ if env is None else env
+    armed: set[str] = set()
+    if str(e.get(ARM_KEY, "")).strip():
+        armed.add("quotes")
+    if str(e.get(TBOT_WEBULL_CHAIN, "")).strip():
+        armed.add("chain")
+    return frozenset(armed)
+
 
 DEFAULT_DATA_ENDPOINT = "api.sandbox.webull.com"
 """Where quotes are read from unless the host says otherwise.
@@ -295,6 +358,21 @@ cycle's supplement and nothing more. The chain the bot trusts is untouched
 either way: an open breaker means "no sizes this cycle", never "no chain".
 """
 
+RATE_LIMIT_HTTP_STATUS = 429
+"""A 429 opens the breaker on the first one, never waiting for
+:data:`BREAKER_THRESHOLD` consecutive failures.
+
+**Named after what asking again looks like.** The SDK builds a fresh
+`requests.Session` per call, `auto_retry` pinned `False` (F8), so nothing
+below this file already waits or backs off -- three failed requests against a
+host that is actively rate limiting means three requests sent while it was
+already saying no, not three attempts to find out. `test_a_rate_limited_
+venue_was_asked_again_in_the_same_cycle` reinstates the old threshold-only
+rule and watches a 20-symbol-per-request cycle (which chunks into several
+calls, `MAX_SYMBOLS_PER_REQUEST`) keep dialling a host that has already
+answered 429 once.
+"""
+
 BREAKER_COOLDOWN_S = 900.0
 """How long an open breaker leaves the host alone before one probe.
 
@@ -400,6 +478,24 @@ class Snapshot:
         if self.quote_time is None:
             return None
         return (dt.datetime.now(dt.UTC) - self.quote_time).total_seconds()
+
+
+@dataclass(frozen=True, slots=True)
+class StockPrint:
+    """One equity snapshot -- the reference spot the chain builder corrects
+    marks toward (design §3), and nothing else's job.
+
+    The same refusals as :class:`Snapshot`, for the same reasons: `bid` and
+    `ask` are `None` rather than an assumed 0.0 when the vendor did not say,
+    and `quote_time` is aware UTC or `None`, never naive (CLAUDE.md §1) and
+    never a zero epoch standing in for "the venue did not stamp this" --
+    `test_the_stock_print_was_stamped_naive_or_read_as_zero` guards both.
+    """
+
+    price: float
+    bid: float | None
+    ask: float | None
+    quote_time: dt.datetime | None
 
 
 def quote_from_snapshot(row: dict) -> Snapshot | None:
@@ -512,6 +608,36 @@ def overlay_from_snapshot(snap: Snapshot) -> Overlay:
     )
 
 
+_STOCK_CATEGORY = "US_STOCK"
+
+_LISTING_ROW_KEYS = ("instruments", "data", "items", "option_contracts", "contracts")
+_SNAPSHOT_ROW_KEYS = ("data", "items", "quotes")
+
+
+def _rows_from_body(body: Any, keys: tuple[str, ...]) -> list[dict]:
+    """Every record in an SDK response body, whatever it is wrapped in.
+
+    Mirrors `WebullBroker._order_rows` (`broker/webull.py:1665-1682`), which
+    documents four different shapes this same SDK has been observed answering
+    with for one v3 endpoint alone: a bare list, `{"data": [...]}`,
+    `{"orders": [...]}`, `{"items": [...]}`. Nothing in the unread OpenAPI
+    docs (F9) pins the listing or the stock-snapshot shape down, so both are
+    read the same defensively-plural way -- trying each candidate key in turn
+    -- rather than betting the whole feature on one guessed field name.
+    """
+    if isinstance(body, list):
+        return [r for r in body if isinstance(r, dict)]
+    if not isinstance(body, dict):
+        return []
+    for key in keys:
+        value = body.get(key)
+        if isinstance(value, list):
+            return [r for r in value if isinstance(r, dict)]
+        if isinstance(value, dict):
+            return [value]
+    return []
+
+
 class WebullQuotes:
     """Option quotes from Webull. Reads; cannot trade.
 
@@ -545,9 +671,21 @@ class WebullQuotes:
         self._connect_timeout_s = float(connect_timeout_s)
         self._read_timeout_s = float(read_timeout_s)
         self._api: Any = None
+        # `_instrument_api` (listing) and `_market_api` (equity snapshot) are
+        # the two new operations G1 adds. Each is cached separately, exactly
+        # like `_api`, so a test may override one without building a real SDK
+        # client for the others -- and so a real caller pays the ApiClient
+        # build cost once no matter how many of the three it ends up using
+        # (`_build_data_client` below).
+        self._instrument_api: Any = None
+        self._market_api: Any = None
+        self._sdk_data: Any = None
         # The per-host breaker. One instance reads one endpoint, so per
         # instance is per host. `_clock` is monotonic: a wall-clock step must
-        # not open or close it.
+        # not open or close it. It is shared by every method on this class --
+        # `snapshot`, `list_contracts` and `stock_snapshot` alike -- which is
+        # the point of building one reader per host rather than one per
+        # feature (design §5).
         self._clock: Callable[[], float] = time.monotonic
         self._failures = 0
         self._open_until: float | None = None
@@ -568,7 +706,8 @@ class WebullQuotes:
         decides, exactly as it does on a host that never armed the venue.
         """
         e = os.environ if env is None else env
-        if not str(e.get(ARM_KEY, "")).strip():
+        wants = armed_for(e)
+        if not wants:
             return None
         key = str(e.get("WEBULL_DATA_APP_KEY", "")).strip()
         secret = str(e.get("WEBULL_DATA_APP_SECRET", "")).strip()
@@ -576,9 +715,13 @@ class WebullQuotes:
             # Named rather than silently falling back to the TRADING credentials.
             # Those point at the sandbox and belong to the order path; borrowing
             # them here is how a quotes change reaches a venue that takes orders.
+            # `wants` rather than `ARM_KEY` alone in the message, because
+            # `TBOT_WEBULL_CHAIN` can be the switch that armed this and only
+            # this -- `ARM_KEY` would misname the cause on that host.
             log.warning(
-                "%s is set but WEBULL_DATA_APP_KEY/WEBULL_DATA_APP_SECRET are "
-                "not; refusing to borrow the trading credentials", ARM_KEY)
+                "armed for %s but WEBULL_DATA_APP_KEY/WEBULL_DATA_APP_SECRET "
+                "are not set; refusing to borrow the trading credentials",
+                sorted(wants))
             return None
         # Absent means "use the documented default". Present-but-unusable does
         # NOT: an operator who typed a production host and silently got the
@@ -608,15 +751,47 @@ class WebullQuotes:
 
     # ------------------------------------------------------------------ client
     def _client(self) -> Any:
-        """The SDK's option market-data operations, built once.
+        """The SDK's option market-data operations (``snapshot``'s client).
 
         ``DataClient`` only. The trading client is not imported in this module
         and must not be: on production both are reached through the same
         endpoint, so the only thing separating a quote from a real-money order
         is which class is constructed.
         """
-        if self._api is not None:
-            return self._api
+        if self._api is None:
+            self._api = self._build_data_client().option_market_data
+        return self._api
+
+    def _instrument_client(self) -> Any:
+        """The SDK's listing operations (``list_contracts``'s client).
+
+        Same ``DataClient``, same underlying ``ApiClient`` and therefore the
+        same per-host breaker as :meth:`_client` -- built once and shared, per
+        :meth:`_build_data_client`, never a second credentialed client for a
+        second feature.
+        """
+        if self._instrument_api is None:
+            self._instrument_api = self._build_data_client().instrument
+        return self._instrument_api
+
+    def _market_client(self) -> Any:
+        """The SDK's equity market-data operations (``stock_snapshot``'s
+        client). Same client as :meth:`_client` and :meth:`_instrument_client`.
+        """
+        if self._market_api is None:
+            self._market_api = self._build_data_client().market_data
+        return self._market_api
+
+    def _build_data_client(self) -> Any:
+        """The SDK's ``DataClient``, built once and shared by every operation.
+
+        One ``ApiClient`` -- one per-host breaker, one silenced logger, one
+        pinned retry policy -- no matter how many of :meth:`_client`,
+        :meth:`_instrument_client` and :meth:`_market_client` a caller ends up
+        using in a cycle.
+        """
+        if self._sdk_data is not None:
+            return self._sdk_data
         try:
             from webull.core.client import ApiClient
             from webull.data.data_client import DataClient
@@ -628,7 +803,19 @@ class WebullQuotes:
             ) from exc
         client = ApiClient(self._app_key, self._app_secret, self._region,
                            connect_timeout=self._connect_timeout_s,
-                           timeout=self._read_timeout_s)
+                           timeout=self._read_timeout_s,
+                           # F8: the SDK default is already `False`, and a
+                           # default is not a guarantee -- an SDK upgrade that
+                           # changes it would make `_handle_retry_and_timeout`
+                           # (`webull/core/client.py:315-316`) call
+                           # `time.sleep` inside this cycle, on the thread that
+                           # owns the cycle budget. Pinned explicitly so that
+                           # stays a decision this file made, not an SDK
+                           # default this file merely inherited.
+                           # `test_the_sdk_retry_policy_would_sleep_inside_
+                           # the_cycle` reads the constructor call, not the
+                           # SDK's own default.
+                           auto_retry=False)
         client.add_endpoint(self._region, self._endpoint)
         # Set on the built client rather than passed to `ApiClient(...)`: the
         # SDK's `TokenManager.check_token` reads them back through
@@ -643,8 +830,8 @@ class WebullQuotes:
         # handlers, and it makes a network call on the next line, so silencing
         # afterwards would already be one request too late.
         _silence_sdk_logging(client)
-        self._api = DataClient(client).option_market_data
-        return self._api
+        self._sdk_data = DataClient(client)
+        return self._sdk_data
 
     # ----------------------------------------------------------------- breaker
     def _redacted(self, exc: BaseException) -> str:
@@ -667,17 +854,36 @@ class WebullQuotes:
         return (self._open_until is not None
                 and self._clock() < self._open_until)
 
+    def breaker_reason(self) -> str | None:
+        """``"<host>: breaker open (Ns)"``, or ``None`` while it is closed.
+
+        Follows the `_cboe` precedent (`app.py:4487-4498`, design §1): a
+        caller that gets `None`/`{}` back from an open breaker cannot tell a
+        quiet cycle from a tripped one without asking separately, and the
+        chain builder logs one line a cycle that needs to say which.
+        """
+        if not self._breaker_open():
+            return None
+        remaining = max(0.0, self._open_until - self._clock())
+        return f"{self._endpoint}: breaker open ({remaining:.0f}s)"
+
     def _record_failure(self, exc: BaseException, n: int) -> None:
         self._failures += 1
         log.warning("webull quotes: snapshot failed for %d symbol(s) "
                     "(%s: %s)", n, type(exc).__name__, self._redacted(exc))
-        if self._failures >= BREAKER_THRESHOLD:
+        # A 429 means the venue is actively telling us to stop, right now --
+        # waiting for `BREAKER_THRESHOLD` more failures would mean asking
+        # again inside the very cycle the venue just refused.
+        rate_limited = getattr(exc, "http_status", None) == RATE_LIMIT_HTTP_STATUS
+        if rate_limited or self._failures >= BREAKER_THRESHOLD:
             self._open_until = self._clock() + BREAKER_COOLDOWN_S
             log.warning(
-                "webull quotes: %d consecutive failures against %s; not asking "
-                "again for %.0fs. The chain is unaffected -- the contracts "
-                "under consideration simply carry no measured quote meanwhile.",
-                self._failures, self._endpoint, BREAKER_COOLDOWN_S)
+                "webull quotes: %s against %s; not asking again for %.0fs. "
+                "The chain is unaffected -- the contracts under consideration "
+                "simply carry no measured quote meanwhile.",
+                ("rate limited (HTTP 429)" if rate_limited else
+                 f"{self._failures} consecutive failures"),
+                self._endpoint, BREAKER_COOLDOWN_S)
 
     def _record_success(self) -> None:
         if self._open_until is not None:
@@ -740,6 +946,109 @@ class WebullQuotes:
                 if snap is not None:
                     out[snap.quote.occ_symbol] = snap
         return out
+
+    def list_contracts(self, underlying: str, pagination_key: str | None = None
+                        ) -> tuple[list[dict], str | None] | None:
+        """One page of ``underlying``'s option listing, or ``None`` unreadable.
+
+        Never raises, for the same reason :meth:`snapshot` does not, and
+        returns at once with no request when the breaker is open -- "honour a
+        crawl delay, or a rate limit, by not asking, never by waiting."
+
+        The listing is what F7 measured: page 1 alone held 1,000 rows and
+        only 5 far expiries, so a caller (`webull_chain.py`, G2) has to keep
+        turning pages -- passing this call's returned key back in as the next
+        one's ``pagination_key`` -- until this returns ``None`` as the key,
+        which means the venue said there is no next page. **This method reads
+        one page; it does not loop.** Looping, the cold-start budget and the
+        4-hour reuse window are the builder's job (design §1), which needs to
+        interleave paging with everything else in its own cycle budget.
+
+        The key comes back from ``body["pagination_key"]``, the same field
+        name and the same read the trading adapter already relies on for
+        `list_order_open`/`list_order_history`
+        (`broker/webull.py`, `docs/audit/triage/webull-2.json:54`) -- "not
+        returned on the last page" is the SDK's own documented contract for
+        that parameter, so its absence is read as "last page", never as
+        "unreadable, so stop"; the two must not be confused, because the
+        second would make a slow page look like the end of the listing.
+        `test_the_listing_page_key_was_dropped_so_near_expiries_were_never_
+        listed` reinstates that confusion -- returning `None` regardless of
+        what the body carried -- and confirms page 2's near expiries then
+        become permanently unreachable.
+        """
+        if self._breaker_open():
+            return None
+        try:
+            resp = self._instrument_client().list_option_contracts(
+                category=_CATEGORY, underlying_symbols=underlying,
+                status="LISTING", pagination_key=pagination_key)
+        except Exception as exc:
+            self._record_failure(exc, 1)
+            return None
+        self._record_success()
+        try:
+            body = resp.json() if hasattr(resp, "json") else resp
+        except Exception:
+            log.warning("webull quotes: listing body for %r was not readable "
+                        "JSON", underlying)
+            return None
+        rows = _rows_from_body(body, _LISTING_ROW_KEYS)
+        next_key = body.get("pagination_key") if isinstance(body, dict) else None
+        # `str(...)` rather than passing the raw value through: an empty
+        # string is falsy and becomes `None` here rather than a page key that
+        # would ask the venue for "page after ''" forever.
+        return rows, (str(next_key) if next_key else None)
+
+    def stock_snapshot(self, symbol: str) -> StockPrint | None:
+        """The equity print for ``symbol``, or ``None`` if it cannot be read.
+
+        Never raises, and returns at once with no request when the breaker is
+        open, for the same reasons as :meth:`snapshot` and
+        :meth:`list_contracts`.
+
+        This is the reference spot the chain builder corrects marks toward
+        (design §3) -- **not** a duplicate of Pyth, which stays the
+        independent veto. `quote_time` is read exactly as
+        :func:`quote_from_snapshot` reads an option row's: aware UTC or
+        `None`, never naive and never a zero epoch standing in for "absent".
+        `test_the_stock_print_was_stamped_naive_or_read_as_zero` guards both
+        halves of that.
+
+        A row with no readable price is refused rather than built with a
+        `None` or `0.0` price: `StockPrint.price` is `float`, not
+        `float | None`, so a caller that receives one back may treat it as a
+        number without checking -- the check belongs here, once, not at every
+        call site.
+        """
+        if self._breaker_open():
+            return None
+        try:
+            resp = self._market_client().get_snapshot([symbol], _STOCK_CATEGORY)
+        except Exception as exc:
+            self._record_failure(exc, 1)
+            return None
+        self._record_success()
+        try:
+            body = resp.json() if hasattr(resp, "json") else resp
+        except Exception:
+            log.warning("webull quotes: stock snapshot body for %r was not "
+                        "readable JSON", symbol)
+            return None
+        rows = _rows_from_body(body, _SNAPSHOT_ROW_KEYS)
+        if not rows:
+            return None
+        row = rows[0]
+        # Same fallback `quote_from_snapshot` uses for an option row's `last`:
+        # a live trade price if the venue sent one, the close otherwise.
+        # Never a silent 0.0 -- `_f` already returns `None` for "not sent".
+        price = _f(row, "price") or _f(row, "close")
+        if price is None:
+            log.warning("webull quotes: stock snapshot for %r carried no "
+                        "readable price", symbol)
+            return None
+        return StockPrint(price=price, bid=_f(row, "bid"), ask=_f(row, "ask"),
+                          quote_time=_when(row, "quote_time"))
 
     def overlays(self, symbols: list[str]) -> dict[str, Overlay]:
         """:meth:`snapshot`, translated into what the chain layer can use.

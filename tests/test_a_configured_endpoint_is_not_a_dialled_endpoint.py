@@ -160,8 +160,15 @@ def _fake_sdk(monkeypatch) -> dict:
 
     class ApiClient:
         def __init__(self, key, secret, region, connect_timeout=None,
-                     timeout=None):
+                     timeout=None, auto_retry=None):
+            # `auto_retry` accepted (G1, `docs/audit/DESIGN-webull-primary-
+            # chain.md` §6/F8): the real constructor call now pins it to
+            # `False` explicitly rather than leaving it to the SDK's own
+            # default, and this fake has to accept the same keyword the real
+            # one is called with or every test using it breaks on a change
+            # this file never made.
             seen["credentials"] = (key, secret, region)
+            seen["auto_retry"] = auto_retry
 
         def add_endpoint(self, region, endpoint):
             seen["dialled"] = (region, endpoint)
