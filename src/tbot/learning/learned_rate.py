@@ -82,7 +82,7 @@ class LearnedRate:
     bound is what remains after admitting the sample is finite.
     """
     ready: bool
-    """True only at or above the sample floor."""
+    """True only at or above the sample floor AND over exactly one horizon."""
     upper: float | None = None
     """Wilson UPPER bound -- the number that may REFUTE, and only refute.
 
@@ -92,33 +92,69 @@ class LearnedRate:
     beating a coin. It is deliberately not capped at `CEILING` -- the ceiling
     exists so nothing may CLAIM certainty, and nothing ever claims this.
     """
+    horizons: tuple[float, ...] = ()
+    """The horizons the counted readings were graded at, from `score_by_tag`.
+
+    A 5-minute and a 60-minute direction call are two claims, and one rate
+    over both describes neither. This used to be absent: `score_by_tag` grouped
+    by tag alone, so moving ``signal_grading_horizon_min`` pooled two horizons
+    into one ``ready`` rate on the dashboard -- sixteen readings at each, both
+    below the floor, came back as "89% learned" -- while `tag_eligibility`
+    refused exactly that shape as "more than one claim".
+    """
+
+    @property
+    def horizon_min(self) -> float | None:
+        """The one horizon this rate measures, or ``None`` when it pools more."""
+        return self.horizons[0] if len(self.horizons) == 1 else None
 
     @property
     def needs(self) -> int:
         return max(0, MIN_INDEPENDENT - self.independent)
 
     def describe(self) -> str:
+        if len(self.horizons) > 1:
+            spans = ", ".join(f"{h:g}" for h in self.horizons)
+            return (f"no rate — {self.independent} readings span {spans} min, "
+                    f"which is more than one claim")
         if not self.ready:
             return f"learning — {self.independent} of {MIN_INDEPENDENT}"
-        return (f"{self.lower:.0%} learned "
+        # `ready` implies one horizon when `learned_rates` builds this, but
+        # describe() feeds a dashboard panel outside its try: a hand-built
+        # rate with no horizons must print without one, never raise.
+        h = self.horizon_min
+        over = f" over {h:g} min" if h is not None else ""
+        return (f"{self.lower:.0%} learned{over} "
                 f"({self.wins}/{self.independent} observed {self.observed:.0%})")
 
 
 def learned_rates(conn: sqlite3.Connection, *,
                   market_date: dt.date | None = None,
-                  hypotheses_tested: int = 1) -> dict[str, LearnedRate]:
+                  hypotheses_tested: int = 1,
+                  horizon_window: int = MIN_INDEPENDENT) -> dict[str, LearnedRate]:
     """Every tag's graded directional rate, keyed by tag.
 
     ``hypotheses_tested`` widens the interval for the number of tags being
     compared at once. Ten signals graded together and the best one reported is
     the multiple-comparisons trap, and the honest correction is to pay for it
     here rather than to notice it later.
+
+    ``horizon_window`` is passed straight to :func:`score_by_tag`, which is
+    where the recovery it enables is implemented and explained. Defaulted to
+    the sample floor itself -- the same ``horizon_window`` many INDEPENDENT
+    readings that ``ready`` already requires -- rather than a second, unrelated
+    constant: a tag needs exactly that much recent single-horizon evidence to
+    ever be `ready` at all, so it is also exactly how much recent evidence
+    decides whether an old, retired horizon still counts against it.
     """
     out: dict[str, LearnedRate] = {}
     z = _z_for(max(1, int(hypotheses_tested)))
-    for s in score_by_tag(conn, market_date=market_date):
+    for s in score_by_tag(conn, market_date=market_date,
+                          horizon_window=horizon_window):
         n, wins = s.independent, s.independent_wins
-        ready = n >= MIN_INDEPENDENT
+        # One horizon or no rate. The floor alone let two sub-floor claims at
+        # different horizons pool their way past it.
+        ready = n >= MIN_INDEPENDENT and len(s.horizons) == 1
         out[s.tag] = LearnedRate(
             tag=s.tag, independent=n, wins=wins,
             observed=(wins / n) if n else None,
@@ -132,7 +168,8 @@ def learned_rates(conn: sqlite3.Connection, *,
             # rather than as a second formula: two hand-written bounds are two
             # things that can disagree, and this repository has already paid
             # for one number computed in two places.
-            upper=(1.0 - _wilson_lower(n - wins, n, z) if n else None))
+            upper=(1.0 - _wilson_lower(n - wins, n, z) if n else None),
+            horizons=s.horizons)
     return out
 
 
@@ -150,6 +187,8 @@ def verdict_for(rate: LearnedRate | None, break_even: float | None) -> str:
     """
     if rate is None:
         return "no graded record"
+    if len(rate.horizons) > 1:
+        return rate.describe()
     if not rate.ready:
         return f"learning — {rate.independent} of {MIN_INDEPENDENT}"
     if break_even is None:
@@ -169,11 +208,13 @@ TAG_ELIGIBILITY_KEY = "learning_tag_eligibility_enabled"
 **It takes effect at boot only, and today it cannot be set at all.** Two
 separate facts, both checked rather than assumed:
 
-* ``settings.load(config)`` is called once, at ``src/tbot/app.py:3141``, inside
-  ``build_application`` and before the cycle loop starts. Nothing re-reads the
-  configuration per cycle. So even once this key exists, flipping it needs a
-  **restart** -- it is not a live switch, and saying otherwise would be exactly
-  the sort of "it is wired in" claim this repository keeps finding to be false.
+* ``settings.load(config)`` is called once, inside ``tbot.app.build`` and
+  before the cycle loop starts -- cited by function rather than by line,
+  because the line it once cited here had drifted by more than 800 lines onto
+  unrelated code. Nothing re-reads the configuration per cycle. So even once
+  this key exists, flipping it needs a **restart** -- it is not a live switch,
+  and saying otherwise would be exactly the sort of "it is wired in" claim
+  this repository keeps finding to be false.
 * The key is not in ``tbot.config.DEFAULTS``. ``config.py`` is outside this
   change, :func:`tbot.storage.config_sync.apply_overlay` feeds off a settings
   table that "refuses an unknown key on the way in", and ``ENV_OVERRIDES`` maps
@@ -271,30 +312,6 @@ class TagEligibility:
         return (f"{self.tag}: {self.verdict} — "
                 f"{self.underlying_direction_observations} independent "
                 f"{EVIDENCE} readings {at}; {self.reason}")
-
-
-def _graded_horizons(conn: sqlite3.Connection,
-                     market_date: dt.date | None = None
-                     ) -> dict[str, tuple[float, ...]]:
-    """The horizons each tag's GRADED readings were measured over.
-
-    The filter is `score_by_tag`'s filter, deliberately clause for clause:
-    ``resolved = 1 AND correct IS NOT NULL``, plus the same optional market
-    date. Reading the horizon off a wider population would name a horizon no
-    counted row was measured on -- a five-minute rate labelled sixty-minute
-    because one *ungraded* sixty-minute reading happened to exist for the same
-    tag. `signal_reading.expire_stale_readings` leaves exactly that shape
-    behind: ``resolved = 1`` carrying a NULL verdict.
-    """
-    where, args = "WHERE resolved = 1 AND correct IS NOT NULL", []
-    if market_date is not None:
-        where += " AND market_date = ?"
-        args.append(market_date.isoformat())
-    seen: dict[str, set[float]] = {}
-    for r in conn.execute(
-            f"SELECT tag, horizon_min FROM signal_reading {where}", args):
-        seen.setdefault(str(r["tag"]), set()).add(float(r["horizon_min"]))
-    return {tag: tuple(sorted(hs)) for tag, hs in seen.items()}
 
 
 def _decide(rate: LearnedRate, *, was: bool, horizons: tuple[float, ...],
@@ -402,12 +419,16 @@ def tag_eligibility(conn: sqlite3.Connection, *,
     """
     armed = bool((config or {}).get(TAG_ELIGIBILITY_KEY, False))
     have = dict(current or {})
-    horizons = _graded_horizons(conn, market_date)
     rates = learned_rates(conn, market_date=market_date,
                           hypotheses_tested=hypotheses_tested)
     return {
         tag: _decide(rate, was=bool(have.get(tag, default_eligible)),
-                     horizons=horizons.get(tag, ()), armed=armed,
+                     # The horizons come from the rows that were COUNTED,
+                     # in the same query: a separate read of the table once
+                     # had to copy `score_by_tag`'s filter clause for clause
+                     # so an expired, unscored 60-minute row could not rename
+                     # a 5-minute rate.
+                     horizons=rate.horizons, armed=armed,
                      base_rate=base_rate)
         for tag, rate in rates.items()
     }
