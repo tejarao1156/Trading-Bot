@@ -35,6 +35,8 @@ from __future__ import annotations
 
 import datetime as dt
 import inspect
+import logging
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -44,13 +46,36 @@ from tbot.llm.quota import ProviderQuota, QuotaLedger
 __all__ = [
     "DEFAULT_MODELS",
     "DEFAULT_QUOTAS",
+    "NOT_SENT",
+    "NO_VERDICT",
     "FreeFirstRouter",
     "ModelHealth",
     "ModelSpec",
     "RouteResult",
     "RouterError",
     "classify_error",
+    "observed_reset",
 ]
+
+log = logging.getLogger(__name__)
+
+NOT_SENT = -1
+"""Status for a request that never left this process.
+
+A request cancelled while queued behind abandoned slow ones used to come back
+as status 0 like a real timeout. The router booked
+it against the 50-a-day allowance and blamed the model for it: measured by the
+audit probe, 4 requests reached the transport and 12 were booked. Nothing sent
+is nothing spent, and nobody is blamed.
+"""
+
+NO_VERDICT = -2
+"""Status for a 200 whose body holds no JSON object when one was asked for.
+
+A fast "I'm sorry, I can't help." was booked as a success, so the model that
+refused was the proven, fastest model and led every rotation. The request was
+sent and is booked; the model is recorded as failing and moves aside.
+"""
 
 
 class RouterError(RuntimeError):
@@ -88,10 +113,16 @@ class ModelHealth:
     successes: int = 0
     failures: int = 0
     latency_s: float | None = None
+    consecutive_failures: int = 0
+    """Failures since the last success. The ordering reads this, not the
+    lifetime counts: a model that answered once in 2s and then timed out ten
+    times in a row stayed first in every rotation, because the sort asked only
+    whether it had *ever* succeeded."""
 
     def record(self, ok: bool, took_s: float) -> None:
         if ok:
             self.successes += 1
+            self.consecutive_failures = 0
             # Exponential, weighted toward the recent call: an endpoint that has
             # just started answering in 2s should not be held to a 60s average
             # it earned while overloaded.
@@ -99,6 +130,7 @@ class ModelHealth:
                               else 0.6 * took_s + 0.4 * self.latency_s)
         else:
             self.failures += 1
+            self.consecutive_failures += 1
 
     @property
     def tried(self) -> bool:
@@ -160,8 +192,13 @@ class RouteResult:
 def classify_error(status: int, message: str) -> str:
     """What a failure means. The same status can mean opposite things.
 
-    Returns one of ``daily``, ``minute``, ``model_rate``, ``forbidden``,
-    ``payment``, ``model``, ``transient``.
+    Returns one of ``auth``, ``daily``, ``minute``, ``model_rate``,
+    ``forbidden``, ``payment``, ``model``, ``transient``.
+
+    ``auth`` is a 401: the key itself was rejected ("User not found.", "No auth
+    credentials found"). It used to fall through to ``transient``, so a revoked
+    key booked four failed requests a rotation until the daily cap and then
+    looked on the dashboard like an ordinary busy day.
 
     The ``model_rate`` case is the one measured live. OpenRouter answers 429 for
     two unrelated conditions: the account's own free-tier allowance, whose body
@@ -173,6 +210,8 @@ def classify_error(status: int, message: str) -> str:
     model for a minute because Google's pool was busy.
     """
     text = (message or "").lower()
+    if status == 401:
+        return "auth"
     if status == 402 or "payment required" in text:
         return "payment"
     if status == 403:
@@ -190,6 +229,37 @@ def classify_error(status: int, message: str) -> str:
                                  or "no endpoints" in text):
         return "model"
     return "transient"
+
+
+_RESET = re.compile(r"x-ratelimit-reset\W{0,4}(\d{9,14})\b", re.I)
+
+
+def observed_reset(message: str, now: dt.datetime) -> dt.datetime | None:
+    """The provider's own reset time, if the error carries a plausible one.
+
+    ``quota.py`` promised that an observed reset is trusted over the midnight
+    assumption, and no caller ever passed one. The client now appends
+    ``X-RateLimit-Reset`` to the error text when the response carries it.
+
+    OpenRouter's limits page names the header and does not state its unit, so
+    both epoch seconds and epoch milliseconds are read (a value above 1e11
+    cannot be seconds before the year 5000). Not verified against a live 429:
+    anything already past or more than two days ahead is ignored, and the
+    caller falls back to its default rather than unblocking the account now or
+    blocking it for a week on a garbled value.
+    """
+    found = _RESET.search(message or "")
+    if found is None:
+        return None
+    raw = int(found.group(1))
+    seconds = raw / 1000 if raw > 100_000_000_000 else raw
+    try:
+        at = dt.datetime.fromtimestamp(seconds, tz=dt.UTC)
+    except (OverflowError, OSError, ValueError):
+        return None
+    if at <= now or at > now + dt.timedelta(days=2):
+        return None
+    return at
 
 
 @dataclass
@@ -211,9 +281,37 @@ class FreeFirstRouter:
 
     demoted: dict[str, dt.datetime] = field(default_factory=dict)
     observed: dict[str, ModelHealth] = field(default_factory=dict)
+    key_rejected_at: dt.datetime | None = None
+    """When the provider last answered 401. In memory: the key is read once at
+    startup, so a restart with a new key is exactly when this should clear.
+    The one-hour pause it came with is the ledger's ``reset_at`` and *does*
+    survive a restart, so a new key waits out the rest of that hour; a
+    rejected key costs one request an hour, not four a rotation."""
 
     def health(self, model_id: str) -> ModelHealth:
         return self.observed.setdefault(model_id, ModelHealth())
+
+    def _usable(self, model: ModelSpec, now: dt.datetime) -> bool:
+        """Whether ``model`` may be called at ``now``.
+
+        Asked before *every* attempt, not once per rotation. The rotation used
+        to work from one ``candidates(now)`` snapshot, so after OpenRouter
+        answered that the account was out for the day it sent three more
+        requests to the same account and booked each of them: 53 of a 50-a-day
+        cap in the audit probe.
+        """
+        until = self.demoted.get(model.model_id)
+        if until is not None and now < until:
+            return False
+        ok, _ = self.ledger.available(model.provider, now)
+        if not ok:
+            return False
+        if not model.free:
+            if not self.allow_paid:
+                return False
+            if self.ledger.spend_today(now) >= self.spend_ceiling_usd:
+                return False
+        return True
 
     # ---------------------------------------------------------------- choice
     def candidates(self, now: dt.datetime) -> list[ModelSpec]:
@@ -229,38 +327,36 @@ class FreeFirstRouter:
         still sends ``response_format`` to a model that supports it -- that is
         free -- but the flag is not evidence about whether a model responds.
         """
-        out: list[ModelSpec] = []
-        for model in self.models:
-            until = self.demoted.get(model.model_id)
-            if until is not None and now < until:
-                continue
-            ok, _ = self.ledger.available(model.provider, now)
-            if not ok:
-                continue
-            if not model.free:
-                if not self.allow_paid:
-                    continue
-                if self.ledger.spend_today(now) >= self.spend_ceiling_usd:
-                    continue
-            out.append(model)
+        out = [model for model in self.models if self._usable(model, now)]
 
         order = {m.model_id: i for i, m in enumerate(self.models)}
 
         def key(model: ModelSpec) -> tuple:
             """Free, then proven, then untried, then failing.
 
-            Within the proven bucket the ordering is measured latency and
-            nothing else. Within the untried bucket it is the roster's own
-            order, which the catalogue has already arranged so that the models
-            last measured working come first.
+            "Proven" means it has answered and has failed at most once since.
+            Within that bucket a model with a failure since its last answer
+            sorts after every model without one -- it leaves the front on its
+            first failure, as ``catalog.py`` promises -- and then by measured
+            latency. Two failures in a row and it drops behind the untried
+            models: an answer from an hour ago is not evidence about now, and a
+            model that always times out was holding first place, and up to 10s
+            of a 15s stage, until restart. One blip does *not* hand the
+            rotation to models that have never answered.
+
+            Within the untried bucket it is the roster's own order, which the
+            catalogue has already arranged so that the models last measured
+            working come first.
             """
             health = self.observed.get(model.model_id)
             index = float(order[model.model_id])
-            if health is not None and health.successes:
-                return (not model.free, 0, health.latency_s or 0.0, index)
+            if (health is not None and health.successes
+                    and health.consecutive_failures < 2):
+                return (not model.free, 0, health.consecutive_failures,
+                        health.latency_s or 0.0, index)
             if health is None or not health.tried:
-                return (not model.free, 1, index, 0.0)
-            return (not model.free, 2, index, 0.0)
+                return (not model.free, 1, 0, index, 0.0)
+            return (not model.free, 2, 0, index, 0.0)
 
         out.sort(key=key)
         return out
@@ -289,7 +385,17 @@ class FreeFirstRouter:
 
         ``call`` returns ``(status, content, prompt_tokens, completion_tokens)``
         and must not raise for an HTTP error; a transport failure is reported as
-        status 0 so it is treated as transient.
+        status 0 so it is treated as transient. Two statuses are this module's
+        own: :data:`NOT_SENT` (nothing left the process, so nothing is booked
+        and the rotation stops) and :data:`NO_VERDICT` (a 200 with no JSON in
+        it, booked and counted as a failure). If ``call`` raises anyway it is
+        booked as a transient failure, because whether the request went out is
+        unknown and unknown is not zero.
+
+        When every attempt ended in :data:`NO_VERDICT`, the first such answer
+        comes back ``degraded`` rather than raising, so the caller's parser
+        still sees prose and still returns REVIEW -- exactly what it did before
+        prose began moving the rotation on.
 
         ``deadline_s`` bounds the whole rotation, not one request. Measured
         2026-09-08, one free model took 167 seconds to answer inside a loop with
@@ -309,21 +415,45 @@ class FreeFirstRouter:
         # callable can take one. Test doubles take two arguments and are left
         # alone rather than made to grow a parameter they do not use.
         timed = "timeout_s" in inspect.signature(call).parameters
-        for index, model in enumerate(self.candidates(now)):
-            if index >= max_attempts:
+        attempts = 0
+        prose: RouteResult | None = None
+        for model in self.candidates(now):
+            if attempts >= max_attempts:
                 break
+            if not self._usable(model, now):
+                # Exhausted, demoted or over the ceiling by an earlier answer
+                # in this same rotation. Another provider may still serve.
+                continue
             remaining = (None if deadline_s is None
                          else deadline_s - (time.monotonic() - started))
             if remaining is not None and remaining <= 0:
-                last = f"deadline {deadline_s:.0f}s reached after {index} attempts"
+                last = f"deadline {deadline_s:.0f}s reached after {attempts} attempts"
                 break
-            attempts = index + 1
             at = time.monotonic()
-            if timed and remaining is not None:
-                status, content, pt, ct = call(model, prompt, timeout_s=remaining)
-            else:
-                status, content, pt, ct = call(model, prompt)
+            try:
+                if timed and remaining is not None:
+                    status, content, pt, ct = call(model, prompt, timeout_s=remaining)
+                else:
+                    status, content, pt, ct = call(model, prompt)
+            except Exception as exc:
+                # The client promises never to raise and broke that promise on
+                # bodies it did not expect; the exception left before the
+                # booking and the health record, so the same model led every
+                # later rotation. Whether a request went out is unknown, so it
+                # is booked -- the conservative side of a quota.
+                log.warning("model call raised %s for %s; booked as transient",
+                            type(exc).__name__, model.model_id)
+                status, content, pt, ct = 0, f"call raised {type(exc).__name__}", 0, 0
             took = time.monotonic() - at
+
+            if status == NOT_SENT:
+                # Nothing left the process: not booked, nobody blamed. The next
+                # model would meet the same full pool or the same refusal.
+                last = f"{model.model_id}: not sent ({content})"
+                break
+            attempts += 1
+            if not isinstance(content, str):
+                content = ""
             cost = 0.0 if model.free else model.cost(pt, ct)
 
             # Booked whether or not it succeeded: a rejected request still
@@ -337,6 +467,18 @@ class FreeFirstRouter:
                                    attempts=attempts, latency_s=took)
 
             self.health(model.model_id).record(False, took)
+            if status == NO_VERDICT:
+                # Answered, but not with a verdict: a refusal or prose. Kept so
+                # that a rotation in which nobody gives JSON still ends in
+                # REVIEW, as it did before, instead of an unavailable stage.
+                last = f"{model.model_id}: no verdict"
+                self.demote(model.model_id, now)
+                if prose is None:
+                    prose = RouteResult(model=model, content=content,
+                                        prompt_tokens=pt, completion_tokens=ct,
+                                        cost_usd=cost, attempts=attempts,
+                                        degraded=True, latency_s=took)
+                continue
             if status == 200:
                 # A 200 with nothing in it. Measured: two free models spent the
                 # whole completion budget on hidden reasoning and returned
@@ -349,12 +491,22 @@ class FreeFirstRouter:
 
             kind = classify_error(status, content)
             last = f"{model.model_id}: {kind}"
-            if kind == "daily":
-                self.ledger.mark_exhausted(model.provider, now)
+            reset = observed_reset(content, now)
+            if kind == "auth":
+                # The key, not the model and not the budget. Paused for an
+                # hour rather than until midnight, so a restored key is picked
+                # up with at most one wasted request an hour.
+                log.error("OpenRouter rejected the API key (401): %s", content[:200])
+                self.key_rejected_at = now
+                self.ledger.mark_exhausted(model.provider, now,
+                                           until=now + dt.timedelta(hours=1))
+            elif kind == "daily":
+                self.ledger.mark_exhausted(model.provider, now, until=reset)
             elif kind == "minute":
                 self.ledger.mark_exhausted(
                     model.provider, now,
-                    until=now.replace(second=0, microsecond=0) + dt.timedelta(minutes=1),
+                    until=reset or (now.replace(second=0, microsecond=0)
+                                    + dt.timedelta(minutes=1)),
                 )
             elif kind == "model_rate":
                 # One endpoint's shared pool, not the account's allowance.
@@ -370,6 +522,8 @@ class FreeFirstRouter:
                 self.allow_paid = False
             elif kind == "model":
                 self.demote(model.model_id, now)
+        if prose is not None:
+            return prose
         raise RouterError(f"no model served the request ({last})")
 
     # ----------------------------------------------------------------- status
@@ -380,7 +534,11 @@ class FreeFirstRouter:
             "free_available": any(m.free for m in usable),
             "paid_available": any(not m.free for m in usable),
             "paid_enabled": self.allow_paid,
-            "spend_today": self.ledger.spend_today(now),
+            # Named for its reader: renderRouter reads `r.spend_usd`, and this
+            # key was `spend_today`, so the spend row rendered a dash forever.
+            "spend_usd": self.ledger.spend_today(now),
+            "key_rejected_at": (self.key_rejected_at.isoformat()
+                                if self.key_rejected_at else None),
             "spend_ceiling": self.spend_ceiling_usd,
             "demoted": sorted(self.demoted),
             "measured": {

@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 
 import httpx
 
-from tbot.llm.router import ModelSpec
+from tbot.llm.router import NO_VERDICT, NOT_SENT, ModelSpec
 
 __all__ = [
     "ACCOUNT_PATTERNS",
@@ -66,13 +66,26 @@ SECRET_PATTERNS = [
 # the shapes a wire service produces. A match is a bug in a caller, not a
 # suspicious headline, and the call is refused rather than scrubbed: a redacted
 # balance still discloses that there was one.
+#
+# The money phrases below are anchored on a *value*, not on the phrase alone.
+# Bare, they refused "Inflation erodes consumer buying power", "ARK's portfolio
+# value slides", "Cash: Tesla's hoard grows to $37bn", "Hedge funds' positions:
+# Tesla shorts rise" and "Net liquidation of Tesla stake by fund" -- each logged
+# at ERROR as a caller defect and counted on the dashboard as a leak. The value
+# may follow a separator, a dollar sign or a numeric wrapper such as
+# ``np.float64(``, which covers every shape ``src`` writes account state in:
+# ``buying_power=5539.73``, ``"cash": 5539.73``, "exceeds buying power $5,539".
+_VALUE = r"(?=\s*[:=]?\s*(?:[A-Za-z_][\w.]*\()?-?[$]?\d)"
 ACCOUNT_PATTERNS = [
-    re.compile(r"\baccount\s+(?:value|balance|equity|number|state)\b", re.I),
-    re.compile(r"\bbuying\s+power\b", re.I),
-    re.compile(r"\bnet\s+liquidation\b", re.I),
-    re.compile(r"\bportfolio\s+value\b", re.I),
-    re.compile(r"\bcash\s*[:=]", re.I),
-    re.compile(r"\b(?:open\s+)?positions?\s*[:=]", re.I),
+    re.compile(r"\baccount\s+(?:number|state)\b", re.I),
+    re.compile(r"\baccount\s+(?:value|balance|equity)" + _VALUE, re.I),
+    re.compile(r"\bbuying\s+power" + _VALUE, re.I),
+    re.compile(r"\bnet\s+liquidation" + _VALUE, re.I),
+    re.compile(r"\bportfolio\s+value" + _VALUE, re.I),
+    re.compile(r"\bcash\s*[:=](?=\s*(?:[A-Za-z_][\w.]*\()?-?[$]?\d)", re.I),
+    # A list, a mapping, a count or a constructor: the shapes a book takes.
+    re.compile(r"\b(?:open\s+)?positions?\s*[:=](?=\s*(?:[-\d\[{(]|[A-Za-z_][\w.]*\())",
+               re.I),
     # Anchored on a number, so "equity markets: lower" is a headline and
     # `"equity": 5539.73` is the book. The bare word is far too common in
     # financial copy to refuse on its own.
@@ -146,6 +159,16 @@ def extract_json(content: str) -> dict | None:
     free models that answered wrapped their object in a `````json`` fence and
     one returned it bare. Returns ``None`` when there is none, which the caller
     treats as a failed attempt.
+
+    Only *top-level* spans are candidates, and braces inside JSON strings do
+    not count. The old scan counted every brace and, when an outer object
+    failed to parse, restarted at the next ``{`` -- so
+    ``{"direction": "down", "why": {"direction": "up"},}`` (a trailing comma)
+    came back as ``{"direction": "up"}``, a verdict the model never gave: a
+    parse failure turned into a direction, which can flip agree into
+    contradict and veto a thesis. And a rationale such as ``"guidance cut }
+    margin"`` closed the object early, turning a good verdict into REVIEW. A
+    span that fails to parse is now skipped whole, never searched inside.
     """
     content = content.strip()
     try:
@@ -153,23 +176,101 @@ def extract_json(content: str) -> dict | None:
         return parsed if isinstance(parsed, dict) else None
     except ValueError:
         pass
-    start = content.find("{")
-    while start != -1:
-        depth = 0
-        for i in range(start, len(content)):
-            if content[i] == "{":
-                depth += 1
-            elif content[i] == "}":
-                depth -= 1
-                if depth == 0:
-                    try:
-                        parsed = json.loads(content[start : i + 1])
-                        if isinstance(parsed, dict):
-                            return parsed
-                    except ValueError:
-                        break
-        start = content.find("{", start + 1)
+    depth, start, in_string, escaped = 0, -1, False, False
+    for i, ch in enumerate(content):
+        if depth and in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == "{":
+            if depth == 0:
+                start = i
+            depth += 1
+        elif depth and ch == '"':
+            in_string = True
+        elif depth and ch == "}":
+            depth -= 1
+            if depth == 0:
+                try:
+                    parsed = json.loads(content[start : i + 1])
+                except ValueError:
+                    continue
+                if isinstance(parsed, dict):
+                    return parsed
     return None
+
+
+def _tokens(value: object) -> int:
+    """A usage count, or 0 when the provider sent something unreadable.
+
+    Zero is the existing convention for an absent ``usage`` block, and it is
+    stated here rather than hidden: the count feeds only the ledger's token
+    tally (no token cap is configured for OpenRouter) and the cost of a paid
+    model, which ``app.py`` switches off. Throwing the verdict away over a
+    garbled count would be the worse trade.
+    """
+    try:
+        return max(int(value or 0), 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _content_text(content: object) -> str:
+    """``message.content`` as text. It may be a list of parts, and the router
+    called ``.strip()`` on that list and raised."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(part["text"] for part in content
+                       if isinstance(part, dict) and isinstance(part.get("text"), str))
+    return ""
+
+
+def _parse_body(payload: object) -> tuple[int, str, int, int]:
+    """A 200 body as ``(status, content, prompt_tokens, completion_tokens)``.
+
+    May raise on a shape it does not know; :meth:`OpenRouterClient._post`
+    turns that into status 0.
+    """
+    if not isinstance(payload, dict):
+        raise TypeError(f"body is a {type(payload).__name__}")
+    if "error" in payload:
+        error = payload["error"]
+        if not isinstance(error, dict):
+            return 400, str(error), 0, 0
+        message = str(error.get("message", ""))
+        meta = error.get("metadata") or {}
+        if not isinstance(meta, dict):
+            meta = {}
+        # The account-wide and per-model 429s are told apart by the body, and
+        # the distinguishing words live in ``metadata.raw`` rather than in
+        # ``message``, which reads "Provider returned error" for both.
+        detail = " ".join(str(v) for v in meta.values() if isinstance(v, str))
+        headers = meta.get("headers")
+        if isinstance(headers, dict):
+            reset = {k.lower(): v for k, v in headers.items()}.get("x-ratelimit-reset")
+            if reset is not None:
+                detail = f"{detail} X-RateLimit-Reset: {reset}"
+        try:
+            code = int(error.get("code", 400))
+        except (TypeError, ValueError):
+            code = 0
+        return code, f"{message} {detail}".strip(), 0, 0
+
+    choices = payload.get("choices") or []
+    if not isinstance(choices, list):
+        raise TypeError(f"choices is a {type(choices).__name__}")
+    message = choices[0].get("message") if choices else None
+    content = _content_text(message.get("content")) if isinstance(message, dict) else ""
+    usage = payload.get("usage") or {}
+    if not isinstance(usage, dict):
+        usage = {}
+    return (200, content, _tokens(usage.get("prompt_tokens")),
+            _tokens(usage.get("completion_tokens")))
 
 
 @dataclass
@@ -199,8 +300,13 @@ class OpenRouterClient:
     """Exact credential values to scrub from every prompt, whatever their shape."""
 
     refusals: list[str] = field(default_factory=list)
-    """Prompts refused for carrying account state, newest last. Read by the
-    dashboard so a caller's defect is visible rather than silently degraded."""
+    """Prompts refused for carrying account state, newest last, capped at 20.
+
+    Nothing outside this module reads it, and it claimed otherwise. The count
+    an operator sees is ``AgentPanel.refusals`` (``prompt_refusals`` on
+    /api/router), whose identical check runs first on the unredacted prompt,
+    so this second check is a backstop that production traffic should never
+    reach. The ERROR log line is its visible trace."""
 
     _client: httpx.Client | None = None
     _pool: ThreadPoolExecutor | None = None
@@ -232,6 +338,15 @@ class OpenRouterClient:
         treats it as transient rather than as a provider verdict, and so is a
         refusal: nothing is sent, nothing is spent, and the rotation moves on to
         find the same refusal on the next model before degrading.
+
+        Two statuses are the router's own: ``NOT_SENT`` when the request was
+        cancelled while still queued in the pool, and ``NO_VERDICT`` when
+        ``need_json`` is set and a 200 holds prose with no JSON object in it.
+        The account-state refusal and the empty-budget refusal also send
+        nothing but still answer status 0, and so are booked if they happen.
+        Neither is reached in production -- ``AgentPanel._ask`` runs the same
+        leak check first, and the router never calls with no budget left --
+        so they were left as they are rather than widening this change.
 
         ``timeout_s`` is the router's *remaining stage budget*, and it can only
         shorten this request, never lengthen it. Without it the stage overruns
@@ -274,10 +389,22 @@ class OpenRouterClient:
         # and a queued request times out here like any other.
         future = self._pool.submit(self._post, body, budget)
         try:
-            return future.result(timeout=budget)
+            status, content, pt, ct = future.result(timeout=budget)
         except FuturesTimeout:
-            future.cancel()
+            if future.cancel():
+                # Still queued behind abandoned slow requests: it never left
+                # the process. Reported as a timeout, it was booked against the
+                # 50-a-day allowance and blamed on the model -- 12 booked for 4
+                # sent in the audit probe.
+                return NOT_SENT, "not sent: llm pool saturated", 0, 0
             return 0, f"stage deadline: no answer within {budget:.1f}s", 0, 0
+        if (status == 200 and need_json and content.strip()
+                and extract_json(content) is None):
+            # A refusal or prose, not a verdict. As a plain 200 it made the
+            # refusing model the proven, fastest one, so it led every rotation
+            # and every triage came back REVIEW while the layer looked live.
+            return NO_VERDICT, content, pt, ct
+        return status, content, pt, ct
 
     def _post(self, body: dict, budget: float) -> tuple[int, str, int, int]:
         """The blocking half. Never raises; the future's reader may be gone."""
@@ -296,31 +423,28 @@ class OpenRouterClient:
             return 0, f"{type(exc).__name__}: {exc}", 0, 0
 
         if resp.status_code != 200:
-            return resp.status_code, resp.text[:500], 0, 0
+            # The provider's own reset time rides on the error response. It is
+            # carried in the text because the tuple is the router's contract;
+            # the router reads it with `observed_reset`. Without it every daily
+            # 429 blocked until UTC midnight whatever the provider's window.
+            reset = resp.headers.get("x-ratelimit-reset")
+            text = resp.text[:500]
+            if reset:
+                text = f"{text} X-RateLimit-Reset: {reset}"
+            return resp.status_code, text, 0, 0
 
         try:
             payload = resp.json()
         except ValueError:
             return 0, "unparseable response body", 0, 0
-
-        if "error" in payload:
-            message = str(payload["error"].get("message", ""))
-            meta = payload["error"].get("metadata") or {}
-            # The account-wide and per-model 429s are told apart by the body, and
-            # the distinguishing words live in ``metadata.raw`` rather than in
-            # ``message``, which reads "Provider returned error" for both.
-            detail = " ".join(str(v) for v in meta.values() if isinstance(v, str))
-            return payload["error"].get("code", 400), f"{message} {detail}".strip(), 0, 0
-
-        choices = payload.get("choices") or []
-        content = (choices[0]["message"].get("content") if choices else "") or ""
-        usage = payload.get("usage") or {}
-        return (
-            200,
-            content,
-            int(usage.get("prompt_tokens") or 0),
-            int(usage.get("completion_tokens") or 0),
-        )
+        try:
+            return _parse_body(payload)
+        except (AttributeError, KeyError, TypeError, ValueError, IndexError) as exc:
+            # "Never raises" did raise: a string ``error``, a list body, a
+            # choice without ``message``. The exception left the router before
+            # the booking, so the request went unrecorded and the same model
+            # led every later rotation. Status 0: we could not tell.
+            return 0, f"malformed response body: {type(exc).__name__}", 0, 0
 
     def as_callable(self, *, need_json: bool = True) -> Callable:
         """The router's ``call``. The ``timeout_s`` parameter is part of the
