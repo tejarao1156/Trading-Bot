@@ -330,8 +330,15 @@ def _binding_constraint(
         return Trigger.READY, "nothing — actionable now"
 
     if vol is not None and vol.richness is Richness.RICH:
+        # Richness is judged on `paid` (the richer of at-the-money and the
+        # buyer's own band, never the cheaper -- see VolReading.paid), not on
+        # `implied`, the at-the-money figure alone. Naming `implied` here could
+        # print a sentence contradicting itself: "implied 42% to fall toward
+        # realised 45%" when 42% is already below 45%, because the verdict was
+        # actually driven by a buyer-band figure the operator never saw
+        # (BLIND-RUN-BCD-W3, survivor 44 / compute-market#19).
         return (Trigger.VOLATILITY,
-                f"implied {vol.implied:.0%} to fall toward realised {vol.realised:.0%}")
+                f"implied {vol.paid:.0%} to fall toward realised {vol.realised:.0%}")
 
     # News is expressed as the confidence the *other* factors leave room for.
     others = (sig.flow_factor * sig.precedent_factor
@@ -416,6 +423,15 @@ def build_watchlist(
 
         w = walls.get(row.expiry)
         wall = (w.call_wall if row.right == "C" else w.put_wall) if w else None
+        # A call profits on a rise and a put on a fall, so a wall on the wrong
+        # side of spot is not a release level for this contract -- it is a
+        # decline shown as the target for a call, or a rally shown as the
+        # target for a put. Refused here rather than displayed with a touch
+        # probability attached (BLIND-RUN-BCD-W3, survivor 29 /
+        # compute-market#3).
+        if wall is not None and ((row.right == "C" and wall <= spot)
+                                  or (row.right == "P" and wall >= spot)):
+            wall = None
 
         level = probability = to_expiry = None
         if trigger is Trigger.PRICE and wall is not None:

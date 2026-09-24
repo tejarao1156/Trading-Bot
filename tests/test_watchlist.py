@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from tbot.compute.contracts import ContractRow
 from tbot.compute.decision import ContractSignal
 from tbot.compute.gex import Walls
-from tbot.compute.volatility import VolReading
+from tbot.compute.volatility import Richness, VolReading
 from tbot.compute.watchlist import (
     MIN_SAMPLE,
     Trigger,
@@ -219,6 +219,55 @@ def test_no_wall_in_the_expiry_says_so():
     assert "no gamma wall" in build_watchlist([signal()], spot=SPOT)[0].target
 
 
+def test_a_call_target_is_never_a_decline():
+    """A call profits on a rise. Live at spot $379.15, 3 of 12 call watches
+    named a wall below spot as the release level -- CALL 425 target $360, and
+    CALL 400 target $380, also below spot -- with a touch probability attached
+    to getting there. The operator was shown a decline as the thing to wait
+    for on a contract that only pays off on a rally.
+
+    (BLIND-RUN-BCD-W3, survivor 29 / compute-market#3.)
+    """
+    below_spot = SPOT - 20.0
+    walls = {EXPIRY: Walls(expiry=EXPIRY, spot=SPOT, call_wall=below_spot,
+                           put_wall=SPOT * 0.90, net=1e7)}
+    w = build_watchlist([signal(r=row(right="C"))], spot=SPOT, walls=walls)[0]
+    assert w.wall is None
+    assert "no gamma wall" in w.target
+
+
+def test_a_put_target_is_never_a_rally():
+    """A put profits on a decline, so a put wall above spot is not a release
+    level for it either -- the mirror of the call defect above."""
+    above_spot = SPOT + 20.0
+    walls = {EXPIRY: Walls(expiry=EXPIRY, spot=SPOT, call_wall=SPOT * 1.10,
+                           put_wall=above_spot, net=1e7)}
+    w = build_watchlist([signal(r=row(strike=330.0, right="P"))],
+                        spot=SPOT, walls=walls)[0]
+    assert w.wall is None
+    assert "no gamma wall" in w.target
+
+
+def test_the_volatility_detail_names_the_price_richness_was_actually_judged_on():
+    """Richness is judged on ``VolReading.paid``, the richer of the at-the-money
+    and buyer-band readings, never the cheaper -- but the NEWS/VOLATILITY
+    detail string printed ``vol.implied``, the at-the-money figure alone.
+
+    Live, that produced a self-contradicting sentence: 'implied 42% ... to
+    fall toward realised 45%' where 42% was already below 45%, because the
+    verdict was actually driven by a 60%-ish buyer-band figure the operator
+    never saw. (BLIND-RUN-BCD-W3, survivor 44 / compute-market#19.)
+    """
+    vol = VolReading(expiry=EXPIRY, dte=7, implied=0.42, realised=0.45,
+                     contracts=5, buyer_implied=0.60, buyer_contracts=5)
+    assert vol.paid == pytest.approx(0.60)
+    assert vol.richness is Richness.RICH
+    w = build_watchlist([signal()], spot=SPOT, vols={EXPIRY: vol})[0]
+    assert w.trigger is Trigger.VOLATILITY
+    assert "60%" in w.detail, "the figure judged rich, not the cheaper ATM one"
+    assert "42%" not in w.detail
+
+
 # ------------------------------------------------------------------ ranking
 def test_an_unvalidated_watch_never_outranks_a_measured_one():
     """A hit rate from four watches is not a hit rate."""
@@ -358,12 +407,33 @@ def test_the_overall_win_rate_is_not_reported_as_a_per_trigger_hit_rate(snapshot
 
 def test_the_odds_served_to_the_dashboard_carry_their_horizon(snapshot):
     """The panel renders ``probability``, so that field has to be the hold-window
-    number and the expiry number has to travel beside it, named."""
+    number and the expiry number has to travel beside it, named.
+
+    ``probability`` is ``None`` whenever the nearest wall sits on the wrong side
+    of spot for the contract's direction -- a decline is not a release level for
+    a call, nor a rally for a put (BLIND-RUN-BCD-W3, survivor 29) -- so this only
+    asserts the ordering on watches where a favourable wall actually produced
+    odds. On this captured chain 8 of the 14 served rows have one; checking
+    ``watches[0]`` alone is not a reliable guard against a swapped hold-window /
+    to-expiry calculation, because which contract ranks first (and whether *it*
+    has a favourable wall) is itself sensitive to the pricing inputs -- verified
+    live, where the top-ranked row's own wall flips between favourable and not
+    as the underlying's lazily-refreshed risk-free curve drifts with wall-clock
+    time, independent of any defect in this module. Every row with a real wall
+    is checked instead, so the assertion cannot be starved by which contract
+    happens to sort first.
+    """
     body = TestClient(create_app(dashboard(snapshot))).get("/api/watchlist").json()
     assert body["hold_horizon_hours"] == HOLD_HOURS
-    first = body["watches"][0]
-    assert first["probability_horizon_hours"] == HOLD_HOURS
-    assert first["probability"] < first["probability_to_expiry"]
+    checked = 0
+    for w in body["watches"]:
+        assert w["probability_horizon_hours"] == HOLD_HOURS
+        if w["probability"] is not None:
+            assert w["probability"] < w["probability_to_expiry"]
+            checked += 1
+    assert checked > 0, (
+        "no served row had a favourable wall on this fixture -- the ordering "
+        "invariant was not exercised at all")
 
 
 def test_the_flow_factor_on_the_blockers_panel_was_a_hardcoded_constant(snapshot):
