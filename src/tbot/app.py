@@ -19,6 +19,7 @@ import logging
 import math
 import os
 import signal
+import sys
 import threading
 import time
 from collections.abc import Iterable, Mapping
@@ -86,7 +87,6 @@ from tbot.data.bars import (
     StockAnalysisBarClient,
     StockAnalysisIntradayClient,
     YahooBarClient,
-    yahoo_allowed,
 )
 from tbot.data.chain import ChainSnapshot, OptionQuote
 from tbot.data.chain_router import ChainRouter, SourceNotDue
@@ -152,7 +152,13 @@ from tbot.risk.rules import passes_liquidity
 from tbot.storage import news_store, signal_reading
 from tbot.storage.config_sync import apply_overlay
 from tbot.storage.config_table import ConfigTable
-from tbot.storage.db import connect, cycle_bucket, migrate, utcnow_iso
+from tbot.storage.db import (
+    connect,
+    cycle_bucket,
+    declare_cycle_seconds,
+    migrate,
+    utcnow_iso,
+)
 from tbot.storage.health_log import outages, record_source_health
 from tbot.storage.history import record_snapshot
 from tbot.storage.option_book import OptionBookRecorder
@@ -580,7 +586,7 @@ def stranded_book(portfolio: object) -> StrandedBook | None:
     return StrandedBook(venue="+".join(venues), lots=tuple(lots))
 
 
-def ledger_venues(conn: object) -> tuple[str, ...]:
+def ledger_venues(conn: object, *, fills: list | None = None) -> tuple[str, ...]:
     """Real venues this ledger has ever recorded a fill at, in first-seen order.
 
     **The open book is not the whole question.** ``stranded_book`` answers "is
@@ -614,13 +620,26 @@ def ledger_venues(conn: object) -> tuple[str, ...]:
     Never raises: ``load_fills`` already answers ``[]`` on an unreadable ledger,
     and anything else it can throw is caught here, because the answer to "can I
     read the ledger" must not be a traceback out of ``build``.
+
+    ``fills`` is a read already made. ``build`` passes the strict boot read the
+    book was replayed from, so the book and the venue history are one read and
+    one answer. Reading again here, leniently, meant a failure on the SECOND
+    read answered ``[]`` -> ``()`` -> a ``SimulatedBroker`` for a flat Webull
+    desk, although the first read had succeeded and knew better.
     """
+    if fills is not None:
+        return _venues_of(fills)
     try:
         rows = load_fills(conn)
     except Exception:
         log.exception("the trade ledger could not be read while deciding "
                       "whether this process may trade on a simulator")
         return ()
+    return _venues_of(rows)
+
+
+def _venues_of(rows) -> tuple[str, ...]:
+    """Real venues named by ``load_fills`` rows, in first-seen order."""
     seen: list[str] = []
     for _order_id, _key, fill in rows:
         for name in venue_parts(getattr(fill, "venue", None)):
@@ -893,6 +912,29 @@ class Application:
     also what the watchdog thread reads to decide whether to keep watching, so
     for that half second every observer was told the wrong thing.
     """
+    _wake: threading.Event = field(default_factory=threading.Event, repr=False)
+    """Set by either stop request, so the loop's between-cycle wait ends at once.
+
+    The wait used to be ``time.sleep`` of the rest of the interval, so a stop
+    asked for in the gap was acted on up to a full cadence later -- sixty
+    seconds on the live loop, three times launchd's twenty-second grace before
+    it escalates SIGTERM to SIGKILL.
+    """
+    _iterations: int = 0
+    """Loop iterations attempted, raised or not. Read by ``_watch``.
+
+    A beat proves a cycle *succeeded*; this proves the loop is still *turning*.
+    The watchdog needs both: a loop whose every cycle raises never beats, and
+    it is alive -- the supervisor's restart is its remedy, not a process exit.
+    Only a loop that has neither beaten nor turned is hung.
+    """
+    read_only: bool = False
+    """A reporting process (``--status``, ``--lab``) beside a live service.
+
+    It holds no instance lock, so its ``close`` must not write the files the
+    service owns: ``lessons.json`` and its one ``.bak`` generation, the lab's
+    heartbeat and the option book. See ``close``.
+    """
     _closers: list = field(default_factory=list)
     discovered_entries: list = field(default_factory=list)
     """Entry fills venue discovery booked since ``_learn`` last ran.
@@ -979,6 +1021,7 @@ class Application:
         dropped and the stall continued.
         """
         self._restart_loop = True
+        self._wake.set()
 
     def request_stop(self, *_args) -> None:
         """Finish the current cycle, then exit. Never mid-order.
@@ -992,6 +1035,7 @@ class Application:
         """
         log.info("stop requested; finishing the current cycle")
         self._stop = True
+        self._wake.set()
         if self.supervisor is not None:
             self.supervisor.request_stop()
 
@@ -1066,8 +1110,7 @@ class Application:
             try:
                 self.spot_rotation.poll(at)          # exactly one request
                 q = getattr(self.dashboard, "quote", None) if self.dashboard else None
-                if q is not None and not q.is_stale:
-                    self.spot_rotation.note("stockanalysis", q.last, at)
+                _record_quote_spot(self.spot_rotation, q, at)
                 log.info("spot: %s", self.spot_rotation.describe(at))
             except Exception:
                 log.exception("spot poll failed; the cycle continues without it")
@@ -1298,13 +1341,22 @@ class Application:
             signal.signal(signal.SIGTERM, self.request_stop)
 
         interval = float(self.config["cycle_seconds"])
+        # Kept only for a FINITE run, whose caller asked for a count and reads
+        # what came back. An indefinite run is the service: `_supervised`
+        # discards the list, and appending every CycleResult -- decisions,
+        # orders and the priced candidates with their quotes -- grew the
+        # process for as long as it lived, ~1,440 results a day at 60s.
         results: list[CycleResult] = []
+        done = 0
         while not self._stop and not self._restart_loop:
-            if max_cycles is not None and len(results) >= max_cycles:
+            if max_cycles is not None and done >= max_cycles:
                 break
             started = time.monotonic()
             try:
-                results.append(self.run_once())
+                result = self.run_once()
+                done += 1
+                if max_cycles is not None:
+                    results.append(result)
                 # Proof of progress for the watchdog. A loop that is alive but
                 # stuck raises nothing, so the only evidence is that this stops
                 # advancing, and only an observer outside the loop can see it.
@@ -1313,14 +1365,20 @@ class Application:
             except Exception:
                 # A cycle must never take the process down. The next tick retries.
                 log.exception("cycle raised; continuing")
+            finally:
+                self._iterations += 1
             if self._stop or self._restart_loop:
                 break
-            time.sleep(max(0.0, interval - (time.monotonic() - started)))
+            # Interruptible: a stop asked for between cycles ends the wait now,
+            # rather than a full cadence later. See `_wake`.
+            self._wake.wait(max(0.0, interval - (time.monotonic() - started)))
         if self._restart_loop:
             # Spent here, by the loop it was aimed at, so the supervisor's next
             # call to `run` proceeds. A shutdown is never cleared this way: a
             # stop, once asked for, stands.
             self._restart_loop = False
+            if not self._stop:
+                self._wake.clear()
             log.warning("loop restart requested; handing back to the supervisor")
         return results
 
@@ -1344,13 +1402,30 @@ class Application:
             return
         try:
             level = str(result.level).split("_")[0]
-            # Without the contract, deliberately. `RiskDecision` carries only
-            # `allowed` and `verdicts`, so the symbol is not reachable from here
-            # and pairing decisions to intents by position would be a guess that
-            # looked like a fact. The rule code and its detail are the part that
-            # answers "why is it not trading"; the contract can be added when
-            # the decision carries it, and not by inference.
+            # With the contract wherever the cycle paired it, and never by
+            # inference. `Engine` appends each decision and `(intent,
+            # decision)` to `priced_candidates` together, so the pairing is a
+            # recorded fact, not a positional guess. This used to say the
+            # contract "is not reachable from here" and write every refusal
+            # without it -- so the natural key (as_of, rule_code, detail,
+            # contract_id) collapsed N contracts one portfolio rule refused into
+            # ONE row, and the record could not say which were refused.
+            # `record_rejection`'s own docstring names `occ_symbol` as the fix.
+            paired: set[int] = set()
+            for intent, d in result.priced_candidates:
+                paired.add(id(d))
+                legs = getattr(intent, "legs", None) or ()
+                occ = legs[0].quote.occ_symbol if legs else None
+                for v in d.failures:
+                    record_rejection(self.conn, as_of=now, rule_code=v.rule,
+                                     detail=v.detail[:400], occ_symbol=occ,
+                                     underlying=self.config["symbol"])
+            # A decision the engine did not pair with an intent -- a
+            # `TRUNCATED` one, which names its legs in its own detail -- is
+            # written exactly as before.
             for d in result.decisions:
+                if id(d) in paired:
+                    continue
                 for v in d.failures:
                     record_rejection(self.conn, as_of=now, rule_code=v.rule,
                                      detail=v.detail[:400],
@@ -1685,7 +1760,23 @@ class Application:
                             "bot was not running when they came due", expired)
             due = signal_reading.due_readings(self.conn, now)
             graded = 0
+            # When THIS process received the price it is about to grade with.
+            # `engine.last_snapshot` advances only on a successful fetch, so
+            # while fetches fail it keeps handing over the last good book: a
+            # reading made at T, a good fetch at T+2 and failures after were
+            # graded at T+5 on the T+2 price -- a five-minute claim settled
+            # before its five minutes were up. "Reflections resolve only after
+            # the full outcome window." `ingest_ts` rather than `snapshot_ts`:
+            # Cboe's stamp is fifteen minutes behind by licence on every book,
+            # fresh or not, so it would hold every Cboe grade past the window
+            # `expire_stale_readings` closes. Unknown is not late enough.
+            seen_at = getattr(snap, "ingest_ts", None) if snap is not None else None
             for row in due:
+                ends = row.resolve_after
+                if ends.tzinfo is None:
+                    ends = ends.replace(tzinfo=dt.UTC)   # stored in UTC
+                if seen_at is None or seen_at < ends:
+                    continue
                 if signal_reading.resolve_reading(
                         self.conn, row, spot_now=spot, source=source):
                     graded += 1
@@ -2042,7 +2133,17 @@ class Application:
             log.warning("could not persist the calibration: %s", exc)
 
     def close(self) -> None:
-        if self.learning is not None:
+        # A reporting process writes none of the service's files. `--status`
+        # and `--lab` take no instance lock -- refusing them beside a running
+        # bot would take away the operator's only way to look at it -- so this
+        # close ran beside the service's: `learning.save()` rewrote
+        # `lessons.json` from the copy loaded at start-up, over whatever the
+        # service had saved since, and overwrote `lessons.json.bak`, the one
+        # recovery generation, with that same copy. Measured by the audit on a
+        # temp data dir: a second `main(['--status'])` wrote lessons.json, its
+        # .bak and trials.json. The clients below are still closed.
+        writers = not self.read_only
+        if writers and self.learning is not None:
             self.learning.save()
         # The lab's heartbeat is written when a five-minute bucket closes, so
         # the last bucket of a run is still open here. Without this flush a
@@ -2057,7 +2158,7 @@ class Application:
         # one of them to save a diagnostic row.
         try:
             flush = getattr(self.lab, "flush_heartbeat", None)
-            if callable(flush):
+            if writers and callable(flush):
                 flush()
         except Exception:
             log.exception("the lab's final heartbeat bucket was not written")
@@ -2068,7 +2169,10 @@ class Application:
         # the bot waiting for, and a shutdown path is the last place to start.
         close_news_pool()
         self.fetcher.close()
+        book_flush = getattr(self.option_book, "flush", None)
         for closer in self._closers:
+            if not writers and book_flush is not None and closer == book_flush:
+                continue          # the option book is the service's to flush
             closer()
 
 
@@ -2110,6 +2214,93 @@ Absent rather than stale is the important half. The conviction model treats an
 absent chart as no evidence and a stale one as evidence, so a confident number
 computed from old bars is worse than no number at all.
 """
+
+
+def _age_now(snap: ChainSnapshot, now: dt.datetime) -> float:
+    """A retained book's age at ``now``: its age at ingest plus time since.
+
+    ``ChainSnapshot.data_age_s`` is fixed when the book is received. A book
+    that is kept -- as the chosen snapshot while fetches fail, or in the short
+    history the mark back-fill reads -- keeps ageing, and every consumer that
+    judges it by age has to be told so. Never smaller than the ingest-time age,
+    so a clock that went backwards cannot make a book look fresher.
+    """
+    base = float(snap.data_age_s)
+    try:
+        since = (now - snap.ingest_ts).total_seconds()
+    except (TypeError, AttributeError):
+        return base
+    return base + max(0.0, since)
+
+
+def _record_quote_spot(rotation, quote, at: dt.datetime) -> None:
+    """Note the dashboard's stockanalysis quote into the spot consensus, aged.
+
+    It was noted as ``note("stockanalysis", q.last, at)`` -- stamped with the
+    CYCLE's clock whatever the price's own age. `is_stale` lets an extended
+    print through up to an hour old, and a price with no timestamp at all
+    through whenever the vendor names no session, so both entered the consensus
+    as zero-age readings against `MAX_READING_AGE_S` of 300s. That consensus
+    vetoes or permits the mark correction and is on the dashboard.
+
+    Now each reading carries the only age there is evidence for:
+
+    * an extended print is stamped with its own ``extended_at``, so the
+      rotation's freshness window ages it out exactly as it does every other
+      source -- a 55-minute-old print never votes, a 40-second-old one does;
+      a print with no timestamp has no age, and is not noted;
+    * a price with no extended print is the vendor's regular-session price.
+      It is noted, stamped with the moment it was fetched, only while the
+      exchange's regular session is open -- the case measured live
+      2026-09-23, `realtime_sources` ['pyth', 'stockanalysis'], where it is
+      the second opinion the correction needs and dropping it would switch the
+      correction off. Outside the session it is a closing price of unknown
+      age, and it is not noted.
+
+    Never raises: this runs inside the cycle's spot stage.
+    """
+    if rotation is None or quote is None:
+        return
+    try:
+        if quote.extended is not None:
+            stamp = quote.extended_at
+            if stamp is None or quote.is_stale:
+                return
+            rotation.note("stockanalysis", quote.extended, stamp)
+            return
+        fetched = quote.fetched_at or at
+        local = fetched.astimezone(ET)
+        session = session_for(local.date())
+        if session is None or not (session.open <= local < session.close):
+            return
+        rotation.note("stockanalysis", quote.close, fetched)
+    except Exception:
+        log.exception("the stockanalysis quote could not be noted as a spot "
+                      "reading; the consensus goes on without it")
+
+
+WATCHDOG_TIMEOUT_S = 300.0
+"""The watchdog's floor: five minutes without a completed cycle is a stall."""
+
+WATCHDOG_CYCLES = 3
+"""...or three cadences, whichever is longer.
+
+The timeout was a fixed 300s while `cycle_seconds` is accepted up to 3,600
+(`config_table` BOUNDS). The healthy gap between two beats is one cycle's work
+plus the sleep to the next, so at a cadence of 300s or more every healthy
+cycle was declared a stall: an ERROR, a forced restart, backoff, the reconcile
+flag cleared, and the stall counters filled with false alarms that hid real
+ones.
+"""
+
+
+def watchdog_timeout_s(config: Mapping) -> float:
+    """How long the loop may go without a beat before it is called stalled."""
+    try:
+        cadence = float(config.get("cycle_seconds", 0.0))
+    except (TypeError, ValueError):
+        cadence = 0.0
+    return max(WATCHDOG_TIMEOUT_S, WATCHDOG_CYCLES * cadence)
 
 
 def configure_logging(level: int = logging.INFO) -> None:
@@ -3179,7 +3370,9 @@ def _seed_todays_spend(engine, conn, *, now: dt.datetime) -> None:
 
 
 def _candidate_universe(view, *, config: dict, cap: float, exit_rules,
-                        session: dt.date) -> dict:
+                        session: dt.date,
+                        held_cost: Mapping[str, float] | None = None,
+                        position_cap: float | None = None) -> dict:
     """The desk's own tradeable universe this cycle: affordable, liquid,
     in-band, decay-safe, clear of a front-expiry event kink.
 
@@ -3275,10 +3468,31 @@ def _candidate_universe(view, *, config: dict, cap: float, exit_rules,
             return exit_rules.assumed_daily_decay
         return abs(theta) / row.premium
 
+    # (c) ROOM LEFT IN A CONTRACT THE BOOK ALREADY HOLDS. R2 caps the
+    #     *position* -- what is already held in the contract plus this order,
+    #     against `max_position_fraction` of float equity -- while `cap` above
+    #     is one contract's price and knows nothing of the book. So a contract
+    #     holding $150 was ranked at the $250 cap, offered at $152 and refused
+    #     by R2 at $302 on every cycle, spending the single-intent proposers'
+    #     one candidate on a certain rejection while affordable alternatives
+    #     went unexamined. "Rank only what you can buy."
+    #
+    #     `position_cap` is R2's own number -- float equity times the fraction,
+    #     WITHOUT `max_cost_per_contract`, which is R16's per-contract sticker
+    #     test and not a cap on a holding. Using `cap` here would refuse a
+    #     second lot R2 allows whenever the per-contract ceiling is the tighter
+    #     of the two. A contract the book does not hold is untouched.
+    held = held_cost or {}
     refused = {"decay over the theta budget": 0,
-              "front-expiry event premium": 0}
+              "front-expiry event premium": 0,
+              "no room left in a held contract": 0}
     kept: list = []
     for row in rows:
+        already = float(held.get(row.occ_symbol, 0.0) or 0.0)
+        if (already > 0.0 and position_cap is not None
+                and already + view.entry_cost(row) > position_cap):
+            refused["no room left in a held contract"] += 1
+            continue
         if _daily_decay(row) > decay_ceiling:
             refused["decay over the theta budget"] += 1
             continue
@@ -3532,9 +3746,25 @@ def _make_proposer(config: dict, state: DashboardState,
         # through the first BUYABLE expiry rather than "session + 1 calendar
         # day", which on TSLA's Mon/Wed/Fri listing matched nothing three days
         # a week -- see `_candidate_universe`.
+        # What the book already holds in each contract, at cost -- the same
+        # `cost_basis()` R2 adds the order to -- and R2's own position cap.
+        # See `_candidate_universe`, filter (c).
+        book = getattr(state, "portfolio", None)
+        held_cost: dict[str, float] = {}
+        if book is not None:
+            try:
+                held_cost = {p.occ_symbol: p.cost_basis()
+                             for p in book.open_positions}
+            except Exception:
+                held_cost = {}         # never raises: R2 still refuses
+        position_cap = affordable_cap(
+            {**config, "max_cost_per_contract": float("inf")}, book,
+            getattr(state, "marks", None))
         cu = _candidate_universe(view, config=config, cap=cap,
                                  exit_rules=exit_rules,
-                                 session=market_date(result.at))
+                                 session=market_date(result.at),
+                                 held_cost=held_cost,
+                                 position_cap=position_cap)
         rows = cu["rows"]
 
         # The live signal desk (F-something, "widen the stream of real,
@@ -3976,7 +4206,8 @@ def _make_proposer(config: dict, state: DashboardState,
 
 
 def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
-          quotes_source: object | None = None) -> Application:
+          quotes_source: object | None = None,
+          read_only: bool = False) -> Application:
     """Assemble the application from configuration.
 
     ``quotes_source`` is the supplementary quote reader -- anything with an
@@ -3985,7 +4216,23 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     ``TBOT_WEBULL_QUOTES`` is set. It is a parameter for the same reason
     ``broker`` is: a wiring test must be able to prove the cycle really calls
     it, and a test that has to arm a venue to find out is a test nobody runs.
+
+    ``read_only`` is for the reporting paths, which run beside a live service
+    without its lock: the trial registry is not rewritten and ``close`` writes
+    none of the service's files. See ``Application.read_only``.
     """
+    # `.env` FIRST, then the configuration, and both readers of the
+    # environment read the same one. `load_config(None)` used to read
+    # `os.environ` before `load_dotenv()` merged `.env` into it, while
+    # `apply_overlay(env=None)` read it after -- so a TBOT_* key set only in
+    # `.env`, which is how `.env.example` documents them, never reached the
+    # configuration, yet counted as "pinned by the environment", so the
+    # settings row for the same key was dropped too and the built-in default
+    # sized every position. Measured by the audit: .env
+    # TBOT_MAX_POSITION_FRACTION=0.10 ran at 0.25. `load_dotenv` never
+    # overwrites a variable already set, so an explicit export still wins, and
+    # a caller that passes `env` is unaffected: both readers then read `env`.
+    load_dotenv()
     config = load_config(env)
     configure_logging()
 
@@ -3994,7 +4241,6 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
 
     # Postgres mirror. Absent credentials this disables itself quietly, which is
     # a supported configuration rather than an error.
-    load_dotenv()
     mirror = PostgresMirror(
         queue_path=Path(config["data_dir"]) / "mirror_queue.db")
     settings = ConfigTable(
@@ -4021,6 +4267,18 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     # TBOT_* variable set on this host is no longer overruled by a shared table
     # that cannot know about this host.
     config = apply_overlay(config, settings.load(config), env=env)
+    # The store's snapshot bucket, re-declared from the cadence the loop will
+    # actually run. `ConfigTable.load` declares it from the rows it accepted,
+    # and `apply_overlay` then drops any row the environment pins -- so with
+    # TBOT_CYCLE_SECONDS=30 over a row of 60 the loop ran every 30s while
+    # `record_snapshot` bucketed on 60 and discarded half the cycles. Guarded:
+    # `declare_cycle_seconds` refuses a non-positive value by raising, and this
+    # is `build`, which no `try` surrounds -- a raise here is a process launchd
+    # relaunches every thirty seconds.
+    try:
+        declare_cycle_seconds(config["cycle_seconds"])
+    except (KeyError, TypeError, ValueError) as exc:
+        log.warning("cadence not usable for keying snapshots: %s", exc)
 
     registry = SourceRegistry()
     _register_sources(registry)
@@ -4093,7 +4351,13 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         spot_closers.append(pyth[1].close)
     bars_client = YahooBarClient()
     daily_client = StockAnalysisBarClient()
-    bars_allowed = yahoo_allowed()
+    # Off the SAME spec the chain router and the source list read, exactly as
+    # `yahoo_enabled` and `nasdaq_enabled` above are. `yahoo_allowed()` reads
+    # `os.environ` when called -- after `load_dotenv()` -- while the spec was
+    # frozen at import, so a `TBOT_ALLOW_YAHOO` in `.env` armed bars from a
+    # host whose robots.txt is `Disallow: /` while the source list and the
+    # health layer reported Yahoo disabled. One decision, one answer.
+    bars_allowed = yahoo_enabled
     bar_cache: dict[str, object] = {"series": None, "at": None,
                                     "daily": [], "daily_at": None}
 
@@ -4261,14 +4525,22 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
             # apart. Gated on `held` because that is the only book corrected,
             # and an ungated line would repeat every 60 seconds all night to
             # say the exchange is shut.
+            # The book's age NOW, not at ingest. `data_age_s` is fixed when the
+            # snapshot is received, and `latest["chain"]` is only replaced by a
+            # successful fetch -- so while the fetch kept failing, a book
+            # ingested hours earlier went on pricing the held book labelled
+            # with its ingest-time age (900s), `MAX_BOOK_AGE_S` could never
+            # fire, and `/api/freshness` called hours-old mids fifteen minutes
+            # old. "Stale data is always visibly stale."
+            book_age = _age_now(snap, now_)
             why = snap.correction_unavailable_reason or refusal_reason(
                 book_spot=snap.spot, live_spot=live,
                 spot_disagreement=disagreement, live_spot_age_s=age, now=now_,
-                book_age_s=snap.data_age_s)
+                book_age_s=book_age)
 
             detail = shift_marks(
                 snap.quotes, book_spot=snap.spot, live_spot=live,
-                book_age_s=snap.data_age_s, now=now_,
+                book_age_s=book_age, now=now_,
                 spot_disagreement=disagreement, only=set(held),
                 live_spot_age_s=age)
 
@@ -4306,6 +4578,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         missing = [occ for occ in missing if occ not in quoted_now]
         if missing:
             for older in reversed(latest.get("recent", [])):
+                older_age = _age_now(older, now_)
                 for q in older.quotes:
                     if q.occ_symbol in missing and q.mid is not None:
                         # A fallback mark is never shifted: it came from a
@@ -4322,11 +4595,11 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
                         # that was neither unknown nor zero.
                         detail[q.occ_symbol] = Mark(
                             value=q.mid, basis="recorded",
-                            effective_age_s=older.data_age_s, recorded=q.mid,
+                            effective_age_s=older_age, recorded=q.mid,
                             reason=(
                                 f"the chosen snapshot does not quote it, so "
                                 f"this is an earlier book's own mid, "
-                                f"{older.data_age_s:.0f}s old, and the move "
+                                f"{older_age:.0f}s old, and the move "
                                 f"measured this cycle is not the one that "
                                 f"would correct it"))
                 missing = [occ for occ in missing if occ not in detail]
@@ -4402,9 +4675,20 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         # its basis was being rewritten from "shifted" to "recorded". The one
         # contract whose basis has to be answerable is the one that just
         # traded, so the first write of a cycle wins.
+        #
+        # "A cycle" is the engine's own cycle counter, which `Engine.tick`
+        # advances before its first call here. It was the wall-clock second,
+        # and the calls of one cycle are separated by network stages -- the
+        # tick's, `_record_account`'s, `_learn`'s, the dashboard publish and
+        # every API poll -- so any later call landing in a different second
+        # overwrote the tick's provenance, which is the normal case. The clock
+        # is kept only for a process with no engine yet.
+        cycle_of = latest.get("cycle_of")
+        cycle = cycle_of() if callable(cycle_of) else None
+        key = ("cycle", cycle) if cycle is not None else now_.replace(microsecond=0)
         stamp = latest.get("marks_cycle")
-        if stamp != now_.replace(microsecond=0) or not latest.get("marks_detail"):
-            latest["marks_cycle"] = now_.replace(microsecond=0)
+        if stamp != key or not latest.get("marks_detail"):
+            latest["marks_cycle"] = key
             latest["marks_detail"] = detail
             if dashboard is not None:
                 dashboard.marks_detail = detail
@@ -4844,6 +5128,12 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     # configuration per book, and a count taken first would report the run as a
     # narrower search than it is.
     trials = TrialRegistry(path=Path(config["data_dir"]) / "trials.json")
+    if read_only:
+        # The lab registers every book on construction, and each `record`
+        # saves: a `--status` beside the service bumped every book's `times`
+        # and rewrote trials.json. A report is not an evaluation. The count is
+        # still READ, so `n_trials` below is the true one.
+        trials.save = lambda: False                  # type: ignore[method-assign]
     lab = None
     if bool(config.get("lab_enabled", True)):
         # The books trade against the same view the proposer builds, so the lab
@@ -4954,7 +5244,12 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     # adapter vanished) and misses the commoner one -- a flat book at boot, and
     # a simulator writing phantom buys and sells into the live store all
     # session. See `ledger_venues`.
-    desk_traded_at = ledger_venues(conn)
+    #
+    # From the SAME strict read the book was replayed from. An unreadable
+    # ledger already halts an unarmed desk through `ledger_unreadable`, so the
+    # read is only reused when it succeeded.
+    desk_traded_at = (ledger_venues(conn, fills=boot_fills)
+                      if ledger_unreadable is None else ())
 
     # Explicit `or` chain, and the order is the policy: an injected broker wins
     # (that is how the tests and the lab supply their own), then the live venue
@@ -4999,6 +5294,8 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         held_quotes=get_held_quotes,
         dry_run=bool(config["dry_run"]),
     )
+    # What `get_marks` keys "the first write of a cycle" on. See there.
+    latest["cycle_of"] = lambda: getattr(engine, "cycles", None)
     _seed_todays_spend(engine, conn, now=dt.datetime.now(dt.UTC))
     dashboard.portfolio = engine.portfolio
     # Read-only, like everything else the dashboard holds. The panel needs the
@@ -5053,6 +5350,8 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     log.info("%s", option_book.describe())
 
     return Application(
+        watchdog=Watchdog(timeout_s=watchdog_timeout_s(config)),
+        read_only=read_only,
         discovered_entries=discovered_entries,
         checkpoint=ckpt, learning=learning, lab=lab, conn=conn, mirror=mirror,
         option_book=option_book,
@@ -5203,6 +5502,11 @@ def main(argv: list[str] | None = None) -> int:
     # launchd-restartable and waits out its predecessor's shutdown, a one-shot
     # is a person at a terminal who wants an answer now.
     trading_path = args.serve or args.once or not (args.status or args.lab)
+    # `.env` before the lock's `load_config()`, as `build` now reads it before
+    # its own. The lock was taken on the data directory the environment named
+    # BEFORE `.env` was merged, and `build` then traded in the one `.env`
+    # named: one directory locked, another written.
+    load_dotenv()
     lock = None
     if trading_path:
         outcome = acquire_for_process(
@@ -5212,7 +5516,7 @@ def main(argv: list[str] | None = None) -> int:
             return outcome.exit_code
         lock = outcome.lock
 
-    app = build()
+    app = build(read_only=not trading_path)
     try:
         # `--once` is dry unless the operator says otherwise.
         #
@@ -5250,8 +5554,7 @@ def main(argv: list[str] | None = None) -> int:
             app.run_once()
             return 0
         if args.serve:
-            _serve(app, port=args.port, max_cycles=args.cycles)
-            return 0
+            return _serve(app, port=args.port, max_cycles=args.cycles)
         _run_loop(app, max_cycles=args.cycles)
         return 0
     finally:
@@ -5273,6 +5576,52 @@ after the operator has asked to stop.
 """
 
 
+STALL_EXIT_CODE = 75
+"""The exit status of a process the watchdog ended because its loop hung.
+
+EX_TEMPFAIL. Non-zero on purpose: the service's KeepAlive is
+``{SuccessfulExit: false}``, so launchd relaunches exactly the exits that are
+not zero, and the relaunched process reconciles with the venue before it
+decides anything.
+"""
+
+HUNG_GRACE_MULTIPLE = 2.0
+"""How many further watchdog timeouts a loop gets, once, after a restart is
+asked, before ``_watch`` treats it as truly hung and exits the process.
+
+Measured live 2026-09-23: a restart was asked at 303s idle (``loop stalled for
+303s; forcing a restart``), and the cycle went on logging real HTTP progress
+-- globenewswire, bing, stocktwits, ... benzinga, then "mirrored 6 local rows"
+-- before finishing and restarting normally 335s after the ask. A single
+further ``timeout_s`` (the grace this used to give, 300s at the default) would
+have force-exited that process about 5 seconds before it returned on its own:
+a slow-but-alive cycle killed by a margin the size of one polling interval.
+Doubling the grace still bounds a real hang -- it exits later, not never --
+while giving a cycle that is merely slow the room the live log shows it can
+need. It scales with ``watchdog_timeout_s`` (see there), so a slower cadence
+gets a proportionally wider grace too.
+"""
+
+
+def _exit_hung(idle_s: float) -> None:
+    """End a process whose trading loop is hung inside a cycle.
+
+    ``os._exit``, not ``sys.exit``: this runs on the watch thread, and the
+    thread that would have to unwind is the one that is stuck. Nothing is
+    closed and nothing is flushed through a lock the hung thread may hold --
+    the ledger is written as orders happen, and the replacement reconciles.
+    """
+    try:
+        sys.stderr.write(
+            f"tbot: trading loop hung for {idle_s:.0f}s and did not answer a "
+            f"forced restart; exiting {STALL_EXIT_CODE} so the service manager "
+            f"relaunches it and the new process reconciles first\n")
+        sys.stderr.flush()
+    except Exception:           # pragma: no cover - nothing may stop the exit
+        pass
+    os._exit(STALL_EXIT_CODE)
+
+
 def _watch(app: Application) -> threading.Thread:
     """Observe the loop from outside it, which is the only place a stall shows.
 
@@ -5284,20 +5633,56 @@ def _watch(app: Application) -> threading.Thread:
     This used to be defined inside ``_serve``, so it existed on exactly one of
     the four ways the bot can be started. ``tbot`` and ``tbot --cycles N`` ran
     with no observer at all.
+
+    **Two remedies, in order.** First the restart flag, which a loop that is
+    merely slow or whose cycles raise acts on between cycles. But the flag is
+    read only between cycles, and ``Supervisor.supervise`` calls ``run`` on the
+    same thread -- so a cycle that never returns (the hung read, the deadlock
+    this exists for) never reads it, and the process sat there trading nothing,
+    logging "forcing a restart" every thirty seconds. So when ``HUNG_GRACE_
+    MULTIPLE`` further timeouts pass after the request with neither a beat nor
+    a loop iteration, the loop is hung, and the process exits non-zero:
+    launchd's KeepAlive relaunches it, and the new process reconciles with the
+    venue before any decision. A process that cannot run is worse than one
+    that restarts -- but a single timeout's grace proved too tight against a
+    real, merely-slow cycle; see ``HUNG_GRACE_MULTIPLE``.
+
+    **It never beats the watchdog itself.** It used to, "so it fires once", and
+    that reset the heartbeat the dashboard reads -- a hung loop showed a fresh
+    heartbeat for part of every window. Firing once is now remembered here.
     """
     def watch() -> None:
         waited = 0.0
+        asked_at_beats: int | None = None   # the episode a restart was asked in
+        turned = (0, time.monotonic())      # last loop iteration seen, and when
         while not app._stop:
             time.sleep(_WATCHDOG_POLL_S)
             waited += _WATCHDOG_POLL_S
             if waited < WATCHDOG_CHECK_S:
                 continue
             waited = 0.0
-            if app.watchdog.expired():
+            wd = app.watchdog
+            if not wd.expired():
+                asked_at_beats = None
+                continue
+            now = time.monotonic()
+            iterations = int(getattr(app, "_iterations", 0))
+            if iterations != turned[0]:
+                turned = (iterations, now)
+            if asked_at_beats is None or wd.beats != asked_at_beats:
                 log.error("loop stalled for %.0fs; forcing a restart",
-                          app.watchdog.idle_s)
-                app.watchdog.beat()      # so it fires once, not every check
+                          wd.idle_s)
+                asked_at_beats = wd.beats
+                turned = (iterations, now)
                 app.request_stop_loop()
+                continue
+            if app._stop or now - turned[1] <= wd.timeout_s * HUNG_GRACE_MULTIPLE:
+                continue
+            # A restart was asked, and `HUNG_GRACE_MULTIPLE` timeouts have
+            # passed since with neither a beat nor a loop iteration: the cycle
+            # is hung inside itself and no flag will ever reach it.
+            _exit_hung(wd.idle_s)
+            return
 
     thread = threading.Thread(target=watch, daemon=True, name="tbot-watchdog")
     thread.start()
@@ -5353,12 +5738,41 @@ def _run_loop(app: Application, *, max_cycles: int | None) -> None:
     supervisor.supervise()
 
 
-def _serve(app: Application, *, port: int, max_cycles: int | None) -> None:
-    """Run the trading loop and the dashboard together.
+SERVE_STOP_JOIN_S = 15.0
+"""How long a served process waits for the loop to finish its cycle on a stop.
+
+Inside launchd's default twenty-second ``ExitTimeOut`` (the plist sets none),
+after which SIGTERM becomes SIGKILL. The wait between cycles is interruptible,
+so this is only ever spent on a cycle that is actually running.
+"""
+
+
+def _serve(app: Application, *, port: int, max_cycles: int | None) -> int:
+    """Run the trading loop and the dashboard together. Returns the exit code.
 
     The loop runs in a background thread and the web server in the foreground.
     They share only the dashboard state, and the server can never call into the
     engine, so a stalled request cannot delay a cycle.
+
+    **The stop reaches the loop, and the loop's end reaches the server.**
+
+    *SIGTERM* is how launchd stops the service. The loop is a worker thread, so
+    ``run`` installed no handler, and uvicorn 0.53's ``capture_signals``
+    restores the handler it found -- the default -- and re-raises the signal
+    after its own shutdown: the process died with status 143 wherever the
+    trading thread was, before ``main``'s ``finally``. ``close()`` never ran,
+    and ``request_stop``'s promise, "finish the current cycle, then exit. Never
+    mid-order", was never kept. Ours is installed first, so it is the one
+    uvicorn restores and re-raises into: the loop is told to stop, the server
+    to exit, and the worker is joined before ``close``.
+
+    The exit status stays non-zero -- 128 + the signal -- so launchd treats a
+    stop exactly as it did before (KeepAlive is ``SuccessfulExit: false``);
+    only the order of events changes.
+
+    *A finite run* (``--serve --cycles N``) stopped its loop and left uvicorn
+    serving for ever, holding the instance lock. The worker now tells the
+    server to exit whenever the supervisor returns.
     """
     import uvicorn
 
@@ -5368,16 +5782,52 @@ def _serve(app: Application, *, port: int, max_cycles: int | None) -> None:
         app.dashboard.watchdog = app.watchdog
     supervisor = _supervised(app, max_cycles=max_cycles)
 
-    worker = threading.Thread(
-        target=supervisor.supervise, daemon=True, name="tbot-loop",
-    )
+    host = str(app.config.get("bind_host", "127.0.0.1"))
+    server = uvicorn.Server(uvicorn.Config(
+        create_app(app.dashboard), host=host, port=port, log_level="warning"))
+    stopped_by: list[int] = []
+
+    def on_signal(signum, _frame) -> None:
+        stopped_by.append(int(signum))
+        app.request_stop()
+        server.should_exit = True
+
+    if threading.current_thread() is threading.main_thread():
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(sig, on_signal)
+
+    def loop() -> None:
+        try:
+            supervisor.supervise()
+        finally:
+            # The loop is over, asked to or not: a dashboard serving a bot
+            # that is no longer trading is the stale page that looks fine.
+            server.should_exit = True
+
+    worker = threading.Thread(target=loop, daemon=True, name="tbot-loop")
     worker.start()
     _watch(app)
 
-    host = str(app.config.get("bind_host", "127.0.0.1"))
     log.info("command centre on http://%s:%d", host, port)
-    uvicorn.run(create_app(app.dashboard), host=host, port=port,
-                log_level="warning")
+    try:
+        server.run()
+    finally:
+        app.request_stop()
+        worker.join(timeout=SERVE_STOP_JOIN_S)
+        if worker.is_alive():
+            log.error("the trading loop did not finish its cycle within %.0fs "
+                      "of the stop; exiting anyway -- the venue reconcile on "
+                      "the next start is what covers an order in flight",
+                      SERVE_STOP_JOIN_S)
+    if stopped_by:
+        return 128 + stopped_by[0]
+    if not server.started:
+        # What `uvicorn.run` did and this must keep doing: a server that never
+        # started (the port still held by a predecessor draining) exits 3, so
+        # launchd relaunches it. Returning 0 here would be a "successful exit"
+        # KeepAlive does not restart -- the bot down until someone noticed.
+        return 3
+    return 0
 
 
 def _print_lab(app: Application) -> None:
@@ -5395,6 +5845,20 @@ def _print_lab(app: Application) -> None:
     if snap is not None:
         marks = {q.occ_symbol: q.mid for q in snap.quotes if q.mid is not None}
     print(app.lab.report(marks=marks))
+    # `--lab` runs straight after `build`, before any cycle, so there is no
+    # snapshot and `marks` is empty -- and `Portfolio.equity` values an
+    # unmarked position at `avg_cost`. The leaderboard's equity then showed no
+    # unrealised P&L for any open position, as though it were marked. Unknown
+    # is not a number: say which positions it is true of.
+    unmarked = [(book.spec.book_id, p.occ_symbol)
+                for book in app.lab.books
+                for p in book.portfolio.open_positions
+                if p.occ_symbol not in marks]
+    if unmarked:
+        print(f"\n  NOTE: {len(unmarked)} open lab position(s) are unmarked -- "
+              f"no chain has been read in this process -- so the equity above "
+              f"values them at cost, with no unrealised P&L: "
+              + ", ".join(f"{b} {occ}" for b, occ in unmarked))
     print(f"\n  journal            {len(app.lab.journal)} rows at "
           f"{Path(app.config['data_dir']) / 'lab_events.jsonl'}")
     for book in app.lab.books:
