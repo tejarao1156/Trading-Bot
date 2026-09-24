@@ -65,20 +65,34 @@ class OrderIntent:
 
     @property
     def has_uncovered_short(self) -> bool:
-        """A short leg with no long leg of the same right protecting it."""
+        """A short contract with no long contract of the same right and expiry.
+
+        **Counted, not matched.** Until 2026-09-23 each short leg asked only
+        whether *some* long of its right and expiry had a ratio at least its
+        own, and never consumed it, so ``[BUY C380, SELL C390, SELL C400]``
+        found the one C380 twice and passed R12 with its second short naked.
+        Per (right, expiry) the long ratios must now sum to at least the short
+        ratios. A long call bounds any short call of its expiry whatever the
+        strikes, and likewise for puts, so the count is the whole question.
+
+        A short leg whose ratio is below one is malformed and is read as
+        uncovered: summing it would let it subtract from the other shorts. A
+        long whose ratio is below one covers nothing.
+
+        Guarded by ``test_one_long_leg_was_counted_as_covering_two_short_legs``.
+        """
+        net: dict[tuple[str, dt.date], int] = {}
         for leg in self.legs:
-            if not leg.is_short:
-                continue
-            covered = any(
-                (not other.is_short)
-                and other.quote.right == leg.quote.right
-                and other.quote.expiry == leg.quote.expiry
-                and other.ratio >= leg.ratio
-                for other in self.legs
-            )
-            if not covered:
-                return True
-        return False
+            key = (leg.quote.right, leg.quote.expiry)
+            if leg.is_short:
+                if leg.ratio < 1:
+                    return True
+                net[key] = net.get(key, 0) - leg.ratio
+            else:
+                # A malformed long covers nothing, and cannot turn an order
+                # with no short in it into one R12 refuses.
+                net[key] = net.get(key, 0) + max(leg.ratio, 0)
+        return any(v < 0 for v in net.values())
 
     @property
     def spread_width(self) -> float | None:
