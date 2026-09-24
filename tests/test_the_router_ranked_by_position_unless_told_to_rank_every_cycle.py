@@ -143,6 +143,45 @@ def test_off_still_matches_the_pinned_cross_check_cadence(snapshot):
     assert calls["b"] == 2, "and should refresh once the interval elapses"
 
 
+def test_rank_every_cycle_did_not_double_fetch_the_losing_source(snapshot):
+    """Review finding on WB-3 (§9-D2's own armed shape, rank_every_cycle=True):
+    the ranking loop above already asks and scores every fetcher once, but
+    ``_cross_check`` had no notion of "already asked this cycle" and asked
+    every non-chosen fetcher again for the agreement check -- so a single
+    ``router.fetch()`` call cost the LOSING source two requests, not one.
+
+    Reproduced directly before the fix: ``calls == {"worse_first": 2,
+    "better_second": 1}``. Once G4 wires ``[webull_chain, cboe_delayed]``
+    with this flag on, that second ask burns a real request against
+    Webull's sandbox rate limit (design §10) for no new information --
+    the loser's snapshot from the ranking loop is already sitting right
+    there, already scored, and cross-check re-derives nothing new from
+    asking it again for the exact same ``now``.
+    """
+    calls = {"worse_first": 0, "better_second": 0}
+
+    def worse_first(now):
+        calls["worse_first"] += 1
+        return fresh(snapshot, now)
+
+    def better_second(now):
+        calls["better_second"] += 1
+        return dataclasses.replace(fresh(snapshot, now), quotes=[
+            dataclasses.replace(q, bid=q.bid + 0.001, ask=q.ask + 0.001)
+            for q in snapshot.quotes])
+
+    router = ChainRouter(fetchers=[("worse_first", worse_first),
+                                   ("better_second", better_second)],
+                         count_tradeable=lambda s: 300, rank_every_cycle=True)
+    router.fetch(T0)
+
+    assert calls == {"worse_first": 1, "better_second": 1}, (
+        f"a fetcher was asked more than once inside a single router.fetch() "
+        f"call: {calls} -- the loser should be asked once, by the ranking "
+        f"loop, and the cross-check should reuse that same-cycle snapshot "
+        f"rather than asking again")
+
+
 def test_a_source_below_the_bar_ranked_on_measured_quality_when_asked_every_cycle(
         snapshot):
     """When ranked every cycle, a source that FAILS the full bar can still be

@@ -674,6 +674,13 @@ class ChainRouter:
         ``deadline_s`` exactly as today.
         """
         attempts: list[ChainAttempt] = []
+        # Populated only in `rank_every_cycle` mode, where the loop below
+        # already asks and scores every fetcher: keyed by name, so
+        # `_cross_check` can reuse a snapshot it already has for THIS `now`
+        # instead of asking the fetcher a second time. Off by default this
+        # stays empty and `_cross_check` behaves exactly as before -- see
+        # `test_off_still_matches_the_pinned_cross_check_cadence`.
+        asked_this_cycle: dict[str, ChainSnapshot] = {}
         best: tuple[tuple[bool, int, float], ChainSnapshot, str] | None = None
         # Tracked apart from `best` on purpose. A snapshot past the ceiling is
         # not a worse candidate, it is not a candidate: it may only be used when
@@ -721,6 +728,11 @@ class ChainRouter:
             if snap is None or not snap.quotes:
                 attempts.append(ChainAttempt(name, False, error="no data"))
                 continue
+
+            if self.rank_every_cycle:
+                # This fetcher has now been asked for `now` -- record what it
+                # returned so `_cross_check` never asks it again this cycle.
+                asked_this_cycle[name] = snap
 
             accuracy = assess_data(snap)
             tradeable = self._tradeable(snap)
@@ -793,7 +805,8 @@ class ChainRouter:
             # score can react rather than the bot silently trading on the
             # worst available data.
             rank, snap, name, clears_bar = best
-            self._cross_check(snap, name, now, started)
+            self._cross_check(snap, name, now, started,
+                              already_fetched=asked_this_cycle)
             self.last = ChainSelection(
                 snap, name, rank[3], attempts, below_bar=not clears_bar,
                 agreement=self._reported_agreement(now, name),
@@ -911,7 +924,9 @@ class ChainRouter:
 
     # ----------------------------------------------------------------- cross-check
     def _cross_check(self, chosen: ChainSnapshot, chosen_name: str,
-                     now: dt.datetime, started: float | None = None) -> None:
+                     now: dt.datetime, started: float | None = None,
+                     already_fetched: dict[str, ChainSnapshot] | None = None
+                     ) -> None:
         """Ask a different source whether it agrees, at most every ten minutes.
 
         Never raises and never changes the chosen snapshot. A cross-check that
@@ -937,6 +952,16 @@ class ChainRouter:
         when this loop starts, so the partner is asked and hangs regardless; the
         second half is ``_judge_partner_time``, which benches a partner whose
         call ran past the budget left so it is not asked again next cycle.
+
+        ``already_fetched`` is ``rank_every_cycle``'s own ranking loop handing
+        over what it already asked THIS ``now``: a name present there was
+        already asked and scored a moment ago in ``fetch``, so asking it again
+        here would burn a second request for a comparison that needs nothing
+        new -- the review finding this parameter exists to close (WB-3,
+        ``test_rank_every_cycle_did_not_double_fetch_the_losing_source``).
+        Reused as-is, with no new call, no deadline check (nothing was asked,
+        so nothing can overrun) and no bench judged (a snapshot that already
+        exists cannot have hung).
         """
         if (self.agreement is not None
                 and self.agreement.chosen == chosen_name
@@ -950,19 +975,22 @@ class ChainRouter:
         for name, fetch in self.fetchers:
             if name == chosen_name:
                 continue
-            if (started is not None and self.deadline_s > 0
-                    and time.monotonic() - started > self.deadline_s):
-                return
-            until = self.partner_benched_until.get(name)
-            if until is not None and now < until:
-                continue        # overran recently: not asked, not waited on
-            asked_at = time.monotonic()
-            try:
-                other = fetch(now)
-            except Exception:
-                continue
-            finally:
-                self._judge_partner_time(name, now, started, asked_at)
+            if already_fetched is not None and name in already_fetched:
+                other = already_fetched[name]
+            else:
+                if (started is not None and self.deadline_s > 0
+                        and time.monotonic() - started > self.deadline_s):
+                    return
+                until = self.partner_benched_until.get(name)
+                if until is not None and now < until:
+                    continue    # overran recently: not asked, not waited on
+                asked_at = time.monotonic()
+                try:
+                    other = fetch(now)
+                except Exception:
+                    continue
+                finally:
+                    self._judge_partner_time(name, now, started, asked_at)
             if other is None or not other.quotes:
                 continue
             if self.max_age_s > 0 and self._ceiling_age(other, now) > self.max_age_s:
