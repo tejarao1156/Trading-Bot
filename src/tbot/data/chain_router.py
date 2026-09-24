@@ -42,8 +42,40 @@ from tbot.market_calendar import age_at_least_s
 
 log = logging.getLogger(__name__)
 
-__all__ = ["MIN_AGREEMENT_OVERLAP", "Agreement", "ChainAttempt", "ChainRouter",
-           "ChainSelection", "SourceNotDue", "compare_snapshots"]
+__all__ = ["CROSS_CHECK_MAX_AGE_GAP_S", "MIN_AGREEMENT_OVERLAP", "Agreement",
+           "ChainAttempt", "ChainRouter", "ChainSelection", "SourceNotDue",
+           "compare_snapshots"]
+
+
+CROSS_CHECK_MAX_AGE_GAP_S = 120.0
+"""How far apart two books' ceiling ages may be and still be cross-checked.
+
+Design §2 (G3, "cross-check fix"). A chosen book can be a few seconds old --
+Webull, real-time -- while a partner sits at its measured floor, delayed
+fifteen minutes: Cboe measured 901-915s in the sandbox. Comparing a 3-second
+book with a 900-second one measures roughly fifteen minutes of TSLA moving,
+not whether the two sources agree about the same instant, and
+``compare_snapshots`` cannot tell the difference -- it reads two mid prices
+and reports whatever gap it finds as ``cross_source_error``, which
+``assess_data`` then charges straight to the agreement term: 10% error zeroes
+a fifth of the data score, and that score multiplies a confidence that must
+clear 0.75. A real-time book would be paying for a THIS-BOOK's-OWN designed
+delay, disagreeing with nobody.
+
+120 seconds because the two live floors this router already knows are
+0s (real-time) and ~900s (both measured Cboe alternatives), so a gap that
+size is unambiguously "these are different instants", not vendor noise --
+and because it is well inside ``cross_check_every_s`` (600s), so an
+ordinary cross-check between two books of comparable age is untouched: **a
+delayed Webull against Cboe is still compared** (design §2), since both
+measure near the same ~900s floor and their gap stays under this bound.
+
+This follows the existing past-ceiling skip immediately below it
+(``chain_router.py:883-890`` at the time of writing): that one refuses a
+partner whose OWN age is stale nonsense; this one refuses a partner whose
+age merely differs too much from the book actually being priced, whether or
+not either side is individually stale.
+"""
 
 
 class SourceNotDue(Exception):
@@ -594,13 +626,61 @@ class ChainRouter:
     partner_strikes: dict[str, int] = field(default_factory=dict)
     """Consecutive overruns per partner; cleared by an answer inside the budget."""
 
+    rank_every_cycle: bool = False
+    """Ask every fetcher every cycle and pick the best by measured quality,
+    instead of stopping at the first one that clears the bar.
+
+    **Off by default.** The default first-past-the-bar order is itself a
+    "choose by position in a list" violation of the standing rule this
+    module's own docstring states -- but every existing caller of this
+    router, and every fetcher before Webull, is a fallback source meant to
+    be asked RARELY: ``test_the_cross_check_is_not_run_every_cycle`` pins
+    exactly that shape for a plain two-source router, asserting a partner is
+    fetched only once every ``cross_check_every_s``. Flipping the default
+    would ask that partner as a full CANDIDATE every cycle for every caller
+    this router already has, not only for the one pair this flag exists for.
+    Requirement zero: nothing may degrade the app, off by default, and with
+    it off the router must behave exactly as it did before this field
+    existed -- see
+    ``test_the_router_ranked_by_position_unless_told_to_rank_every_cycle.py::
+    test_the_default_reproduces_first_past_the_bar_exactly``.
+
+    **On**, for the router design §9-D1/D2 builds from
+    ``[webull_chain, cboe_delayed]``: "Webull and Cboe are each asked every
+    cycle their own cadence allows; the router picks the better measured
+    book. No 'ask Webull first, fall back to Cboe' ordering." (G4 sets this
+    when it wires the armed router; it is not read anywhere in this module
+    except here.)
+
+    With it on, every fetcher is tried every cycle (subject to
+    ``deadline_s``, exactly as today), and the winner is the highest-ranked
+    ONE, whether or not it individually clears ``min_quality`` /
+    ``min_quotable_share`` / ``min_tradeable`` -- a source that clears the
+    full bar always outranks one that does not, and among sources that tie
+    on that, the existing tiebreak stands: what the account can buy, then
+    measured quality. Never by which fetcher happened to be asked first.
+    """
+
     def fetch(self, now: dt.datetime) -> ChainSelection:
         """Try each source until one is good enough.
 
         A source that answers but is unusable does not stop the search: at the
         open, one provider had 5% two-sided quotes while another had 93%.
+
+        With ``rank_every_cycle`` (off by default -- see its docstring),
+        "good enough" stops meaning "the first one that clears the bar" and
+        starts meaning "every source is asked, and the best measured one
+        wins" -- every fetcher below is tried each cycle, subject to
+        ``deadline_s`` exactly as today.
         """
         attempts: list[ChainAttempt] = []
+        # Populated only in `rank_every_cycle` mode, where the loop below
+        # already asks and scores every fetcher: keyed by name, so
+        # `_cross_check` can reuse a snapshot it already has for THIS `now`
+        # instead of asking the fetcher a second time. Off by default this
+        # stays empty and `_cross_check` behaves exactly as before -- see
+        # `test_off_still_matches_the_pinned_cross_check_cadence`.
+        asked_this_cycle: dict[str, ChainSnapshot] = {}
         best: tuple[tuple[bool, int, float], ChainSnapshot, str] | None = None
         # Tracked apart from `best` on purpose. A snapshot past the ceiling is
         # not a worse candidate, it is not a candidate: it may only be used when
@@ -649,6 +729,11 @@ class ChainRouter:
                 attempts.append(ChainAttempt(name, False, error="no data"))
                 continue
 
+            if self.rank_every_cycle:
+                # This fetcher has now been asked for `now` -- record what it
+                # returned so `_cross_check` never asks it again this cycle.
+                asked_this_cycle[name] = snap
+
             accuracy = assess_data(snap)
             tradeable = self._tradeable(snap)
             quotable = snap.quotable()
@@ -686,16 +771,24 @@ class ChainRouter:
                     stalest_fallback = (key, snap, name, accuracy.score)
                 continue
 
-            # Ranked on what the account can buy first, and on quality only
-            # among sources that clear it. A fresher snapshot holding nothing
+            clears_bar = (accuracy.score >= self.min_quality
+                         and attempt.quotable_share >= self.min_quotable_share
+                         and tradeable >= self.min_tradeable)
+            # Ranked on clearing the full bar first, then on what the account
+            # can buy, then on quality -- a fresher snapshot holding nothing
             # purchasable is worse than an older one holding 245 candidates.
-            rank = (tradeable >= self.min_tradeable, tradeable, accuracy.score)
+            # `clears_bar` leads the tuple so a source that clears every gate
+            # always outranks one that does not, in EITHER mode below: with
+            # `rank_every_cycle` off, nothing that reaches this line can ever
+            # have `clears_bar=False` and survive to be compared here anyway
+            # (a clearer returns immediately, just below), so the leading
+            # element is inert and this degrades to exactly the old 3-tuple.
+            rank = (clears_bar, tradeable >= self.min_tradeable,
+                    tradeable, accuracy.score)
             if best is None or rank > best[0]:
-                best = (rank, snap, name)
+                best = (rank, snap, name, clears_bar)
 
-            if (accuracy.score >= self.min_quality
-                    and attempt.quotable_share >= self.min_quotable_share
-                    and tradeable >= self.min_tradeable):
+            if clears_bar and not self.rank_every_cycle:
                 self._cross_check(snap, name, now, started)
                 self.last = ChainSelection(
                     snap, name, accuracy.score, attempts,
@@ -704,13 +797,18 @@ class ChainRouter:
                 return self.last
 
         if best is not None:
-            # Nothing cleared the bar. Return the best anyway, flagged, so the
-            # capability ladder and the confidence score can react rather than
-            # the bot silently trading on the worst available data.
-            rank, snap, name = best
-            self._cross_check(snap, name, now, started)
+            # Either nothing cleared the bar (the only way to reach here with
+            # `rank_every_cycle` off -- see the comment above), or every
+            # fetcher was ranked and this is the overall winner. Returned
+            # either way, flagged `below_bar` only when it did not itself
+            # clear every gate, so the capability ladder and the confidence
+            # score can react rather than the bot silently trading on the
+            # worst available data.
+            rank, snap, name, clears_bar = best
+            self._cross_check(snap, name, now, started,
+                              already_fetched=asked_this_cycle)
             self.last = ChainSelection(
-                snap, name, rank[2], attempts, below_bar=True,
+                snap, name, rank[3], attempts, below_bar=not clears_bar,
                 agreement=self._reported_agreement(now, name),
                 age_s=self._ceiling_age(snap, now), ceiling_s=self.max_age_s)
             return self.last
@@ -826,7 +924,9 @@ class ChainRouter:
 
     # ----------------------------------------------------------------- cross-check
     def _cross_check(self, chosen: ChainSnapshot, chosen_name: str,
-                     now: dt.datetime, started: float | None = None) -> None:
+                     now: dt.datetime, started: float | None = None,
+                     already_fetched: dict[str, ChainSnapshot] | None = None
+                     ) -> None:
         """Ask a different source whether it agrees, at most every ten minutes.
 
         Never raises and never changes the chosen snapshot. A cross-check that
@@ -852,6 +952,16 @@ class ChainRouter:
         when this loop starts, so the partner is asked and hangs regardless; the
         second half is ``_judge_partner_time``, which benches a partner whose
         call ran past the budget left so it is not asked again next cycle.
+
+        ``already_fetched`` is ``rank_every_cycle``'s own ranking loop handing
+        over what it already asked THIS ``now``: a name present there was
+        already asked and scored a moment ago in ``fetch``, so asking it again
+        here would burn a second request for a comparison that needs nothing
+        new -- the review finding this parameter exists to close (WB-3,
+        ``test_rank_every_cycle_did_not_double_fetch_the_losing_source``).
+        Reused as-is, with no new call, no deadline check (nothing was asked,
+        so nothing can overrun) and no bench judged (a snapshot that already
+        exists cannot have hung).
         """
         if (self.agreement is not None
                 and self.agreement.chosen == chosen_name
@@ -865,19 +975,22 @@ class ChainRouter:
         for name, fetch in self.fetchers:
             if name == chosen_name:
                 continue
-            if (started is not None and self.deadline_s > 0
-                    and time.monotonic() - started > self.deadline_s):
-                return
-            until = self.partner_benched_until.get(name)
-            if until is not None and now < until:
-                continue        # overran recently: not asked, not waited on
-            asked_at = time.monotonic()
-            try:
-                other = fetch(now)
-            except Exception:
-                continue
-            finally:
-                self._judge_partner_time(name, now, started, asked_at)
+            if already_fetched is not None and name in already_fetched:
+                other = already_fetched[name]
+            else:
+                if (started is not None and self.deadline_s > 0
+                        and time.monotonic() - started > self.deadline_s):
+                    return
+                until = self.partner_benched_until.get(name)
+                if until is not None and now < until:
+                    continue    # overran recently: not asked, not waited on
+                asked_at = time.monotonic()
+                try:
+                    other = fetch(now)
+                except Exception:
+                    continue
+                finally:
+                    self._judge_partner_time(name, now, started, asked_at)
             if other is None or not other.quotes:
                 continue
             if self.max_age_s > 0 and self._ceiling_age(other, now) > self.max_age_s:
@@ -887,6 +1000,17 @@ class ChainRouter:
                 # time gap -- 10% error zeroes a fifth of the data score -- and
                 # the number is carried forward for ten minutes into cycles
                 # whose own chain is perfectly fresh.
+                continue
+            gap = abs(self._ceiling_age(chosen, now) - self._ceiling_age(other, now))
+            if gap > CROSS_CHECK_MAX_AGE_GAP_S:
+                # Both sides can be well inside the ceiling and still be
+                # measuring different instants -- a real-time Webull book a
+                # few seconds old against a Cboe book at its measured 900s
+                # floor. That gap is market movement, not disagreement between
+                # sources, and charging it to the agreement term would zero it
+                # for a partner that never disagreed about anything. See
+                # `CROSS_CHECK_MAX_AGE_GAP_S`. A delayed Webull against Cboe
+                # -- both near the same floor -- is still compared.
                 continue
             error, compared = compare_snapshots(chosen, other)
             if error is None:
