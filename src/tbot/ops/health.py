@@ -631,6 +631,37 @@ class SourceRegistry:
             out.append(n)
         return out
 
+    def dead_but_covered(self, now: dt.datetime) -> list[str]:
+        """Critical, grouped sources that are DEAD but excused by a live peer.
+
+        The complement of :meth:`critical_dead`'s own exclusion: every name
+        that method would have added to its list except that a peer in the
+        same group is HEALTHY or DEGRADED. Design §2: "A dead standby shows
+        on ``/api/health`` and appears in the L4 reason string ('standby
+        down: cboe_delayed'). It does not lower the level while a peer is
+        healthy." Before this existed, a dead standby covered by a healthy
+        primary vanished from the ladder's reason entirely -- probed
+        (verifier round1, B3): Cboe DEAD, critical, grouped, Webull HEALTHY
+        still read ``(L4_FULL, 'all observed sources healthy')``, a false
+        statement on the operator's view against CLAUDE.md §7 ("stale data
+        is always visibly stale").
+
+        An ungrouped critical source, or one in a group with no other member
+        registered, never appears here: it is judged by :meth:`critical_dead`
+        alone, exactly as before this field existed, and a dead ungrouped
+        source is never merely "covered" -- there is nothing to cover it.
+        """
+        statuses = self.statuses(now)
+        out = []
+        for n, h in self.sources.items():
+            if not h.critical or statuses.get(n) is not Status.DEAD:
+                continue
+            peers = self.group_members(n)
+            if peers and any(statuses.get(p) in (Status.HEALTHY, Status.DEGRADED)
+                              for p in peers):
+                out.append(n)
+        return sorted(out)
+
     def group_impaired(self, now: dt.datetime) -> list[str]:
         """Sources the ladder must treat as impaired for L3_REDUCED.
 
@@ -753,6 +784,20 @@ class CapabilityLadder:
         # never still unknown by the time this runs; the state exists only where
         # a chain is injected past the fetcher, and a level derived from that
         # would be reporting the harness rather than the system.
+        #
+        # A dead standby covered by a healthy peer never reaches `critical_dead`
+        # or `group_impaired` above -- that is the whole point of the group rule
+        # -- but design §2 still requires it to be VISIBLE here: "a dead standby
+        # ... appears in the L4 reason string ('standby down: cboe_delayed').
+        # It does not lower the level while a peer is healthy." Without this,
+        # `(L4_FULL, "all observed sources healthy")` is a false statement on
+        # the operator's view while a critical source sits DEAD (verifier
+        # round1, B3) -- CLAUDE.md §7, "stale data is always visibly stale".
+        standby_down = self.registry.dead_but_covered(now)
+        if standby_down:
+            return (Level.L4_FULL,
+                    f"all observed sources healthy "
+                    f"(standby down: {', '.join(standby_down)})")
         return Level.L4_FULL, "all observed sources healthy"
 
     def evaluate(self, now: dt.datetime, *, market_open: bool = True,

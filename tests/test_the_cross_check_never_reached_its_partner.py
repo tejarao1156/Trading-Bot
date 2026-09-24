@@ -227,13 +227,13 @@ def test_the_cross_check_never_reached_a_partner_the_same_cycle_had_asked(fetche
     route = respx.get(CBOE.url).mock(
         return_value=httpx.Response(200, content=body))
 
-    # `now` is moved 399s earlier than `T0` (giving Cboe a 1,210s claim
+    # `now` is moved 359s earlier than `T0` (giving Cboe a 1,250s claim
     # instead of 1,609s) and the partner is built 1,180s old rather than
     # perfectly fresh. Both are deliberate, for two DIFFERENT gates this
     # fixture must clear at once, neither of them the subject under test:
     #
     #   * Cboe must still fail `min_quality` (0.70) on its own, with no
-    #     dependence on exact tie-breaking. 1,210s is just past
+    #     dependence on exact tie-breaking. 1,250s is well past
     #     `assess_data`'s 1,200s freshness clamp, so its freshness term is
     #     exactly zero and its quality cannot reach 0.70 even if every other
     #     term were perfect (0.25 + 0.20 + 0.20 = 0.65 at most).
@@ -242,9 +242,10 @@ def test_the_cross_check_never_reached_a_partner_the_same_cycle_had_asked(fetche
     #     or the cross-check now correctly refuses to compare them as a
     #     source disagreement -- a fresh, real-time partner against a
     #     fifteen-minutes-stale Cboe book measures the market moving, not
-    #     the sources. 60s apart clears that with room. The partner is still
-    #     the strictly fresher (and so strictly higher-quality) of the two,
-    #     so it still wins the selection outright.
+    #     the sources. 70s apart (1,250s vs 1,180s) clears that with room.
+    #     The partner is still the strictly fresher (and so strictly
+    #     higher-quality) of the two, so it still wins the selection
+    #     outright.
     now = T0 - dt.timedelta(seconds=359)
     partner = _partner_of(parse_cboe(body, ingest_ts=now, asof=ASOF), at=now,
                           age_s=1_180.0)
@@ -298,8 +299,8 @@ def test_the_missing_cross_check_cost_three_points_of_every_rating(fetcher):
 
     # See `test_the_cross_check_never_reached_a_partner_the_same_cycle_had_
     # asked` for why these two ages: Cboe must still fail `min_quality` on
-    # its own (1,210s is just past `assess_data`'s 1,200s freshness clamp),
-    # and the gap to the partner must clear `CROSS_CHECK_MAX_AGE_GAP_S`
+    # its own (1,250s is well past `assess_data`'s 1,200s freshness clamp),
+    # and the gap to the partner (70s) must clear `CROSS_CHECK_MAX_AGE_GAP_S`
     # (120s, design §2/G3) so the cross-check still compares them.
     now = T0 - dt.timedelta(seconds=359)
     partner = _partner_of(parse_cboe(body, ingest_ts=now, asof=ASOF), at=now,

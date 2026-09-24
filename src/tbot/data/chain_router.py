@@ -52,7 +52,11 @@ CROSS_CHECK_MAX_AGE_GAP_S = 120.0
 
 Design §2 (G3, "cross-check fix"). A chosen book can be a few seconds old --
 Webull, real-time -- while a partner sits at its measured floor, delayed
-fifteen minutes: Cboe measured 901-915s in the sandbox. Comparing a 3-second
+fifteen minutes: a delayed Webull measured 901-915s in the sandbox (design
+§2, "Delayed (sandbox measured 901-915)"; the earlier revision of this
+paragraph attributed that measurement to Cboe, which the design does not --
+provenance travels with a figure, and that one had drifted from its source).
+Comparing a 3-second
 book with a 900-second one measures roughly fifteen minutes of TSLA moving,
 not whether the two sources agree about the same instant, and
 ``compare_snapshots`` cannot tell the difference -- it reads two mid prices
@@ -680,7 +684,19 @@ class ChainRouter:
         # instead of asking the fetcher a second time. Off by default this
         # stays empty and `_cross_check` behaves exactly as before -- see
         # `test_off_still_matches_the_pinned_cross_check_cadence`.
-        asked_this_cycle: dict[str, ChainSnapshot] = {}
+        #
+        # The value is `None` for a fetcher that was asked and had nothing to
+        # show -- raised, returned `None`, or declared itself not due -- and
+        # a real snapshot for one that answered. Both are "already asked this
+        # cycle", and `_cross_check` must not ask either kind again: before
+        # this fix only a SUCCESS was recorded here, so a fetcher that timed
+        # out, or raised `SourceNotDue`, was asked once by the ranking loop
+        # and asked AGAIN by `_cross_check` a moment later for the exact same
+        # `now` -- the WB-3 review fix (`test_rank_every_cycle_did_not_
+        # double_fetch_the_losing_source`) closed this for the success case
+        # and left the failure cases open (verifier round1, B2): a timing-out
+        # Cboe paid its timeout twice inside one cycle's budget.
+        asked_this_cycle: dict[str, ChainSnapshot | None] = {}
         best: tuple[tuple[bool, int, float], ChainSnapshot, str] | None = None
         # Tracked apart from `best` on purpose. A snapshot past the ceiling is
         # not a worse candidate, it is not a candidate: it may only be used when
@@ -721,12 +737,25 @@ class ChainRouter:
                 # data must be visibly stale; a degraded source visibly so.
                 attempts.append(ChainAttempt(name, False, skipped=True,
                                              error=_not_due_reason(exc)))
+                if self.rank_every_cycle:
+                    # Not due is still "asked": the fetcher was consulted for
+                    # THIS `now` and had nothing to hand back. Recording
+                    # `None` stops `_cross_check` asking it again in the same
+                    # cycle, which would only earn a second `SourceNotDue`.
+                    asked_this_cycle[name] = None
                 continue
             except Exception as exc:
                 attempts.append(ChainAttempt(name, False, error=f"{type(exc).__name__}"))
+                if self.rank_every_cycle:
+                    # The failure itself is the reason not to ask again: a
+                    # host that just timed out is not made faster by a second
+                    # call inside the same cycle's budget (B2).
+                    asked_this_cycle[name] = None
                 continue
             if snap is None or not snap.quotes:
                 attempts.append(ChainAttempt(name, False, error="no data"))
+                if self.rank_every_cycle:
+                    asked_this_cycle[name] = None
                 continue
 
             if self.rank_every_cycle:
@@ -774,17 +803,41 @@ class ChainRouter:
             clears_bar = (accuracy.score >= self.min_quality
                          and attempt.quotable_share >= self.min_quotable_share
                          and tradeable >= self.min_tradeable)
-            # Ranked on clearing the full bar first, then on what the account
-            # can buy, then on quality -- a fresher snapshot holding nothing
-            # purchasable is worse than an older one holding 245 candidates.
+            # Ranked on clearing the full bar first, then on the hard
+            # affordability gate ("rank only what you can buy" applied one
+            # level up, CLAUDE.md), and only THEN on measured quality, with
+            # raw tradeable count as the final tiebreak.
+            #
             # `clears_bar` leads the tuple so a source that clears every gate
             # always outranks one that does not, in EITHER mode below: with
             # `rank_every_cycle` off, nothing that reaches this line can ever
             # have `clears_bar=False` and survive to be compared here anyway
             # (a clearer returns immediately, just below), so the leading
-            # element is inert and this degrades to exactly the old 3-tuple.
+            # element is inert there.
+            #
+            # `tradeable >= self.min_tradeable` is next: it is the hard
+            # constraint CLAUDE.md says must be applied BEFORE scoring, not
+            # folded into it, because a source with nothing tradeable is
+            # useless regardless of how good its quality score reads.
+            #
+            # Quality comes before raw tradeable count -- this is the fix,
+            # not the original shape. It used to be `tradeable` third and
+            # `accuracy.score` last, so once both sources cleared the
+            # affordability gate the tiebreak was still the raw COUNT, and a
+            # one-contract difference (routine: hot coverage may run as low
+            # as 0.90, and Webull selects on an ESTIMATED delta) decided the
+            # winner ahead of a real quality gap. MEASURED in the verifier's
+            # probe (round1, B1): with `rank_every_cycle=True`, a 3s-old book
+            # scoring 0.96 with 349 tradeable contracts LOST to a 300s-old
+            # book scoring 0.873 with 350 -- one more tradeable contract beat
+            # eight points of measured quality. Design §9-D2: "the router
+            # picks the better measured book", not the one with marginally
+            # more of what a delta estimate happened to count that cycle.
+            # Once both sides have already cleared `min_tradeable`, MORE
+            # tradeable contracts is not evidence of a BETTER book; a higher
+            # score is.
             rank = (clears_bar, tradeable >= self.min_tradeable,
-                    tradeable, accuracy.score)
+                    accuracy.score, tradeable)
             if best is None or rank > best[0]:
                 best = (rank, snap, name, clears_bar)
 
@@ -808,7 +861,14 @@ class ChainRouter:
             self._cross_check(snap, name, now, started,
                               already_fetched=asked_this_cycle)
             self.last = ChainSelection(
-                snap, name, rank[3], attempts, below_bar=not clears_bar,
+                # `rank[2]` is `accuracy.score` -- read positionally out of
+                # the tuple rather than recomputed, so this can never drift
+                # from what `rank` was actually compared on. It moved from
+                # index 3 to index 2 when the rank tuple's tiebreak order
+                # changed (B1: quality now outranks raw tradeable count), and
+                # reading the old index here would have quietly reported the
+                # WINNING source's tradeable COUNT as its quality score.
+                snap, name, rank[2], attempts, below_bar=not clears_bar,
                 agreement=self._reported_agreement(now, name),
                 age_s=self._ceiling_age(snap, now), ceiling_s=self.max_age_s)
             return self.last
@@ -925,7 +985,7 @@ class ChainRouter:
     # ----------------------------------------------------------------- cross-check
     def _cross_check(self, chosen: ChainSnapshot, chosen_name: str,
                      now: dt.datetime, started: float | None = None,
-                     already_fetched: dict[str, ChainSnapshot] | None = None
+                     already_fetched: dict[str, ChainSnapshot | None] | None = None
                      ) -> None:
         """Ask a different source whether it agrees, at most every ten minutes.
 
@@ -955,13 +1015,23 @@ class ChainRouter:
 
         ``already_fetched`` is ``rank_every_cycle``'s own ranking loop handing
         over what it already asked THIS ``now``: a name present there was
-        already asked and scored a moment ago in ``fetch``, so asking it again
-        here would burn a second request for a comparison that needs nothing
-        new -- the review finding this parameter exists to close (WB-3,
-        ``test_rank_every_cycle_did_not_double_fetch_the_losing_source``).
-        Reused as-is, with no new call, no deadline check (nothing was asked,
-        so nothing can overrun) and no bench judged (a snapshot that already
-        exists cannot have hung).
+        already asked a moment ago in ``fetch``, so asking it again here would
+        burn a second request for a comparison that needs nothing new -- the
+        review finding this parameter exists to close (WB-3, ``test_rank_
+        every_cycle_did_not_double_fetch_the_losing_source``).
+
+        A present value is one of two things, and both mean "do not call the
+        fetcher again": a real snapshot, already scored a moment ago and
+        reused as-is here with no new call, no deadline check (nothing is
+        being asked, so nothing can overrun) and no bench judged (a snapshot
+        that already exists cannot have hung); or ``None``, meaning the
+        ranking loop asked this fetcher for THIS ``now`` and it raised, timed
+        out, returned nothing, or declared itself not due -- in which case
+        there is nothing to compare and the name is skipped outright, exactly
+        as if it had failed here a second time, without paying for that
+        second failure (verifier round1, B2: before this, a losing fetcher
+        that raised was asked AGAIN by this method every cycle, so a timing
+        -out Cboe paid its timeout twice inside one cycle's budget).
         """
         if (self.agreement is not None
                 and self.agreement.chosen == chosen_name
@@ -977,6 +1047,12 @@ class ChainRouter:
                 continue
             if already_fetched is not None and name in already_fetched:
                 other = already_fetched[name]
+                if other is None:
+                    # Already asked this cycle by the ranking loop, and it had
+                    # nothing to show -- a raise, a timeout, `None`, or
+                    # `SourceNotDue`. Asking again would only pay for the same
+                    # failure twice inside one cycle's budget (B2).
+                    continue
             else:
                 if (started is not None and self.deadline_s > 0
                         and time.monotonic() - started > self.deadline_s):

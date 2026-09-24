@@ -96,3 +96,77 @@ def test_the_group_still_shuts_the_desk_when_every_member_is_dead():
         T0, market_open=True, kill_switch=False, has_unpriceable_position=False)
     assert level is Level.L2_DEFENSIVE
     assert "cboe_delayed" in reason and "webull_chain" in reason
+
+
+def test_a_dead_standby_still_names_itself_in_the_l4_reason_string():
+    """B3 (verifier round1). The group rule keeps the desk open -- that half
+    was already proven above -- but design §2 also requires the dead standby
+    to stay VISIBLE: "a dead standby ... appears in the L4 reason string
+    ('standby down: cboe_delayed'). It does not lower the level while a peer
+    is healthy." Probed before this fix: Cboe DEAD, critical, grouped,
+    Webull HEALTHY still produced ``(L4_FULL, 'all observed sources
+    healthy')`` -- a false statement on the operator's view, CLAUDE.md §7."""
+    reg = _grouped_registry(Status.DEAD, Status.HEALTHY)
+    assert reg.dead_but_covered(T0) == ["cboe_delayed"]
+
+    level, reason = CapabilityLadder(reg)._target(
+        T0, market_open=True, kill_switch=False, has_unpriceable_position=False)
+    assert level is Level.L4_FULL
+    assert "standby down: cboe_delayed" in reason, (
+        f"a dead standby covered by a healthy peer left no trace in the "
+        f"reason string: {reason!r}")
+
+
+def test_a_healthy_group_names_no_standby_as_down():
+    """The other direction of B3: when nothing in the group is dead, the L4
+    reason must not claim a standby is down -- the string is generated from
+    `dead_but_covered`, not hard-coded, and this pins that it stays empty."""
+    reg = _grouped_registry(Status.HEALTHY, Status.HEALTHY)
+    assert reg.dead_but_covered(T0) == []
+
+    level, reason = CapabilityLadder(reg)._target(
+        T0, market_open=True, kill_switch=False, has_unpriceable_position=False)
+    assert level is Level.L4_FULL
+    assert "standby down" not in reason
+    assert reason == "all observed sources healthy"
+
+
+def test_a_degraded_peer_does_not_excuse_a_source_from_the_impaired_list():
+    """M3b (verifier round1). Design §2: a grouped source is impaired only
+    when NO member of its group is HEALTHY -- a merely DEGRADED peer must
+    not cover it. `group_impaired` already reads `is Status.HEALTHY` alone;
+    this pins that reading against the mutant that widens it to (HEALTHY,
+    DEGRADED), the same widening `critical_dead` correctly uses one rung
+    further down, but which `group_impaired` must NOT reuse."""
+    reg = _grouped_registry(Status.DEGRADED, Status.DEGRADED)
+    assert reg.statuses(T0)["cboe_delayed"] is Status.DEGRADED
+    assert reg.statuses(T0)["webull_chain"] is Status.DEGRADED
+
+    assert reg.group_impaired(T0) == ["cboe_delayed", "webull_chain"], (
+        "a DEGRADED peer excused a source from the impaired list -- design "
+        "§2 says only a HEALTHY peer may")
+
+    level, reason = CapabilityLadder(reg)._target(
+        T0, market_open=True, kill_switch=False, has_unpriceable_position=False)
+    assert level is Level.L3_REDUCED
+    assert "cboe_delayed" in reason and "webull_chain" in reason
+
+
+def test_an_unknown_peer_does_not_cover_a_dead_critical_source():
+    """M3c (verifier round1). A registered-but-never-answered peer (UNKNOWN)
+    must not count as "alive" for `critical_dead`: a `webull_chain` that has
+    never once been asked must not open the desk while `cboe_delayed` sits
+    DEAD. Only HEALTHY or DEGRADED cover a dead peer; UNKNOWN is no evidence
+    either way, which is precisely why it must not read as evidence of
+    life. The code already reads `(HEALTHY, DEGRADED)` only; this pins that
+    against the mutant that widens it to include UNKNOWN."""
+    reg = _grouped_registry(Status.DEAD, Status.UNKNOWN)
+    assert reg.statuses(T0)["webull_chain"] is Status.UNKNOWN
+
+    assert reg.critical_dead(T0) == ["cboe_delayed"], (
+        "an UNKNOWN, never-asked peer wrongly covered a DEAD critical source")
+
+    level, reason = CapabilityLadder(reg)._target(
+        T0, market_open=True, kill_switch=False, has_unpriceable_position=False)
+    assert level is Level.L2_DEFENSIVE
+    assert "cboe_delayed" in reason

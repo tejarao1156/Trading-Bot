@@ -182,23 +182,119 @@ def test_rank_every_cycle_did_not_double_fetch_the_losing_source(snapshot):
         f"rather than asking again")
 
 
+def test_rank_every_cycle_did_not_double_fetch_a_losing_source_that_failed(
+        snapshot):
+    """B2 follow-up (verifier round1). The fix above closed the double-fetch
+    for a loser that ANSWERED; a loser that raised, returned nothing, or
+    declared itself not due was still asked a second time by `_cross_check`,
+    because only a successful snapshot was recorded in `asked_this_cycle`.
+    Parametrised inline over the three failure shapes the ranking loop
+    itself distinguishes (`except SourceNotDue`, `except Exception`, and
+    `snap is None`), so all three are proven, not just one of them.
+    """
+    from tbot.data.chain_router import SourceNotDue
+
+    def winner(now):
+        return fresh(snapshot, now)
+
+    for failure_name, loser in (
+        ("raised_timeout", lambda now: (_ for _ in ()).throw(TimeoutError())),
+        ("returned_none", lambda now: None),
+        ("not_due", lambda now: (_ for _ in ()).throw(
+            SourceNotDue("breaker open"))),
+    ):
+        calls = {"count": 0}
+
+        def counted_loser(now, loser=loser, calls=calls):
+            calls["count"] += 1
+            return loser(now)
+
+        router = ChainRouter(
+            fetchers=[("winner", winner), (failure_name, counted_loser)],
+            count_tradeable=lambda s: 300, rank_every_cycle=True)
+        router.fetch(T0)
+
+        assert calls["count"] == 1, (
+            f"{failure_name}: the failing fetcher was asked {calls['count']} "
+            f"times inside one router.fetch() call -- it should be asked "
+            f"once, by the ranking loop, and `_cross_check` must not ask a "
+            f"fetcher again this cycle just because it failed the first time")
+
+
 def test_a_source_below_the_bar_ranked_on_measured_quality_when_asked_every_cycle(
         snapshot):
     """When ranked every cycle, a source that FAILS the full bar can still be
     chosen over another that also fails it, by measured quality -- not by
     whichever was asked first. Mirrors the existing below-bar fallback
-    ranking, now reachable from either fetcher position."""
-    stale_first = dataclasses.replace(
-        fresh(snapshot, T0), snapshot_ts=T0 - dt.timedelta(seconds=1500))
-    less_stale_second = dataclasses.replace(
-        fresh(snapshot, T0), snapshot_ts=T0 - dt.timedelta(seconds=1100))
+    ranking, now reachable from either fetcher position.
+
+    Replaces a decorative fixture (verifier round1): the original put its
+    'stale' book 1,500s old against the router's default 1,200s ceiling, so
+    it was `beyond_ceiling` and never became a ranked candidate at all --
+    the test passed under both the fix and every below-bar mutant tried
+    against it (M6a, M6c), because it never reached the ranking tuple in
+    either case. Both books here stay INSIDE the ceiling and fail the bar on
+    `min_tradeable` instead, which the fixture pins directly.
+    """
+    less_fresh = dataclasses.replace(
+        fresh(snapshot, T0), snapshot_ts=T0 - dt.timedelta(seconds=900))
+    more_fresh = dataclasses.replace(
+        fresh(snapshot, T0), snapshot_ts=T0 - dt.timedelta(seconds=300))
 
     router = ChainRouter(
-        fetchers=[("stale_first", lambda n: stale_first),
-                  ("less_stale_second", lambda n: less_stale_second)],
-        count_tradeable=lambda s: 300, rank_every_cycle=True)
+        fetchers=[("less_fresh", lambda n: less_fresh),
+                  ("more_fresh", lambda n: more_fresh)],
+        count_tradeable=lambda s: 5,      # below min_tradeable=20 for BOTH
+        rank_every_cycle=True)
     sel = router.fetch(T0)
-    assert sel.below_bar, "the fixture must not accidentally clear the bar"
-    assert sel.chosen == "less_stale_second", (
-        "ranking every cycle must still prefer the measurably better source, "
-        "not whichever fetcher came first")
+    assert sel.below_bar, "the fixture must fail the bar (on tradeable) for both"
+    assert not sel.beyond_ceiling, (
+        "both books must stay inside the 1,200s ceiling, unlike the fixture "
+        "this test replaces -- otherwise ranking is never reached at all")
+    assert sel.chosen == "more_fresh", (
+        "ranking every cycle must still prefer the measurably better source "
+        "among two that both fail the bar, not whichever fetcher came first")
+
+
+def test_full_bar_clearers_are_ranked_by_measured_quality_not_tradeable_count(
+        snapshot):
+    """B1 (verifier round1). Among sources that already clear the FULL bar --
+    quality, two-sided share and `min_tradeable` -- the rank tuple compared
+    raw tradeable count ahead of quality, so a fresh, high-quality book with
+    one fewer tradeable contract lost to a staler, lower-quality one with
+    one more. MEASURED in the verifier's probe: a 3s-old book scoring 0.96
+    with 349 tradeable LOST to a 300s-old book scoring 0.873 with 350
+    tradeable, `chosen=cboe_delayed`. Design §9-D2: "the router picks the
+    better measured book" -- not the one a delta estimate happened to count
+    one contract higher that cycle.
+
+    Reproduced by the ranking PROPERTY, in both list orders, so this is not
+    "whichever fetcher is asked last" either (kills M6c: keep the first
+    candidate). Also asserts the winner is not flagged `below_bar` (M6d:
+    nothing previously asserted that a winner which clears the full bar is
+    reported as having cleared it).
+    """
+    def fresher_fewer_tradeable(now):
+        snap = fresh(snapshot, now)
+        return dataclasses.replace(snap, quotes=snap.quotes[:-1])
+
+    def staler_more_tradeable(now):
+        return dataclasses.replace(
+            fresh(snapshot, now), snapshot_ts=now - dt.timedelta(seconds=300))
+
+    fetchers = {
+        "fresher_fewer": fresher_fewer_tradeable,
+        "staler_more": staler_more_tradeable,
+    }
+    for order in (["fresher_fewer", "staler_more"],
+                  ["staler_more", "fresher_fewer"]):
+        router = ChainRouter(
+            fetchers=[(name, fetchers[name]) for name in order],
+            count_tradeable=lambda s: len(s.quotes), rank_every_cycle=True)
+        sel = router.fetch(T0)
+        assert sel.chosen == "fresher_fewer", (
+            f"order {order}: chose {sel.chosen!r} -- ranking preferred raw "
+            f"tradeable count over measured quality")
+        assert not sel.below_bar, (
+            "the fresher, higher-quality winner must not be flagged "
+            "below_bar (M6d)")

@@ -95,3 +95,56 @@ def test_the_gap_check_reads_the_same_ceiling_age_the_ranking_used(snapshot):
     outside_router.fetch(T0)
     assert outside_router.agreement is None, (
         "a gap just over the bound was still recorded as agreement")
+
+
+def test_the_gap_check_used_the_ceiling_age_not_the_raw_claim(snapshot):
+    """M4b (verifier round1). ``test_the_gap_check_reads_the_same_ceiling_
+    age_the_ranking_used`` above runs IN SESSION, where the calendar floor is
+    inert by construction (``_ceiling_age`` docstring: "in session the two
+    are equal by construction") -- so a gap check reading the raw,
+    un-floored ``data_age_s`` instead of ``_ceiling_age`` passes that test
+    too. It proves nothing about which age the check actually reads.
+
+    Out of session it can be told apart. MEASURED directly with
+    ``market_calendar.age_at_least_s``: 1,000 seconds after a Friday close,
+    a book claiming 3s and one claiming 900s both floor to the SAME 1,000s
+    ceiling age, because both claims are struck inside one uninterrupted
+    closure and the calendar floor dominates either way --
+    ``age_at_least_s(3.0, now, measured=False) == age_at_least_s(900.0, now,
+    measured=False) == 1000.0``. The raw claims differ by 897s, far past
+    ``CROSS_CHECK_MAX_AGE_GAP_S`` (120s); the ceiling ages differ by 0s.
+    """
+    from tbot.market_calendar import age_at_least_s
+
+    close = dt.datetime(2026, 9, 25, 20, 0, tzinfo=dt.UTC)   # 16:00 ET Friday
+    now = close + dt.timedelta(seconds=1000)
+
+    # Pin the calendar fact the rest of the test depends on, so a change to
+    # the calendar itself fails loudly here rather than silently degrading
+    # this test to the in-session case above.
+    assert age_at_least_s(3.0, now, measured=False) == 1000.0
+    assert age_at_least_s(900.0, now, measured=False) == 1000.0
+
+    def unmeasured(claim_s):
+        return dataclasses.replace(
+            snapshot, snapshot_ts=now - dt.timedelta(seconds=claim_s),
+            ingest_ts=now, publisher_stamped=False, assumed_delay_s=0.0)
+
+    realtime = unmeasured(3.0)
+    delayed = unmeasured(900.0)
+    assert realtime.data_age_s == 3.0 and delayed.data_age_s == 900.0, (
+        "the fixture's raw claims must differ by far more than the 120s "
+        "bound to make the point")
+
+    router = ChainRouter(
+        fetchers=[("webull_chain", lambda n: realtime),
+                  ("cboe_delayed", lambda n: delayed)],
+        count_tradeable=lambda s: 300)
+    sel = router.fetch(now)
+
+    assert sel.chosen == "webull_chain"
+    assert router.agreement is not None, (
+        "the gap was computed on the raw claim (897s, past the 120s bound) "
+        "instead of the ceiling age (0s, both floored to the same 1,000s) "
+        "-- a real cross-check was wrongly skipped")
+    assert sel.sources_agreeing == 2
