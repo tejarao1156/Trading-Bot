@@ -228,6 +228,19 @@ class OptionQuote:
     publishes: a **measured** staleness for one contract, rather than the
     hard-coded 900 seconds `ChainSnapshot.assumed_delay_s` stands in with.
 
+    A *primary* source that stamps its own rows -- ``webull_chain`` is the one
+    in this tree -- writes this too, on every row the vendor answered WITH a
+    ``quote_time`` (hot or warm; a row answered without one keeps ``None``,
+    never a stamp borrowed from the cycle's clock), for the same
+    reason and by the same field: there is no second producer here, "a second
+    source stamped this contract" and "the book's own source stamped this
+    contract" are the same fact from this attribute's point of view, and
+    :meth:`ChainSnapshot.quote_age_for` reads either the same way. What
+    differs is :attr:`field_sources`, which stays empty on a primary book's
+    own rows -- the source of the *quote itself* is on
+    :attr:`ChainSnapshot.source`, and :attr:`field_sources` names only a
+    field borrowed from somewhere else, which a primary book never does.
+
     What it may move, and what it may not. It never refreshes ``bid`` and
     ``ask``: those came from the snapshot's own source and are exactly as old
     as that source says, and no second venue's clock can make them younger.
@@ -313,6 +326,15 @@ class OptionQuote:
         a book with ``age_is_measured`` False can hold twenty rows with
         ``has_vendor_stamp`` True and still score at the assumed age, because a
         measurement that came back *better* than the assumption does not bind.
+
+        On a primary book that stamps its own rows (``webull_chain``), this is
+        True on every row the vendor stamped -- "a second source" and "the
+        book's own source" collapse to one producer, and the property still
+        answers the same question: was *this contract* stamped, whoever
+        stamped it. It says nothing about the book as a whole:
+        ``ChainSnapshot.age_is_measured`` is False on such a book whenever a
+        declared delay worse than the measured stamps decided its age
+        (``age_basis == "declared_delay"``), with every row still stamped.
         """
         return self.quoted_at is not None
 
@@ -414,6 +436,34 @@ class ChainSnapshot:
 
     Free web option quotes are conventionally 15 minutes behind. Assuming zero
     would let the bot price a trade as though it had live data.
+    """
+    age_basis: str | None = None
+    """Which evidence :attr:`data_age_s` actually rests on, when a producer
+    states it: ``"measured_stamps"`` (the median vendor stamp alone, with no
+    declared delay involved, or one not worse than the stamp -- an equal one
+    included) or ``"declared_delay"`` (a vendor-declared delay strictly worse
+    than the measured stamp, or standing in for one that never arrived).
+    ``None`` when a
+    producer has not said -- every source in this tree predating this field
+    leaves it at that default, and nothing about their behaviour changes.
+
+    **Purely informational.** :attr:`publisher_stamped` and
+    :attr:`assumed_delay_s` alone still decide :attr:`data_age_s` and
+    :attr:`age_is_measured`, exactly as before this field existed; nothing
+    downstream branches on this one.
+
+    It exists because :attr:`publisher_stamped` alone can understate what a
+    "worse of measured and declared" book actually knows
+    (:mod:`tbot.data.webull_chain`, design section 10's N1): when the
+    declared delay is only marginally worse than a nearly-as-old measured
+    stamp, the book still carries `publisher_stamped=False` with a SMALL
+    `assumed_delay_s` (just the excess), which is the same shape a book that
+    was never stamped at all produces with a LARGE one -- a feed sitting
+    right at its own declared delay can flip between the two from cycle to
+    cycle, and `assumed_delay_s`'s own size is the only way to tell them
+    apart today. This field says outright which basis actually won, so a
+    reader is never left inferring "was this a declared delay or a measured
+    stamp" from the magnitude of a number that was never meant to answer it.
     """
     underlying_last: float | None = None
     """The underlying's own last trade, when the source ships one.
@@ -717,12 +767,19 @@ class ChainSnapshot:
     # ------------------------------------------------- measured, per contract
     @property
     def stamped_quotes(self) -> list[OptionQuote]:
-        """Quotes a venue stamped, which is never all of them here.
+        """Quotes a venue stamped, which is never all of them on an overlaid
+        book and may be all of the quotable ones on a primary book that
+        stamps its own rows.
 
-        The 20-symbol cap on the only source that stamps anything is what makes
-        that permanent: 2,212 contracts is 111 requests a cycle at 25.6 seconds
-        of a 60-second budget, so the overlay covers the contracts under
-        consideration and the rest of the book keeps its assumed age.
+        The 20-symbol cap on the *overlay* is what makes "never all of them"
+        permanent there: 2,212 contracts is 111 requests a cycle at 25.6
+        seconds of a 60-second budget, so the overlay covers the contracts
+        under consideration and the rest of the book keeps its assumed age. A
+        primary source that stamps every row it answers about -- there is one
+        in this tree, ``webull_chain`` -- has no such ceiling: its hot band is
+        asked every cycle (a cycle that answers under 90% of it ships no book
+        at all), and this property is how a caller tells "every row I have
+        was measured" from "twenty of two thousand were".
         """
         return [q for q in self.quotes if q.quoted_at is not None]
 

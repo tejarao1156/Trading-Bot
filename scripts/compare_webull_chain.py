@@ -43,14 +43,6 @@ import urllib.request
 
 sys.path.insert(0, "src")
 
-try:
-    from dotenv import load_dotenv
-    # Explicit path: `find_dotenv` walks the caller's stack and asserts, which
-    # fails when this is run any way other than as a file.
-    load_dotenv(pathlib.Path(__file__).resolve().parent.parent / ".env")
-except Exception:                                            # pragma: no cover
-    pass
-
 from tbot.data.chain import occ_symbol
 from tbot.data.webull_quotes import (
     MAX_SYMBOLS_PER_REQUEST,
@@ -183,6 +175,15 @@ def main() -> int:
     ap.add_argument("--use-trading-credentials", action="store_true",
                     help="measure the free sandbox tier with WEBULL_APP_KEY")
     args = ap.parse_args()
+
+    # `.env` is read here, when someone runs this, and never at import: a
+    # module that loads it at import arms whoever imports it (WB-2 verifier
+    # round 4, B1). With the bot's own loader, not python-dotenv, which strips
+    # an inline comment the bot keeps -- on the operator's endpoint line that
+    # is the difference between a host the bot refuses and `api.webull.com`.
+    # Explicit path, so the working directory does not choose the file.
+    from tbot.storage.postgres import load_dotenv
+    load_dotenv(pathlib.Path(__file__).resolve().parent.parent / ".env")
 
     now = dt.datetime.now(ET)
     sess = session_for(now.date())

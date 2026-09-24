@@ -1,0 +1,506 @@
+#!/usr/bin/env python
+"""Measure the primary Webull chain builder against the real venue -- read-only.
+
+This is the gate design section 7 names before ``TBOT_WEBULL_CHAIN`` is ever
+set on a host: run this for at least 30 in-session cycles (the sample floor,
+CLAUDE.md section 5) and check the printed report against the table in that
+section before arming anything. It never places an order, never imports a
+trade client, and never touches the running bot -- it builds its own
+:class:`~tbot.data.webull_chain.WebullChainBuilder` against a private data
+directory and reads the credentialed reader exactly as
+``scripts/compare_webull_chain.py`` already does for the overlay: a
+standalone tool outside ``src/``'s own safety grep, not a second entry point
+into the trading loop.
+
+**What this measures (M1-M7 of the design), and what it honestly cannot.**
+Per-row age on HOT rows only (M1); the share of hot rows where the vendor's
+``quote_time`` equals its own ``last_trade_time``, and field presence --
+volume, open interest, IV and vega known -- among quotable hot rows (M2,
+M3); requests, seconds and any rate-limit ("breaker open") event per cycle
+(M4); the stock print's own age and its gap to Pyth's *actual* dashboard key,
+when the dashboard is reachable (M5); the listing's total size and whether a
+near (<=60 DTE) expiry is present (M6); and the parity spot against the
+stock print at the book's own instant (M7). **What it does NOT measure
+(M8-M9)**: GEX and regime against a live Cboe book, and agreement with Cboe
+on shared contracts, both of which need a second, independently captured
+chain -- out of scope for a tool that only holds Webull credentials.
+
+**M3's one irreducible gap.** ``ChainReader.snapshot`` (design section 6) --
+the only shape this module is allowed to depend on -- returns an answered
+row already parsed into a :class:`~tbot.data.chain.OptionQuote`, or nothing
+at all for a symbol the vendor could not price. G1's own parser
+(``quote_from_snapshot``) already drops a row that has no ``bid``/``ask``
+before this script (or the builder) ever sees it, so an "answered but the
+vendor omitted bid/ask" row and an "unanswered" row are indistinguishable
+here -- both simply lower ``hot_answered`` against ``hot_asked``. Coverage
+below the design's own M3 gate (>=0.99) is the visible symptom either way;
+telling the two apart needs the raw payload, which is G1's reader
+(``webull_quotes.py``), not this script's or G2's to read. Say so rather than
+report a fabricated split, per CLAUDE.md's "refusing to conclude is a valid
+outcome" / "missing data must never become invented data".
+
+Usage::
+
+    ./.venv/bin/python scripts/measure_webull_chain.py --cycles 30
+    ./.venv/bin/python scripts/measure_webull_chain.py --cycles 30 --output docs/audit/webull-chain-measure.json
+
+Requires ``TBOT_WEBULL_CHAIN`` (or ``TBOT_WEBULL_QUOTES``) and the
+``WEBULL_DATA_APP_KEY`` / ``WEBULL_DATA_APP_SECRET`` pair, exactly as
+``tbot.data.webull_quotes`` reads them. Without them, this prints why and
+exits without asking anything. They are read from the process environment
+and, inside :func:`main` only, from the repository's ``.env`` through the
+bot's own loader -- never at import, and never with a different parser from
+the one the bot uses (see :func:`_load_env`).
+
+**Where the listing persists.** By default this writes its (private, never
+the bot's own) listing cache under a temporary directory it removes itself
+when the run ends -- never ``./data/``, which is the running bot's own
+directory and not this script's to write into. Pass ``--data-dir`` to keep
+the listing across separate invocations instead (nothing is cleaned up then;
+that is the point of choosing a real, explicit path).
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import datetime as dt
+import json
+import logging
+import os
+import pathlib
+import shutil
+import statistics
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
+
+from tbot.compute.timeto import market_date
+from tbot.data.webull_chain import SYMBOLS_PER_REQUEST, WebullChainBuilder
+
+log = logging.getLogger("measure_webull_chain")
+
+ENV_FILE = pathlib.Path(__file__).resolve().parents[1] / ".env"
+"""The repository's own ``.env``, read by :func:`main` and never at import."""
+
+
+def _load_env(path: pathlib.Path) -> int:
+    """Read ``path`` into the environment with the BOT'S OWN loader.
+
+    Called from :func:`main` only. This module used to run python-dotenv's
+    ``load_dotenv`` at import, and ``tests/test_measure_webull_chain.py``
+    imported it at collection -- so a suite run put the operator's Webull
+    DATA switch, keys and ``api.webull.com`` into ``os.environ`` for every
+    test that followed (WB-2 verifier round 4, B1). And python-dotenv strips
+    an inline comment where the bot's loader deliberately does not, so on the
+    operator's line 43 this script would have dialled the production host the
+    bot itself refuses (round 4, N6). One loader, one answer, read only when
+    someone actually runs the script."""
+    from tbot.storage.postgres import load_dotenv
+
+    return load_dotenv(path)
+
+REQUIRED_READER_METHODS = ("list_contracts", "stock_snapshot", "breaker_reason")
+"""The design's build group G1 adds these to the credentialed reader. Until
+they exist, this script has nothing to measure and says so rather than
+guessing at a different shape."""
+
+PYTH_KEY = "realtime_spot"
+"""The key the live ``/api/market`` endpoint actually serves. The prior
+version of this script read ``underlying_realtime`` -- a boolean freshness
+flag on the WEBULL book itself, not a Pyth price -- so M5's gap-to-Pyth was
+always computed against a number that could never be there (n=0 forever).
+``test_measure_webull_chain.py::
+test_the_pyth_gap_read_the_freshness_flag_instead_of_the_dashboards_own_spot_key``
+guards this."""
+
+NEAR_EXPIRY_MAX_DTE = 60
+"""M6's "near expiries present" bar: the design's own warm-band ceiling
+(section 1). A listing whose earliest expiry is farther out than this has
+nothing this builder would ever ask about."""
+
+
+def _build_reader():
+    """The credentialed reader, armed from the host's own environment, or
+    ``(None, reason)``. Imported here and nowhere else in this file -- the
+    one place a measurement script is allowed to name it, the same as
+    ``scripts/compare_webull_chain.py`` already does for the overlay reader.
+    """
+    from tbot.data.webull_quotes import ARM_KEY, WebullQuotes
+
+    reader = WebullQuotes.from_env(os.environ)
+    if reader is None:
+        return None, (
+            f"not armed: set {ARM_KEY} (or the chain switch) and the "
+            "WEBULL_DATA_APP_KEY / WEBULL_DATA_APP_SECRET pair")
+    missing = [name for name in REQUIRED_READER_METHODS
+              if not hasattr(reader, name)]
+    if missing:
+        return None, (
+            f"the credentialed reader is missing {missing}; the "
+            "chain-reader protocol (design build group G1) is not "
+            "implemented on this branch yet")
+    return reader, None
+
+
+class _CountingReader:
+    """Wraps the real reader to time and count calls, and nothing else.
+
+    Every call is passed straight through unchanged; this class decides
+    nothing and never substitutes an answer. It exists because the
+    credentialed reader itself has no reason to carry instrumentation for a
+    one-off measurement script.
+    """
+
+    def __init__(self, inner) -> None:
+        self._inner = inner
+        self.snapshot_requests = 0
+        self.snapshot_seconds = 0.0
+        self.list_requests = 0
+        self.list_seconds = 0.0
+        self.stock_requests = 0
+        self.stock_seconds = 0.0
+        self.breaker_open_observations = 0
+
+    def snapshot(self, symbols):
+        t0 = time.perf_counter()
+        out = self._inner.snapshot(symbols)
+        self.snapshot_seconds += time.perf_counter() - t0
+        self.snapshot_requests += 1
+        return out
+
+    def list_contracts(self, underlying, pagination_key):
+        t0 = time.perf_counter()
+        out = self._inner.list_contracts(underlying, pagination_key)
+        self.list_seconds += time.perf_counter() - t0
+        self.list_requests += 1
+        return out
+
+    def stock_snapshot(self, symbol):
+        t0 = time.perf_counter()
+        out = self._inner.stock_snapshot(symbol)
+        self.stock_seconds += time.perf_counter() - t0
+        self.stock_requests += 1
+        return out
+
+    def breaker_reason(self):
+        reason = self._inner.breaker_reason()
+        if reason is not None:
+            self.breaker_open_observations += 1
+        return reason
+
+
+def _percentiles(values: list[float], pct: tuple[float, ...]) -> dict[str, float | None]:
+    if not values:
+        return {f"p{int(p * 100)}": None for p in pct}
+    ordered = sorted(values)
+    out: dict[str, float | None] = {}
+    for p in pct:
+        k = (len(ordered) - 1) * p
+        f, c = int(k), min(int(k) + 1, len(ordered) - 1)
+        out[f"p{int(p * 100)}"] = (
+            ordered[f] if f == c else ordered[f] + (ordered[c] - ordered[f]) * (k - f))
+    return out
+
+
+def _pyth_underlying() -> float | None:
+    """The bot's own Pyth spot, read from its dashboard -- read-only, and
+    absent (rather than assumed) when the bot is not reachable or the key
+    is not the one the dashboard actually serves."""
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:8787/api/market",
+                                    timeout=5) as r:
+            body = json.load(r)
+    except Exception:
+        return None
+    if not isinstance(body, dict):
+        return None
+    v = body.get(PYTH_KEY)
+    return float(v) if isinstance(v, int | float) and v > 0 else None
+
+
+def _hot_quotes(quotes, hot_symbols: frozenset[str] | None) -> list:
+    """The cycle's HOT rows only, from a snapshot's flat ``quotes`` list.
+
+    ``ChainSnapshot.quotes`` mixes hot rows answered THIS cycle with warm
+    rows carried from the sweep cache, with no field on
+    :class:`~tbot.data.chain.OptionQuote` saying which is which (design
+    section 1: "field_sources empty"). M1 is specified on hot rows; a warm
+    row can be up to ``WARM_MAX_AGE_S`` (900s) older, which would pull a
+    hot-row age percentile toward numbers M1's own gate was never about.
+    ``hot_symbols`` comes from :attr:`WebullChainBuilder.last_cycle_stats`,
+    the one place that distinction still exists after ``fetch`` returns.
+    """
+    if not hot_symbols:
+        return []
+    return [q for q in quotes if q.occ_symbol in hot_symbols]
+
+
+def _m2_quote_time_equals_last_trade(quotes) -> tuple[float | None, int]:
+    """M2: the share of rows where the vendor's ``quote_time`` -- read as
+    :attr:`~tbot.data.chain.OptionQuote.quoted_at` -- equals its own
+    ``last_trade_time`` (:attr:`~tbot.data.chain.OptionQuote.last_trade_at`).
+    ``(None, 0)`` when no row carries both, rather than a division by zero
+    or an invented 0%."""
+    pairs = [q for q in quotes
+            if q.quoted_at is not None and q.last_trade_at is not None]
+    if not pairs:
+        return None, 0
+    matches = sum(1 for q in pairs if q.quoted_at == q.last_trade_at)
+    return matches / len(pairs), len(pairs)
+
+
+def _field_presence(quotes) -> dict[str, float | None]:
+    """M3: the share of QUOTABLE (has a mid) hot rows that carry a real
+    volume, open interest, IV and vega, as opposed to the source's own
+    ``*_known=False`` stand-in (CLAUDE.md, "unknown is not zero" -- the
+    Nasdaq/Yahoo mistake this field exists to never repeat silently)."""
+    quotable = [q for q in quotes if q.mid is not None]
+    if not quotable:
+        return {"n": 0, "volume_known": None, "open_interest_known": None,
+                "iv_known": None, "vega_known": None}
+    n = len(quotable)
+    return {
+        "n": n,
+        "volume_known": sum(1 for q in quotable if q.volume_known) / n,
+        "open_interest_known": sum(
+            1 for q in quotable if q.open_interest_known) / n,
+        "iv_known": sum(1 for q in quotable if q.iv_known) / n,
+        "vega_known": sum(1 for q in quotable if q.vega_known) / n,
+    }
+
+
+def _near_expiry_present(expiries, asof: dt.date) -> bool:
+    """M6's pure range check: at least one HOT row expires within
+    ``NEAR_EXPIRY_MAX_DTE`` days of ``asof``, an already-resolved market
+    date. F7 measured that a listing's first PAGE can hold only far-dated
+    series (2026-12-18 onward on the captured page 1, no near expiry at
+    all) -- this is what would have caught that on a live run instead of
+    only on the captured fixture.
+
+    This function does not decide WHICH calendar date ``asof`` is -- see
+    :func:`_m6_near_expiry_present` for that, which is the one place the
+    UTC-versus-market-date decision (CLAUDE.md section 1) actually lives."""
+    return any(0 <= (e - asof).days <= NEAR_EXPIRY_MAX_DTE for e in expiries)
+
+
+def _m6_near_expiry_present(hot_quotes, now: dt.datetime) -> bool:
+    """M6, the actual caller-facing decision: whether the cycle's hot band
+    has a near expiry, judged against the market's OWN date -- CLAUDE.md
+    section 1, never the UTC date ``now`` itself carries. At 21:34 Eastern
+    the UTC date is already tomorrow, which would misjudge every expiry's
+    DTE by one calendar day right at that boundary. This function -- not
+    ``_near_expiry_present`` above, which only pins the day-count arithmetic
+    once ``asof`` is already correct -- is what a caller actually invokes,
+    so it is what a test driving the UTC-vs-market-date mistake must call
+    too."""
+    asof = market_date(now)
+    return _near_expiry_present((q.expiry for q in hot_quotes), asof)
+
+
+def _m7_parity_gap_usd(snap) -> float | None:
+    """M7: the parity spot against the stock print at the book's own
+    instant. Both are already on :class:`~tbot.data.chain.ChainSnapshot` --
+    ``spot`` is parity's answer (or the stock print itself when parity
+    refused but the book was fresh enough), ``underlying_last`` is always
+    the stock print -- so a gap of exactly 0.0 on a cycle where parity
+    refused is expected, not a finding."""
+    if snap.spot is None or snap.underlying_last is None:
+        return None
+    return abs(snap.spot - snap.underlying_last)
+
+
+def run(cycles: int, interval_s: float, data_dir: pathlib.Path) -> dict:
+    reader, reason = _build_reader()
+    if reader is None:
+        print(f"nothing measured: {reason}")
+        return {"measured": False, "reason": reason}
+
+    counting = _CountingReader(reader)
+    builder = WebullChainBuilder(counting, data_dir)
+
+    hot_row_ages_s: list[float] = []
+    stock_ages_s: list[float] = []
+    pyth_gaps: list[float] = []
+    requests_per_cycle: list[int] = []
+    seconds_per_cycle: list[float] = []
+    quote_counts: list[int] = []
+    spots: list[float] = []
+    hot_coverage: list[float] = []
+    warm_coverage: list[float] = []
+    m2_shares: list[float] = []
+    m2_n_total = 0
+    field_presence_samples: list[dict[str, float | None]] = []
+    m7_gaps: list[float] = []
+    listing_sizes: list[int] = []
+    near_expiry_seen = False
+    cycles_with_snapshot = 0
+    cycles_refused = 0
+    breaker_open_cycles = 0
+
+    print(f"measuring {cycles} cycles, {interval_s:.0f}s apart -- read-only, "
+         "no order is ever placed")
+    for k in range(cycles):
+        before = (counting.snapshot_requests, counting.list_requests,
+                 counting.stock_requests)
+        breaker_before = counting.breaker_open_observations
+        t0 = time.perf_counter()
+        now = dt.datetime.now(dt.UTC)
+        try:
+            snap = builder.fetch(now)
+        except Exception as exc:  # SourceNotDue included: a cycle never raises
+            print(f"  cycle {k}: not due / failed ({type(exc).__name__})")
+            snap = None
+        elapsed = time.perf_counter() - t0
+        after = (counting.snapshot_requests, counting.list_requests,
+                 counting.stock_requests)
+        requests_per_cycle.append(sum(after) - sum(before))
+        seconds_per_cycle.append(elapsed)
+        if counting.breaker_open_observations > breaker_before:
+            breaker_open_cycles += 1
+
+        stats = builder.last_cycle_stats
+        if stats is not None:
+            if stats["hot_asked"]:
+                hot_coverage.append(stats["hot_answered"] / stats["hot_asked"])
+            if stats["warm_asked"]:
+                warm_coverage.append(
+                    stats["warm_answered"] / stats["warm_asked"])
+            listing_sizes.append(stats["listing_size"])
+
+        if snap is None:
+            cycles_refused += 1
+            print(f"  cycle {k}: refused (coverage, spot, or listing not "
+                 "ready yet)")
+        else:
+            cycles_with_snapshot += 1
+            quote_counts.append(len(snap.quotes))
+            hot_symbols = stats["hot_symbols"] if stats else None
+            hot_quotes = _hot_quotes(snap.quotes, hot_symbols)
+            for q in hot_quotes:
+                if q.quoted_at is not None:
+                    hot_row_ages_s.append(
+                        max(0.0, (now - q.quoted_at).total_seconds()))
+            if _m6_near_expiry_present(hot_quotes, now):
+                near_expiry_seen = True
+            m2_share, m2_n = _m2_quote_time_equals_last_trade(hot_quotes)
+            if m2_share is not None:
+                m2_shares.append(m2_share)
+                m2_n_total += m2_n
+            field_presence_samples.append(_field_presence(hot_quotes))
+            spots.append(snap.spot)
+            gap = _m7_parity_gap_usd(snap)
+            if gap is not None:
+                m7_gaps.append(gap)
+            if snap.underlying_last_ts is not None:
+                stock_ages_s.append(
+                    max(0.0, (now - snap.underlying_last_ts).total_seconds()))
+                pyth = _pyth_underlying()
+                if pyth is not None and pyth > 0:
+                    pyth_gaps.append(abs(snap.underlying_last - pyth))
+            print(f"  cycle {k}: {len(snap.quotes)} quotes, age "
+                 f"{snap.data_age_s:.0f}s, spot {snap.spot:.2f}, "
+                 f"{requests_per_cycle[-1]} requests, {elapsed:.2f}s")
+
+        if k < cycles - 1:
+            remaining = interval_s - elapsed
+            if remaining > 0:
+                time.sleep(remaining)
+
+    def _avg_presence(field: str) -> float | None:
+        vals = [s[field] for s in field_presence_samples if s[field] is not None]
+        return statistics.mean(vals) if vals else None
+
+    ceiling = 1 + SYMBOLS_PER_REQUEST + 6  # informational only; hot varies
+    report = {
+        "measured": True,
+        "cycles": cycles,
+        "cycles_with_snapshot": cycles_with_snapshot,
+        "cycles_refused": cycles_refused,
+        "quote_count_last": quote_counts[-1] if quote_counts else None,
+        "quote_count_median": statistics.median(quote_counts) if quote_counts else None,
+        "m1_hot_row_age_s": _percentiles(hot_row_ages_s, (0.50, 0.90, 0.99)),
+        "m1_hot_row_age_n": len(hot_row_ages_s),
+        "m2_quote_time_equals_last_trade_share_median": (
+            statistics.median(m2_shares) if m2_shares else None),
+        "m2_n": m2_n_total,
+        "m3_hot_coverage_median": (
+            statistics.median(hot_coverage) if hot_coverage else None),
+        "m3_warm_coverage_median": (
+            statistics.median(warm_coverage) if warm_coverage else None),
+        "m3_field_presence": {
+            "volume_known": _avg_presence("volume_known"),
+            "open_interest_known": _avg_presence("open_interest_known"),
+            "iv_known": _avg_presence("iv_known"),
+            "vega_known": _avg_presence("vega_known"),
+        },
+        "m3_no_bid_rows_not_separable_from_unanswered": (
+            "quote_from_snapshot (G1) drops a bid/ask-less row before this "
+            "script ever sees it; only hot_coverage's shortfall is visible "
+            "here -- see this script's own docstring"),
+        "m4_requests_per_cycle": _percentiles(
+            [float(r) for r in requests_per_cycle], (0.50, 0.90)),
+        "m4_seconds_per_cycle": _percentiles(seconds_per_cycle, (0.50, 0.90)),
+        "m4_breaker_open_cycles": breaker_open_cycles,
+        "m5_stock_age_s": _percentiles(stock_ages_s, (0.50, 0.90)),
+        "m5_pyth_gap_usd_median": statistics.median(pyth_gaps) if pyth_gaps else None,
+        "m5_pyth_gap_n": len(pyth_gaps),
+        "m6_listing_size_last": listing_sizes[-1] if listing_sizes else None,
+        "m6_near_expiry_present": near_expiry_seen,
+        "m7_parity_gap_usd_median": (
+            statistics.median(m7_gaps) if m7_gaps else None),
+        "m7_n": len(m7_gaps),
+        "snapshot_seconds_total": counting.snapshot_seconds,
+        "list_seconds_total": counting.list_seconds,
+        "stock_seconds_total": counting.stock_seconds,
+        "spot_last": spots[-1] if spots else None,
+        "informational_request_ceiling": ceiling,
+        "m8_m9_not_measured": (
+            "GEX/regime-vs-Cboe and cross-source agreement need a second, "
+            "independently captured chain and are out of scope for this "
+            "credentials-only tool; capture one separately per design section 7"),
+    }
+    return report
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--cycles", type=int, default=30,
+                    help="in-session cycles to measure (30 is the sample floor)")
+    ap.add_argument("--interval-s", type=float, default=60.0,
+                    help="seconds between cycles")
+    ap.add_argument("--data-dir", type=pathlib.Path, default=None,
+                    help="where the listing persists across cycles (private "
+                         "to this script, not the bot's own data_dir). "
+                         "Default: a temp directory this script removes "
+                         "itself when the run ends.")
+    ap.add_argument("--output", type=pathlib.Path, default=None,
+                    help="write the report as JSON to this path")
+    args = ap.parse_args()
+
+    logging.basicConfig(level=logging.WARNING)
+    _load_env(ENV_FILE)
+
+    if args.data_dir is not None:
+        report = run(args.cycles, args.interval_s, args.data_dir)
+    else:
+        tmp = tempfile.mkdtemp(prefix="webull_chain_measure_")
+        try:
+            report = run(args.cycles, args.interval_s, pathlib.Path(tmp))
+        finally:
+            with contextlib.suppress(OSError):
+                shutil.rmtree(tmp)
+
+    print()
+    print(json.dumps(report, indent=2, default=str))
+    if args.output is not None:
+        args.output.write_text(json.dumps(report, indent=2, default=str))
+        print(f"\nwritten to {args.output}")
+    return 0 if report.get("measured") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
