@@ -74,6 +74,23 @@ class FlowTable:
         A source that never published a put's volume is not a source that
         recorded zero puts trading. Reading the stand-in as a real zero once
         reported extreme call dominance that was never measured.
+
+        Upstream/downstream, correcting W3-16's own commit message (BLIND-RUN
+        review, MAJOR): this property and ``call_premium_share`` are served on
+        every ``/api/market`` response, at ``flow.put_call_ratio`` and
+        ``flow.call_premium_share`` (``src/tbot/web/api.py``, the ``market()``
+        handler). As of 2026-09-24, grepping the sole frontend file
+        (``src/tbot/web/static/index.html``) for both names finds no reader:
+        the page's one put/call display, ``renderPutCall(ct.summary)``, reads
+        an unrelated field of the same name computed by ``_put_call_summary``
+        in ``api.py`` from ``/api/contracts``, not this table. So the honesty
+        fix below (unknown volume no longer read as a measured zero) is
+        correct and mutation-proven at the unit level, but nothing on the
+        dashboard currently renders it -- served, computed, read by nobody,
+        the exact pattern CLAUDE.md's working practice warns against. Wiring a
+        reader is dashboard work (``index.html``), out of this fix group's
+        file scope (``src/tbot/compute/flow.py``, ``tests/test_gex_flow.py``);
+        recorded here rather than left as an unstated gap.
         """
         if self.call_volume_unknown or self.put_volume_unknown:
             return None
@@ -81,6 +98,10 @@ class FlowTable:
 
     @property
     def call_premium_share(self) -> float | None:
+        """``None`` under the same unknown-volume condition as the ratio above.
+
+        See ``put_call_volume_ratio`` for this field's reader status.
+        """
         if self.call_volume_unknown or self.put_volume_unknown:
             return None
         t = self.total_premium
