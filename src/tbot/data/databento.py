@@ -28,10 +28,16 @@ cannot be bypassed without editing this file.
 
 *Unknown is not zero.* A reservation is written **before** the request and is
 counted as spent from that moment. If the process dies mid-download the row
-stays ``RESERVED`` and keeps counting at its estimate, because an interrupted
-request has already cost whatever the vendor delivered and we no longer have
-any way to learn what that was. Settling can only ever be an improvement on
-that assumption.
+stays ``RESERVED`` and keeps counting at its reservation, because an
+interrupted request has already cost whatever the vendor delivered and we no
+longer have any way to learn what that was.
+
+*Settling is not measuring.* The vendor returns no per-request charge, so a
+completed request settles at what it **reserved**, and a ``SETTLED`` row counts
+at the larger of the two columns. Copying the estimate into ``settled_usd``
+used to hand the margin back the moment a request finished -- the headroom
+existed precisely because the estimate might be low -- and made the summary
+print "estimates ran 1.00x" off a ratio of a number to itself.
 
 *The estimate is not the charge.* ``metadata.get_cost`` prices a query from its
 expected byte count, and the bill follows the bytes actually delivered. The
@@ -92,8 +98,9 @@ DEFAULT_MARGIN = 1.25
 ``get_cost`` prices the *expected* byte count and the invoice follows the bytes
 actually delivered, so the two can disagree. A quarter is not a measurement --
 no drift has been observed yet, because nothing has been downloaded yet -- it
-is deliberate slack in the conservative direction, and
-:func:`summarise_spend` reports the realised ratio so it can be replaced by one.
+is deliberate slack in the conservative direction. It can be replaced only
+by a ratio measured against the invoice, and nothing reads the invoice yet, so
+:func:`summarise_spend` reports that ratio as ``None`` rather than inventing one.
 """
 
 FREE_ENDPOINTS = frozenset({
@@ -172,7 +179,13 @@ class SpendSummary:
     requests: int
     refused: int
     margin_realised: float | None
-    """Settled over estimated, where both are known. ``None`` before any."""
+    """Charged over estimated, where a charge was *measured*.
+
+    Always ``None`` today: the vendor returns no per-request charge and nothing
+    reads the invoice, so there is no measured charge to divide. It used to be
+    ``settled / estimate`` with ``settled`` copied from ``estimate``, which
+    printed "estimates ran 1.00x" as though that had been observed.
+    """
 
     @property
     def spent_usd(self) -> float:
@@ -201,28 +214,36 @@ def spent_usd(conn: sqlite3.Connection) -> float:
     A ``RESERVED`` row counts at what it reserved. That is the whole point: a
     request whose outcome we never learned has still been served, and reading
     it as zero is how a ceiling gets passed while the ledger looks healthy.
+
+    A ``SETTLED`` row counts at the larger of what it reserved and what it
+    settled at, because no settlement here is a measured charge (see
+    :meth:`DatabentoClient.billable`). The six rows on the live ledger on
+    2026-09-23 were settled at the estimate by the old code: $1.9564 counted
+    against the $2.4455 they had reserved.
     """
     row = conn.execute(
-        "SELECT COALESCE(SUM(CASE WHEN state = 'SETTLED' THEN settled_usd "
-        "                        WHEN state = 'RESERVED' THEN reserved_usd "
-        "                        ELSE 0 END), 0.0) FROM databento_spend"
+        "SELECT COALESCE(SUM(CASE "
+        "  WHEN state = 'SETTLED' "
+        "    THEN MAX(COALESCE(settled_usd, 0.0), reserved_usd) "
+        "  WHEN state = 'RESERVED' THEN reserved_usd "
+        "  ELSE 0 END), 0.0) FROM databento_spend"
     ).fetchone()
     return float(row[0] or 0.0)
 
 
 def summarise_spend(conn: sqlite3.Connection, budget_usd: float) -> SpendSummary:
-    """The ledger, totalled by state, for the CLI and the dashboard."""
+    """The ledger, totalled by state, for the CLI and the dashboard.
+
+    Totals exactly what :func:`spent_usd` enforces. A summary that showed more
+    headroom than the guard grants would be the guard lying to its operator.
+    """
     settled, reserved, requests, refused = 0.0, 0.0, 0, 0
-    est_sum, act_sum = 0.0, 0.0
-    for state, est, res, act in conn.execute(
-            "SELECT state, estimate_usd, reserved_usd, settled_usd "
-            "FROM databento_spend"):
+    for state, res, act in conn.execute(
+            "SELECT state, reserved_usd, settled_usd "
+            "FROM databento_spend").fetchall():
         if state == "SETTLED":
-            settled += float(act or 0.0)
+            settled += max(float(act or 0.0), float(res or 0.0))
             requests += 1
-            if est:
-                est_sum += float(est)
-                act_sum += float(act or 0.0)
         elif state == "RESERVED":
             reserved += float(res or 0.0)
             requests += 1
@@ -231,7 +252,8 @@ def summarise_spend(conn: sqlite3.Connection, budget_usd: float) -> SpendSummary
     return SpendSummary(
         budget_usd=float(budget_usd), settled_usd=settled, reserved_usd=reserved,
         requests=requests, refused=refused,
-        margin_realised=(act_sum / est_sum) if est_sum > 0 else None)
+        # No charge is measured anywhere (see `billable`), so no ratio exists.
+        margin_realised=None)
 
 
 def _fingerprint(endpoint: str, params: Mapping[str, Any]) -> str:
@@ -289,35 +311,53 @@ class DatabentoClient:
         that stopped it, rather than out of a log that may have rotated.
         """
         reserved = estimate * self._margin
-        already = spent_usd(self._conn)
         fp = _fingerprint(endpoint, params)
-        if already + reserved > self._budget:
-            with write_lock():
-                self._conn.execute(
-                    "INSERT INTO databento_spend (requested_at, endpoint, "
-                    "fingerprint, dataset, schema_name, symbols, start_at, "
-                    "end_at, estimate_usd, reserved_usd, state, detail) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,'REFUSED',?)",
-                    (utcnow_iso(), endpoint, fp, params.get("dataset"),
-                     params.get("schema"), str(params.get("symbols", ""))[:200],
-                     str(params.get("start", "")), str(params.get("end", "")),
-                     estimate, reserved,
-                     f"would take the total to ${already + reserved:.4f} "
-                     f"against a ceiling of ${self._budget:.2f}"))
+        row = (endpoint, fp, params.get("dataset"), params.get("schema"),
+               str(params.get("symbols", ""))[:200],
+               str(params.get("start", "")), str(params.get("end", "")),
+               estimate, reserved)
+        # The read and the write are one transaction, or the ceiling is two
+        # spenders wide. Found by the blind audit (REST survivor 30): the total
+        # was read, then the row inserted, as two autocommit statements, and
+        # `write_lock` is a *process-local* RLock -- two CLI fetches both read
+        # $0, both fitted, and $1.50 committed against a $1.00 ceiling.
+        # `BEGIN IMMEDIATE` takes SQLite's write lock on the file before the
+        # read, so a second process waits (busy_timeout) and then reads a
+        # total that includes this row. The RLock still serialises threads
+        # sharing this connection, which one transaction cannot do alone.
+        with write_lock():
+            # Outside the `try`: if this fails nothing here began a
+            # transaction, so there is nothing of ours to roll back.
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                already = spent_usd(self._conn)
+                if already + reserved > self._budget:
+                    self._conn.execute(
+                        "INSERT INTO databento_spend (requested_at, endpoint, "
+                        "fingerprint, dataset, schema_name, symbols, start_at, "
+                        "end_at, estimate_usd, reserved_usd, state, detail) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,'REFUSED',?)",
+                        (utcnow_iso(), *row,
+                         f"would take the total to ${already + reserved:.4f} "
+                         f"against a ceiling of ${self._budget:.2f}"))
+                    cur = None
+                else:
+                    cur = self._conn.execute(
+                        "INSERT INTO databento_spend (requested_at, endpoint, "
+                        "fingerprint, dataset, schema_name, symbols, start_at, "
+                        "end_at, estimate_usd, reserved_usd, state) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,'RESERVED')",
+                        (utcnow_iso(), *row))
+                self._conn.execute("COMMIT")
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+        if cur is None:
             raise BudgetExceeded(
                 f"refusing {endpoint}: ${already:.4f} already committed, this "
                 f"would reserve ${reserved:.4f}, ceiling is ${self._budget:.2f}. "
                 f"Nothing was requested.")
-        with write_lock():
-            cur = self._conn.execute(
-                "INSERT INTO databento_spend (requested_at, endpoint, "
-                "fingerprint, dataset, schema_name, symbols, start_at, end_at, "
-                "estimate_usd, reserved_usd, state) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,'RESERVED')",
-                (utcnow_iso(), endpoint, fp, params.get("dataset"),
-                 params.get("schema"), str(params.get("symbols", ""))[:200],
-                 str(params.get("start", "")), str(params.get("end", "")),
-                 estimate, reserved))
         log.info("databento: reserved $%.4f for %s (committed $%.4f of $%.2f)",
                  reserved, endpoint, already + reserved, self._budget)
         return Reservation(int(cur.lastrowid or 0), estimate, reserved, fp)
@@ -385,9 +425,13 @@ class DatabentoClient:
             self._settle(res, cost=res.reserved_usd, nbytes=0, state="RESERVED",
                          detail=f"{type(exc).__name__}: request did not complete")
             raise
-        self._settle(res, cost=estimate, nbytes=len(body),
-                     detail="settled at the estimate; the vendor returns no "
-                            "per-request charge to read")
+        # Settled at the *reservation*, not the estimate. Nothing here learns
+        # what the vendor charged, and the margin is the allowance for the
+        # estimate being low; releasing it on completion (as this did until
+        # the blind audit's REST survivor 31) counted estimates as charges.
+        self._settle(res, cost=res.reserved_usd, nbytes=len(body),
+                     detail="held at the reservation: the vendor returns no "
+                            "per-request charge to read, so none was measured")
         self._store(endpoint, params, body)
         return body
 
@@ -421,8 +465,48 @@ def timeseries_params(dataset: str, symbols: str, schema: str,
 
     One builder for both so an estimate can never be priced against a different
     query than the one that is issued -- which would make the ceiling advisory.
+
+    ``start`` and ``end`` must say which zone they are in. A naive datetime, or
+    a string carrying a time but no offset, raises ``ValueError`` before
+    anything is priced: ``2026-09-21T09:30`` is a session open to whoever
+    typed it and 05:30 Eastern to a vendor reading it as UTC, and paying for
+    the wrong four hours is how that disagreement would surface. Aware values
+    are sent as the same instant in UTC, with its offset written out. A bare
+    date (``2026-09-11``) names a calendar day rather than an instant, has no
+    hour to misplace, and passes through as typed.
     """
     return {"dataset": dataset, "symbols": symbols, "schema": schema,
-            "start": start if isinstance(start, str) else start.isoformat(),
-            "end": end if isinstance(end, str) else end.isoformat(),
+            "start": _utc_stamp(start, "start"),
+            "end": _utc_stamp(end, "end"),
             "stype_in": stype_in, "encoding": encoding}
+
+
+def _utc_stamp(value: dt.datetime | str, name: str) -> str:
+    """One end of a query window as an explicit UTC stamp, or ``ValueError``.
+
+    Found by the blind audit (REST survivor 33): strings were passed through
+    untouched and naive datetimes ``isoformat``-ed without an offset, so every
+    purchase on the live ledger (six, read 2026-09-23) went out as, e.g.,
+    ``2026-09-16T13:30`` with the zone left to the vendor.
+    """
+    if isinstance(value, str):
+        text = value.strip()
+        try:
+            dt.date.fromisoformat(text)
+        except ValueError:
+            pass
+        else:
+            return text                     # a calendar day, not an instant
+        try:
+            when = dt.datetime.fromisoformat(text)
+        except ValueError as exc:
+            raise ValueError(
+                f"{name}={value!r} is not an ISO date or timestamp") from exc
+    else:
+        when = value
+    if when.tzinfo is None or when.utcoffset() is None:
+        raise ValueError(
+            f"{name}={value!r} has no time zone. Write the offset -- "
+            f"'2026-09-17T13:30:00Z' or '2026-09-17T09:30:00-04:00' -- "
+            f"rather than let the vendor choose which hours are bought.")
+    return when.astimezone(dt.UTC).isoformat()
