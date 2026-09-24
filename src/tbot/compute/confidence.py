@@ -297,15 +297,29 @@ class DataAccuracy:
     """
 
     measured_age_s: float | None = None
-    """The oldest venue-stamped age in the book, or ``None`` when none is.
+    """The oldest venue-stamped age **inside the tradeable band**, or ``None``.
 
     Recorded whether or not it bound, so "we measured 60s and still scored the
     book at 900s" is visible rather than being a silent discard.
+
+    **Scored over the band, not the whole chain** (design
+    DESIGN-webull-primary-chain.md §2, G3 "data score fix"), for the same
+    reason :attr:`greek_coverage` is: a warm sweep can hold rows up to five
+    minutes older than the hot ones, and those wing rows -- far outside the
+    delta band the engine may buy -- carry their own stamps for R9 and for
+    the research record. Before this fix the book-level oldest stamp
+    (:attr:`ChainSnapshot.measured_age_s`, computed over every row) aged the
+    WHOLE score even when the stale row was one nobody could ever buy. When
+    the band selects nothing this falls back to that whole-book figure --
+    the conservative direction, because the whole book's oldest stamp can
+    only be the same age or older than the band's.
     """
 
     measured_age_contracts: int = 0
-    """How many contracts carried that stamp. Context for the number above: a
-    measurement over 4 rows and one over 400 are not the same evidence."""
+    """How many contracts, INSIDE THE BAND, carried that stamp. Context for
+    the number above: a measurement over 4 rows and one over 400 are not the
+    same evidence. Falls back to the whole-book count alongside
+    :attr:`measured_age_s` when the band is empty."""
 
     greeks_from_overlay: int = 0
     """Rows whose greeks came from a second source, filled into a gap.
@@ -422,6 +436,15 @@ def assess_data(snap: ChainSnapshot, *, max_staleness_s: float = 1200.0,
     2,293 contracts would be 115 requests and 25.6 seconds of a 60-second
     cycle, so the stamp will always cover a sample.
 
+    **The measurement itself is read over the tradeable band, not the whole
+    chain** (design DESIGN-webull-primary-chain.md §2, G3). A source that
+    sweeps a wider "warm" universe for research and GEX can stamp rows well
+    outside the band the engine may buy, up to several minutes older than the
+    hot rows it prices from. Taking the oldest stamp across the WHOLE book,
+    as this once did, let a wing row nobody could ever purchase set the age
+    -- and therefore the freshness term -- for a book whose tradeable rows
+    were actually current. See :attr:`DataAccuracy.measured_age_s`.
+
     **What the asymmetry is, precisely.** It is a rule about what to do when an
     assumption is contradicted, NOT an inference about the chosen source's
     clock. A second venue saying its own numbers for a contract are 23,400
@@ -471,8 +494,26 @@ def assess_data(snap: ChainSnapshot, *, max_staleness_s: float = 1200.0,
             + (f" (the band could not be read: {band_error})" if band_error else ""))
 
     assumed_age = snap.data_age_s
-    measured_age = getattr(snap, "measured_age_s", None)
-    stamped = getattr(snap, "measured_age_contracts", 0)
+    # Scored over the BAND, exactly as the greek term above is (G3 "data
+    # score fix"): a warm-sweep wing row nobody can buy must not age the
+    # whole book's freshness term just because it carries its own, older,
+    # vendor stamp. `OptionQuote.measured_age_s` is per-contract already, so
+    # the band-scoped oldest-stamp is computed the same way
+    # `ChainSnapshot.measured_age_s` computes the whole-book one -- the
+    # OLDEST rather than the median, for the same conservative reason: a
+    # sample cannot claim the band is fresher than its worst stamped row.
+    #
+    # An empty band falls back to the whole book, in the one direction that
+    # cannot flatter a snapshot: the whole book's oldest stamp is always the
+    # same age or older than the band's, because the band is a subset of it.
+    if in_band:
+        band_ages = [q.measured_age_s(snap.ingest_ts) for q in in_band
+                    if q.quoted_at is not None]
+        measured_age = max(band_ages) if band_ages else None
+        stamped = len(band_ages)
+    else:
+        measured_age = getattr(snap, "measured_age_s", None)
+        stamped = getattr(snap, "measured_age_contracts", 0)
     age = assumed_age
     # The BOOK-level flag: whether the publisher stamped the snapshot. A
     # different question from the two below, which is why they no longer

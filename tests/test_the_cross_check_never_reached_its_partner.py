@@ -95,15 +95,18 @@ def fetcher():
     f.close()
 
 
-def _partner_of(snap: ChainSnapshot, *, at: dt.datetime) -> ChainSnapshot:
-    """An independent vendor's book: same instrument, two cents wide, and fresh.
+def _partner_of(snap: ChainSnapshot, *, at: dt.datetime,
+                age_s: float = 0.0) -> ChainSnapshot:
+    """An independent vendor's book: same instrument, two cents wide, and
+    ``age_s`` old as of ``at`` -- 0.0, perfectly fresh, unless a caller needs
+    otherwise (see the two cross-check tests below, which do).
 
     Two cents rather than identical, so the comparison below is a measurement
     of two books rather than an accident of comparing one book with itself.
     """
     quotes = [replace(q, bid=q.bid + 0.02, ask=q.ask + 0.02) for q in snap.quotes]
     return replace(snap, source="partner_chain", quotes=quotes,
-                   snapshot_ts=at, ingest_ts=at,
+                   snapshot_ts=at - dt.timedelta(seconds=age_s), ingest_ts=at,
                    publisher_stamped=True, assumed_delay_s=0.0)
 
 
@@ -224,11 +227,32 @@ def test_the_cross_check_never_reached_a_partner_the_same_cycle_had_asked(fetche
     route = respx.get(CBOE.url).mock(
         return_value=httpx.Response(200, content=body))
 
-    partner = _partner_of(parse_cboe(body, ingest_ts=T0, asof=ASOF), at=T0)
+    # `now` is moved 359s earlier than `T0` (giving Cboe a 1,250s claim
+    # instead of 1,609s) and the partner is built 1,180s old rather than
+    # perfectly fresh. Both are deliberate, for two DIFFERENT gates this
+    # fixture must clear at once, neither of them the subject under test:
+    #
+    #   * Cboe must still fail `min_quality` (0.70) on its own, with no
+    #     dependence on exact tie-breaking. 1,250s is well past
+    #     `assess_data`'s 1,200s freshness clamp, so its freshness term is
+    #     exactly zero and its quality cannot reach 0.70 even if every other
+    #     term were perfect (0.25 + 0.20 + 0.20 = 0.65 at most).
+    #   * The two books' CEILING AGES must be within
+    #     `CROSS_CHECK_MAX_AGE_GAP_S` (120s) of each other, design §2 (G3),
+    #     or the cross-check now correctly refuses to compare them as a
+    #     source disagreement -- a fresh, real-time partner against a
+    #     fifteen-minutes-stale Cboe book measures the market moving, not
+    #     the sources. 70s apart (1,250s vs 1,180s) clears that with room.
+    #     The partner is still the strictly fresher (and so strictly
+    #     higher-quality) of the two, so it still wins the selection
+    #     outright.
+    now = T0 - dt.timedelta(seconds=359)
+    partner = _partner_of(parse_cboe(body, ingest_ts=now, asof=ASOF), at=now,
+                          age_s=1_180.0)
 
     router = ChainRouter(fetchers=[
-        ("cboe_delayed", lambda now: fetch_chain(fetcher, CBOE, asof=ASOF, now=now)),
-        ("partner_chain", lambda now: partner),
+        ("cboe_delayed", lambda when: fetch_chain(fetcher, CBOE, asof=ASOF, now=when)),
+        ("partner_chain", lambda when: partner),
     ], max_age_s=1800.0)
     # The ceiling is raised for THIS fixture only, and it is not a weakening.
     #
@@ -237,17 +261,11 @@ def test_the_cross_check_never_reached_a_partner_the_same_cycle_had_asked(fetche
     # the two sources, and that error is carried forward for ten minutes. That
     # gate is correct and has its own tests.
     #
-    # This fixture's recorded Cboe body is 1,609s old by construction -- it is a
-    # captured 2026-09-03 chain, chosen so the other source reliably wins and
-    # becomes the cross-check target. The real case this test is about has both
-    # sources inside the ceiling: measured live, nasdaq_chain 900s against
-    # cboe_delayed 1,150s, answering in the same cycle.
-    #
-    # So the ceiling is set above the fixture's own age to keep the subject
+    # So the ceiling is set above both books' own age to keep the subject
     # under test the FETCH-LAYER REPLAY -- whether a not-due source hands back
     # its last body -- rather than the staleness ceiling, which is a different
     # fix with its own coverage.
-    selection = router.fetch(T0)
+    selection = router.fetch(now)
 
     assert selection.chosen == "partner_chain", (
         "the fixture is wrong: the fresher source must win so the stale one is "
@@ -279,10 +297,17 @@ def test_the_missing_cross_check_cost_three_points_of_every_rating(fetcher):
         (pathlib.Path("tests/fixtures/tsla_chain_20260903.json.gz")).read_bytes())
     respx.get(CBOE.url).mock(return_value=httpx.Response(200, content=body))
 
-    partner = _partner_of(parse_cboe(body, ingest_ts=T0, asof=ASOF), at=T0)
+    # See `test_the_cross_check_never_reached_a_partner_the_same_cycle_had_
+    # asked` for why these two ages: Cboe must still fail `min_quality` on
+    # its own (1,250s is well past `assess_data`'s 1,200s freshness clamp),
+    # and the gap to the partner (70s) must clear `CROSS_CHECK_MAX_AGE_GAP_S`
+    # (120s, design §2/G3) so the cross-check still compares them.
+    now = T0 - dt.timedelta(seconds=359)
+    partner = _partner_of(parse_cboe(body, ingest_ts=now, asof=ASOF), at=now,
+                          age_s=1_180.0)
     router = ChainRouter(fetchers=[
-        ("cboe_delayed", lambda now: fetch_chain(fetcher, CBOE, asof=ASOF, now=now)),
-        ("partner_chain", lambda now: partner),
+        ("cboe_delayed", lambda when: fetch_chain(fetcher, CBOE, asof=ASOF, now=when)),
+        ("partner_chain", lambda when: partner),
     ], max_age_s=1800.0)
     # The ceiling is raised for THIS fixture only, and it is not a weakening.
     #
@@ -291,17 +316,11 @@ def test_the_missing_cross_check_cost_three_points_of_every_rating(fetcher):
     # the two sources, and that error is carried forward for ten minutes. That
     # gate is correct and has its own tests.
     #
-    # This fixture's recorded Cboe body is 1,609s old by construction -- it is a
-    # captured 2026-09-03 chain, chosen so the other source reliably wins and
-    # becomes the cross-check target. The real case this test is about has both
-    # sources inside the ceiling: measured live, nasdaq_chain 900s against
-    # cboe_delayed 1,150s, answering in the same cycle.
-    #
-    # So the ceiling is set above the fixture's own age to keep the subject
+    # So the ceiling is set above both books' own age to keep the subject
     # under test the FETCH-LAYER REPLAY -- whether a not-due source hands back
     # its last body -- rather than the staleness ceiling, which is a different
     # fix with its own coverage.
-    selection = router.fetch(T0)
+    selection = router.fetch(now)
     assert selection.snapshot is not None and selection.agreement is not None
 
     alone = assess_data(selection.snapshot)
