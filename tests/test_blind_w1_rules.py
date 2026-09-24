@@ -108,15 +108,23 @@ def test_r6_reads_the_exit_ladders_own_target_fraction(monkeypatch):
     assert not r6_profit_target(intent, _ctx()).passed
 
 
-def test_r6_reads_the_same_target_fraction_the_engine_exits_on():
-    """The constant R6 reads is ``ExitRules``'s default, which ``Engine.exit_rules``
-    is built from (``field(default_factory=ExitRules)``)."""
-    import dataclasses
+def test_r6_reads_the_same_target_fraction_the_engine_exits_on(tmp_path):
+    """The constant R6 reads is the fraction the *real* engine exits on.
 
-    from tbot.engine import Engine
-    field = next(f for f in dataclasses.fields(Engine) if f.name == "exit_rules")
-    engine_rules = field.default_factory()
-    assert engine_rules.target_fraction == rules_mod._LADDER_TARGET_FRACTION
+    Pinning ``Engine``'s dataclass field against ``ExitRules()`` proves the two
+    declarations agree with each other -- it does not prove ``app.build`` wires
+    them together, and it would still pass if ``build`` started passing a
+    different ``exit_rules`` explicitly. So this builds the actual
+    ``Application`` the production entry point constructs and reads
+    ``exit_rules`` off the live engine.
+    """
+    from tbot.app import build
+
+    app = build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true"})
+    try:
+        assert app.engine.exit_rules.target_fraction == rules_mod._LADDER_TARGET_FRACTION
+    finally:
+        app.close()
     assert ExitRules().target_fraction == rules_mod._LADDER_TARGET_FRACTION
 
 
@@ -169,6 +177,30 @@ def test_r6_honours_a_stated_target_below_the_ladders():
                       profit_target=0.25 * 1.53 * 100.0,
                       quote_age_s=60.0, underlying_age_s=5.0)
     assert not r6_profit_target(lab, _ctx()).passed
+
+
+def test_r6_reads_the_ladders_achievable_target_not_only_the_stated_one():
+    """A stated ``profit_target`` above what the live ladder actually takes is
+    not enough on its own -- R6 must read the lesser of the two.
+
+    ``test_r6_honours_a_stated_target_below_the_ladders`` above already fails
+    on its stated target alone (below the $60 required), so it passes whether
+    or not R6 reads the ladder at all and cannot tell the fix apart from a full
+    revert. This one can: a $0.10-wide quote makes friction $10.00 a contract,
+    $100.00 required at the 10x multiple. The stated field claims $150, which
+    clears $100 on its own -- the pre-2026-09-23 rule, reading ``profit_target``
+    alone, passed exactly this order. But the live ladder only ever takes 50% of
+    the $1.05 premium, $52.50, well under what is required, and R6 must refuse
+    on that number.
+    """
+    q = quote(bid=0.95, ask=1.05, last=1.00)
+    intent = OrderIntent(legs=[Leg(quote=q, side=Side.BUY)], quantity=1,
+                         limit_price=1.05, submitted_at=TRADING_TS,
+                         profit_target=150.0,
+                         quote_age_s=60.0, underlying_age_s=5.0)
+    v = r6_profit_target(intent, _ctx())
+    assert not v.passed, v
+    assert "exit ladder" in v.detail
 
 
 # --------------------------------------------- finding 18: R2 on marked equity
@@ -233,6 +265,16 @@ def test_r2_sizes_a_book_seeded_above_capital_on_its_own_float():
     says a book seeded from a broker balance would differ from ``capital``). At
     cost, with no mark in it, that book's equity *is* its float, so R2 sizes on
     it exactly as before: $2,000 at cost, $500 cap, a second $142 lot passes.
+
+    This book carries no unrealised gain (equity and ``cash + held cost`` are
+    both exactly $2,000), so this test does not exercise finding 18's fix at
+    all -- it passes identically before and after that change, which is the
+    point: it pins the *other* design decision the same ``_unmarked_basis``
+    function makes, that a declared ``capital`` below the book's own float must
+    never become a second, tighter cap. It is mutation-sensitive to exactly
+    that: folding ``ctx.config["capital"]`` into the ``min`` unconditionally --
+    the "rejected ``min(equity, capital)`` alternative" -- drops the cap to
+    $500 x 0.25 = $125 and this $142 lot would then fail.
     """
     q = quote(bid=1.38, ask=1.42, last=1.40)
     held = {"TSLA260918C00380000": 142.0}
@@ -258,6 +300,18 @@ def test_an_unrealised_gain_already_tightens_r15_so_its_basis_is_left_marked():
     order *falls* as a position is marked up. Taking the lesser there would
     tighten twice and refuse orders the float can fund. Pinned so nobody
     "completes" the finding's guard snippet without reading this.
+
+    The directional check below (``marked_up < at_cost``) holds regardless of
+    whether R15's *ceiling* is capped at ``capital`` or not -- deployed money
+    rising with the mark shrinks the room either way, so it cannot by itself
+    tell "R15 stayed on marked equity" apart from "R15 was given R2's ``min``
+    too". The pinned probe that follows can: at a $1,000 float with a $250
+    winner marked to $500 (equity $1,250, cash $750), the true ceiling is
+    ``0.95 x 1,250 = $1,187.50`` against $500 deployed, $687.50 of room, so a
+    $600 order must pass. Capping the ceiling at ``min(equity, capital)`` --
+    the finding's own guard snippet, applied to R15 as well as R2 -- puts the
+    ceiling at ``0.95 x 1,000 = $950``, only $450 of room, and the same $600
+    order would then be refused.
     """
     def room(equity: float, cash: float) -> float:
         lo, hi = 0.0, 5000.0
@@ -274,6 +328,16 @@ def test_an_unrealised_gain_already_tightens_r15_so_its_basis_is_left_marked():
     at_cost = room(equity=FLOAT, cash=750.0)          # $250 position at cost
     marked_up = room(equity=1250.0, cash=750.0)       # the same position at $500
     assert marked_up < at_cost
+
+    # The pinned probe: a value, not just a direction, so a `min(equity,
+    # capital)` mutation on R15's ceiling is caught even though it preserves
+    # the inequality above.
+    q = quote(bid=5.98, ask=6.02, last=6.00)                    # $600 net debit
+    intent = OrderIntent(legs=[Leg(quote=q, side=Side.BUY)], quantity=1,
+                         limit_price=6.02, submitted_at=TRADING_TS,
+                         profit_target=1e9, quote_age_s=60.0, underlying_age_s=5.0)
+    v = r15_concurrent_exposure(intent, _ctx(_account(equity=1250.0, cash=750.0)))
+    assert v.passed, v
 
 
 # ----------------------------------- finding 19: unknown open interest reported
