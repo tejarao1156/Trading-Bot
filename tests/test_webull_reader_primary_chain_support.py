@@ -225,15 +225,36 @@ def test_a_listing_request_that_raises_returns_none_not_an_empty_page():
 
 
 def test_the_listing_breaker_skips_the_request_entirely_once_open():
-    class Never:
-        def list_option_contracts(self, **kwargs):  # pragma: no cover
-            raise AssertionError("the venue was asked with the breaker open")
+    """`list_contracts` must return at once with no request while the
+    breaker is open -- it must never dial the venue at all.
 
+    A call that *raises* to prove "never asked" is not a safe witness here:
+    `list_contracts`'s own `except Exception` (immediately below the guard
+    this test protects) catches any exception the client raises and turns
+    it into the same `None` this test asserts for the correct case, so a
+    breaker-open bug that lets the call through would raise, get swallowed,
+    and still return `None` -- passing a raise-based version of this test
+    even with the guard deleted. Record whether the venue was dialled
+    instead, and assert on that record directly, so removing the
+    `if self._breaker_open(): return None` guard in `list_contracts` makes
+    this test fail rather than pass."""
+    class Spy:
+        def __init__(self):
+            self.calls: list[dict] = []
+
+        def list_option_contracts(self, **kwargs):
+            self.calls.append(kwargs)
+            return _Resp({"instruments": []})
+
+    spy = Spy()
     q = WebullQuotes(app_key="k", app_secret="s")
-    q._instrument_api = Never()
+    q._instrument_api = spy
     q._failures = BREAKER_THRESHOLD
     q._open_until = q._clock() + BREAKER_COOLDOWN_S
     assert q.list_contracts("TSLA", None) is None
+    assert spy.calls == [], (
+        "the venue was dialled while the breaker was open: "
+        f"{spy.calls!r}")
 
 
 # ---------------------------------------------------------- the stock print
