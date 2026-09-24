@@ -145,7 +145,17 @@ def test_set_commission_per_contract_accepted_nan_because_nan_is_not_below_zero(
 
 
 def test_a_nan_commission_in_config_never_becomes_a_fee(monkeypatch):
-    """The one route an operator can reach: ``TBOT_COMMISSION_PER_CONTRACT=nan``."""
+    """The one route an operator can reach: ``TBOT_COMMISSION_PER_CONTRACT=nan``.
+
+    Fix group A2-3 (survivor 31 there) settled this the other way from group
+    W4-7's first draft: the config layer leaves this key's NaN alone
+    (``config.NAN_REFUSED_DOWNSTREAM``) rather than defaulting it to the
+    shipped ``0.0``, because for the commission that default is "this account
+    trades for free" -- an optimistic, silent assumption CLAUDE.md s2 rules
+    out. The fee module still refuses it here, where it is priced. See
+    ``tests/test_a_nan_commission_fell_back_to_free_trading.py`` for the full
+    reconciliation.
+    """
     monkeypatch.setenv("TBOT_COMMISSION_PER_CONTRACT", "nan")
     with pytest.raises(ValueError):
         commission_per_contract()
