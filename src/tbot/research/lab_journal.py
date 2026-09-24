@@ -28,6 +28,19 @@ nothing. Rebuilding a book from its log must never place an order.
 A truncated final line is dropped with a warning rather than raising. Appending
 is not atomic against a crash mid-line, and a log that refuses to load because
 its last row is half-written is a log that loses everything before it too.
+
+The same holds for any line it cannot read: not UTF-8, not JSON, JSON that is
+not an object, or a key that cannot be looked up. Each is one line lost with a
+warning, never an exception. This file is loaded inside `StrategyLab.build`,
+which the app calls at boot without a guard, so a raise here is a process that
+cannot start and a launchd restart into the same file.
+
+And a torn tail is repaired before the next write, not after. Dropping the
+fragment on load is not enough on its own: the file still ends without a
+newline, and the next append would write its row straight onto the fragment,
+acknowledged and fsynced and unparseable on the next load. So ``load`` notes a
+missing final newline, as does an append that failed part way, and the next
+append starts on a line of its own.
 """
 
 from __future__ import annotations
@@ -56,6 +69,8 @@ class LabJournal:
     _rows: list[dict] = field(default_factory=list)
     _keys: set[str] = field(default_factory=set)
     _loaded: bool = False
+    _needs_newline: bool = False
+    """The file ends mid-line, so the next write must start a new one first."""
 
     def __post_init__(self) -> None:
         if self.path is not None:
@@ -74,10 +89,11 @@ class LabJournal:
     def load(self) -> int:
         """Read the log back. Returns how many rows were recovered."""
         self._rows, self._keys, self._loaded = [], set(), True
+        self._needs_newline = False
         if self.path is None or not self.path.exists():
             return 0
         try:
-            text = self.path.read_text()
+            data = self.path.read_bytes()
         except OSError as exc:
             # Never silently start an empty log: an empty journal claims the lab
             # has done nothing, which is the misreport this file exists to
@@ -86,18 +102,30 @@ class LabJournal:
             log.error("lab journal unreadable, the leaderboard understates every "
                       "book: %s", exc)
             return 0
-        for i, line in enumerate(text.splitlines()):
-            line = line.strip()
-            if not line:
-                continue
+        # Bytes, not text: one bad byte decoded for the whole file raises before
+        # a single row is read, and the tail has to be judged as written.
+        self._needs_newline = bool(data) and not data.endswith(b"\n")
+        for i, raw in enumerate(data.split(b"\n")):
             try:
+                line = raw.decode("utf-8").strip()
+                if not line:
+                    continue
                 row = json.loads(line)
-            except ValueError:
-                log.warning("lab journal line %d is not JSON; dropped. A crash "
-                            "mid-append leaves a partial final line.", i + 1)
+            except ValueError:            # UnicodeDecodeError is a ValueError
+                log.warning("lab journal line %d is not UTF-8 JSON; dropped. A "
+                            "crash mid-append leaves a partial final line.", i + 1)
+                continue
+            if not isinstance(row, dict):
+                log.warning("lab journal line %d is JSON but not an object; "
+                            "dropped.", i + 1)
                 continue
             key = row.get("key")
-            if key in self._keys:
+            try:
+                if key in self._keys:
+                    continue
+            except TypeError:
+                log.warning("lab journal line %d has an unhashable key; "
+                            "dropped.", i + 1)
                 continue
             if key is not None:
                 self._keys.add(key)
@@ -123,11 +151,19 @@ class LabJournal:
             return True
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
+            # A torn tail gets its newline in the same write as the row, so a
+            # row is never glued onto a fragment and lost with it.
+            lead = "\n" if self._needs_newline else ""
             with open(self.path, "a") as fh:
-                fh.write(json.dumps(row, default=str, sort_keys=True) + "\n")
+                fh.write(lead + json.dumps(row, default=str, sort_keys=True) + "\n")
                 fh.flush()
                 os.fsync(fh.fileno())
+            self._needs_newline = False
         except OSError as exc:
+            # A write that failed part way may have left half a line. Assume it
+            # did: a spare newline costs one blank line, which load skips, and
+            # a missing one costs the next row.
+            self._needs_newline = True
             # The row stays in memory so the cycle continues and the leaderboard
             # is still right for this process. What is lost is durability, and
             # saying so is the point: a silent failure here looks identical to a
