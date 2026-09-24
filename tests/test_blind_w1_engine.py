@@ -201,11 +201,38 @@ def test_a_venue_that_answered_once_after_a_halt_still_waits_one_cycle():
 
 
 def test_a_shut_market_still_returns_before_reconcile():
-    """Requirement zero: the release is for an open market only."""
+    """Requirement zero: the release is for an open market only.
+
+    Warmed, not fresh. A fresh engine's ``_venue_answered_last_cycle`` starts
+    ``False``, so ``venue_confirmed`` is ``False`` on its very first tick no
+    matter what the code does with it -- a mutation that drops ``market_open``
+    from ``hysteresis_hold`` (so it reduces to ``level.is_halted and
+    venue_confirmed``) and drops ``not market_open or`` from the halt return
+    (so it reduces to ``if acting.is_halted``) still passed the original,
+    one-tick version of this test, because ``venue_confirmed`` being ``False``
+    made ``hysteresis_hold`` ``False`` either way (BLIND-RUN-BCD-W1 review,
+    W1-1: mutation M3). The simulator publishes no ``last_health``, so it
+    always answers (see ``_venue_answered_last_cycle``'s docstring); one tick
+    on the shut pre-open session is enough to warm the confirmation without
+    the market ever opening, so the second tick is the one that can actually
+    tell the mutation from the fix.
+    """
     snap = snapshot_of(quote(), at=PRE_OPEN)
     eng = engine(ladder_from_the_close(PRE_OPEN), snap, now=PRE_OPEN)
+
+    warm = eng.tick(PRE_OPEN)
+    assert not warm.market_open, "premise: still the shut pre-open session"
+    assert eng._venue_answered_last_cycle, (
+        "premise: the simulator answers even with the market shut, so the "
+        "second tick below has venue_confirmed True -- the case the "
+        "mutation needs to slip past")
+    assert not eng.reconciled, "premise: the warm-up tick did not reconcile"
+
     r = eng.tick(PRE_OPEN)
-    assert not r.market_open and not eng.reconciled and not r.exits
+
+    assert not r.market_open and not eng.reconciled and not r.exits, (
+        f"a shut market ran reconcile or exits with a confirmed venue: "
+        f"reconciled={eng.reconciled} exits={r.exits}")
 
 
 # ======================= survivor 1 (E1-6): a buy that bought nothing is no buy

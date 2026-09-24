@@ -424,11 +424,16 @@ def test_the_engines_poller_keeps_the_batch_the_recorder_needs(tmp_path):
             app.close()
 
 
-def test_a_cycle_that_skipped_the_news_poll_does_not_rewrite_the_last_batch(conn):
-    """A cycle whose chain took the whole ingest budget does not poll news, and
-    the poller then still holds the previous cycle's list. Re-writing it is
-    harmless -- every key is deterministic -- but it is a few hundred upserts
-    that record nothing, so the repeat is refused on identity.
+def test_the_repeat_write_guard_skips_when_identity_and_emptiness_agree(conn):
+    """``_record_news``'s own guard mechanics, given the inputs it was written
+    for: the poller's batch unchanged by identity *and* ``last_clusters``
+    empty. This is a unit test of the guard's arithmetic, not a claim about
+    what a real skipped cycle hands it today -- see
+    ``test_a_skipped_poll_no_longer_suppresses_the_repeat_write_but_it_stays_idempotent``
+    below for that, and why the two are no longer the same thing since
+    ``Engine.tick`` stopped emptying ``last_clusters`` on a skip (survivor
+    E1-11, BLIND-RUN-BCD-W1). Kept because the guard still exists and this is
+    the input shape it still refuses on.
     """
     batch = [_item()]
 
@@ -448,10 +453,96 @@ def test_a_cycle_that_skipped_the_news_poll_does_not_rewrite_the_last_batch(conn
     app._record_news(result)
     written = conn.execute("SELECT recorded_at FROM news_item").fetchone()[0]
 
-    app._record_news(result)          # same list object: the poll was skipped
+    app._record_news(result)          # same list object, clusters still empty
     assert conn.execute(
         "SELECT recorded_at FROM news_item").fetchone()[0] == written
     assert _rows(conn, "news_item") == 1
+
+
+def test_a_skipped_poll_no_longer_suppresses_the_repeat_write_but_it_stays_idempotent(
+        conn, monkeypatch):
+    """What a *real* skipped cycle hands ``_record_news`` today, end to end.
+
+    Before survivor E1-11 was fixed, ``Engine.tick`` emptied ``last_clusters``
+    on a skip, so the guard above (identity unchanged AND clusters empty)
+    reliably caught a real skip and returned before any write. The fix keeps
+    the previous, non-empty world instead (a skip is not a quiet cycle) --
+    which means a real skip no longer satisfies "clusters empty", and the
+    guard above no longer fires for it. ``docs/audit/review-W1-1.json``
+    correctly found the *old* version of this test decorative: its
+    hand-built ``last_clusters = []`` no longer describes what ``tick``
+    actually produces on a skip, so it passed while the guard it claimed to
+    protect had stopped firing in the real loop.
+
+    That is a real, accepted cost of the E1-11 fix -- a few redundant
+    upserts on every skipped cycle -- not a correctness bug: ``_ITEM_SQL``'s
+    ``ON CONFLICT ... DO UPDATE`` deliberately excludes ``recorded_at``
+    (first-seen semantics, see the comment beside it in ``news_store.py``),
+    so the repeat write creates no row and changes no ``recorded_at``.
+    Restoring the write-avoidance optimisation means changing
+    ``Application._record_news``'s guard condition in ``app.py``, which is
+    outside this group's files (``engine-1``/``engine-3``, not ``app-1``);
+    it is tracked as a follow-up for whoever owns that file next, not
+    silently fixed here.
+
+    Mutation-relevant: if E1-11 regressed (``last_clusters`` emptied on a
+    skip again), the spy below would see an *empty* second call instead of
+    the stale, non-empty one, and the first assertion after the skip would
+    fail.
+    """
+    from tests.test_blind_w1_engine import _item as engine_news_item
+    from tests.test_blind_w1_engine import engine as make_engine
+    from tests.test_blind_w1_engine import ladder_confirmed_up, snapshot_of
+    from tests.test_risk_rules import quote as risk_quote
+
+    calls: list[tuple[list, list]] = []
+    real_record_cycle = news_store.record_cycle
+
+    def spy(conn, items, clusters, **kw):
+        calls.append((list(items), list(clusters)))
+        return real_record_cycle(conn, items, clusters, **kw)
+
+    monkeypatch.setattr(app_mod.news_store, "record_cycle", spy)
+
+    midday = dt.datetime(2026, 9, 4, 11, 0, tzinfo=ET)
+    snap = snapshot_of(risk_quote(), at=midday)
+    batches = iter([[engine_news_item(1), engine_news_item(2)]])
+    eng = make_engine(ladder_confirmed_up(midday), snap,
+                      fetch_news=lambda _now: next(batches), now=midday)
+
+    app = app_mod.Application.__new__(app_mod.Application)
+    app.conn = conn
+    app.config = load_config(env={})
+    app.engine = eng
+    app._last_news_batch = ()
+
+    r1 = eng.tick(midday)
+    app._record_news(r1)
+    assert len(calls) == 1 and calls[0][1], "premise: cycle 1 wrote real clusters"
+    rows_after_first_write = _rows(conn, "news_item")
+    recorded_at = conn.execute(
+        "SELECT recorded_at FROM news_item LIMIT 1").fetchone()[0]
+
+    eng.ingest_deadline_s = -1.0            # force the ingest-budget skip
+    r2 = eng.tick(midday + dt.timedelta(minutes=1))
+    assert eng.last_clusters, (
+        "premise (E1-11): a skip keeps the stale world, not []")
+
+    app._record_news(r2)
+
+    assert len(calls) == 2, (
+        "the app.py guard no longer suppresses the repeat write on a real "
+        "skip -- expected today; see the docstring above")
+    assert calls[1][1], (
+        "and it re-offers the stale, NON-empty world -- an empty second "
+        "call here would mean E1-11 (last_clusters emptied on a skip) had "
+        "regressed")
+    assert _rows(conn, "news_item") == rows_after_first_write, (
+        "the repeat write must still create no new rows")
+    assert conn.execute(
+        "SELECT recorded_at FROM news_item LIMIT 1").fetchone()[0] == recorded_at, (
+        "and must not touch recorded_at -- the DO UPDATE excludes it on "
+        "purpose, which is what keeps the unsuppressed repeat write safe")
 
 
 # ------------------------------------------------------------ the operator
