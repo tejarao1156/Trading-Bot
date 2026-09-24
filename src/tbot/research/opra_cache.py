@@ -368,16 +368,43 @@ def opra_sessions(directory: Path | str | None = None
     in the first twelve minutes twice, double the weight of the open in every
     statistic, and look like nothing but a larger sample. One slice per session,
     and the widest wins.
+
+    Widest-wins is only right when every other slice of the day lies inside
+    the widest, so two cases are refused -- logged and left out, never raised
+    on, because a research run must not die on a cache it did not write:
+
+    * **A slice spanning more than one session.** It is keyed by its first
+      row's Eastern date, so a two-day file would be filed under day one and
+      replayed beside the single-day file for day two, counting day two twice.
+    * **A day whose slices are not nested**, such as separate AM and PM pulls.
+      Neither is the session: keeping the wider drops the rest of the day
+      without a word, and concatenating them counts any overlap twice.
     """
-    best: dict[dt.date, CachedSlice] = {}
+    by_day: dict[dt.date, list[CachedSlice]] = {}
     for sl in discover(directory):
         if sl.schema != "cbbo-1m":
             continue
         day = sl.session_date
-        current = best.get(day)
-        if current is None or (sl.span_minutes, sl.size_bytes) > (
-                current.span_minutes, current.size_bytes):
-            best[day] = sl
+        if market_date(sl.last_ts) != day:
+            log.warning("opra_cache: %s spans %s to %s, more than one session; "
+                        "refused rather than keyed by its first day and "
+                        "counted twice", sl.path.name, day,
+                        market_date(sl.last_ts))
+            continue
+        by_day.setdefault(day, []).append(sl)
+
+    best: dict[dt.date, CachedSlice] = {}
+    for day, slices in by_day.items():
+        widest = max(slices, key=lambda s: (s.span_minutes, s.size_bytes))
+        outside = [s for s in slices
+                   if s.first_ts < widest.first_ts or s.last_ts > widest.last_ts]
+        if outside:
+            log.warning("opra_cache: session %s refused: %s is not inside %s, "
+                        "so no one slice is the session", day,
+                        ", ".join(s.describe() for s in outside),
+                        widest.describe())
+            continue
+        best[day] = widest
     return dict(sorted(best.items()))
 
 
