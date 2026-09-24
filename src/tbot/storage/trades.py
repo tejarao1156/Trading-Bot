@@ -59,6 +59,7 @@ log = logging.getLogger(__name__)
 
 __all__ = [
     "RESIDUAL_COLUMNS",
+    "TOUCH_RULE",
     "TouchSettlement",
     "account_curve",
     "backfill_fill_limits",
@@ -95,6 +96,20 @@ by ``record_order`` and not selected by ``load_fills``, so every replayed fill
 came off disk claiming the simulator had executed it.
 """
 
+TOUCH_RULE = "quoted_at"
+"""The rule the stored touch was matched under, written on every row it settles.
+
+``quoted_at``: a fill is matched to the book row whose quotes were TRUE nearest
+the fill instant, ``snapshot_ts - assumed_delay_s``. The rule before it matched
+on ``snapshot_ts`` itself and wrote no rule at all, so a NULL ``touch_rule``
+beside a non-NULL ``touch_lookup_at`` names that superseded rule. Measured on a
+copy of the live ledger: 45 of its 49 fills get a different touch under this
+rule, fill 12 moving from 1.81 to 0.78.
+
+Not one of :data:`RESIDUAL_COLUMNS` on purpose: those are v8's additive set
+and the migration tests drop exactly that set to rebuild a v7 store.
+"""
+
 
 def _parse_occ(occ: str) -> tuple[str, dt.date, str, float]:
     """Split an OCC symbol into root, expiry, right and strike.
@@ -125,17 +140,22 @@ def _contract_id(conn: sqlite3.Connection, occ: str, underlying: str,
     except (ValueError, IndexError):
         log.warning("unparseable OCC symbol, fill not recorded: %s", occ)
         return None
-    conn.execute(
-        """INSERT INTO option_contract
-             (occ_symbol, underlying, expiry, strike, right, multiplier,
-              root_symbol, first_seen, last_seen)
-           VALUES (?,?,?,?,?,?,?,?,?)
-           ON CONFLICT(occ_symbol) DO UPDATE SET last_seen=excluded.last_seen""",
-        (occ, underlying, expiry.isoformat(), strike, right, 100, root, now, now),
-    )
-    row = conn.execute(
-        "SELECT contract_id FROM option_contract WHERE occ_symbol = ?", (occ,)
-    ).fetchone()
+    # Its one caller already holds the lock; taking it here too (it is
+    # reentrant) keeps the invariant local rather than inherited.
+    with write_lock():
+        conn.execute(
+            """INSERT INTO option_contract
+                 (occ_symbol, underlying, expiry, strike, right, multiplier,
+                  root_symbol, first_seen, last_seen)
+               VALUES (?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(occ_symbol) DO UPDATE SET last_seen=excluded.last_seen""",
+            (occ, underlying, expiry.isoformat(), strike, right, 100, root, now,
+             now),
+        )
+        row = conn.execute(
+            "SELECT contract_id FROM option_contract WHERE occ_symbol = ?",
+            (occ,)
+        ).fetchone()
     return int(row["contract_id"]) if row else None
 
 
@@ -235,20 +255,26 @@ def _atomic(conn: sqlite3.Connection, name: str):
     transaction every later autocommit write would silently join, so an
     outermost savepoint that cannot be rolled back to is rolled back whole.
     """
+    # Every statement under the (reentrant) lock. The one caller holds it
+    # already; saying so here keeps the savepoint safe for the next one.
     outer = bool(getattr(conn, "in_transaction", False))
-    conn.execute(f"SAVEPOINT {name}")
+    with write_lock():
+        conn.execute(f"SAVEPOINT {name}")
     try:
         yield
-        conn.execute(f"RELEASE SAVEPOINT {name}")
+        with write_lock():
+            conn.execute(f"RELEASE SAVEPOINT {name}")
     except BaseException:
         try:
             if getattr(conn, "in_transaction", False):
-                conn.execute(f"ROLLBACK TO SAVEPOINT {name}")
-                conn.execute(f"RELEASE SAVEPOINT {name}")
+                with write_lock():
+                    conn.execute(f"ROLLBACK TO SAVEPOINT {name}")
+                    conn.execute(f"RELEASE SAVEPOINT {name}")
         except sqlite3.Error:
             if not outer and getattr(conn, "in_transaction", False):
                 try:
-                    conn.execute("ROLLBACK")
+                    with write_lock():
+                        conn.execute("ROLLBACK")
                 except sqlite3.Error:
                     log.exception("could not roll back a failed %s write",
                                   name)
@@ -378,11 +404,15 @@ def order_key_for(conn: sqlite3.Connection, order_id: str) -> str | None:
     to both would mint a fresh key for a fill the book already holds and book
     the position twice. The caller refuses to book rather than guess.
     """
-    row = conn.execute(
-        "SELECT idempotency_key FROM order_events WHERE order_id = ? "
-        "ORDER BY seq LIMIT 1",
-        (order_id,),
-    ).fetchone()
+    # Under the lock: the shared connection is driven by the web threads too,
+    # and a torn row here is an IndexError the caller reads as "unreadable".
+    # Taking a lock raises nothing, so the raise contract above is unchanged.
+    with write_lock():
+        row = conn.execute(
+            "SELECT idempotency_key FROM order_events WHERE order_id = ? "
+            "ORDER BY seq LIMIT 1",
+            (order_id,),
+        ).fetchone()
     if row is None:
         return None
     key = row["idempotency_key"] if not isinstance(row, tuple) else row[0]
@@ -565,9 +595,12 @@ def account_curve(conn: sqlite3.Connection) -> tuple[int, dict | None, dict | No
     Never raises. A status print must never be the thing that fails.
     """
     try:
-        rows = [dict(r) for r in conn.execute(
-            "SELECT as_of, cash, equity, buying_power, realized_pnl, "
-            "unrealized_pnl, friction_spent_today FROM account_snapshot")]
+        # Drained under the lock, never iterated lazily across other threads.
+        with write_lock():
+            rows = [dict(r) for r in conn.execute(
+                "SELECT as_of, cash, equity, buying_power, realized_pnl, "
+                "unrealized_pnl, friction_spent_today FROM account_snapshot"
+            ).fetchall()]
     except sqlite3.Error as exc:
         log.warning("could not read the account curve: %s", exc)
         return 0, None, None
@@ -624,14 +657,15 @@ def load_fills(conn: sqlite3.Connection, *,
     est_col = ("f.spread_estimated" if has_column(conn, "fill", "spread_estimated")
                else "NULL AS spread_estimated")
     try:
-        rows = conn.execute(
-            f"""SELECT f.order_id, f.qty, f.price, f.fees, f.spread_at_fill,
-                      f.repriced_estimate, f.filled_at, f.idempotency_key,
-                      {venue_col}, {est_col}, c.occ_symbol
-                 FROM fill f
-                 JOIN option_contract c ON c.contract_id = f.contract_id
-             ORDER BY f.filled_at, f.fill_id"""
-        ).fetchall()
+        with write_lock():
+            rows = conn.execute(
+                f"""SELECT f.order_id, f.qty, f.price, f.fees, f.spread_at_fill,
+                          f.repriced_estimate, f.filled_at, f.idempotency_key,
+                          {venue_col}, {est_col}, c.occ_symbol
+                     FROM fill f
+                     JOIN option_contract c ON c.contract_id = f.contract_id
+                 ORDER BY f.filled_at, f.fill_id"""
+            ).fetchall()
     except sqlite3.Error as exc:
         if strict:
             raise
@@ -863,13 +897,21 @@ class TouchSettlement:
     uncovered: int = 0
     still_pending: int = 0
     reason: str = ""
+    restated: int = 0
+    """Of ``looked_up``, the fills that already carried an answer taken under
+    a superseded :data:`TOUCH_RULE` and were asked again. A published figure
+    that moves is said, never moved in silence."""
 
     def describe(self) -> str:
         if self.reason:
             return self.reason
-        return (f"asked the recorded book about {self.looked_up} fills: "
-                f"{self.resolved} matched a snapshot, {self.uncovered} are not "
-                f"covered by it, {self.still_pending} left for the next start")
+        out = (f"asked the recorded book about {self.looked_up} fills: "
+               f"{self.resolved} matched a snapshot, {self.uncovered} are not "
+               f"covered by it, {self.still_pending} left for the next start")
+        if self.restated:
+            out += (f"; {self.restated} of them restated, having been settled "
+                    f"under a superseded rule before {TOUCH_RULE!r}")
+        return out
 
 
 def _book_dir_for_ledger(conn: sqlite3.Connection) -> str | None:
@@ -888,7 +930,8 @@ def _book_dir_for_ledger(conn: sqlite3.Connection) -> str | None:
     treats it as "the touch stays unknown".
     """
     try:
-        rows = conn.execute("PRAGMA database_list").fetchall()
+        with write_lock():
+            rows = conn.execute("PRAGMA database_list").fetchall()
     except sqlite3.Error:
         return None
     main = ""
@@ -956,10 +999,22 @@ def settle_fill_touch(conn: sqlite3.Connection, *,
     so the row can be found again. A book any of whose files could not be read
     leaves that day's fills unasked rather than stamping them uncovered.
 
+    **Asked once per rule, and the rule is on the row.** ``touch_rule`` names
+    the rule each answer was taken under. When the rule changed to
+    ``quoted_at`` every live fill had already been asked under the old one, and
+    selecting only ``touch_lookup_at IS NULL`` would have kept 42 old-rule
+    touches beside every new one in a single total for ever. So a fill whose
+    rule is not :data:`TOUCH_RULE` is asked once more, the count is returned as
+    ``restated``, and the current rule's answers are never asked again.
+
     Never raises. Returns what it did.
     """
     if not _residual_columns_present(conn):
         return TouchSettlement(reason="this ledger has no residual columns")
+    if not has_column(conn, "fill", "touch_rule"):
+        return TouchSettlement(
+            reason="this ledger has no touch_rule column, so no touch can be "
+                   "recorded with the rule it was matched under")
     root = parquet_dir if parquet_dir is not None else _book_dir_for_ledger(conn)
     if not root or not Path(root).exists():
         return TouchSettlement(
@@ -973,10 +1028,12 @@ def settle_fill_touch(conn: sqlite3.Connection, *,
     try:
         with write_lock():
             rows = conn.execute(
-                """SELECT f.fill_id, f.qty, f.price, f.filled_at, c.occ_symbol
+                """SELECT f.fill_id, f.qty, f.price, f.filled_at, c.occ_symbol,
+                          f.touch_lookup_at
                      FROM fill f
                      JOIN option_contract c ON c.contract_id = f.contract_id
-                    WHERE f.touch_lookup_at IS NULL"""
+                    WHERE f.touch_lookup_at IS NULL OR f.touch_rule IS NOT ?""",
+                (TOUCH_RULE,)
             ).fetchall()
     except sqlite3.Error as exc:
         log.warning("could not read the fills awaiting a touch: %s", exc)
@@ -986,6 +1043,8 @@ def settle_fill_touch(conn: sqlite3.Connection, *,
             reason="every recorded fill has already been asked about")
 
     pending: list[tuple[int, int, float, dt.datetime, str, dt.date]] = []
+    superseded = {int(row["fill_id"]) for row in rows
+                  if row["touch_lookup_at"] is not None}
     for row in rows:
         try:
             stamp = dt.datetime.fromisoformat(row["filled_at"])
@@ -1076,7 +1135,7 @@ def settle_fill_touch(conn: sqlite3.Connection, *,
                         source = str(nearest["source"] or "") or None
                         signed_gap = float(seconds)
             updates.append((touch, residual, asof, source, signed_gap,
-                            stamped_now, fill_id))
+                            stamped_now, TOUCH_RULE, fill_id, TOUCH_RULE))
 
     if not updates:
         return TouchSettlement(still_pending=left,
@@ -1086,15 +1145,20 @@ def settle_fill_touch(conn: sqlite3.Connection, *,
             conn.executemany(
                 """UPDATE fill
                       SET touch_price = ?, touch_residual = ?, touch_asof = ?,
-                          touch_source = ?, touch_gap_s = ?, touch_lookup_at = ?
-                    WHERE fill_id = ? AND touch_lookup_at IS NULL""", updates)
+                          touch_source = ?, touch_gap_s = ?, touch_lookup_at = ?,
+                          touch_rule = ?
+                    WHERE fill_id = ?
+                      AND (touch_lookup_at IS NULL OR touch_rule IS NOT ?)""",
+                updates)
     except sqlite3.Error as exc:
         log.warning("could not record the touch on %d fills: %s",
                     len(updates), exc)
         return TouchSettlement(reason=f"the touch could not be written: {exc}")
     resolved = sum(1 for u in updates if u[0] is not None)
     out = TouchSettlement(looked_up=len(updates), resolved=resolved,
-                          uncovered=len(updates) - resolved, still_pending=left)
+                          uncovered=len(updates) - resolved, still_pending=left,
+                          restated=sum(1 for u in updates
+                                       if u[7] in superseded))
     log.info("fill touch: %s", out.describe())
     return out
 
@@ -1120,14 +1184,20 @@ def fill_residuals(conn: sqlite3.Connection) -> list[dict]:
     """
     if not _residual_columns_present(conn):
         return []
+    # Asked for like every other column: a ledger migrated before it existed
+    # holds no rule, and every touch on it is then one the current rule has
+    # not produced.
+    rule_col = ("f.touch_rule" if has_column(conn, "fill", "touch_rule")
+                else "NULL AS touch_rule")
     try:
         with write_lock():
             rows = conn.execute(
-                """SELECT f.fill_id, f.order_id, f.qty, f.price, f.fees,
+                f"""SELECT f.fill_id, f.order_id, f.qty, f.price, f.fees,
                           f.filled_at, f.idempotency_key, f.venue,
                           f.limit_price, f.limit_residual, f.touch_price,
                           f.touch_residual, f.touch_asof, f.touch_source,
-                          f.touch_gap_s, f.touch_lookup_at, c.occ_symbol
+                          f.touch_gap_s, f.touch_lookup_at, {rule_col},
+                          c.occ_symbol
                      FROM fill f
                      JOIN option_contract c ON c.contract_id = f.contract_id
                  ORDER BY f.filled_at, f.fill_id"""
@@ -1138,6 +1208,11 @@ def fill_residuals(conn: sqlite3.Connection) -> list[dict]:
     out = []
     for r in rows:
         qty = int(r["qty"])
+        # A touch taken under a superseded rule is a different measurement,
+        # and tiers are never blended: it reads as not yet asked under the rule
+        # in force until the next start re-asks it, rather than being summed
+        # into `/api/webull`'s total beside the current rule's answers.
+        current = r["touch_rule"] == TOUCH_RULE
         out.append({
             "fill_id": int(r["fill_id"]),
             "order_id": r["order_id"],
@@ -1154,14 +1229,15 @@ def fill_residuals(conn: sqlite3.Connection) -> list[dict]:
             # have to stay tellable from a fill that landed exactly on one.
             "limit": r["limit_price"],
             "limit_residual": r["limit_residual"],
-            "touch": r["touch_price"],
-            "touch_residual": r["touch_residual"],
-            "touch_asof": r["touch_asof"],
-            "touch_source": r["touch_source"],
-            "touch_gap_s": r["touch_gap_s"],
+            "touch": r["touch_price"] if current else None,
+            "touch_residual": r["touch_residual"] if current else None,
+            "touch_asof": r["touch_asof"] if current else None,
+            "touch_source": r["touch_source"] if current else None,
+            "touch_gap_s": r["touch_gap_s"] if current else None,
             # Whether the book has been asked at all, which is a different fact
-            # from what it said.
-            "touch_asked": r["touch_lookup_at"] is not None,
+            # from what it said -- asked under the rule in force.
+            "touch_asked": current and r["touch_lookup_at"] is not None,
+            "touch_rule": r["touch_rule"],
         })
     return out
 

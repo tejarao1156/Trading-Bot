@@ -78,8 +78,9 @@ def connect(path: str | Path) -> sqlite3.Connection:
     market-structure history silently stopped being written — 44 dropped writes
     before the log was read.
 
-    The relaxation is only safe with serialisation, so every writer takes
-    ``write_lock()``. WAL mode then lets readers proceed without blocking.
+    The relaxation is only safe with serialisation, so every writer AND every
+    reader of this connection takes ``write_lock()``. WAL isolates separate
+    connections; it does nothing for two threads on this one.
     """
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -104,7 +105,8 @@ def connect(path: str | Path) -> sqlite3.Connection:
 
 def journal_mode(conn: sqlite3.Connection) -> str:
     """The journalling mode in force, lowercased. Asked, never assumed."""
-    return str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+    with write_lock():
+        return str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
 
 
 def has_column(conn: sqlite3.Connection, table: str, column: str) -> bool:
@@ -133,8 +135,14 @@ def has_column(conn: sqlite3.Connection, table: str, column: str) -> bool:
     # not a `sqlite3.Error`, so the callers' guards would not catch it and the
     # whole endpoint would 500. `PRAGMA table_info` has put the column name in
     # position 1 since it was introduced.
+    #
+    # And under the lock. `fetchall()` narrows the window but does not close
+    # it: two threads running this same PRAGMA on one connection is exactly
+    # the pairing that tears a row (`load_fills` on the loop, a roundtrips
+    # reader in a request).
     try:
-        rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+        with write_lock():
+            rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
     except sqlite3.Error:
         # An unreadable schema is not a claim that the column is absent, but a
         # caller asking "is it safe to select this" is answered honestly by no.
@@ -830,6 +838,13 @@ def _migrate_v8(conn: sqlite3.Connection, *,
     _add_column(conn, "fill", "touch_source", "TEXT")
     _add_column(conn, "fill", "touch_gap_s", "REAL")
     _add_column(conn, "fill", "touch_lookup_at", "TEXT")
+    # Which rule each touch was matched under (``trades.TOUCH_RULE``), added
+    # after the rule changed from the ingest stamp to the instant the quotes
+    # were true. Additive and defaultless: an existing row's NULL says, truly,
+    # that it was settled before any rule was named, and `settle_fill_touch`
+    # asks exactly those rows once more on this same start. No version bump:
+    # it is part of what v8 is, and `_add_column` asks before adding.
+    _add_column(conn, "fill", "touch_rule", "TEXT")
 
     # Imported here rather than at module scope: `storage.trades` imports this
     # module, and `_migrate_v7` already takes the same route into
@@ -843,7 +858,7 @@ def _migrate_v8(conn: sqlite3.Connection, *,
         log.warning("schema v8: recovered the placed limit for %d fills that "
                     "were recorded before the column existed", filled)
     settled = settle_fill_touch(conn, parquet_dir=parquet_dir)
-    if settled.looked_up:
+    if settled.looked_up or settled.restated:
         log.warning("schema v8: %s", settled.describe())
 
 
