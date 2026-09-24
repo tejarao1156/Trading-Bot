@@ -20,6 +20,8 @@ from __future__ import annotations
 import datetime as dt
 from dataclasses import dataclass, field
 
+from tbot.compute.timeto import market_date
+
 __all__ = ["Outcome", "PendingDecision", "Reflection", "ReflectionLog"]
 
 
@@ -218,8 +220,24 @@ class ReflectionLog:
     resolved: list[Reflection] = field(default_factory=list)
 
     def store(self, decision: PendingDecision) -> bool:
-        """Record a decision. Idempotent on its id."""
+        """Record a decision. Idempotent on its id, before AND after its grade.
+
+        This checked only ``pending``, and a final grade pops the decision from
+        pending -- so the same id recorded after its final grade went in as new,
+        matured an hour later, and `resolve` deleted the real lesson and filed
+        the replay's in its place. The id is the order's idempotency key, and
+        the venue hands back the stored filled order for a known key, so a
+        re-proposed identical entry re-records the same trade every cycle.
+        Reproduced: +$100 held 600 s at t+61 min became $0 held -3120 s at
+        t+125, with a second precedent row for one trade.
+
+        Only a FINAL grade closes the id. A provisional one is a mark on an
+        open position and leaves the decision pending for its exit on purpose.
+        """
         if decision.decision_id in self.pending:
+            return False
+        if any(r.decision_id == decision.decision_id and not r.provisional
+               for r in self.resolved):
             return False
         self.pending[decision.decision_id] = decision
         return True
@@ -295,16 +313,37 @@ class ReflectionLog:
         )
 
     # -------------------------------------------------------- point in time
-    def lessons_asof(self, asof: dt.date, *, limit: int = 5,
+    def lessons_asof(self, asof: dt.datetime | dt.date, *, limit: int = 5,
                      include_impaired: bool = False) -> list[Reflection]:
         """Lessons that had resolved by ``asof``.
 
         This is what stops memory leaking the future into a backtest. A lesson
         resolved on the 10th is invisible to a simulation of the 9th.
+
+        Pass the simulated bar's instant, timezone-aware, and the gate compares
+        instants: a lesson resolved at 15:30 ET does not exist at 09:30 ET. This
+        compared ``resolved_at.date()`` at day granularity, so that morning's
+        bar saw the afternoon's lesson -- and the date was the UTC one, which
+        from 20:00 ET is already tomorrow. A bare ``date`` is still accepted and
+        means the whole of that EASTERN market date.
+
+        A naive ``asof`` is refused rather than guessed. A lesson whose own
+        ``resolved_at`` carries no zone cannot be placed before the bar, so it
+        is withheld -- not raised on, and not assumed to be known.
         """
+        if isinstance(asof, dt.datetime):
+            if asof.tzinfo is None:
+                raise ValueError("lessons_asof needs a timezone-aware instant")
+
+            def known(at: dt.datetime) -> bool:
+                return at <= asof
+        else:
+            def known(at: dt.datetime) -> bool:
+                return market_date(at) <= asof
         usable = [
             r for r in self.resolved
-            if r.resolved_at.date() <= asof
+            if r.resolved_at.tzinfo is not None
+            and known(r.resolved_at)
             and (include_impaired or r.usable_for_learning)
         ]
         usable.sort(key=lambda r: r.resolved_at, reverse=True)
