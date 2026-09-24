@@ -326,6 +326,67 @@ def test_a_declared_delay_worse_than_a_fresh_stamp_was_ignored(tmp_path):
         "the fresher (but worse-case-wrong) measured reading")
 
 
+def test_a_declared_delay_was_indistinguishable_from_a_measured_stamp(tmp_path):
+    """N2 (WB-2 verifier round 3, architect's round-4 addition):
+    ``publisher_stamped=False`` alone cannot tell a reader WHICH of two very
+    different provenance stories produced a book's age. A worse-of book
+    where the declared delay only barely beats a nearly-as-old measured
+    stamp carries a SMALL ``assumed_delay_s`` (just the excess) under
+    ``publisher_stamped=False`` -- from that boolean alone, indistinguishable
+    from a book that was never stamped at all and fell back to the FULL
+    declared delay. ``age_basis`` exists so a reader never has to guess which
+    case it was from the size of a number that was never meant to answer
+    that question -- it says so directly, and it must not simply mirror
+    ``publisher_stamped`` by accident (the two are correlated by
+    construction, but a caller that hard-codes the wrong string, or omits
+    setting it on one branch, ships a lie CLAUDE.md section 8 forbids)."""
+    rows, answers = [], {}
+    strikes = (92.0, 94.0, 96.0, 98.0, 100.0, 102.0, 104.0, 106.0, 108.0)
+    for strike in strikes:
+        for right in ("C", "P"):
+            sym = f"TSLA261020{right}00{int(strike * 1000):06d}"
+            rows.append(_raw(sym))
+            answers[sym] = VendorAnswer(
+                _q(sym, "TSLA", EXPIRY, right, strike, delta=0.50),
+                NOW - dt.timedelta(seconds=3), delay_minutes=15.0)
+    stock = StockPrint(price=100.0, bid=99.9, ask=100.1,
+                       quote_time=NOW - dt.timedelta(seconds=1))
+    reader = FakeReader(listing_pages=[rows], answers=answers, stock=stock)
+    builder = _builder(reader, tmp_path, wall_clock=lambda: NOW)
+
+    snap = builder.fetch(NOW)
+    assert snap is not None
+    assert snap.publisher_stamped is False, (
+        "the scenario itself needs the declared delay to win, exactly as "
+        "test_a_declared_delay_worse_than_a_fresh_stamp_was_ignored proves")
+    assert snap.age_basis == "declared_delay", (
+        f"age_basis={snap.age_basis!r} -- a book whose age was decided by "
+        "the DECLARED delay (worse than a nearly-as-old measured stamp) "
+        "did not say so plainly")
+
+    # The mirror case, in the SAME builder run type (a fresh delay well
+    # inside the measured stamp): the measured reading wins, and the book
+    # must say THAT plainly too, not just "not declared_delay".
+    fresh_rows, fresh_answers = [], {}
+    for strike in strikes:
+        for right in ("C", "P"):
+            sym = f"TSLA261020{right}00{int(strike * 1000):06d}"
+            fresh_rows.append(_raw(sym))
+            fresh_answers[sym] = VendorAnswer(
+                _q(sym, "TSLA", EXPIRY, right, strike, delta=0.50),
+                NOW - dt.timedelta(seconds=3), delay_minutes=0.0)
+    fresh_reader = FakeReader(listing_pages=[fresh_rows], answers=fresh_answers,
+                              stock=stock)
+    fresh_builder = _builder(fresh_reader, tmp_path / "fresh", wall_clock=lambda: NOW)
+    fresh_snap = fresh_builder.fetch(NOW)
+    assert fresh_snap is not None
+    assert fresh_snap.publisher_stamped is True
+    assert fresh_snap.age_basis == "measured_stamps", (
+        f"age_basis={fresh_snap.age_basis!r} -- a book whose age was decided "
+        "by the MEASURED stamp (a 0-minute declared delay never beats a "
+        "3s-old stamp) did not say so plainly")
+
+
 def test_an_unstamped_hot_book_was_reported_as_zero_age(tmp_path):
     """When NO quotable hot row carries a vendor ``quote_time`` at all,
     ``snapshot_ts = ingest_ts`` must never stand in silently -- that reports
@@ -357,6 +418,10 @@ def test_an_unstamped_hot_book_was_reported_as_zero_age(tmp_path):
         f"data_age_s={snap.data_age_s:.1f}s -- an unstamped hot book with a "
         "declared 15-minute delay was reported as fresh (near zero) instead "
         "of using the declared delay as a stated conservative assumption")
+    assert snap.age_basis == "declared_delay", (
+        f"age_basis={snap.age_basis!r} -- a book with no measured stamp at "
+        "all, entirely dependent on the declared delay, did not say so "
+        "plainly (N2)")
 
 
 def test_an_unstamped_hot_book_with_no_declared_delay_was_refused(tmp_path):
@@ -966,6 +1031,59 @@ def test_a_stale_same_day_listing_was_never_refreshed_intraday(tmp_path):
         "TSLA261020C00100000", "TSLA261020C00110000"}, (
         "an intraday-stale listing was still being served unrefreshed, or "
         "the refresh never picked up the newly listed contract")
+
+
+def test_one_unreadable_refresh_page_froze_the_listing_for_the_day(tmp_path):
+    """A single unreadable page during an intraday WARM refresh must not
+    permanently stop that refresh for the rest of the market date.
+
+    The defect: ``_warm_refresh_started`` was set to ``True`` BEFORE the
+    page's own result was checked. A page that failed (returned ``None``) as
+    the very FIRST page of a refresh left the cursor at ``None`` with the
+    flag already ``True`` -- and every LATER call's own guard
+    (``started and cursor is None``) then read that combination as "already
+    finished, nothing left to page", asking the venue nothing for the rest
+    of the day even once it answered normally again one cycle later.
+    Verifier's probe (round 3, B1): a listing loaded at the open, one call at
+    +2h returning ``None`` while the venue was otherwise healthy, and then
+    ZERO listing requests over the next 20 cycles -- a contract the venue
+    newly listed never appeared, silently breaking ``LISTING_MAX_AGE_S``'s
+    own promise."""
+    open_now = dt.datetime(2026, 9, 24, 13, 30, tzinfo=dt.UTC)
+    original_row = _raw("TSLA261020C00100000")
+    reader = FakeReader(listing_pages=[[original_row]])
+    builder = _builder(reader, tmp_path, listing_max_age_s=3600.0)
+
+    rows1 = builder._ensure_listing(open_now, lambda: 10.0)
+    assert {r.occ_symbol for r in rows1} == {"TSLA261020C00100000"}
+
+    # Past LISTING_MAX_AGE_S, same market date: the next call must warm-
+    # refresh. The venue's very first page of that refresh is unreadable.
+    fail_now = open_now + dt.timedelta(hours=2)
+    new_row = _raw("TSLA261020C00110000")
+    reader.listing_pages = [[original_row, new_row]]
+    reader.unreadable_listing = True
+    calls_before_failure = len(reader.list_calls)
+    builder._ensure_listing(fail_now, lambda: 10.0)
+    assert len(reader.list_calls) > calls_before_failure, (
+        "the scenario itself never asked for the failing page")
+
+    # The venue recovers immediately afterward. Twenty more cycles must be
+    # enough to complete a refresh that only ever needs one page.
+    reader.unreadable_listing = False
+    calls_before_recovery = len(reader.list_calls)
+    rows2 = None
+    for _ in range(20):
+        rows2 = builder._ensure_listing(
+            fail_now + dt.timedelta(minutes=1), lambda: 10.0)
+
+    assert len(reader.list_calls) > calls_before_recovery, (
+        "a single unreadable page froze the listing refresh for the rest "
+        "of the day: the venue recovered but was never asked again")
+    assert rows2 is not None and {r.occ_symbol for r in rows2} == {
+        "TSLA261020C00100000", "TSLA261020C00110000"}, (
+        "the refresh never picked up the newly listed contract after the "
+        "venue recovered from one unreadable page")
 
 
 # =========================================================== G2 acceptance

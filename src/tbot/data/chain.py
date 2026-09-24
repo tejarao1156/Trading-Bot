@@ -432,6 +432,33 @@ class ChainSnapshot:
     Free web option quotes are conventionally 15 minutes behind. Assuming zero
     would let the bot price a trade as though it had live data.
     """
+    age_basis: str | None = None
+    """Which evidence :attr:`data_age_s` actually rests on, when a producer
+    states it: ``"measured_stamps"`` (the median vendor stamp alone, with no
+    declared delay involved, or one not worse than the stamp) or
+    ``"declared_delay"`` (a vendor-declared delay that matched or beat the
+    measured stamp, or stood in for one that never arrived). ``None`` when a
+    producer has not said -- every source in this tree predating this field
+    leaves it at that default, and nothing about their behaviour changes.
+
+    **Purely informational.** :attr:`publisher_stamped` and
+    :attr:`assumed_delay_s` alone still decide :attr:`data_age_s` and
+    :attr:`age_is_measured`, exactly as before this field existed; nothing
+    downstream branches on this one.
+
+    It exists because :attr:`publisher_stamped` alone can understate what a
+    "worse of measured and declared" book actually knows
+    (:mod:`tbot.data.webull_chain`, design section 10's N1): when the
+    declared delay is only marginally worse than a nearly-as-old measured
+    stamp, the book still carries `publisher_stamped=False` with a SMALL
+    `assumed_delay_s` (just the excess), which is the same shape a book that
+    was never stamped at all produces with a LARGE one -- a feed sitting
+    right at its own declared delay can flip between the two from cycle to
+    cycle, and `assumed_delay_s`'s own size is the only way to tell them
+    apart today. This field says outright which basis actually won, so a
+    reader is never left inferring "was this a declared delay or a measured
+    stamp" from the magnitude of a number that was never meant to answer it.
+    """
     underlying_last: float | None = None
     """The underlying's own last trade, when the source ships one.
 

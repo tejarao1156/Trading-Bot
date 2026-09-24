@@ -42,36 +42,35 @@ Webull stamps every row it answers with ``quote_time`` (that is the whole
 reason this project reads it as a *primary* source rather than an overlay --
 see the credentialed reader module's own docstring for the measurement; this
 file does not cite that module by name, for the reason given above). That
-stamp is a real, per-row measurement. The venue also *declares* a
-staleness in minutes (``delay_minutes``: 15 on the free tier, 0 on a real-time
-entitlement), which is metadata about an entitlement tier, not a second
-measurement of the same instant. Design section 1's prose describes ``snapshot_ts`` as "the worse of measured
-and declared", ``min(median quote_time, ingest_ts - declared_delay_s)``. This
-module does not compute that literal formula, and the choice is not made
-silently: design section 10, added the same day and marked **"binding on
-G1/G2"** -- more specific and more recent than section 1's prose, and
-explicitly scoped to this build group -- says plainly "the official snapshot
-schema documents NO delay field (only ``quote_time``) ... **freshness must
-therefore come from ``quote_time`` vs the wall clock; ``delay_minutes``, when
-present, is advisory only**." Section 6's own required G2 test,
-``test_a_declared_fifteen_minute_delay_was_overruled_by_a_fresher_stamp``,
-asserts exactly that: a declared 15-minute delay must not age a book whose
-rows are freshly stamped. A design document that says both "take the worse of
-the two" (section 1) and "the declared figure is advisory only" (section 10,
-binding) disagrees with itself; this module follows section 10 and the named
-G2 test, because both are later, more specific and explicitly binding on this
-build group, and treats the declared figure as a **contradiction check**,
-never a silent override: when the two disagree by more than 60 seconds the
-cycle logs it, and the measured stamp is what the book carries either way. A
-declared number is a vendor's claim about itself; a per-row stamp is an
-observation. Trusting the observation and logging when the claim disagrees is
-the same choice this codebase already made about the Cboe file header
-(``chain.CBOE_DELAY_S``): a claim about the file is not evidence about the
-prices, and here the *measured* stamp is the closer thing to evidence the
-claim has. The section 1 vs section 10 contradiction itself is unresolved in
-the design document and is called out here for the architect/operator to
-settle, exactly as design section 8's own "needs the operator's decision"
-items are -- it is not a unilateral departure hidden from review.
+stamp is a real, per-row measurement. The venue also *declares* a staleness
+in minutes (``delay_minutes``: 15 on the free tier, 0 on a real-time
+entitlement) -- metadata about an entitlement tier, but the design's own
+section 10 (added the same day as this module and marked **"binding on
+G1/G2"**) settles that it is evidence about staleness too, not something a
+fresher-looking stamp gets to silently overrule: **N1, decided at WB-2 round
+3, is the book's age is the WORSE of the measured median hot-row age and any
+declared delay**, never the measured stamp alone. Design section 1's prose
+describes the same worse-of choice as ``snapshot_ts = min(median quote_time,
+ingest_ts - declared_delay_s)``; this module reaches the identical age
+without rewriting ``snapshot_ts`` itself (:func:`WebullChainBuilder.
+_worse_of_measured_and_declared` expresses the worse-of through
+``publisher_stamped`` and ``assumed_delay_s`` instead -- the same two fields
+every other source in ``chain.py`` already uses to compute ``data_age_s``),
+so ``snapshot_ts`` stays the true measured stamp, never fabricated, for
+every other reader of it: R9's per-row scoring, the spot-parity instant, and
+this book's own log line. With no declared delay present the measured age
+stands alone. When the two disagree by more than 60 seconds the cycle logs
+it either way, win or lose. A declared number is a vendor's claim about
+itself; a per-row stamp is an observation -- and N1's choice is that the
+*worse* of a claim and an observation is what a risk system should carry,
+the same conservative instinct this codebase already applied to the Cboe
+file header (``chain.CBOE_DELAY_S``). The resulting book also carries an
+explicit ``age_basis`` field (N2) stating in words which of the two actually
+decided the final age, ``"measured_stamps"`` or ``"declared_delay"``, so a
+reader is never left inferring that from the *size* of ``assumed_delay_s``
+alone -- a small excess (the declared delay barely losing to a nearly-as-old
+measured stamp) looks, from ``publisher_stamped`` alone, exactly like a book
+that was never stamped at all and fell back to the full declared figure.
 
 **The listing schema is asserted, not verified.** F9 in the design says
 plainly "I have not read [Webull's OpenAPI market-data terms]", and the same is
@@ -872,8 +871,9 @@ class WebullChainBuilder:
         stamps = [a.quote_time for a in quotable_hot if a.quote_time is not None]
         if stamps:
             snapshot_ts = _median_ts(stamps)
-            publisher_stamped, assumed_delay_s = self._worse_of_measured_and_declared(
-                quotable_hot, snapshot_ts, ingest_ts)
+            publisher_stamped, assumed_delay_s, age_basis = (
+                self._worse_of_measured_and_declared(
+                    quotable_hot, snapshot_ts, ingest_ts))
         else:
             # No quotable hot row carries a vendor quote_time at all.
             # `snapshot_ts = ingest_ts` with `publisher_stamped=True` would
@@ -892,6 +892,7 @@ class WebullChainBuilder:
             if declared:
                 publisher_stamped = False
                 assumed_delay_s = statistics.median(declared) * 60.0
+                age_basis = "declared_delay"
                 log.warning(
                     "webull_chain: no quotable hot row carries a quote_time; "
                     "falling back to the declared %.0fs delay as a stated "
@@ -951,6 +952,7 @@ class WebullChainBuilder:
             quotes=all_quotes,
             publisher_stamped=publisher_stamped,
             assumed_delay_s=assumed_delay_s,
+            age_basis=age_basis,
             underlying_last=stock_print.price,
             underlying_last_ts=stock_print.quote_time,
             underlying_realtime=underlying_realtime,
@@ -1081,42 +1083,58 @@ class WebullChainBuilder:
     def _worse_of_measured_and_declared(
         self, quotable_hot: list[VendorQuote], snapshot_ts: dt.datetime,
         ingest_ts: dt.datetime,
-    ) -> tuple[bool, float]:
-        """``(publisher_stamped, assumed_delay_s)`` for a hot book that DOES
-        carry a measured stamp.
+    ) -> tuple[bool, float, str]:
+        """``(publisher_stamped, assumed_delay_s, age_basis)`` for a hot book
+        that DOES carry a measured stamp.
 
         N1, decided at WB-2 round 3 (design section 10): the book's age is
         the WORSE of the measured median hot-row age and any declared delay
         -- conservative by design, because a vendor's declared entitlement
         tier is evidence about staleness too, not merely "metadata about a
         tier" to be overruled by a fresher-looking stamp. With no declared
-        delay present, the measured age stands alone.
+        delay present, the measured age stands alone. This function COMPUTES
+        that worse-of value; design section 1's prose, which describes it as
+        ``snapshot_ts = min(median quote_time, ingest_ts - declared_delay_s)``,
+        is the same conservative choice expressed a different way, and section
+        10 -- more specific to this build group and marked "binding on G1/G2"
+        -- is what this function follows literally: it never rewrites
+        ``snapshot_ts`` itself, keeping the true measured stamp intact for
+        every other reader of it (R9's per-row scoring, the spot-parity
+        instant, this book's own log line) and expressing the worse-of
+        entirely through the two fields below, which the caller's existing
+        ``data_age_s`` formula already knows how to read.
 
-        Returned as ``(publisher_stamped, assumed_delay_s)`` rather than a
-        bare age so the caller's existing ``data_age_s`` formula --
-        ``measured if publisher_stamped else measured + assumed_delay_s``,
-        the same one every other source in ``chain.py`` uses -- reproduces
-        the worse-of value without a second, divergent age formula living
-        here. When the declared reading is the worse one, ``assumed_delay_s``
-        is set to exactly the amount BY WHICH it exceeds the measured age, so
-        ``measured + assumed_delay_s == declared_delay_s`` -- the worse
-        figure -- while ``snapshot_ts`` itself stays the true measured stamp
-        (never fabricated), for every other reader of it: R9's per-row
-        scoring, the spot-parity instant, and this book's own log line.
+        Returned as ``(publisher_stamped, assumed_delay_s, age_basis)``
+        rather than a bare age so the caller's existing ``data_age_s``
+        formula -- ``measured if publisher_stamped else measured +
+        assumed_delay_s``, the same one every other source in ``chain.py``
+        uses -- reproduces the worse-of value without a second, divergent age
+        formula living here. When the declared reading is the worse one,
+        ``assumed_delay_s`` is set to exactly the amount BY WHICH it exceeds
+        the measured age, so ``measured + assumed_delay_s ==
+        declared_delay_s`` -- the worse figure. ``age_basis`` is the third,
+        purely informational field this returns: it says in words which of
+        the two actually decided the final age (N2), because
+        ``publisher_stamped=False`` with a SMALL ``assumed_delay_s`` (just
+        the excess, on a feed sitting right at its own declared delay) looks,
+        from that boolean alone, exactly like a book that was never stamped
+        at all and fell back to the full declared delay -- a reader would
+        otherwise have to infer which case it was from the SIZE of a number
+        never meant to answer that question.
         """
         delays = [a.delay_minutes for a in quotable_hot
                   if a.delay_minutes is not None]
         if not delays:
-            return True, 0.0
+            return True, 0.0, "measured_stamps"
         declared_delay_s = statistics.median(delays) * 60.0
         measured_age_s = max(0.0, (ingest_ts - snapshot_ts).total_seconds())
         if declared_delay_s <= measured_age_s:
-            return True, 0.0
+            return True, 0.0, "measured_stamps"
         log.warning(
             "webull_chain: declared delay (%.0fs) is WORSE than the "
             "measured stamp age (%.0fs); the declared reading is what the "
             "book carries (N1, worse-of)", declared_delay_s, measured_age_s)
-        return False, declared_delay_s - measured_age_s
+        return False, declared_delay_s - measured_age_s, "declared_delay"
 
     # -------------------------------------------------------- reference spot
     def _reference_spot(
@@ -1327,9 +1345,22 @@ class WebullChainBuilder:
                 break
             result = self._reader.list_contracts(self._underlying, cursor)
             self._listing_limiter.record(now)
-            self._warm_refresh_started = True
             if result is None:
+                # An unreadable page must never latch this refresh shut for
+                # the rest of the market date. Setting `_warm_refresh_started`
+                # BEFORE this check (the B1 defect) meant a page that failed
+                # as the very FIRST page of a refresh left the cursor at
+                # `None` with the flag already `True` -- and every later
+                # call's own guard just above (`started and cursor is None`)
+                # then read that combination as "already finished, nothing
+                # left to page", asking nothing for the rest of the day even
+                # once the venue answered normally again. Leaving the flag
+                # unset here means a failed first page is retried exactly
+                # like one that was never attempted; a failed LATER page
+                # (cursor already non-None) is unaffected, because the
+                # break's own guard never fires on a non-None cursor anyway.
                 break
+            self._warm_refresh_started = True
             rows_raw, cursor = result
             self._warm_refresh_raw = [*self._warm_refresh_raw, *rows_raw]
             if cursor is None:

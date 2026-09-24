@@ -257,13 +257,31 @@ def _field_presence(quotes) -> dict[str, float | None]:
 
 
 def _near_expiry_present(expiries, asof: dt.date) -> bool:
-    """M6: at least one HOT row expires within ``NEAR_EXPIRY_MAX_DTE`` days
-    of ``asof`` (the market's own date -- CLAUDE.md section 1, never the UTC
-    one). F7 measured that a listing's first PAGE can hold only far-dated
+    """M6's pure range check: at least one HOT row expires within
+    ``NEAR_EXPIRY_MAX_DTE`` days of ``asof``, an already-resolved market
+    date. F7 measured that a listing's first PAGE can hold only far-dated
     series (2026-12-18 onward on the captured page 1, no near expiry at
     all) -- this is what would have caught that on a live run instead of
-    only on the captured fixture."""
+    only on the captured fixture.
+
+    This function does not decide WHICH calendar date ``asof`` is -- see
+    :func:`_m6_near_expiry_present` for that, which is the one place the
+    UTC-versus-market-date decision (CLAUDE.md section 1) actually lives."""
     return any(0 <= (e - asof).days <= NEAR_EXPIRY_MAX_DTE for e in expiries)
+
+
+def _m6_near_expiry_present(hot_quotes, now: dt.datetime) -> bool:
+    """M6, the actual caller-facing decision: whether the cycle's hot band
+    has a near expiry, judged against the market's OWN date -- CLAUDE.md
+    section 1, never the UTC date ``now`` itself carries. At 21:34 Eastern
+    the UTC date is already tomorrow, which would misjudge every expiry's
+    DTE by one calendar day right at that boundary. This function -- not
+    ``_near_expiry_present`` above, which only pins the day-count arithmetic
+    once ``asof`` is already correct -- is what a caller actually invokes,
+    so it is what a test driving the UTC-vs-market-date mistake must call
+    too."""
+    asof = market_date(now)
+    return _near_expiry_present((q.expiry for q in hot_quotes), asof)
 
 
 def _m7_parity_gap_usd(snap) -> float | None:
@@ -345,14 +363,11 @@ def run(cycles: int, interval_s: float, data_dir: pathlib.Path) -> dict:
             quote_counts.append(len(snap.quotes))
             hot_symbols = stats["hot_symbols"] if stats else None
             hot_quotes = _hot_quotes(snap.quotes, hot_symbols)
-            asof = market_date(now)  # the market's own date -- never the
-            # UTC one (CLAUDE.md section 1): at 21:34 Eastern the UTC date
-            # is already tomorrow, which would misjudge every expiry's DTE.
             for q in hot_quotes:
                 if q.quoted_at is not None:
                     hot_row_ages_s.append(
                         max(0.0, (now - q.quoted_at).total_seconds()))
-            if _near_expiry_present((q.expiry for q in hot_quotes), asof):
+            if _m6_near_expiry_present(hot_quotes, now):
                 near_expiry_seen = True
             m2_share, m2_n = _m2_quote_time_equals_last_trade(hot_quotes)
             if m2_share is not None:

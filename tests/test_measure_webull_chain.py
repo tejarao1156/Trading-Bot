@@ -192,21 +192,54 @@ def test_field_presence_with_no_quotable_rows_was_reported_as_zero():
 
 
 # ==================================================================== M6
-def test_near_expiry_presence_used_the_utc_date_instead_of_the_market_date():
-    """CLAUDE.md section 1: the market's date is Eastern, never UTC. A
-    near-expiry check keyed to the wrong calendar date can misjudge every
-    expiry's days-to-expiry by one session near midnight UTC (which is
-    still evening Eastern) -- this test pins ``_near_expiry_present`` to an
-    explicit ``asof`` rather than deriving one internally, so a caller that
-    passed the UTC date instead of ``market_date(now)`` is the caller's own
-    bug, not this function's, and is covered by the same mistake having a
-    named regression here."""
+def test_near_expiry_present_pins_the_dte_range_arithmetic():
+    """``_near_expiry_present`` itself only decides the day-count range once
+    ``asof`` is already the correct calendar date -- it takes ``asof`` as an
+    explicit argument and derives nothing. This test pins exactly that range
+    arithmetic (0 <= DTE <= the 60-day warm ceiling); it says nothing about
+    WHICH date a caller passes in as ``asof`` -- see
+    ``test_a_near_expiry_check_used_the_utc_date_instead_of_the_market_date``
+    below for that half, which is where the actual CLAUDE.md section-1
+    mistake (UTC versus the market's own Eastern date) lives."""
     asof = dt.date(2026, 9, 24)
     near = dt.date(2026, 10, 20)  # 26 days out
     far = dt.date(2027, 3, 1)     # far past the 60-day warm ceiling
     assert mwc._near_expiry_present([far], asof) is False
     assert mwc._near_expiry_present([far, near], asof) is True
     assert mwc._near_expiry_present([], asof) is False
+
+
+def test_a_near_expiry_check_used_the_utc_date_instead_of_the_market_date():
+    """CLAUDE.md section 1: the market's date is Eastern, never UTC. At
+    21:34 Eastern the UTC date is already tomorrow, which shifts every
+    expiry's days-to-expiry by one calendar day right at that boundary.
+
+    This drives the actual caller-facing M6 path,
+    ``mwc._m6_near_expiry_present(hot_quotes, now)`` -- which derives
+    ``asof`` from ``now`` itself -- rather than ``_near_expiry_present``'s
+    own range arithmetic pinned above with an already-correct ``asof``
+    handed in explicitly. WB-2 verifier round 3, finding B2: a version of
+    this test that stopped at the pure range function passed even with
+    ``asof = now.date()`` (the UTC date) reinstated in the caller, because
+    nothing exercised the caller's own date derivation -- a decorative test
+    that pins the wrong half of the mistake it is named after."""
+    # 21:34 Eastern on 2026-09-24 (EDT, UTC-4) is 01:34 UTC on 2026-09-25.
+    now = dt.datetime(2026, 9, 25, 1, 34, tzinfo=dt.UTC)
+    from tbot.compute.timeto import market_date
+    assert market_date(now) == dt.date(2026, 9, 24), (
+        "the scenario itself needs the Eastern and UTC dates to disagree")
+
+    # 61 days out from the correct (Eastern) market date -- past the near-
+    # expiry ceiling -- but only 60 days out from the WRONG (UTC) date,
+    # which the defect would misreport as present.
+    far_by_eastern_near_by_utc = dt.date(2026, 11, 24)
+    hot_quotes = [_q("TSLA261124C00100000",
+                     expiry=far_by_eastern_near_by_utc, quoted_at=now)]
+
+    assert mwc._m6_near_expiry_present(hot_quotes, now) is False, (
+        "a near-expiry check driven by the wrong (UTC) date reported an "
+        "expiry as present when the market's own (Eastern) date puts it "
+        "past the near-expiry ceiling")
 
 
 # ==================================================================== M7
