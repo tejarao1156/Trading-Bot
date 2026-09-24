@@ -5585,6 +5585,23 @@ not zero, and the relaunched process reconciles with the venue before it
 decides anything.
 """
 
+HUNG_GRACE_MULTIPLE = 2.0
+"""How many further watchdog timeouts a loop gets, once, after a restart is
+asked, before ``_watch`` treats it as truly hung and exits the process.
+
+Measured live 2026-09-23: a restart was asked at 303s idle (``loop stalled for
+303s; forcing a restart``), and the cycle went on logging real HTTP progress
+-- globenewswire, bing, stocktwits, ... benzinga, then "mirrored 6 local rows"
+-- before finishing and restarting normally 335s after the ask. A single
+further ``timeout_s`` (the grace this used to give, 300s at the default) would
+have force-exited that process about 5 seconds before it returned on its own:
+a slow-but-alive cycle killed by a margin the size of one polling interval.
+Doubling the grace still bounds a real hang -- it exits later, not never --
+while giving a cycle that is merely slow the room the live log shows it can
+need. It scales with ``watchdog_timeout_s`` (see there), so a slower cadence
+gets a proportionally wider grace too.
+"""
+
 
 def _exit_hung(idle_s: float) -> None:
     """End a process whose trading loop is hung inside a cycle.
@@ -5622,11 +5639,13 @@ def _watch(app: Application) -> threading.Thread:
     read only between cycles, and ``Supervisor.supervise`` calls ``run`` on the
     same thread -- so a cycle that never returns (the hung read, the deadlock
     this exists for) never reads it, and the process sat there trading nothing,
-    logging "forcing a restart" every thirty seconds. So when a full further
-    timeout passes after the request with neither a beat nor a loop iteration,
-    the loop is hung, and the process exits non-zero: launchd's KeepAlive
-    relaunches it, and the new process reconciles with the venue before any
-    decision. A process that cannot run is worse than one that restarts.
+    logging "forcing a restart" every thirty seconds. So when ``HUNG_GRACE_
+    MULTIPLE`` further timeouts pass after the request with neither a beat nor
+    a loop iteration, the loop is hung, and the process exits non-zero:
+    launchd's KeepAlive relaunches it, and the new process reconciles with the
+    venue before any decision. A process that cannot run is worse than one
+    that restarts -- but a single timeout's grace proved too tight against a
+    real, merely-slow cycle; see ``HUNG_GRACE_MULTIPLE``.
 
     **It never beats the watchdog itself.** It used to, "so it fires once", and
     that reset the heartbeat the dashboard reads -- a hung loop showed a fresh
@@ -5657,11 +5676,11 @@ def _watch(app: Application) -> threading.Thread:
                 turned = (iterations, now)
                 app.request_stop_loop()
                 continue
-            if app._stop or now - turned[1] <= wd.timeout_s:
+            if app._stop or now - turned[1] <= wd.timeout_s * HUNG_GRACE_MULTIPLE:
                 continue
-            # A restart was asked for a full timeout ago, and since then nothing
-            # has beaten and the loop has not turned once: the cycle is hung
-            # inside itself and no flag will ever reach it.
+            # A restart was asked, and `HUNG_GRACE_MULTIPLE` timeouts have
+            # passed since with neither a beat nor a loop iteration: the cycle
+            # is hung inside itself and no flag will ever reach it.
             _exit_hung(wd.idle_s)
             return
 

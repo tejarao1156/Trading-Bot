@@ -366,6 +366,49 @@ def test_a_loop_whose_cycles_raise_is_restarted_not_killed_as_hung(fast_watch):
     assert exits == [], "a loop that is still iterating was killed as hung"
 
 
+def test_a_slow_but_still_working_cycle_survives_a_single_timeouts_worth_of_silence(
+        fast_watch):
+    """Requirement zero, from the live near-miss of 2026-09-23: a restart was
+    asked at 303s idle while the cycle was still making real HTTP progress,
+    and it finished and restarted normally 335s after the ask -- about 5s
+    short of what a single further `timeout_s` grace (the pre-fix bound)
+    would have allowed before force-exiting the process. One more timeout of
+    silence past the ask must not, by itself, kill a loop that has not been
+    proven hung."""
+    watch, exits = fast_watch
+    timeout_s = 0.2
+    loop = watch(_Loop(timeout_s=timeout_s))
+    deadline = time.monotonic() + 5.0
+    while loop.restarts_asked < 1 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert loop.restarts_asked >= 1, "the restart was never even asked for"
+    # No beat, no turn, for one more timeout's worth of silence past the ask --
+    # exactly the pre-fix grace -- and still alive.
+    time.sleep(timeout_s * 1.2)
+    assert exits == [], (
+        "the process was force-exited after only one more timeout of silence "
+        "past the ask; the live near-miss shows a real cycle can still be "
+        "working at that point")
+    loop._iterations += 1                          # the cycle returns, alive
+    time.sleep(timeout_s * 1.0)
+    assert exits == [], "a cycle that returned was killed as hung anyway"
+
+
+def test_a_cycle_still_silent_after_the_widened_grace_is_still_treated_as_hung(
+        fast_watch):
+    """The widened grace bounds a real hang later, not never: it must still
+    exit a loop that never beats and never turns for long enough."""
+    watch, exits = fast_watch
+    timeout_s = 0.2
+    watch(_Loop(timeout_s=timeout_s))              # never beats, never returns
+    deadline = time.monotonic() + 5.0
+    while not exits and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert exits == [app_mod.STALL_EXIT_CODE], (
+        "widening the grace after a restart is asked left a truly hung loop "
+        "with no way out")
+
+
 # ------------------------- 27: the watchdog timeout follows the loop's cadence
 def test_a_cycle_seconds_at_the_watchdog_timeout_declared_every_cycle_stalled(tmp_path):
     a = build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true",
@@ -437,24 +480,35 @@ def _q(*, extended=None, extended_at=None, fetched_at) -> ExtendedQuote:
                          fetched_at=fetched_at)
 
 
-def test_an_hour_old_extended_print_voted_as_a_fresh_spot_reading():
+def test_an_hour_old_extended_print_voted_as_a_fresh_spot_reading(app):
     """Stamped with the cycle time, a 55-minute-old after-hours print entered
-    the consensus as a zero-age reading against a 300s freshness window."""
+    the consensus as a zero-age reading against a 300s freshness window.
+
+    Runs through `Application.run_once`, not `_record_quote_spot` called
+    directly: calling the helper in isolation proved only that the helper is
+    correct, and passed just the same with the pre-fix inline `note()` put
+    back at its call site in `run_once` -- since nothing then exercised that
+    call site at all. Going through the real cycle is what proves the call
+    site still uses the fixed helper."""
     at = dt.datetime(2026, 9, 22, 21, 0, tzinfo=dt.UTC)       # 17:00 ET
-    rot = RotatingSpot()
-    app_mod._record_quote_spot(rot, _q(extended=381.0,
-                               extended_at=at - dt.timedelta(minutes=55),
-                               fetched_at=at), at)
-    assert rot.fresh(at) == [], (
+    app.spot_rotation = RotatingSpot()
+    app.quote_reader = lambda: _q(extended=381.0,
+                                  extended_at=at - dt.timedelta(minutes=55),
+                                  fetched_at=at)
+    app.run_once(at)
+    assert app.spot_rotation.fresh(at) == [], (
         "a print 55 minutes old was stamped with the cycle's own clock and "
         "voted as fresh")
 
 
-def test_a_closing_price_of_unknown_age_was_noted_as_a_fresh_reading():
+def test_a_closing_price_of_unknown_age_was_noted_as_a_fresh_reading(app):
+    """Same wiring proof as above: run through `run_once`, so a regression at
+    the call site -- not only inside the helper -- makes this fail."""
     at = dt.datetime(2026, 9, 23, 7, 0, tzinfo=dt.UTC)        # 03:00 ET, shut
-    rot = RotatingSpot()
-    app_mod._record_quote_spot(rot, _q(fetched_at=at), at)
-    assert rot.fresh(at) == [], (
+    app.spot_rotation = RotatingSpot()
+    app.quote_reader = lambda: _q(fetched_at=at)
+    app.run_once(at)
+    assert app.spot_rotation.fresh(at) == [], (
         "a price with no timestamp, read while no session was open, voted as "
         "a zero-age reading")
 
