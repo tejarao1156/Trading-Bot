@@ -217,13 +217,19 @@ class BacktestResult:
         answer different questions -- was the view right, and did the trade make
         money -- and on this universe they are far apart.
         """
-        from tbot.research.metrics import wilson_interval
+        from tbot.research.metrics import MIN_SAMPLE, wilson_interval
 
         out: dict[str, dict] = {}
         groups: dict[str, list[ModelledTrade]] = {}
         for t in self.trades:
             groups.setdefault(t.carried_by, []).append(t)
         for path, rows in groups.items():
+            if len(rows) < MIN_SAMPLE:
+                # Below the floor a statistic is not a finding: eight winners
+                # were reported 'positive' from the Wilson bound alone.
+                out[path] = {"n": len(rows), "verdict": "insufficient",
+                             "reason": f"{len(rows)} < {MIN_SAMPLE}"}
+                continue
             wins = sum(1 for t in rows if t.won)
             right = sum(1 for t in rows if t.was_right_directionally)
             net = sum(t.net for t in rows)
@@ -374,6 +380,13 @@ def run_backtest(
     trade -- which is the point. A backtest that skips the gate measures a
     strategy the bot would never have run.
 
+    The target is ``target_gain`` of the entry mid, in dollars, so at the
+    defaults friction may be at most 5% of premium. Every tradeable spread band
+    in `TRADEABLE_SPREAD_BY_PREMIUM` is wider than that (7.2% to 11.9%), so the
+    defaults take **no trades**: a 50% target on a single leg does not clear ten
+    times its own friction. That is the finding, not a malfunction, and
+    ``skipped_cost_gate`` counts every refusal.
+
     ``freeze_iv`` holds implied volatility at its entry level for the life of the
     trade, and exists to answer a specific worry about this design. Marking a
     position with an implied volatility rescaled from *trailing* realised
@@ -391,6 +404,11 @@ def run_backtest(
     res = BacktestResult(sessions=len(bars))
     if len(closes) < 300:
         res.notes.append("not enough history to warm the indicators")
+        return res
+    if max_hold_days < 1:
+        # A zero-day hold closes every trade on its entry bar at its entry mid:
+        # a round trip whose exit nobody observed. Refuse to produce any.
+        res.notes.append(f"max_hold_days={max_hold_days}: no exit can be observed")
         return res
 
     rsis = rsi_of(closes, warmup=250)
@@ -440,7 +458,12 @@ def run_backtest(
             # the whole of the mid price, so a cheap contract is the most
             # expensive trade available -- and a backtest that buys them is not
             # measuring the strategy the bot runs.
-            if min_premium <= mid and mid * 100 <= budget:
+            # Affordability is judged on the price actually paid -- mid plus
+            # half the spread, plus the entry fee -- not on the mid. Checking
+            # the mid bought 7 of 38 contracts for more than the budget.
+            fill = mid * (1.0 + modelled_spread_fraction(
+                mid, tradeable_only=tradeable_spreads) / 2.0)
+            if min_premium <= mid and fill * 100.0 + fee_per_contract <= budget:
                 strike, entry_mid = float(k), mid
                 break
         if strike is None:
@@ -453,24 +476,49 @@ def run_backtest(
         # Cross half the spread each way, as the live simulator does.
         entry_fill = entry_mid + half
         round_trip = half * 2 * 100.0 + fee_per_contract * 2
-        if round_trip > entry_fill * 100.0 * max_cost_share * (1.0 / target_gain):
+        # Live R6: friction at most a tenth of the dollar target. The target is
+        # the gain the exit rule below waits for, `target_gain` of the entry
+        # mid. This read `* (1 / target_gain)`, which at a 50% target allowed
+        # friction of 20% of premium where the live rule allows 5% -- a gate
+        # four times looser than the bot's -- and divided by zero at 0.
+        target = entry_mid * 100.0 * target_gain
+        if target <= 0 or round_trip > target * max_cost_share:
             res.skipped_cost_gate += 1
             continue
 
         # ---- hold, exiting on target, stop, or the clock
-        exit_i, exit_mid, reason = i + 1, entry_mid, "time"
-        for j in range(i + 2, min(i + 2 + max_hold_days, len(bars))):
+        # Signal on a close, fill on the next open -- for the exit as for the
+        # entry. A target or stop seen on bar j's close fills at bar j+1's
+        # open, so the whole hold window plus that one bar must exist. A trade
+        # whose exit nobody could observe is not a trade.
+        if i + 2 + max_hold_days > len(bars) - 1:
+            res.notes.append(
+                f"{entry_bar.d}: signal too close to the end of data to hold "
+                f"{max_hold_days} sessions and fill an exit")
+            continue
+        exit_i, exit_mid, spot_out, reason = i + 1, entry_mid, spot_in, "time"
+        for j in range(i + 2, i + 2 + max_hold_days):
             left = (expiry - bars[j].d).days
             rv_j = rv if freeze_iv else (_realised_vol(closes, j) or rv)
             iv_j = modelled_iv(max(left, 1), rv_j, iv_beta)
             mid_j = _price(bars[j].c, strike, left, iv_j, right)
-            exit_i, exit_mid = j, mid_j
+            # A time exit is scheduled in advance, so it may fill on the
+            # close it was scheduled for.
+            exit_i, exit_mid, spot_out = j, mid_j, bars[j].c
             if mid_j >= entry_mid * (1 + target_gain):
                 reason = "target"
-                break
-            if mid_j <= entry_mid * (1 - stop_loss):
+            elif mid_j <= entry_mid * (1 - stop_loss):
                 reason = "stop"
-                break
+            else:
+                continue
+            # Triggered on this close: fill at the next session's open, at the
+            # implied volatility known when the trigger fired.
+            nxt = bars[j + 1]
+            left_next = (expiry - nxt.d).days
+            exit_i, spot_out = j + 1, nxt.o
+            exit_mid = _price(nxt.o, strike, left_next,
+                              modelled_iv(max(left_next, 1), rv_j, iv_beta), right)
+            break
 
         exit_half = exit_mid * modelled_spread_fraction(
             exit_mid, tradeable_only=tradeable_spreads) / 2.0
@@ -478,7 +526,7 @@ def run_backtest(
         res.trades.append(ModelledTrade(
             opened=entry_bar.d, closed=bars[exit_i].d, right=right,
             strike=strike, expiry=expiry, dte_at_entry=target_dte,
-            spot_in=spot_in, spot_out=bars[exit_i].c,
+            spot_in=spot_in, spot_out=spot_out,
             entry_mid=entry_mid, exit_mid=exit_mid,
             entry_fill=entry_fill, exit_fill=exit_fill,
             spread_cost=round((half + exit_half) * 100.0, 2),
@@ -510,10 +558,12 @@ def sweep(bars: list[_Bar], variants: list[dict]) -> dict:
     Also returned in aggregate, because the pooled sample is the one large enough
     to say anything at all.
     """
-    from tbot.research.metrics import wilson_interval
+    from tbot.research.metrics import MIN_SAMPLE, wilson_interval
 
     rows: list[dict] = []
     all_trades: list[ModelledTrade] = []
+    seen: set[tuple] = set()
+    variant_trades = 0
     k = max(1, len(variants))
     alpha = 1.0 - 0.95 ** (1.0 / k)
     # Two-sided normal quantile for the corrected alpha, via a rational
@@ -526,7 +576,22 @@ def sweep(bars: list[_Bar], variants: list[dict]) -> dict:
         if n == 0:
             rows.append({**v, "n": 0, "verdict": "no trades"})
             continue
-        all_trades.extend(res.trades)
+        # Every variant replays the same bars, so one entry recurs in every
+        # variant that takes it. Pooling each copy counted three stop levels'
+        # 38 trades as 114 and narrowed the interval by repetition. The pool
+        # keeps one instance per contract entry -- the first variant's. Entries
+        # that differ only slightly (another tenor, a day later) remain
+        # correlated and are still pooled; this removes duplicates, not that.
+        variant_trades += n
+        for t in res.trades:
+            key = (t.opened, t.right, t.strike, t.expiry)
+            if key not in seen:
+                seen.add(key)
+                all_trades.append(t)
+        if n < MIN_SAMPLE:
+            rows.append({**v, "n": n, "verdict": "insufficient",
+                         "reason": f"{n} < {MIN_SAMPLE}"})
+            continue
         wins = sum(1 for t in res.trades if t.won)
         right = sum(1 for t in res.trades if t.was_right_directionally)
         net = sum(t.net for t in res.trades)
@@ -544,16 +609,19 @@ def sweep(bars: list[_Bar], variants: list[dict]) -> dict:
         })
 
     pooled = _summarise(all_trades)
+    pooled["variant_trades"] = variant_trades
     return {"variants": rows, "pooled": pooled, "tested": k,
             "corrected_alpha": round(alpha, 5)}
 
 
 def _summarise(trades: list[ModelledTrade]) -> dict:
-    from tbot.research.metrics import wilson_interval
+    from tbot.research.metrics import MIN_SAMPLE, wilson_interval
 
     n = len(trades)
     if n == 0:
-        return {"n": 0}
+        return {"n": 0, "insufficient": True, "reason": f"0 < {MIN_SAMPLE}"}
+    if n < MIN_SAMPLE:
+        return {"n": n, "insufficient": True, "reason": f"{n} < {MIN_SAMPLE}"}
     wins = sum(1 for t in trades if t.won)
     right = sum(1 for t in trades if t.was_right_directionally)
     gross = sorted(t.gross for t in trades)
@@ -563,6 +631,7 @@ def _summarise(trades: list[ModelledTrade]) -> dict:
     top = sum(gross[-5:])
     return {
         "n": n,
+        "insufficient": False,
         "directional_accuracy": round(right / n, 4),
         "win_rate": round(wins / n, 4),
         "win_rate_ci": (round(lo, 4), round(hi, 4)),
