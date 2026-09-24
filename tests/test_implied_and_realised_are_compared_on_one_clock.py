@@ -145,10 +145,26 @@ def test_a_month_out_verdict_barely_moves():
     Not exactly: Monday noon to a Friday four weeks on is 25.2 calendar days
     holding 19.4 sessions, where 252/365 would predict 17.4, because it spans
     three weekends rather than the three and a half a year averages. The
-    clock is 0.946 -- a 5% correction, not the 48% one at the front."""
+    clock is 0.946 -- a 5% correction, not the 48% one at the front.
+
+    The reviewer's finding: reinstating the old defect (``VolReading.clock``
+    stuck at its dataclass default of ``1.0``, i.e. the calendar-clock
+    subtraction this fix removed) also gives ``abs(1.0 - 1.0) < 0.07`` and a
+    RICH verdict at iv=0.55 against 43.1% realised, so the old assertions
+    passed on the mutant. Pinning ``r.clock`` against the same
+    session-clock/calendar-clock ratio ``test_the_clock_is_the_ratio_of_the_
+    two_year_fractions`` checks, and requiring that ratio be measurably off
+    1.0 (not just close to it), means a clock stuck at 1.0 fails the first
+    assertion outright rather than slipping under the 7% band by coincidence.
+    """
     now = _et(2026, 9, 14, 12)
-    r = _read(now, dt.date(2026, 10, 9), 0.55)
-    assert abs(r.clock - 1.0) < 0.07
+    expiry = dt.date(2026, 10, 9)
+    r = _read(now, expiry, 0.55)
+    expected_clock = math.sqrt(years_to_expiry(now, expiry)
+                               / (sessions_to_expiry(now, expiry) / TRADING_DAYS))
+    assert r.clock == pytest.approx(expected_clock)
+    assert 0.01 < abs(expected_clock - 1.0) < 0.07, \
+        "a real but small correction, not the unclocked default of exactly 1.0"
     assert r.richness is Richness.RICH
 
 
