@@ -413,16 +413,27 @@ def test_the_odds_served_to_the_dashboard_carry_their_horizon(snapshot):
     of spot for the contract's direction -- a decline is not a release level for
     a call, nor a rally for a put (BLIND-RUN-BCD-W3, survivor 29) -- so this only
     asserts the ordering on watches where a favourable wall actually produced
-    odds. On this captured chain none of the served rows have one, which is the
-    same finding: the live fixture's walls sit on the wrong side of every top
-    contract.
+    odds. On this captured chain 8 of the 14 served rows have one; checking
+    ``watches[0]`` alone is not a reliable guard against a swapped hold-window /
+    to-expiry calculation, because which contract ranks first (and whether *it*
+    has a favourable wall) is itself sensitive to the pricing inputs -- verified
+    live, where the top-ranked row's own wall flips between favourable and not
+    as the underlying's lazily-refreshed risk-free curve drifts with wall-clock
+    time, independent of any defect in this module. Every row with a real wall
+    is checked instead, so the assertion cannot be starved by which contract
+    happens to sort first.
     """
     body = TestClient(create_app(dashboard(snapshot))).get("/api/watchlist").json()
     assert body["hold_horizon_hours"] == HOLD_HOURS
-    first = body["watches"][0]
-    assert first["probability_horizon_hours"] == HOLD_HOURS
-    if first["probability"] is not None:
-        assert first["probability"] < first["probability_to_expiry"]
+    checked = 0
+    for w in body["watches"]:
+        assert w["probability_horizon_hours"] == HOLD_HOURS
+        if w["probability"] is not None:
+            assert w["probability"] < w["probability_to_expiry"]
+            checked += 1
+    assert checked > 0, (
+        "no served row had a favourable wall on this fixture -- the ordering "
+        "invariant was not exercised at all")
 
 
 def test_the_flow_factor_on_the_blockers_panel_was_a_hardcoded_constant(snapshot):
