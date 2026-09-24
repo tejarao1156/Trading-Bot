@@ -144,14 +144,19 @@ def test_the_tier_split_says_which_way_it_moved_the_headline(tmp_path):
     assert isinstance(v["ready"], bool)
 
 
-def test_the_recorded_tier_is_the_more_favourable_population_on_this_record():
-    """Stated as a measurement, against the live store, read-only."""
+def test_the_recorded_tier_is_the_more_favourable_population_on_this_record(
+        tmp_path):
+    """Stated as a measurement, against the record it was taken on.
+
+    That record is frozen under ``tests/fixtures/`` rather than read from the
+    live store: the live ledger only grows, and a test that ran only while it
+    held exactly 13 trips skipped on every run after 2026-09-18.
+    """
     from tbot.research.readiness import assess_readiness
 
-    conn = _live_ledger()
+    conn, _ = _frozen_ledger(tmp_path / "tbot.sqlite3")
     trips, _ = load_round_trips(conn)
-    if len(trips) != 13:
-        pytest.skip(f"the live ledger has moved on ({len(trips)} trips, not 13)")
+    conn.close()
 
     class _T:
         __slots__ = ("net", "opened", "won")
@@ -178,26 +183,24 @@ def test_the_recorded_tier_is_the_more_favourable_population_on_this_record():
 
 
 # ------------------------------------------------- 3. the drawdown recipe
-def test_the_reflection_order_drawdown_is_reproducible():
+def test_the_reflection_order_drawdown_is_reproducible(tmp_path):
     """17.74% against 18.95%, from the recipe now written in the code.
 
     The review measured `load_round_trips` order and got 18.95%, concluding the
     figure was not reproducible. Ledger order agrees with `closed_at` on this
     store; reflection order -- `resolved[]` in lessons.json -- does not.
-    """
-    import json
 
+    Against the frozen 13-trip record and its ``resolved[]``, for the reason
+    given on the tier-split measurement above.
+    """
     from tbot.research.readiness import assess_readiness
     from tbot.storage.ledger_join import join_round_trips
 
-    lessons = Path.home() / ".trading-bot" / "lessons.json"
-    if not lessons.exists():
-        pytest.skip("no live lessons.json on this machine")
-    conn = _live_ledger()
+    conn, order = _frozen_ledger(tmp_path / "tbot.sqlite3")
     trips, _ = load_round_trips(conn)
     join = join_round_trips(conn)
-    if len(trips) != 13:
-        pytest.skip(f"the live ledger has moved on ({len(trips)} trips, not 13)")
+    conn.close()
+    assert len(trips) == 13
 
     class _T:
         __slots__ = ("net", "opened", "won")
@@ -209,7 +212,6 @@ def test_the_reflection_order_drawdown_is_reproducible():
         return assess_readiness([_T(t.net, t.opened_on) for t in rows],
                                 n_trials=1, starting_capital=1000.0).max_drawdown
 
-    order = [r["decision_id"] for r in json.loads(lessons.read_text())["resolved"]]
     in_reflection_order = [join.by_decision[d] for d in order
                            if d in join.by_decision]
     assert len(in_reflection_order) == 13
@@ -219,6 +221,105 @@ def test_the_reflection_order_drawdown_is_reproducible():
         pytest.approx(0.1895, abs=5e-5))
     # The step the review took, which is why it looked like a no-op.
     assert dd(trips) == pytest.approx(0.1895, abs=5e-5)
+
+
+# ------------------------------------------------------- the frozen record
+FROZEN = Path(__file__).resolve().parent / "fixtures" / "ledger_13_trips_20260918.json"
+
+
+def _frozen_ledger(path: Path, *, extra_trips: int = 0):
+    """The 13-trip record the measurements above were taken on, as a real store.
+
+    Built through ``migrate`` so the readers see the production schema, and
+    from recorded fills only -- see ``_provenance`` in the fixture. Returns
+    ``(conn, resolved)``, where ``resolved`` is lessons.json ``resolved[]`` as
+    it stood. ``extra_trips`` appends later round trips, which is what the live
+    ledger did the day after these figures were written down.
+    """
+    import json
+
+    from tbot.storage.db import connect, migrate
+
+    fx = json.loads(FROZEN.read_text())
+    fills = [list(r) for r in fx["fills"]]
+    orders = [list(r) for r in fx["orders"]]
+    for k in range(extra_trips):
+        at = f"2026-09-21T14:{k:02d}:00+00:00"
+        for side, qty, price in (("b", 1, 1.00), ("s", -1, 1.10)):
+            oid = f"later-{k}-{side}"
+            fills.append([oid, "TSLA260925C00400000", qty, price, 0.0575,
+                          at, "webull"])
+            orders.append([oid, f"later|{k}|{side}", at, "webull"])
+    conn = connect(path)
+    migrate(conn)
+    contract = {}
+    for order_id, occ, qty, price, fees, at, venue in fills:
+        if occ not in contract:
+            # The OCC symbol carries everything the row needs: root, YYMMDD,
+            # right, strike in thousandths.
+            contract[occ] = conn.execute(
+                "INSERT INTO option_contract (occ_symbol, underlying, expiry, "
+                "strike, right, root_symbol, first_seen, last_seen) "
+                "VALUES (?, 'TSLA', ?, ?, ?, 'TSLA', ?, ?)",
+                (occ, f"20{occ[4:6]}-{occ[6:8]}-{occ[8:10]}",
+                 int(occ[11:]) / 1000, occ[10], at, at)).lastrowid
+        conn.execute(
+            "INSERT INTO fill (order_id, contract_id, qty, price, fees, "
+            "filled_at, idempotency_key, venue) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (order_id, contract[occ], qty, price, fees, at, f"fill|{order_id}",
+             venue))
+    for order_id, key, at, venue in orders:
+        conn.execute(
+            "INSERT INTO order_events (order_id, seq, event_type, payload_json, "
+            "occurred_at, recorded_at, idempotency_key, venue) "
+            "VALUES (?, 0, 'filled', '{}', ?, ?, ?, ?)",
+            (order_id, at, at, key, venue))
+    conn.commit()
+    return conn, list(fx["resolved"])
+
+
+def test_the_thirteen_trip_measurements_do_not_skip_once_the_live_ledger_moves_on(
+        tmp_path, monkeypatch):
+    """Two measurements used to skip forever. MEASURED: at 617604c the full run
+    reported both as ``SKIPPED ... the live ledger has moved on (23 trips, not
+    13)``. The live ledger only grows, so from the day after the figures were
+    written the tier-split measurement and the 17.74%/18.95% reproduction were
+    verified by nothing, and whether they ran at all depended on whose machine
+    ran the suite (BLIND-RUN-REST survivor 66, TI-21).
+
+    This puts a store that has moved on -- the same record plus two later
+    trips, and a lessons.json -- where the live one lives, and requires both
+    measurements to RUN and pass. A skip is a failure here.
+    """
+    import json
+
+    home = tmp_path / "home"
+    (home / ".trading-bot").mkdir(parents=True)
+    conn, resolved = _frozen_ledger(home / ".trading-bot" / "tbot.sqlite3",
+                                    extra_trips=2)
+    assert len(load_round_trips(conn)[0]) == 15
+    conn.close()
+    (home / ".trading-bot" / "lessons.json").write_text(json.dumps(
+        {"resolved": [{"decision_id": d} for d in resolved]}))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+
+    import inspect
+
+    for measurement in (
+            test_the_recorded_tier_is_the_more_favourable_population_on_this_record,
+            test_the_reflection_order_drawdown_is_reproducible):
+        # Called as pytest would call it. The signature is asked, so the
+        # skipping version (which took no arguments) fails here on its skip
+        # and not on a TypeError -- the guard has to fail for the right reason.
+        own = tmp_path / measurement.__name__
+        own.mkdir()
+        kwargs = ({"tmp_path": own} if "tmp_path"
+                  in inspect.signature(measurement).parameters else {})
+        try:
+            measurement(**kwargs)
+        except pytest.skip.Exception as skipped:
+            pytest.fail(f"{measurement.__name__} skipped on a ledger that has "
+                        f"moved on, so it verifies nothing: {skipped}")
 
 
 def test_the_code_carries_the_recipe_and_not_just_the_number():
