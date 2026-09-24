@@ -52,8 +52,17 @@ def _row(minute: int, iid: int, bid: float, ask: float) -> str:
 
 
 def _cache(tmp_path: Path, *, with_map: bool = True) -> Path:
-    """One recorded session, its underlying bars and a vendor symbol map."""
-    rows = [_row(0, 1, 0.98, 1.00), _row(1, 1, 0.99, 1.01),
+    """One recorded session, its underlying bars and a vendor symbol map.
+
+    Minute 1's ask is flat against minute 0's, not higher. A buy limit is
+    gated at its decision-time ask (Fix W6-12) and refuses to fill above it,
+    re-deciding fresh each minute it cannot; an ask that keeps climbing would
+    push the fill later and later and could exhaust the recording before the
+    position ever opens, which would report `unclosed` instead of exercising
+    the scenario this test is actually about -- a closed, below-floor,
+    real-identity round trip.
+    """
+    rows = [_row(0, 1, 0.98, 1.00), _row(1, 1, 0.99, 1.00),
             _row(2, 1, 1.60, 1.64), _row(3, 1, 1.55, 1.59)]
     (tmp_path / "s.bin").write_text(CBBO_HEADER + "\n" + "\n".join(rows) + "\n")
     at = dt.datetime(2026, 9, 11, 13, 30, tzinfo=dt.UTC)
