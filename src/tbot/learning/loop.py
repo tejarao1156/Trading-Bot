@@ -52,11 +52,13 @@ from pathlib import Path
 
 from tbot.learning.attribution import attribute
 from tbot.learning.calibration import (
+    GRADED,
     MEASURED_NET_SOURCES,
     Calibration,
     calibrate,
     grade_paths,
     graded_for_path,
+    tier_by_path,
 )
 from tbot.learning.precedent import MoveObservation, PrecedentBook
 from tbot.learning.reflection import (
@@ -88,6 +90,22 @@ _NOTHING_CLAIMED = {"realised": 0.0, "fees": 0.0}
 # exists to keep out of the record.
 _SPOT_TRAIL_MAX = 1440
 _SPOT_TRAIL_TOLERANCE_S = 300.0
+
+
+def _aware(raw) -> dt.datetime:
+    """Parse a stored timestamp, refusing one with no zone.
+
+    CLAUDE.md: a naive datetime is an error, not a default-to-UTC. A naive
+    ``resolve_after`` restored from a hand-edited or older `lessons.json`
+    compared against the loop's aware clock raised `TypeError` on every cycle
+    (BLIND-RUN-BCD-W3, survivor 14). Raised here only inside `load`'s and
+    `settle`'s per-row guards, which keep the row and move on.
+    """
+    ts = raw if isinstance(raw, dt.datetime) else dt.datetime.fromisoformat(raw)
+    if ts.tzinfo is None:
+        raise ValueError(f"naive timestamp {raw!r}; guessing its zone is how "
+                         f"sessions end up an hour wrong")
+    return ts
 
 
 def _friction_of(entry: dict) -> float | None:
@@ -173,6 +191,31 @@ class LearningLoop:
     # become a deleted row: local disk is the primary store, and the bot does
     # not get to decide that a lesson it cannot read never happened.
     _unparsed_resolved: list[dict] = field(default_factory=list)
+    # The same rule for the three sections beside `resolved`, which had no
+    # per-row guard at all (BLIND-RUN-BCD-W3, survivor 10): one pending row
+    # missing `direction`, one entry row missing `at`, or one observation whose
+    # `at` read "nope" raised out of `load`, out of `build()`, and into a
+    # KeepAlive crash-loop -- with the `.bak` fallback never firing, because a
+    # file with one bad row in it still PARSES. Each is skipped per row and
+    # written back verbatim by `save`.
+    _unparsed_observations: list = field(default_factory=list)
+    _unparsed_pending: list = field(default_factory=list)
+    _unparsed_entry: dict = field(default_factory=dict)
+    _unparsed_attributed: dict = field(default_factory=dict)
+    # A whole section of the wrong container type (`"pending": {}` where a list
+    # belongs). Kept verbatim under its own key rather than merged, because a
+    # value of the wrong shape cannot be merged into the right one.
+    _unparsed_sections: dict = field(default_factory=dict)
+
+    # Path records a recalibration no longer produces, kept VERBATIM and kept
+    # OUT of `self.calibration.path_performance` (BLIND-RUN-BCD-W3, survivor
+    # 13). Out of the active record because `earned_confidence` reads `n` and
+    # `wins` straight off it, and a path whose evidence the current measurement
+    # no longer grades must not keep a confidence on the strength of it. Kept
+    # at all because erasing a record is not a repair: `recalibrate` used to
+    # assign a fresh `Calibration` wholesale, and the next `save` dropped the
+    # path from `lessons.json` for good.
+    _withdrawn_paths: dict = field(default_factory=dict)
 
     # The last `restate_path_performance` report, kept so the restatement has
     # a READER. It happens exactly once, at startup, and it rewrote $710.17 to
@@ -278,203 +321,273 @@ class LearningLoop:
         self._remember_spot(now, spot)
         self._freeze_exit_spots(portfolio)
         out: list[Reflection] = []
-        resolvable = list(self.reflections.resolvable(now))
+        resolvable = self._resolvable(now)
         shares = self._pool_shares(resolvable)
         for pending in resolvable:
-            entry = self._entry.get(pending.decision_id)
-            if entry is None:
-                # A decision with no entry conditions has nothing to be judged
-                # against and never will have. Leaving it pending would grow the
-                # pending count forever while nothing resolved, which is the
-                # silent kind of failure this loop exists to break.
-                log.warning("no entry conditions for %s; it cannot be judged",
-                            pending.decision_id)
-                self.reflections.pending.pop(pending.decision_id, None)
-                continue
-            exit_price = marks.get(pending.occ_symbol)
-            pos = (portfolio.positions.get(pending.occ_symbol)
-                   if portfolio is not None else None)
-            closed = pos is not None and pos.closed_at is not None
-
-            if closed and entry.get("realised_at_entry") is not None:
-                # The ledger is authoritative once the position is flat, but
-                # Position.realised runs for the life of the contract: trading
-                # the same contract twice made the second lesson report the sum
-                # of both round trips, so only the part since entry is this
-                # decision's.
-                # `realised_at_entry` handles a contract traded twice in
-                # SEQUENCE, which is what the comment below was written for.
-                # The SHARE handles lots bought before any is sold, which it
-                # cannot: each of those captured the same zero. See
-                # `_pool_shares` -- the denominator is fixed when the lot is
-                # recorded, so it does not matter which cycle each lot settles
-                # in, and three winning lots read as three wins rather than one
-                # win and two blanks.
-                realised = ((pos.realised - entry["realised_at_entry"])
-                            * shares.get(pending.decision_id, 1.0))
-            elif exit_price is None:
-                continue
-            else:
-                realised = ((exit_price - entry["price"]) * 100.0
-                            * entry.get("quantity", 1))
-
-            # With no ledger to read, what the trade cost stays unknown rather
-            # than becoming zero.
-            fees = None
-            if pos is not None and entry.get("fees_at_entry") is not None:
-                # Position.fees_paid is cumulative as well, so only what has
-                # been paid since this decision opened belongs to it.
-                fees = ((pos.fees_paid - entry["fees_at_entry"])
-                        * shares.get(pending.decision_id, 1.0))
-            friction = _friction_of(entry)
-
-            # To the exit when there was one, not to whenever the cycle loop
-            # next came round. `settle` is driven by that loop, so `now` runs
-            # past the exit by a cycle at best and by hours after a restart --
-            # the three decisions in the live lessons.json.bak were made at
-            # 14:46 with a 15:46 horizon and were still pending when the process
-            # was replaced. This is the multiplier on the theta term, and theta
-            # is the dominant cost in this book: 8.61% of premium per day
-            # measured on the live chain, against a 2.8% round-trip spread. An
-            # overstated clock inflates the cost the attribution is most likely
-            # to blame, so "you held it too long" gets written about a trade
-            # that was closed in twenty minutes.
-            ended_at = pos.closed_at if closed else now
-            holding_s = (ended_at - entry["at"]).total_seconds()
-            # And the same clock governs the underlying. Measuring to `now`
-            # credited the trade with -- or blamed it for -- every cent the stock
-            # moved after the position was flat, and that number goes into the
-            # precedent book, which is the record the next trade of this class
-            # is judged against. A move the position was not on for is not
-            # evidence about this class of news; it is evidence about a later
-            # afternoon.
-            # Frozen at the cycle the exit was first seen, when it was seen, and
-            # persisted with the entry conditions. A restart inside the horizon
-            # empties the trail, and the old fallback then measured the lesson
-            # to the settle instant instead. This service restarts often enough
-            # for that to be the normal case rather than the rare one: twenty-two
-            # restarts in a fortnight are recorded elsewhere in this file, and
-            # the audit that found this counted seven "restored N prior lessons"
-            # lines inside a single err log -- a figure taken from that log,
-            # which is not in the tree, rather than measured here. On an open
-            # position there is nothing frozen and nothing
-            # to freeze: `ended_at` is `now`, and `_remember_spot` has just put
-            # `now` in the trail, so the trail answers exactly.
-            spot_out = entry.get("spot_out") if closed else None
-            if spot_out is None:
-                spot_out = self._spot_at(ended_at)
-            move = ((spot_out - entry["spot"]) / entry["spot"]
-                    if spot_out is not None and entry["spot"] else None)
-            g = entry.get("greeks") or {}
-            split = attribute(
-                # Fees only. `Portfolio.apply_fill` books `realised` as
-                # `(price - avg_cost) * 100 * closing * direction` from FILL
-                # prices, so the crossing is already inside it -- which is
-                # exactly what `Outcome.gross_pnl` says when it recovers the
-                # gross move as `realised_pnl + friction`. Subtracting friction
-                # here charged the same dollars a second time, and on the five
-                # live lessons it understated every net by its own friction:
-                # $11, $7, $10, $4, $2. `_read` selects the verdict on
-                # `net > 0`, so a trade that realised +$5 against $11 of spread
-                # was graded "wrong on direction" about a move that went the
-                # right way. Fees are a separate counter that never touches
-                # `realised`, so they are still subtracted.
-                net=realised - (fees or 0.0),
-                entry_price=entry["price"],
-                exit_price=exit_price if exit_price is not None else entry["price"],
-                quantity=entry.get("quantity", 1),
-                # Not `spot_out or entry["spot"]`. Substituting the entry spot
-                # made the delta leg exactly zero and sent the verdict down a
-                # false branch -- "wrong on direction: $0 lost on the move
-                # itself" about a move nobody measured. `attribute` reports an
-                # unmeasured delta as unmeasured.
-                spot_in=entry["spot"], spot_out=spot_out,
-                delta_at_entry=g.get("delta"), theta_at_entry=g.get("theta"),
-                iv_in=g.get("iv"), iv_out=g.get("iv_now"),
-                vega_at_entry=g.get("vega"),
-                holding_days=holding_s / 86400.0,
-                friction=(friction or 0.0) + (fees or 0.0)
-                if friction is not None else None,
-            )
-            reflection = self.reflections.resolve(
-                pending.decision_id,
-                Outcome(realised_pnl=realised, friction=friction, fees=fees,
-                        holding_s=holding_s, benchmark_move=move),
-                now,
-                # Provisional only when the position is KNOWN to be open.
-                #
-                # A mark is not money: the horizon is 60 minutes against a
-                # two-hour hold, so most decisions arrive here still open and
-                # used to be graded on that mark and never looked at again.
-                # The 2026-09-08 winner read as a loser at its horizon and
-                # closed at +$315 thirteen minutes later.
-                #
-                # `pos is None` is not "still open", it is "no portfolio was
-                # supplied to look in" -- unknown is not a state to act on, and
-                # marking those provisional would hold every such grade open
-                # for a close that nothing here can ever observe.
-                provisional=pos is not None and not closed,
-                # Why, not merely whether. A win rate cannot separate "the setup
-                # was wrong" from "the setup was right and decay ate it", and
-                # those imply opposite corrections.
-                #
-                # Only when the split actually explained something. With no
-                # greeks recorded there is nothing to attribute, and the
-                # existing description -- which still reports the measured cost
-                # -- is more informative than saying the trade is a mystery.
-                lesson=(split.lesson if split.primary_cause != "unmeasured"
-                        else ""),
-            )
-            if reflection is None:
-                continue
-            out.append(reflection)
-            if pos is not None:
-                # Everything the ledger shows for this contract has now been
-                # graded, so the next decision in it starts from here.
-                self._attributed[pending.occ_symbol] = {
-                    "realised": pos.realised, "fees": pos.fees_paid}
-            # Only a FINAL grade reaches the precedent book. A provisional one
-            # is revisited when the position closes, and recording both would
-            # file one trade as two pieces of evidence -- in a book whose whole
-            # purpose is counting how often a class of news preceded a move.
-            if reflection.provisional:
-                log.info("provisional: %s", reflection.lesson)
-                continue
-            if move is None:
-                # An observation whose window cannot be established is not
-                # evidence about this event class, and the book has no field in
-                # which to say so: `move` and `horizon_minutes` sit side by side
-                # with nothing recording that they were measured over different
-                # windows. The live row proves the cost of filing it anyway --
-                # {opening_drive, move -2.594%, horizon_minutes 5}, a move taken
-                # over an hour and stamped five minutes -- and that row is what
-                # the next trade of the class would be judged against.
-                log.warning(
-                    "no precedent row for %s: the underlying was not observed "
-                    "within %.0fs of the exit, so the window this lesson covers "
-                    "cannot be established", pending.decision_id,
-                    _SPOT_TRAIL_TOLERANCE_S)
-            else:
-                # Remember the move itself, so the next trade of this class is
-                # judged against a slightly larger history than this one was.
-                self.precedent.record(MoveObservation(
-                    at=ended_at, event_class=pending.event_class, move=move,
-                    # The window this move was actually measured over, not the
-                    # nominal horizon. Every row used to be stamped 60 whatever
-                    # it measured, so a trade closed in twenty minutes and a
-                    # decision settled five hours late after a restart were
-                    # filed as the same kind of evidence. An observation has to
-                    # say what it observed.
-                    horizon_minutes=max(1, round(holding_s / 60.0)),
-                    observed=True,
-                    # This instance was selected by the score it will go on to
-                    # adjust: `record` has one caller and it is here, after a
-                    # fill. See `MoveObservation.traded`.
-                    traded=True,
-                    note=f"live {pending.direction} at {pending.confidence:.0%}",
-                ))
-            log.info("lesson: %s", reflection.lesson)
+            # Per decision. One decision that cannot be judged -- a naive
+            # timestamp from a hand-edited file, a malformed entry row -- used
+            # to raise out of `settle` on EVERY cycle, `_learn` logged it as
+            # "learning failed; trading unaffected", and nothing ever settled
+            # again while pending grew (BLIND-RUN-BCD-W3, survivor 14). It now
+            # costs its own lesson, stays pending where it can be repaired,
+            # and every other decision settles.
+            try:
+                self._settle_one(pending, now, marks=marks,
+                                 portfolio=portfolio, shares=shares, out=out)
+            except Exception:
+                log.exception("could not settle %s; it stays pending and the "
+                              "rest settle without it", pending.decision_id)
         return out
+
+    def _resolvable(self, now: dt.datetime) -> list:
+        """`ReflectionLog.resolvable`, one decision at a time.
+
+        The same test -- ``now >= resolve_after`` -- but a decision whose clock
+        cannot be compared with ``now`` is logged and left pending instead of
+        raising for the whole log. A naive ``resolve_after`` against an aware
+        ``now`` raised `TypeError` inside the list comprehension, so one row
+        stopped every lesson from settling, for good.
+        """
+        out = []
+        for pending in list(self.reflections.pending.values()):
+            try:
+                if pending.is_resolvable(now):
+                    out.append(pending)
+            except Exception as exc:
+                log.error("decision %s cannot be compared with the clock (%s: "
+                          "%s); it is left pending and every other decision "
+                          "settles", pending.decision_id, type(exc).__name__,
+                          exc)
+        return out
+
+    def _settle_one(self, pending, now: dt.datetime, *, marks: dict,
+                    portfolio, shares: dict, out: list) -> None:
+        """Judge one matured decision. See :meth:`settle`."""
+        entry = self._entry.get(pending.decision_id)
+        if entry is None:
+            # A decision with no entry conditions has nothing to be judged
+            # against and never will have. Leaving it pending would grow the
+            # pending count forever while nothing resolved, which is the
+            # silent kind of failure this loop exists to break.
+            log.warning("no entry conditions for %s; it cannot be judged",
+                        pending.decision_id)
+            self.reflections.pending.pop(pending.decision_id, None)
+            return
+        exit_price = marks.get(pending.occ_symbol)
+        pos = (portfolio.positions.get(pending.occ_symbol)
+               if portfolio is not None else None)
+        closed = pos is not None and pos.closed_at is not None
+        closed_at = pos.closed_at if closed else None
+        realised_pool = pos.realised if pos is not None else None
+        fees_pool = pos.fees_paid if pos is not None else None
+        frozen = self._frozen_close(entry)
+        if frozen is not None:
+            # This decision's position was seen FLAT, and what the contract
+            # has done since is somebody else's trade. `apply_fill` resets
+            # `closed_at` to None when the contract is bought again, and
+            # `_cooling_off` blocks re-entry only after a loss, so after a win
+            # it is routinely re-bought inside the horizon. Reading the live
+            # position here graded A provisionally on B's MARK, then finally
+            # on B's round trip as well: measured on a real `Portfolio`, A
+            # +$100 and B +$50 were graded $150 and $50 against a book of
+            # $150, and A's holding time ran to B's exit (BLIND-RUN-BCD-W3,
+            # survivor 11). The close frozen by `_freeze_exit_spots` is used
+            # instead, and the live mark -- B's -- is not this trade's exit.
+            closed = True
+            closed_at, realised_pool, fees_pool = frozen
+            exit_price = None
+
+        if (closed and entry.get("realised_at_entry") is not None
+                and realised_pool is not None):
+            # The ledger is authoritative once the position is flat, but
+            # Position.realised runs for the life of the contract: trading
+            # the same contract twice made the second lesson report the sum
+            # of both round trips, so only the part since entry is this
+            # decision's.
+            # `realised_at_entry` handles a contract traded twice in
+            # SEQUENCE, which is what the comment below was written for.
+            # The SHARE handles lots bought before any is sold, which it
+            # cannot: each of those captured the same zero. See
+            # `_pool_shares` -- the denominator is fixed when the lot is
+            # recorded, so it does not matter which cycle each lot settles
+            # in, and three winning lots read as three wins rather than one
+            # win and two blanks.
+            realised = ((realised_pool - entry["realised_at_entry"])
+                        * shares.get(pending.decision_id, 1.0))
+        elif exit_price is None:
+            return
+        else:
+            realised = ((exit_price - entry["price"]) * 100.0
+                        * entry.get("quantity", 1))
+
+        # With no ledger to read, what the trade cost stays unknown rather
+        # than becoming zero.
+        fees = None
+        if fees_pool is not None and entry.get("fees_at_entry") is not None:
+            # Position.fees_paid is cumulative as well, so only what has
+            # been paid since this decision opened belongs to it.
+            fees = ((fees_pool - entry["fees_at_entry"])
+                    * shares.get(pending.decision_id, 1.0))
+        friction = _friction_of(entry)
+
+        # To the exit when there was one, not to whenever the cycle loop
+        # next came round. `settle` is driven by that loop, so `now` runs
+        # past the exit by a cycle at best and by hours after a restart --
+        # the three decisions in the live lessons.json.bak were made at
+        # 14:46 with a 15:46 horizon and were still pending when the process
+        # was replaced. This is the multiplier on the theta term, and theta
+        # is the dominant cost in this book: 8.61% of premium per day
+        # measured on the live chain, against a 2.8% round-trip spread. An
+        # overstated clock inflates the cost the attribution is most likely
+        # to blame, so "you held it too long" gets written about a trade
+        # that was closed in twenty minutes.
+        ended_at = closed_at if closed else now
+        holding_s = (ended_at - entry["at"]).total_seconds()
+        # And the same clock governs the underlying. Measuring to `now`
+        # credited the trade with -- or blamed it for -- every cent the stock
+        # moved after the position was flat, and that number goes into the
+        # precedent book, which is the record the next trade of this class
+        # is judged against. A move the position was not on for is not
+        # evidence about this class of news; it is evidence about a later
+        # afternoon.
+        # Frozen at the cycle the exit was first seen, when it was seen, and
+        # persisted with the entry conditions. A restart inside the horizon
+        # empties the trail, and the old fallback then measured the lesson
+        # to the settle instant instead. This service restarts often enough
+        # for that to be the normal case rather than the rare one: twenty-two
+        # restarts in a fortnight are recorded elsewhere in this file, and
+        # the audit that found this counted seven "restored N prior lessons"
+        # lines inside a single err log -- a figure taken from that log,
+        # which is not in the tree, rather than measured here. On an open
+        # position there is nothing frozen and nothing
+        # to freeze: `ended_at` is `now`, and `_remember_spot` has just put
+        # `now` in the trail, so the trail answers exactly.
+        spot_out = entry.get("spot_out") if closed else None
+        if spot_out is None:
+            spot_out = self._spot_at(ended_at)
+        # An entry spot of 0.0 is the writer saying nobody observed it --
+        # `app.py` records 0.0 when the engine has no snapshot -- and a move
+        # needs BOTH ends. The move below was already guarded on it; the
+        # attribution was not, and was handed ``spot_in=0.0`` beside a real
+        # exit, so the delta leg became ``delta * (401 - 0) * 100`` and the
+        # lesson said "the move earned $20,050" about a move nobody measured
+        # (BLIND-RUN-BCD-W3, survivor 26). One guard, used by both.
+        spot_in = entry.get("spot") or None
+        if spot_in is None:
+            spot_out = None
+        move = ((spot_out - spot_in) / spot_in
+                if spot_out is not None and spot_in is not None else None)
+        g = entry.get("greeks") or {}
+        split = attribute(
+            # Fees only. `Portfolio.apply_fill` books `realised` as
+            # `(price - avg_cost) * 100 * closing * direction` from FILL
+            # prices, so the crossing is already inside it -- which is
+            # exactly what `Outcome.gross_pnl` says when it recovers the
+            # gross move as `realised_pnl + friction`. Subtracting friction
+            # here charged the same dollars a second time, and on the five
+            # live lessons it understated every net by its own friction:
+            # $11, $7, $10, $4, $2. `_read` selects the verdict on
+            # `net > 0`, so a trade that realised +$5 against $11 of spread
+            # was graded "wrong on direction" about a move that went the
+            # right way. Fees are a separate counter that never touches
+            # `realised`, so they are still subtracted.
+            net=realised - (fees or 0.0),
+            entry_price=entry["price"],
+            exit_price=exit_price if exit_price is not None else entry["price"],
+            quantity=entry.get("quantity", 1),
+            # Not `spot_out or entry["spot"]`. Substituting the entry spot
+            # made the delta leg exactly zero and sent the verdict down a
+            # false branch -- "wrong on direction: $0 lost on the move
+            # itself" about a move nobody measured. `attribute` reports an
+            # unmeasured delta as unmeasured.
+            spot_in=spot_in or 0.0, spot_out=spot_out,
+            delta_at_entry=g.get("delta"), theta_at_entry=g.get("theta"),
+            iv_in=g.get("iv"), iv_out=g.get("iv_now"),
+            vega_at_entry=g.get("vega"),
+            holding_days=holding_s / 86400.0,
+            friction=(friction or 0.0) + (fees or 0.0)
+            if friction is not None else None,
+        )
+        reflection = self.reflections.resolve(
+            pending.decision_id,
+            Outcome(realised_pnl=realised, friction=friction, fees=fees,
+                    holding_s=holding_s, benchmark_move=move),
+            now,
+            # Provisional only when the position is KNOWN to be open.
+            #
+            # A mark is not money: the horizon is 60 minutes against a
+            # two-hour hold, so most decisions arrive here still open and
+            # used to be graded on that mark and never looked at again.
+            # The 2026-09-08 winner read as a loser at its horizon and
+            # closed at +$315 thirteen minutes later.
+            #
+            # `pos is None` is not "still open", it is "no portfolio was
+            # supplied to look in" -- unknown is not a state to act on, and
+            # marking those provisional would hold every such grade open
+            # for a close that nothing here can ever observe.
+            provisional=pos is not None and not closed,
+            # Why, not merely whether. A win rate cannot separate "the setup
+            # was wrong" from "the setup was right and decay ate it", and
+            # those imply opposite corrections.
+            #
+            # Only when the split actually explained something. With no
+            # greeks recorded there is nothing to attribute, and the
+            # existing description -- which still reports the measured cost
+            # -- is more informative than saying the trade is a mystery.
+            lesson=(split.lesson if split.primary_cause != "unmeasured"
+                    else ""),
+        )
+        if reflection is None:
+            return
+        out.append(reflection)
+        if realised_pool is not None and fees_pool is not None:
+            # Everything the ledger shows for this contract has now been
+            # graded, so the next decision in it starts from here -- and for
+            # a frozen close, "here" is where THIS trade ended, not wherever a
+            # later trade in the same contract has since got to.
+            self._attributed[pending.occ_symbol] = {
+                "realised": realised_pool, "fees": fees_pool}
+        # Only a FINAL grade reaches the precedent book. A provisional one
+        # is revisited when the position closes, and recording both would
+        # file one trade as two pieces of evidence -- in a book whose whole
+        # purpose is counting how often a class of news preceded a move.
+        if reflection.provisional:
+            log.info("provisional: %s", reflection.lesson)
+            return
+        if move is None:
+            # An observation whose window cannot be established is not
+            # evidence about this event class, and the book has no field in
+            # which to say so: `move` and `horizon_minutes` sit side by side
+            # with nothing recording that they were measured over different
+            # windows. The live row proves the cost of filing it anyway --
+            # {opening_drive, move -2.594%, horizon_minutes 5}, a move taken
+            # over an hour and stamped five minutes -- and that row is what
+            # the next trade of the class would be judged against.
+            log.warning(
+                "no precedent row for %s: the underlying was not observed "
+                "at entry or within %.0fs of the exit, so the window this "
+                "lesson covers cannot be established", pending.decision_id,
+                _SPOT_TRAIL_TOLERANCE_S)
+        else:
+            # Remember the move itself, so the next trade of this class is
+            # judged against a slightly larger history than this one was.
+            self.precedent.record(MoveObservation(
+                at=ended_at, event_class=pending.event_class, move=move,
+                # The window this move was actually measured over, not the
+                # nominal horizon. Every row used to be stamped 60 whatever
+                # it measured, so a trade closed in twenty minutes and a
+                # decision settled five hours late after a restart were
+                # filed as the same kind of evidence. An observation has to
+                # say what it observed.
+                horizon_minutes=max(1, round(holding_s / 60.0)),
+                observed=True,
+                # This instance was selected by the score it will go on to
+                # adjust: `record` has one caller and it is here, after a
+                # fill. See `MoveObservation.traded`.
+                traded=True,
+                note=f"live {pending.direction} at {pending.confidence:.0%}",
+            ))
+        log.info("lesson: %s", reflection.lesson)
 
     # ----------------------------------------------------------- the spot trail
     def _pool_shares(self, resolvable) -> dict[str, float]:
@@ -585,23 +698,59 @@ class LearningLoop:
             return
         frozen = 0
         for pending in list(self.reflections.pending.values()):
-            entry = self._entry.get(pending.decision_id)
-            if entry is None or entry.get("spot_out") is not None:
-                continue
-            pos = portfolio.positions.get(pending.occ_symbol)
-            closed_at = getattr(pos, "closed_at", None) if pos is not None else None
-            if closed_at is None:
-                continue
-            px = self._spot_at(closed_at)
-            if px is None:
-                # The trail only ever gets further from a past instant, so this
-                # will not improve. It is left unset rather than filled with
-                # something else, and the lesson is graded as unmeasured.
-                continue
-            entry["spot_out"] = px
-            frozen += 1
+            try:
+                frozen += self._freeze_one(pending, portfolio)
+            except Exception:           # one row must not stop the others
+                log.exception("could not freeze the exit of %s",
+                              pending.decision_id)
         if frozen:
             self.save()
+
+    def _freeze_one(self, pending, portfolio) -> int:
+        """Freeze one decision's exit. Returns 1 if anything was written.
+
+        The CLOSE itself is frozen as well as the spot: the realised and fee
+        pools at the moment the position was first seen flat, and when it
+        closed. The position object cannot be asked later, because a re-entry
+        in the same contract resets its ``closed_at`` and keeps running its
+        pools -- see the frozen branch in :meth:`_settle_one`. Stored as an
+        ISO string beside the other entry conditions so `save` persists it
+        verbatim and a restart inside the horizon keeps it.
+        """
+        entry = self._entry.get(pending.decision_id)
+        if entry is None:
+            return 0
+        pos = portfolio.positions.get(pending.occ_symbol)
+        closed_at = getattr(pos, "closed_at", None) if pos is not None else None
+        wrote = 0
+        if closed_at is not None and entry.get("closed_at") is None:
+            entry["closed_at"] = closed_at.isoformat()
+            entry["realised_at_close"] = pos.realised
+            entry["fees_at_close"] = pos.fees_paid
+            wrote = 1
+        if entry.get("spot_out") is not None:
+            return wrote
+        if entry.get("closed_at") is not None:
+            closed_at = _aware(entry["closed_at"])
+        if closed_at is None:
+            return wrote
+        px = self._spot_at(closed_at)
+        if px is None:
+            # The trail only ever gets further from a past instant, so this
+            # will not improve. It is left unset rather than filled with
+            # something else, and the lesson is graded as unmeasured.
+            return wrote
+        entry["spot_out"] = px
+        return 1
+
+    @staticmethod
+    def _frozen_close(entry: dict):
+        """``(closed_at, realised, fees)`` frozen at the first flat cycle, or None."""
+        at = entry.get("closed_at")
+        if at is None or entry.get("realised_at_close") is None:
+            return None
+        return (_aware(at), entry["realised_at_close"],
+                entry.get("fees_at_close"))
 
     def _spot_at(self, when: dt.datetime) -> float | None:
         """The remembered spot nearest ``when``, or ``None`` if none is near.
@@ -708,8 +857,53 @@ class LearningLoop:
             # sets it aside. Measured live 2026-09-20: 6 of 13 round trips set
             # aside, 5 of those 6 recoverable from the ledger as `webull`.
         )
+        self._carry_path_history(cal, now)
         self.calibration = cal
         return cal
+
+    def _carry_path_history(self, cal: Calibration, now: dt.datetime) -> None:
+        """Keep what a fresh measurement cannot know about the path record.
+
+        `calibrate` builds a new `Calibration`, and its path rows come only
+        from `grade_paths`, which sets neither ``net_discredited`` nor
+        ``net_correction``. Assigning it wholesale erased both on the next
+        save (BLIND-RUN-BCD-W3, survivor 13). MEASURED read-only on the live
+        store 2026-09-23: both paths carry ``net_discredited: None`` and a
+        ``net_correction`` whose ``was`` equals its ``now`` (-123.12/-123.12,
+        228.67/228.67) -- the 710.17 that `restate_path_performance` promised
+        to keep "FOR EVER" is no longer on the record.
+
+        * ``net_discredited`` is history: the figure a pre-ledger store
+          published. Nothing decides on it, and it is carried as it was.
+        * ``net_correction`` is the last restatement that CHANGED the row.
+          Carried as history; the restater no longer needs its key to see that
+          a freshly measured row already says what the ledger says -- see the
+          equality check in :meth:`restate_path_performance`.
+        * A path the measurement no longer produces goes to
+          :attr:`_withdrawn_paths`, verbatim, not into the active record:
+          `earned_confidence` reads ``n`` and ``wins`` off that record, and a
+          path must not keep a confidence on evidence the current measurement
+          does not grade.
+        """
+        old = (getattr(self.calibration, "path_performance", None) or {}
+               if self.calibration is not None else {})
+        for path, prev in old.items():
+            if not isinstance(prev, dict):
+                continue
+            row = cal.path_performance.get(path)
+            if row is None:
+                if path not in self._withdrawn_paths:
+                    self._withdrawn_paths[path] = {
+                        **prev, "withdrawn_at": now.isoformat(),
+                        "withdrawn_why": ("no graded evidence in the "
+                                          "measurement of this date")}
+                    log.warning("path %r is not produced by the current "
+                                "measurement; its record is kept in the store "
+                                "and withdrawn from the active record", path)
+                continue
+            for key in ("net_discredited", "net_correction"):
+                if prev.get(key) is not None and key not in row:
+                    row[key] = prev[key]
 
     def repair_from_ledger(self, conn, *, apply: bool = False,
                            tolerance: float = 0.005) -> dict:
@@ -1007,6 +1201,18 @@ class LearningLoop:
                                            venue_of=venues,
                                            ledger_tier_of=tiers)
                 if (stored.get("net_correction") or {}).get("key") == key:
+                    report["unchanged"].append(path)
+                    continue
+                if (stored.get("net_source") in MEASURED_NET_SOURCES
+                        and all(stored.get(k) == v for k, v in entry.items())):
+                    # The stored row already says, field for field, what the
+                    # ledger says. `recalibrate` writes measured rows with no
+                    # key, so every boot after a lesson resolved "restated"
+                    # each path to its own value and the dashboard's panel
+                    # reported corrections that changed nothing -- live,
+                    # 2026-09-23: was -123.12 now -123.12 (BLIND-RUN-BCD-W3,
+                    # survivor 13). A correction that changes nothing is not
+                    # a correction, and nothing is rewritten.
                     report["unchanged"].append(path)
                     continue
                 was = stored.get("net_after_costs")
@@ -1385,7 +1591,7 @@ class LearningLoop:
                      "move": o.move, "horizon_minutes": o.horizon_minutes,
                      "observed": o.observed, "traded": o.traded, "note": o.note}
                     for o in self.precedent.observations
-                ],
+                ] + list(self._unparsed_observations),
                 "pending": [
                     {"decision_id": p.decision_id, "made_at": p.made_at.isoformat(),
                      "direction": p.direction, "confidence": p.confidence,
@@ -1395,12 +1601,14 @@ class LearningLoop:
                      "resolve_after": p.resolve_after.isoformat(),
                      "carried_by": p.carried_by, "venue": p.venue}
                     for p in self.reflections.pending.values()
-                ],
+                ] + list(self._unparsed_pending),
                 "entry": {
-                    did: {**e, "at": e["at"].isoformat()}
-                    for did, e in self._entry.items()
+                    **self._unparsed_entry,
+                    **{did: {**e, "at": e["at"].isoformat()}
+                       for did, e in self._entry.items()},
                 },
-                "attributed": self._attributed,
+                "attributed": {**self._unparsed_attributed,
+                               **self._attributed},
                 # The calibration travels with the lessons it was derived from,
                 # so the two can never disagree about what the evidence said.
                 # `Calibration.save` writes a second copy beside this one and
@@ -1409,6 +1617,12 @@ class LearningLoop:
                 "calibration": (self.calibration.as_dict()
                                 if self.calibration is not None else None),
             }
+            # Only when there is something to keep, so a clean file stays the
+            # shape it always was.
+            if self._withdrawn_paths:
+                payload["withdrawn_paths"] = self._withdrawn_paths
+            if self._unparsed_sections:
+                payload["unparsed_sections"] = self._unparsed_sections
             body = json.dumps(payload, indent=2)
             self._keep_previous()
             self._write_atomically(self.path, body)
@@ -1461,8 +1675,16 @@ class LearningLoop:
                 log.warning("lessons unreadable; recovered %s", self.backup_path.name)
         if payload is None:
             return 0
+        # What a previous run could not read and kept, restored first so it is
+        # written back again rather than dropped by this run's save.
+        prior = payload.get("unparsed_sections")
+        if isinstance(prior, dict):
+            self._unparsed_sections.update(prior)
+        withdrawn = payload.get("withdrawn_paths")
+        if isinstance(withdrawn, dict):
+            self._withdrawn_paths.update(withdrawn)
         skipped = 0
-        for row in payload.get("resolved", []):
+        for row in self._section(payload, "resolved", list):
             # Per row, because `load` runs inside `build()` and a raise here
             # dies before the process is up -- a crash-loop under KeepAlive.
             #
@@ -1509,40 +1731,83 @@ class LearningLoop:
                       "graded history is short by that much. They are kept "
                       "verbatim and written back on every save, so none is "
                       "lost -- repair them in %s", skipped, self.path)
+            skipped = 0
+        # Every section below is guarded PER ROW, for the reason the resolved
+        # loop above gives: `load` runs inside `build()`, and one malformed
+        # row in a file that parses defeats the `.bak` fallback entirely
+        # (BLIND-RUN-BCD-W3, survivor 10). A skipped row is kept verbatim and
+        # written back by `save`, so skipping is never deleting. A timestamp
+        # with no zone is refused rather than guessed (survivor 14): read as
+        # naive, it raised against the aware clock on every later cycle.
+        observations = []
+        for row in self._section(payload, "observations", list):
+            try:
+                observations.append(MoveObservation(
+                    at=_aware(row["at"]),
+                    event_class=row["event_class"], move=row["move"],
+                    horizon_minutes=row["horizon_minutes"],
+                    observed=row.get("observed", True),
+                    # Older rows predate the field, and every one of them came
+                    # from `settle`, after a fill. Reading them as untraded
+                    # would let the self-selected history the defect produced
+                    # be the very evidence that unlocks the confidence boost
+                    # the defect made unsafe.
+                    traded=row.get("traded", True),
+                    note=row.get("note", ""),
+                ))
+            except Exception as exc:
+                skipped += 1
+                self._unparsed_observations.append(row)
+                log.warning("observation row skipped (%s: %s): %s",
+                            type(exc).__name__, exc, str(row)[:120])
         # In one call: `record_many` had no caller anywhere in the source tree,
         # and a bulk recorder that nothing bulk-records through is not a
         # feature. This is the bulk restore it was written for.
-        self.precedent.record_many([
-            MoveObservation(
-                at=dt.datetime.fromisoformat(row["at"]),
-                event_class=row["event_class"], move=row["move"],
-                horizon_minutes=row["horizon_minutes"],
-                observed=row.get("observed", True),
-                # Older rows predate the field, and every one of them came from
-                # `settle`, after a fill. Reading them as untraded would let the
-                # self-selected history the defect produced be the very evidence
-                # that unlocks the confidence boost the defect made unsafe.
-                traded=row.get("traded", True),
-                note=row.get("note", ""),
-            )
-            for row in payload.get("observations", [])
-        ])
-        for row in payload.get("pending", []):
-            self.reflections.store(PendingDecision(
-                decision_id=row["decision_id"],
-                made_at=dt.datetime.fromisoformat(row["made_at"]),
-                direction=row["direction"], confidence=row["confidence"],
-                event_class=row["event_class"], sources=tuple(row["sources"]),
-                occ_symbol=row["occ_symbol"],
-                capability_level=row["capability_level"],
-                resolve_after=dt.datetime.fromisoformat(row["resolve_after"]),
-                carried_by=row.get("carried_by", "news"),
-                venue=row.get("venue"),
-            ))
-        for did, row in payload.get("entry", {}).items():
-            self._entry[did] = {**row,
-                                "at": dt.datetime.fromisoformat(row["at"])}
-        self._attributed.update(payload.get("attributed", {}))
+        self.precedent.record_many(observations)
+        for row in self._section(payload, "pending", list):
+            try:
+                self.reflections.store(PendingDecision(
+                    decision_id=row["decision_id"],
+                    made_at=_aware(row["made_at"]),
+                    direction=row["direction"], confidence=row["confidence"],
+                    event_class=row["event_class"],
+                    sources=tuple(row["sources"]),
+                    occ_symbol=row["occ_symbol"],
+                    capability_level=row["capability_level"],
+                    resolve_after=_aware(row["resolve_after"]),
+                    carried_by=row.get("carried_by", "news"),
+                    venue=row.get("venue"),
+                ))
+            except Exception as exc:
+                skipped += 1
+                self._unparsed_pending.append(row)
+                log.warning("pending row skipped (%s: %s): %s",
+                            type(exc).__name__, exc, str(row)[:120])
+        for did, row in self._section(payload, "entry", dict).items():
+            try:
+                if row.get("closed_at") is not None:
+                    _aware(row["closed_at"])     # refused now, not every cycle
+                self._entry[did] = {**row, "at": _aware(row["at"])}
+            except Exception as exc:
+                skipped += 1
+                self._unparsed_entry[did] = row
+                log.warning("entry row %s skipped (%s: %s)", did,
+                            type(exc).__name__, exc)
+        for occ, row in self._section(payload, "attributed", dict).items():
+            try:
+                if not isinstance(row, dict) or not {"realised",
+                                                     "fees"} <= set(row):
+                    raise ValueError("an attributed row needs realised and fees")
+                self._attributed[occ] = row
+            except Exception as exc:
+                skipped += 1
+                self._unparsed_attributed[occ] = row
+                log.warning("attributed row %s skipped (%s: %s)", occ,
+                            type(exc).__name__, exc)
+        if skipped:
+            log.error("%d row(s) of %s could not be read and were skipped. They "
+                      "are kept verbatim and written back on every save, so "
+                      "none is lost -- repair them there", skipped, self.path)
         self._restore_calibration(payload.get("calibration"))
         # And correct the record AT REST, here, where `_restate_stale_path`
         # has just withdrawn the pre-ledger figure in memory and the file on
@@ -1618,21 +1883,84 @@ class LearningLoop:
         if not path.exists():
             return None
         try:
-            return json.loads(path.read_text())
+            payload = json.loads(path.read_text())
         except Exception as exc:
             log.warning("%s unreadable: %s", path.name, exc)
             return None
+        if not isinstance(payload, dict):
+            # Parses, and is not a lessons file: `[]` raised AttributeError
+            # on the first `.get` and crash-looped the boot, with the `.bak`
+            # never consulted because the file was "readable".
+            log.warning("%s is not a lessons object (top level is %s); "
+                        "treated as unreadable", path.name,
+                        type(payload).__name__)
+            return None
+        return payload
+
+    def _section(self, payload: dict, key: str, kind: type):
+        """One section of the file, or an empty one if it has the wrong shape.
+
+        A section of the wrong container type is kept VERBATIM under
+        ``unparsed_sections`` and written back by `save`, for the same reason
+        a skipped row is: the bot does not get to decide that a record it
+        cannot read never happened.
+        """
+        raw = payload.get(key)
+        if raw is None:
+            return kind()
+        if isinstance(raw, kind):
+            return raw
+        log.error("lessons section %r is a %s, not a %s; it is kept verbatim "
+                  "and this run starts without it", key, type(raw).__name__,
+                  kind.__name__)
+        self._unparsed_sections[key] = raw
+        return kind()
 
     # ------------------------------------------------------------------ view
     def summary(self) -> dict:
+        """The loop at a glance, published as ``dashboard.learning``.
+
+        ``net_pnl`` used to be the sum of ``outcome.realised_pnl`` over every
+        usable lesson: the CONTRACT'S cumulative pool -- the 710.17-for-228.67
+        defect -- with simulator lessons summed in beside venue ones, and a
+        ``hit_rate`` of ``realised_pnl > 0`` where every other rate in this
+        package is directional (BLIND-RUN-BCD-W3, survivor 27). Money now comes
+        from the fill ledger over the GRADED tier only -- the lessons
+        `grade_paths` would measure -- and is ``None`` unless every one of them
+        joined. ``graded`` is that tier's count, and it is the count a sample
+        should be: ``usable`` is kept, meaning what it always meant, and is
+        tier-blended.
+
+        Called unguarded from `build()`, so it never raises: a ledger that
+        cannot be read leaves the money unknown, not the boot dead.
+        """
         rows = [r for r in self.reflections.resolved if r.usable_for_learning]
-        wins = [r for r in rows if r.outcome.realised_pnl > 0]
+        wins = [r for r in rows if r.outcome.was_right_directionally]
+        graded, net = None, None
+        try:
+            ledger = self.conn
+            usable = [r for r in self.withhold_cross_venue(
+                          self.reflections.resolved,
+                          self.cross_venue_artifacts(ledger))
+                      if r.usable_for_learning]
+            tiers = tier_by_path(usable, venue_of=self.recorded_venues(ledger),
+                                 ledger_tier_of=self.ledger_tiers(ledger))
+            graded_rows = [r for b in tiers.values() for r in b[GRADED]]
+            graded = len(graded_rows)
+            net_by = self.round_trip_net(ledger)
+            if net_by is not None and all(r.decision_id in net_by
+                                          for r in graded_rows):
+                net = round(sum(net_by[r.decision_id] for r in graded_rows), 2)
+        except Exception:               # a boot never dies on a summary
+            log.exception("could not tier the learning summary; its money is "
+                          "reported as unknown")
         return {
             "pending": len(self.reflections.pending),
             "resolved": len(self.reflections.resolved),
             "usable": len(rows),
+            "graded": graded,
             "hit_rate": round(len(wins) / len(rows), 3) if rows else None,
-            "net_pnl": round(sum(r.outcome.realised_pnl for r in rows), 2),
+            "net_pnl": net,
             "classes_learned": len(self.precedent.classes()),
             "calibrated": self.calibration.summary() if self.calibration else None,
         }
