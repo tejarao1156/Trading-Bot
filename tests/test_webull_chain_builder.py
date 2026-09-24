@@ -71,15 +71,22 @@ class FakeReader:
     """
 
     def __init__(self, *, listing_pages=None, answers=None, stock=None,
-                breaker: str | None = None):
+                breaker: str | None = None, unreadable_listing: bool = False):
         self.listing_pages = listing_pages or []
         self.answers = dict(answers or {})
         self.stock = stock
         self.breaker = breaker
+        # When set, `list_contracts` always returns None (an unreadable
+        # page) instead of paging `listing_pages` at all -- B2's scenario:
+        # the venue answers, but the page cannot be read, and the breaker
+        # (`self.breaker`) is separately controlled, so a test can hold it
+        # CLOSED while pages are unreadable.
+        self.unreadable_listing = unreadable_listing
         self.snapshot_calls: list[list[str]] = []
         self.list_calls: list[str | None] = []
         self.stock_calls = 0
         self.on_snapshot = None  # optional callable(batch) run before answering
+        self.on_list_contracts = None  # optional callable(pagination_key)
 
     def snapshot(self, symbols):
         self.snapshot_calls.append(list(symbols))
@@ -95,6 +102,10 @@ class FakeReader:
 
     def list_contracts(self, underlying, pagination_key):
         self.list_calls.append(pagination_key)
+        if self.on_list_contracts is not None:
+            self.on_list_contracts(pagination_key)
+        if self.unreadable_listing:
+            return None
         idx = 0 if pagination_key is None else int(pagination_key)
         if idx >= len(self.listing_pages):
             return ([], None)
@@ -275,17 +286,30 @@ def test_the_book_age_was_the_freshest_row_not_the_typical_one(tmp_path):
         "book's own age toward it instead of the typical (median) row")
 
 
-def test_a_declared_fifteen_minute_delay_was_overruled_by_a_fresher_stamp(tmp_path):
-    """A per-row MEASURED stamp is what the book is dated from, always --
-    never a venue's *declared* entitlement delay, which is metadata about a
-    tier, not a second measurement of the same instant."""
+def test_a_declared_delay_worse_than_a_fresh_stamp_was_ignored(tmp_path):
+    """N1, decided at WB-2 round 3 (design section 10): the book's age is the
+    WORSE of the measured median hot-row age and any declared delay -- not
+    the measured stamp alone, whatever the round-1 fix on this same test
+    once asserted. A venue's declared entitlement tier is evidence about
+    staleness too; a fresh-looking stamp must not silently overrule a worse
+    declared delay.
+
+    Both a call and a put at each strike, exactly like
+    ``test_the_book_age_was_the_freshest_row_not_the_typical_one``, so
+    parity can solve a spot regardless of the age question this test is
+    actually about -- otherwise the "delayed book, no live spot" refusal (a
+    different named test) would fire first and this test would never reach
+    its own assertion.
+    """
     rows, answers = [], {}
-    for strike in (95.0, 97.0, 99.0, 101.0, 103.0):
-        sym = f"TSLA261020C00{int(strike * 1000):06d}"
-        rows.append(_raw(sym))
-        answers[sym] = VendorAnswer(
-            _q(sym, "TSLA", EXPIRY, "C", strike, delta=0.50),
-            NOW - dt.timedelta(seconds=3), delay_minutes=15.0)
+    strikes = (92.0, 94.0, 96.0, 98.0, 100.0, 102.0, 104.0, 106.0, 108.0)
+    for strike in strikes:  # 9 strikes: clears parity's own MIN_PAIRS floor
+        for right in ("C", "P"):
+            sym = f"TSLA261020{right}00{int(strike * 1000):06d}"
+            rows.append(_raw(sym))
+            answers[sym] = VendorAnswer(
+                _q(sym, "TSLA", EXPIRY, right, strike, delta=0.50),
+                NOW - dt.timedelta(seconds=3), delay_minutes=15.0)
     stock = StockPrint(price=100.0, bid=99.9, ask=100.1,
                        quote_time=NOW - dt.timedelta(seconds=1))
     reader = FakeReader(listing_pages=[rows], answers=answers, stock=stock)
@@ -293,9 +317,13 @@ def test_a_declared_fifteen_minute_delay_was_overruled_by_a_fresher_stamp(tmp_pa
 
     snap = builder.fetch(NOW)
     assert snap is not None
-    assert snap.data_age_s < 10.0, (
-        f"data_age_s={snap.data_age_s:.1f}s -- the declared 15-minute delay "
-        "was applied even though every row was freshly stamped")
+    assert snap.publisher_stamped is False, (
+        "a declared delay WORSE than the measured stamp left the book "
+        "marked publisher_stamped=True")
+    assert snap.data_age_s >= 899.0, (
+        f"data_age_s={snap.data_age_s:.1f}s -- a declared 15-minute delay, "
+        "worse than the 3s-old measured stamp, was ignored in favour of "
+        "the fresher (but worse-case-wrong) measured reading")
 
 
 def test_an_unstamped_hot_book_was_reported_as_zero_age(tmp_path):
@@ -424,20 +452,45 @@ def test_a_hot_band_that_asked_nothing_was_reported_as_fully_covered(tmp_path):
     category (design section 0: a feed that answers 200 with frozen or empty
     content, reported healthy) this whole design exists to fix. A cycle whose
     selection produced no hot candidates at all is an anomaly, never a
-    legitimately fully-covered book."""
+    legitimately fully-covered book.
+
+    Asserting only ``snap is None`` is NOT enough to guard this: a listing
+    with nothing in EITHER band also refuses later, downstream, when no
+    quotable hot row carries a stamp or a declared delay -- so a guard that
+    silently treated the empty hot band as "fully covered" would still end
+    the cycle in ``None`` for the unrelated, later reason, and the test
+    would pass whether or not the guard did anything at all. A WARM-only
+    listing tells the two apart: with the guard doing its job, an empty hot
+    band refuses BEFORE the warm sweep is ever attempted, so the reader
+    is asked nothing at all this cycle.
+    """
     # A strike so far from any plausible spot that its estimated delta clears
-    # neither the hot nor the warm band, whatever COLD_IV is -- select_universe
-    # returns Universe(hot=(), warm=()) for this listing.
+    # neither the hot nor the warm band, whatever COLD_IV is.
     far_otm = _raw("TSLA261020C99999000")
+    # A second contract that DOES clear the WARM band (DTE 46-60, near spot)
+    # but never the HOT one (DTE > hot_max_dte 45) -- so `select_universe`
+    # returns an empty hot tier and a non-empty warm one for this listing.
+    warm_expiry = NOW.date() + dt.timedelta(days=50)
+    warm_only = _raw(f"TSLA{warm_expiry:%y%m%d}C00100000")
     stock = StockPrint(price=100.0, bid=99.9, ask=100.1,
                        quote_time=NOW - dt.timedelta(seconds=1))
-    reader = FakeReader(listing_pages=[[far_otm]], stock=stock)
+    reader = FakeReader(
+        listing_pages=[[far_otm, warm_only]],
+        answers={f"TSLA{warm_expiry:%y%m%d}C00100000": VendorAnswer(
+            _q(f"TSLA{warm_expiry:%y%m%d}C00100000", "TSLA", warm_expiry,
+              "C", 100.0, delta=0.50), NOW - dt.timedelta(seconds=2))},
+        stock=stock)
     builder = _builder(reader, tmp_path)
 
     snap = builder.fetch(NOW)
     assert snap is None, (
         "an empty hot band (asked_hot == 0) was shipped as a fully-covered, "
         "zero-quote book instead of refusing the cycle")
+    assert not reader.snapshot_calls, (
+        f"an empty hot band still spent {len(reader.snapshot_calls)} "
+        "snapshot request(s) on the warm sweep -- the empty-hot guard was "
+        "bypassed (defaulted to 'fully covered') rather than refusing "
+        "before the warm sweep was ever attempted")
 
 
 def test_a_cycle_that_never_cleared_coverage_never_learned_a_real_delta(
@@ -476,6 +529,43 @@ def test_a_cycle_that_never_cleared_coverage_never_learned_a_real_delta(
         "a refused cycle (coverage below the floor) cached nothing it "
         "actually answered -- the next cycle will re-estimate with the "
         "identical, too-wide COLD_IV band and can never converge")
+
+
+def test_an_omitted_vendor_delta_was_cached_as_zero_and_demoted_the_contract(
+    tmp_path,
+):
+    """G1's reader has no ``delta_known`` flag: an OMITTED vendor delta and a
+    genuinely zero delta both arrive here as ``OptionQuote.delta == 0.0``
+    (CLAUDE.md, "unknown is not zero"). Caching that 0.0 as though it were a
+    measured value would, on the NEXT cycle, estimate this same
+    near-the-money contract as though it had none of the time value it
+    actually has -- demoting or dropping a still-live, still-tradeable
+    contract for no reason but a blank field in one answer (round-3
+    architect addition N2)."""
+    strikes = (125.0, 127.0, 129.0, 131.0, 133.0)  # near spot=130, ATM
+    rows, answers = [], {}
+    for strike in strikes:
+        sym = f"TSLA{EXPIRY:%y%m%d}C00{int(strike * 1000):06d}"
+        rows.append(_raw(sym))
+        answers[sym] = VendorAnswer(
+            _q(sym, "TSLA", EXPIRY, "C", strike, delta=0.0),  # omitted field
+            NOW - dt.timedelta(seconds=2))
+    stock = StockPrint(price=130.0, bid=129.9, ask=130.1,
+                       quote_time=NOW - dt.timedelta(seconds=1))
+    reader = FakeReader(listing_pages=[rows], answers=answers, stock=stock)
+    builder = _builder(reader, tmp_path)
+
+    snap = builder.fetch(NOW)
+    assert snap is not None, (
+        "the scenario itself must produce a book (cold-start selection "
+        "uses Black-Scholes, not the cache, so an omitted vendor delta in "
+        "the ANSWER must not stop these near-the-money strikes being asked "
+        "about in the first place)")
+    assert not builder._last_delta, (
+        f"an omitted (0.0) vendor delta was cached as a measured value: "
+        f"{builder._last_delta!r} -- the next cycle's selection would "
+        "estimate this near-the-money contract as far out of the money "
+        "and demote it out of the hot band")
 
 
 def test_a_budget_truncated_warm_sweep_falsely_marked_unfetched_symbols_as_just_asked(
@@ -600,6 +690,91 @@ def test_the_cross_check_asked_webull_twice_in_one_cycle(tmp_path):
         f"a repeated fetch(now) issued new requests: {calls_after_first} -> "
         f"{calls_after_second}")
     assert second is first or second == first
+
+    # -- extension (B3, WB-2 verifier round 2): a cycle that RAISED
+    # SourceNotDue, not only one that returned a result, must also be
+    # memoised -- the router's cross-check calls every non-chosen fetcher
+    # with the identical `now`, including one that just raised.
+
+    # (i) a NOT-DUE cycle: the cold listing runs out of its request budget
+    # mid-page and raises SourceNotDue with a cursor left to resume from.
+    # Without the fix, a second same-`now` call resumes paging (and issues
+    # more `list_contracts` requests) instead of re-raising the same event.
+    listing_rows2, answers2 = [], {}
+    for strike in (95.0, 97.0, 99.0):
+        sym = f"TSLA261020C00{int(strike * 1000):06d}"
+        listing_rows2.append(_raw(sym))
+        answers2[sym] = VendorAnswer(
+            _q(sym, "TSLA", EXPIRY, "C", strike, delta=0.50),
+            NOW - dt.timedelta(seconds=2))
+    fake_clock = {"t": 0.0}
+
+    def _advance_clock(_pagination_key):
+        fake_clock["t"] += 2.0  # exceeds budget_s below after the 1st page
+
+    reader2 = FakeReader(
+        listing_pages=[listing_rows2[:1], listing_rows2[1:2],
+                      listing_rows2[2:3]],
+        answers=answers2, stock=StockPrint(
+            price=100.0, bid=99.9, ask=100.1,
+            quote_time=NOW - dt.timedelta(seconds=1)))
+    reader2.on_list_contracts = _advance_clock
+    builder2 = _builder(reader2, tmp_path / "notdue", budget_s=1.0,
+                        clock=lambda: fake_clock["t"])
+
+    with pytest.raises(SourceNotDue):
+        builder2.fetch(NOW)
+    list_calls_after_first = len(reader2.list_calls)
+    assert list_calls_after_first == 1, (
+        "the scenario itself must run the budget out after exactly one "
+        f"listing page, not {list_calls_after_first}")
+
+    with pytest.raises(SourceNotDue):
+        builder2.fetch(NOW)
+    assert len(reader2.list_calls) == list_calls_after_first, (
+        f"a repeated fetch(now) resumed cold-start listing paging: "
+        f"{list_calls_after_first} -> {len(reader2.list_calls)} "
+        "list_contracts calls -- the raised SourceNotDue was not memoised")
+
+    # (ii) a NO-SPOT cycle: the listing loads fine but the stock snapshot is
+    # unavailable and nothing is cached yet, so `_reference_spot` returns
+    # None and the cycle raises SourceNotDue. Without the fix, a second
+    # same-`now` call re-asks `stock_snapshot` (the listing is already
+    # cached in memory by then, so only the stock call differs).
+    reader3 = FakeReader(listing_pages=[listing_rows2], answers=answers2,
+                        stock=None)
+    builder3 = _builder(reader3, tmp_path / "nospot")
+
+    with pytest.raises(SourceNotDue):
+        builder3.fetch(NOW)
+    assert reader3.stock_calls == 1
+
+    with pytest.raises(SourceNotDue):
+        builder3.fetch(NOW)
+    assert reader3.stock_calls == 1, (
+        f"a repeated fetch(now) re-asked stock_snapshot ({reader3.stock_calls}"
+        " calls) instead of re-raising the memoised SourceNotDue")
+
+
+def test_an_unreadable_listing_with_a_closed_breaker_was_recorded_as_not_asked(
+    tmp_path,
+):
+    """An unreadable listing page must be a genuine, RECORDED failure when
+    the breaker is CLOSED -- raising ``SourceNotDue`` instead hides it as
+    "nothing was asked", so a Webull whose listing endpoint fails every
+    cycle, below the breaker's own threshold, would never accrue a failure
+    and would never show as degraded (design section 1, "if no listing
+    exists at all, the fetch fails honestly")."""
+    reader = FakeReader(listing_pages=[[_raw("TSLA261020C00100000")]],
+                        unreadable_listing=True, breaker=None)
+    builder = _builder(reader, tmp_path)
+
+    snap = builder.fetch(NOW)  # must NOT raise SourceNotDue
+    assert snap is None, (
+        "an unreadable listing page with a CLOSED breaker was raised as "
+        "SourceNotDue (not asked) instead of returned as None (a recorded "
+        "failure)")
+    assert reader.list_calls, "the scenario itself must have asked for a page"
 
 
 def test_an_open_breaker_was_recorded_as_a_failure(tmp_path):

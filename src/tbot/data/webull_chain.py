@@ -688,6 +688,16 @@ class WebullChainBuilder:
         self._atm_iv_by_expiry: dict[dt.date, float] = {}
         self._last_stock_print: tuple[StockPrint, dt.datetime] | None = None
 
+        # -- introspection only, for scripts/measure_webull_chain.py (design
+        # section 7's arming gate). Never read by `fetch` itself, and never
+        # part of the ChainSnapshot the router sees: `ChainSnapshot.quotes`
+        # is hot and warm rows mixed with no tag saying which is which, so a
+        # measurement that must be restricted to HOT rows (M1) or that needs
+        # last cycle's ask/answer counts (M3) has nowhere else to read them
+        # from. Set on every attempted cycle, successful or refused, so a
+        # refused cycle's coverage is still observable. --
+        self.last_cycle_stats: dict[str, Any] | None = None
+
         # -- the warm sweep cache and its staleness clock --
         self._warm_cache: dict[str, VendorQuote] = {}
         self._warm_last_asked: dict[str, dt.datetime] = {}
@@ -696,6 +706,7 @@ class WebullChainBuilder:
         # the same now asks nothing") --
         self._memo_now: dt.datetime | None = None
         self._memo_result: ChainSnapshot | None = None
+        self._memo_exc: SourceNotDue | None = None
 
     # -------------------------------------------------------------- fetch
     def fetch(self, now: dt.datetime) -> ChainSnapshot | None:
@@ -710,10 +721,24 @@ class WebullChainBuilder:
         if now.tzinfo is None:
             raise ValueError("webull chain: now must be timezone-aware")
         if self._memo_now == now:
+            if self._memo_exc is not None:
+                raise self._memo_exc
             return self._memo_result
         try:
             result = self._fetch_uncached(now)
-        except SourceNotDue:
+        except SourceNotDue as exc:
+            # Memoised too, not only a returned result: the router's own
+            # cross-check calls every non-chosen fetcher with the SAME `now`,
+            # including one that just raised `SourceNotDue` -- a cold
+            # listing that ran out of budget mid-page, or a reference spot
+            # that could not be read. Re-fetching from scratch on that second
+            # call would resume paging the listing (or re-ask the stock
+            # snapshot) all over again: Webull asked twice in one cycle,
+            # exactly the mistake this per-cycle memo exists to prevent, just
+            # reached from the failure side instead of the success side.
+            self._memo_now = now
+            self._memo_result = None
+            self._memo_exc = exc
             raise
         except Exception:
             log.exception("webull_chain: fetch failed unexpectedly; the "
@@ -721,6 +746,7 @@ class WebullChainBuilder:
             result = None
         self._memo_now = now
         self._memo_result = result
+        self._memo_exc = None
         return result
 
     def _fetch_uncached(self, now: dt.datetime) -> ChainSnapshot | None:
@@ -753,19 +779,6 @@ class WebullChainBuilder:
             [r.occ_symbol for r in universe.hot], budget_left, now,
             request_cap=None)
         asked_hot = len(universe.hot)
-        if asked_hot == 0:
-            # An empty hot band is not "nothing to cover, so call it 100%" --
-            # that is exactly the F1 failure this design exists to fix, an
-            # optimistic default standing in for missing data (CLAUDE.md
-            # "unknown is not zero"). A cycle whose selection produced no hot
-            # candidates at all is an anomaly (a listing glitch, a spot
-            # glitch, an upstream schema change per this module's own F9
-            # caveat), never a legitimately fully-covered, zero-quote book.
-            log.warning(
-                "webull_chain: hot band asked nothing (0 candidates "
-                "selected); refusing the cycle rather than reporting an "
-                "empty book as fully covered and fresh")
-            return None
         # Cache whatever was actually observed now, before the coverage
         # check below -- not only on a cycle that goes on to ship a book.
         # A cold start's COLD_IV estimate is deliberately wide (it must
@@ -778,17 +791,47 @@ class WebullChainBuilder:
         # the whole cycle also clears the coverage floor would make a
         # cycle that is repeatedly just short of it never converge: nothing
         # it fetches would ever be remembered, so the next cycle re-asks the
-        # identical, still-too-wide estimate forever.
+        # identical, still-too-wide estimate forever. Harmless (a no-op) when
+        # `hot_answers` is empty, so this runs unconditionally.
         self._update_caches(hot_answers, now, ref_spot)
         answered_hot = sum(1 for r in universe.hot
                            if r.occ_symbol in hot_answers)
-        coverage = answered_hot / asked_hot
+        # `asked_hot == 0` is NOT folded into a `0/0` division reaching a
+        # default -- that is exactly the F1 failure this design exists to
+        # fix, an optimistic default standing in for missing data (CLAUDE.md
+        # "unknown is not zero"). A cycle whose selection produced no hot
+        # candidates at all is an anomaly (a listing glitch, a spot glitch,
+        # an upstream schema change per this module's own F9 caveat), never
+        # a legitimately fully-covered, zero-quote book -- so it is scored
+        # as 0% coverage, which the floor below always refuses, rather than
+        # crashing on a division or defaulting to 100%. Doing this as ONE
+        # check (not a separate early return before this one) means an empty
+        # hot band and a partial hot band are refused by the exact same
+        # guarded path, before either ever reaches the warm sweep below --
+        # the mistake this guards against does not stop at "the final
+        # snapshot is None": a cycle that reaches the warm sweep first still
+        # spends a request nobody should have spent on an anomalous cycle.
+        coverage = (answered_hot / asked_hot) if asked_hot else 0.0
+        self.last_cycle_stats = {
+            "hot_asked": asked_hot,
+            "hot_answered": answered_hot,
+            "hot_symbols": frozenset(hot_answers),
+            "warm_asked": 0,
+            "warm_answered": 0,
+            "listing_size": len(listing),
+        }
         if coverage < self._hot_min_coverage:
-            log.warning(
-                "webull_chain: hot coverage %.0f%% (%d/%d) below the %.0f%% "
-                "floor; refusing the cycle rather than shipping a partial "
-                "book", coverage * 100, answered_hot, asked_hot,
-                self._hot_min_coverage * 100)
+            if asked_hot == 0:
+                log.warning(
+                    "webull_chain: hot band asked nothing (0 candidates "
+                    "selected); refusing the cycle rather than reporting "
+                    "an empty book as fully covered and fresh")
+            else:
+                log.warning(
+                    "webull_chain: hot coverage %.0f%% (%d/%d) below the "
+                    "%.0f%% floor; refusing the cycle rather than shipping "
+                    "a partial book", coverage * 100, answered_hot,
+                    asked_hot, self._hot_min_coverage * 100)
             return None
 
         warm_targets = self._stalest_first(
@@ -813,6 +856,8 @@ class WebullChainBuilder:
         self._warm_cache.update(warm_answers)
         self._prune_warm_cache(frozenset(r.occ_symbol for r in universe.warm),
                                now)
+        self.last_cycle_stats["warm_asked"] = len(warm_asked)
+        self.last_cycle_stats["warm_answered"] = len(warm_answers)
 
         # `hot_answers` was already cached above, before the coverage check.
         # The warm cache is re-run through here every cycle (not just when
@@ -827,9 +872,8 @@ class WebullChainBuilder:
         stamps = [a.quote_time for a in quotable_hot if a.quote_time is not None]
         if stamps:
             snapshot_ts = _median_ts(stamps)
-            publisher_stamped = True
-            assumed_delay_s = 0.0
-            self._log_delay_contradiction(quotable_hot, snapshot_ts, ingest_ts)
+            publisher_stamped, assumed_delay_s = self._worse_of_measured_and_declared(
+                quotable_hot, snapshot_ts, ingest_ts)
         else:
             # No quotable hot row carries a vendor quote_time at all.
             # `snapshot_ts = ingest_ts` with `publisher_stamped=True` would
@@ -999,7 +1043,20 @@ class WebullChainBuilder:
         for sym, ans in answers.items():
             q = ans.quote
             observed_at = ans.quote_time or now
-            if q.delta == q.delta:  # not NaN
+            # `q.delta == q.delta` excludes NaN. `q.delta != 0.0` excludes
+            # the reader's own "field omitted" sentinel (CLAUDE.md, "unknown
+            # is not zero"): G1's reader builds `delta=_f(row, "delta") or
+            # 0.0` with no `delta_known` flag, so an omitted vendor delta and
+            # a genuinely-zero delta are indistinguishable at this boundary
+            # -- and a real option's delta is never exactly 0.0 while it has
+            # any time value. Caching the sentinel would let ONE cycle's
+            # missing field silently demote a still-near-the-money contract
+            # out of the hot band on the NEXT cycle (`_estimate_delta` prefers
+            # a fresh cache entry over its own Black-Scholes estimate). Not
+            # caching it at all -- rather than caching it as "unknown" some
+            # other way -- is enough: `_estimate_delta` already falls back to
+            # Black-Scholes cleanly when nothing is cached.
+            if q.delta == q.delta and q.delta != 0.0:
                 self._last_delta[sym] = (q.delta, observed_at)
         # At-the-money implied volatility per expiry, from whatever this cycle
         # answered *near the reference spot* -- used only to estimate a delta
@@ -1021,23 +1078,45 @@ class WebullChainBuilder:
             if median > 0:
                 self._atm_iv_by_expiry[expiry] = median
 
-    def _log_delay_contradiction(
+    def _worse_of_measured_and_declared(
         self, quotable_hot: list[VendorQuote], snapshot_ts: dt.datetime,
         ingest_ts: dt.datetime,
-    ) -> None:
+    ) -> tuple[bool, float]:
+        """``(publisher_stamped, assumed_delay_s)`` for a hot book that DOES
+        carry a measured stamp.
+
+        N1, decided at WB-2 round 3 (design section 10): the book's age is
+        the WORSE of the measured median hot-row age and any declared delay
+        -- conservative by design, because a vendor's declared entitlement
+        tier is evidence about staleness too, not merely "metadata about a
+        tier" to be overruled by a fresher-looking stamp. With no declared
+        delay present, the measured age stands alone.
+
+        Returned as ``(publisher_stamped, assumed_delay_s)`` rather than a
+        bare age so the caller's existing ``data_age_s`` formula --
+        ``measured if publisher_stamped else measured + assumed_delay_s``,
+        the same one every other source in ``chain.py`` uses -- reproduces
+        the worse-of value without a second, divergent age formula living
+        here. When the declared reading is the worse one, ``assumed_delay_s``
+        is set to exactly the amount BY WHICH it exceeds the measured age, so
+        ``measured + assumed_delay_s == declared_delay_s`` -- the worse
+        figure -- while ``snapshot_ts`` itself stays the true measured stamp
+        (never fabricated), for every other reader of it: R9's per-row
+        scoring, the spot-parity instant, and this book's own log line.
+        """
         delays = [a.delay_minutes for a in quotable_hot
                   if a.delay_minutes is not None]
         if not delays:
-            return
+            return True, 0.0
         declared_delay_s = statistics.median(delays) * 60.0
-        declared_implied = ingest_ts - dt.timedelta(seconds=declared_delay_s)
-        gap = abs((snapshot_ts - declared_implied).total_seconds())
-        if gap > 60.0:
-            log.warning(
-                "webull_chain: measured stamp and declared delay disagree by "
-                "%.0fs (measured age %.0fs, declared %.0fs); the measured "
-                "stamp is what the book carries", gap,
-                (ingest_ts - snapshot_ts).total_seconds(), declared_delay_s)
+        measured_age_s = max(0.0, (ingest_ts - snapshot_ts).total_seconds())
+        if declared_delay_s <= measured_age_s:
+            return True, 0.0
+        log.warning(
+            "webull_chain: declared delay (%.0fs) is WORSE than the "
+            "measured stamp age (%.0fs); the declared reading is what the "
+            "book carries (N1, worse-of)", declared_delay_s, measured_age_s)
+        return False, declared_delay_s - measured_age_s
 
     # -------------------------------------------------------- reference spot
     def _reference_spot(
@@ -1173,8 +1252,23 @@ class WebullChainBuilder:
                 self._cold_cursor = cursor
                 self._cold_partial_raw = pages_raw
                 self._cold_page_n = page_n
-                raise SourceNotDue(
-                    f"webull listing: page {page_n} could not be read")
+                # An unreadable page is "nothing was asked" (SourceNotDue)
+                # ONLY when the breaker just opened because of it -- raising
+                # SourceNotDue unconditionally hides a listing endpoint that
+                # fails every cycle while staying under the breaker's own
+                # threshold: it would never earn a recorded failure, and the
+                # router (and health) would never see it as degraded. A
+                # closed breaker with an unreadable page is a genuine,
+                # recorded failure instead: return `None`, exactly like any
+                # other read the reader could not make sense of.
+                reason = self._reader.breaker_reason()
+                if reason is not None:
+                    raise SourceNotDue(reason)
+                log.warning(
+                    "webull_chain: listing page %d could not be read and "
+                    "the breaker is not open; recording a failure rather "
+                    "than a not-due skip", page_n)
+                return None
             rows_raw, cursor = result
             pages_raw = [*pages_raw, *rows_raw]
             page_n += 1
