@@ -359,6 +359,93 @@ def test_a_partial_answer_was_filled_from_another_source(tmp_path):
         "exercising the partial-coverage path at all")
 
 
+def test_a_hot_band_that_asked_nothing_was_reported_as_fully_covered(tmp_path):
+    """``asked_hot == 0`` must never divide to a default 100% coverage and
+    ship a zero-quote book stamped fresh (``data_age_s`` 0) and
+    ``publisher_stamped=True`` -- that reproduces exactly the F1 failure
+    category (design section 0: a feed that answers 200 with frozen or empty
+    content, reported healthy) this whole design exists to fix. A cycle whose
+    selection produced no hot candidates at all is an anomaly, never a
+    legitimately fully-covered book."""
+    # A strike so far from any plausible spot that its estimated delta clears
+    # neither the hot nor the warm band, whatever COLD_IV is -- select_universe
+    # returns Universe(hot=(), warm=()) for this listing.
+    far_otm = _raw("TSLA261020C99999000")
+    stock = StockPrint(price=100.0, bid=99.9, ask=100.1,
+                       quote_time=NOW - dt.timedelta(seconds=1))
+    reader = FakeReader(listing_pages=[[far_otm]], stock=stock)
+    builder = _builder(reader, tmp_path)
+
+    snap = builder.fetch(NOW)
+    assert snap is None, (
+        "an empty hot band (asked_hot == 0) was shipped as a fully-covered, "
+        "zero-quote book instead of refusing the cycle")
+
+
+def test_a_budget_truncated_warm_sweep_falsely_marked_unfetched_symbols_as_just_asked(
+    tmp_path,
+):
+    """A warm symbol sliced into this cycle's target list but never actually
+    dispatched to the reader (the budget ran out first) must not be stamped
+    into ``_warm_last_asked`` -- doing so makes :meth:`WebullChainBuilder.
+    _stalest_first`'s ordering stop distinguishing "genuinely just fetched"
+    from "merely considered", and the unreached tail is silently,
+    indefinitely starved: it never gets a warm-cache entry, so
+    ``WARM_MAX_AGE_S`` (which only prunes rows that were once cached) never
+    flags the gap either (design section 1, "a full sweep takes about 5
+    cycles")."""
+    rows, answers = [], {}
+    # A handful of near-the-money, near-dated contracts so the hot band is
+    # non-empty (this test is about the WARM bookkeeping, not the separate
+    # asked_hot==0 refusal) -- one batch's worth, so it always gets fully
+    # asked before the budget is spent on the warm sweep below.
+    for strike in (125, 127, 129, 131, 133):
+        sym = f"TSLA{EXPIRY:%y%m%d}C00{strike * 1000:06d}"
+        rows.append(_raw(sym))
+        answers[sym] = VendorAnswer(
+            _q(sym, "TSLA", EXPIRY, "C", float(strike), delta=0.50),
+            NOW - dt.timedelta(seconds=2))
+    # 60 far-OTM-but-not-too-far strikes, 50-60 DTE: outside the hot band
+    # (max_dte 45) so every one lands in warm only, and close enough to spot
+    # that the flat-vol cold estimate safely clears the warm delta band
+    # regardless of the exact volatility guess.
+    warm_expiry = NOW.date() + dt.timedelta(days=50)  # > hot_max_dte(45), <= warm_max_dte(60)
+    warm_syms: set[str] = set()
+    for strike in range(100, 160):  # 60 strikes near spot=130
+        sym = f"TSLA{warm_expiry:%y%m%d}C00{strike * 1000:06d}"
+        rows.append(_raw(sym))
+        warm_syms.add(sym)
+        answers[sym] = VendorAnswer(
+            _q(sym, "TSLA", warm_expiry, "C", float(strike), delta=0.40),
+            NOW - dt.timedelta(seconds=2))
+    stock = StockPrint(price=130.0, bid=129.9, ask=130.1,
+                       quote_time=NOW - dt.timedelta(seconds=1))
+    reader = FakeReader(listing_pages=[rows], answers=answers, stock=stock)
+
+    # Each snapshot batch "costs" 0.3s of the fake clock. The hot band (one
+    # batch of 5) always clears; a 0.8s budget then lets exactly one of the
+    # (at least three) warm batches out before the next batch's pre-request
+    # budget_left() check trips.
+    clock = {"t": 0.0}
+    reader.on_snapshot = lambda _b: clock.__setitem__("t", clock["t"] + 0.3)
+    builder = _builder(reader, tmp_path, budget_s=0.8, clock=lambda: clock["t"],
+                       warm_requests_per_cycle=10)
+
+    snap = builder.fetch(NOW)
+    assert snap is not None, "the scenario refused the cycle before reaching the warm sweep"
+
+    dispatched = {s for batch in reader.snapshot_calls for s in batch}
+    never_dispatched = set(answers) - dispatched
+    assert never_dispatched, (
+        "the scenario needs at least one warm symbol the budget cut off "
+        "before it was ever dispatched, or this test proves nothing")
+    falsely_marked = never_dispatched & set(builder._warm_last_asked)
+    assert not falsely_marked, (
+        f"{len(falsely_marked)} warm symbols were never asked about but "
+        f"were stamped into _warm_last_asked as though they had been: "
+        f"{sorted(falsely_marked)[:5]}")
+
+
 def test_the_cross_check_asked_webull_twice_in_one_cycle(tmp_path):
     """A second ``fetch(now)`` with the identical ``now`` -- the router's own
     cross-check -- must ask nothing new. Comparing a 3-second-old book against
@@ -474,6 +561,41 @@ def test_the_listing_was_refetched_on_every_restart(tmp_path):
         "the restarted builder is still serving yesterday's contracts")
 
 
+def test_a_stale_same_day_listing_was_never_refreshed_intraday(tmp_path):
+    """``LISTING_MAX_AGE_S``'s own docstring promises a listing loaded before
+    the open does not go the whole session without seeing a contract added
+    intraday. Once the persisted listing is older than that ceiling, even on
+    today's own market date, the builder must actually page a fresh listing
+    -- not silently keep serving the stale one because its market date
+    already reads "today"."""
+    open_now = dt.datetime(2026, 9, 24, 13, 30, tzinfo=dt.UTC)
+    original_row = _raw("TSLA261020C00100000")
+    reader = FakeReader(listing_pages=[[original_row]])
+    builder = _builder(reader, tmp_path, listing_max_age_s=3600.0)
+
+    rows1 = builder._ensure_listing(open_now, lambda: 10.0)
+    assert {r.occ_symbol for r in rows1} == {"TSLA261020C00100000"}
+    calls_before = len(reader.list_calls)
+
+    # 5.5 hours later, same market date, past the 1-hour max age -- and the
+    # venue now lists one more contract.
+    later_now = open_now + dt.timedelta(hours=5.5)
+    new_row = _raw("TSLA261020C00110000")
+    reader.listing_pages = [[original_row, new_row]]
+
+    rows2 = None
+    for _ in range(10):  # _WARM_LISTING_PAGES_PER_CYCLE=2/cycle; one page here
+        rows2 = builder._ensure_listing(later_now, lambda: 10.0)
+
+    assert len(reader.list_calls) > calls_before, (
+        "a listing older than LISTING_MAX_AGE_S, but on today's own market "
+        "date, was served without the venue ever being asked for a refresh")
+    assert {r.occ_symbol for r in rows2} == {
+        "TSLA261020C00100000", "TSLA261020C00110000"}, (
+        "an intraday-stale listing was still being served unrefreshed, or "
+        "the refresh never picked up the newly listed contract")
+
+
 # =========================================================== G2 acceptance
 def test_a_full_cold_start_and_warm_sweep_reproduce_the_measured_book(
     chain_bytes,
@@ -483,18 +605,22 @@ def test_a_full_cold_start_and_warm_sweep_reproduce_the_measured_book(
     cycles for one full warm sweep, and check the assembled book against the
     facts the design measured on that same book (F2-F4).
 
-    **One honestly-stated deviation.** The design's F3 asks for the flip
-    within $2 of $343.53. This implementation, run against this fixture,
-    measures $2.39 -- the flip moves by an extra $0.39 that the design's own
-    (oracle-delta) measurement did not pay. Traced: 40 of 992 "both legs"
-    contracts are never selected into either tier, and 18 of those 40 are the
-    single day's 2026-09-04 (next-day) expiry -- the same one-day-out, most
-    delta-sensitive contract that set :data:`COLD_IV` in the first place.
-    Estimating a delta from a flat assumed volatility is inherently worse
-    than reading the vendor's own (skewed) one, and that gap concentrates
-    exactly where the estimate is least stable. It is reported here rather
-    than narrowed by construction, per CLAUDE.md's "report what was measured
-    and say when something was not verified".
+    **The flip gate is the design's own number, not a widened one.** An
+    earlier version of this test loosened the $2 bound (design section 6,
+    "within $2 of $343.53") to $3, because a flat-volatility cold-start delta
+    estimate placed 40 of 992 "both legs" contracts outside every tier (18 of
+    them the single most delta-sensitive next-day-expiry contract), which
+    moved the reconstructed flip an extra $0.39 past the design's gate.
+    Loosening the test to match what the code happened to do, instead of
+    fixing the code or getting the design's number revised, is exactly what
+    CLAUDE.md warns against ("a test that passed with the defect
+    reinstated"). The actual fix is in :data:`~tbot.data.webull_chain.
+    SelectionBand.warm_delta_min`'s docstring: the warm band's floor is
+    measured down to 0.01 (from the recorded 0.02) by the same
+    sweep-and-measure discipline as :data:`COLD_IV`, which lets enough of
+    those 40 contracts back into the warm tier -- and therefore lets a real
+    vendor delta for them get observed and cached on the next cycle -- to
+    clear the $2 gate outright.
     """
     ingest_ts = dt.datetime(2026, 9, 3, 13, 48, 30, tzinfo=dt.UTC)
     full = parse_cboe(chain_bytes, ingest_ts=ingest_ts)
@@ -558,10 +684,10 @@ def test_a_full_cold_start_and_warm_sweep_reproduce_the_measured_book(
     baseline_flip = zero_gamma_level(gamma_profile(full, asof))
     my_flip = zero_gamma_level(gamma_profile(result, asof))
     assert baseline_flip is not None and my_flip is not None
-    # See the docstring above: $2 is the design's oracle-delta measurement;
-    # $3 is what this estimation-based implementation actually achieves,
-    # stated and bounded rather than silently widened without comment.
-    assert abs(my_flip - baseline_flip) <= 3.0, (
+    # The design's own gate (section 6): within $2 of the oracle-delta flip,
+    # not a bound loosened to match whatever this implementation happened to
+    # measure. See the docstring above.
+    assert abs(my_flip - baseline_flip) <= 2.0, (
         f"flip {my_flip:.2f} vs baseline {baseline_flip:.2f}, a "
         f"{abs(my_flip - baseline_flip):.2f} gap")
 

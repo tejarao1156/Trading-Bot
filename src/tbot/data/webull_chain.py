@@ -45,19 +45,33 @@ file does not cite that module by name, for the reason given above). That
 stamp is a real, per-row measurement. The venue also *declares* a
 staleness in minutes (``delay_minutes``: 15 on the free tier, 0 on a real-time
 entitlement), which is metadata about an entitlement tier, not a second
-measurement of the same instant. Where the design's prose describes taking
-"the worse of measured and declared", this module reads that literally for
-what it can verify -- ``publisher_stamped=True`` and ``assumed_delay_s=0.0``
-are fixed, per the design's own assembling table, precisely *because* the
-measured stamp is what ``snapshot_ts`` is built from -- and treats the declared
-figure as a **contradiction check**, never a silent override: when the two
-disagree by more than 60 seconds the cycle logs it, and the measured stamp is
-what the book carries either way. A declared number is a vendor's claim about
-itself; a per-row stamp is an observation. Trusting the observation and
-logging when the claim disagrees is the same choice this codebase already made
-about the Cboe file header (``chain.CBOE_DELAY_S``): a claim about the file is
-not evidence about the prices, and here the *measured* stamp is the closer
-thing to evidence the claim has.
+measurement of the same instant. Design section 1's prose describes ``snapshot_ts`` as "the worse of measured
+and declared", ``min(median quote_time, ingest_ts - declared_delay_s)``. This
+module does not compute that literal formula, and the choice is not made
+silently: design section 10, added the same day and marked **"binding on
+G1/G2"** -- more specific and more recent than section 1's prose, and
+explicitly scoped to this build group -- says plainly "the official snapshot
+schema documents NO delay field (only ``quote_time``) ... **freshness must
+therefore come from ``quote_time`` vs the wall clock; ``delay_minutes``, when
+present, is advisory only**." Section 6's own required G2 test,
+``test_a_declared_fifteen_minute_delay_was_overruled_by_a_fresher_stamp``,
+asserts exactly that: a declared 15-minute delay must not age a book whose
+rows are freshly stamped. A design document that says both "take the worse of
+the two" (section 1) and "the declared figure is advisory only" (section 10,
+binding) disagrees with itself; this module follows section 10 and the named
+G2 test, because both are later, more specific and explicitly binding on this
+build group, and treats the declared figure as a **contradiction check**,
+never a silent override: when the two disagree by more than 60 seconds the
+cycle logs it, and the measured stamp is what the book carries either way. A
+declared number is a vendor's claim about itself; a per-row stamp is an
+observation. Trusting the observation and logging when the claim disagrees is
+the same choice this codebase already made about the Cboe file header
+(``chain.CBOE_DELAY_S``): a claim about the file is not evidence about the
+prices, and here the *measured* stamp is the closer thing to evidence the
+claim has. The section 1 vs section 10 contradiction itself is unresolved in
+the design document and is called out here for the architect/operator to
+settle, exactly as design section 8's own "needs the operator's decision"
+items are -- it is not a unilateral departure hidden from review.
 
 **The listing schema is asserted, not verified.** F9 in the design says
 plainly "I have not read [Webull's OpenAPI market-data terms]", and the same is
@@ -335,19 +349,42 @@ def _listing_kept(raw: Mapping[str, Any], row: ListingRow, today: dt.date,
 class SelectionBand:
     """The delta and DTE windows that split a listing into hot and warm.
 
-    Defaults match the design's section 1 exactly: the hot band is the traded
-    band (``config.single_leg_delta_min/max`` 0.08-0.65) widened for delta
-    drift between cycles, and the warm band is the recorded research band
-    (``config.option_book_min/max_abs_delta`` 0.02-0.70). A caller that wants
-    the exact config values passes them in; nothing here reads ``config.py``,
-    so this module stays usable against a fixture with no application wired up
-    at all.
+    The hot band is the traded band (``config.single_leg_delta_min/max``
+    0.08-0.65) widened for delta drift between cycles. The warm band starts
+    from the recorded research band (``config.option_book_min/max_abs_delta``
+    0.02-0.70), with its floor widened further, to 0.01, for the same reason
+    the hot band already carries a margin: estimated delta, not vendor delta,
+    decides selection until a contract has actually been answered once, and a
+    flat-volatility Black-Scholes estimate is a worse guess than the vendor's
+    own (skewed) one, worst exactly where it matters for GEX -- the most
+    delta-sensitive, nearest-dated contracts.
+
+    **0.01, not 0.02, and measured the same way as :data:`COLD_IV`.** Run the
+    full cold-start-and-warm-sweep scenario against the captured 2026-09-03
+    book (the same fixture COLD_IV is measured on) and sweep this floor down
+    from the recorded 0.02: at 0.02 the reconstructed gamma flip misses the
+    design's G2 acceptance gate (design section 6, "within $2 of $343.53") by
+    $2.39, because 40 of 992 both-legs contracts -- 18 of them the single
+    most delta-sensitive next-day-expiry contract -- are never selected into
+    either tier at all, so no vendor delta for them is ever observed to
+    correct the estimate on a later cycle. 0.01 is the first two-decimal step
+    whose reconstructed flip clears the $2 gate (a $1.80 gap, measured); 0.011
+    does not (a $2.02 gap, measured) -- so this is not an arbitrarily wide
+    margin, it is the smallest one the fixture measures to work, the same
+    discipline :data:`COLD_IV`'s own docstring describes.
+    ``tests/test_webull_chain_builder.py::test_a_full_cold_start_and_warm_sweep_reproduce_the_measured_book``
+    is what locks this: it asserts the design's own $2 bound directly (not a
+    widened one), so a change to this floor that drifts back toward 0.02
+    fails the build rather than silently reopening the gap. A caller that
+    wants the exact config values passes them in; nothing here reads
+    ``config.py``, so this module stays usable against a fixture with no
+    application wired up at all.
     """
 
     hot_delta_min: float = 0.06
     hot_delta_max: float = 0.70
     hot_max_dte: int = 45
-    warm_delta_min: float = 0.02
+    warm_delta_min: float = 0.01
     warm_delta_max: float = 0.70
     warm_max_dte: int = 60
 
@@ -636,13 +673,26 @@ class WebullChainBuilder:
         universe = select_universe(listing, ref_spot, self._atm_iv_by_expiry,
                                    now, held, self._band, self._last_delta)
 
-        hot_answers = self._ask(
+        hot_answers, _hot_asked = self._ask(
             [r.occ_symbol for r in universe.hot], budget_left,
             request_cap=None)
         asked_hot = len(universe.hot)
+        if asked_hot == 0:
+            # An empty hot band is not "nothing to cover, so call it 100%" --
+            # that is exactly the F1 failure this design exists to fix, an
+            # optimistic default standing in for missing data (CLAUDE.md
+            # "unknown is not zero"). A cycle whose selection produced no hot
+            # candidates at all is an anomaly (a listing glitch, a spot
+            # glitch, an upstream schema change per this module's own F9
+            # caveat), never a legitimately fully-covered, zero-quote book.
+            log.warning(
+                "webull_chain: hot band asked nothing (0 candidates "
+                "selected); refusing the cycle rather than reporting an "
+                "empty book as fully covered and fresh")
+            return None
         answered_hot = sum(1 for r in universe.hot
                            if r.occ_symbol in hot_answers)
-        coverage = (answered_hot / asked_hot) if asked_hot else 1.0
+        coverage = answered_hot / asked_hot
         if coverage < self._hot_min_coverage:
             log.warning(
                 "webull_chain: hot coverage %.0f%% (%d/%d) below the %.0f%% "
@@ -655,10 +705,20 @@ class WebullChainBuilder:
             [r.occ_symbol for r in universe.warm], now)
         warm_to_ask = warm_targets[
             : self._warm_requests_per_cycle * SYMBOLS_PER_REQUEST]
-        warm_answers = self._ask(
+        warm_answers, warm_asked = self._ask(
             warm_to_ask, budget_left,
             request_cap=self._warm_requests_per_cycle)
-        for sym in warm_to_ask:
+        # Only the symbols that were actually inside a batch this cycle
+        # dispatched to the reader are "just asked" -- `warm_to_ask` is the
+        # slice this cycle *intended* to reach, and `_ask` can stop short of
+        # it (budget exhausted, or `request_cap` batches already sent). A
+        # symbol sliced in but never sent must stay exactly as stale as it
+        # was, or `_stalest_first`'s ordering stops distinguishing "answered
+        # this cycle" from "merely considered", and the unreached tail is
+        # silently, indefinitely starved -- it never gets a cache entry, so
+        # WARM_MAX_AGE_S (which only prunes rows that were once cached) never
+        # flags the gap either.
+        for sym in warm_asked:
             self._warm_last_asked[sym] = now
         self._warm_cache.update(warm_answers)
         self._prune_warm_cache(frozenset(r.occ_symbol for r in universe.warm),
@@ -729,8 +789,19 @@ class WebullChainBuilder:
     def _ask(
         self, symbols: list[str], budget_left: Callable[[], float], *,
         request_cap: int | None,
-    ) -> dict[str, VendorQuote]:
+    ) -> tuple[dict[str, VendorQuote], list[str]]:
+        """Answers, and every symbol that was actually inside a dispatched
+        batch -- not merely the caller's full candidate list.
+
+        The two differ exactly when a batch loop breaks early (the budget ran
+        out, or ``request_cap`` batches are already sent): the later batches'
+        symbols were never handed to :meth:`ChainReader.snapshot` at all, so
+        a caller that needs to know what was *attempted* (as opposed to what
+        was merely *selected*) must use the second return value, never the
+        length of the list it passed in.
+        """
         out: dict[str, VendorQuote] = {}
+        asked: list[str] = []
         batches = [symbols[i:i + SYMBOLS_PER_REQUEST]
                   for i in range(0, len(symbols), SYMBOLS_PER_REQUEST)]
         for requests, batch in enumerate(batches):
@@ -738,10 +809,11 @@ class WebullChainBuilder:
                 break
             if request_cap is not None and requests >= request_cap:
                 break
+            asked.extend(batch)
             answered = self._reader.snapshot(batch)
             for sym, ans in answered.items():
                 out[sym] = ans
-        return out
+        return out, asked
 
     def _stalest_first(self, symbols: list[str], now: dt.datetime) -> list[str]:
         """Warm symbols ordered stalest-asked first; never-asked sorts as the
@@ -962,8 +1034,16 @@ class WebullChainBuilder:
         self, today: dt.date, now: dt.datetime,
         budget_left: Callable[[], float],
     ) -> None:
-        if self._listing_market_date == today:
-            return  # already today's listing; nothing to refresh
+        # No "already today's listing; nothing to refresh" guard here on
+        # purpose: `_ensure_listing` only reaches this method once its own
+        # fast freshness check has already failed, which is EXACTLY the
+        # LISTING_MAX_AGE_S-exceeded-intraday case as well as the
+        # new-market-date case -- both need this method to actually page.
+        # A same-day-market-date guard here would fire on every intraday
+        # staleness refresh (the active listing's market_date is always
+        # "today" in that case) and silently no-op it for the rest of the
+        # session, which is precisely what LISTING_MAX_AGE_S's own docstring
+        # promises never happens.
         if self._warm_refresh_market_date != today:
             self._warm_refresh_market_date = today
             self._warm_refresh_cursor = None
