@@ -67,6 +67,7 @@ __all__ = [
     "Readiness",
     "assess_readiness",
     "breakeven_win_rate",
+    "trades_needed",
 ]
 
 MIN_TRADING_DAYS = 15
@@ -358,6 +359,24 @@ def assess_readiness(
             f"Wilson lower bound {lo:.1%} does not clear the {breakeven:.1%} "
             f"breakeven win rate (point estimate {win_rate:.1%})")
 
+    # How many trades this edge needs before a sample can resolve it, said
+    # beside the verdict. `trades_needed` carried this argument since it was
+    # written and nothing called it, so a READY on thirty trades never
+    # mentioned that telling 60% from 50% takes about 194. A note rather than a
+    # failure: the Wilson bound above is the gate, and a caveat that could
+    # refuse a verdict would be a second, stricter gate nobody designed. Same
+    # Sidak alpha as the bound, so a searched result is held to the same claim.
+    if breakeven is not None and win_rate > breakeven:
+        k = max(1, int(n_trials))
+        needed = trades_needed(win_rate, breakeven,
+                               alpha=1.0 - 0.95 ** (1.0 / k))
+        if needed is not None and n < needed:
+            notes.append(
+                f"telling a {win_rate:.1%} win rate from the {breakeven:.1%} "
+                f"breakeven takes about {needed:,} trades at 80% power; this "
+                f"sample has {n}, so it can resolve only an edge larger than "
+                f"the one it shows")
+
     # Drawdown is a fraction *of capital*, so the curve has to start at the
     # account's equity rather than at zero. Built from cumulative profit alone
     # it reported 0.0 for a book that lost $2,400 before recovering: with no
@@ -461,18 +480,23 @@ def assess_readiness(
 
 
 def trades_needed(true_rate: float, baseline: float = 0.5,
-                  power: float = 0.80, alpha: float = 0.05) -> int:
+                  power: float = 0.80, alpha: float = 0.05) -> int | None:
     """How many trades it takes to tell ``true_rate`` from ``baseline``.
 
     The arithmetic that decides what a two-week run can establish, and the
     answer is almost always "not this". At a true 55% against a 50% baseline it
     takes roughly 780 trades; at 52% it takes about 4,900. Thirty trades can
     only detect an edge so large that nobody would need statistics to see it.
+
+    Returns None when no finite number of trades answers: a true rate equal to
+    the baseline can never be told from it, and a rate outside (0, 1) is not a
+    rate. It used to return 0 for both, which reads as "nothing to collect" --
+    the opposite of "never detectable". Unknown is not zero.
     """
     from tbot.research.option_backtest import _normal_quantile
 
     if not 0 < true_rate < 1 or not 0 < baseline < 1 or true_rate == baseline:
-        return 0
+        return None
     z_a = _normal_quantile(1.0 - alpha / 2.0)
     z_b = _normal_quantile(power)
     p0, p1 = baseline, true_rate
