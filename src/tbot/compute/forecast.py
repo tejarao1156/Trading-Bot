@@ -44,9 +44,12 @@ import math
 import statistics
 from dataclasses import dataclass
 
+from tbot.data.bars import Bar, BarSeries
+
 __all__ = [
     "COVERAGE",
     "HORIZONS",
+    "NOMINALS",
     "Band",
     "MissReason",
     "band_for",
@@ -56,7 +59,20 @@ __all__ = [
 ]
 
 HORIZONS: tuple[float, ...] = (5.0, 15.0, 30.0, 60.0)
-"""Minutes ahead the model is fitted for. Anything else is interpolated."""
+"""Minutes ahead the model is fitted for.
+
+A horizon between two of these is interpolated and claims no coverage. One
+outside them gets no band at all: clamping it to the edge multiplier printed a
+240-minute band as wide as the 60-minute one and labelled it "held 77.4% out of
+sample", a measurement that was made for a different horizon.
+"""
+
+NOMINALS: tuple[float, ...] = (0.80, 0.90)
+"""The coverage levels the multipliers were fitted for, and the only ones served.
+
+Any other level used to fall through to one of these two multipliers while
+printing the level that was asked for: 0.95 and 0.90 gave the same +/-1.51% band.
+"""
 
 _K: dict[float, tuple[float, float]] = {
     5.0: (11.2, 15.1),
@@ -146,9 +162,17 @@ def trailing_volatility(closes: list[float]) -> float | None:
     return vol if vol > 0 else None
 
 
-def _k(horizon_min: float, nominal: float) -> tuple[float, float | None]:
-    """The multiplier for a horizon, interpolating between fitted points."""
-    idx = 0 if nominal <= 0.85 else 1
+def _k(horizon_min: float, nominal: float
+       ) -> tuple[float | None, float | None]:
+    """The multiplier for a horizon, interpolating between fitted points.
+
+    ``(None, None)`` for a nominal that was never fitted or a horizon outside
+    the fitted range: neither has a multiplier, and neither has a coverage.
+    """
+    idx = next((i for i, n in enumerate(NOMINALS)
+                if math.isclose(nominal, n, abs_tol=1e-9)), None)
+    if idx is None or not HORIZONS[0] <= horizon_min <= HORIZONS[-1]:
+        return None, None
     if horizon_min in _K:
         return _K[horizon_min][idx], COVERAGE[horizon_min][idx]
     lo = max((h for h in HORIZONS if h <= horizon_min), default=HORIZONS[0])
@@ -172,6 +196,8 @@ def band_for(*, spot: float, volatility: float, horizon_min: float = 5.0,
     if horizon_min <= 0:
         return None
     k, realised = _k(float(horizon_min), float(nominal))
+    if k is None:
+        return None
     frac = k * volatility
     return Band(spot=float(spot), horizon_min=float(horizon_min),
                 low=spot * (1 - frac), high=spot * (1 + frac),
@@ -240,19 +266,49 @@ def forecast_from_bars(bars, *, now: dt.datetime | None = None,
                        interval_s: float | None = None) -> Band | None:
     """Convenience: a band from a bar series the bot already holds.
 
-    ``bars`` is anything with ``.close`` per element -- the live
-    ``BarSeries.bars`` satisfies it. Returns ``None`` when the series is too
-    short to measure, which is the correct answer early in a session rather
-    than a band built on three bars.
+    ``bars`` is the live ``BarSeries.bars``, or the series itself. Returns
+    ``None`` when the series is too short to measure, which is the correct
+    answer early in a session rather than a band built on three bars, and when
+    the elements are not timestamped :class:`Bar` rows, because a series that
+    cannot be session-filtered cannot be measured the way the model was.
+
+    **The volatility is measured the way the coverage was.** The multipliers
+    were verified on 1-minute movement inside the regular session, so the
+    series is prepared exactly as ``read_regime`` prepares it before it is
+    differenced: regular session only, the forming bar dropped, and the
+    overnight gaps removed. Taken over the raw 5-day window instead, every
+    overnight gap counted as one five-minute move; on the captured
+    2026-08-31..09-04 series that read 0.000858 against 0.000787, a band 9%
+    wider than the model's, still labelled with the fitted model's coverage.
+
+    ``now`` decides which bar has closed and must be timezone-aware; it
+    defaults to the current instant, which is what the live cycle wants.
+
+    ``interval_s`` defaults to the series' own spacing. ``None`` used to mean
+    "no rescale" -- a silent guess of one minute -- and a caller that dropped
+    the argument widened every band 2.24x. When neither is known there is no
+    band, per :func:`one_minute_equivalent`.
+
+    The spot is the newest print in ``bars``, forming or extended-hours
+    included: the band is centred on what TSLA trades at now. Only the
+    *movement* is measured on the prepared series, whose levels are fiction.
     """
-    closes = [getattr(b, "close", None) for b in (bars or [])]
-    vol = trailing_volatility([c for c in closes if c is not None])
-    if interval_s is not None:
-        vol = one_minute_equivalent(vol, interval_s)
-    if vol is None or not closes:
+    rows = list(getattr(bars, "bars", bars) or [])
+    if not rows or not all(isinstance(b, Bar) for b in rows):
         return None
-    spot = closes[-1]
-    if not spot:
+    series = BarSeries("", "", rows)
+    interval = interval_s if interval_s is not None else series.interval_s()
+    if not interval or interval <= 0:
+        return None
+    series.interval = f"{float(interval) / 60.0:g}m"
+    ready = (series.regular_session()
+             .closed_only(now or dt.datetime.now(dt.UTC))
+             .gap_adjusted())
+    vol = one_minute_equivalent(trailing_volatility(ready.closes()), interval)
+    if vol is None:
+        return None
+    spot = rows[-1].close
+    if not spot or spot <= 0:
         return None
     return band_for(spot=float(spot), volatility=vol,
                     horizon_min=horizon_min, nominal=nominal)
