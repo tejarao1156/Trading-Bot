@@ -437,15 +437,38 @@ class BookQuote:
 
         **From ``ingest_ts``, never from ``snapshot_ts``.** ``data_age_s`` is
         ``(ingest_ts - snapshot_ts) + assumed_delay_s``
-        (``ChainSnapshot.data_age_s``), so it is an age *at ingest*. It was
-        subtracted from ``snapshot_ts``, which on Cboe is the vendor's header
-        stamp, so the CDN lag came off twice and every Cboe quote was placed a
-        median 46-49 s before it was true. That is lookahead. It also made the
-        placement depend on which duplicate copy of a key survived: two cycles
-        that saw one header stamp carry different ages, and the reader keeps the
-        newest copy while compaction keeps the oldest. On ``nasdaq_chain``
-        ``ingest_ts == snapshot_ts`` on every row, so nothing there moves.
-        ``test_a_cboe_row_is_not_placed_early_by_its_own_cdn_lag`` guards it.
+        (``ChainSnapshot.data_age_s``), so it is an age *at ingest*. The old
+        code subtracted it from ``snapshot_ts`` instead, which on Cboe is the
+        vendor's header stamp, not a capture instant: for a fixed
+        ``assumed_delay_s`` that collapses to
+        ``snapshot_ts - data_age_s == true_at - (ingest_ts - snapshot_ts)``,
+        where ``true_at`` is the instant this module's own arithmetic calls
+        true (``snapshot_ts - assumed_delay_s``). Every Cboe row therefore
+        landed *before* that instant by exactly the ingest lag -- provably,
+        by the algebra above, and independent of whether
+        ``assumed_delay_s`` itself is the right number. It also made the
+        placement depend on which duplicate copy of a key survived: two
+        cycles that saw one header stamp carried different ages, and the
+        reader kept the newest copy while compaction kept the oldest.
+        ``test_a_cboe_row_lands_on_the_same_instant_however_its_duplicate_key_is_kept``
+        guards both: that the placement no longer moves with the ingest lag,
+        and that either duplicate copy lands on the same instant.
+
+        **What is still open.** ``assumed_delay_s`` (900 s, set on
+        ``ChainSnapshot``, outside this module) is itself an assumption this
+        file does not verify. A review dated 2026-09-23 scored this formula
+        and the old one against 42 live fills with a fixed-lag scan from
+        ``snapshot_ts`` and found the error minimised near 960-970 s rather
+        than 900 s -- and on that reading the old formula's *extra*
+        subtraction happened to land closer to that calibration than this one
+        does (about 20 s short of it, against about 65 s short here). That
+        does not undo the lookahead this fix removes: both readings still
+        place a Cboe row from a fixed offset off ``snapshot_ts``, and only the
+        old one additionally moved with the ingest lag on top of that offset,
+        which is the defect this property no longer has. But it does mean
+        900 s has not been shown to be the right offset, this module makes no
+        claim that it is, and that question belongs in ``ChainSnapshot``, not
+        here.
 
         ``None`` rather than a fallback: a quote with no stated age, or no
         ingest stamp to measure it from, cannot be placed on a clock. Placing

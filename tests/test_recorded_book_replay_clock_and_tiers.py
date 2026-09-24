@@ -20,6 +20,7 @@ import pytest
 
 import tbot.research.option_book_replay as obr
 from tbot.compute.timeto import market_date
+from tbot.market_calendar import is_trading_day
 from tbot.research.option_book_replay import (
     build_study,
     iter_book_snapshots,
@@ -73,15 +74,27 @@ def _cboe(*, true_at: dt.datetime, bid: float, ask: float,
 
 
 # ------------------------------------------------------------- finding 0
-def test_a_cboe_row_is_not_placed_early_by_its_own_cdn_lag(tmp_path):
+def test_a_cboe_row_lands_on_the_same_instant_however_its_duplicate_key_is_kept(
+        tmp_path):
     """``snapshot_ts - data_age_s`` subtracted the CDN lag twice.
 
     For Cboe, ``snapshot_ts`` is the vendor stamp and ``data_age_s`` is measured
-    from ``ingest_ts``. Subtracting that age from the stamp takes the lag off a
-    second time, so every Cboe quote was placed about 47 s before it was true.
-    That is lookahead. It also made the placement depend on which duplicate
-    copy survived de-duplication, because two cycles that saw the same header
-    stamp carry different ages.
+    from ``ingest_ts``. Subtracting that age from the stamp took the lag off a
+    second time, so a row's placement moved by however long its file happened
+    to take to arrive, rather than sitting still: two rows for the very same
+    quote, one delivered fast and one slow, landed at two different instants.
+    It also made the placement depend on which duplicate copy of a key
+    survived de-duplication -- the same failure by another name, since a
+    duplicate copy is just a second delivery of one header stamp with its own
+    ingest lag.
+
+    Whether ``true_at`` here (built from the module's own
+    ``assumed_delay_s``, ``DELAY`` below) is the *actual* true instant is a
+    separate, open question -- see :attr:`BookQuote.effective_at`. This test
+    does not depend on the answer: whatever the right offset from
+    ``snapshot_ts`` turns out to be, it must not additionally move with how
+    long the file took to arrive, and it must not depend on which duplicate
+    the store happened to keep.
     """
     true_at = OPEN + dt.timedelta(minutes=5)
     row = _cboe(true_at=true_at, bid=1.00, ask=1.02)
@@ -91,9 +104,11 @@ def test_a_cboe_row_is_not_placed_early_by_its_own_cdn_lag(tmp_path):
         f"placed {(obs.at - true_at).total_seconds():+.0f}s from when the "
         f"quote was true")
 
-    # The same header seen again one cycle later. Same key, a later ingest and
-    # a larger age. Either copy has to land on the same instant, or the result
-    # depends on whether compaction has run yet.
+    # The same header seen again one cycle later, with a much larger ingest
+    # lag (CBOE_LAG + 60s instead of CBOE_LAG). Same key. Either copy has to
+    # land on the same instant regardless of that lag difference, or the
+    # placement is still moving with the CDN lag under another name, and the
+    # result still depends on whether compaction has run yet.
     again = _cboe(true_at=true_at, bid=1.00, ask=1.02,
                   lag=CBOE_LAG + dt.timedelta(seconds=60), key=row["snapshot_key"])
     for kept in (row, again):
@@ -566,8 +581,26 @@ def test_a_study_with_no_closed_trip_does_not_claim_a_blend_of_zero_tiers(tmp_pa
 def test_the_fixture_session_comment_names_the_right_weekday():
     """The fixture comment said 2026-09-18 is a Thursday. It is a Friday, so a
     day+1 test written from that comment would land on a Saturday and test
-    nothing."""
+    nothing.
+
+    A review noted the previous version of this test pinned only the source
+    comment's text and guarded no behaviour: the comment could be right and a
+    fixture could still silently assume the wrong thing about ``SESSION``'s
+    neighbouring day, or vice versa. This version asserts the fact the
+    comment exists to record -- that ``SESSION`` is itself a trading day and
+    the day after it is not -- against the real exchange calendar
+    (:func:`tbot.market_calendar.is_trading_day`), which is what actually
+    determines whether ``SESSION + 1 day`` has a partition on disk for
+    ``build_study`` to read (see finding 2, the overnight-exit defect this
+    fact underlies). The source-text check stays, so the prose cannot drift
+    from the calendar fact it claims either.
+    """
+    assert is_trading_day(SESSION), (
+        f"{SESSION} is not a trading day; every fixture built on SESSION "
+        f"assumes it is")
+    assert not is_trading_day(SESSION + dt.timedelta(days=1)), (
+        f"{SESSION} + 1 day is a trading day; a day+1 fixture built on "
+        f"SESSION would no longer test the closed-market case it is meant to")
     source = (Path(__file__).parent / "test_option_book_replay.py").read_text()
-    assert SESSION.strftime("%A") == "Friday"
     assert "2026-09-18 is a Friday" in source
     assert "2026-09-18 is a Thursday" not in source
