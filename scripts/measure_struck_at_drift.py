@@ -94,11 +94,24 @@ BAND_DELTA = (0.08, 0.65)
 OPENING_WINDOW_S = 15 * 60
 
 
+def _aware(x: dt.datetime) -> dt.datetime:
+    """``x`` unchanged if it carries a zone; a naive value is refused.
+
+    CLAUDE.md s1: a naive datetime is an error, not a default-to-UTC. This
+    used to attach UTC, which would shift a naive row by the Eastern offset
+    into or out of the session and the opening window without a word. Measured
+    2026-09-23: 0 of 6,818 ``chain_summary`` rows lack an offset and all 230
+    book files store both columns as ``timestamp[us, tz=UTC]``, so refusing
+    costs no live row and makes a future naive writer loud instead of wrong.
+    """
+    if x.tzinfo is None:
+        raise ValueError(f"naive timestamp {x!r}: refusing to guess a zone")
+    return x
+
+
 def _et(x: dt.datetime) -> dt.datetime:
     """Eastern, and never a naive value. The market's clock is Eastern."""
-    if x.tzinfo is None:
-        x = x.replace(tzinfo=dt.UTC)
-    return x.astimezone(ET)
+    return _aware(x).astimezone(ET)
 
 
 def _banded(row: dict, *, delta_from: dict | None = None) -> bool:
@@ -157,9 +170,9 @@ def store_counts() -> None:
                  "where source='nasdaq_chain' and data_age_s=900")
     print(f"  chain_summary rows                      {total:>10,}")
     print(f"    age_is_measured = 0                   {unmeasured:>10,}"
-          f"   ({100.0 * unmeasured / total:.1f}%)")
+          f"   ({100.0 * unmeasured / max(1, total):.1f}%)")
     print(f"    nasdaq_chain                          {nas:>10,}"
-          f"   ({100.0 * nas / total:.1f}%)")
+          f"   ({100.0 * nas / max(1, total):.1f}%)")
     print(f"      ... claiming exactly 900 s          {nas900:>10,}"
           f"   ({100.0 * nas900 / max(1, nas):.1f}%)")
 
@@ -172,7 +185,7 @@ def store_counts() -> None:
             "select snapshot_ts, source, data_age_s, age_is_measured "
             "from chain_summary"):
         when = dt.datetime.fromisoformat(ts)
-        when = when.replace(tzinfo=dt.UTC) if when.tzinfo is None else when
+        when = _aware(when)
         floor = age_at_least_s(float(age), when, measured=bool(measured))
         if floor is None:
             continue
@@ -256,7 +269,7 @@ def opening_window(snaps: dict, order: list, last_of_day: dict,
         shared_n.append(len(both))
         band_n.append(band)
         ing = rows[0]["ingest_ts"]
-        ing = ing.replace(tzinfo=dt.UTC) if ing.tzinfo is None else ing
+        ing = _aware(ing)
         # `ChainSnapshot.priced_age_s` is exactly this subtraction, recomputed
         # here rather than imported so the figure does not depend on a row
         # having been written since the column landed.
@@ -374,7 +387,7 @@ def weekend_curve(snaps: dict) -> None:
         for key in WEEKEND:
             mine = {r["occ_symbol"]: r for r in snaps[key]}
             ing = mine[pop[0]]["ingest_ts"]
-            ing = ing.replace(tzinfo=dt.UTC) if ing.tzinfo is None else ing
+            ing = _aware(ing)
             struck = quotes_struck_at(ing, delay_s=ASSUMED_DELAY_S)
             ship, clamp, vs, vc = [], [], [], []
             for o in pop:
@@ -441,7 +454,7 @@ def _priced(rows: dict, ref: dict, pop: list, at: dt.datetime) -> tuple:
 def _instants(rows: dict, pop: list) -> tuple[dt.datetime, dt.datetime, dt.datetime]:
     """The three candidate pricings, in the order the docstring's table has them."""
     ing = rows[pop[0]]["ingest_ts"]
-    ing = ing.replace(tzinfo=dt.UTC) if ing.tzinfo is None else ing
+    ing = _aware(ing)
     return (ing, ing - dt.timedelta(seconds=ASSUMED_DELAY_S),
             quotes_struck_at(ing, delay_s=ASSUMED_DELAY_S))
 
@@ -541,7 +554,7 @@ def repricing_cost(rows: list[dict]) -> None:
         k = r["snapshot_key"]
         if k not in struck_cache:
             ing = r["ingest_ts"]
-            ing = ing.replace(tzinfo=dt.UTC) if ing.tzinfo is None else ing
+            ing = _aware(ing)
             struck_cache[k] = (ing, quotes_struck_at(ing, delay_s=ASSUMED_DELAY_S))
         return struck_cache[k]
 
@@ -633,7 +646,7 @@ def check(snaps: dict, order: list, nasdaq: list) -> int:
                 "from chain_summary"):
             total += 1
             when = dt.datetime.fromisoformat(ts)
-            when = when.replace(tzinfo=dt.UTC) if when.tzinfo is None else when
+            when = _aware(when)
             floor = age_at_least_s(float(age), when, measured=bool(measured))
             if floor is None:
                 continue
@@ -662,7 +675,7 @@ def check(snaps: dict, order: list, nasdaq: list) -> int:
         ages = []
         for _, key in window:
             ing = snaps[key][0]["ingest_ts"]
-            ing = ing.replace(tzinfo=dt.UTC) if ing.tzinfo is None else ing
+            ing = _aware(ing)
             ages.append((ing - quotes_struck_at(ing, delay_s=ASSUMED_DELAY_S))
                         .total_seconds())
         checks += [
