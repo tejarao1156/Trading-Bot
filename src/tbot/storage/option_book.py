@@ -519,6 +519,14 @@ class OptionBookRecorder:
     last_error: str | None = None
     last_write_ms: float | None = None
     last_compact_ms: float | None = None
+    # Parts renamed ``.parquet.corrupt`` by this process. Separate from
+    # ``last_error`` because the next good write clears that, and a part set
+    # aside is data that has left the book for good.
+    parts_set_aside: int = 0
+    # The session whose older partitions this process has already swept for
+    # leftover parts. Per process on purpose: a restart sweeps once more,
+    # which is exactly when a killed process's leftovers appear.
+    _swept_before: dt.date | None = field(default=None, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     @classmethod
@@ -588,6 +596,7 @@ class OptionBookRecorder:
                 self.last_write_ms = (time.perf_counter() - started) * 1000.0
                 self.last_error = None
                 self._compact_if_due(_day_dir(self.root, asof))
+                self._sweep_older_sessions(asof)
             return len(rows)
         except Exception as exc:
             self.failures += 1
@@ -632,10 +641,12 @@ class OptionBookRecorder:
         latency = ("" if self.last_write_ms is None
                    else f", last write {self.last_write_ms:.1f}ms")
         err = f", last error {self.last_error}" if self.last_error else ""
+        aside = ("" if not self.parts_set_aside else
+                 f", {self.parts_set_aside} part(s) set aside as unreadable")
         return (f"option book: {self.rows_written:,} rows in "
                 f"{self.snapshots_written} snapshot(s) this process "
                 f"(|delta| {self.min_abs_delta:.2f}-{self.max_abs_delta:.2f}, "
-                f"dte<={self.max_dte}){latency}{err}")
+                f"dte<={self.max_dte}){latency}{aside}{err}")
 
     # ------------------------------------------------------------- compaction
     def _compact_if_due(self, day: Path) -> None:
@@ -658,6 +669,45 @@ class OptionBookRecorder:
             self.last_error = f"{type(exc).__name__}: {exc}"
             log.warning("option book compaction skipped: %s", self.last_error)
 
+    def _sweep_older_sessions(self, asof: dt.date) -> None:
+        """Merge the parts earlier sessions left, once per session per process.
+
+        ``_compact_if_due`` only ever looks at today's directory, so a
+        session's last partial batch stayed one file per cycle for ever unless
+        ``flush`` ran at shutdown. On the live tree it had not: 18, 13, 24, 28,
+        21 and 2 loose parts on the six sessions before 2026-09-22, counted
+        read-only. Reads were correct throughout; files, bytes and read time
+        were not.
+
+        Runs on the first write of a new market date, which is also the first
+        write after a restart -- the moment a killed process's leftovers
+        appear. Each older date costs one directory scan, and a date with no
+        loose part costs nothing more. Never raises: a date that cannot be
+        merged is counted and the next one is tried.
+        """
+        if self.compact_every <= 1 or self._swept_before == asof:
+            return
+        self._swept_before = asof
+        try:
+            dates = _dates_on_disk(self.root)
+        except Exception as exc:                      # never reaches the cycle
+            self.failures += 1
+            self.last_error = f"{type(exc).__name__}: {exc}"
+            log.warning("option book sweep skipped: %s", self.last_error)
+            return
+        for day in dates:
+            if day >= asof:
+                break
+            directory = _day_dir(self.root, day)
+            try:
+                if _parts(directory):
+                    self._compact(directory)
+            except Exception as exc:                  # never reaches the cycle
+                self.failures += 1
+                self.last_error = f"{type(exc).__name__}: {exc}"
+                log.warning("option book sweep of %s skipped: %s",
+                            day, self.last_error)
+
     def _compact(self, day: Path) -> int:
         """Merge this date's part files into one. Returns snapshots merged.
 
@@ -665,18 +715,25 @@ class OptionBookRecorder:
 
         1. Read the parts. One that cannot be read is renamed ``.corrupt`` --
            not deleted, because a file that fails to parse is evidence -- so it
-           stops being counted and cannot wedge compaction forever.
-        2. Drop any snapshot already inside a compacted file for this date.
-           Only the ``snapshot_key`` column is read to decide, which parquet
-           serves without touching the other 39.
+           stops being counted and cannot wedge compaction forever. It is
+           counted in ``failures`` and ``parts_set_aside``, and
+           :func:`inventory` shows it on ``tbot --status``.
+        2. Any compacted file already holding one of these snapshot keys is
+           read back and folded in, and the merge keeps, per ``(snapshot_key,
+           occ_symbol)``, the copy :func:`load_option_book` would have kept:
+           the newest ``recorded_at``, ties to the later file. So compaction
+           never changes what the reader returns. It used to drop such part
+           rows by key alone, and a snapshot recorded again after its first
+           copy was merged read bid 9.99 before the next compaction and 8.20
+           after it, with a contract only the rewrite carried gone.
         3. Write the merged file atomically under a name derived from the keys
            it holds.
-        4. Only then unlink the parts.
+        4. Only then unlink the parts and the folded files.
 
         A kill between 3 and 4 leaves both copies on disk;
         :func:`load_option_book` de-duplicates on ``(snapshot_key,
         occ_symbol)``, so the read is still one row per key, and the next
-        compaction drops the re-read parts at step 2.
+        compaction folds the re-read parts back into one file at step 2.
         """
         started = time.perf_counter()
         parts = _parts(day)
@@ -689,26 +746,45 @@ class OptionBookRecorder:
                 tables.append(pq.read_table(path, schema=SCHEMA))
                 merged.append(path)
             except Exception as exc:
+                self.failures += 1
+                self.parts_set_aside += 1
+                self.last_error = (f"part set aside as unreadable: {path.name} "
+                                   f"({type(exc).__name__})")
                 log.warning("option book part unreadable, set aside: %s (%s)",
                             path.name, type(exc).__name__)
                 path.rename(path.with_suffix(".parquet.corrupt"))
         if not tables:
             return 0
-        table = pa.concat_tables(tables)
-        already = _keys_in(day)
-        if already:
-            keep = [k not in already for k in table.column("snapshot_key").to_pylist()]
-            table = table.filter(pa.array(keep, pa.bool_()))
+        part_keys = set(pa.concat_tables(tables).column("snapshot_key").to_pylist())
+        folded: list[Path] = []
+        held: list[pa.Table] = []
+        for path, keys in _keys_by_book(day):
+            if not keys & part_keys:
+                continue
+            try:
+                held.append(pq.read_table(path, schema=SCHEMA))
+                folded.append(path)
+            except Exception as exc:
+                # Left where it is. The part rows are then kept rather than
+                # dropped, which costs a second copy on disk and nothing on the
+                # read: the reader de-duplicates across files.
+                log.warning("option book file unreadable while compacting: "
+                            "%s (%s)", path.name, type(exc).__name__)
+        table = pa.concat_tables([*held, *tables])
+        if held:
+            # Parts alone cannot repeat a key: each is named from its own.
+            table = _newest_per_key(table)
         keys = sorted(set(table.column("snapshot_key").to_pylist()))
-        if keys:
-            _write_atomic(table, day / _book_name(keys))
-        for path in merged:
-            path.unlink(missing_ok=True)
+        out = day / _book_name(keys)
+        _write_atomic(table, out)
+        for path in [*folded, *merged]:
+            if path != out:
+                path.unlink(missing_ok=True)
         self.last_compact_ms = (time.perf_counter() - started) * 1000.0
-        log.info("option book: merged %d part(s) into %d snapshot(s) for %s "
-                 "in %.0fms", len(merged), len(keys), day.name,
-                 self.last_compact_ms)
-        return len(keys)
+        log.info("option book: merged %d part(s) and %d file(s) into %d "
+                 "snapshot(s) for %s in %.0fms", len(merged), len(folded),
+                 len(keys), day.name, self.last_compact_ms)
+        return len(part_keys)
 
 
 def _parts(day: Path) -> list[Path]:
@@ -719,21 +795,48 @@ def _books(day: Path) -> list[Path]:
     return sorted(day.glob("book-*.parquet"))
 
 
-def _keys_in(day: Path) -> set[str]:
-    """Snapshot keys already held in this date's compacted files.
+def _keys_by_book(day: Path) -> list[tuple[Path, set[str]]]:
+    """Snapshot keys held in each of this date's compacted files.
 
     One column of each file, which is what parquet's column layout is for: on
-    the 602-row band that is 84 bytes read out of 42,650.
+    the 602-row band that is 84 bytes read out of 42,650. A file that cannot
+    be read is left out, and compaction then leaves it alone.
     """
-    keys: set[str] = set()
+    out: list[tuple[Path, set[str]]] = []
     for path in _books(day):
         try:
-            keys.update(pq.read_table(path, columns=["snapshot_key"])
-                        .column("snapshot_key").to_pylist())
+            out.append((path, set(pq.read_table(path, columns=["snapshot_key"])
+                                  .column("snapshot_key").to_pylist())))
         except Exception as exc:
             log.warning("option book file unreadable while compacting: %s (%s)",
                         path.name, type(exc).__name__)
-    return keys
+    return out
+
+
+_NO_STAMP = dt.datetime.min.replace(tzinfo=dt.UTC)
+
+
+def _newest_per_key(table: pa.Table) -> pa.Table:
+    """One row per ``(snapshot_key, occ_symbol)``, the one the reader keeps.
+
+    :func:`load_option_book` sorts stably on ``recorded_at`` with NULL last
+    and keeps the last row per key, over files in path order. This is that
+    rule without pandas: the newest stamp wins, a NULL stamp outranks any
+    stamp, and a tie goes to the row that came later -- the caller concatenates
+    compacted files before parts, which is the reader's path order too.
+    """
+    keys = table.column("snapshot_key").to_pylist()
+    occs = table.column("occ_symbol").to_pylist()
+    stamps = table.column("recorded_at").to_pylist()
+    best: dict[tuple[str, str], tuple[tuple[bool, dt.datetime, int], int]] = {}
+    for i, (key, occ, stamp) in enumerate(zip(keys, occs, stamps, strict=True)):
+        rank = (stamp is None, stamp if stamp is not None else _NO_STAMP, i)
+        seen = best.get((key, occ))
+        if seen is None or rank > seen[0]:
+            best[(key, occ)] = (rank, i)
+    if len(best) == len(keys):
+        return table
+    return table.take(pa.array(sorted(i for _, i in best.values()), pa.int64()))
 
 
 # ------------------------------------------------------------------ read side
@@ -785,6 +888,15 @@ def load_option_book(root: str | Path,
     root = Path(root)
     wanted = None
     if columns is not None:
+        # A caller's typo, named before any file is opened. Without this every
+        # file's read failed on the unknown column, each was logged as
+        # "skipping unreadable", and the empty-result branch then raised
+        # KeyError anyway: a misspelling reported as a corrupt book. Both
+        # production callers pass literal valid lists inside `except
+        # Exception` (learning.shadow.resolve_due, trades.settle_fill_touch).
+        unknown = sorted(set(columns) - set(_FIELD_NAMES))
+        if unknown:
+            raise ValueError(f"not option-book columns: {unknown}")
         wanted = list(dict.fromkeys(
             [*columns, "snapshot_key", "occ_symbol", "recorded_at", "snapshot_ts"]))
     frames = []
@@ -947,15 +1059,23 @@ class BookInventory:
     bytes: int
     first: dt.date | None
     last: dt.date | None
+    # Parts compaction could not read and renamed ``.parquet.corrupt``. Kept
+    # as evidence and out of every read, so they are data that has left the
+    # book -- and must be visibly missing rather than silently absent.
+    set_aside_files: int = 0
+    set_aside_bytes: int = 0
 
     def describe(self) -> str:
         # Padded to the eighteen-character label column `_print_status` uses,
         # so the line sits under "storage" rather than beside it.
         if self.dates == 0:
             return "option book       nothing recorded yet"
+        aside = ("" if not self.set_aside_files else
+                 f"; {self.set_aside_files} file(s) set aside as unreadable "
+                 f"({self.set_aside_bytes / 1e6:,.1f} MB, *.parquet.corrupt)")
         return (f"option book       {self.bytes / 1e6:,.1f} MB in "
                 f"{self.files} file(s) across {self.dates} session(s), "
-                f"{self.first} to {self.last}")
+                f"{self.first} to {self.last}{aside}")
 
 
 def inventory(root: str | Path) -> BookInventory:
@@ -969,13 +1089,19 @@ def inventory(root: str | Path) -> BookInventory:
         dates = _dates_on_disk(Path(root))
         files = 0
         size = 0
+        aside = 0
+        aside_size = 0
         for day in dates:
             for path in _day_dir(Path(root), day).glob("*.parquet"):
                 files += 1
                 size += path.stat().st_size
+            for path in _day_dir(Path(root), day).glob("*.parquet.corrupt"):
+                aside += 1
+                aside_size += path.stat().st_size
         return BookInventory(dates=len(dates), files=files, bytes=size,
                              first=dates[0] if dates else None,
-                             last=dates[-1] if dates else None)
+                             last=dates[-1] if dates else None,
+                             set_aside_files=aside, set_aside_bytes=aside_size)
     except Exception as exc:
         log.warning("option book inventory unreadable: %s", type(exc).__name__)
         return BookInventory(dates=0, files=0, bytes=0, first=None, last=None)
