@@ -17,6 +17,22 @@ routinely manufacture returns that do not exist:
 
 The engine reports the provenance of the data it ran on, so a modelled result can
 never be quoted as if it were recorded (EC-48).
+
+**Known gap, stated rather than left silent (finding 27, 2026-09-22 blind
+audit).** ``Backtester.run`` has no caller outside ``tests/test_backtest.py``.
+It is not wired into :mod:`tbot.research.option_book_replay`, which replays
+the bot's own recorded book against a real fill history, because that module
+already reuses :class:`tbot.research.intraday_exit_replay.ExitLadder` for
+exactly that job and says so explicitly: "It reuses the ladder rather than
+re-implementing it... Two exit replays that drift apart is exactly the
+two-copies defect this repository keeps paying for." Wiring ``Backtester`` in
+as a second decide/fill engine over the same recorded snapshots would
+recreate that defect rather than fix a different one. The correctness rules
+this class encodes and tests still guard something real -- a general,
+snapshot-driven reference simulator worth keeping for other strategies that
+are not yet ladder-shaped -- so it is neither wired in nor deleted here.
+This is not counted as fixed; a caller (or an explicit decision to delete it)
+is still owed.
 """
 
 from __future__ import annotations

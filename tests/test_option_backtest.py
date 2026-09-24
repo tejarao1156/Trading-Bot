@@ -203,9 +203,21 @@ def test_cost_gate_divided_by_target_gain_admits_trades_live_r6_refuses():
     carried friction above a tenth of their target, and target_gain=0 raised
     ZeroDivisionError."""
     bars = _flat_bars(700, drift=0.005)
+
+    # At the true live cost share (0.10) the defaults take no trades at all --
+    # every tradeable spread band is wider than a tenth of a 50% target. That is
+    # documented, not a malfunction, but it also means `strict.trades` is empty
+    # here: looping `_live_r6_allows` over it would check nothing. So the
+    # invariant is proven on a gate wide enough to admit trades (0.30, as used
+    # elsewhere in this file), where the check is non-vacuous, and the
+    # zero-trade claim at the true live share is asserted on its own line.
     strict = run_backtest(bars, allow_overlap=True)
-    assert strict.skipped_cost_gate > 0
-    assert all(_live_r6_allows(t, 0.50, 0.10) for t in strict.trades)
+    assert strict.trades == [] and strict.skipped_cost_gate > 0, (
+        "at max_cost_share=0.10 every tradeable spread band exceeds it")
+
+    admitting = run_backtest(bars, allow_overlap=True, **_ROOMY_GATE)
+    assert admitting.trades, "the gate must admit trades for this check to mean anything"
+    assert all(_live_r6_allows(t, 0.50, 0.30) for t in admitting.trades)
 
     # Requirement zero: a trade whose target does clear ten times friction is
     # still taken, so the gate is not simply refusing everything.
@@ -253,16 +265,49 @@ def test_signal_at_the_end_of_data_is_booked_as_a_time_exit_nobody_observed():
 def test_target_and_stop_fill_at_the_close_that_triggered_them():
     """Exits were tested on bar j's close and booked at that same close: no
     overnight gap, stops too kind, targets captured cleanly. Signal on a close,
-    fill on the next open -- for the exit as well as the entry."""
+    fill on the next open -- for the exit as well as the entry.
+
+    Checking only where the exit is labelled is not enough: `exit_i = j + 1`
+    and `spot_out = nxt.o` can be right while `exit_mid` is still priced off
+    bar j's own close (`exit_mid = mid_j`), which is exactly what net, won and
+    every statistic are computed from. So this also recomputes the mid
+    independently at both bars and asserts the trade used the *next* bar's --
+    one day of extra time decay, not the trigger bar's own mid.
+    """
+    import tbot.research.option_backtest as ob
+
     bars = _gapped_bars()
     idx = {b.d: i for i, b in enumerate(bars)}
+    closes = [b.c for b in bars]
     res = run_backtest(bars, allow_overlap=True, **_ROOMY_GATE)
     triggered = [t for t in res.trades if not t.reason.endswith("exit time")]
     assert triggered, "the fixture must hit targets or stops"
     for t in triggered:
         k = idx[t.closed]
+        # The bar whose close triggered the exit is the fill bar's
+        # predecessor -- found by walking back from the fill bar rather than
+        # assumed, since `max_hold_days` can place it several bars after entry.
+        j = k - 1
         assert t.spot_out == bars[k].o, "a triggered exit fills at the next OPEN"
         assert k >= idx[t.opened] + 2, "the trigger bar precedes the fill bar"
+
+        rv_j = ob._realised_vol(closes, j)
+        assert rv_j is not None
+        left_trigger = (t.expiry - bars[j].d).days
+        left_fill = (t.expiry - bars[k].d).days
+        assert left_fill == left_trigger - 1, "one session of decay separates them"
+        mid_at_trigger_close = ob._price(
+            bars[j].c, t.strike, left_trigger,
+            ob.modelled_iv(max(left_trigger, 1), rv_j), t.right)
+        expected_exit_mid = ob._price(
+            bars[k].o, t.strike, left_fill,
+            ob.modelled_iv(max(left_fill, 1), rv_j), t.right)
+        assert t.exit_mid == pytest.approx(expected_exit_mid, abs=1e-9), (
+            "the exit must be priced at the next bar's open and dte, not the "
+            "triggering bar's own close")
+        assert t.exit_mid != pytest.approx(mid_at_trigger_close, abs=1e-6), (
+            "exit_mid == the triggering close's own mid is the defect: no "
+            "overnight decay, stops too kind, targets captured too cleanly")
 
 
 def test_a_sample_below_the_floor_is_reported_as_positive():
