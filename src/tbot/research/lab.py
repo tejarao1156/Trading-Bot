@@ -247,8 +247,11 @@ _SIGNAL_RULES: dict[str, tuple[Category, str]] = {
     "conviction": (
         Category.MULTI_FACTOR,
         "the desk's own reading -- news resolved to a direction, else the "
-        "structural read, else the chart -- combined with the chart path "
-        "exactly as the desk combines them, taking whichever path scores higher"),
+        "structural read, else the chart -- combined with the chart path by "
+        "the desk's rule, taking whichever path scores higher, but under the "
+        "lab's own chart cap: uncapped while learning mode is on, where the "
+        "desk caps the chart below its bar with money at risk, so this book "
+        "can act on chart-only cycles the desk refuses"),
     "momentum": (
         Category.MOMENTUM,
         "the chart's own direction with momentum and extension agreeing: "
@@ -2456,8 +2459,9 @@ class StrategyLab:
                         f"cleared the liquidity gate and the delta band")
             return []
         # This book's own direction, not the desk's. `conviction` is the
-        # control and returns exactly `view.reading`, so the control book is
-        # the live path unchanged rather than a reimplementation of it.
+        # control: the desk's reading combined by the desk's rule, but under
+        # this lab's `chart_cap`, which is not the desk's cap with money at
+        # risk -- see `lab_signals.conviction`.
         reading = reading_for(view, book.spec.signal, invert=book.spec.invert,
                               chart_cap=self.chart_cap,
                               side=schedule.side if schedule else None)
