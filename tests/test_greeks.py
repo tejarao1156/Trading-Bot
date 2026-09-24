@@ -38,11 +38,40 @@ def test_implied_vol_round_trips():
     assert implied_vol(price, S, K, T, "C", R) == pytest.approx(SIG, abs=1e-6)
 
 
-def test_implied_vol_returns_none_below_intrinsic():
-    """A price under intrinsic value has no solution; do not fabricate one."""
-    intrinsic = max(0.0, S - K)
-    assert implied_vol(max(intrinsic - 1.0, 0.0) * 0.5, S, K, T, "C", R) is None or True
+def test_below_intrinsic_assert_ended_in_or_true_and_priced_nothing_below_intrinsic():
+    """A price under intrinsic value has no solution; do not fabricate one.
+
+    This test used to be ``test_implied_vol_returns_none_below_intrinsic`` and
+    it proved nothing twice over. Its first assertion ended in ``is None or
+    True``, so it could not fail. And its input was ``max(S - K - 1, 0) * 0.5``
+    with S = 372.805 below K = 375 -- an out-of-the-money call whose intrinsic
+    is zero -- so the price was 0.0, which reaches only the ``price <= 0``
+    guard. Deleting the below-intrinsic refusal (``price <= floor``) left the
+    whole file green.
+
+    So: a deep in-the-money strike, a positive price strictly under the
+    forward intrinsic ``S - K e^{-rT}``, and ``vol_resolution=0.0`` so the vega
+    gate -- which would also refuse it -- cannot stand in for the bound this
+    test is named for. A put is checked too, since its intrinsic runs the other
+    way. And a price the bracket does contain must still solve, so the refusal
+    is proven not to swallow a legitimate quote.
+    """
+    k_call, k_put = 300.0, 450.0
+    call_intrinsic = S - k_call * math.exp(-R * T)
+    put_intrinsic = k_put * math.exp(-R * T) - S
+    assert call_intrinsic > 1.0 and put_intrinsic > 1.0, "fixture is no longer in the money"
+
+    assert implied_vol(0.99 * call_intrinsic, S, k_call, T, "C", R, vol_resolution=0.0) is None
+    assert implied_vol(0.99 * put_intrinsic, S, k_put, T, "P", R, vol_resolution=0.0) is None
+    # With the gate on as production runs it, still refused.
+    assert implied_vol(0.99 * call_intrinsic, S, k_call, T, "C", R) is None
+    # A zero price is not a quote, whatever the strike.
     assert implied_vol(0.0, S, K, T, "C", R) is None
+
+    # The other direction: a real quote above intrinsic on the same strikes solves.
+    for k, right in ((k_call, "C"), (k_put, "P")):
+        healthy = bs_price(S, k, T, 0.45, right, R)
+        assert implied_vol(healthy, S, k, T, right, R) == pytest.approx(0.45, abs=1e-5)
 
 
 def test_american_put_is_worth_at_least_european():
