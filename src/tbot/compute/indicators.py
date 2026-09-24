@@ -173,5 +173,8 @@ def shift_for_execution(signals: list[bool]) -> list[bool]:
     A signal computed on a bar's close cannot be executed at that same close.
     Filling on the signal bar is the single most common way a backtest
     manufactures returns that do not exist (EC-41).
+
+    The output has exactly one flag per input bar. An empty series returns an
+    empty list: `[False, *[][:-1]]` is `[False]`, a bar that does not exist.
     """
-    return [False, *signals[:-1]]
+    return [False, *signals[:-1]] if signals else []
