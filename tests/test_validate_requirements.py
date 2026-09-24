@@ -606,6 +606,49 @@ def test_a_missing_or_corrupt_cache_falls_back_to_the_defaults(tmp_path):
         assert config["capital"].source == "config.py DEFAULTS"
 
 
+def test_an_env_pin_beats_the_cache_but_effective_config_called_the_cache_live(
+        monkeypatch, tmp_path):
+    """The validator merged only DEFAULTS with the live cache.
+
+    A ``TBOT_*`` variable outranks a settings-table row on the running bot
+    (``config_sync.apply_overlay`` drops the row for a key the environment
+    pins). ``effective_config`` never read the environment at all, so it
+    reported the cache's number as live -- the exact thing the docstring
+    claims never happens: "the live value is what the bot enforced". Here the
+    cache says 999.0 and the bot actually runs at 42.0.
+    """
+    monkeypatch.setenv("TBOT_MAX_COST_PER_CONTRACT", "42.0")
+    cache = tmp_path / "config_cache.json"
+    cache.write_text(json.dumps({"max_cost_per_contract": 999.0}))
+
+    config = validator.effective_config(cache)
+    setting = config["max_cost_per_contract"]
+    assert setting.value == 42.0, (
+        "the bot runs at the environment's 42.0, not the cache's 999.0, but "
+        f"effective_config reported {setting.value!r}")
+    assert "TBOT_MAX_COST_PER_CONTRACT" in setting.source, setting.source
+
+
+def test_a_prod_ceiling_clamp_is_invisible_in_effective_config(monkeypatch, tmp_path):
+    """The validator never applied ``PROD_CEILINGS``.
+
+    On a prod host a settings-table row asking for a wider drawdown halt than
+    the ceiling is clamped by ``enforce_profile`` before the bot ever sees it
+    (``config.py``: "prod may only TIGHTEN"). The cache here asks for 0.90;
+    the running bot is held to the 0.30 ceiling. ``effective_config`` read the
+    cache's 0.90 and called it what the bot enforced.
+    """
+    monkeypatch.setenv("TBOT_PROFILE", "prod")
+    cache = tmp_path / "config_cache.json"
+    cache.write_text(json.dumps({"drawdown_halt_fraction": 0.90}))
+
+    config = validator.effective_config(cache)
+    setting = config["drawdown_halt_fraction"]
+    assert setting.value == 0.30, (
+        "prod clamps drawdown_halt_fraction to the 0.30 ceiling, but "
+        f"effective_config reported {setting.value!r} as what the bot enforced")
+
+
 def test_a_config_key_nobody_reads_is_not_a_working_control(tmp_path):
     """A setting no reachable module reads is a dial connected to nothing."""
     graph = graph_for(tmp_path, {

@@ -902,10 +902,25 @@ def effective_config(path: pathlib.Path | None = None) -> dict[str, Setting]:
     The file's mtime is the only clock there is; it is now printed with every
     value that came from it, so a stale table is visibly stale. No threshold is
     invented here: a remembered constant is what the $500/$150 checks were.
+
+    A cache row is not always what ran, and this used to say it was for every
+    key. ``config_sync.apply_overlay`` -- what ``app.build`` actually merges
+    with -- drops a row for a key the environment pins (a ``TBOT_*`` variable
+    on this host outranks a shared settings table) and clamps a row that asks
+    prod for more than ``PROD_CEILINGS`` allows. Neither was visible from
+    ``DEFAULTS`` and the cache alone, so a cache row of 0.90 for
+    ``drawdown_halt_fraction`` on a prod host printed as "live" here while the
+    bot ran clamped to 0.30. The same composition ``build`` runs -- defaults,
+    the environment, the cache as the overlay, the profile clamp -- is run
+    here too, read-only, and a key the environment or the clamp overruled is
+    labelled with the reason rather than credited to the cache.
     """
     import importlib
 
-    defaults = dict(importlib.import_module("tbot.config").DEFAULTS)
+    config_module = importlib.import_module("tbot.config")
+    config_sync = importlib.import_module("tbot.storage.config_sync")
+
+    defaults = dict(config_module.DEFAULTS)
     settings = {k: Setting(k, v, "config.py DEFAULTS") for k, v in defaults.items()}
     path = path or live_config_path()
     try:
@@ -914,9 +929,36 @@ def effective_config(path: pathlib.Path | None = None) -> dict[str, Setting]:
         return settings
     age = _file_age_days(path)
     stamp = f"written {age:.1f} days ago" if age is not None else "age unknown"
+
+    # What the bot actually runs with: the same composition `app.build` runs
+    # (`load_config` then `apply_overlay` with the cache as the settings-table
+    # overlay), computed read-only. `apply_overlay` never raises by its own
+    # contract; the guard here is for a future violation of that contract, not
+    # for today's -- a malformed cache or environment degrades to crediting
+    # every row to the cache (today's behaviour) rather than stopping the tool.
+    try:
+        enforced = config_sync.apply_overlay(
+            config_module.load_config(), live, env=os.environ)
+    except Exception:                                    # pragma: no cover - guard
+        enforced = dict(live)
+    pinned = config_module.env_set_keys()
+
     for key, value in live.items():
         default = defaults.get(key)
-        if key in defaults and value == default:
+        actual = enforced.get(key, value)
+        if key in pinned:
+            settings[key] = Setting(
+                key, actual,
+                f"environment variable TBOT_{key.upper()} overrides the live "
+                f"{path.name} value ({value!r}), {stamp} (default {default!r})",
+                default, age)
+        elif key in defaults and actual != value:
+            settings[key] = Setting(
+                key, actual,
+                f"prod ceiling clamps the live {path.name} value ({value!r}), "
+                f"{stamp} (default {default!r})",
+                default, age)
+        elif key in defaults and value == default:
             settings[key] = Setting(key, value,
                                     f"config.py DEFAULTS = live cache, {stamp}",
                                     default, age)
