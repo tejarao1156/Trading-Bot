@@ -228,6 +228,17 @@ class OptionQuote:
     publishes: a **measured** staleness for one contract, rather than the
     hard-coded 900 seconds `ChainSnapshot.assumed_delay_s` stands in with.
 
+    A *primary* source that stamps its own rows -- ``webull_chain`` is the one
+    in this tree -- writes this on every quotable row too, for the same
+    reason and by the same field: there is no second producer here, "a second
+    source stamped this contract" and "the book's own source stamped this
+    contract" are the same fact from this attribute's point of view, and
+    :meth:`ChainSnapshot.quote_age_for` reads either the same way. What
+    differs is :attr:`field_sources`, which stays empty on a primary book's
+    own rows -- the source of the *quote itself* is on
+    :attr:`ChainSnapshot.source`, and :attr:`field_sources` names only a
+    field borrowed from somewhere else, which a primary book never does.
+
     What it may move, and what it may not. It never refreshes ``bid`` and
     ``ask``: those came from the snapshot's own source and are exactly as old
     as that source says, and no second venue's clock can make them younger.
@@ -313,6 +324,12 @@ class OptionQuote:
         a book with ``age_is_measured`` False can hold twenty rows with
         ``has_vendor_stamp`` True and still score at the assumed age, because a
         measurement that came back *better* than the assumption does not bind.
+
+        On a primary book that stamps its own rows (``webull_chain``), this is
+        also True on every quotable row and ``ChainSnapshot.age_is_measured``
+        is True on the book as a whole -- "a second source" and "the book's
+        own source" collapse to one producer, and the property still answers
+        the same question: was *this contract* stamped, whoever stamped it.
         """
         return self.quoted_at is not None
 
@@ -717,12 +734,18 @@ class ChainSnapshot:
     # ------------------------------------------------- measured, per contract
     @property
     def stamped_quotes(self) -> list[OptionQuote]:
-        """Quotes a venue stamped, which is never all of them here.
+        """Quotes a venue stamped, which is never all of them on an overlaid
+        book and may be all of the quotable ones on a primary book that
+        stamps its own rows.
 
-        The 20-symbol cap on the only source that stamps anything is what makes
-        that permanent: 2,212 contracts is 111 requests a cycle at 25.6 seconds
-        of a 60-second budget, so the overlay covers the contracts under
-        consideration and the rest of the book keeps its assumed age.
+        The 20-symbol cap on the *overlay* is what makes "never all of them"
+        permanent there: 2,212 contracts is 111 requests a cycle at 25.6
+        seconds of a 60-second budget, so the overlay covers the contracts
+        under consideration and the rest of the book keeps its assumed age. A
+        primary source that stamps every row it answers about -- there is one
+        in this tree, ``webull_chain`` -- has no such ceiling: its hot band is
+        asked in full every cycle, and this property is how a caller tells
+        "every row I have was measured" from "twenty of two thousand were".
         """
         return [q for q in self.quotes if q.quoted_at is not None]
 

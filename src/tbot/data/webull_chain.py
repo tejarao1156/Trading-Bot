@@ -1,0 +1,1258 @@
+"""Webull as a primary option-chain source, built from a reader alone.
+
+**What this module is not allowed to be.** A pure builder: no ``webull.*`` SDK
+import, no ``tbot.broker`` import, and the literal name of the credentialed
+reader module never appears here -- its own safety test greps ``src/`` for
+that name and allows exactly two hits (itself, and the one line in ``app.py``
+that constructs it), and this file must never be a third. Everything
+network-shaped -- HTTP, the per-host breaker, the SDK client -- lives in the
+reader this module is handed. This file decides *which* contracts to ask
+about, *how many requests* that costs against a 6-second cycle budget, and
+*how to assemble* the answers into one :class:`~tbot.data.chain.ChainSnapshot`,
+never *how* to ask.
+
+**The reader is a duck type, not an import.** :class:`ChainReader` below is a
+``typing.Protocol`` describing four methods -- ``snapshot`` (already built into
+the credentialed reader), ``list_contracts``, ``stock_snapshot`` and
+``breaker_reason`` -- and this module never imports a concrete class that
+implements it. A fake built for a test and the real credentialed reader satisfy
+the same shape without either knowing the other exists.
+``docs/audit/DESIGN-webull-primary-chain.md`` section 6 calls this "the
+reader protocol" and G1 implements it; this file is coded and tested against
+a fake from the first line.
+
+**Two tiers, because one request cannot cover a chain.** The venue caps a
+request at 20 symbols (F2/F4 of the design), and the traded delta band alone is
+hundreds of contracts. *Hot* is the tradeable band, asked every cycle, plus
+every held position regardless of where its delta has drifted -- a position
+already open must never go unquoted because its delta wandered out of the
+scanning band. *Warm* is the wider research band, both legs of every strike
+GEX needs, swept a handful of batches at a time so a full pass takes about five
+cycles rather than one that blows the budget.
+
+**Every field in the assembled book comes from Webull alone.** "Never mix
+sources inside one snapshot" -- a Cboe standby cycle is a *different* snapshot,
+never a value borrowed into this one. A failed batch leaves its contracts
+missing, not filled from anywhere else, and a hot coverage below 90% throws
+the whole cycle away rather than shipping a half book.
+
+**Two facts this module treats as settled, and why.**
+
+Webull stamps every row it answers with ``quote_time`` (that is the whole
+reason this project reads it as a *primary* source rather than an overlay --
+see the credentialed reader module's own docstring for the measurement; this
+file does not cite that module by name, for the reason given above). That
+stamp is a real, per-row measurement. The venue also *declares* a
+staleness in minutes (``delay_minutes``: 15 on the free tier, 0 on a real-time
+entitlement), which is metadata about an entitlement tier, not a second
+measurement of the same instant. Design section 1's prose describes ``snapshot_ts`` as "the worse of measured
+and declared", ``min(median quote_time, ingest_ts - declared_delay_s)``. This
+module does not compute that literal formula, and the choice is not made
+silently: design section 10, added the same day and marked **"binding on
+G1/G2"** -- more specific and more recent than section 1's prose, and
+explicitly scoped to this build group -- says plainly "the official snapshot
+schema documents NO delay field (only ``quote_time``) ... **freshness must
+therefore come from ``quote_time`` vs the wall clock; ``delay_minutes``, when
+present, is advisory only**." Section 6's own required G2 test,
+``test_a_declared_fifteen_minute_delay_was_overruled_by_a_fresher_stamp``,
+asserts exactly that: a declared 15-minute delay must not age a book whose
+rows are freshly stamped. A design document that says both "take the worse of
+the two" (section 1) and "the declared figure is advisory only" (section 10,
+binding) disagrees with itself; this module follows section 10 and the named
+G2 test, because both are later, more specific and explicitly binding on this
+build group, and treats the declared figure as a **contradiction check**,
+never a silent override: when the two disagree by more than 60 seconds the
+cycle logs it, and the measured stamp is what the book carries either way. A
+declared number is a vendor's claim about itself; a per-row stamp is an
+observation. Trusting the observation and logging when the claim disagrees is
+the same choice this codebase already made about the Cboe file header
+(``chain.CBOE_DELAY_S``): a claim about the file is not evidence about the
+prices, and here the *measured* stamp is the closer thing to evidence the
+claim has. The section 1 vs section 10 contradiction itself is unresolved in
+the design document and is called out here for the architect/operator to
+settle, exactly as design section 8's own "needs the operator's decision"
+items are -- it is not a unilateral departure hidden from review.
+
+**The listing schema is asserted, not verified.** F9 in the design says
+plainly "I have not read [Webull's OpenAPI market-data terms]", and the same is
+true of the listing endpoint's exact field names -- there is no captured
+payload for it anywhere in this tree, unlike the option snapshot row (the
+credentialed reader module's own ``LIVE_ROW`` fixture). Four of the design's
+section 1 fields --
+``root_symbol``, ``def_type``, ``multiplier``, ``status`` -- are read from a
+*raw* listing row exactly as named there. The fifth, ``expiration_date``, is
+deliberately **not** read as a separate field: the contract's identity (root,
+expiry, right, strike) always comes from its own OCC ``symbol`` field via
+:func:`tbot.data.chain.parse_occ_symbol` -- the one parser every other
+producer in this tree already agrees on -- rather than trusting a second,
+differently-formatted date string for the same fact, one more thing to get
+wrong against an unread schema. If the real listing payload names the other
+four fields differently, :func:`_listing_kept` is the one place that changes.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import datetime as dt
+import json
+import logging
+import os
+import statistics
+import tempfile
+import time
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any, Protocol
+
+from tbot.compute.greeks import bs_delta
+from tbot.compute.parity import implied_spot
+from tbot.compute.timeto import market_date, years_to_expiry
+from tbot.data.chain import ChainSnapshot, OptionQuote, parse_occ_symbol
+from tbot.data.chain_router import SourceNotDue
+from tbot.data.spot import MAX_PYTH_STAMP_AGE_S
+
+log = logging.getLogger(__name__)
+
+__all__ = [
+    "BUDGET_S",
+    "COLD_IV",
+    "DELTA_CACHE_MAX_AGE_S",
+    "HOT_MIN_COVERAGE",
+    "LISTING_MAX_AGE_S",
+    "LISTING_REQUESTS_PER_60S",
+    "SNAPSHOT_REQUESTS_PER_60S",
+    "SOURCE_NAME",
+    "SYMBOLS_PER_REQUEST",
+    "WARM_MAX_AGE_S",
+    "WARM_REQUESTS_PER_CYCLE",
+    "ChainReader",
+    "ListingRow",
+    "SelectionBand",
+    "StockPrint",
+    "Universe",
+    "VendorQuote",
+    "WebullChainBuilder",
+    "select_universe",
+]
+
+SOURCE_NAME = "webull_chain"
+"""Deliberately not the overlay's stored field-source id (see
+:mod:`tbot.data.quote_overlay`): a primary book's source and an overlay's
+source must stay two different words -- a per-contract record cannot tell
+"the whole row" from "one field this vendor filled in" apart if both write
+the same string."""
+
+SYMBOLS_PER_REQUEST = 20
+"""The venue's hard per-request cap, measured on the credentialed reader
+module (HTTP 417 past 20). Requests are built to this size here, in the
+builder, rather than trusted to the reader's own chunking -- see
+:data:`BUDGET_S` for why."""
+
+BUDGET_S = 6.0
+"""Wall-clock seconds this builder may spend fetching in one cycle.
+
+Checked *before* each request, never after -- the same rule
+``chain_router.ChainRouter.fetch`` already applies to the router's own
+deadline. A source that is asked and does not answer within its slice cannot
+be made to stop mid-request, so the guard is on the *next* request, not the
+one in flight. At the venue's worst measured per-request latency (231ms,
+recorded next to the credentialed reader's own request cap) this fits roughly
+26 requests, comfortably inside the ~28-request cycle the design measures
+(F4), and leaves the router's 12-second deadline room for the Cboe standby.
+"""
+
+HOT_MIN_COVERAGE = 0.90
+"""Below this fraction of the hot band answered, the cycle is refused outright
+rather than shipped as a partial book. A half-answered hot band is not "the
+chain minus some rows" -- the missing rows are exactly the ones a slow or
+struggling venue is least able to answer, which is not a random sample."""
+
+WARM_REQUESTS_PER_CYCLE = 6
+"""Warm batches (of :data:`SYMBOLS_PER_REQUEST`) asked per cycle, stalest
+first. At 582 measured warm contracts (F4) that is 30 batches, so a full sweep
+takes about five cycles -- roughly five minutes at a 60-second cadence."""
+
+WARM_MAX_AGE_S = 900.0
+"""A warm row this old is dropped from the assembled book rather than shown.
+Fifteen minutes: long enough that one missed sweep does not empty the wing,
+short enough that a genuinely stalled sweep stops contributing to GEX rather
+than reporting a week-old wing as this cycle's."""
+
+SNAPSHOT_REQUESTS_PER_60S = 24
+"""Requests to the option-SNAPSHOT endpoint permitted in any rolling
+60-second window, hot and warm combined -- Webull publishes a per-``app_key``
+per-endpoint cap of 30 in sandbox, 60 in production (design section 10,
+"binding on G1/G2"). 24 leaves margin under the sandbox figure rather than
+budgeting to the documented ceiling with zero slack, and a 429 still opens the
+reader's own breaker as a second line of defence -- this cap is meant to stay
+under the limit, not merely to survive tripping it.
+
+Overridable per :class:`WebullChainBuilder`'s constructor, exactly like
+:data:`BUDGET_S` and :data:`HOT_MIN_COVERAGE`, so a caller wired to
+``config.py`` (G4) can pass the production figure once the entitlement is
+confirmed -- this module reads no config file itself, staying usable against
+a fixture with no application wired up at all, the same reason
+:data:`COLD_IV`'s docstring gives.
+
+Checked hot batch by hot batch, then warm batch by warm batch, in the same
+call order :meth:`WebullChainBuilder._fetch_uncached` already asks them in --
+so the hot band, asked first every cycle, always gets first claim on
+whatever this window allows, and warm gets only what is left, never the
+other way around."""
+
+LISTING_REQUESTS_PER_60S = 24
+"""The same cap, tracked independently, for the option-contract-LIST
+endpoint. Webull limits each endpoint separately (design section 10), so a
+busy cold listing page-through must never spend the snapshot endpoint's
+budget, and a snapshot-heavy cycle must never starve a listing refresh of
+its own allowance -- and a listing that pages hundreds of times (a runaway
+cursor, a corrupt response) is capped exactly like every other endpoint
+rather than trusted to the 6-second wall-clock budget alone."""
+
+LISTING_MAX_AGE_S = 4 * 3600.0
+"""A persisted listing this old, even on today's market date, is not reused
+without a refresh. Four hours: long enough that a restart mid-session does not
+pay for a full re-page, short enough that a listing loaded before the open
+does not go the whole session without seeing a contract added intraday."""
+
+DELTA_CACHE_MAX_AGE_S = 600.0
+"""A contract's last observed delta is trusted for universe selection only
+this fresh (ten minutes, per the design's section 1). Older than this, the
+selection falls back to a Black-Scholes estimate rather than trusting a delta
+that predates the current market by an unknown, possibly large move."""
+
+_WARM_LISTING_PAGES_PER_CYCLE = 2
+"""Pages of a listing refresh fetched per cycle while an older listing keeps
+serving requests. Small on purpose: a warm refresh must never compete with the
+hot band for the cycle's budget."""
+
+COLD_IV = 0.76
+"""The volatility used to estimate delta when nothing else is known -- no
+cached vendor delta and no median at-the-money IV from a prior cycle.
+
+**Measured, not assumed**, against the captured 2026-09-03 Cboe book
+(``tests/fixtures/tsla_chain_20260903.json.gz``), the same book the design's
+F2-F4 facts are measured against. Holding the reference spot and the delta
+band fixed and sweeping the assumed volatility from 0.30 to 1.20 in the
+selection formula :func:`_estimate_delta` uses, 0.75 leaves one contract of
+the fixture's 350-contract trade band (``TSLA260904C00400000``, a same-week
+expiry whose delta is most sensitive to the volatility guess) outside the
+selected hot band; 0.76 is the first two-decimal step that covers all 350.
+``tests/test_webull_chain_builder.py::test_contracts_the_account_can_buy_were_left_out_of_the_quoted_band``
+reproduces the sweep's boundary directly: 0.76 must cover the trade band and
+0.75 must not, so a change to this constant that drifts back below the
+measured floor fails the build rather than silently narrowing the cold-start
+band.
+
+This is a single day's book (n=1) on one underlying and is stated as such --
+the same caution the design gives every other n=1 figure. It matters only for
+the rare case this module has no better information at all: the very first
+cycle after a restart, before any vendor delta or vendor IV has ever been
+observed.
+"""
+
+
+class _RollingRequestLimiter:
+    """Caps requests to ONE Webull endpoint at N per rolling 60-second window.
+
+    Design section 10: Webull limits "per app_key per endpoint per 60 s", not
+    per cycle and not per process lifetime -- a limiter keyed to "this cycle"
+    would let a burst of short cycles blow straight through it. Honoured by
+    NOT ASKING, never by sleeping (CLAUDE.md, "honour a crawl delay by not
+    asking, never by waiting" -- the same rule for the same reason: a
+    ``time.sleep`` here would stall the whole trading loop, not just this
+    source). A caller whose window is exhausted gets ``0`` back and must
+    leave the rest for a later cycle or a later window, exactly like
+    :data:`BUDGET_S`'s own "checked before each request, never after".
+
+    Keyed off each call's own ``now`` -- the cycle's wall-clock instant, the
+    same one :meth:`WebullChainBuilder.fetch` is handed -- rather than the
+    :data:`BUDGET_S` monotonic clock. Requests dispatched within one 6-second
+    cycle are, for this endpoint-wide 60-second window, effectively
+    simultaneous; what this limiter exists to catch is many CYCLES stacking
+    up within one minute, which ``now`` (advancing one cycle's cadence at a
+    time, in production and in every test here) tracks directly.
+    """
+
+    __slots__ = ("_limit", "_sent")
+
+    def __init__(self, limit: int) -> None:
+        self._limit = int(limit)
+        self._sent: list[dt.datetime] = []
+
+    def remaining(self, now: dt.datetime) -> int:
+        window_start = now - dt.timedelta(seconds=60.0)
+        self._sent = [t for t in self._sent if t > window_start]
+        return max(0, self._limit - len(self._sent))
+
+    def record(self, now: dt.datetime) -> None:
+        self._sent.append(now)
+
+
+# --------------------------------------------------------------- the reader
+class StockPrint:
+    """The underlying's own last print, per the reader.
+
+    Not a dataclass decorated at class scope with the others below because it
+    is also the shape :meth:`ChainReader.stock_snapshot` promises to return --
+    kept here, next to that protocol, so the two are read together.
+    """
+
+    __slots__ = ("ask", "bid", "price", "quote_time")
+
+    def __init__(self, *, price: float, bid: float | None, ask: float | None,
+                 quote_time: dt.datetime | None) -> None:
+        if quote_time is not None and quote_time.tzinfo is None:
+            # A naive datetime is an error here, not a default to UTC --
+            # guessing a zone is how a session ends up an hour wrong, and nothing
+            # downstream should be left to guess it either.
+            raise ValueError(
+                "webull chain: a stock print's quote_time must be "
+                "timezone-aware")
+        self.price = price
+        self.bid = bid
+        self.ask = ask
+        self.quote_time = quote_time
+
+
+class VendorQuote(Protocol):
+    """What :meth:`ChainReader.snapshot` answers with, per symbol.
+
+    Structural, not imported: the credentialed reader's own ``Snapshot``
+    dataclass already has exactly this shape (``quote``, ``quote_time``,
+    ``delay_minutes``), and importing it would be the one import this module
+    is built to never make. Anything with these three attributes satisfies
+    this without inheriting from anything.
+    """
+
+    quote: OptionQuote
+    quote_time: dt.datetime | None
+    delay_minutes: float | None
+
+
+class ChainReader(Protocol):
+    """The four operations this builder needs, exactly as design section 6
+    names them. G1 implements this on the credentialed reader; every test here
+    implements it on a fake."""
+
+    def snapshot(self, symbols: list[str]) -> dict[str, VendorQuote]:
+        """Quotes for these OCC symbols, keyed by symbol. Never raises."""
+        ...
+
+    def list_contracts(
+        self, underlying: str, pagination_key: str | None
+    ) -> tuple[list[dict[str, Any]], str | None] | None:
+        """One page of the listing, and the key for the next one (``None``
+        when this was the last page), or ``None`` when the page could not be
+        read. Never raises."""
+        ...
+
+    def stock_snapshot(self, symbol: str) -> StockPrint | None:
+        """The underlying's own last print, or ``None`` when unavailable.
+        Never raises."""
+        ...
+
+    def breaker_reason(self) -> str | None:
+        """Why this reader is not being asked right now, or ``None`` when it
+        is available. Never raises."""
+        ...
+
+
+# ------------------------------------------------------------------ listing
+@dataclass(frozen=True, slots=True)
+class ListingRow:
+    """One contract as the listing describes it, identity only.
+
+    Everything this builder needs to decide whether to *ask about* a contract;
+    the market data itself comes back separately from :meth:`ChainReader.
+    snapshot`. ``root``, ``expiry``, ``right`` and ``strike`` are read from the
+    row's own OCC symbol via :func:`~tbot.data.chain.parse_occ_symbol` -- the
+    one parser every producer in this tree already agrees on -- rather than
+    from a second, differently-formatted field for the same fact.
+    """
+
+    occ_symbol: str
+    root: str
+    expiry: dt.date
+    right: str
+    strike: float
+
+
+def _listing_row(raw: Mapping[str, Any]) -> ListingRow | None:
+    symbol = str(raw.get("symbol") or "").strip()
+    if not symbol:
+        return None
+    try:
+        root, expiry, right, strike = parse_occ_symbol(symbol)
+    except ValueError:
+        return None
+    return ListingRow(occ_symbol=symbol, root=root, expiry=expiry, right=right,
+                       strike=strike)
+
+
+def _listing_kept(raw: Mapping[str, Any], row: ListingRow, today: dt.date,
+                   underlying: str) -> bool:
+    """The design's section 1 filter: standard, listed, the right root, not
+    already expired against the market's own date."""
+    if not row.root.isalpha() or row.root.upper() != underlying.upper():
+        # A non-alphabetic root is an adjusted series (EC-20 elsewhere in this
+        # tree): its deliverable is not 100 shares, and it is never traded or
+        # counted here. See OptionQuote.is_standard.
+        return False
+    if str(raw.get("root_symbol") or "").strip().upper() != underlying.upper():
+        return False
+    if str(raw.get("def_type") or "").strip().upper() != "STANDARD":
+        return False
+    try:
+        if float(raw.get("multiplier")) != 100.0:
+            return False
+    except (TypeError, ValueError):
+        return False
+    if str(raw.get("status") or "").strip().upper() != "LISTING":
+        return False
+    return not row.expiry < today
+
+
+# --------------------------------------------------------------- selection
+@dataclass(frozen=True, slots=True)
+class SelectionBand:
+    """The delta and DTE windows that split a listing into hot and warm.
+
+    The hot band is the traded band (``config.single_leg_delta_min/max``
+    0.08-0.65) widened for delta drift between cycles. The warm band starts
+    from the recorded research band (``config.option_book_min/max_abs_delta``
+    0.02-0.70), with its floor widened further, to 0.01, for the same reason
+    the hot band already carries a margin: estimated delta, not vendor delta,
+    decides selection until a contract has actually been answered once, and a
+    flat-volatility Black-Scholes estimate is a worse guess than the vendor's
+    own (skewed) one, worst exactly where it matters for GEX -- the most
+    delta-sensitive, nearest-dated contracts.
+
+    **0.01, not 0.02, and measured the same way as :data:`COLD_IV`.** Run the
+    full cold-start-and-warm-sweep scenario against the captured 2026-09-03
+    book (the same fixture COLD_IV is measured on) and sweep this floor down
+    from the recorded 0.02: at 0.02 the reconstructed gamma flip misses the
+    design's G2 acceptance gate (design section 6, "within $2 of $343.53") by
+    $2.39, because 40 of 992 both-legs contracts -- 18 of them the single
+    most delta-sensitive next-day-expiry contract -- are never selected into
+    either tier at all, so no vendor delta for them is ever observed to
+    correct the estimate on a later cycle. 0.01 is the first two-decimal step
+    whose reconstructed flip clears the $2 gate (a $1.80 gap, measured); 0.011
+    does not (a $2.02 gap, measured) -- so this is not an arbitrarily wide
+    margin, it is the smallest one the fixture measures to work, the same
+    discipline :data:`COLD_IV`'s own docstring describes.
+    ``tests/test_webull_chain_builder.py::test_a_full_cold_start_and_warm_sweep_reproduce_the_measured_book``
+    is what locks this: it asserts the design's own $2 bound directly (not a
+    widened one), so a change to this floor that drifts back toward 0.02
+    fails the build rather than silently reopening the gap. A caller that
+    wants the exact config values passes them in; nothing here reads
+    ``config.py``, so this module stays usable against a fixture with no
+    application wired up at all.
+    """
+
+    hot_delta_min: float = 0.06
+    hot_delta_max: float = 0.70
+    hot_max_dte: int = 45
+    warm_delta_min: float = 0.01
+    warm_delta_max: float = 0.70
+    warm_max_dte: int = 60
+
+
+@dataclass(frozen=True, slots=True)
+class Universe:
+    """What one cycle should ask about: two ordered tiers, no overlap."""
+
+    hot: tuple[ListingRow, ...] = ()
+    warm: tuple[ListingRow, ...] = ()
+
+
+_DEFAULT_BAND = SelectionBand()
+"""A module-level singleton so it can serve as an immutable default argument
+without ruff's B008 (which cannot know a frozen dataclass has no mutable
+state to leak between calls)."""
+
+
+def _estimate_delta(
+    row: ListingRow, ref_spot: float, now: dt.datetime,
+    last_delta: Mapping[str, tuple[float, dt.datetime]],
+    atm_iv_by_expiry: Mapping[dt.date, float],
+) -> float | None:
+    """``abs(delta)``, from a fresh cached vendor value or a Black-Scholes
+    estimate. ``None`` only when the estimate itself cannot be computed (a
+    non-finite spot or strike), never a substituted zero -- a contract this
+    function cannot judge is left out of both tiers rather than kept on a
+    guessed zero delta, which would silently exclude it from every band.
+    """
+    cached = last_delta.get(row.occ_symbol)
+    if cached is not None:
+        value, observed_at = cached
+        if (now - observed_at).total_seconds() <= DELTA_CACHE_MAX_AGE_S:
+            return abs(value)
+    t = years_to_expiry(now, row.expiry)
+    sigma = atm_iv_by_expiry.get(row.expiry)
+    if sigma is None or sigma <= 0:
+        sigma = COLD_IV
+    try:
+        d = bs_delta(ref_spot, row.strike, t, sigma, row.right)
+    except (ValueError, ZeroDivisionError, OverflowError):
+        return None
+    if d != d:  # NaN: a guard written as a comparison, per this repo's own rule
+        return None
+    return abs(d)
+
+
+def select_universe(
+    listing: Sequence[ListingRow],
+    ref_spot: float,
+    atm_iv_by_expiry: Mapping[dt.date, float],
+    now: dt.datetime,
+    held: Iterable[str],
+    band: SelectionBand = _DEFAULT_BAND,
+    last_delta: Mapping[str, tuple[float, dt.datetime]] | None = None,
+) -> Universe:
+    """Split a listing into the hot and warm tiers for this cycle.
+
+    Pure: no network, no clock beyond the ``now`` it is handed, so it can be
+    tested against a captured listing rather than against a vendor. Held
+    positions enter the hot tier regardless of their current delta or DTE --
+    a contract already owned must never go unquoted because its delta drifted
+    out of the scanning band (design section 1, "the held open positions
+    first"). Everything else is ordered by days to expiry, then closeness to
+    the reference spot, then symbol, so the order is deterministic and cheap
+    contracts near the money are asked about first when the cycle runs short
+    on budget.
+    """
+    last_delta = last_delta or {}
+    asof = market_date(now)
+    held_set = frozenset(held)
+
+    hot_rows: list[ListingRow] = []
+    seen: set[str] = set()
+    for row in listing:
+        if row.occ_symbol in held_set and row.occ_symbol not in seen:
+            hot_rows.append(row)
+            seen.add(row.occ_symbol)
+
+    candidates: list[ListingRow] = []
+    for row in listing:
+        if row.occ_symbol in seen:
+            continue
+        dte = (row.expiry - asof).days
+        if not (0 <= dte <= band.hot_max_dte):
+            continue
+        delta = _estimate_delta(row, ref_spot, now, last_delta,
+                                atm_iv_by_expiry)
+        if delta is None:
+            continue
+        if band.hot_delta_min <= delta <= band.hot_delta_max:
+            candidates.append(row)
+    candidates.sort(
+        key=lambda r: ((r.expiry - asof).days, abs(r.strike - ref_spot),
+                      r.occ_symbol))
+    for row in candidates:
+        hot_rows.append(row)
+        seen.add(row.occ_symbol)
+
+    # Warm: both legs of every strike where either leg's estimated delta is in
+    # the wider research band -- GEX needs the in-the-money leg of a pair
+    # whose OTM leg is what a delta filter alone would have kept (design
+    # section 1, "widened to both legs because GEX needs the in-the-money
+    # legs").
+    pairs: dict[tuple[dt.date, float], list[ListingRow]] = {}
+    for row in listing:
+        dte = (row.expiry - asof).days
+        if not (0 <= dte <= band.warm_max_dte):
+            continue
+        pairs.setdefault((row.expiry, row.strike), []).append(row)
+
+    warm_rows: list[ListingRow] = []
+    for legs in pairs.values():
+        qualifies = False
+        for leg in legs:
+            d = _estimate_delta(leg, ref_spot, now, last_delta,
+                                atm_iv_by_expiry)
+            if d is not None and band.warm_delta_min <= d <= band.warm_delta_max:
+                qualifies = True
+                break
+        if not qualifies:
+            continue
+        for leg in legs:
+            if leg.occ_symbol not in seen:
+                warm_rows.append(leg)
+    warm_rows.sort(
+        key=lambda r: ((r.expiry - asof).days, abs(r.strike - ref_spot),
+                      r.occ_symbol))
+    return Universe(hot=tuple(hot_rows), warm=tuple(warm_rows))
+
+
+# ----------------------------------------------------------------- helpers
+def _median_ts(stamps: Sequence[dt.datetime]) -> dt.datetime | None:
+    """The median of a list of timestamps, biased older on a tie.
+
+    ``statistics.median`` cannot average two ``datetime`` objects (it divides
+    by two, which ``datetime`` does not support), and averaging would invent a
+    moment nobody stamped in any case. On an even count this returns the
+    *earlier* of the two middle values -- the conservative direction, matching
+    every other "worse of two readings" choice in this codebase.
+    """
+    if not stamps:
+        return None
+    ordered = sorted(stamps)
+    mid = len(ordered) // 2
+    if len(ordered) % 2 == 1:
+        return ordered[mid]
+    return ordered[mid - 1]
+
+
+def _mean_finite(values: Iterable[float]) -> float | None:
+    values = [v for v in values if v == v]  # drop NaN
+    return statistics.fmean(values) if values else None
+
+
+def _stamped(answer: VendorQuote) -> OptionQuote:
+    """``answer.quote`` carrying the vendor's own ``quote_time`` as
+    :attr:`~tbot.data.chain.OptionQuote.quoted_at`.
+
+    A primary source stamps every row it answers about with its own
+    measurement, never with the instant a caller happened to read it back
+    from a cache -- see the module docstring's note on ``quoted_at``. The
+    reader's own ``.quote`` is expected unstamped (``quoted_at=None``), the
+    same object shape the credentialed reader module's own row parser already
+    returns; this is the one place that attaches the stamp.
+    """
+    if answer.quote_time is None or answer.quote.quoted_at == answer.quote_time:
+        return answer.quote
+    return replace(answer.quote, quoted_at=answer.quote_time)
+
+
+# ------------------------------------------------------------------ builder
+class WebullChainBuilder:
+    """Builds one :class:`~tbot.data.chain.ChainSnapshot` per cycle from a
+    :class:`ChainReader`, and nothing else.
+
+    One instance is meant to live for the process's lifetime and be handed
+    straight into :attr:`tbot.data.chain_router.ChainRouter.fetchers` as
+    ``(SOURCE_NAME, builder.fetch)`` -- ``fetch`` takes only ``now``, matching
+    that list's ``Callable[[datetime], ChainSnapshot | None]`` shape, so
+    everything else this needs (the reader, the data directory, which
+    positions are held) is supplied here at construction.
+    """
+
+    def __init__(
+        self, reader: ChainReader, data_dir: str | Path, *,
+        underlying: str = "TSLA",
+        band: SelectionBand = _DEFAULT_BAND,
+        held_provider: Callable[[], Iterable[str]] | None = None,
+        budget_s: float = BUDGET_S,
+        hot_min_coverage: float = HOT_MIN_COVERAGE,
+        warm_requests_per_cycle: int = WARM_REQUESTS_PER_CYCLE,
+        warm_max_age_s: float = WARM_MAX_AGE_S,
+        listing_max_age_s: float = LISTING_MAX_AGE_S,
+        snapshot_requests_per_60s: int = SNAPSHOT_REQUESTS_PER_60S,
+        listing_requests_per_60s: int = LISTING_REQUESTS_PER_60S,
+        clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
+    ) -> None:
+        self._reader = reader
+        self._data_dir = Path(data_dir)
+        self._underlying = underlying
+        self._band = band
+        self._held_provider = held_provider
+        self._budget_s = float(budget_s)
+        self._hot_min_coverage = float(hot_min_coverage)
+        self._warm_requests_per_cycle = int(warm_requests_per_cycle)
+        self._warm_max_age_s = float(warm_max_age_s)
+        self._listing_max_age_s = float(listing_max_age_s)
+        self._clock = clock
+        self._wall_clock = wall_clock
+
+        # -- per-endpoint rolling 60s rate limits (design section 10) --
+        self._snapshot_limiter = _RollingRequestLimiter(snapshot_requests_per_60s)
+        self._listing_limiter = _RollingRequestLimiter(listing_requests_per_60s)
+
+        # -- listing state, in memory; the file on disk is the restart path --
+        self._listing_rows: list[ListingRow] | None = None
+        self._listing_market_date: dt.date | None = None
+        self._listing_fetched_at: dt.datetime | None = None
+        self._cold_cursor: str | None = None
+        self._cold_partial_raw: list[dict[str, Any]] = []
+        self._cold_page_n = 0
+        self._warm_refresh_market_date: dt.date | None = None
+        self._warm_refresh_cursor: str | None = None
+        self._warm_refresh_raw: list[dict[str, Any]] = []
+        self._warm_refresh_started = False
+
+        # -- per-contract memory, used only to steer next cycle's selection --
+        self._last_delta: dict[str, tuple[float, dt.datetime]] = {}
+        self._atm_iv_by_expiry: dict[dt.date, float] = {}
+        self._last_stock_print: tuple[StockPrint, dt.datetime] | None = None
+
+        # -- the warm sweep cache and its staleness clock --
+        self._warm_cache: dict[str, VendorQuote] = {}
+        self._warm_last_asked: dict[str, dt.datetime] = {}
+
+        # -- the per-cycle memo (design section 1, "a second fetch(now) with
+        # the same now asks nothing") --
+        self._memo_now: dt.datetime | None = None
+        self._memo_result: ChainSnapshot | None = None
+
+    # -------------------------------------------------------------- fetch
+    def fetch(self, now: dt.datetime) -> ChainSnapshot | None:
+        """One cycle's book, or ``None`` on a degraded cycle.
+
+        Raises :class:`~tbot.data.chain_router.SourceNotDue` when the reader's
+        breaker is open or the listing has not finished loading -- "nothing
+        was asked" cases the router must not record as a failure. Every other
+        exception is caught and logged: "a cycle never raises" applies to this
+        source exactly as to every other one.
+        """
+        if now.tzinfo is None:
+            raise ValueError("webull chain: now must be timezone-aware")
+        if self._memo_now == now:
+            return self._memo_result
+        try:
+            result = self._fetch_uncached(now)
+        except SourceNotDue:
+            raise
+        except Exception:
+            log.exception("webull_chain: fetch failed unexpectedly; the "
+                          "cycle continues without this source")
+            result = None
+        self._memo_now = now
+        self._memo_result = result
+        return result
+
+    def _fetch_uncached(self, now: dt.datetime) -> ChainSnapshot | None:
+        reason = self._reader.breaker_reason()
+        if reason is not None:
+            raise SourceNotDue(reason)
+
+        started = self._clock()
+        budget_s = self._budget_s
+
+        def budget_left() -> float:
+            return budget_s - (self._clock() - started)
+
+        listing = self._ensure_listing(now, budget_left)
+        if listing is None:
+            log.warning("webull_chain: no usable listing; refusing the cycle")
+            return None
+
+        ref_spot, stock_print = self._reference_spot(now, budget_left)
+        if ref_spot is None:
+            raise SourceNotDue(
+                "webull stock snapshot: no reference spot available")
+
+        held = frozenset(self._held_provider()) if self._held_provider else (
+            frozenset())
+        universe = select_universe(listing, ref_spot, self._atm_iv_by_expiry,
+                                   now, held, self._band, self._last_delta)
+
+        hot_answers, _hot_asked = self._ask(
+            [r.occ_symbol for r in universe.hot], budget_left, now,
+            request_cap=None)
+        asked_hot = len(universe.hot)
+        if asked_hot == 0:
+            # An empty hot band is not "nothing to cover, so call it 100%" --
+            # that is exactly the F1 failure this design exists to fix, an
+            # optimistic default standing in for missing data (CLAUDE.md
+            # "unknown is not zero"). A cycle whose selection produced no hot
+            # candidates at all is an anomaly (a listing glitch, a spot
+            # glitch, an upstream schema change per this module's own F9
+            # caveat), never a legitimately fully-covered, zero-quote book.
+            log.warning(
+                "webull_chain: hot band asked nothing (0 candidates "
+                "selected); refusing the cycle rather than reporting an "
+                "empty book as fully covered and fresh")
+            return None
+        # Cache whatever was actually observed now, before the coverage
+        # check below -- not only on a cycle that goes on to ship a book.
+        # A cold start's COLD_IV estimate is deliberately wide (it must
+        # COVER the true band, per COLD_IV's own docstring, so it also
+        # selects extra contracts beyond it); it only narrows toward a
+        # contract's real vendor delta once that contract has actually been
+        # answered. A cycle whose hot band is wide enough that the
+        # per-endpoint rate limit (B1) leaves it under HOT_MIN_COVERAGE
+        # still answered SOME of it -- withholding that observation until
+        # the whole cycle also clears the coverage floor would make a
+        # cycle that is repeatedly just short of it never converge: nothing
+        # it fetches would ever be remembered, so the next cycle re-asks the
+        # identical, still-too-wide estimate forever.
+        self._update_caches(hot_answers, now, ref_spot)
+        answered_hot = sum(1 for r in universe.hot
+                           if r.occ_symbol in hot_answers)
+        coverage = answered_hot / asked_hot
+        if coverage < self._hot_min_coverage:
+            log.warning(
+                "webull_chain: hot coverage %.0f%% (%d/%d) below the %.0f%% "
+                "floor; refusing the cycle rather than shipping a partial "
+                "book", coverage * 100, answered_hot, asked_hot,
+                self._hot_min_coverage * 100)
+            return None
+
+        warm_targets = self._stalest_first(
+            [r.occ_symbol for r in universe.warm], now)
+        warm_to_ask = warm_targets[
+            : self._warm_requests_per_cycle * SYMBOLS_PER_REQUEST]
+        warm_answers, warm_asked = self._ask(
+            warm_to_ask, budget_left, now,
+            request_cap=self._warm_requests_per_cycle)
+        # Only the symbols that were actually inside a batch this cycle
+        # dispatched to the reader are "just asked" -- `warm_to_ask` is the
+        # slice this cycle *intended* to reach, and `_ask` can stop short of
+        # it (budget exhausted, or `request_cap` batches already sent). A
+        # symbol sliced in but never sent must stay exactly as stale as it
+        # was, or `_stalest_first`'s ordering stops distinguishing "answered
+        # this cycle" from "merely considered", and the unreached tail is
+        # silently, indefinitely starved -- it never gets a cache entry, so
+        # WARM_MAX_AGE_S (which only prunes rows that were once cached) never
+        # flags the gap either.
+        for sym in warm_asked:
+            self._warm_last_asked[sym] = now
+        self._warm_cache.update(warm_answers)
+        self._prune_warm_cache(frozenset(r.occ_symbol for r in universe.warm),
+                               now)
+
+        # `hot_answers` was already cached above, before the coverage check.
+        # The warm cache is re-run through here every cycle (not just when
+        # freshly asked) so `_atm_iv_by_expiry` stays derived from every row
+        # currently held, not only the ones this cycle's sweep happened to
+        # touch.
+        self._update_caches(self._warm_cache, now, ref_spot)
+
+        ingest_ts = self._wall_clock()
+        quotable_hot = [a for a in hot_answers.values()
+                        if a.quote.mid is not None]
+        stamps = [a.quote_time for a in quotable_hot if a.quote_time is not None]
+        if stamps:
+            snapshot_ts = _median_ts(stamps)
+            publisher_stamped = True
+            assumed_delay_s = 0.0
+            self._log_delay_contradiction(quotable_hot, snapshot_ts, ingest_ts)
+        else:
+            # No quotable hot row carries a vendor quote_time at all.
+            # `snapshot_ts = ingest_ts` with `publisher_stamped=True` would
+            # report `data_age_s == 0.0` -- an invented, optimistic freshness
+            # for a book whose true age was never measured (CLAUDE.md,
+            # "unknown is not zero" / "missing data must never become
+            # invented data"). Fall back to the venue's own DECLARED delay,
+            # carried as a stated assumption via `assumed_delay_s` and
+            # `publisher_stamped=False` -- the same mechanism
+            # `chain.parse_cboe` already uses for `CBOE_DELAY_S` -- or refuse
+            # the cycle outright when even that is unavailable, rather than
+            # ship a book with a silently guessed age.
+            declared = [a.delay_minutes for a in quotable_hot
+                       if a.delay_minutes is not None]
+            snapshot_ts = ingest_ts
+            if declared:
+                publisher_stamped = False
+                assumed_delay_s = statistics.median(declared) * 60.0
+                log.warning(
+                    "webull_chain: no quotable hot row carries a quote_time; "
+                    "falling back to the declared %.0fs delay as a stated "
+                    "assumption rather than reporting zero age",
+                    assumed_delay_s)
+            else:
+                log.warning(
+                    "webull_chain: no quotable hot row carries a "
+                    "quote_time or a declared delay; refusing the cycle "
+                    "rather than reporting an unmeasured book as zero age")
+                return None
+
+        measured_age_s = max(0.0, (ingest_ts - snapshot_ts).total_seconds())
+        hot_age_s = (measured_age_s if publisher_stamped
+                    else measured_age_s + assumed_delay_s)
+
+        # Every row is stamped with the VENDOR's own quote_time, never with
+        # `now` or `ingest_ts`: a wing answered five minutes ago carries that
+        # five-minute-old stamp forever, not the instant this cycle happened
+        # to read it from the cache. `quoted_at` is never restamped on a
+        # later cycle either, because the answer object in the warm cache --
+        # not the quote alone -- is what a later cycle re-reads, and this
+        # function is the only place that turns an answer into a stamped
+        # quote.
+        hot_quotes = [_stamped(a) for a in hot_answers.values()]
+        warm_only = {sym: a for sym, a in self._warm_cache.items()
+                    if sym not in hot_answers}
+        warm_quotes = [_stamped(a) for a in warm_only.values()]
+        all_quotes = [q for q in (*hot_quotes, *warm_quotes) if q.is_standard]
+
+        spot = implied_spot(hot_quotes, snapshot_ts, reference=ref_spot)
+        if spot is None:
+            if hot_age_s <= 60.0:
+                spot = ref_spot
+            else:
+                log.warning(
+                    "webull_chain: parity refused and the hot book is "
+                    "%.0fs old -- refusing to pair a delayed book with a "
+                    "live stock print", hot_age_s)
+                return None
+
+        underlying_realtime: bool | None = None
+        if stock_print.quote_time is not None:
+            age = (now - stock_print.quote_time).total_seconds()
+            underlying_realtime = age <= MAX_PYTH_STAMP_AGE_S
+
+        log.info(
+            "webull_chain: hot %d/%d warm %d/%d age %.0fs spot %.2f",
+            answered_hot, asked_hot, len(warm_answers), len(warm_to_ask),
+            hot_age_s, spot)
+
+        return ChainSnapshot(
+            source=SOURCE_NAME,
+            snapshot_ts=snapshot_ts,
+            ingest_ts=ingest_ts,
+            spot=spot,
+            quotes=all_quotes,
+            publisher_stamped=publisher_stamped,
+            assumed_delay_s=assumed_delay_s,
+            underlying_last=stock_print.price,
+            underlying_last_ts=stock_print.quote_time,
+            underlying_realtime=underlying_realtime,
+            greeks_source="vendor",
+        )
+
+    # ------------------------------------------------------------- asking
+    def _ask(
+        self, symbols: list[str], budget_left: Callable[[], float],
+        now: dt.datetime, *, request_cap: int | None,
+    ) -> tuple[dict[str, VendorQuote], list[str]]:
+        """Answers, and every symbol that was actually inside a dispatched
+        batch -- not merely the caller's full candidate list.
+
+        The two differ exactly when a batch loop breaks early (the budget ran
+        out, ``request_cap`` batches are already sent, or the endpoint's
+        rolling 60-second rate limit is spent): the later batches' symbols
+        were never handed to :meth:`ChainReader.snapshot` at all, so a caller
+        that needs to know what was *attempted* (as opposed to what was
+        merely *selected*) must use the second return value, never the
+        length of the list it passed in.
+
+        Callers dispatch the hot band before the warm one every cycle, and
+        both draw on the same :attr:`_snapshot_limiter` -- so hot always gets
+        first claim on whatever the endpoint's rolling window still allows
+        this cycle, and warm gets only what is left (design section 10's
+        B1 fix: "hot takes priority, warm gets whatever remains").
+        """
+        out: dict[str, VendorQuote] = {}
+        asked: list[str] = []
+        batches = [symbols[i:i + SYMBOLS_PER_REQUEST]
+                  for i in range(0, len(symbols), SYMBOLS_PER_REQUEST)]
+        for requests, batch in enumerate(batches):
+            if budget_left() <= 0:
+                break
+            if request_cap is not None and requests >= request_cap:
+                break
+            if self._snapshot_limiter.remaining(now) <= 0:
+                # Honoured by not asking, never by sleeping: the unreached
+                # batches simply wait for a later cycle, once this rolling
+                # window has room again.
+                log.warning(
+                    "webull_chain: option-snapshot endpoint's rolling "
+                    "60s rate limit spent; %d of %d batches left unasked "
+                    "this cycle", len(batches) - requests, len(batches))
+                break
+            asked.extend(batch)
+            self._snapshot_limiter.record(now)
+            answered = self._reader.snapshot(batch)
+            for sym, ans in answered.items():
+                out[sym] = ans
+        return out, asked
+
+    def _stalest_first(self, symbols: list[str], now: dt.datetime) -> list[str]:
+        """Warm symbols ordered stalest-asked first; never-asked sorts as the
+        stalest of all, so a fresh sweep starts with contracts the builder has
+        never once answered."""
+        _NEVER = dt.datetime.min.replace(tzinfo=dt.UTC)
+
+        def last_asked(sym: str) -> dt.datetime:
+            return self._warm_last_asked.get(sym, _NEVER)
+
+        return sorted(symbols, key=lambda s: (last_asked(s), s))
+
+    def _prune_warm_cache(self, current_targets: frozenset[str],
+                           now: dt.datetime) -> None:
+        for sym in list(self._warm_cache):
+            if sym not in current_targets:
+                del self._warm_cache[sym]
+                continue
+            ans = self._warm_cache[sym]
+            if ans.quote_time is not None:
+                age = (now - ans.quote_time).total_seconds()
+            else:
+                # An unstamped row (the vendor answered with no quote_time)
+                # is not ageless -- `WARM_MAX_AGE_S` only pruned rows that
+                # carried a stamp, so a row that never had one stayed in the
+                # book forever (measured: 60 minutes after it last answered).
+                # Age it by when this builder last ASKED about it instead:
+                # the one clock this builder does control, and the
+                # conservative one, since the row could be older than that.
+                asked_at = self._warm_last_asked.get(sym)
+                age = ((now - asked_at).total_seconds()
+                       if asked_at is not None else None)
+            if age is not None and age > self._warm_max_age_s:
+                del self._warm_cache[sym]
+
+    def _update_caches(self, answers: Mapping[str, VendorQuote],
+                        now: dt.datetime, ref_spot: float) -> None:
+        for sym, ans in answers.items():
+            q = ans.quote
+            observed_at = ans.quote_time or now
+            if q.delta == q.delta:  # not NaN
+                self._last_delta[sym] = (q.delta, observed_at)
+        # At-the-money implied volatility per expiry, from whatever this cycle
+        # answered *near the reference spot* -- used only to estimate a delta
+        # for a contract nobody has quoted yet (select_universe's cold path).
+        # Restricted to strikes within 10% of spot deliberately: this
+        # underlying's volatility skews with moneyness, so a median across the
+        # whole answered set (wings included) is not an at-the-money figure
+        # and estimates a wing's own delta worse than the fixed COLD_IV does.
+        by_expiry: dict[dt.date, list[float]] = {}
+        for ans in answers.values():
+            q = ans.quote
+            if not q.iv_known or q.iv <= 0:
+                continue
+            if ref_spot <= 0 or abs(q.strike - ref_spot) / ref_spot > 0.10:
+                continue
+            by_expiry.setdefault(q.expiry, []).append(q.iv)
+        for expiry, ivs in by_expiry.items():
+            median = statistics.median(ivs)
+            if median > 0:
+                self._atm_iv_by_expiry[expiry] = median
+
+    def _log_delay_contradiction(
+        self, quotable_hot: list[VendorQuote], snapshot_ts: dt.datetime,
+        ingest_ts: dt.datetime,
+    ) -> None:
+        delays = [a.delay_minutes for a in quotable_hot
+                  if a.delay_minutes is not None]
+        if not delays:
+            return
+        declared_delay_s = statistics.median(delays) * 60.0
+        declared_implied = ingest_ts - dt.timedelta(seconds=declared_delay_s)
+        gap = abs((snapshot_ts - declared_implied).total_seconds())
+        if gap > 60.0:
+            log.warning(
+                "webull_chain: measured stamp and declared delay disagree by "
+                "%.0fs (measured age %.0fs, declared %.0fs); the measured "
+                "stamp is what the book carries", gap,
+                (ingest_ts - snapshot_ts).total_seconds(), declared_delay_s)
+
+    # -------------------------------------------------------- reference spot
+    def _reference_spot(
+        self, now: dt.datetime, budget_left: Callable[[], float],
+    ) -> tuple[float | None, StockPrint | None]:
+        if budget_left() > 0:
+            try:
+                snap = self._reader.stock_snapshot(self._underlying)
+            except Exception:
+                log.exception("webull_chain: stock_snapshot raised; treating "
+                              "as unavailable")
+                snap = None
+            if snap is not None and snap.price == snap.price and snap.price > 0:
+                self._last_stock_print = (snap, now)
+                return snap.price, snap
+        if self._last_stock_print is not None:
+            prior, observed_at = self._last_stock_print
+            if (now - observed_at).total_seconds() <= 300.0:
+                return prior.price, prior
+        return None, None
+
+    # ------------------------------------------------------------- listing
+    def _listing_path(self) -> Path:
+        return self._data_dir / "webull_listing.json"
+
+    def _load_persisted_listing(
+        self,
+    ) -> tuple[list[ListingRow], dt.date, dt.datetime] | None:
+        try:
+            raw = json.loads(self._listing_path().read_text())
+        except (OSError, ValueError):
+            return None
+        try:
+            market = dt.date.fromisoformat(raw["market_date"])
+            fetched_at = dt.datetime.fromisoformat(raw["fetched_at"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if fetched_at.tzinfo is None:
+            return None
+        rows: list[ListingRow] = []
+        for r in raw.get("rows", []):
+            if not isinstance(r, dict):
+                continue
+            row = _listing_row(r)
+            if row is not None and _listing_kept(r, row, market,
+                                                 self._underlying):
+                rows.append(row)
+        return rows, market, fetched_at
+
+    def _persist_listing(self, raws: list[dict[str, Any]], market: dt.date,
+                          fetched_at: dt.datetime) -> None:
+        path = self._listing_path()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {"market_date": market.isoformat(),
+                      "fetched_at": fetched_at.isoformat(), "rows": raws}
+            fd, tmp = tempfile.mkstemp(dir=str(path.parent),
+                                       prefix=".webull_listing_",
+                                       suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w") as f:
+                    json.dump(payload, f)
+                os.replace(tmp, path)
+            except Exception:
+                with contextlib.suppress(OSError):
+                    os.remove(tmp)
+                raise
+        except OSError:
+            # Local disk is the primary store elsewhere in this system, but a
+            # listing that fails to persist is not a reason to fail the
+            # cycle: the in-memory copy this process just built still serves
+            # requests, and the next restart pays for one cold page-through.
+            log.exception("webull_chain: could not persist the listing")
+
+    def _ensure_listing(
+        self, now: dt.datetime, budget_left: Callable[[], float],
+    ) -> list[ListingRow] | None:
+        today = market_date(now)
+
+        if (self._listing_rows is not None
+                and self._listing_market_date == today
+                and self._listing_fetched_at is not None
+                and (now - self._listing_fetched_at).total_seconds()
+                    < self._listing_max_age_s):
+            return self._listing_rows
+
+        if self._listing_rows is None:
+            loaded = self._load_persisted_listing()
+            if loaded is not None:
+                rows, market, fetched_at = loaded
+                self._listing_rows = rows
+                self._listing_market_date = market
+                self._listing_fetched_at = fetched_at
+                if (market == today
+                        and (now - fetched_at).total_seconds()
+                            < self._listing_max_age_s):
+                    return rows
+
+        if self._listing_rows is None:
+            return self._cold_fetch_listing(today, now, budget_left)
+
+        self._warm_refresh_listing(today, now, budget_left)
+        return self._listing_rows
+
+    def _cold_fetch_listing(
+        self, today: dt.date, now: dt.datetime,
+        budget_left: Callable[[], float],
+    ) -> list[ListingRow] | None:
+        cursor = self._cold_cursor
+        pages_raw = self._cold_partial_raw
+        page_n = self._cold_page_n
+        while True:
+            if budget_left() <= 0:
+                self._cold_cursor = cursor
+                self._cold_partial_raw = pages_raw
+                self._cold_page_n = page_n
+                raise SourceNotDue(f"webull listing loading: page {page_n}")
+            if self._listing_limiter.remaining(now) <= 0:
+                # The option-contract-LIST endpoint has its own rolling
+                # 60s cap, tracked independently of the option-SNAPSHOT
+                # endpoint's (design section 10, "per endpoint"). Nothing is
+                # wrong with the source -- the attempt resumes on a later
+                # cycle, recorded as not asked, exactly like the budget
+                # exhaustion case just above.
+                self._cold_cursor = cursor
+                self._cold_partial_raw = pages_raw
+                self._cold_page_n = page_n
+                raise SourceNotDue(
+                    f"webull listing loading: page {page_n} rate-limited")
+            result = self._reader.list_contracts(self._underlying, cursor)
+            self._listing_limiter.record(now)
+            if result is None:
+                self._cold_cursor = cursor
+                self._cold_partial_raw = pages_raw
+                self._cold_page_n = page_n
+                raise SourceNotDue(
+                    f"webull listing: page {page_n} could not be read")
+            rows_raw, cursor = result
+            pages_raw = [*pages_raw, *rows_raw]
+            page_n += 1
+            if cursor is None:
+                break
+
+        kept_raw: list[dict[str, Any]] = []
+        kept_rows: list[ListingRow] = []
+        for raw in pages_raw:
+            row = _listing_row(raw)
+            if row is not None and _listing_kept(raw, row, today,
+                                                 self._underlying):
+                kept_raw.append(raw)
+                kept_rows.append(row)
+
+        self._persist_listing(kept_raw, today, now)
+        self._listing_rows = kept_rows
+        self._listing_market_date = today
+        self._listing_fetched_at = now
+        self._cold_cursor = None
+        self._cold_partial_raw = []
+        self._cold_page_n = 0
+        return kept_rows
+
+    def _warm_refresh_listing(
+        self, today: dt.date, now: dt.datetime,
+        budget_left: Callable[[], float],
+    ) -> None:
+        # No "already today's listing; nothing to refresh" guard here on
+        # purpose: `_ensure_listing` only reaches this method once its own
+        # fast freshness check has already failed, which is EXACTLY the
+        # LISTING_MAX_AGE_S-exceeded-intraday case as well as the
+        # new-market-date case -- both need this method to actually page.
+        # A same-day-market-date guard here would fire on every intraday
+        # staleness refresh (the active listing's market_date is always
+        # "today" in that case) and silently no-op it for the rest of the
+        # session, which is precisely what LISTING_MAX_AGE_S's own docstring
+        # promises never happens.
+        if self._warm_refresh_market_date != today:
+            self._warm_refresh_market_date = today
+            self._warm_refresh_cursor = None
+            self._warm_refresh_raw = []
+            self._warm_refresh_started = False
+
+        cursor = self._warm_refresh_cursor
+        for _ in range(_WARM_LISTING_PAGES_PER_CYCLE):
+            if budget_left() <= 0:
+                break
+            if self._warm_refresh_started and cursor is None:
+                break
+            if self._listing_limiter.remaining(now) <= 0:
+                # Same per-endpoint rolling window as the cold path; a warm
+                # refresh simply waits for a later cycle rather than
+                # competing with a cold load (or another restart) for the
+                # same 60-second budget.
+                break
+            result = self._reader.list_contracts(self._underlying, cursor)
+            self._listing_limiter.record(now)
+            self._warm_refresh_started = True
+            if result is None:
+                break
+            rows_raw, cursor = result
+            self._warm_refresh_raw = [*self._warm_refresh_raw, *rows_raw]
+            if cursor is None:
+                kept_raw: list[dict[str, Any]] = []
+                kept_rows: list[ListingRow] = []
+                for raw in self._warm_refresh_raw:
+                    row = _listing_row(raw)
+                    if row is not None and _listing_kept(
+                            raw, row, today, self._underlying):
+                        kept_raw.append(raw)
+                        kept_rows.append(row)
+                self._persist_listing(kept_raw, today, now)
+                self._listing_rows = kept_rows
+                self._listing_market_date = today
+                self._listing_fetched_at = now
+                self._warm_refresh_cursor = None
+                self._warm_refresh_raw = []
+                self._warm_refresh_started = False
+                return
+        self._warm_refresh_cursor = cursor
