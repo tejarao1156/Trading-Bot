@@ -188,10 +188,28 @@ class PlacedOrder:
         Signed because :attr:`Fill.quantity` is -- the simulator and the Webull
         adapter both book a sell as ``-n`` -- and its readers in the adapter
         already take ``abs()``. It is not a count of the order filled: on a 1x1
-        spread it sums ``+1`` and ``-1`` to zero. For "how much of the order is
-        left" use :attr:`leaves_quantity`, which counts in units of the order.
+        spread it sums ``+1`` and ``-1`` to zero. For "how much of the order
+        filled" use :attr:`filled_units`, and for "how much is left"
+        :attr:`leaves_quantity`; both count in units of the order.
         """
         return sum(f.quantity for f in self.fills)
+
+    @property
+    def filled_units(self) -> int:
+        """Units of the order filled. Never negative; not capped at the order.
+
+        Counted per leg, unsigned and divided by the leg's ratio, and a combo is
+        filled only as far as its least-filled leg: part of a combo is not a
+        whole one. A filled 1x1 spread is ``1`` and a SELL of 2 that filled one
+        contract is ``1`` -- where :attr:`filled_quantity` reads ``0`` and
+        ``-1`` (BLIND-RUN-REST #67). Not capped, so a venue that reports more
+        than was ordered is visible here rather than rounded away.
+        """
+        traded: dict[str, int] = {}
+        for f in self.fills:
+            traded[f.occ_symbol] = traded.get(f.occ_symbol, 0) + abs(f.quantity)
+        return min((traded.get(leg.quote.occ_symbol, 0) // max(leg.ratio, 1)
+                    for leg in self.intent.legs), default=0)
 
     @property
     def leaves_quantity(self) -> int:
@@ -199,17 +217,10 @@ class PlacedOrder:
 
         Was ``intent.quantity - filled_quantity`` over the signed sum, so a SELL
         for 3 that filled 1 reported 4 still working and a filled 1x1 spread
-        reported all of itself still working (BLIND-RUN-A #29). Counted here per
-        leg, unsigned and divided by the leg's ratio, and a combo is filled only
-        as far as its least-filled leg: part of a combo is not a whole one.
+        reported all of itself still working (BLIND-RUN-A #29). Now the order
+        less :attr:`filled_units`, floored at zero.
         """
-        traded: dict[str, int] = {}
-        for f in self.fills:
-            traded[f.occ_symbol] = traded.get(f.occ_symbol, 0) + abs(f.quantity)
-        legs = self.intent.legs
-        units = min((traded.get(leg.quote.occ_symbol, 0) // max(leg.ratio, 1)
-                     for leg in legs), default=0)
-        return max(self.intent.quantity - units, 0)
+        return max(self.intent.quantity - self.filled_units, 0)
 
     @property
     def is_terminal(self) -> bool:

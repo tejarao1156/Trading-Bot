@@ -395,15 +395,17 @@ def test_a_repriced_sell_limit_reaches_the_bid():
     assert order.fills[0].price == pytest.approx(q.bid)
 
 
-@pytest.mark.xfail(
-    reason="PlacedOrder.filled_quantity sums signed fill quantities, so a 1x1 "
-           "spread reports 0 of 1 filled while its own status says FILLED, and "
-           "leaves_quantity then claims the whole order is still working. The "
-           "fix belongs in broker/base.py, which this change does not own. Left "
-           "non-strict on purpose: whoever fixes base.py should see an XPASS and "
-           "delete this marker, not a red suite.",
-)
-def test_filled_quantity_does_not_cancel_out_on_a_spread(broker):
+def test_a_non_strict_xfail_hid_a_filled_spread_reading_zero_units_filled(broker):
+    """A filled 1x1 spread is one unit of the order filled, not zero.
+
+    This was a non-strict ``xfail`` over ``filled_quantity == 1``: it reported
+    XFAIL while the defect stood and would have reported XPASS once it was
+    fixed, so it could not fail the suite either way (BLIND-RUN-REST #67).
+    ``filled_quantity`` stays the signed sum of the fills, which is what its
+    readers expect and what ``test_boot_venue_guard`` asserts; "how much of the
+    order filled" is ``filled_units``, counted per leg, unsigned, in units of
+    the order, and ``leaves_quantity`` is built on the same count.
+    """
     lo = quote(strike=380.0)
     hi = quote(strike=400.0, occ_symbol="TSLA260918C00400000", bid=0.60, ask=0.62)
     order = broker.submit(
@@ -412,8 +414,38 @@ def test_filled_quantity_does_not_cancel_out_on_a_spread(broker):
         "spread-quantity",
     )
     assert order.status is OrderStatus.FILLED
-    assert order.filled_quantity == 1
+    assert order.filled_quantity == 0, "the signed sum of +1 and -1, by contract"
+    assert order.filled_units == 1, "one spread filled, not zero"
     assert order.leaves_quantity == 0
+
+
+def test_a_partially_filled_sell_read_as_minus_one_unit_filled():
+    """SELL 2 into a bid one deep: one unit filled, not -1, and one left.
+
+    The single-leg case the old xfail did not cover. ``filled_quantity`` reads
+    ``-1`` by contract; anything that wants a count of the order reads
+    ``filled_units``, which must not carry the sign of the side.
+    """
+    q = quote(bid_size=1)
+    order = SimulatedBroker(clock=TRADING_TS).submit(
+        intent(legs=[Leg(quote=q, side=Side.SELL)], quantity=2, limit_price=0.01),
+        "sell-two")
+    assert order.status is OrderStatus.PARTIALLY_FILLED, order.reject_reason
+    assert order.filled_quantity == -1
+    assert order.filled_units == 1
+    assert order.leaves_quantity == 1
+    assert order.filled_units + order.leaves_quantity == order.intent.quantity
+
+
+def test_a_non_strict_xfail_could_neither_pass_nor_fail_the_suite(pytestconfig):
+    """An ``xfail`` that is not strict turns a fixed defect into a silent XPASS.
+
+    The marker above was left non-strict "so whoever fixes base.py should see an
+    XPASS" -- and an XPASS is a line in a summary nobody reads, never a red
+    build. With ``xfail_strict`` on, an expected failure that starts passing
+    fails the suite and the marker has to be removed by the person who fixed it.
+    """
+    assert pytestconfig.getini("xfail_strict") is True
 
 
 # ------------------------------------------------------------- commission
