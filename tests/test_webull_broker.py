@@ -339,6 +339,34 @@ def test_a_webull_fill_carries_the_measured_venue_charge_not_only_the_schedule()
         "the venue's charge has to leave cash, or it is not a cost"
 
 
+def test_a_sell_fill_was_costed_as_a_buy_and_dropped_taf_and_the_sec_fee():
+    """A SELL fill is charged the sell schedule, through the adapter.
+
+    Every other fee test here fills a BUY, and the one that exercises
+    ``sell_fees`` calls the schedule directly. So the adapter could charge
+    ``buy_fees`` on every leg -- dropping FINRA's TAF and the Section 31 fee on
+    each exit -- and the suite stayed green (mutant ``wb_sell_fees``, survived
+    in the 2026-09-22 blind run). Under a cent a contract, but always in the
+    flattering direction, and it is the exit side where the book realises P&L.
+
+    Three contracts rather than one, so the SEC term has to scale with this
+    fill's own notional ($1.41 x 100 x 3) and not with a constant.
+    """
+    from tbot.broker.fees import schedule_for
+
+    venue = FakeVenue(details=[detail("FILLED", filled=3, price=1.41)])
+    order = broker(venue).submit(
+        intent(legs=[Leg(quote=quote(), side=Side.SELL)], quantity=3,
+               limit_price=1.38), "exit|k")
+
+    fill = order.fills[0]
+    assert fill.quantity == -3
+    sched = schedule_for(dt.date(2026, 9, 3))
+    assert fill.fees == pytest.approx(sched.sell_fees(3, 1.41 * 100.0 * 3))
+    assert fill.fees > sched.buy_fees(3), \
+        "a sell pays TAF and the SEC fee on top of what a buy pays"
+
+
 def test_a_fill_carries_the_repriced_estimate_so_divergence_is_measured():
     venue = FakeVenue(details=[detail("FILLED", filled=1, price=1.41)])
     order = broker(venue).submit(
@@ -665,6 +693,34 @@ def test_the_order_is_a_day_limit_rounded_in_the_direction_that_fills():
     assert venue2.placed[0]["side"] == "SELL"
 
 
+def test_a_limit_rounded_to_the_nearest_tick_left_a_buy_a_cent_short():
+    """The adapter's own rounding is directional, proven with prices that tell.
+
+    The test above uses 1.417 and 1.383, which round to 1.42 and 1.38 under
+    *nearest* as well, so mutant ``wb_round_nearest`` survived the full suite
+    (2026-09-22 blind run). Every producer rounds before the adapter today;
+    this is the second line of defence, and a defence nobody can break without
+    a test failing is the only kind worth having.
+
+    Both directions, because requirement zero cuts both ways: an off-tick price
+    moves toward the fill, and a price already on a tick -- including $0.29,
+    where ``0.29 / 0.01`` is 28.999... in binary -- is sent unchanged, never
+    a cent richer for a buy or a cent poorer for a sell.
+    """
+    def sent(side: Side, limit: float) -> str:
+        venue = FakeVenue(details=[detail("FILLED", filled=1, price=limit)])
+        broker(venue).submit(
+            intent(legs=[Leg(quote=quote(), side=side)], limit_price=limit),
+            f"{side.name.lower()}|{limit}")
+        return venue.placed[0]["limit_price"]
+
+    assert sent(Side.BUY, 1.412) == "1.42", "nearest gives 1.41: a buy that rests"
+    assert sent(Side.SELL, 1.418) == "1.41", "nearest gives 1.42: a sell that rests"
+    for on_tick in (1.41, 0.29, 0.28):
+        assert sent(Side.BUY, on_tick) == f"{on_tick:.2f}"
+        assert sent(Side.SELL, on_tick) == f"{on_tick:.2f}"
+
+
 def test_a_spread_is_refused_rather_than_having_its_net_split_across_legs():
     """A stated limit, not a silent approximation.
 
@@ -731,6 +787,35 @@ def test_filled_with_no_readable_quantity_is_not_booked():
 
     assert order.fills == []
     assert order.status is OrderStatus.CANCELLED
+
+
+@pytest.mark.parametrize("price", [0, 0.0, -1.41])
+def test_a_filled_row_priced_at_zero_was_booked_as_a_free_contract(price):
+    """``FILLED`` at a price of nothing is not a fill.
+
+    ``detail()`` was only ever called with no price or a positive one, so the
+    ``price <= 0`` half of the guard in ``_fills_from_row`` had no test and
+    mutant ``wb_price_guard`` survived the full suite (2026-09-22 blind run).
+    Without it a row reading ``avg_filled_price: "0"`` books a $0.00 fill: a
+    zero cost basis, a realised P&L inflated by the whole exit, and a held
+    cost that says the position cost nothing. Unknown is not zero, and zero
+    is not a price.
+
+    The guard must refuse *only* that: the same row at $1.41 is still a fill,
+    asserted alongside so a guard widened to refuse real fills fails here too.
+    """
+    venue = FakeVenue(details=[detail("FILLED", filled=1, price=price)],
+                      after_cancel=detail("CANCELLED"))
+    order = broker(venue).submit(intent(), "entry|k")
+
+    assert order.fills == []
+    assert order.status is OrderStatus.CANCELLED
+    assert venue.cancelled, "not booked, so it is worked and then cancelled"
+
+    real = broker(FakeVenue(details=[detail("FILLED", filled=1, price=1.41)])
+                  ).submit(intent(), "entry|k")
+    assert real.status is OrderStatus.FILLED
+    assert [f.price for f in real.fills] == [1.41]
 
 
 def test_a_fill_time_without_a_zone_falls_back_to_the_engines_clock():
