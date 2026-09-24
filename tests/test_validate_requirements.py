@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import pathlib
 import sys
 import textwrap
@@ -647,6 +648,104 @@ def test_a_prod_ceiling_clamp_is_invisible_in_effective_config(monkeypatch, tmp_
     assert setting.value == 0.30, (
         "prod clamps drawdown_halt_fraction to the 0.30 ceiling, but "
         f"effective_config reported {setting.value!r} as what the bot enforced")
+
+
+def test_a_relations_refusal_on_paper_is_not_credited_to_a_prod_ceiling_clamp(
+        monkeypatch, tmp_path):
+    """W6-22 review, MAJOR #1: any divergence used to be labelled a ceiling clamp.
+
+    ``config_sync._keep_orderings`` refuses a settings row that breaks a
+    ``RELATIONS`` ordering and reverts it, on every profile -- ``PROD_CEILINGS``
+    is not involved and ``enforce_profile`` returns its input unchanged unless
+    the profile is prod (``config.py``: "prod may only TIGHTEN"). Here the
+    profile is paper (no ``TBOT_PROFILE`` set) and neither key is even in
+    ``PROD_CEILINGS``, so crediting the divergence to a prod ceiling clamp is
+    simply false -- the same wrong-mechanism defect the original fix was meant
+    to close, just relabelled. Reproduces the reviewer's exact repro: a
+    ``single_leg_delta_min``/``max`` row of 0.5/0.1 is refused as a set by
+    ``config_table.RELATIONS`` (``lo <= hi`` fails) and reverted to the shipped
+    defaults, 0.08/0.65.
+    """
+    monkeypatch.delenv("TBOT_PROFILE", raising=False)
+    cache = tmp_path / "config_cache.json"
+    cache.write_text(json.dumps({
+        "single_leg_delta_min": 0.5, "single_leg_delta_max": 0.1,
+    }))
+
+    config = validator.effective_config(cache)
+    lo, hi = config["single_leg_delta_min"], config["single_leg_delta_max"]
+
+    assert (lo.value, hi.value) == (0.08, 0.65), (
+        "a refused RELATIONS pair reverts to the shipped defaults, but "
+        f"effective_config reported {lo.value!r}/{hi.value!r}")
+    assert "prod ceiling" not in lo.source, (
+        f"single_leg_delta_min is not in PROD_CEILINGS and the profile is "
+        f"paper -- a ceiling clamp is impossible, but the source said "
+        f"{lo.source!r}")
+    assert "prod ceiling" not in hi.source, hi.source
+    assert "RELATIONS" in lo.source, lo.source
+    assert "RELATIONS" in hi.source, hi.source
+
+
+def test_a_tbot_pin_set_only_in_dot_env_was_invisible_to_effective_config(
+        tmp_path, monkeypatch):
+    """W6-22 review, MAJOR #2: effective_config never called ``load_dotenv``.
+
+    ``app.build`` calls ``tbot.storage.postgres.load_dotenv()`` before it
+    reads a single ``TBOT_*`` variable, precisely because a key set only in
+    ``.env`` -- the documented way ``.env.example`` sets every one of them --
+    must still count as pinned. ``effective_config`` read only the shell's
+    already-exported ``os.environ`` and never merged ``.env``, so it reported
+    the stale cache value as "live" for the exact case the fix's own docstring
+    says never happens. Reproduces the reviewer's repro:
+    ``TBOT_MAX_COST_PER_CONTRACT=42.0`` written to ``.env`` (nothing exported
+    to the shell), a cache of 999.0; the real bot runs at 42.0.
+    """
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("TBOT_MAX_COST_PER_CONTRACT", raising=False)
+    (tmp_path / ".env").write_text("TBOT_MAX_COST_PER_CONTRACT=42.0\n")
+    cache = tmp_path / "config_cache.json"
+    cache.write_text(json.dumps({"max_cost_per_contract": 999.0}))
+
+    before = dict(os.environ)
+    config = validator.effective_config(cache)
+    setting = config["max_cost_per_contract"]
+
+    assert setting.value == 42.0, (
+        "the bot runs at the .env pin (42.0), not the cache's 999.0, but "
+        f"effective_config reported {setting.value!r}")
+    assert "TBOT_MAX_COST_PER_CONTRACT" in setting.source, setting.source
+    assert os.environ == before, (
+        "effective_config must not leave .env merged into the live process "
+        "environment -- it is a read-only diagnostic")
+
+
+def test_env_with_dotenv_reads_dot_env_without_leaking_it_into_os_environ(
+        tmp_path, monkeypatch):
+    """The helper behind the fix above, tested directly.
+
+    ``load_dotenv`` only ever fills in a key that is missing and mutates
+    ``os.environ`` to do it -- there is no way to ask what it would add
+    without letting it act once. ``_env_with_dotenv`` has to let it act and
+    then put the process back exactly as it found it, or every caller in this
+    file becomes a second, quieter version of the ``.env``-invisible bug.
+    """
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("TBOT_PROBE_ONLY_IN_DOTENV", raising=False)
+    monkeypatch.setenv("TBOT_PROBE_ALREADY_EXPORTED", "shell")
+    (tmp_path / ".env").write_text(
+        "TBOT_PROBE_ONLY_IN_DOTENV=fromfile\n"
+        "TBOT_PROBE_ALREADY_EXPORTED=fromfile\n")
+
+    before = dict(os.environ)
+    env = validator._env_with_dotenv()
+
+    assert env["TBOT_PROBE_ONLY_IN_DOTENV"] == "fromfile"
+    assert env["TBOT_PROBE_ALREADY_EXPORTED"] == "shell", (
+        "an already-exported variable must win over .env, the same rule "
+        "load_dotenv itself applies")
+    assert os.environ == before, "reading .env must not merge it into os.environ"
+    assert "TBOT_PROBE_ONLY_IN_DOTENV" not in os.environ
 
 
 def test_a_config_key_nobody_reads_is_not_a_working_control(tmp_path):
