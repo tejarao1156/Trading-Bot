@@ -248,12 +248,21 @@ class FixtureResolver(_MappingResolver):
         ``"fixture"`` on every row and which
         :func:`tbot.research.intraday_exit_replay.summarise` refuses to publish
         a statistic off.
+
+        **Implausible, but one-to-one.** The strike was ``300 + i % 200``, so ids
+        ``i`` and ``i + 200`` shared a strike and a right and came out as the
+        same symbol: a real session's 4,982 ids collapsed onto 200 contracts.
+        The replay keys marks and committed dollars by ``occ_symbol``, so about
+        25 quote streams overwrote each other under every key and the harness
+        exercised a different risk path from the real one. The strike is now
+        ``300 + i``, unique per id; the eight-digit OCC field holds it for any
+        book under 99,700 ids, about twenty times a session's.
         """
         out: dict[int, str] = {}
         for i, iid in enumerate(sorted(instrument_ids)):
             right = "C" if i % 2 == 0 else "P"
             out[int(iid)] = (f"TSLA{expiry:%y%m%d}{right}"
-                             f"{(300 + i % 200) * 1000:08d}")
+                             f"{(300 + i) * 1000:08d}")
         return cls.from_symbols(out)
 
 
@@ -302,10 +311,21 @@ def build_symbol_map(definitions_csv: Path | str, *,
     A row whose symbol will not parse is refused, not dropped. The same reasoning
     as :meth:`JsonMapResolver.from_path`: an unreadable minority is not a random
     minority.
+
+    **One id, one contract.** The pull spans several sessions, so an honest file
+    repeats every id once per session, and that repetition is accepted -- in
+    either OSI spelling, since both parse to one canonical symbol. An id defined
+    as two *different* contracts is refused, naming both. It used to be kept as
+    whichever row came last, silently, and every quote for that id would then
+    have been replayed as that contract under ``vendor_map`` provenance. Whether
+    OPRA ever reuses an id across sessions has not been verified; if it does, a
+    single id -> symbol map is the wrong shape for this replay, and saying so is
+    better than publishing a margin built on a coin toss.
     """
     path = Path(definitions_csv)
     mapping: dict[int, str] = {}
     bad: list[str] = []
+    conflicts: list[str] = []
     with path.open("r", newline="") as fh:
         reader = csv.DictReader(fh)
         columns = reader.fieldnames or []
@@ -325,11 +345,20 @@ def build_symbol_map(definitions_csv: Path | str, *,
             except (TypeError, ValueError, KeyError):
                 bad.append(f"{row.get('instrument_id')}={raw!r}")
                 continue
-            mapping[iid] = identity.occ_symbol
+            prev = mapping.setdefault(iid, identity.occ_symbol)
+            if prev != identity.occ_symbol:
+                conflicts.append(
+                    f"{iid} is both {prev} and {identity.occ_symbol}")
     if bad:
         raise ValueError(
             f"{path}: {len(bad)} rows carry a raw_symbol that is not an OCC "
             f"symbol, first few: {', '.join(bad[:3])}")
+    if conflicts:
+        raise ValueError(
+            f"{path}: {len(conflicts)} rows define an instrument_id already "
+            f"defined as a different contract, first few: "
+            f"{'; '.join(conflicts[:3])}. No map was written: which one a "
+            f"quote belongs to is not something this builder will pick.")
     if not mapping:
         raise ValueError(f"{path}: no rows; nothing to map")
     if out is not None:
