@@ -30,7 +30,7 @@ from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from enum import StrEnum
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import SplitResult, parse_qs, urlsplit
 
 __all__ = [
     "AGGREGATOR_SOURCES",
@@ -370,6 +370,18 @@ AGGREGATOR_SOURCES = frozenset({"bing_news", "google_news"})
 _REDIRECTOR_HOSTS = frozenset({"bing.com", "google.com", "msn.com"})
 _NESTED_URL_PARAMS = ("url", "u", "q")
 
+# Publisher keys for corroboration; see `_publisher_key` and `_origin_groups`.
+_HOSTNAME = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+")
+_COUNTRY_SECOND_LEVEL = frozenset({"ac", "co", "com", "edu", "gov", "ne", "net", "or", "org"})
+_SHARED_HOSTING_DOMAINS = frozenset({
+    "blogspot.com", "github.io", "medium.com", "substack.com", "tumblr.com", "wordpress.com",
+})
+# A path segment that names one article rather than a section: a numeric id of
+# five or more digits, or a slug of at least four hyphenated words. "/news",
+# "/index.html" and "/" name nothing, and joining two hosts on them would merge
+# independent outlets.
+_ARTICLE_SEGMENT = re.compile(r"\d{5,}|[^-]+(?:-[^-]+){3,}")
+
 # How fast a story stops being tradeable.
 #
 # These were raised on 2026-09-04 after a measurement showed the old values made
@@ -616,9 +628,27 @@ def origin_from_url(url: str | None, *, _depth: int = 0) -> str | None:
     story. Where nothing can be unwrapped the answer is ``None`` -- unknown, not
     the aggregator, and not invented.
     """
+    link = _publisher_link(url, _depth=_depth)
+    return link[0] if link is not None else None
+
+
+def _publisher_link(url: str | None, *, _depth: int = 0) -> tuple[str, SplitResult] | None:
+    """The publisher's host and parsed link behind ``url``, redirectors unwrapped.
+
+    A link that cannot be parsed is an unknown origin, not an exception.
+    ``urlsplit`` raises ``ValueError`` on an unclosed bracketed host
+    (``http://[foo/bar``), and this runs inside `parse_rss` for every item, so
+    one bad ``<link>`` used to take every good item in the same body down with
+    it -- and the fetch catch-all then replayed the feed's old items without
+    marking it unhealthy. See
+    `tests/test_one_malformed_link_dropped_the_whole_feed.py`.
+    """
     if not url:
         return None
-    parts = urlsplit(url.strip())
+    try:
+        parts = urlsplit(url.strip())
+    except ValueError:
+        return None
     host = parts.netloc.lower().split("@")[-1].split(":")[0].removeprefix("www.")
     if "." not in host:
         return None
@@ -630,9 +660,85 @@ def origin_from_url(url: str | None, *, _depth: int = 0) -> str | None:
         for key in _NESTED_URL_PARAMS:
             for value in params.get(key, ()):
                 if value.lower().startswith(("http://", "https://")):
-                    return origin_from_url(value, _depth=_depth + 1)
+                    return _publisher_link(value, _depth=_depth + 1)
         return None
-    return host
+    return host, parts
+
+
+def _publisher_key(origin: str) -> str:
+    """The corroboration key for an origin: its publisher, not its hostname.
+
+    ``uk.finance.yahoo.com`` and ``finance.yahoo.com`` are one newsroom, and
+    keying on the full host counted them as two independent confirmations --
+    the only registrable-domain collision in the live store (68,414 rows,
+    2026-09-23), and exactly the EC-93 inflation this module exists to stop.
+
+    Deliberately narrow in the other direction, because merging two genuine
+    outlets would refuse a legitimate trade:
+
+    * a two-label country suffix keeps three labels, so ``bbc.co.uk`` and
+      ``telegraph.co.uk`` do not both become ``co.uk``;
+    * on a shared host the tenant *is* the publisher, so
+      ``alpha.substack.com`` stays itself;
+    * anything that is not a lowercase hostname -- a feed name used as the
+      fallback, or a ``<source>`` element's free text -- is returned untouched.
+
+    ``origin_domain`` itself is not rewritten: the store keeps the host the
+    link actually named. Only the key that corroboration counts is collapsed.
+    """
+    if not _HOSTNAME.fullmatch(origin):
+        return origin
+    labels = origin.split(".")
+    keep = (3 if len(labels) >= 3 and len(labels[-1]) == 2
+            and labels[-2] in _COUNTRY_SECOND_LEVEL else 2)
+    registrable = ".".join(labels[-keep:])
+    return origin if registrable in _SHARED_HOSTING_DOMAINS else registrable
+
+
+def _origin_groups(items: Iterable[NewsItem]) -> dict[str, list[NewsItem]]:
+    """Corroborating items grouped by independent originating publisher.
+
+    Each origin is first keyed by its publisher (`_publisher_key`), so
+    ``uk.finance.yahoo.com`` and ``finance.yahoo.com`` are one newsroom. Two
+    publishers are then one when they carry the same distinctive article path.
+    Measured on the live store: "Tesla's humanoid robot push gets a cold splash
+    of reality from China" arrived under charlotteobserver.com, kansascity.com,
+    miamiherald.com, newsobserver.com and sacbee.com, every link ending
+    ``/news/business/article317333620.html`` -- one McClatchy article scored as
+    five confirmations. It was the only path in 68,414 rows carried by more
+    than one host, so the join is rare and, when it fires, is syndication.
+
+    Each group is labelled by its alphabetically first key, so the label is
+    the same whatever order the items arrived in.
+    """
+    parent: dict[str, str] = {}
+
+    def find(key: str) -> str:
+        while parent[key] != key:
+            parent[key] = parent[parent[key]]
+            key = parent[key]
+        return key
+
+    by_article: dict[str, str] = {}
+    members: dict[str, list[NewsItem]] = {}
+    for item in items:
+        if not item.corroborates:
+            continue          # unknown origin: it confirms nothing, so it votes on nothing
+        key = _publisher_key(item.origin)
+        parent.setdefault(key, key)
+        members.setdefault(key, []).append(item)
+        article = item.article_key
+        if article is None:
+            continue
+        a, b = find(by_article.setdefault(article, key)), find(key)
+        if a != b:
+            lo, hi = sorted((a, b))
+            parent[hi] = lo
+
+    groups: dict[str, list[NewsItem]] = {}
+    for key, its in members.items():
+        groups.setdefault(find(key), []).extend(its)
+    return groups
 
 
 @dataclass(frozen=True, slots=True)
@@ -653,8 +759,26 @@ class NewsItem:
         Falls back to the delivering feed, which is honest for a publisher's own
         feed -- electrek.co's feed carries Electrek's reporting -- and is a lie
         for an aggregator, which is why `corroborates` exists.
+
+        This is the literal origin. Deciding which origins are *independent*
+        -- one newsroom's subdomains, one article syndicated under several
+        hosts -- is `_origin_groups`'s job, not this property's.
         """
         return self.origin_domain or self.source
+
+    @property
+    def article_key(self) -> str | None:
+        """The article's path on its publisher, when that path names one article.
+
+        Used only to join origins that carry the same article (syndication).
+        ``None`` -- no join -- when the link is absent, unreadable, or its last
+        path segment is generic, so an unknown never merges two outlets.
+        """
+        link = _publisher_link(self.url)
+        if link is None:
+            return None
+        path = link[1].path.rstrip("/")
+        return path if _ARTICLE_SEGMENT.search(path.rsplit("/", 1)[-1]) else None
 
     @property
     def corroborates(self) -> bool:
@@ -739,9 +863,10 @@ class NewsCluster:
 
         Only items that may corroborate are counted, so the set the dashboard
         prints is the same set the score divides its confidence over. An
-        aggregator whose publisher could not be read appears in neither.
+        aggregator whose publisher could not be read appears in neither, and
+        one article syndicated under several hosts appears once.
         """
-        return {i.origin for i in self.items if i.corroborates}
+        return set(_origin_groups(self.items))
 
     @property
     def is_social_only(self) -> bool:
@@ -867,11 +992,10 @@ def score_cluster(
     r = max(i.reliability for i in cluster.items)
 
     # Corroboration over ORIGINATING sources, so syndication does not inflate it.
-    best_by_origin: dict[str, float] = {}
-    for item in cluster.items:
-        if not item.corroborates:
-            continue          # unknown origin: it confirms nothing, so it votes on nothing
-        best_by_origin[item.origin] = max(best_by_origin.get(item.origin, 0.0), item.reliability)
+    # The same grouping `NewsCluster.origins` prints, so the count the
+    # dashboard shows is the count the score used.
+    best_by_origin = {origin: max(i.reliability for i in its)
+                      for origin, its in _origin_groups(cluster.items).items()}
     if any(i.is_tier1 for i in cluster.items):
         c = 1.0
     else:
