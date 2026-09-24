@@ -887,13 +887,56 @@ def _file_age_days(path: pathlib.Path) -> float | None:
     return max(0.0, (time.time() - mtime) / 86400.0)
 
 
+def _env_with_dotenv() -> dict[str, str]:
+    """The environment ``app.build`` actually composes with -- read, not written.
+
+    ``build`` calls ``tbot.storage.postgres.load_dotenv()`` before it reads a
+    single ``TBOT_*`` variable, precisely because a key set only in ``.env`` --
+    the way ``.env.example`` documents every one of them -- used to reach
+    ``apply_overlay`` (which read ``os.environ`` after ``load_dotenv``) while
+    never reaching ``load_config`` (which read it before), so the pin was
+    invisible to the configuration yet still dropped the settings-table row
+    for the same key. Measured by the audit ``app.py`` cites: ``.env``
+    ``TBOT_MAX_POSITION_FRACTION=0.10`` ran the bot at 0.25. This tool used to
+    skip ``load_dotenv`` entirely, so a ``TBOT_*`` pin that lived only in
+    ``.env`` printed the stale cache row as live -- the identical defect this
+    function's caller exists to remove, just for the undeclared-in-the-shell
+    case instead of the exported one.
+
+    ``load_dotenv`` has one contract worth keeping and one side effect worth
+    not keeping: it never overwrites a variable already exported, and it
+    mutates ``os.environ`` in place -- there is no way to ask what it would
+    add without letting it act once. So it runs for real, against the real
+    ``os.environ``, and every key it added is deleted again before this
+    function returns, restored exactly rather than merely "close": the keys
+    it can add are never ones already present, so removing them is not a
+    guess. The process's environment is unchanged by the time the caller sees
+    it; only the returned ``dict`` carries what ``.env`` would have supplied.
+    """
+    import contextlib
+    import importlib
+
+    postgres = importlib.import_module("tbot.storage.postgres")
+    before = set(os.environ)
+    with contextlib.suppress(Exception):                 # pragma: no cover - guard
+        postgres.load_dotenv()
+    added = [key for key in os.environ if key not in before]
+    try:
+        return dict(os.environ)
+    finally:
+        for key in added:
+            del os.environ[key]
+
+
 def effective_config(path: pathlib.Path | None = None) -> dict[str, Setting]:
     """``DEFAULTS`` with the operator's live cache layered on top.
 
     Provenance travels with the value. The live cache is what the running bot
     enforced, so where it disagrees with the shipped default the live value is
     the answer and the default is kept alongside it, not silently dropped.
-    Read-only: this function never writes to the operator's data directory.
+    Read-only: this function never writes to the operator's data directory,
+    and the transient ``.env`` merge in :func:`_env_with_dotenv` leaves
+    ``os.environ`` exactly as it found it.
 
     The cache's *age* travels too. ``config_cache.json`` carries no timestamp
     field of its own -- thirty-eight keys, not one of them temporal -- so a
@@ -902,10 +945,48 @@ def effective_config(path: pathlib.Path | None = None) -> dict[str, Setting]:
     The file's mtime is the only clock there is; it is now printed with every
     value that came from it, so a stale table is visibly stale. No threshold is
     invented here: a remembered constant is what the $500/$150 checks were.
+
+    A cache row is not always what ran, and this used to say it was for every
+    key. ``config_sync.apply_overlay`` -- what ``app.build`` actually merges
+    with -- drops a row for a key the environment pins (a ``TBOT_*`` variable
+    on this host outranks a shared settings table), refuses a row that breaks
+    a ``RELATIONS`` ordering and reverts it to the value standing before the
+    table spoke, and clamps a row that asks prod for more than
+    ``PROD_CEILINGS`` allows. None of the three was visible from ``DEFAULTS``
+    and the cache alone, so a cache row of 0.90 for ``drawdown_halt_fraction``
+    on a prod host printed as "live" here while the bot ran clamped to 0.30.
+    The same composition ``build`` runs -- ``.env``, the environment, the
+    cache as the overlay, the orderings recheck, the profile clamp -- is run
+    here too, read-only, and a key one of those three overruled is labelled
+    with the reason rather than credited to the cache.
+
+    The three reasons are told apart by calling the same functions that decide
+    them, never by re-deriving the answer from a guess:
+
+    * a pin is ``config.env_set_keys`` -- unchanged from before;
+    * a ``RELATIONS`` refusal is found by handing the offered rows to the real
+      ``config_table._check_relations`` and seeing which ones it removes,
+      after running them through the real ``config.enforce_profile`` first so
+      a key that is *both* a ``RELATIONS`` member and a ``PROD_CEILINGS`` key
+      (``opening_drive_end_min`` is both) is judged on the value the ordering
+      check would actually see, not the raw cache row;
+    * a prod ceiling clamp is credited only when the key is even eligible for
+      one -- the active profile is prod *and* the key is in
+      ``PROD_CEILINGS`` -- because ``enforce_profile`` returns its input
+      unchanged on every other profile and touches no other key, so a
+      divergence elsewhere can never be this mechanism.
+
+    A divergence that is none of the three is reported as exactly that,
+    unspecified, rather than guessed at: crediting the wrong mechanism is the
+    defect this function exists to stop repeating.
     """
     import importlib
 
-    defaults = dict(importlib.import_module("tbot.config").DEFAULTS)
+    config_module = importlib.import_module("tbot.config")
+    config_sync = importlib.import_module("tbot.storage.config_sync")
+    config_table = importlib.import_module("tbot.storage.config_table")
+
+    defaults = dict(config_module.DEFAULTS)
     settings = {k: Setting(k, v, "config.py DEFAULTS") for k, v in defaults.items()}
     path = path or live_config_path()
     try:
@@ -914,9 +995,75 @@ def effective_config(path: pathlib.Path | None = None) -> dict[str, Setting]:
         return settings
     age = _file_age_days(path)
     stamp = f"written {age:.1f} days ago" if age is not None else "age unknown"
+
+    # `.env` first, then the environment, exactly as `app.build` orders the
+    # two reads -- see `_env_with_dotenv`.
+    env = _env_with_dotenv()
+
+    # What the bot actually runs with: the same composition `app.build` runs
+    # (`load_config` then `apply_overlay` with the cache as the settings-table
+    # overlay), computed read-only. `apply_overlay` never raises by its own
+    # contract; the guard here is for a future violation of that contract, not
+    # for today's -- a malformed cache or environment degrades to crediting
+    # every row to the cache (today's behaviour) rather than stopping the tool.
+    base_cfg = config_module.load_config(env)
+    try:
+        enforced = config_sync.apply_overlay(base_cfg, live, env=env)
+    except Exception:                                    # pragma: no cover - guard
+        enforced = dict(live)
+    pinned = config_module.env_set_keys(env)
+    profile = config_module.active_profile(env)
+
+    # Which offered rows the settings table's own ordering check would refuse.
+    # `enforce_profile` runs first, on a copy holding only the offered rows,
+    # so a key that is also a `PROD_CEILINGS` member is judged post-clamp the
+    # same way `config_sync._keep_orderings` judges it -- never reimplemented,
+    # so this cannot silently drift from what the bot actually enforces. A key
+    # not offered falls back to `enforced`, which for an unrefused key is
+    # exactly the value `_keep_orderings` would have compared against.
+    offered = {k: v for k, v in live.items() if k not in pinned}
+    probe = dict(offered)
+    try:
+        config_module.enforce_profile(probe, env)
+        config_table._check_relations(probe, enforced, [])
+    except Exception:                                    # pragma: no cover - guard
+        probe = dict(offered)
+    relations_refused = set(offered) - set(probe)
+
     for key, value in live.items():
         default = defaults.get(key)
-        if key in defaults and value == default:
+        actual = enforced.get(key, value)
+        if key in pinned:
+            settings[key] = Setting(
+                key, actual,
+                f"environment variable TBOT_{key.upper()} overrides the live "
+                f"{path.name} value ({value!r}), {stamp} (default {default!r})",
+                default, age)
+        elif key in relations_refused and actual != value:
+            settings[key] = Setting(
+                key, actual,
+                f"the settings table's own ordering check "
+                f"(tbot.storage.config_table.RELATIONS) refused the live "
+                f"{path.name} value ({value!r}) for {key} and kept {actual!r}, "
+                f"{stamp} (default {default!r})",
+                default, age)
+        elif (key in defaults and actual != value
+              and profile == config_module.PROD
+              and key in config_module.PROD_CEILINGS):
+            settings[key] = Setting(
+                key, actual,
+                f"prod ceiling clamps the live {path.name} value ({value!r}), "
+                f"{stamp} (default {default!r})",
+                default, age)
+        elif key in defaults and actual != value:
+            settings[key] = Setting(
+                key, actual,
+                f"the bot ran {actual!r}, not the live {path.name} value "
+                f"({value!r}), for {key}, {stamp} (default {default!r}); "
+                "not a pin, a RELATIONS refusal or a prod ceiling clamp -- "
+                "the reason is unspecified, see config_sync.apply_overlay",
+                default, age)
+        elif key in defaults and value == default:
             settings[key] = Setting(key, value,
                                     f"config.py DEFAULTS = live cache, {stamp}",
                                     default, age)
