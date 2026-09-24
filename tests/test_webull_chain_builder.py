@@ -16,10 +16,11 @@ import pytest
 
 from tbot.compute.gex import compute_gex, gamma_profile, zero_gamma_level
 from tbot.compute.timeto import market_date
-from tbot.data.chain import OptionQuote, parse_cboe
+from tbot.data.chain import OptionQuote, parse_cboe, parse_occ_symbol
 from tbot.data.chain_router import SourceNotDue
 from tbot.data.webull_chain import (
     COLD_IV,
+    SNAPSHOT_REQUESTS_PER_60S,
     SYMBOLS_PER_REQUEST,
     WARM_REQUESTS_PER_CYCLE,
     ListingRow,
@@ -297,6 +298,63 @@ def test_a_declared_fifteen_minute_delay_was_overruled_by_a_fresher_stamp(tmp_pa
         "was applied even though every row was freshly stamped")
 
 
+def test_an_unstamped_hot_book_was_reported_as_zero_age(tmp_path):
+    """When NO quotable hot row carries a vendor ``quote_time`` at all,
+    ``snapshot_ts = ingest_ts`` must never stand in silently -- that reports
+    ``data_age_s == 0.0``, an invented, optimistic freshness for a book
+    whose true age was never measured (CLAUDE.md, "unknown is not zero" /
+    "missing data must never become invented data"). The venue's own
+    DECLARED delay is carried instead, as a STATED assumption
+    (``publisher_stamped=False``, ``assumed_delay_s``) -- the same
+    mechanism ``chain.parse_cboe`` already uses for ``CBOE_DELAY_S``."""
+    rows, answers = [], {}
+    strikes = (92.0, 94.0, 96.0, 98.0, 100.0, 102.0, 104.0, 106.0, 108.0)
+    for strike in strikes:  # calls AND puts: parity must solve regardless
+        for right in ("C", "P"):  # of the (declared, > 60s) age question
+            sym = f"TSLA261020{right}00{int(strike * 1000):06d}"
+            rows.append(_raw(sym))
+            answers[sym] = VendorAnswer(
+                _q(sym, "TSLA", EXPIRY, right, strike, delta=0.50),
+                None, delay_minutes=15.0)  # answered, but no vendor stamp
+    stock = StockPrint(price=100.0, bid=99.9, ask=100.1,
+                       quote_time=NOW - dt.timedelta(seconds=1))
+    reader = FakeReader(listing_pages=[rows], answers=answers, stock=stock)
+    builder = _builder(reader, tmp_path, wall_clock=lambda: NOW)
+
+    snap = builder.fetch(NOW)
+    assert snap is not None
+    assert snap.publisher_stamped is False, (
+        "an unstamped hot book was marked publisher_stamped=True")
+    assert snap.data_age_s >= 899.0, (
+        f"data_age_s={snap.data_age_s:.1f}s -- an unstamped hot book with a "
+        "declared 15-minute delay was reported as fresh (near zero) instead "
+        "of using the declared delay as a stated conservative assumption")
+
+
+def test_an_unstamped_hot_book_with_no_declared_delay_was_refused(tmp_path):
+    """The other half of the same fix: when neither a vendor stamp NOR a
+    declared delay is available for any quotable hot row, there is nothing
+    left to assume the age from -- the cycle refuses outright rather than
+    reporting a silently guessed age (zero or otherwise)."""
+    rows, answers = [], {}
+    strikes = (92.0, 94.0, 96.0, 98.0, 100.0, 102.0, 104.0, 106.0, 108.0)
+    for strike in strikes:
+        for right in ("C", "P"):
+            sym = f"TSLA261020{right}00{int(strike * 1000):06d}"
+            rows.append(_raw(sym))
+            answers[sym] = VendorAnswer(
+                _q(sym, "TSLA", EXPIRY, right, strike, delta=0.50),
+                None)  # no stamp, no declared delay either
+    stock = StockPrint(price=100.0, bid=99.9, ask=100.1,
+                       quote_time=NOW - dt.timedelta(seconds=1))
+    reader = FakeReader(listing_pages=[rows], answers=answers, stock=stock)
+    builder = _builder(reader, tmp_path, wall_clock=lambda: NOW)
+
+    assert builder.fetch(NOW) is None, (
+        "an unstamped hot book with no declared delay either was shipped "
+        "instead of being refused")
+
+
 def test_a_delayed_book_was_paired_with_a_live_spot(tmp_path):
     """When parity cannot solve a spot (too few paired strikes) AND the hot
     book is itself stale, the cycle refuses rather than quietly pairing a
@@ -382,6 +440,44 @@ def test_a_hot_band_that_asked_nothing_was_reported_as_fully_covered(tmp_path):
         "zero-quote book instead of refusing the cycle")
 
 
+def test_a_cycle_that_never_cleared_coverage_never_learned_a_real_delta(
+    tmp_path,
+):
+    """Caching an answered contract's real vendor delta must not wait for
+    the WHOLE cycle to also clear ``HOT_MIN_COVERAGE`` -- a cold-start's
+    ``COLD_IV`` estimate is deliberately wide (``COLD_IV``'s own docstring:
+    it must COVER the true band, so it also selects extra contracts beyond
+    it), and it only narrows toward a contract's real delta once that
+    contract has actually been answered. A cycle that answers fewer than
+    ``HOT_MIN_COVERAGE`` of what it asked -- because the per-endpoint rate
+    limit (B1) left the tail of a wide cold-start band unasked, or for any
+    other reason -- but never caches what it DID answer would repeat the
+    identical, still-too-wide estimate forever: it would never converge."""
+    rows, answers = [], {}
+    for days in (10, 20, 30, 40):  # a hot band wide enough that the rate
+        expiry = NOW.date() + dt.timedelta(days=days)  # limit (B1) leaves it
+        for strike in range(50, 651):  # under HOT_MIN_COVERAGE on cycle one
+            sym = f"TSLA{expiry:%y%m%d}C00{strike * 1000:06d}"
+            rows.append(_raw(sym))
+            answers[sym] = VendorAnswer(
+                _q(sym, "TSLA", expiry, "C", float(strike), delta=0.50),
+                NOW - dt.timedelta(seconds=2))
+    stock = StockPrint(price=350.0, bid=349.9, ask=350.1,
+                       quote_time=NOW - dt.timedelta(seconds=1))
+    reader = FakeReader(listing_pages=[rows], answers=answers, stock=stock)
+    builder = _builder(reader, tmp_path, budget_s=120.0)
+
+    assert builder._last_delta == {}, "nothing observed yet"
+    snap = builder.fetch(NOW)
+    assert snap is None, (
+        "this scenario needs a cycle that FAILS hot coverage for the "
+        "cache-update-timing question to mean anything")
+    assert builder._last_delta, (
+        "a refused cycle (coverage below the floor) cached nothing it "
+        "actually answered -- the next cycle will re-estimate with the "
+        "identical, too-wide COLD_IV band and can never converge")
+
+
 def test_a_budget_truncated_warm_sweep_falsely_marked_unfetched_symbols_as_just_asked(
     tmp_path,
 ):
@@ -444,6 +540,35 @@ def test_a_budget_truncated_warm_sweep_falsely_marked_unfetched_symbols_as_just_
         f"{len(falsely_marked)} warm symbols were never asked about but "
         f"were stamped into _warm_last_asked as though they had been: "
         f"{sorted(falsely_marked)[:5]}")
+
+
+def test_an_unstamped_warm_row_never_aged_out_of_the_cache(tmp_path):
+    """``WARM_MAX_AGE_S`` only pruned rows that carried a vendor
+    ``quote_time`` -- a row the vendor answered with NO stamp at all stayed
+    in the warm cache forever (measured: 60 minutes after it last
+    answered). An unstamped row is aged by when this builder last ASKED
+    about it instead, the one clock it does control."""
+    reader = FakeReader()
+    builder = _builder(reader, tmp_path, warm_max_age_s=100.0)
+
+    stale_sym = "TSLA261020C00150000"
+    fresh_sym = "TSLA261020C00160000"
+    for sym, strike in ((stale_sym, 150.0), (fresh_sym, 160.0)):
+        builder._warm_cache[sym] = VendorAnswer(
+            _q(sym, "TSLA", EXPIRY, "C", strike, delta=0.03),
+            quote_time=None)  # answered, but the vendor sent no stamp
+    builder._warm_last_asked[stale_sym] = NOW - dt.timedelta(seconds=200)
+    builder._warm_last_asked[fresh_sym] = NOW - dt.timedelta(seconds=10)
+
+    builder._prune_warm_cache(frozenset({stale_sym, fresh_sym}), NOW)
+
+    assert stale_sym not in builder._warm_cache, (
+        "an unstamped warm row last ASKED about 200s ago, against a 100s "
+        "WARM_MAX_AGE_S, was never pruned from the cache")
+    assert fresh_sym in builder._warm_cache, (
+        "an unstamped warm row asked about only 10s ago was pruned anyway "
+        "-- this scenario proves nothing if every unstamped row is dropped "
+        "regardless of when it was last asked")
 
 
 def test_the_cross_check_asked_webull_twice_in_one_cycle(tmp_path):
@@ -534,10 +659,66 @@ def test_a_slow_venue_spent_the_cycle(tmp_path):
         "were asked despite the budget running out first")
 
 
+def test_a_cold_cycle_ignored_the_published_rate_limit(tmp_path):
+    """Webull publishes a per-``app_key``-per-endpoint cap on the
+    option-snapshot endpoint of 30 requests per rolling 60 seconds in
+    sandbox (design section 10, "binding on G1/G2"). ``BUDGET_S``'s
+    6-second wall clock alone does not keep a cold cycle under it: measured
+    against a real captured book, a cold cycle sent 36 requests in one
+    minute -- over the hard sandbox limit -- and every steady-state cycle
+    afterward sent 27, over this builder's own 24-per-60s working budget.
+    A generous wall-clock budget is used here deliberately, so this test
+    fails for the RATE reason and not because BUDGET_S also happened to cut
+    it off."""
+    rows, answers = [], {}
+    for days in (10, 20, 30, 40):  # four expiries: needs many more than one
+        expiry = NOW.date() + dt.timedelta(days=days)  # batch's worth of hot
+        for strike in range(50, 651):
+            sym = f"TSLA{expiry:%y%m%d}C00{strike * 1000:06d}"
+            rows.append(_raw(sym))
+            answers[sym] = VendorAnswer(
+                _q(sym, "TSLA", expiry, "C", float(strike), delta=0.50),
+                NOW - dt.timedelta(seconds=2))
+    stock = StockPrint(price=350.0, bid=349.9, ask=350.1,
+                       quote_time=NOW - dt.timedelta(seconds=1))
+    reader = FakeReader(listing_pages=[rows], answers=answers, stock=stock)
+    builder = _builder(reader, tmp_path, budget_s=120.0)  # not the wall clock
+
+    # How many hot batches this cycle would need with NO rate limit at all
+    # (only SelectionBand and the delta estimate decide the count) -- proof
+    # the scenario itself asks for more than the rate limit permits, so a
+    # limiter that did nothing would be caught by the assertion below.
+    listing = [ListingRow(r["symbol"], "TSLA",
+                          parse_occ_symbol(r["symbol"])[1], "C",
+                          parse_occ_symbol(r["symbol"])[3]) for r in rows]
+    unlimited_hot = select_universe(listing, 350.0, {}, NOW, held=[])
+    unlimited_batches = -(-len(unlimited_hot.hot) // SYMBOLS_PER_REQUEST)
+    assert unlimited_batches > SNAPSHOT_REQUESTS_PER_60S, (
+        f"the scenario's hot band ({unlimited_batches} batches unlimited) "
+        f"does not exceed the {SNAPSHOT_REQUESTS_PER_60S}-per-60s rate "
+        "limit -- this test would pass even with no limiter at all")
+
+    builder.fetch(NOW)
+
+    assert len(reader.snapshot_calls) <= SNAPSHOT_REQUESTS_PER_60S, (
+        f"{len(reader.snapshot_calls)} option-snapshot requests were sent "
+        f"in one 60-second cycle -- over this builder's own "
+        f"{SNAPSHOT_REQUESTS_PER_60S}-per-60s rolling budget, and Webull's "
+        "sandbox may answer that many with HTTP 429")
+
+
 def test_the_listing_was_refetched_on_every_restart(tmp_path):
-    """A persisted listing from a different market date is not trusted as-is
-    across a restart -- a fresh process instance must refetch rather than
-    silently serving yesterday's contracts as today's."""
+    """The design's section 1 restart rule, both directions: a persisted
+    listing from a DIFFERENT market date is not trusted as-is across a
+    restart -- a fresh process instance must refetch rather than silently
+    serving yesterday's contracts as today's. And its necessary contrast,
+    the actual rule this test is named after ("refetched on every restart"
+    would itself be the bug): a persisted listing from the SAME market date,
+    under ``LISTING_MAX_AGE_S`` old, IS reused across a restart -- a fresh
+    process instance must not re-page the venue for a listing it already has
+    on disk. A version of this test that checked only the first half passed
+    with "always refetch, ignore the persisted file" reinstated -- the
+    opposite of what the name promises."""
     yesterday_now = dt.datetime(2026, 9, 23, 14, 0, tzinfo=dt.UTC)
     today_now = dt.datetime(2026, 9, 24, 14, 0, tzinfo=dt.UTC)
 
@@ -559,6 +740,22 @@ def test_the_listing_was_refetched_on_every_restart(tmp_path):
         "ever asking the venue for today's")
     assert {r.occ_symbol for r in rows2} == {"TSLA261016C00110000"}, (
         "the restarted builder is still serving yesterday's contracts")
+
+    # The flip side of the same rule: today's own listing, freshly persisted
+    # (by builder2 just above) and well under LISTING_MAX_AGE_S (4h) old, IS
+    # reused by yet another fresh instance -- another restart an hour later
+    # must not re-page the venue for a listing it already has.
+    same_day_now = today_now + dt.timedelta(hours=1)
+    reader3 = FakeReader(listing_pages=[[new_row]])
+    builder3 = _builder(reader3, tmp_path)  # another fresh instance: another restart
+    rows3 = builder3._ensure_listing(same_day_now, lambda: 10.0)
+
+    assert not reader3.list_calls, (
+        "a restarted builder re-fetched a same-day, under-4h-old persisted "
+        "listing from the venue instead of reusing it from disk")
+    assert {r.occ_symbol for r in rows3} == {"TSLA261016C00110000"}, (
+        "the restarted builder did not correctly load the persisted, "
+        "still-fresh listing from disk")
 
 
 def test_a_stale_same_day_listing_was_never_refreshed_intraday(tmp_path):
@@ -666,11 +863,23 @@ def test_a_full_cold_start_and_warm_sweep_reproduce_the_measured_book(
 
     hot_now = [q for q in result.quotes
               if 0.06 <= abs(q.delta) <= 0.70 and 0 <= (q.expiry - asof).days <= 45]
-    request_ceiling = 1 + -(-len(hot_now) // SYMBOLS_PER_REQUEST) + WARM_REQUESTS_PER_CYCLE
+    # The snapshot endpoint's own rolling 60s rate limit (design section 10,
+    # B1) binds FIRST: an uncapped "1 stock + hot batches + warm batches"
+    # ceiling can and did exceed the sandbox's documented 30-per-60s limit on
+    # this very fixture (measured: a 30-batch hot band alone), which is
+    # exactly the violation B1 named. The real ceiling is whichever is
+    # smaller.
+    uncapped = -(-len(hot_now) // SYMBOLS_PER_REQUEST) + WARM_REQUESTS_PER_CYCLE
+    request_ceiling = 1 + min(uncapped, SNAPSHOT_REQUESTS_PER_60S)
     assert max_requests_seen <= request_ceiling, (
         f"{max_requests_seen} requests in a steady-state cycle exceeds the "
-        f"ceiling of {request_ceiling} (1 stock + hot batches + "
-        f"{WARM_REQUESTS_PER_CYCLE} warm)")
+        f"ceiling of {request_ceiling} (1 stock + hot/warm batches, capped "
+        f"at {SNAPSHOT_REQUESTS_PER_60S} snapshot requests per rolling 60s)")
+    assert max_requests_seen <= 1 + SNAPSHOT_REQUESTS_PER_60S, (
+        f"{max_requests_seen} requests in one steady-state cycle exceeds "
+        f"the option-snapshot endpoint's own rolling 60s budget of "
+        f"{SNAPSHOT_REQUESTS_PER_60S} (design section 10, binding on G2) "
+        "-- Webull's sandbox may answer this with HTTP 429")
 
     assert result.spot == pytest.approx(372.77, abs=0.05)
 

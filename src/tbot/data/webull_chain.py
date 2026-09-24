@@ -120,6 +120,8 @@ __all__ = [
     "DELTA_CACHE_MAX_AGE_S",
     "HOT_MIN_COVERAGE",
     "LISTING_MAX_AGE_S",
+    "LISTING_REQUESTS_PER_60S",
+    "SNAPSHOT_REQUESTS_PER_60S",
     "SOURCE_NAME",
     "SYMBOLS_PER_REQUEST",
     "WARM_MAX_AGE_S",
@@ -177,6 +179,37 @@ Fifteen minutes: long enough that one missed sweep does not empty the wing,
 short enough that a genuinely stalled sweep stops contributing to GEX rather
 than reporting a week-old wing as this cycle's."""
 
+SNAPSHOT_REQUESTS_PER_60S = 24
+"""Requests to the option-SNAPSHOT endpoint permitted in any rolling
+60-second window, hot and warm combined -- Webull publishes a per-``app_key``
+per-endpoint cap of 30 in sandbox, 60 in production (design section 10,
+"binding on G1/G2"). 24 leaves margin under the sandbox figure rather than
+budgeting to the documented ceiling with zero slack, and a 429 still opens the
+reader's own breaker as a second line of defence -- this cap is meant to stay
+under the limit, not merely to survive tripping it.
+
+Overridable per :class:`WebullChainBuilder`'s constructor, exactly like
+:data:`BUDGET_S` and :data:`HOT_MIN_COVERAGE`, so a caller wired to
+``config.py`` (G4) can pass the production figure once the entitlement is
+confirmed -- this module reads no config file itself, staying usable against
+a fixture with no application wired up at all, the same reason
+:data:`COLD_IV`'s docstring gives.
+
+Checked hot batch by hot batch, then warm batch by warm batch, in the same
+call order :meth:`WebullChainBuilder._fetch_uncached` already asks them in --
+so the hot band, asked first every cycle, always gets first claim on
+whatever this window allows, and warm gets only what is left, never the
+other way around."""
+
+LISTING_REQUESTS_PER_60S = 24
+"""The same cap, tracked independently, for the option-contract-LIST
+endpoint. Webull limits each endpoint separately (design section 10), so a
+busy cold listing page-through must never spend the snapshot endpoint's
+budget, and a snapshot-heavy cycle must never starve a listing refresh of
+its own allowance -- and a listing that pages hundreds of times (a runaway
+cursor, a corrupt response) is capped exactly like every other endpoint
+rather than trusted to the 6-second wall-clock budget alone."""
+
 LISTING_MAX_AGE_S = 4 * 3600.0
 """A persisted listing this old, even on today's market date, is not reused
 without a refresh. Four hours: long enough that a restart mid-session does not
@@ -218,6 +251,43 @@ the rare case this module has no better information at all: the very first
 cycle after a restart, before any vendor delta or vendor IV has ever been
 observed.
 """
+
+
+class _RollingRequestLimiter:
+    """Caps requests to ONE Webull endpoint at N per rolling 60-second window.
+
+    Design section 10: Webull limits "per app_key per endpoint per 60 s", not
+    per cycle and not per process lifetime -- a limiter keyed to "this cycle"
+    would let a burst of short cycles blow straight through it. Honoured by
+    NOT ASKING, never by sleeping (CLAUDE.md, "honour a crawl delay by not
+    asking, never by waiting" -- the same rule for the same reason: a
+    ``time.sleep`` here would stall the whole trading loop, not just this
+    source). A caller whose window is exhausted gets ``0`` back and must
+    leave the rest for a later cycle or a later window, exactly like
+    :data:`BUDGET_S`'s own "checked before each request, never after".
+
+    Keyed off each call's own ``now`` -- the cycle's wall-clock instant, the
+    same one :meth:`WebullChainBuilder.fetch` is handed -- rather than the
+    :data:`BUDGET_S` monotonic clock. Requests dispatched within one 6-second
+    cycle are, for this endpoint-wide 60-second window, effectively
+    simultaneous; what this limiter exists to catch is many CYCLES stacking
+    up within one minute, which ``now`` (advancing one cycle's cadence at a
+    time, in production and in every test here) tracks directly.
+    """
+
+    __slots__ = ("_limit", "_sent")
+
+    def __init__(self, limit: int) -> None:
+        self._limit = int(limit)
+        self._sent: list[dt.datetime] = []
+
+    def remaining(self, now: dt.datetime) -> int:
+        window_start = now - dt.timedelta(seconds=60.0)
+        self._sent = [t for t in self._sent if t > window_start]
+        return max(0, self._limit - len(self._sent))
+
+    def record(self, now: dt.datetime) -> None:
+        self._sent.append(now)
 
 
 # --------------------------------------------------------------- the reader
@@ -579,6 +649,8 @@ class WebullChainBuilder:
         warm_requests_per_cycle: int = WARM_REQUESTS_PER_CYCLE,
         warm_max_age_s: float = WARM_MAX_AGE_S,
         listing_max_age_s: float = LISTING_MAX_AGE_S,
+        snapshot_requests_per_60s: int = SNAPSHOT_REQUESTS_PER_60S,
+        listing_requests_per_60s: int = LISTING_REQUESTS_PER_60S,
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
     ) -> None:
@@ -594,6 +666,10 @@ class WebullChainBuilder:
         self._listing_max_age_s = float(listing_max_age_s)
         self._clock = clock
         self._wall_clock = wall_clock
+
+        # -- per-endpoint rolling 60s rate limits (design section 10) --
+        self._snapshot_limiter = _RollingRequestLimiter(snapshot_requests_per_60s)
+        self._listing_limiter = _RollingRequestLimiter(listing_requests_per_60s)
 
         # -- listing state, in memory; the file on disk is the restart path --
         self._listing_rows: list[ListingRow] | None = None
@@ -674,7 +750,7 @@ class WebullChainBuilder:
                                    now, held, self._band, self._last_delta)
 
         hot_answers, _hot_asked = self._ask(
-            [r.occ_symbol for r in universe.hot], budget_left,
+            [r.occ_symbol for r in universe.hot], budget_left, now,
             request_cap=None)
         asked_hot = len(universe.hot)
         if asked_hot == 0:
@@ -690,6 +766,20 @@ class WebullChainBuilder:
                 "selected); refusing the cycle rather than reporting an "
                 "empty book as fully covered and fresh")
             return None
+        # Cache whatever was actually observed now, before the coverage
+        # check below -- not only on a cycle that goes on to ship a book.
+        # A cold start's COLD_IV estimate is deliberately wide (it must
+        # COVER the true band, per COLD_IV's own docstring, so it also
+        # selects extra contracts beyond it); it only narrows toward a
+        # contract's real vendor delta once that contract has actually been
+        # answered. A cycle whose hot band is wide enough that the
+        # per-endpoint rate limit (B1) leaves it under HOT_MIN_COVERAGE
+        # still answered SOME of it -- withholding that observation until
+        # the whole cycle also clears the coverage floor would make a
+        # cycle that is repeatedly just short of it never converge: nothing
+        # it fetches would ever be remembered, so the next cycle re-asks the
+        # identical, still-too-wide estimate forever.
+        self._update_caches(hot_answers, now, ref_spot)
         answered_hot = sum(1 for r in universe.hot
                            if r.occ_symbol in hot_answers)
         coverage = answered_hot / asked_hot
@@ -706,7 +796,7 @@ class WebullChainBuilder:
         warm_to_ask = warm_targets[
             : self._warm_requests_per_cycle * SYMBOLS_PER_REQUEST]
         warm_answers, warm_asked = self._ask(
-            warm_to_ask, budget_left,
+            warm_to_ask, budget_left, now,
             request_cap=self._warm_requests_per_cycle)
         # Only the symbols that were actually inside a batch this cycle
         # dispatched to the reader are "just asked" -- `warm_to_ask` is the
@@ -724,17 +814,55 @@ class WebullChainBuilder:
         self._prune_warm_cache(frozenset(r.occ_symbol for r in universe.warm),
                                now)
 
-        self._update_caches(hot_answers, now, ref_spot)
+        # `hot_answers` was already cached above, before the coverage check.
+        # The warm cache is re-run through here every cycle (not just when
+        # freshly asked) so `_atm_iv_by_expiry` stays derived from every row
+        # currently held, not only the ones this cycle's sweep happened to
+        # touch.
         self._update_caches(self._warm_cache, now, ref_spot)
 
         ingest_ts = self._wall_clock()
         quotable_hot = [a for a in hot_answers.values()
                         if a.quote.mid is not None]
         stamps = [a.quote_time for a in quotable_hot if a.quote_time is not None]
-        snapshot_ts = _median_ts(stamps) or ingest_ts
-        self._log_delay_contradiction(quotable_hot, snapshot_ts, ingest_ts)
+        if stamps:
+            snapshot_ts = _median_ts(stamps)
+            publisher_stamped = True
+            assumed_delay_s = 0.0
+            self._log_delay_contradiction(quotable_hot, snapshot_ts, ingest_ts)
+        else:
+            # No quotable hot row carries a vendor quote_time at all.
+            # `snapshot_ts = ingest_ts` with `publisher_stamped=True` would
+            # report `data_age_s == 0.0` -- an invented, optimistic freshness
+            # for a book whose true age was never measured (CLAUDE.md,
+            # "unknown is not zero" / "missing data must never become
+            # invented data"). Fall back to the venue's own DECLARED delay,
+            # carried as a stated assumption via `assumed_delay_s` and
+            # `publisher_stamped=False` -- the same mechanism
+            # `chain.parse_cboe` already uses for `CBOE_DELAY_S` -- or refuse
+            # the cycle outright when even that is unavailable, rather than
+            # ship a book with a silently guessed age.
+            declared = [a.delay_minutes for a in quotable_hot
+                       if a.delay_minutes is not None]
+            snapshot_ts = ingest_ts
+            if declared:
+                publisher_stamped = False
+                assumed_delay_s = statistics.median(declared) * 60.0
+                log.warning(
+                    "webull_chain: no quotable hot row carries a quote_time; "
+                    "falling back to the declared %.0fs delay as a stated "
+                    "assumption rather than reporting zero age",
+                    assumed_delay_s)
+            else:
+                log.warning(
+                    "webull_chain: no quotable hot row carries a "
+                    "quote_time or a declared delay; refusing the cycle "
+                    "rather than reporting an unmeasured book as zero age")
+                return None
 
-        hot_age_s = max(0.0, (ingest_ts - snapshot_ts).total_seconds())
+        measured_age_s = max(0.0, (ingest_ts - snapshot_ts).total_seconds())
+        hot_age_s = (measured_age_s if publisher_stamped
+                    else measured_age_s + assumed_delay_s)
 
         # Every row is stamped with the VENDOR's own quote_time, never with
         # `now` or `ingest_ts`: a wing answered five minutes ago carries that
@@ -777,8 +905,8 @@ class WebullChainBuilder:
             ingest_ts=ingest_ts,
             spot=spot,
             quotes=all_quotes,
-            publisher_stamped=True,
-            assumed_delay_s=0.0,
+            publisher_stamped=publisher_stamped,
+            assumed_delay_s=assumed_delay_s,
             underlying_last=stock_print.price,
             underlying_last_ts=stock_print.quote_time,
             underlying_realtime=underlying_realtime,
@@ -787,18 +915,25 @@ class WebullChainBuilder:
 
     # ------------------------------------------------------------- asking
     def _ask(
-        self, symbols: list[str], budget_left: Callable[[], float], *,
-        request_cap: int | None,
+        self, symbols: list[str], budget_left: Callable[[], float],
+        now: dt.datetime, *, request_cap: int | None,
     ) -> tuple[dict[str, VendorQuote], list[str]]:
         """Answers, and every symbol that was actually inside a dispatched
         batch -- not merely the caller's full candidate list.
 
         The two differ exactly when a batch loop breaks early (the budget ran
-        out, or ``request_cap`` batches are already sent): the later batches'
-        symbols were never handed to :meth:`ChainReader.snapshot` at all, so
-        a caller that needs to know what was *attempted* (as opposed to what
-        was merely *selected*) must use the second return value, never the
+        out, ``request_cap`` batches are already sent, or the endpoint's
+        rolling 60-second rate limit is spent): the later batches' symbols
+        were never handed to :meth:`ChainReader.snapshot` at all, so a caller
+        that needs to know what was *attempted* (as opposed to what was
+        merely *selected*) must use the second return value, never the
         length of the list it passed in.
+
+        Callers dispatch the hot band before the warm one every cycle, and
+        both draw on the same :attr:`_snapshot_limiter` -- so hot always gets
+        first claim on whatever the endpoint's rolling window still allows
+        this cycle, and warm gets only what is left (design section 10's
+        B1 fix: "hot takes priority, warm gets whatever remains").
         """
         out: dict[str, VendorQuote] = {}
         asked: list[str] = []
@@ -809,7 +944,17 @@ class WebullChainBuilder:
                 break
             if request_cap is not None and requests >= request_cap:
                 break
+            if self._snapshot_limiter.remaining(now) <= 0:
+                # Honoured by not asking, never by sleeping: the unreached
+                # batches simply wait for a later cycle, once this rolling
+                # window has room again.
+                log.warning(
+                    "webull_chain: option-snapshot endpoint's rolling "
+                    "60s rate limit spent; %d of %d batches left unasked "
+                    "this cycle", len(batches) - requests, len(batches))
+                break
             asked.extend(batch)
+            self._snapshot_limiter.record(now)
             answered = self._reader.snapshot(batch)
             for sym, ans in answered.items():
                 out[sym] = ans
@@ -835,8 +980,19 @@ class WebullChainBuilder:
             ans = self._warm_cache[sym]
             if ans.quote_time is not None:
                 age = (now - ans.quote_time).total_seconds()
-                if age > self._warm_max_age_s:
-                    del self._warm_cache[sym]
+            else:
+                # An unstamped row (the vendor answered with no quote_time)
+                # is not ageless -- `WARM_MAX_AGE_S` only pruned rows that
+                # carried a stamp, so a row that never had one stayed in the
+                # book forever (measured: 60 minutes after it last answered).
+                # Age it by when this builder last ASKED about it instead:
+                # the one clock this builder does control, and the
+                # conservative one, since the row could be older than that.
+                asked_at = self._warm_last_asked.get(sym)
+                age = ((now - asked_at).total_seconds()
+                       if asked_at is not None else None)
+            if age is not None and age > self._warm_max_age_s:
+                del self._warm_cache[sym]
 
     def _update_caches(self, answers: Mapping[str, VendorQuote],
                         now: dt.datetime, ref_spot: float) -> None:
@@ -999,7 +1155,20 @@ class WebullChainBuilder:
                 self._cold_partial_raw = pages_raw
                 self._cold_page_n = page_n
                 raise SourceNotDue(f"webull listing loading: page {page_n}")
+            if self._listing_limiter.remaining(now) <= 0:
+                # The option-contract-LIST endpoint has its own rolling
+                # 60s cap, tracked independently of the option-SNAPSHOT
+                # endpoint's (design section 10, "per endpoint"). Nothing is
+                # wrong with the source -- the attempt resumes on a later
+                # cycle, recorded as not asked, exactly like the budget
+                # exhaustion case just above.
+                self._cold_cursor = cursor
+                self._cold_partial_raw = pages_raw
+                self._cold_page_n = page_n
+                raise SourceNotDue(
+                    f"webull listing loading: page {page_n} rate-limited")
             result = self._reader.list_contracts(self._underlying, cursor)
+            self._listing_limiter.record(now)
             if result is None:
                 self._cold_cursor = cursor
                 self._cold_partial_raw = pages_raw
@@ -1056,7 +1225,14 @@ class WebullChainBuilder:
                 break
             if self._warm_refresh_started and cursor is None:
                 break
+            if self._listing_limiter.remaining(now) <= 0:
+                # Same per-endpoint rolling window as the cold path; a warm
+                # refresh simply waits for a later cycle rather than
+                # competing with a cold load (or another restart) for the
+                # same 60-second budget.
+                break
             result = self._reader.list_contracts(self._underlying, cursor)
+            self._listing_limiter.record(now)
             self._warm_refresh_started = True
             if result is None:
                 break
