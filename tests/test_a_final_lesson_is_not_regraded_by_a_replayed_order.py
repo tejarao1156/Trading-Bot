@@ -105,12 +105,24 @@ def test_a_provisional_grade_still_admits_its_final_grade():
 
     A provisional grade leaves the decision pending precisely so the exit can
     grade it; blocking there would freeze every open position on its mark.
+    That claim is only proven by actually calling `store()` again with the
+    pending twin gone (as a restart would leave it) and only the provisional
+    row surviving in `resolved` -- the exact condition the guard's
+    ``not r.provisional`` clause exists for. Drop that clause and `store()`
+    below returns `False`, locking the decision out forever even though a
+    provisional grade never closed it.
     """
     log = ReflectionLog()
     assert log.store(_decision())
     at = NOW + dt.timedelta(hours=2)
     prov = log.resolve("d1", _outcome(-40.0), at, provisional=True)
     assert prov is not None and "d1" in log.pending
+
+    log.pending.clear()
+    assert log.store(_decision()), (
+        "a provisional grade blocked its own decision from being stored "
+        "again")
+
     final = log.resolve("d1", _outcome(120.0), at + dt.timedelta(minutes=5))
     assert final is not None and not final.provisional
     assert log.resolved == [final]
