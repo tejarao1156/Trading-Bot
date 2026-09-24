@@ -50,6 +50,7 @@ from dataclasses import dataclass
 
 from tbot.compute.timeto import market_date
 from tbot.engine import CycleResult
+from tbot.market_calendar import session_for
 from tbot.risk.exits import ExitRules
 from tbot.risk.order import OrderIntent
 from tbot.storage import shadow as shadow_db
@@ -61,6 +62,7 @@ __all__ = [
     "LATE_BOOK_GRACE_S",
     "ResolveSummary",
     "ShadowStats",
+    "exit_instant",
     "independent_n",
     "independent_rows",
     "record_forward_cycle",
@@ -124,6 +126,43 @@ def hold_hours(config: dict) -> float:
     return float(config.get("max_hold_hours", ExitRules().max_hold_hours))
 
 
+def exit_instant(at: dt.datetime, config: dict) -> dt.datetime:
+    """The instant the exit ladder would have closed a position opened at ``at``.
+
+    The EARLIER of the hold and the session flatten. It used to be
+    ``at + hold`` on a wall clock, and the ladder never holds that long late in
+    the day: :func:`tbot.risk.exits.should_exit` step 4 flattens every
+    position ``close_before_end_min`` before the close and nothing is carried
+    overnight. So every candidate recorded after 13:40 ET was graded at an
+    instant the desk could not still be holding it, on an after-close bid the
+    option-book recorder goes on writing. MEASURED read-only on the live store
+    2026-09-23: **33 of 145** rows were due past their session's 15:40 flatten
+    (ids 98-115 cycled 14:25-14:47 and were graded 16:25-16:47).
+
+    Inside one session, trading hours and wall-clock hours are the same
+    thing, and the flatten means a hold never leaves the session, so the
+    ladder's trading-hours clock needs no walk across nights here. The close
+    comes from the exchange calendar: the two 13:00 closes of 2026 flatten at
+    12:40. A candidate already inside the flatten window is due at ``at``
+    itself -- the ladder sells on the next cycle -- never before it.
+
+    Outside any session there is no flatten to cap at, and the engine records
+    no such candidate today (0 of 145 live rows); the plain hold stands rather
+    than an invented close.
+    """
+    # `market_date` refuses a naive `at` -- it would otherwise be placed in
+    # the host's zone -- and it is the same refusal `record_forward_cycle`
+    # already made on the line after this one used to run.
+    session = session_for(market_date(at))
+    due = at + dt.timedelta(hours=hold_hours(config))
+    if session is None or not session.contains(at):
+        return due
+    flatten_min = float(config.get("close_before_end_min",
+                                   ExitRules().close_before_end_min))
+    flatten = session.close - dt.timedelta(minutes=flatten_min)
+    return max(at, min(due, flatten))
+
+
 def _leg(intent: OrderIntent):
     return intent.legs[0].quote
 
@@ -154,7 +193,7 @@ def record_forward_cycle(conn: sqlite3.Connection, result: CycleResult, *,
     if n <= 0:
         return 0
     hold = hold_hours(config)
-    resolve_after = result.at + dt.timedelta(hours=hold)
+    resolve_after = exit_instant(result.at, config)
     asof = market_date(result.at)
     written = 0
     for rank, (intent, decision) in enumerate(result.priced_candidates[:n], start=1):
@@ -269,6 +308,21 @@ def resolve_due(conn: sqlite3.Connection, option_book_root: str, *,
 
     pending = shadow_db.pending_predictions(conn, now)
     resolved = wins = losses = unknown = deferred = 0
+    # One row that cannot be placed on the timeline must not stop the rest
+    # being scored. `min`/`max` below compared every `resolve_after` at once,
+    # so a single naive (or unparsed, None) stamp among aware ones raised
+    # TypeError before the loop, on every cycle, and no prediction was ever
+    # scored again. `pending_predictions` no longer returns one (W4-13), and
+    # this function's own contract -- never raises -- must not rest on that.
+    # Set aside and left pending, never guessed into UTC; 0 of 145 live rows.
+    placeable = [p for p in pending
+                 if p.resolve_after is not None
+                 and p.resolve_after.tzinfo is not None]
+    if len(placeable) != len(pending):
+        log.warning("shadow loop: %d due prediction(s) carry a resolve_after "
+                    "with no zone and are left pending rather than placed at "
+                    "a guessed one", len(pending) - len(placeable))
+    pending = placeable
     if not pending:
         return ResolveSummary(0, 0, 0, 0)
 

@@ -122,3 +122,33 @@ def test_only_near_the_money_contracts_set_the_implied_reading(snapshot):
     """Wings carry skew that is not what a buyer at the money pays."""
     wide = assess_volatility(snapshot, ASOF, near_spot=0.02)
     assert all(r.contracts > 0 for r in wide.values())
+
+
+# ------------------------------------------------- the CHEAP factor, pinned
+def test_the_cheap_factor_is_pinned_and_nothing_retypes_it():
+    """The CHEAP multiplier is 1.10 and the page and the structural thesis read
+    that one number rather than a copy of it.
+
+    The mistake: only ``buyer_factor > 1.0`` was asserted, and
+    ``web/buystate.py`` and ``compute/marketview.py`` each retyped 1.10.
+    Changing the factor to 1.30 passed eleven test files while the page's CLOSE
+    band and the structural reading's scale silently stopped matching the gate.
+    """
+    import io
+    import tokenize
+    from pathlib import Path
+
+    from tbot.web.buystate import VOLATILITY_CEILING
+
+    cheap = reading(0.344, 0.490, dte=5)
+    assert cheap.richness is Richness.CHEAP
+    assert cheap.buyer_factor == 1.10
+    assert cheap.buyer_factor == VOLATILITY_CEILING
+
+    src = Path(__file__).resolve().parents[1] / "src" / "tbot"
+    for rel in ("web/buystate.py", "compute/marketview.py"):
+        text = (src / rel).read_text()
+        copies = [tok.start[0] for tok in
+                  tokenize.generate_tokens(io.StringIO(text).readline)
+                  if tok.type == tokenize.NUMBER and float(tok.string) == 1.1]
+        assert not copies, f"{rel} retypes the CHEAP factor at lines {copies}"

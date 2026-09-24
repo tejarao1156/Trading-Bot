@@ -156,6 +156,10 @@ def record_shadow_candidate(conn: sqlite3.Connection, *,
                             resolve_after: dt.datetime) -> bool:
     """Write one ranked candidate. Idempotent on ``(cycle_at, occ_symbol)``.
 
+    ``False`` when the key is already held by a DIFFERENT ``signal``: the
+    first strategy to claim a contract in a cycle keeps it (see the comment
+    at the write).
+
     ``ON CONFLICT ... DO UPDATE`` rather than ``DO NOTHING``: a cycle retried
     before this row's own resolution touches nothing new, but the columns
     themselves (what the candidate looked like) must be free to be rewritten
@@ -190,7 +194,7 @@ def record_shadow_candidate(conn: sqlite3.Connection, *,
     resolve_after = resolve_after.astimezone(dt.UTC)
     try:
         with write_lock():
-            conn.execute(
+            cur = conn.execute(
                 """INSERT INTO shadow_prediction
                      (cycle_at, market_date, rank, occ_symbol, root, right,
                       strike, expiry, dte, entry_price, bid, ask, mid, delta,
@@ -212,7 +216,8 @@ def record_shadow_candidate(conn: sqlite3.Connection, *,
                      risk_allowed=excluded.risk_allowed,
                      refusing_rule=excluded.refusing_rule,
                      quantity=excluded.quantity,
-                     resolve_after=excluded.resolve_after""",
+                     resolve_after=excluded.resolve_after
+                   WHERE shadow_prediction.signal IS excluded.signal""",
                 (cycle_at.isoformat(), market_date.isoformat(), rank,
                  occ_symbol, root, right, strike, expiry.isoformat(), dte,
                  entry_price, bid, ask, mid, delta, gamma, theta, vega, iv,
@@ -220,6 +225,19 @@ def record_shadow_candidate(conn: sqlite3.Connection, *,
                  int(bool(risk_allowed)), refusing_rule, quantity,
                  resolve_after.isoformat(), now),
             )
+            # A RETRY is the same candidate from the same strategy, and it
+            # still updates. A different strategy on the same (cycle_at,
+            # occ_symbol) is not a retry: the opening drive's and the signal
+            # desk's intents reach `priced_candidates` in one list, and the
+            # second overwrote the first's signal, rank and risk verdict while
+            # the caller counted two rows. The `WHERE` above makes that a
+            # no-op, and zero changed rows is reported as not recorded, so the
+            # higher-ranked prediction keeps its attribution.
+            if cur.rowcount == 0:
+                log.info("shadow prediction %s at %s not recorded for %r: "
+                         "already recorded this cycle for another strategy",
+                         occ_symbol, cycle_at.isoformat(), signal)
+                return False
         return True
     except sqlite3.Error as exc:
         log.warning("shadow prediction not recorded: %s", exc)
