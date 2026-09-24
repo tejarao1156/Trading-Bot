@@ -70,7 +70,11 @@ def _fetch_daily_bars(symbol: str, range_: str) -> list[bf.DailyBar]:
         resp = client.get(_SA_URL.format(symbol=symbol),
                           params={"range": range_, "period": "Day"})
         resp.raise_for_status()
-        rows = (resp.json() or {}).get("data") or []
+        body = resp.json() or {}
+        if not isinstance(body, dict):
+            raise ValueError(
+                f"expected a JSON object from {_SA_URL!r}, got {type(body).__name__}")
+        rows = body.get("data") or []
     return bf.daily_bars_from_rows(rows)
 
 
@@ -140,8 +144,10 @@ def _report_part_b(trades: list, claim, detail: dict) -> None:
          f"day, see module docstring): {detail['independent_n']}")
     print(f"fired-sample win rate (drift-removed): {detail['wins']}/{detail['n']} "
          f"= {detail['wins'] / max(detail['n'], 1):.1%}")
+    base_rate = detail.get("base_rate")
+    base_rate_str = "n/a" if base_rate is None else f"{base_rate:.1%}"
     print(f"base rate (SAME BS replay, unconditioned, every day): "
-         f"{detail['base_rate']:.1%}")
+         f"{base_rate_str}")
     if detail.get("break_even") is not None:
         print(f"break-even hit rate (fired sample's own win/loss economics, "
              f"${bf.ASSUMED_FRICTION_USD:.0f} assumed round-trip friction): "
@@ -188,11 +194,19 @@ def main(argv: list[str] | None = None) -> int:
          f"live module it replays)")
     print()
 
-    bars = _fetch_daily_bars(args.symbol, args.range)
+    try:
+        bars = _fetch_daily_bars(args.symbol, args.range)
+    except (httpx.HTTPError, ValueError, AttributeError) as exc:
+        # Part 2a reads only the local ledger and needs no network -- a
+        # fetch failure here must degrade Part 2b, never crash before Part
+        # 2a's replay (below) has run.
+        print(f"could not fetch daily bars ({type(exc).__name__}: {exc}); "
+             "Part 2b cannot run", file=sys.stderr)
+        bars = []
+
     if not bars:
-        print("could not fetch daily bars; Part 2b cannot run", file=sys.stderr)
         b_trades, claim, detail = [], None, {
-            "n": 0, "independent_n": 0, "wins": 0, "base_rate": 0.0,
+            "n": 0, "independent_n": 0, "wins": 0, "base_rate": None,
             "break_even": None, "total_days": 0,
             "refused_reason": "no bars fetched",
         }
@@ -207,18 +221,26 @@ def main(argv: list[str] | None = None) -> int:
         finally:
             conn.close()
         _report_part_a(a_trades)
-        base_rate = detail.get("base_rate", 0.5)
-        break_even = detail.get("break_even") or 0.5
-        # The simulator's modelled fill prices are not the venue's record.
-        real_claim = bf.claim_from_real_ledger(
-            [t for t in a_trades if t.venue != "simulator"],
-            base_rate=base_rate, break_even=break_even)
-        if real_claim is None:
-            print("evidence gate (real ledger): INSUFFICIENT -- 0 resolved "
-                 "real trades")
+        base_rate = detail.get("base_rate")
+        break_even = detail.get("break_even")
+        if base_rate is None or break_even is None:
+            # Unmeasured is not a coin flip: gating the real ledger against
+            # an invented base_rate=0.5 / break_even=0.5 would fabricate the
+            # comparison Part 2b was supposed to supply.
+            print("evidence gate (real ledger): SKIPPED -- Part 2b measured "
+                 "no base rate or no break-even to gate against "
+                 f"({detail.get('refused_reason') or 'not fetched'})")
         else:
-            print(f"[if the real ledger ever reaches n>=30: gate would read "
-                 f"n={real_claim.n}]")
+            # The simulator's modelled fill prices are not the venue's record.
+            real_claim = bf.claim_from_real_ledger(
+                [t for t in a_trades if t.venue != "simulator"],
+                base_rate=base_rate, break_even=break_even)
+            if real_claim is None:
+                print("evidence gate (real ledger): INSUFFICIENT -- 0 resolved "
+                     "real trades")
+            else:
+                print(f"[if the real ledger ever reaches n>=30: gate would read "
+                     f"n={real_claim.n}]")
     else:
         print("Part 2a skipped (--no-real-ledger or no local ledger found)")
 

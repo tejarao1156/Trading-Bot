@@ -536,7 +536,9 @@ def claim_from_drive_replay(trades: list[ModeledTrade]) -> tuple[Claim | None, d
     """
     fired = [t for t in trades if t.fires]
     unconditioned_wins = sum(1 for t in trades if t.win)
-    base_rate = (unconditioned_wins / len(trades)) if trades else 0.0
+    # An empty replay has measured nothing -- None, never a fabricated 0.0
+    # (CLAUDE.md 2, "Unknown is not zero").
+    base_rate = (unconditioned_wins / len(trades)) if trades else None
     wins = sum(1 for t in fired if t.win)
     n = len(fired)
     independent_n = independent_windows(n, hold_bars=1)
