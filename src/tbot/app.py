@@ -22,7 +22,7 @@ import signal
 import sys
 import threading
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -37,7 +37,11 @@ from tbot.broker.base import (
 )
 from tbot.broker.simulator import SimulatedBroker
 from tbot.broker.webull import (
+    PAPER_ACCOUNT_ID_ENV,
+    PAPER_APP_KEY_ENV,
+    PAPER_APP_SECRET_ENV,
     WebullBroker,
+    legacy_trading_env_names_present,
     protective_orders_armed,
     webull_armed,
     webull_credentials,
@@ -109,7 +113,16 @@ from tbot.data.spot import (
     RotatingSpot,
     pyth_source,
 )
-from tbot.data.webull_quotes import MAX_SYMBOLS_PER_REQUEST, WebullQuotes
+from tbot.data.webull_chain import SOURCE_NAME as WEBULL_CHAIN_SOURCE_NAME
+from tbot.data.webull_chain import WebullChainBuilder
+from tbot.data.webull_quotes import (
+    MAX_SYMBOLS_PER_REQUEST,
+    TBOT_WEBULL_CHAIN,
+    WebullQuotes,
+)
+from tbot.data.webull_quotes import (
+    armed_for as webull_armed_for,
+)
 from tbot.data.yahoo_chain import YahooChainClient
 from tbot.engine import CycleResult, DiscoveredBooking, Engine
 from tbot.learning import shadow as shadow_loop
@@ -267,11 +280,16 @@ def _live_broker(env: Mapping[str, str], *, armed: bool,
         return None
     creds = webull_credentials(env)
     if creds is None:
-        log.error("TBOT_ALLOW_WEBULL is set, but WEBULL_APP_KEY, "
-                  "WEBULL_APP_SECRET and WEBULL_ACCOUNT_ID are not all present. "
-                  "Nothing reaches a venue from this process; what trades "
-                  "instead is decided by `_desk_broker`, which refuses to "
-                  "substitute a simulator for a book held at a venue.")
+        legacy = legacy_trading_env_names_present(env)
+        legacy_note = (f" ({', '.join(legacy)} are set but ignored for "
+                       f"trading -- only the _PAPER names arm this venue)"
+                       if legacy else "")
+        log.error("TBOT_ALLOW_WEBULL is set, but %s, %s and %s are not all "
+                  "present.%s Nothing reaches a venue from this process; what "
+                  "trades instead is decided by `_desk_broker`, which refuses "
+                  "to substitute a simulator for a book held at a venue.",
+                  PAPER_APP_KEY_ENV, PAPER_APP_SECRET_ENV, PAPER_ACCOUNT_ID_ENV,
+                  legacy_note)
         return None
     try:
         # **The standing-sell switch travels with the broker, or it does not
@@ -876,6 +894,18 @@ class Application:
     ``run_once`` asks; everything else reads the readings already taken.
     """
 
+    standby_stockanalysis_spot: bool = True
+    """Design §11.3: is the stockanalysis quote noted into the spot consensus?
+
+    Default ON, matching every other standby switch. `0` on
+    ``TBOT_STANDBY_STOCKANALYSIS`` removes only this contribution to the spot
+    ROTATION -- the same client's five-minute/daily bar chart is a separate
+    concern and keeps running. Read once at `build` time (a standby switch is
+    a host decision, read at construction, like every other one here) and
+    carried on the instance because `_record_quote_spot` is called from
+    `run_cycle`, not from `build`.
+    """
+
     lab: StrategyLab | None = None
     """The Strategy Lab, run after the cycle and never inside it.
 
@@ -1109,8 +1139,10 @@ class Application:
         if self.spot_rotation is not None:
             try:
                 self.spot_rotation.poll(at)          # exactly one request
-                q = getattr(self.dashboard, "quote", None) if self.dashboard else None
-                _record_quote_spot(self.spot_rotation, q, at)
+                if self.standby_stockanalysis_spot:
+                    q = (getattr(self.dashboard, "quote", None)
+                        if self.dashboard else None)
+                    _record_quote_spot(self.spot_rotation, q, at)
                 log.info("spot: %s", self.spot_rotation.describe(at))
             except Exception:
                 log.exception("spot poll failed; the cycle continues without it")
@@ -2336,7 +2368,19 @@ def configure_logging(level: int = logging.INFO) -> None:
     logging.Formatter.converter = lambda *_: dt.datetime.now(ET).timetuple()
 
 
-def _register_sources(registry: SourceRegistry) -> None:
+CHAIN_GROUP = "option_chain"
+"""The capability-ladder group Cboe and Webull's chain share (design §2/§9-D1).
+
+Deliberately not applied to every member of ``CHAIN_SOURCES``: Nasdaq and
+Yahoo's chain clients are independent cross-checks, not a peer Cboe or Webull
+can stand in for, and putting them in this group would let an unrelated
+source's health excuse a dead primary -- the opposite of what the group exists
+to do. Only ``cboe_delayed`` and (when armed) ``webull_chain`` are members.
+"""
+
+
+def _register_sources(registry: SourceRegistry, env: Mapping[str, str] | None = None
+                      ) -> None:
     """Register every source, and never let a disabled one count as critical.
 
     This was the reason the bot could not open a position at all. `yahoo_chain`
@@ -2356,11 +2400,26 @@ def _register_sources(registry: SourceRegistry) -> None:
     Redundancy is unaffected -- Cboe is critical and healthy, and Nasdaq answers
     as the cross-check -- so nothing here weakens the guarantee the flag exists
     to provide.
+
+    **Design §2/§9-D1.** ``cboe_delayed`` is registered with ``group=CHAIN_GROUP``.
+    When this host is armed for the Webull chain (``"chain" in webull_armed_for
+    (env)``), ``webull_chain`` is ALSO registered here, critical, with the same
+    group, ``expected_gap_s=900`` (the only cadence measured so far, sandbox;
+    tightened after arming per §7-M1) -- so a dead Cboe with a healthy Webull
+    book no longer pins the ladder at L2, and vice versa. Unarmed, nothing named
+    ``webull_chain`` is registered at all, which is what
+    ``group_members``/``critical_dead`` already read as "an ungrouped source, or
+    a group with no other member" -- exactly today's behaviour.
     """
     for spec in NEWS_SOURCES + CHAIN_SOURCES:
+        group = CHAIN_GROUP if spec.name == "cboe_delayed" else None
         registry.register(spec.name,
                           critical=spec.critical and spec.enabled,
-                          expected_gap_s=spec.expected_gap_s, sparse=spec.sparse)
+                          expected_gap_s=spec.expected_gap_s, sparse=spec.sparse,
+                          group=group)
+    if "chain" in webull_armed_for(env):
+        registry.register(WEBULL_CHAIN_SOURCE_NAME, critical=True,
+                          expected_gap_s=900.0, sparse=False, group=CHAIN_GROUP)
 
 
 def publish_view(state, snapshot, clusters, *, config: dict,
@@ -2464,6 +2523,7 @@ PROMPT_SCRUBBED_ENV: tuple[str, ...] = (
     # missing while the comment at the call site said "every configured
     # credential is scrubbed".
     "WEBULL_APP_KEY", "WEBULL_APP_SECRET", "WEBULL_ACCOUNT_ID",
+    "WEBULL_APP_KEY_PAPER", "WEBULL_APP_SECRET_PAPER", "WEBULL_ACCOUNT_ID_PAPER",
     "WEBULL_DATA_APP_KEY", "WEBULL_DATA_APP_SECRET",
 )
 """Environment variables whose VALUES are scrubbed from every model prompt."""
@@ -4205,6 +4265,50 @@ def _make_proposer(config: dict, state: DashboardState,
     return propose
 
 
+TBOT_STANDBY_CBOE = "TBOT_STANDBY_CBOE"
+TBOT_STANDBY_PYTH = "TBOT_STANDBY_PYTH"
+TBOT_STANDBY_STOCKANALYSIS = "TBOT_STANDBY_STOCKANALYSIS"
+"""Design §11.3 (2026-09-24 evening, operator decision -- overrides §2/§4/§8).
+
+Webull is the primary price source (chain and spot). Every OTHER source of the
+same price data gets its own explicit switch, read at construction in
+``build``, never buried in a config-table row: ``TBOT_STANDBY_CBOE`` (the Cboe
+option chain), ``TBOT_STANDBY_PYTH`` (Pyth's independent spot vote) and
+``TBOT_STANDBY_STOCKANALYSIS`` (the stockanalysis quote noted into the spot
+consensus -- NOT the stockanalysis five-minute/daily bar chart, which is a
+separate concern, `bars.py`, out of scope here per design §8-D4).
+
+**Default: ON.** A standby stays in the rotation and is used only when Webull
+is not the better measured source this cycle (§9-D2: the router ranks both by
+measured quality every cycle, never by list position) -- "no single point of
+failure" (CLAUDE.md §6). Writing the switch as ``0`` (or ``false``/``no``/
+``off``) removes that source **entirely**: it is never constructed and never
+asked, which is a stronger statement than "usually loses" and is what an
+operator who wants to *prove* Webull-only behaviour, or shed a paid feed,
+needs.
+
+There is a fourth existing switch this design names, ``TBOT_ALLOW_MARKETDATA``
+(marketdata.app) -- see ``docs/RUNBOOK-enable-webull-data.md`` for why it is
+read nowhere in this build: no marketdata.app client exists in ``src`` for it
+to gate.
+"""
+
+
+def _standby_on(env: Mapping[str, str], key: str) -> bool:
+    """Is standby source ``key`` still switched on? Default ON.
+
+    The opposite direction from an arming switch (default OFF, an explicit
+    "1/true/yes" turns it on): a standby exists to guard against a single point
+    of failure, so the safe default is INCLUSIVE, and only an explicit "off"
+    spelling (``0``, ``false``, ``no``, ``off``) removes it. Unset, empty or an
+    unrecognised value all stay on the safe side -- present.
+    """
+    v = str(env.get(key, "") or "").strip().lower()
+    if not v:
+        return True
+    return v not in ("0", "false", "no", "off")
+
+
 def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
           quotes_source: object | None = None,
           read_only: bool = False) -> Application:
@@ -4235,6 +4339,30 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     load_dotenv()
     config = load_config(env)
     configure_logging()
+
+    # The merged environment, exactly what every reader below that is not
+    # arming a venue (which reads the pre-dotenv host environment instead --
+    # `_WEBULL_ARMED_AT_START`, `webull_armed`) sees: `env` when the caller
+    # passed one, `os.environ` -- now carrying whatever `.env` merged in --
+    # otherwise.
+    _merged_env = env if env is not None else os.environ
+
+    # Design §11.1: the paper venue reads ONLY the `_PAPER` credential names.
+    # A `.env` that still carries a legacy plain name (`WEBULL_APP_KEY` etc.)
+    # is not wrong to have kept -- it may be there for a script or a prior
+    # setup -- but it is now silently ignored for trading, and a switch that
+    # used to matter and now does nothing is exactly the kind of change that
+    # must be said out loud once, at boot, rather than discovered later from
+    # an adapter that never arms.
+    _legacy_present = legacy_trading_env_names_present(_merged_env)
+    if _legacy_present:
+        log.warning(
+            "legacy Webull trading credential name(s) %s are set but IGNORED: "
+            "the paper venue reads only %s, %s and %s. This is not an error "
+            "-- it is what design §11.1 asks for -- but a name that used to "
+            "arm a venue and now does nothing deserves saying out loud.",
+            ", ".join(_legacy_present), PAPER_APP_KEY_ENV, PAPER_APP_SECRET_ENV,
+            PAPER_ACCOUNT_ID_ENV)
 
     conn = connect(config["sqlite_path"])
     migrate(conn)
@@ -4281,7 +4409,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         log.warning("cadence not usable for keying snapshots: %s", exc)
 
     registry = SourceRegistry()
-    _register_sources(registry)
+    _register_sources(registry, env)
     fetcher = Fetcher(registry=registry)
     for spec in NEWS_SOURCES + CHAIN_SOURCES:
         fetcher.set_rate_limit(urlsplit(spec.url).netloc, spec.min_interval_s)
@@ -4293,8 +4421,13 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     # ``fetch_chain`` -- a parser that function cannot drive, so a warning and a
     # None every cycle -- and then recorded the miss against Cboe. Nasdaq has
     # its own router entry and its own client, which is where it belongs.
+    standby_cboe = _standby_on(_merged_env, TBOT_STANDBY_CBOE)
+    if not standby_cboe:
+        log.warning("%s=0: Cboe's option chain is removed entirely, not just "
+                    "deprioritised. If Webull is also unavailable this cycle, "
+                    "there is no chain source at all.", TBOT_STANDBY_CBOE)
     enabled_chain = [s for s in CHAIN_SOURCES
-                     if s.enabled and s.name == "cboe_delayed"]
+                     if s.enabled and s.name == "cboe_delayed" and standby_cboe]
     yahoo = YahooChainClient()
     nasdaq = NasdaqChainClient()
     yahoo_enabled = any(s.name == "yahoo_chain" and s.enabled for s in CHAIN_SOURCES)
@@ -4344,11 +4477,26 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     spot_rotation = RotatingSpot(
         min_interval_s=float(config.get("spot_poll_min_interval_s",
                                         MIN_POLL_INTERVAL_S)))
-    pyth = pyth_source()                 # None when no key is configured
+    standby_pyth = _standby_on(_merged_env, TBOT_STANDBY_PYTH)
+    # Design §11.3: `0` removes Pyth entirely -- it is never constructed, so a
+    # host with no key configured and a host that switched it off deliberately
+    # both read the same way downstream ("no independent vote"), and neither
+    # holds a connection open for nothing.
+    pyth = pyth_source() if standby_pyth else None
     spot_closers = []
     if pyth is not None:
         spot_rotation.sources.append(pyth)
         spot_closers.append(pyth[1].close)
+    elif not standby_pyth:
+        log.warning("%s=0: Pyth's independent spot vote is removed entirely. "
+                    "Design §3: with the rotation empty, `refusal_reason` "
+                    "reads every mark as uncorroborated and no mark is ever "
+                    "corrected.", TBOT_STANDBY_PYTH)
+    standby_stockanalysis = _standby_on(_merged_env, TBOT_STANDBY_STOCKANALYSIS)
+    if not standby_stockanalysis:
+        log.warning("%s=0: the stockanalysis quote no longer votes in the spot "
+                    "consensus (its five-minute/daily bar chart is unaffected).",
+                    TBOT_STANDBY_STOCKANALYSIS)
     bars_client = YahooBarClient()
     daily_client = StockAnalysisBarClient()
     # Off the SAME spec the chain router and the source list read, exactly as
@@ -4902,25 +5050,77 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         except Exception:
             return 0
 
-    chain_router = ChainRouter(
-        fetchers=[("cboe_delayed", _cboe),
-                  ("nasdaq_chain", _nasdaq),
-                  ("yahoo_chain", _yahoo)],
-        publish_chosen=_publish,
-        count_tradeable=_count_tradeable,
-    )
-
-    # A supplementary reader, not a chain source, and deliberately not in the
-    # router's list. The router chooses between books; this one cannot produce
-    # a book -- twenty symbols a request against 2,293 contracts -- so it fills
-    # gaps in whichever book won. `None` unless the host armed it: arming a
-    # venue is a host action, and a shipped default would reach a market from
-    # machines that never asked.
+    # The shared Webull reader (design §5): ONE instance, built here -- before
+    # the router -- because both the overlay below and the chain builder need
+    # it, and "one decision, one answer" means neither may build its own.
+    # `None` unless the host armed either switch: arming a venue is a host
+    # action, and a shipped default would reach a market from machines that
+    # never asked.
     measured_quotes = (quotes_source if quotes_source is not None
                        else WebullQuotes.from_env(env))
     if measured_quotes is not None:
         log.info("measured quotes armed: the contracts under consideration "
                  "will carry a venue stamp and filled greeks")
+
+    # Design §6/G4: the primary chain builder. Built and wired into the
+    # router ONLY when this host is armed for it (`TBOT_WEBULL_CHAIN`) and the
+    # shared reader above actually built -- unarmed, `webull_chain_builder`
+    # stays `None`, nothing of this section constructs a `WebullChainBuilder`,
+    # and the router's fetchers are exactly `[cboe_delayed, nasdaq_chain,
+    # yahoo_chain]`, unchanged from before this design. That is requirement
+    # zero: with the switch off the bot behaves exactly as it did.
+    webull_chain_armed = "chain" in webull_armed_for(env)
+    webull_chain_builder: WebullChainBuilder | None = None
+    if webull_chain_armed:
+        if measured_quotes is not None:
+            webull_chain_builder = WebullChainBuilder(
+                measured_quotes, config["data_dir"],
+                underlying=config["symbol"],
+                held_provider=lambda: (
+                    [p.occ_symbol for p in dashboard.portfolio.open_positions]
+                    if dashboard is not None and dashboard.portfolio is not None
+                    else []),
+            )
+        else:
+            log.error("%s is set, but the shared Webull reader could not be "
+                      "built (no TBOT_ALLOW_WEBULL/TBOT_WEBULL_QUOTES "
+                      "credentials); webull_chain stays off this boot",
+                      TBOT_WEBULL_CHAIN)
+
+    def _webull_chain(now: dt.datetime) -> ChainSnapshot | None:
+        """The primary chain, when armed and built. Never asked otherwise.
+
+        ``SourceNotDue`` here, not ``None``: the same distinction ``_yahoo``
+        and ``_nasdaq`` are written for. A ``None`` records a health FAILURE
+        for a source nobody asked, and a critical source with a failure
+        history pins the capability ladder -- exactly the defect this design
+        exists to fix for Cboe, reintroduced for Webull by a bare `return None`
+        here.
+        """
+        if webull_chain_builder is None:
+            raise SourceNotDue(
+                "switched off: TBOT_WEBULL_CHAIN is not set, or the shared "
+                "Webull reader could not be built")
+        return webull_chain_builder.fetch(now)
+
+    fetchers: list[tuple[str, Callable[[dt.datetime], ChainSnapshot | None]]] = [
+        ("cboe_delayed", _cboe),
+        ("nasdaq_chain", _nasdaq),
+        ("yahoo_chain", _yahoo),
+    ]
+    if webull_chain_armed:
+        # Position is cosmetic, not a preference: design §9-D2 (the operator's
+        # decision, which overrides §2's first-past-the-bar reading) has the
+        # router rank every fetcher by MEASURED quality each cycle, never by
+        # list position -- "choose between alternatives by measured quality
+        # every cycle, never by position in a list" (CLAUDE.md §2).
+        fetchers.insert(0, (WEBULL_CHAIN_SOURCE_NAME, _webull_chain))
+
+    chain_router = ChainRouter(
+        fetchers=fetchers,
+        publish_chosen=_publish,
+        count_tradeable=_count_tradeable,
+    )
 
     def _measure_quotes(snap: ChainSnapshot | None) -> ChainSnapshot | None:
         """Fill the chosen book's gaps for the contracts under consideration.
@@ -4940,6 +5140,16 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         given another chance next cycle.
         """
         if measured_quotes is None or snap is None or not snap.quotes:
+            return snap
+        if snap.source == WEBULL_CHAIN_SOURCE_NAME:
+            # Design §6/G4 (`test_the_overlay_asked_webull_about_its_own_book`):
+            # the chosen book is ALREADY Webull's own -- vendor sizes, filled
+            # greeks (`greeks_source="vendor"`, design §1) -- so there is no
+            # gap for this overlay to fill, and asking `measured_quotes`, the
+            # SAME shared reader, a second time for the same contracts would
+            # double the request count against the one rolling per-host
+            # budget (design §10: sandbox 30/60s, this builder's own budget
+            # already spends up to 28) for zero new information.
             return snap
         started = time.monotonic()
         until = latest.get("overlay_skip_until")
@@ -5041,37 +5251,51 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
                 # polls, and it moves when the vendor is alive. Falling back to
                 # the age only when that is absent keeps the conservative
                 # reading for sources that publish nothing.
-                stamped_at = (
-                    # `liveness_ts`, not the raw stamp. A *delayed* print is a
-                    # real timestamp and a useless liveness clock: Cboe's is
-                    # fifteen minutes old in-session and hours old overnight, so
-                    # reading it as content freshness marked the source DEAD and
-                    # pinned the ladder to L2_DEFENSIVE, which cannot open. That
-                    # would have shut the bot out of the first fifteen minutes
-                    # of the session -- exactly when Cboe most often wins.
-                    getattr(selection.snapshot, "liveness_ts", None)
-                    if (selection.snapshot is not None
-                        and attempt.name == selection.chosen) else None)
-                # `attempt.age_s`, NEVER `attempt.ceiling_age_s`. The second is
-                # the calendar floor -- the vendor's claim raised to the time
-                # since the last close -- and it is the right figure for what
-                # the router may prefer and for what the page displays. It is
-                # the wrong figure here, because `content_ts` is documented as
-                # "the newest content this source published" and no publisher
-                # said it. MEASURED at Friday 22:21 ET with the floored age
-                # wired in by mistake: `age_s` 900 -> 22,860, and this record's
-                # `last_content_ts` moved from 22:06 to 16:00:00 -- the exchange
-                # close, served to /api/health as though Cboe had stamped it.
-                #
-                # STATED, because it is an assumption and not a measurement:
-                # where `attempt.age_measured` is False -- which is every row of
-                # the live store, all 6,159 of them, read-only at 2026-09-21T02:35Z -- this
-                # timestamp is the
-                # source's declared delay subtracted from now, not something the
-                # source published. `liveness_ts` above is the real stamp and is
-                # preferred whenever it exists.
-                content = stamped_at or (
-                    now - dt.timedelta(seconds=max(0.0, attempt.age_s)))
+                # Design §2 (2026-09-24, `test_a_live_stock_print_kept_a_
+                # frozen_option_feed_healthy`): a source whose book is
+                # MEASURED -- `attempt.age_measured`, every row individually
+                # stamped by its own vendor rather than a flat assumed delay
+                # -- gets its content clock from that measurement directly,
+                # `now - age_s`, and NEVER from `liveness_ts`. `liveness_ts`
+                # is the UNDERLYING's own print time, a separate endpoint from
+                # the option book on a source like Webull's chain; using it as
+                # the option book's content clock would let a stock print that
+                # keeps updating (because it is fetched every cycle
+                # regardless) read a frozen OPTION feed as healthy -- content
+                # freshness following a feed the content did not come from.
+                # `age_s` on a measured book already moves when the vendor is
+                # alive, so it needs no such substitute.
+                if attempt.age_measured:
+                    content = now - dt.timedelta(seconds=max(0.0, attempt.age_s))
+                else:
+                    stamped_at = (
+                        # `liveness_ts`, not the raw stamp. A *delayed* print is
+                        # a real timestamp and a useless liveness clock: Cboe's
+                        # is fifteen minutes old in-session and hours old
+                        # overnight, so reading it as content freshness marked
+                        # the source DEAD and pinned the ladder to
+                        # L2_DEFENSIVE, which cannot open. That would have shut
+                        # the bot out of the first fifteen minutes of the
+                        # session -- exactly when Cboe most often wins. Kept
+                        # for exactly the sources this was built for: an
+                        # UNMEASURED book, where `age_s` is a flat assumed
+                        # constant that cannot by itself detect a frozen feed.
+                        getattr(selection.snapshot, "liveness_ts", None)
+                        if (selection.snapshot is not None
+                            and attempt.name == selection.chosen) else None)
+                    # `attempt.age_s`, NEVER `attempt.ceiling_age_s`. The second
+                    # is the calendar floor -- the vendor's claim raised to the
+                    # time since the last close -- and it is the right figure
+                    # for what the router may prefer and for what the page
+                    # displays. It is the wrong figure here, because
+                    # `content_ts` is documented as "the newest content this
+                    # source published" and no publisher said it. MEASURED at
+                    # Friday 22:21 ET with the floored age wired in by mistake:
+                    # `age_s` 900 -> 22,860, and this record's `last_content_ts`
+                    # moved from 22:06 to 16:00:00 -- the exchange close,
+                    # served to /api/health as though Cboe had stamped it.
+                    content = stamped_at or (
+                        now - dt.timedelta(seconds=max(0.0, attempt.age_s)))
                 health.record_success(now, content_ts=content)
             else:
                 health.record_failure(now, attempt.error)
@@ -5357,6 +5581,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         option_book=option_book,
         quote_reader=lambda: quote_client.fetch(config["symbol"]),
                        spot_rotation=spot_rotation,
+                       standby_stockanalysis_spot=standby_stockanalysis,
                        config=config, engine=engine, fetcher=fetcher,
                        registry=registry, dashboard=dashboard,
                        _closers=[yahoo.close, bars_client.close,

@@ -191,8 +191,9 @@ _SPELLINGS = ["1", "true", "yes", "TRUE", " Yes ", "on", "ON",
               "maybe", "2", "enabled"]
 """Every spelling an operator might write, on and off, plus garbage."""
 
-_CREDS = {"WEBULL_APP_KEY": "k", "WEBULL_APP_SECRET": "s",
-          "WEBULL_ACCOUNT_ID": "a"}
+_CREDS = {"WEBULL_APP_KEY_PAPER": "k", "WEBULL_APP_SECRET_PAPER": "s",
+          "WEBULL_ACCOUNT_ID_PAPER": "a"}
+"""Design §11.1: the paper venue reads ONLY the `_PAPER` names."""
 
 
 @pytest.mark.parametrize("value", _SPELLINGS)
