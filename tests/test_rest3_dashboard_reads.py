@@ -19,7 +19,7 @@ from tbot.config import DEFAULTS
 from tbot.engine import CycleResult
 from tbot.market_calendar import ET
 from tbot.ops.health import Level
-from tbot.risk.portfolio import Portfolio
+from tbot.risk.portfolio import Portfolio, Position
 from tbot.storage.db import connect, migrate
 from tbot.storage.history import record_snapshot
 from tbot.web.api import DashboardState, create_app
@@ -243,6 +243,56 @@ def test_chain_router_scored_default_band_not_the_configured_one(snapshot):
     )
 
 
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "compute-market#18 (survivors[37]) is only HALF closed. The test "
+        "above proves the mechanism (ChainRouter.tradeable_band, when set, "
+        "changes source-selection scoring); it does not prove anyone sets "
+        "it. The one live construction site, app.py's build() (~line "
+        "5129), never passes tradeable_band=, so the running ChainRouter's "
+        "source selection still scores DEFAULT_BAND, unchanged from "
+        "before this fix -- the same 'built, tested, never called' pattern "
+        "as data-chains#17 and compute-market#10, and it needs an app.py "
+        "wiring change outside this group's file ownership "
+        "(src/tbot/web/api.py, src/tbot/web/static/index.html, "
+        "src/tbot/data/chain_router.py, src/tbot/compute/confidence.py, "
+        "src/tbot/compute/forecast.py, src/tbot/compute/flow.py, "
+        "src/tbot/compute/gex.py, src/tbot/storage/history.py, "
+        "src/tbot/storage/roundtrips.py). Remove this xfail, and the "
+        "reasoning above it, the moment build() threads tradeable_band "
+        "through -- this marker is `strict`, so a future fix flips it to "
+        "an unexpected pass and fails the suite until then."
+    ),
+)
+def test_the_live_chain_router_is_never_given_a_tradeable_band(tmp_path):
+    """The live app never wires ChainRouter's own source-selection band.
+
+    Named after the mistake in the review that caught it: the commit that
+    introduced ``ChainRouter.tradeable_band`` reported compute-market#18 as
+    fully closed among "ten... real and closed here", but the router this
+    test builds through the real ``build()`` entry point -- the only one
+    that ever runs live -- has never received one, so an operator who
+    narrows ``single_leg_delta_min`` changes what the dashboard panels score
+    (api.py's four call sites, genuinely fixed) but not what the router
+    itself uses to choose between sources.
+    """
+    from tbot.app import build
+
+    app = build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true"})
+    try:
+        router = app.dashboard.chain_router
+        assert router is not None
+        assert router.tradeable_band is not None, (
+            "app.py's build() must pass tradeable_band= to the live "
+            "ChainRouter -- until it does, source selection scores "
+            "DEFAULT_BAND regardless of the operator's configured "
+            "single_leg_delta_min/_max"
+        )
+    finally:
+        app.close()
+
+
 # --------------------------------------------------------------------------
 # api-1#17 (survivors[39]): DashboardState.exit_rules had no writer AND no
 # reader -- `_break_even_for` hardcoded `ExitRules()` regardless.
@@ -272,9 +322,19 @@ def test_break_even_ignored_the_engines_published_exit_rules():
 
 def test_week_panel_threads_the_engines_exit_rules_through_break_even(snapshot):
     """End to end: ``/api/watchlist``'s week rows must use the state's own
-    published ``exit_rules``, via ``_buy_context``'s ``"exit_rules"`` key.
+    published ``exit_rules``, via ``_buy_context``'s ``"exit_rules"`` key AND
+    ``_week_row``'s own use of it.
+
+    An earlier version of this test stopped at ``_buy_context``'s dict and
+    never called ``_week_row``, so it kept passing when ``_week_row``'s call
+    site was reverted to ``_break_even_for(r, quote)`` (dropping
+    ``ctx.get("exit_rules")``) -- the exact defect this test is named after,
+    at the one call site the panel actually serves from.
     """
+    from types import SimpleNamespace
+
     from tbot.risk.exits import ExitRules
+    from tbot.web.api import _buy_context, _week_row
 
     tuned = ExitRules(assumed_daily_decay=0.5)
     st = DashboardState(
@@ -282,12 +342,33 @@ def test_week_panel_threads_the_engines_exit_rules_through_break_even(snapshot):
         snapshot=snapshot)
     st.exit_rules = tuned
 
-    from tbot.web.api import _buy_context
     view = st.view
     ctx = _buy_context(st, view)
     assert ctx["exit_rules"] is tuned, (
         "_buy_context must carry the engine's published exit_rules through "
         "to every reader that builds a week row from it"
+    )
+
+    r = SimpleNamespace(
+        occ_symbol="TSLA260918C00450000", strike=450.0, right="C",
+        expiry=dt.date(2026, 9, 18), dte=15, premium=1.70, cost=170.0,
+        ask=1.75, spread_fraction=0.02, volume=10, open_interest=100,
+        vol_oi=0.1, gex=0.0, delta=0.3, iv=0.5, friction=15.0,
+        unusual=False, bias=None,
+    )
+    row_tuned = _week_row(r, None, ctx)
+    # The untuned default, built the same way `_buy_context` builds it when
+    # the engine has published nothing -- never `None`, since `_week_row`'s
+    # real caller never sees `ctx["exit_rules"]` absent.
+    row_default = _week_row(r, None, dict(ctx, exit_rules=ExitRules()))
+
+    assert row_tuned["break_even"] is not None
+    assert row_default["break_even"] is not None
+    assert row_tuned["break_even"] != row_default["break_even"], (
+        "_week_row must pass ctx['exit_rules'] into _break_even_for at its "
+        "own call site -- reverting that call to "
+        "_break_even_for(r, quote) must fail this assertion, not just the "
+        "sibling unit test on _break_even_for alone"
     )
 
 
@@ -417,17 +498,35 @@ def test_api_trades_reported_available_on_an_unreadable_ledger(tmp_path):
 
 
 def test_api_closed_falls_through_to_the_book_on_an_unreadable_ledger(tmp_path):
-    """No portfolio either: an unreadable ledger with no book fallback must
-    not silently render as "closed": []` the same way a truly empty,
-    readable ledger would.
+    """An unreadable ledger must fall through to the book fallback, not
+    short-circuit to an empty list that looks identical to it.
+
+    An earlier version of this test used an empty portfolio, so its
+    assertion (``body == []``) passed whether the handler actually reached
+    the book fallback OR whether the pre-fix defect (``load_round_trips``,
+    which never raises and answers an unreadable ledger with ``([], [])``)
+    returned ``[]`` directly without ever reaching that fallback -- the two
+    are indistinguishable on an empty book. The portfolio here holds one
+    CLOSED position, so only the real fallback branch can produce this row;
+    the pre-fix short-circuit still returns ``[]``.
     """
+    closed_at = dt.datetime(2026, 9, 2, 15, 30, tzinfo=ET)
+    pf = Portfolio(starting_cash=5000.0)
+    pf.positions["TSLA260918C00450000"] = Position(
+        occ_symbol="TSLA260918C00450000", quantity=0, avg_cost=1.70,
+        realised=42.0, fees_paid=1.5,
+        opened_at=closed_at - dt.timedelta(days=1), closed_at=closed_at,
+        venue="webull")
     bad = DashboardState(config={"symbol": "TSLA", "capital": 5000.0},
-                         portfolio=Portfolio(starting_cash=5000.0))
+                         portfolio=pf)
     bad.conn = _unreadable_ledger(tmp_path)
-    # Falls through to the (empty) book fallback rather than returning the
-    # ledger branch's rows for a read that never actually succeeded.
     body = TestClient(create_app(bad)).get("/api/closed").json()
-    assert body == []
+    assert body != [], (
+        "an unreadable ledger with a closed position on the book must fall "
+        "through to that book, not short-circuit to an empty list"
+    )
+    assert body[0]["symbol"] == "TSLA260918C00450000"
+    assert body[0]["realised"] == 42.0
 
 
 def test_api_webull_reported_available_on_an_unreadable_ledger(tmp_path):
