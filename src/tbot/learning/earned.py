@@ -33,7 +33,18 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from tbot.learning.evidence import MIN_INDEPENDENT, Claim, admits
+# `_wilson_lower` and `_z_for` are private to `evidence` because nothing
+# outside that module is meant to invent its own statistics. Reused here
+# rather than duplicated: this module needs the SAME z and the SAME Wilson
+# formula `admits` gated on, to ask the mirrored question below, and a second
+# implementation is how the two answers drift apart.
+from tbot.learning.evidence import (
+    MIN_INDEPENDENT,
+    Claim,
+    _wilson_lower,
+    _z_for,
+    admits,
+)
 
 __all__ = ["Earned", "earned_confidence"]
 
@@ -134,5 +145,45 @@ def earned_confidence(
     # from one that is measurably losing.
     if lower is None:
         return Earned(prior, prior, False, verdict.reason, n)
+
+    # A DEMOTED PATH COULD NEVER EARN ITS WAY BACK. `admits` only ever reads
+    # the lower bound, so every refusal above landed here and was demoted the
+    # same way -- but this is the only caller, opening_drive's confidence
+    # gates whether it is offered another trade at all (app.py:2967-2970), and
+    # a path that stops trading stops grading: `n` and `wins` freeze at
+    # exactly the count that produced this verdict. Call this function again
+    # next cycle with that same frozen record and it returns the identical
+    # demotion, forever -- 20 of 30 (lower 48.8% against a 50% base) held
+    # below the desk's threshold with no way to ever collect observation 31.
+    #
+    # The distinction the paragraph above already promises -- unproven is not
+    # losing -- was never actually implemented; both refusal branches of
+    # `admits` fell straight through to the same clamp. It is implemented
+    # here, with the SAME record, by asking the mirrored question: the Wilson
+    # interval is symmetric under wins <-> losses (p <-> 1-p) at a fixed n and
+    # z, so `1 - lower_bound(losses)` is the UPPER bound this record supports.
+    # When even that best-case reading cannot clear break-even, the record has
+    # proven a loser and stays held down, exactly as before. When it still
+    # could, nothing here has been disproven yet -- only left short at this
+    # sample size -- so it keeps its prior and keeps trading, the same
+    # deadlock-avoidance the sample floor above relies on. That is what lets
+    # `n` grow past 30 at all.
+    z = _z_for(hypotheses_tested)
+    upper = 1.0 - _wilson_lower(n - wins, n, z)
+    if upper > break_even:
+        # `adapted=True`: the record WAS evaluated against the evidence gate,
+        # same as an admitted or a measurably-losing verdict -- it is only the
+        # DEMOTION that is withheld. `Earned.demoted` is `adapted and
+        # confidence < prior`, so holding `confidence == prior` here already
+        # reports this correctly as "not demoted" without a second flag, and
+        # a below-floor record (truly untouched, `adapted=False`) stays
+        # distinguishable from this one (touched, held, unproven).
+        return Earned(
+            prior, prior, True,
+            f"{path}: {verdict.reason} -- but the record's own upper bound "
+            f"{upper:.1%} has not ruled out clearing the {break_even:.1%} "
+            f"break-even. Unproven, not losing, so it keeps its prior and "
+            f"keeps collecting", n, lower)
+
     demoted = max(0.0, min(prior, lower))
     return Earned(demoted, prior, True, verdict.reason, n, lower)
