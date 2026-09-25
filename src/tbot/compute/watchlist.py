@@ -111,6 +111,7 @@ class Trigger(StrEnum):
     VOLATILITY = "volatility"      # the option is too expensive to buy
     CHART = "chart"                # direction is not confirmed
     READY = "ready"                # nothing is missing; it is actionable now
+    BLOCKED = "blocked"            # a hard stop none of the above releases
 
 
 def touch_probability(spot: float, level: float, iv: float, years: float) -> float | None:
@@ -297,16 +298,27 @@ def _releasable_confidence(sig: ContractSignal, trigger: Trigger) -> float:
     held where they are. Showing the *current* confidence here would be
     misleading in the one way that matters: the whole point of the row is what
     the trade would be worth if the thing it is waiting for happened.
+
+    Built from the same terms ``score_contract`` actually multiplies
+    (decision.py:691, ``confidence = conviction.score * flow * prec * reg *
+    gam * data_factor``): ``conviction_factor``, not the raw ``news_factor``
+    -- the two differ sharply the moment a chart or structural read carries
+    the trade, and ``ContractSignal.conviction_factor``'s own docstring says
+    so -- and ``gamma_factor``, dropped here before. Using ``news_factor``
+    meant a chart-carried signal with no headline at all (``news_factor``
+    0.0, a real and common case: Tesla files an 8-K a median of 21 days
+    apart) priced *every* trigger's release at exactly 0, regardless of what
+    was actually blocking it (BLIND-RUN-REST3 compute-market#2).
     """
-    others = (sig.news_factor * sig.flow_factor * sig.precedent_factor
-              * sig.regime_factor * sig.data_factor)
-    if trigger is Trigger.NEWS and sig.news_factor > 0:
-        others = others / sig.news_factor * 1.0
+    base = (sig.conviction_factor * sig.flow_factor * sig.precedent_factor
+            * sig.regime_factor * sig.gamma_factor * sig.data_factor)
+    if trigger is Trigger.NEWS and sig.conviction_factor > 0:
+        base = base / sig.conviction_factor * 1.0
     elif trigger is Trigger.VOLATILITY:
-        others = others * 1.10          # a cheap option earns the buyer bonus
+        base = base * 1.10              # a cheap option earns the buyer bonus
     elif trigger is Trigger.CHART and sig.regime_factor > 0:
-        others = others / sig.regime_factor * 1.10
-    return min(1.0, others)
+        base = base / sig.regime_factor * 1.10
+    return min(1.0, base)
 
 
 def _binding_constraint(
@@ -328,6 +340,24 @@ def _binding_constraint(
     bar = ACT_THRESHOLD if act_threshold is None else float(act_threshold)
     if sig.is_actionable:
         return Trigger.READY, "nothing — actionable now"
+
+    if sig.blockers and sig.direction in ("up", "down"):
+        # A blocker beside a *resolved* direction is a hard stop none of the
+        # checks below release: "risk reading blocked this," "friction not
+        # computable from this quote," "data accuracy ... too low to price a
+        # trade" (score_contract's own blocker list, decision.py). Falling
+        # through to the vol/news/chart checks named a fixable-looking reason
+        # -- "news at 40%" -- for a contract that a rising news score would
+        # never unblock (BLIND-RUN-REST3 compute-market#2).
+        #
+        # "no clear direction" is deliberately excluded from this branch: that
+        # blocker fires exactly when ``sig.direction`` is *not* resolved, and
+        # the PRICE/CHART fallback below already names that condition and asks
+        # for the thing that would resolve it -- a favourable move or the
+        # chart agreeing. Routing it through BLOCKED too would collapse two
+        # different states (no evidence has a view at all, vs. a view exists
+        # but something else stops the trade) into one label.
+        return Trigger.BLOCKED, sig.blockers[0]
 
     if vol is not None and vol.richness is Richness.RICH:
         # Richness is judged on `paid` (the richer of at-the-money and the
