@@ -42,6 +42,7 @@ beside twelve recorded trips at +$169.03.
 
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 from dataclasses import dataclass, field
@@ -116,6 +117,27 @@ def _decision_of_order(conn: sqlite3.Connection) -> dict[str, str] | None:
     a disagreement is logged rather than silently resolved: two different keys
     on one order would mean the ledger has lost track of which decision placed
     it, which is a finding.
+
+    **A protective stop's rows are never a decision to join, and never a
+    disagreement either.** ``trades.record_protective_event`` (DESIGN-exits-v2.md
+    §1.2) writes several ``order_events`` rows under ONE ``order_id`` --
+    created, accepted, zero or more ratchets, then cancelled or filled -- and
+    by ``protective_base_key``'s own design each carries a DIFFERENT
+    ``idempotency_key`` (``"{base}:{event_type}[:{occurred_at}]"``) so the
+    ratchet's history survives. That is not this order changing its mind about
+    which decision opened it: a protective row answers "what is resting on
+    this lot", never "what did this desk decide to buy or sell", and
+    ``decision_id=order.idempotency_key`` (app.py:1205) is never set for one.
+    Read generically, every armed protective stop logged a false "order ...
+    carries two idempotency keys" WARNING on its very first ratchet, and the
+    row that happened to be read first (``ORDER BY event_id``, not
+    ``event_type``) could file the *stop's* ``created`` key as if it were the
+    decision that opened the lot. Detected by payload, the same way
+    :func:`trades.order_key_for` already tells a protective row apart: rows
+    whose ``payload_json`` carries ``"kind": "protective"`` are skipped before
+    either the mapping or the disagreement check ever sees them, so a
+    protective stop's own lifecycle can never overwrite -- or be logged as
+    disagreeing with -- the entry order's real decision id.
     """
     out: dict[str, str] = {}
     try:
@@ -126,8 +148,8 @@ def _decision_of_order(conn: sqlite3.Connection) -> dict[str, str] | None:
         # 84-296 of 300 orders short, and keys cross-wired between orders.
         with write_lock():
             rows = conn.execute(
-                "SELECT order_id, idempotency_key FROM order_events "
-                "ORDER BY event_id"
+                "SELECT order_id, idempotency_key, payload_json FROM "
+                "order_events ORDER BY event_id"
             ).fetchall()
     except sqlite3.Error as exc:
         # ``None``, not ``{}``. An empty map would file every trip as unkeyed
@@ -135,12 +157,14 @@ def _decision_of_order(conn: sqlite3.Connection) -> dict[str, str] | None:
         log.warning("could not read order keys for the ledger join: %s", exc)
         return None
     for row in rows:
-        if len(row) != 2:
-            log.warning("order_events row has %d columns, expected 2; skipped",
+        if len(row) != 3:
+            log.warning("order_events row has %d columns, expected 3; skipped",
                         len(row))
             continue
-        order_id, key = row
+        order_id, key, payload_json = row
         if not order_id or not key or not isinstance(key, str):
+            continue
+        if _is_protective(payload_json):
             continue
         prior = out.get(order_id)
         if prior is None:
@@ -150,6 +174,25 @@ def _decision_of_order(conn: sqlite3.Connection) -> dict[str, str] | None:
                         "first is kept and the disagreement is recorded",
                         order_id, prior, key)
     return out
+
+
+def _is_protective(payload_json: str | None) -> bool:
+    """Whether an ``order_events`` row's payload is a protective-stop event.
+
+    Mirrors the guard :func:`trades.order_key_for` already applies (payload
+    ``"kind": "protective"``), so this module and ``trades`` agree about which
+    rows belong to the protective lifecycle rather than to an entry or exit
+    decision. Never raises: a payload that fails to parse is not a protective
+    row, it is an unreadable one, and the caller's existing "not a string" and
+    "no such order" guards already treat that as ordinary data.
+    """
+    if not payload_json:
+        return False
+    try:
+        data = json.loads(payload_json)
+    except (TypeError, ValueError):
+        return False
+    return isinstance(data, dict) and data.get("kind") == "protective"
 
 
 def join_round_trips(conn) -> LedgerJoin:

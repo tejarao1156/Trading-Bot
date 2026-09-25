@@ -274,6 +274,12 @@ _IDENTITY: dict[str, tuple[str, ...]] = {
     "strategy_version": ("strategy_id", "version_no"),
     "fill": ("idempotency_key",),
     "rejection": ("as_of", "recorded_at"),
+    # The table's own natural key (schema.sql's UNIQUE on exit_shadow), never
+    # touched by `resolve_exit_shadow_verdict` -- only `resolved`,
+    # `resolved_at`, `would_exit_*` and `pnl_*` change in place -- so it is
+    # exactly the kind of immutable column `_same_ledger` needs to tell "this
+    # id 1 is still our row 1" from "a fresh ledger reused an old mirror's id".
+    "exit_shadow": ("venue", "occ_symbol", "opened_at", "rule", "bar_ts"),
 }
 """What a surrogate-keyed row *is*, for tables the mirror keys on a local
 AUTOINCREMENT id.
@@ -388,6 +394,11 @@ LEDGER_TABLES: tuple[_Mirrored, ...] = (
     # `rule_code` relabelled in place by `db.migrate`.
     _Mirrored("rejection", "rejection_id", needs=("option_contract",),
               rewritten=True),
+    # `storage/exit_shadow.py` (EXV-2): a verdict is written once, closed bar
+    # by closed bar, and resolved in place -- often many cycles later, once
+    # the real lot closes -- the same "written now, updated later" shape as
+    # `fill`'s touch backfill, and mirrored the same way for it.
+    _Mirrored("exit_shadow", "id", refresh=True, rewritten=True),
     _Mirrored("account_snapshot", "as_of", refresh=True),
     _Mirrored("chain_summary", "snapshot_key", fallback_key="snapshot_ts",
               refresh=True),
