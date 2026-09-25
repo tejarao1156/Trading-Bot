@@ -554,10 +554,12 @@ CREATE INDEX IF NOT EXISTS ix_shadow_market_date
 -- `exit_trend_mode` has three settings and this table is the gate between the
 -- last two: `off` writes nothing here at all; `shadow` writes one row every
 -- cycle the verdict would fire and takes no action; `act` refuses to arm
--- (config default stays `shadow`) until at least 30 of these rows have
--- RESOLVED -- CLAUDE.md's sample floor ("Nothing adapts below its sample
--- floor"), enforced by counting `resolved = 1` rather than trusted to
--- whatever counts every row including the ones still open.
+-- until at least 30 of these rows have RESOLVED -- CLAUDE.md's sample floor
+-- ("Nothing adapts below its sample floor"), enforced by counting
+-- `resolved = 1` rather than trusted to whatever counts every row including
+-- the ones still open. The config default stays `off`
+-- (DESIGN-exits-v2.md §3: "default off"), not `shadow` -- this comment
+-- named the wrong one until EXV-2 corrected it.
 --
 -- **Natural key: (venue, occ_symbol, opened_at, rule, bar_ts).** Venue is in
 -- the key, not decoration -- DESIGN-exits-v2.md §8 names this explicitly
