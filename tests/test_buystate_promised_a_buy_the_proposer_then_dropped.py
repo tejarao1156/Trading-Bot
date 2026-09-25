@@ -177,3 +177,42 @@ def test_a_held_contract_ignores_the_new_gates_entirely():
     s = _state(held_quantity=2, repriceable=False, fair_value_ok=False,
                sized_quantity=0)
     assert s.state == "HELD"
+
+
+# --------------------------- "nothing blocking" requires all three, not two
+#
+# Regression for the reviewer's second finding on REST3-10: `checked` used to
+# be `repriceable is not None and fair_value_ok is not None`, silently
+# omitting `sized_quantity`. A caller that confirmed only the first two gates
+# still got the unqualified "nothing blocking" claim even though sizing was
+# never checked -- the exact overstatement this module's own docstring warns
+# against ("a colour that overstates an order is worse than no colour at
+# all").
+
+
+def test_confirming_only_two_of_three_gates_does_not_earn_nothing_blocking():
+    """`sized_quantity` left at `None` (not checked) must keep the qualified
+    wording even when `repriceable` and `fair_value_ok` are both confirmed
+    True -- sizing was never verified, so the row cannot claim certainty
+    about it."""
+    s = _state(repriceable=True, fair_value_ok=True)
+    assert s.state == "BUYING"
+    assert "nothing blocking" not in s.why, (
+        "sized_quantity was never checked; the row must not claim nothing "
+        "is blocking it")
+    assert "clears every gate this page can check" in s.why
+
+
+def test_confirming_only_repriceable_does_not_earn_nothing_blocking():
+    s = _state(repriceable=True)
+    assert "nothing blocking" not in s.why
+
+
+def test_confirming_only_fair_value_does_not_earn_nothing_blocking():
+    s = _state(fair_value_ok=True)
+    assert "nothing blocking" not in s.why
+
+
+def test_confirming_only_sized_quantity_does_not_earn_nothing_blocking():
+    s = _state(sized_quantity=1)
+    assert "nothing blocking" not in s.why

@@ -260,7 +260,8 @@ def buy_state(
                     f"scores {conf:.0%}, but the capability level sizes this "
                     f"to zero contracts, so no order forms", confidence=conf)
             label = "WOULD BUY" if dry_run else "BUYING"
-            checked = repriceable is not None and fair_value_ok is not None
+            checked = (repriceable is not None and fair_value_ok is not None
+                       and sized_quantity is not None)
             why = (f"scores {conf:.0%} against a {threshold:.0%} bar, "
                    + ("nothing blocking" if checked
                       else "clears every gate this page can check"))
