@@ -117,3 +117,21 @@ def test_the_reason_still_names_the_path_when_unproven():
                           break_even=BE, base_rate=0.50)
     assert "opening_drive" in e.reason
     assert "unproven" in e.reason.lower() or "not ruled out" in e.reason.lower()
+
+
+def test_the_unproven_reason_does_not_double_the_path_prefix():
+    """review-REST3-11.json MAJOR.
+
+    `admits` already returns a reason built from `f"{claim.name}: ..."`
+    (``claim.name`` is this same ``path``), so the unproven branch prepending
+    `f"{path}: "` a second time produced
+    "opening_drive: opening_drive: lower bound 48.8%..." -- invisible until
+    review traced it, because nothing outside this module's own tests ever
+    read `Earned.reason`.
+    """
+    e = earned_confidence("opening_drive", PRIOR, {"n": 30, "wins": 20},
+                          break_even=BE, base_rate=0.50)
+    assert e.reason.count("opening_drive") == 1, (
+        f"the path prefix doubled: {e.reason!r}"
+    )
+    assert not e.reason.startswith("opening_drive: opening_drive"), e.reason

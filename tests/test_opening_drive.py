@@ -1095,6 +1095,55 @@ def test_the_drive_confidence_is_compared_to_the_acting_threshold(
         app.close()
 
 
+def test_the_earned_reason_reaches_result_errors_not_just_earneds_own_field(
+        tmp_path, drive_chain):
+    """review-REST3-11.json MAJOR.
+
+    The commit that taught `earned_confidence` to tell "unproven" apart from
+    "measurably losing" (learning-rest#4) claimed the distinction was "visible
+    in the returned `Earned.reason` and in `result.errors` when it refuses" --
+    traced, `_opening_drive_intents` read only `earned.confidence`, and
+    `earned.reason` reached neither a log nor `record_rejection`'s "why not
+    trading" panel. This is the fix: the reason travels into `result.errors`
+    alongside the threshold numbers the other reader tests already check for,
+    without replacing them.
+
+    Also guards the sibling bug the same finding traced inside `earned.py`:
+    `verdict.reason` already starts with "opening_drive: ...", and the
+    unproven branch used to prepend the path a second time, producing
+    "opening_drive: opening_drive: lower bound 48.8%...".
+    """
+    from tbot.app import _opening_drive_intents
+    from tbot.engine import CycleResult
+    from tbot.learning.calibration import Calibration
+    from tbot.ops.health import Level
+    from tbot.web.api import DashboardState
+
+    # 20 of 30 (lower 48.8% against the 50% default base rate): unproven, not
+    # losing, so `earned_confidence` holds the 0.55 prior -- the exact record
+    # from tests/test_a_demoted_path_could_never_earn_its_way_back.py.
+    state = DashboardState()
+    state.intraday = _series(DAY, open_px=400.0, last_px=402.40)
+    state.calibration = Calibration(
+        path_performance={"opening_drive": {"n": 30, "wins": 20}})
+
+    config = load_config({}) | {"learning_act_threshold": 0.60}
+    result = CycleResult(at=_et(DAY, 9, 46), level=Level.L4_FULL,
+                         market_open=True)
+    intents = _opening_drive_intents(
+        drive_chain, result, config=config, state=state,
+        drive_log=OpeningDriveLog(path=tmp_path / "reason-visible.json"),
+        surface=_drive_surface(drive_chain), asof=DAY,
+        view=_DriveView(0.90))
+
+    assert not intents, "the 0.55 prior must still refuse against a 0.60 bar"
+    assert any("not ruled out" in e for e in result.errors), (
+        f"earned.reason (the unproven-vs-losing distinction) never reached "
+        f"result.errors; got {result.errors}")
+    assert not any("opening_drive: opening_drive:" in e for e in result.errors), (
+        f"the path prefix doubled; got {result.errors}")
+
+
 def test_the_ladder_ceiling_on_the_drive_was_only_ever_tested_at_l4(
         tmp_path, drive_chain):
     """The clamp under the capability ladder's ceiling was decoration.

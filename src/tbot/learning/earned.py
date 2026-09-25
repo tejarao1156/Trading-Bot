@@ -178,9 +178,15 @@ def earned_confidence(
         # reports this correctly as "not demoted" without a second flag, and
         # a below-floor record (truly untouched, `adapted=False`) stays
         # distinguishable from this one (touched, held, unproven).
+        # `verdict.reason` already starts with `f"{path}: ..."` (`admits`
+        # builds it from `Claim.name`, which this module always sets to
+        # `path`) -- prepending `f"{path}: "` again here doubled it into
+        # "opening_drive: opening_drive: lower bound 48.8%...". Invisible
+        # until review-REST3-11.json MAJOR traced it, because nothing read
+        # `Earned.reason` outside this module's own tests.
         return Earned(
             prior, prior, True,
-            f"{path}: {verdict.reason} -- but the record's own upper bound "
+            f"{verdict.reason} -- but the record's own upper bound "
             f"{upper:.1%} has not ruled out clearing the {break_even:.1%} "
             f"break-even. Unproven, not losing, so it keeps its prior and "
             f"keeps collecting", n, lower)
