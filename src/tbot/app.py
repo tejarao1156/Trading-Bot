@@ -2041,9 +2041,35 @@ class Application:
                 *((o, o.fills[0], None) for o in result.orders if o.fills),
                 *_discovered_lessons(discovered)]:
             meta = order.intent.meta or {}
-            factors = meta.get("factors", {})
             if quantity is None:
                 quantity = int(abs(fill.quantity)) or 1
+            # `meta["factors"]` is confidence-scoring weights (chart, flow,
+            # news, opening_drive, signal_desk, ...), never a news outlet's
+            # name -- none of them is ever a key of
+            # `tbot.data.news.SOURCE_RELIABILITY`. Passing them as `sources`
+            # meant every reflection's source was refused by `calibrate`'s own
+            # guard against an unknown name, so source-reliability learning
+            # was dead for every path, always (learning-core#10). The news
+            # path alone knows the real outlets behind a decision -- it reads
+            # them off the winning cluster's items into `meta["news_sources"]`
+            # -- and a path with no news cluster behind it (the opening drive,
+            # the signal desk) truthfully has no source to claim, so it is
+            # left unset and defaults to no sources rather than a fabricated
+            # one.
+            sources = tuple(sorted(meta.get("news_sources") or ()))
+            # `Fill.repriced_estimate` -- the repricer's own fair-value at
+            # this fill -- is already stamped by every broker
+            # (`SimulatedBroker`, `WebullBroker`) from
+            # `intent.meta.get("repriced", {})`, and already persisted to the
+            # ledger schema "for divergence measurement (PRD 6.6)". It was
+            # simply never read here. Without it `_fill_errors` has nothing
+            # to measure and the repricer's `model_error_abs` never moves off
+            # its $0.20 default (learning-core#12; the READ side that would
+            # feed a measured value back into live repricing is a separate,
+            # larger change to the proposer call sites in this file and in
+            # `compute.signal_desk`/`research.lab` -- compute-price#9 --
+            # deliberately left unwired here, see docs/audit hand-off).
+            model_price = fill.repriced_estimate
             loop.record(
                 decision_id=order.idempotency_key,
                 now=now,
@@ -2051,7 +2077,7 @@ class Application:
                 direction="down" if fill.occ_symbol[-9] == "P" else "up",
                 confidence=float(meta.get("confidence", 0.0)),
                 event_class=str(meta.get("event_class", "unclassified")),
-                sources=tuple(sorted(factors)),
+                sources=sources,
                 level=str(result.level).split("_")[0],
                 entry_price=fill.price,
                 spot=self.engine.last_snapshot.spot if self.engine.last_snapshot else 0.0,
@@ -2092,13 +2118,33 @@ class Application:
                 entry_friction=(
                     fill.spread_at_fill * 50.0 * quantity
                     if fill.spread_at_fill is not None else None),
+                model_price=model_price,
             )
 
         # 2. Settle everything whose window has fully elapsed.
         marks = self.engine.marks()
-        spot = self.engine.last_snapshot.spot if self.engine.last_snapshot else None
-        lessons = loop.settle(now, marks=marks, spot=spot,
-                              portfolio=self.engine.portfolio)
+        snap = self.engine.last_snapshot
+        spot = snap.spot if snap else None
+        # Current IV for every contract this cycle's snapshot quotes, so a
+        # decision resolving now can be judged against a real vega leg rather
+        # than a permanent `None` (learning-core#13). `iv_known` guarded, not
+        # a bare `q.iv`: a source that publishes no IV for a row is unknown,
+        # never zero, and zero would price a vega collapse that never
+        # happened.
+        iv_marks = ({q.occ_symbol: q.iv for q in snap.quotes
+                    if getattr(q, "iv_known", True) and q.iv is not None}
+                   if snap is not None else {})
+        lessons = loop.settle(
+            now, marks=marks, spot=spot, portfolio=self.engine.portfolio,
+            # THIS cycle's capability level, watched against every decision
+            # still pending, not only the entry level each was opened under
+            # (which is always L4/L3 -- entries are gated to it). Without
+            # this a trade opened healthy and left running through an outage
+            # that froze its exit was taught as an ordinary market loss
+            # (learning-core#6).
+            level=str(result.level).split("_")[0],
+            iv_marks=iv_marks,
+        )
 
         # 3. Recalibrate only when something new was learned, and persist.
         if lessons:
@@ -2117,6 +2163,21 @@ class Application:
                 now,
                 band_floors={str(b.band): b.floor for b in BANDS},
                 source_weights=dict(SOURCE_RELIABILITY),
+                # KNOWN GAP (learning-core#11, unresolved -- hand-off, not a
+                # fix): always empty, so `calibrate`'s
+                # `prior_dir in ("up", "down")` branch can never fire and a
+                # wrong directional prior for an event class can never be
+                # corrected. Closing it needs an actual PRIOR -- e.g. "a
+                # recall is assumed negative" -- assigned per
+                # `tbot.data.news.EventClass`, which is a domain judgement
+                # call this fix group is not positioned to invent, not a
+                # wiring gap this line alone can close. The next group to
+                # touch this call site should seed it from a reviewed
+                # class-direction table (or from `loop.calibration`'s own
+                # prior run, the way every other arm here reads ITS priors
+                # from `self.*` rather than from this call's own literal) and
+                # confirm with a real trade record that the "wrong often
+                # enough" branch can actually fire before closing this out.
                 class_direction={},
                 # The trade ledger, PASSED rather than left to the
                 # `self.conn` fallback. The fallback works -- `build()` now
@@ -4206,6 +4267,16 @@ def _make_proposer(config: dict, state: DashboardState,
                                    "market structure, no news"),
                       "event_class": (str(best_cluster.event_class)
                                       if best_cluster else "structural"),
+                      # The real outlets behind this belief, read from the
+                      # winning cluster's own items -- `NewsItem.source` is
+                      # "the feed that delivered it", the same names
+                      # `tbot.data.news.SOURCE_RELIABILITY` is keyed on. This
+                      # is what `_learn` records as the decision's `sources`;
+                      # see the comment at that call site for what it used to
+                      # carry instead (learning-core#10).
+                      "news_sources": (
+                          tuple(sorted({i.source for i in best_cluster.items}))
+                          if best_cluster and best_cluster.items else ()),
                       "factors": {"news": sig.news_factor, "flow": sig.flow_factor,
                                   "precedent": sig.precedent_factor,
                                   "chart": sig.regime_factor,

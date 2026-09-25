@@ -251,7 +251,8 @@ class ReflectionLog:
         return [d for d in self.pending.values() if d.is_resolvable(now)]
 
     def resolve(self, decision_id: str, outcome: Outcome, now: dt.datetime,
-                lesson: str = "", *, provisional: bool = False) -> Reflection | None:
+                lesson: str = "", *, provisional: bool = False,
+                impaired: bool | None = None) -> Reflection | None:
         """Grade one decision. A provisional grade stays open for a final one.
 
         ``provisional`` means the position is still open, so the outcome is a
@@ -264,6 +265,18 @@ class ReflectionLog:
         reflections for one decision would be two votes in every consumer that
         counts them: the calibrator's hit rate, the readiness gate's sample, the
         precedent book's history. One trade is one observation.
+
+        ``impaired`` lets the caller supply a fuller verdict than this log can
+        derive on its own. Left at the default, this only ever looks at the
+        capability level the decision was ENTERED under -- and entries are
+        gated to L4/L3, so that alone is always False: a trade opened healthy
+        and left to run through an outage that froze its exit would be taught
+        as an ordinary market loss, which is exactly the outage CLAUDE.md's
+        "periods when the system was degraded are excluded" rule exists to
+        keep out. The caller -- `LearningLoop.settle`, which watches the
+        capability level on every cycle the decision is pending, not only the
+        one it was opened on -- passes the fuller answer here rather than this
+        log inferring a partial one.
         """
         decision = self.pending.get(decision_id)
         if decision is None:
@@ -274,6 +287,7 @@ class ReflectionLog:
             self.pending.pop(decision_id, None)
         # A final grade supersedes the provisional one rather than joining it.
         self.resolved = [r for r in self.resolved if r.decision_id != decision_id]
+        entry_impaired = decision.capability_level not in ("L4", "L3")
         reflection = Reflection(
             provisional=provisional,
             decision_id=decision_id,
@@ -283,7 +297,8 @@ class ReflectionLog:
             sources=decision.sources,
             outcome=outcome,
             lesson=lesson or self._describe(decision, outcome),
-            impaired=decision.capability_level not in ("L4", "L3"),
+            impaired=entry_impaired if impaired is None else (
+                entry_impaired or impaired),
             carried_by=decision.carried_by,
             venue=decision.venue,
         )
