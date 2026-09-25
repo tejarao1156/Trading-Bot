@@ -161,12 +161,14 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import math
 import os
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from tbot.data.bars import Bar, BarSeries
 from tbot.data.chain import OptionQuote, parse_occ_symbol
 from tbot.data.quote_overlay import Overlay
 
@@ -206,14 +208,44 @@ reader both features share.
 """
 
 
+_OFF_SPELLINGS = frozenset({"0", "false", "off", "no"})
+"""Explicit ways a host writes a switch OFF, checked before "non-empty arms".
+
+**The mistake this exists to stop, found in WB-4 review (N1).** `armed_for`
+used to read *any* non-empty string as armed -- so an operator who wrote
+``TBOT_WEBULL_CHAIN=0`` (or ``false``, ``off``, ``no``) to keep the chain
+builder disarmed instead **armed** it, because the string ``"0"`` is
+non-empty. That is exactly the shape of mistake `broker/registry.py`'s
+`_switched_on` already guards for `TBOT_ALLOW_WEBULL`: "an operator who wrote
+``TBOT_ALLOW_WEBULL=false`` to disarm the venue armed it." A switch that
+guards a venue must fail closed on the spellings an operator actually writes
+to mean "off", not just on absence and whitespace.
+`test_an_explicit_off_spelling_armed_the_chain_switch` and
+`test_an_explicit_off_spelling_armed_the_quotes_switch` are named after this.
+
+Case-insensitive and trimmed, matching how the rest of this switch is read.
+This is deliberately a *blocklist*, not the allowlist `_switched_on` uses --
+`armed_for`'s own docstring already promised "a non-empty string arms,
+anything else does not", and CLAUDE.md's working practice is to build exactly
+what a section specifies, no more. Widening this to an allowlist (only
+``1``/``true``/``yes`` arm) is a bigger behaviour change than the reported
+mistake calls for and is left to whoever owns that decision.
+"""
+
+
+def _switch_value(raw: object) -> str:
+    return str(raw if raw is not None else "").strip().lower()
+
+
 def armed_for(env: dict | None = None) -> frozenset[str]:
     """Which of ``{"quotes", "chain"}`` this host's environment switches on.
 
-    Both switches are read exactly like `TBOT_ALLOW_WEBULL`: a non-empty
-    string arms, anything else -- absent, ``""``, whitespace -- does not. This
-    is the one place that decision is made; `WebullQuotes.from_env` and
-    (per design §5) `app.py` both read it rather than each re-deriving it, so
-    "is this host armed for the chain" cannot have two different answers.
+    Both switches are read the same way: a non-empty string that is not one
+    of :data:`_OFF_SPELLINGS` arms, anything else -- absent, ``""``,
+    whitespace, or an explicit off spelling -- does not. This is the one
+    place that decision is made; `WebullQuotes.from_env` and (per design §5)
+    `app.py` both read it rather than each re-deriving it, so "is this host
+    armed for the chain" cannot have two different answers.
 
     The two names stay in the *returned set* even though `from_env` collapses
     them into one built reader -- "arming the chain switch also arms the
@@ -224,9 +256,9 @@ def armed_for(env: dict | None = None) -> frozenset[str]:
     """
     e = os.environ if env is None else env
     armed: set[str] = set()
-    if str(e.get(ARM_KEY, "")).strip():
+    if _switch_value(e.get(ARM_KEY)) not in ({"", *_OFF_SPELLINGS}):
         armed.add("quotes")
-    if str(e.get(TBOT_WEBULL_CHAIN, "")).strip():
+    if _switch_value(e.get(TBOT_WEBULL_CHAIN)) not in ({"", *_OFF_SPELLINGS}):
         armed.add("chain")
     return frozenset(armed)
 
@@ -612,6 +644,171 @@ _STOCK_CATEGORY = "US_STOCK"
 
 _LISTING_ROW_KEYS = ("instruments", "data", "items", "option_contracts", "contracts")
 _SNAPSHOT_ROW_KEYS = ("data", "items", "quotes")
+
+_BAR_TIMESPAN_1M = "M1"
+"""``webull.data.common.timespan.Timespan.M1.name`` -- the plain string the
+SDK's own `EasyEnum.__str__` produces, kept as a bare constant rather than an
+SDK import for the same reason `_CATEGORY`/`_STOCK_CATEGORY` are: the SDK is
+an optional extra and this module must be importable without it.
+"""
+
+_BATCH_BAR_GROUP_KEYS = ("data", "items", "results", "result")
+"""Candidate keys for the *per-symbol* groups in a batch bars response body.
+
+**Measured**, not guessed, as of round 3: `developer.webull.com/apis/docs/
+reference/historical-bars.md` documents `POST /market-data/stocks/bars/list`
+returning ``{"result": [{"symbol": ..., "result": [...]}]}``, and a read-only
+production probe on 2026-09-24 (`tests/fixtures/webull_stock_bars_1m_recorded_
+2026-09-24.json`) recorded exactly that shape. ``result`` is the real key; the
+other three are kept as defensive fallbacks in case a different account tier
+or endpoint version answers differently -- the same defensively-plural
+reasoning `_rows_from_body` already applies to the listing and snapshot
+bodies, and that every other endpoint on this SDK has needed
+(`WebullBroker._order_rows`, `broker/webull.py:1665-1682`, four shapes for one
+v3 endpoint alone). ``test_the_published_batch_bar_shape_was_read_as_no_bars``
+mutation-proves this key is read.
+"""
+
+_BAR_LIST_KEYS = ("data", "items", "bars", "klines", "candles", "result")
+"""Candidate keys for the list of individual bars inside one symbol's group.
+``result`` is the measured key (see :data:`_BATCH_BAR_GROUP_KEYS`); the rest
+are defensive fallbacks for the same reason.
+"""
+
+_BAR_TS_KEYS = ("timestamp", "trade_time", "time", "t")
+"""Candidate keys for one bar row's own stamp, tried in order via
+:func:`_bar_ts_from_value`.
+
+**Measured**: the real field is ``time``, and it carries an ISO-8601 string
+(``"2026-09-24T19:59:00.000+0000"``), not epoch-millis -- confirmed by both
+the published docs and the recorded fixture above. The other three keys are
+kept as defensive fallbacks. Deliberately NOT defaulting to the reader's own
+wall clock when none of these parse: a bar whose timestamp cannot be read is
+dropped by :func:`_bar_from_row` rather than reported at "now". A vendor that
+stops advancing but keeps answering 200 must read as stale downstream
+(`BarSeries.missed_bars`), never as fresh -- stamping it with the current time
+would make a quiet feed indistinguishable from a live one, and the trend exit
+(design §3) would keep voting on data that stopped moving.
+``test_the_bar_feed_went_quiet_and_the_trend_kept_voting`` guards this.
+"""
+
+
+def _bar_rows_for_symbol(body: Any, symbol: str) -> list[dict]:
+    """Every individual bar row for ``symbol`` in a batch-bars response body.
+
+    **Measured, round 3**: the real shape is a list of per-symbol groups, each
+    holding its own nested bar list under ``result`` -- both the published
+    docs and a recorded production probe agree
+    (:data:`_BATCH_BAR_GROUP_KEYS`). The flat-list reading (a batch of one
+    answered directly, each row a bar) is kept as a defensive fallback for a
+    shape that has not been observed, the same defensively-plural reasoning
+    `_rows_from_body` already uses for the listing and snapshot bodies.
+
+    A top-level row is read as a *group* when it carries a list under one of
+    :data:`_BAR_LIST_KEYS` and no ``close`` of its own; otherwise every
+    top-level row is read as a bar directly. Rows are never mixed across the
+    two readings (CLAUDE.md §2: "never mix sources inside one snapshot").
+    """
+    top = [r for r in _rows_from_body(body, _BATCH_BAR_GROUP_KEYS)
+           if isinstance(r, dict)]
+    if not top:
+        return []
+    wanted = symbol.strip().upper()
+
+    def is_group(row: dict) -> bool:
+        return (_f(row, "close") is None
+                and any(isinstance(row.get(k), list) for k in _BAR_LIST_KEYS))
+
+    if all(is_group(r) for r in top):
+        group = next(
+            (g for g in top
+             if str(g.get("symbol") or "").strip().upper() == wanted),
+            None)
+        if group is None and len(top) == 1:
+            # A lone un-keyed group is read as this symbol's, since nothing
+            # else was asked for on a batch of one. More than one un-keyed
+            # group is not this symbol's to guess.
+            group = top[0]
+        return ([r for r in _rows_from_body(group, _BAR_LIST_KEYS)
+                 if isinstance(r, dict)] if group is not None else [])
+    # Flat shape: the top-level rows are the bars themselves. A `symbol`
+    # field per row, if present, is honoured rather than assumed, so a vendor
+    # that ignored the batch filter cannot have another symbol's bars folded
+    # silently into this one's series.
+    return [r for r in top
+            if str(r.get("symbol") or wanted).strip().upper() == wanted]
+
+
+def _bar_ts_from_value(raw: Any) -> dt.datetime | None:
+    """One bar row's raw timestamp value as an aware UTC datetime, or ``None``.
+
+    Tries the measured shape first -- an ISO-8601 string with milliseconds and
+    a numeric UTC offset, e.g. ``"2026-09-24T19:59:00.000+0000"`` (recorded
+    live, round 3) -- then falls back to `_when`'s epoch-millis reading, kept
+    as a defensive fallback for the same reason the key tuples above are
+    plural. Never guesses: an unparseable value is ``None``, dropped by
+    :func:`_bar_from_row` rather than stamped with the current time.
+    """
+    if isinstance(raw, str):
+        try:
+            parsed = dt.datetime.strptime(raw, "%Y-%m-%dT%H:%M:%S.%f%z")
+        except ValueError:
+            pass
+        else:
+            return parsed.astimezone(dt.UTC)
+    # Epoch-millis fallback, the same reading `_when` gives every other
+    # vendor stamp on this class.
+    if raw in (None, "", 0):
+        return None
+    try:
+        return dt.datetime.fromtimestamp(float(raw) / 1000.0, dt.UTC)
+    except (TypeError, ValueError, OSError, OverflowError):
+        return None
+
+
+def _bar_from_row(row: dict) -> Bar | None:
+    """One bar row as a :class:`~tbot.data.bars.Bar`, or ``None`` unreadable.
+
+    A bar needs both a timestamp and a close to mean anything -- the same
+    refusal `quote_from_snapshot` makes for a one-sided quote and `parse_chart`
+    makes for a null close, extended here to the timestamp as well, because an
+    invented timestamp is worse than a dropped bar: it is invented data
+    (CLAUDE.md §2 -- "missing data must never become invented data").
+
+    A row with no volume keeps its price and gets ``nan`` for volume, matching
+    the sibling parser `bars.parse_sa_candles`: unknown is not zero, and
+    ``_f(row, "volume") or 0.0`` used to read a vendor's silence as a confident
+    "zero shares traded" (`test_a_missing_bar_volume_was_read_as_zero_shares_
+    traded` guards this -- ``None or 0.0`` is ``0.0``, indistinguishable from a
+    vendor that actually reported no trades).
+
+    A missing open, high or low is `nan` for the same reason, not the close:
+    ``_f(row, "open") or close`` used to read an absent field as the close
+    price (invented data) and would also have misread a genuine ``0.0`` as
+    missing, since ``0.0 or close`` evaluates to ``close``
+    (`test_a_missing_high_was_invented_from_the_close`,
+    `test_a_real_zero_open_was_not_read_as_missing`).
+    """
+    ts = None
+    for key in _BAR_TS_KEYS:
+        ts = _bar_ts_from_value(row.get(key))
+        if ts is not None:
+            break
+    close = _f(row, "close")
+    if ts is None or close is None:
+        return None
+    volume = _f(row, "volume")
+    open_ = _f(row, "open")
+    high = _f(row, "high")
+    low = _f(row, "low")
+    return Bar(
+        ts=ts,
+        open=open_ if open_ is not None else math.nan,
+        high=high if high is not None else math.nan,
+        low=low if low is not None else math.nan,
+        close=close,
+        volume=volume if volume is not None else math.nan,
+    )
 
 
 def _rows_from_body(body: Any, keys: tuple[str, ...]) -> list[dict]:
@@ -1049,6 +1246,103 @@ class WebullQuotes:
             return None
         return StockPrint(price=price, bid=_f(row, "bid"), ask=_f(row, "ask"),
                           quote_time=_when(row, "quote_time"))
+
+    def stock_bars(self, symbol: str, count: int = 200, *,
+                    now: dt.datetime | None = None) -> BarSeries | None:
+        """``symbol``'s regular-session 1-minute bars, or ``None`` unreadable.
+
+        Added for the trend exit (design DESIGN-exits-v2 §3, group G-E). The
+        engine has no bar input today; this is the one new read this module
+        adds for it, kept here rather than in a second client for the same
+        reason :meth:`list_contracts` and :meth:`stock_snapshot` are: one
+        credentialed client, one per-host breaker, shared across every read.
+
+        **Always the multi-symbol path, never the single-symbol one (F12).**
+        Sandbox 1-minute stock bars work through `get_batch_history_bar`
+        (``/market-data/stocks/bars/list``); the single-symbol
+        `get_history_bar` (``/market-data/stocks/bars/get``) returns 404 in
+        sandbox. This method never calls `get_history_bar` at all, so that
+        404 can never be misread as "no bars for this symbol" -- the mistake
+        would be treating an endpoint that does not work here as an answer
+        about the symbol, and the fix is to never ask that endpoint.
+        `test_the_single_symbol_bar_path_404_was_read_as_no_bars` guards this.
+
+        A batch of one symbol, exactly like every other read on this class:
+        one request, the shared breaker, never a sleep. Never raises -- a bar
+        fetch that can fail the cycle is a new way to stop trading, and the
+        engine's degraded mode for "no bars" is simply no trend verdict
+        (design §3.1), unaffected by every other exit.
+
+        **A forming bar is never served as closed.** The newest row the
+        vendor sends may still be accumulating trades. `BarSeries.closed_only`
+        is applied here, at the source, rather than left to every future
+        caller to remember -- a bar stamped ``T`` has closed only once ``now``
+        has reached ``T`` plus the bar's own interval (bars.py:183-206).
+        `test_a_forming_minute_bar_was_served_as_closed` guards this.
+        `now` defaults to the wall clock; passed explicitly by callers (and by
+        the test) that need a fixed instant rather than a race with real time.
+
+        **Regular session only.** A bar is kept only when its own
+        ``trading_session`` field reads ``RTH``; a bar with no such field is
+        kept only when its stamp falls inside 09:30-16:00 ET on the exchange
+        calendar (`Bar.is_regular_session`). Webull's published shape (see
+        :data:`_BATCH_BAR_GROUP_KEYS`) does send ``trading_session`` on every
+        row, so the calendar fallback exists only for a shape that omits it.
+        `test_a_pre_market_bar_voted_in_the_trend` guards this -- a pre-market
+        or after-hours bar must never reach the trend rules (design §3.2).
+
+        **Body order is not trusted.** Webull's own recorded response is
+        newest bar first; the series handed on is always sorted oldest first,
+        whatever order the vendor sent.
+
+        Returns ``None``, never an empty `BarSeries`, when no row survives
+        parsing and the regular-session filter -- whether because the venue
+        sent nothing, every row was unreadable, or every row fell outside the
+        regular session. An empty series would be indistinguishable from a
+        perfectly fresh one: `BarSeries.missed_bars` reads 0 when there is no
+        newest bar, so a caller gating on ``missed_bars(now) <= 1`` (design
+        §3.1) would see "fresh, zero bars" instead of "no data".
+        `test_an_empty_bar_response_read_as_fresh` guards this. CLAUDE.md §7:
+        stale (or absent) data must always be visibly stale, never quietly
+        read as healthy.
+        """
+        if not symbol:
+            return None
+        if self._breaker_open():
+            return None
+        try:
+            resp = self._market_client().get_batch_history_bar(
+                [symbol], _STOCK_CATEGORY, _BAR_TIMESPAN_1M, count=str(count))
+        except Exception as exc:
+            self._record_failure(exc, 1)
+            return None
+        self._record_success()
+        try:
+            body = resp.json() if hasattr(resp, "json") else resp
+        except Exception:
+            log.warning("webull quotes: bars body for %r was not readable "
+                        "JSON", symbol)
+            return None
+        rows = _bar_rows_for_symbol(body, symbol)
+        bars = []
+        for row in rows:
+            bar = _bar_from_row(row)
+            if bar is None:
+                continue
+            session = row.get("trading_session")
+            if session is not None:
+                if str(session).strip().upper() != "RTH":
+                    continue
+            elif not bar.is_regular_session:
+                continue
+            bars.append(bar)
+        bars.sort(key=lambda b: b.ts)
+        series = BarSeries(symbol, "1m", bars)
+        when = now if now is not None else dt.datetime.now(dt.UTC)
+        closed = series.closed_only(when)
+        if not closed.bars:
+            return None
+        return closed
 
     def overlays(self, symbols: list[str]) -> dict[str, Overlay]:
         """:meth:`snapshot`, translated into what the chain layer can use.
