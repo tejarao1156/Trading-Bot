@@ -80,12 +80,20 @@ def test_a_first_read_was_inferred_from_a_later_read():
 
 
 def test_two_sources_were_blended_into_one_served_snapshot():
-    """The mistake: a key recorded from two sources in one cycle (F4's two
-    9/18 RTH cycles) is served anyway -- picking one source's rows, or
-    merging fields across sources -- instead of being refused outright
-    with the reader falling back to the next-newest single-source key."""
-    mixed_a = m.BookRow(
-        key="k-mixed",
+    """The mistake: the real F4/§3.2 ambiguity is not one key carrying rows
+    from two sources (the real schema makes that impossible: `snapshot_key`
+    embeds the source in the key itself, `storage/db.py:259-262`). It is
+    two DIFFERENT, each single-source, keys -- one nasdaq_chain, one
+    cboe_delayed -- both freshly recorded in the SAME live cycle ("Two RTH
+    cycles recorded both sources", F4). Picking either one (by recency,
+    list position, or any other tiebreak) instead of refusing the whole
+    cycle is exactly the mistake F4 measured, one level up: blending two
+    sources into one served DECISION rather than one served row. §3.2's
+    rule is explicit: such a cycle is "served none, counted, and excluded
+    from V3 and V5" -- never served one of the two arbitrarily.
+    """
+    nasdaq_key = m.BookRow(
+        key="nasdaq_chain@2026-09-18T14:00:05+00:00",
         source="nasdaq_chain",
         ingest_ts=_at(10, 0, 5),
         data_age_s=900.0,
@@ -93,8 +101,47 @@ def test_two_sources_were_blended_into_one_served_snapshot():
         snapshot_ts=_at(9, 45, 0),
         fields={"volume": 100},
     )
-    mixed_b = m.BookRow(
-        key="k-mixed",
+    cboe_key = m.BookRow(
+        key="cboe_delayed@2026-09-18T14:00:05+00:00",
+        source="cboe_delayed",
+        ingest_ts=_at(10, 0, 5),  # same cycle: identical ingest_ts, different key
+        data_age_s=930.0,
+        assumed_delay_s=900.0,
+        snapshot_ts=_at(9, 45, 30),
+        fields={"volume": 300},
+    )
+    clean_older = m.BookRow(
+        key="cboe_delayed@2026-09-18T13:30:00+00:00",
+        source="cboe_delayed",
+        ingest_ts=_at(9, 30, 0),
+        data_age_s=900.0,
+        assumed_delay_s=900.0,
+        snapshot_ts=_at(9, 15, 0),
+        fields={"volume": 150},
+    )
+    outcome = m.serve_book_at([nasdaq_key, cboe_key, clean_older], _at(10, 5, 0))
+    assert outcome.served is None
+    assert outcome.reason == "two_keys_recorded_in_one_cycle"
+
+
+def test_a_key_whose_own_rows_disputed_their_source_was_served_anyway():
+    """Defensive fallback, kept even though the real schema makes it
+    unreachable (see the test above): if rows sharing one literal `key`
+    somehow disagree on `source` -- a malformed feed, not anything the
+    real recorder can produce -- that key must still be refused, falling
+    back to the next-newest single-source key, rather than served with
+    one source's rows chosen arbitrarily."""
+    malformed_a = m.BookRow(
+        key="k-malformed",
+        source="nasdaq_chain",
+        ingest_ts=_at(10, 0, 5),
+        data_age_s=900.0,
+        assumed_delay_s=900.0,
+        snapshot_ts=_at(9, 45, 0),
+        fields={"volume": 100},
+    )
+    malformed_b = m.BookRow(
+        key="k-malformed",
         source="cboe_delayed",
         ingest_ts=_at(10, 0, 6),
         data_age_s=930.0,
@@ -111,10 +158,39 @@ def test_two_sources_were_blended_into_one_served_snapshot():
         snapshot_ts=_at(9, 15, 0),
         fields={"volume": 150},
     )
-    outcome = m.serve_book_at([mixed_a, mixed_b, clean_older], _at(10, 5, 0))
+    outcome = m.serve_book_at([malformed_a, malformed_b, clean_older], _at(10, 5, 0))
     assert outcome.served is not None
     assert outcome.served.key == "k-clean"
     assert outcome.served.source == "cboe_delayed"
+
+
+def test_two_single_source_keys_close_but_not_tied_pick_the_newest():
+    """Two distinct single-source keys from different sources that are NOT
+    both fresh for this cycle (one is well outside `cycle_tolerance_s` of
+    the other) is the ordinary alternating-source case (F4: 161 switches
+    across the day), not the two-keys-in-one-cycle ambiguity -- the newer
+    one is served normally."""
+    older_other_source = m.BookRow(
+        key="nasdaq_chain@older",
+        source="nasdaq_chain",
+        ingest_ts=_at(9, 58, 0),
+        data_age_s=900.0,
+        assumed_delay_s=900.0,
+        snapshot_ts=_at(9, 43, 0),
+        fields={"volume": 100},
+    )
+    newer = m.BookRow(
+        key="cboe_delayed@newer",
+        source="cboe_delayed",
+        ingest_ts=_at(10, 0, 0),
+        data_age_s=900.0,
+        assumed_delay_s=900.0,
+        snapshot_ts=_at(9, 45, 0),
+        fields={"volume": 300},
+    )
+    outcome = m.serve_book_at([older_other_source, newer], _at(10, 5, 0))
+    assert outcome.served is not None
+    assert outcome.served.key == "cboe_delayed@newer"
 
 
 def test_the_served_book_lost_its_recorded_data_age():

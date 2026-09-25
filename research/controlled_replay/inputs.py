@@ -129,6 +129,7 @@ def serve_book_at(
     at: dt.datetime,
     *,
     required_fields: Sequence[str] = (),
+    cycle_tolerance_s: float = 1.0,
 ) -> BookReadOutcome:
     """§3.2: serve the newest visible, single-source key at `at`.
 
@@ -140,11 +141,27 @@ def serve_book_at(
     is rejected by measurement (F2): it sometimes serves a document
     stamped AFTER the cycle (min -41s), which is lookahead.
 
-    One source per snapshot (F4): if the rows sharing the newest visible
-    key disagree on `source`, nothing is served for that key -- refuse it
-    and fall back to the next-newest visible, single-source key. A
-    snapshot that silently blended rows across sources is the mistake
-    F4 measured: two providers disagreed on the same day's volume 3x.
+    One source per snapshot (F4). The real schema (`chain_snapshot_key`,
+    `storage/db.py:259-262`) embeds the source IN the key string, so one
+    `BookRow.key` can never in practice carry rows from two different
+    `source` values -- that per-key check below is kept only as a
+    defensive fallback against a malformed feed, never as the mechanism
+    for the actual F4 ambiguity.
+
+    The actual ambiguity F4 measured is TWO DIFFERENT keys, one per
+    source, both recorded in the SAME live cycle: "9/18 alternates
+    nasdaq_chain and cboe_delayed... Two RTH cycles recorded both
+    sources." When that happens, the two keys' own `ingest_ts` both fall
+    within `cycle_tolerance_s` of each other at the top of the visible
+    set (F1: `ingest_ts` is the live cycle's own clock, so two keys
+    written by the same cycle carry essentially the same stamp) -- there
+    is no principled way to say which of the two the live cycle actually
+    used, so the design's rule for this case is not "pick one": "the two
+    cycles on 9/18 that recorded two keys are served none, counted, and
+    excluded from V3 and V5" (§3.2). Picking either key arbitrarily here
+    would be exactly the mistake F4 named, just moved one level up: not
+    blending two sources' fields into one row, but silently blending two
+    sources' KEYS into one served decision.
 
     Every field the served snapshot carries (`data_age_s`,
     `assumed_delay_s`, `snapshot_ts`, `ingest_ts`) is the row's own
@@ -155,7 +172,10 @@ def serve_book_at(
     `required_fields` mirrors "a field the arm's class requires but the
     row lacks makes the snapshot unservable" (§3.2): such a row is
     skipped as unservable, and the search continues at the next-newest
-    visible key. Nothing is invented to fill a missing field.
+    visible key. Nothing is invented to fill a missing field. This never
+    applies to the two-keys-in-one-cycle refusal above: that refusal is
+    about which decision live actually made, not about servability, so it
+    is checked first and unconditionally.
     """
     visible = [r for r in rows if r.ingest_ts <= at]
     if not visible:
@@ -165,11 +185,17 @@ def serve_book_at(
     for row in visible:
         by_key.setdefault(row.key, []).append(row)
 
-    ordered_keys = sorted(
-        by_key,
-        key=lambda k: max(r.ingest_ts for r in by_key[k]),
-        reverse=True,
-    )
+    newest_per_key = {key: max(r.ingest_ts for r in rs) for key, rs in by_key.items()}
+    newest_overall = max(newest_per_key.values())
+    tol = dt.timedelta(seconds=cycle_tolerance_s)
+    tied_keys = [key for key, ts in newest_per_key.items() if newest_overall - ts <= tol]
+    tied_sources = {row.source for key in tied_keys for row in by_key[key]}
+    if len(tied_keys) > 1 and len(tied_sources) > 1:
+        # F4/§3.2: two distinct keys, more than one source, both recorded
+        # in this same cycle -- ambiguous. Served none, not one arbitrarily.
+        return BookReadOutcome(served=None, reason="two_keys_recorded_in_one_cycle")
+
+    ordered_keys = sorted(by_key, key=lambda k: newest_per_key[k], reverse=True)
 
     for key in ordered_keys:
         key_rows = by_key[key]
