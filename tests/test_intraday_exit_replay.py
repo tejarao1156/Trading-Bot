@@ -1639,7 +1639,8 @@ def test_the_replay_filled_a_trail_exit_on_the_bar_that_triggered_it():
     assert step4.reason == "trail"
 
 
-def test_the_replay_ratcheted_on_a_quote_the_live_bot_would_have_called_stale():
+def test_the_replay_ratcheted_on_a_quote_the_live_bot_would_have_called_stale(
+        monkeypatch):
     """A reading old enough that the live bot would call it stale must not
     raise the resting stop -- the freeze design section 2.5 requires, wired
     through :meth:`ExitLadder.observe` rather than assumed. Unknown is not
@@ -1647,7 +1648,40 @@ def test_the_replay_ratcheted_on_a_quote_the_live_bot_would_have_called_stale():
     slipped default) that reads a stale or absent age as fresh and ratchets
     the stop on a phantom high, exactly the delayed-book risk F1/F10 in
     DESIGN-exits-v2.md measured.
+
+    **Two independent freshness gates guard the trail** (design section
+    2.5): :func:`tbot.risk.exits.update_high_water_mark`'s own age check on
+    the *mark* the high-water mark could ratchet to
+    (intraday_exit_replay.py:647's ``current_quote_age_s``), and
+    :func:`tbot.risk.exits.trail_distance`'s separate age check on the
+    *distance* the stop is sized from (line 659's ``quote_age_s``). A defect
+    confined to only ONE of the two call sites can be invisible if this test
+    only reads the resting ``trail_stop`` at the end: in this fixture
+    (``sigma_1m=0.0``) a correctly-frozen ``trail_distance`` masks a broken
+    HWM freeze (the HWM silently rises but ``desired_stop`` still floors at
+    the last confirmed stop), and a correctly-frozen HWM masks a broken
+    ``trail_distance`` freeze the same way. So each wiring point is *also*
+    checked directly here, by spying on the exact keyword argument
+    ``ExitLadder.observe`` passes into each of the two risk functions on the
+    stale observation -- this fails immediately if either call site is
+    mutated, independent of what ``trail_stop`` ends up being.
     """
+    real_hwm = replay_mod.update_high_water_mark
+    real_trail_distance = replay_mod.trail_distance
+    hwm_ages: list[float | None] = []
+    distance_ages: list[float | None] = []
+
+    def _spy_hwm(**kw):
+        hwm_ages.append(kw["current_quote_age_s"])
+        return real_hwm(**kw)
+
+    def _spy_trail_distance(**kw):
+        distance_ages.append(kw["quote_age_s"])
+        return real_trail_distance(**kw)
+
+    monkeypatch.setattr(replay_mod, "update_high_water_mark", _spy_hwm)
+    monkeypatch.setattr(replay_mod, "trail_distance", _spy_trail_distance)
+
     ladder = _trailing_ladder()
     ladder.observe(_T0, _Q(bid=2.00, mid=2.02))
     ladder.observe(_T0 + dt.timedelta(minutes=1), _Q(bid=2.55, mid=2.58),
@@ -1668,6 +1702,22 @@ def test_the_replay_ratcheted_on_a_quote_the_live_bot_would_have_called_stale():
                            _Q(bid=2.85, mid=2.90), abs_delta=0.3, spot=395.0,
                            sigma_1m=0.0, sigma_1m_sample_count=30,
                            spread=0.03, one_sided=False, quote_age_s=900.0)
+
+    # Each freshness gate independently received the TRUE, stale age --
+    # caught here even when the other gate's separate, correct freeze would
+    # otherwise mask a broken one from `trail_stop` alone.
+    assert hwm_ages[-1] == 900.0, (
+        "ExitLadder.observe did not pass the observation's true quote_age_s "
+        "into update_high_water_mark's own freshness gate (line 647) -- a "
+        "stale reading could silently raise the high-water mark even though "
+        "trail_distance's separate freeze happens to hold trail_stop still")
+    assert distance_ages[-1] == 900.0, (
+        "ExitLadder.observe did not pass the observation's true quote_age_s "
+        "into trail_distance's own freshness gate (line 659) -- a stale "
+        "reading could silently unfreeze the trail's sizing even though "
+        "update_high_water_mark's separate freeze happens to hold trail_stop "
+        "still")
+
     assert stale.trail_stop == confirmed.trail_stop, (
         f"a stale quote ratcheted the trail from {confirmed.trail_stop} to "
         f"{stale.trail_stop}")
@@ -1678,6 +1728,8 @@ def test_the_replay_ratcheted_on_a_quote_the_live_bot_would_have_called_stale():
         spot=382.0, sigma_1m=0.0, sigma_1m_sample_count=30, spread=0.03,
         one_sided=False, quote_age_s=5.0)
     assert fresh_again.trail_stop is not None
+    assert hwm_ages[-1] == 5.0
+    assert distance_ages[-1] == 5.0
 
 
 def test_the_lab_and_the_desk_trail_on_different_predicates(monkeypatch):

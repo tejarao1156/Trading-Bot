@@ -69,6 +69,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from tbot.compute.timeto import market_date
 from tbot.config import load_config
+from tbot.market_calendar import can_submit_order
 from tbot.research.option_book_replay import (
     BookSnapshot,
     TripReplay,
@@ -80,7 +81,7 @@ from tbot.research.option_book_replay import (
     round_trip_fees,
     single_source_snapshots,
 )
-from tbot.risk.exits import ExitRules
+from tbot.risk.exits import ExitRules, sellable_mark, should_exit
 
 log = logging.getLogger(__name__)
 
@@ -221,6 +222,18 @@ class SessionBook:
     snapshots: tuple[BookSnapshot, ...]
     underlying_closes: tuple[tuple[dt.datetime, float], ...]
     dropped_rows: int
+    undateable_spot_readings: int = 0
+    """Spot readings dropped because their own ``BookQuote`` could not say
+    when it was true (``effective_at`` is ``None`` -- no ``ingest_ts`` or
+    ``data_age_s`` on that row). Never placed at the snapshot's own capture
+    time (``taken_at``) as a fallback: on ``cboe_delayed`` that is the
+    vendor's file-header stamp, which option_book_replay.py's own module
+    docstring measures as landing a further ~46-49s later still, on top of
+    whatever the assumed delay already is -- the exact clock this design and
+    this file's docstring both warn against, and the defect
+    ``test_the_replay_priced_the_underlying_bars_on_the_true_clock_not_the_capture_one``
+    guards. Reported rather than silently absorbed, per CLAUDE.md section 2
+    ('missing data must never become invented data')."""
 
 
 def _load_session(parquet_dir: Path, day: dt.date,
@@ -228,46 +241,140 @@ def _load_session(parquet_dir: Path, day: dt.date,
     all_snaps = list(iter_book_snapshots(parquet_dir, symbols=symbols,
                                          start=day, end=day))
     source, kept = single_source_snapshots(all_snaps)
-    spot_readings = [(s.taken_at, q.spot) for s in kept
-                     for q in s.quotes.values() if q.spot is not None]
+    # Placed at each quote's OWN `effective_at` (ingest_ts - data_age_s) --
+    # the instant the quote was true, on the same clock `observations_for`
+    # places the option quotes themselves on and the same clock the exit
+    # ladder decides on. NOT `snapshot.taken_at` (the cycle's raw capture
+    # stamp, `snapshot_ts`): option_book_replay.py's own module docstring
+    # spends its opening section on exactly this mistake ("indexing the book
+    # by snapshot_ts and pricing exits off it... sells a position at the
+    # price it had fifteen minutes earlier"), and it applies just as much to
+    # the underlying bars TR-DON and the trail's sigma_1m are built from as
+    # it does to the option quotes -- a bar stamped on the capture clock is
+    # not a bar "closed" at the decision clock's own T, so `donchian_trend_verdict`'s
+    # "no lookahead past `at`" guarantee (option_book_replay.py) is broken by
+    # the bars themselves running ~900s ahead of the clock the exit ladder
+    # is judged on, not just by anything reading them.
+    spot_readings: list[tuple[dt.datetime, float]] = []
+    undateable = 0
+    for snap in kept:
+        for q in snap.quotes.values():
+            if q.spot is None:
+                continue
+            at = q.effective_at
+            if at is None:
+                undateable += 1
+                continue
+            spot_readings.append((at, q.spot))
     closes = minute_closes_from_spot(spot_readings)
     return SessionBook(day=day, source=source, snapshots=tuple(kept),
                        underlying_closes=tuple(closes),
-                       dropped_rows=len(all_snaps) - len(kept))
+                       dropped_rows=len(all_snaps) - len(kept),
+                       undateable_spot_readings=undateable)
 
 
 # -------------------------------------------------------------- B0r, the old ratchet
-def _b0r_net(trip, session: SessionBook) -> tuple[float | None, str]:
-    """The pre-v2 ``0.5 * max(entry, mark)`` ratchet, replayed by hand.
+_B0R_RULES = replace(ExitRules(), trailing_enabled=True)
+"""``trailing_enabled=True`` only so :func:`tbot.risk.exits.should_exit`
+considers the ``trail_stop`` value :func:`_b0r_net` computes by hand below
+(the OLD ``0.5 * max(entry, mark)`` ratchet, fed in as an absolute dollar
+level exactly like a v2 trail_stop would be); ``trend_mode`` stays at its
+default ``"off"``, so nothing here can accidentally fire TREND, which never
+existed in the pre-v2 system."""
 
-    Decide-here, fill-next -- the same discipline as :class:`ExitLadder`,
-    reused deliberately, but the OLD formula itself is not
-    :func:`tbot.risk.exits.should_exit`'s STOP: STOP is a static
-    ``entry * (1 - stop_fraction)`` level (this design's own choice, section
-    1.3), while this ratchet tracked the running mark up and is no longer
-    called anywhere live. Reproducing it independently for the comparison is
-    the point, not a drift risk -- there is nowhere left for it to drift
-    *from*.
+
+def _b0r_net(trip, session: SessionBook) -> tuple[float | None, str]:
+    """The pre-v2 ``0.5 * max(entry, mark)`` ratchet, replayed by hand --
+    through the SAME :func:`tbot.risk.exits.should_exit` precedence chain
+    every other arm uses, so a trip the old ratchet never breaches still
+    closes the way B0 (or any other arm) would close it, rather than
+    silently falling out of B0r's sample.
+
+    **The mistake this fixes.** The first version of this function checked
+    only ``bid <= 0.5 * running_max`` and returned ``(None, "data_end")`` for
+    every trip that never breached it -- dropping those trips from B0r's
+    sample entirely rather than closing them via TARGET, SESSION_END, EXPIRY
+    or the base STOP the way every ``ExitLadder``-driven arm (B0, V1(k),
+    TR-DON) reliably does. On the account's real round trips that left B0r
+    at n=7 against n=21 for every other arm on the SAME trips -- a different,
+    narrower methodology printed side by side with the rest as though it
+    were a fair baseline, which CLAUDE.md section 8 ("report what was
+    measured... never mix sources/methodologies without disclosure")
+    forbids. See
+    ``test_b0r_closed_a_trip_through_target_when_the_old_ratchet_never_fired``.
+
+    Decide-here, fill-next -- the same discipline as :class:`ExitLadder`
+    (reused, not duplicated: this calls the same
+    :func:`tbot.risk.exits.should_exit` ``ExitLadder`` calls, never a second
+    copy of it). Only the STOP-replacing level itself is reproduced by hand:
+    the OLD formula tracked the running mark up as
+    ``0.5 * max(entry, mark)``, which is not :func:`tbot.risk.exits.should_exit`'s
+    own STOP (a static ``entry * (1 - stop_fraction)`` floor, this design's
+    own choice, section 1.3) and is no longer computed anywhere live, so
+    there is nowhere left for a second copy to drift *from*. Handed to
+    ``should_exit`` as ``trail_stop`` -- the same "an absolute dollar level
+    that only ever ratchets up" contract a v2 trail_stop has -- so TARGET,
+    the base STOP, SESSION_END, EXPIRY and THETA all still apply exactly as
+    they do for B0, and only the mechanism that used to be the running stop
+    is swapped for the old formula. A fill on this level is relabelled
+    ``"b0r_ratchet"`` in the return value (``should_exit`` itself calls it
+    ``"trail"``, indistinguishable in the report from a v2 V1(k) trail exit
+    otherwise).
+
+    **Known, disclosed simplification.** ``should_exit``'s TIME/hold-extension
+    step (its ``trend`` parameter, a fractional underlying move from
+    :class:`tbot.research.intraday_exit_replay.SpotTrail`) is not reproduced
+    here -- building it needs the same underlying-spot tape seeded well
+    before the trip's own entry that :func:`replay_round_trip` builds for
+    every other arm, and duplicating that machinery for B0r alone was judged
+    not worth it for a step that only ever *extends* a hold already past
+    ``max_hold_hours``. Left unset (``trend=None``), which cannot extend a
+    hold, so this arm's TIME cutoff is, if anything, slightly stricter than
+    every other arm's -- stated here rather than silently matched.
     """
     placed = observations_for(session.snapshots, trip.occ_symbol)
+    session_date = market_date(trip.opened_at)
     running_max = trip.entry_price
-    pending_reason = None
+    pending: tuple[str, str] | None = None
+    covered = False
     for obs in placed.observations:
-        if obs.at <= trip.opened_at:
+        at, q = obs.at, obs.quote
+        if at <= trip.opened_at:
             continue
-        q = obs.quote
-        if pending_reason is not None:
+        if market_date(at) != session_date:
+            # Same session-boundary discipline as replay_round_trip: the
+            # ladder this trip was opened under manages that session and no
+            # other.
+            continue
+        allowed, _why = can_submit_order(at)
+        if not allowed:
+            continue
+        if pending is not None:
+            reason, _detail = pending
             if q.bid is None:
                 continue
             fees_buy, fees_sell = _fees(trip, q.bid)
             net = (q.bid - trip.entry_price) * 100.0 * trip.quantity \
                 - fees_buy - fees_sell
-            return net, pending_reason
+            return net, reason
+        covered = True
         if q.mid is not None:
             running_max = max(running_max, q.mid)
-        stop = 0.5 * running_max
-        if q.bid is not None and q.bid <= stop:
-            pending_reason = "b0r_ratchet"
+        old_ratchet_stop = 0.5 * running_max
+        mark = q.mid
+        sellable = sellable_mark(mark, q)
+        decision = should_exit(
+            now=at, entry_price=trip.entry_price, mark=mark,
+            sellable=sellable, opened_at=trip.opened_at, expiry=q.expiry,
+            theta=q.theta, occ_symbol=trip.occ_symbol,
+            trail_stop=old_ratchet_stop, rules=_B0R_RULES)
+        if decision.should_close:
+            reason = str(decision.reason)
+            if reason == "trail":
+                reason = "b0r_ratchet"
+            pending = (reason, decision.detail)
+    if not covered:
+        return None, "no_book"
     return None, "data_end"
 
 
@@ -433,7 +540,10 @@ def main(argv: list[str] | None = None) -> int:
                 f"won this session, {book.dropped_rows} snapshot(s) from "
                 f"the other source dropped, never merged; "
                 f"{len(book.underlying_closes)} usable 1-minute underlying "
-                f"close(s); {n_trips} ledger trip(s)")
+                f"close(s), placed on each quote's own effective_at "
+                f"(ingest_ts - data_age_s), {book.undateable_spot_readings} "
+                f"spot reading(s) undateable and dropped rather than placed "
+                f"on the capture clock; {n_trips} ledger trip(s)")
     for date_str, why in EXCLUDED_SESSIONS.items():
         lines.append(f"* {date_str} (EXCLUDED): {why}")
 
