@@ -208,6 +208,45 @@ def test_a_one_cycle_bid_flash_pulled_the_stop_up():
     assert hwm2 == 2.00
 
 
+# ----------------------------------------------- test_an_out_of_order_reading_raised_the_high_water_mark
+def test_an_out_of_order_reading_raised_the_high_water_mark():
+    """``current`` and ``previous`` are meant to be consecutive readings in
+    arrival order. The old gap check took the *absolute* difference between
+    the two stamps (``abs((curr_ts - prev_ts).total_seconds())``), which is
+    symmetric -- it cannot tell a genuine ``current``-after-``previous`` pair
+    from one that arrived reversed. A ``previous`` stamped 30s *after*
+    ``current`` (a reordered or retried read landing after a fresher one
+    already updated this call) passed the same freshness-and-gap test a real
+    pair would, and its lesser price still raised the mark on the strength of
+    an ordering nobody actually observed. Both readings fresh, both agreeing
+    on nothing but arrival order, isolates this from the freshness gate (B1)
+    and the pairing (lesser-of-two) rule covered elsewhere.
+    """
+    t_earlier = NOW
+    t_later = NOW + dt.timedelta(seconds=30)
+
+    # `previous` stamped LATER than `current`: out of order. Under the old
+    # abs()-based gap check this pairs exactly like a genuine flash and
+    # raises the mark to 2.05 (the lesser of 2.60 and 2.05); it must instead
+    # freeze.
+    hwm = update_high_water_mark(
+        prior_hwm=2.00, entry_price=2.00,
+        previous=(t_later, 2.05), current=(t_earlier, 2.60),
+        previous_quote_age_s=5.0, current_quote_age_s=5.0, rules=RULES,
+    )
+    assert hwm == pytest.approx(2.00)
+
+    # The same two readings, in genuine arrival order, DO raise the mark --
+    # this isn't a blanket freeze of the pairing rule, only of the reversed
+    # ordering.
+    hwm2 = update_high_water_mark(
+        prior_hwm=2.00, entry_price=2.00,
+        previous=(t_earlier, 2.05), current=(t_later, 2.60),
+        previous_quote_age_s=5.0, current_quote_age_s=5.0, rules=RULES,
+    )
+    assert hwm2 == pytest.approx(2.05)
+
+
 # --------------------------------------------------------------- test_the_trail_sat_inside_the_spread
 def test_the_trail_sat_inside_the_spread():
     """The distance must never be smaller than 2x the current spread. Without

@@ -91,6 +91,7 @@ import math
 from dataclasses import dataclass, field
 from enum import StrEnum
 
+from tbot.compute.timeto import market_date
 from tbot.config import load_config
 from tbot.market_calendar import ET, session_for
 
@@ -141,11 +142,12 @@ compares the result against a threshold of two.
 """
 
 
-def _default_trend_exit_fee() -> float:
-    """The conservative default for :attr:`ExitRules.trend_exit_fees_assumed`.
+def _default_trend_exit_fee(trade_date: dt.date) -> float:
+    """The conservative default for the fee-netted TREND profit check, resolved
+    lazily and never at import or at :class:`ExitRules` construction time.
 
     A single sell leg's regulatory, commission and venue charge from
-    ``tbot.broker.fees`` -- the schedule currently in force, at zero
+    ``tbot.broker.fees`` -- the schedule in force on ``trade_date``, at zero
     premium notional so the (negligible) SEC term cannot make this look
     larger than it is. **Deliberately not the CLAUDE.md section 4 $15-46
     bid-ask *round-trip* figure**: the profit check this feeds already
@@ -155,13 +157,42 @@ def _default_trend_exit_fee() -> float:
     ``test_the_trend_profit_check_counted_the_spread_twice`` and
     :attr:`ExitRules.trend_exit_fees_assumed`.
 
-    Imported lazily, matching this module's existing pattern for
-    ``tbot.compute.repricer`` in :func:`desired_stop`: ``tbot.broker.fees``
-    is not a dependency the rest of this module needs, only this one
-    fallback constant.
+    ``trade_date`` is the caller's, from :func:`tbot.compute.timeto.market_date`
+    applied to the cycle's own ``now`` -- **never** ``dt.date.today()``
+    (CLAUDE.md section 1: the market's date is Eastern, never a guess from the
+    host clock). A schedule keyed on the wrong date is a schedule keyed on the
+    wrong day's rates for a few hours around every midnight and every session
+    boundary. See ``test_the_trend_fee_used_the_host_date_not_the_market_date``.
+
+    **Called only from inside the TREND branch of :func:`should_exit`, only
+    when a mode of ``"act"`` actually needs a number** -- never from a
+    dataclass default. ``fees.py``'s ``commission_per_contract()`` latches the
+    configured commission into a module-level cache on its *first* call and
+    never re-reads it; :class:`ExitRules` used to call this (via
+    ``field(default_factory=...)``) the moment any ``ExitRules()`` was
+    constructed, and ``tbot.compute.watchlist``'s ``Watch`` dataclass has
+    ``ExitRules()`` sitting as one of its own field defaults
+    (``horizon_hours: float = ExitRules().max_hold_hours``) -- evaluated the
+    moment the ``class Watch:`` body executes, which is the moment that
+    module is imported, which happens transitively from ``import tbot.app``,
+    **before** ``app.build()`` calls ``load_dotenv()``.
+    The commission therefore latched at whatever ``os.environ`` held pre-dotenv
+    (typically the config default of 0.0) and stayed there for the life of the
+    process, however the account's real commission was configured. Imported
+    lazily inside this function, matching this module's existing pattern for
+    ``tbot.compute.repricer`` in :func:`desired_stop`: ``tbot.broker.fees`` is
+    not a dependency the rest of this module needs, only this one fallback
+    constant, resolved only when it is about to be spent. See
+    ``test_importing_the_exit_rules_latched_the_commission_before_dotenv``.
+
+    Can raise -- a NaN or negative configured commission is refused by
+    ``fees.py`` rather than silently priced. The caller (``should_exit``)
+    catches this and withholds TREND rather than let an unresolvable fee
+    become a free one: unknown is not zero. See
+    ``test_a_nan_commission_stopped_the_bot_from_importing``.
     """
     from tbot.broker.fees import schedule_for
-    sched = schedule_for(dt.date.today())
+    sched = schedule_for(trade_date)
     return sched.sell_fees(1, 0.0)
 
 
@@ -547,30 +578,54 @@ class ExitRules:
     ``test_a_wide_spread_did_not_freeze_the_trail_because_it_was_measured_against_the_high``.
     """
 
-    trend_exit_fees_assumed: float = field(default_factory=_default_trend_exit_fee)
+    trend_exit_fees_assumed: float | None = None
     """The exit (sell-leg) cost assumed for the fee-netted profit check
     (section 3.3 point 3, fees.py:278) when a caller does not supply the
     position's actual exit fees.
 
-    Computed from ``tbot.broker.fees`` -- regulatory, commission and venue
-    charges for one sell -- **not** CLAUDE.md section 4's $15-46 *bid-ask
-    round-trip spread* figure. That figure was this field's original
-    default, and it double-charged the spread: the profit check nets
-    against ``sellable`` (the bid), so the sale's own half of the spread is
-    already inside ``fire_price - entry_price`` before this fee is
-    subtracted. At the old default, TREND could not fire before TARGET for
-    any entry under $0.92 -- it needed more than +92% at a $0.50 entry --
-    which withheld an *optional, profit-only* exit almost everywhere it
-    could have fired, not because the trade was a net loser but because the
-    same real cost was being paid twice on paper. See
+    **``None`` by construction, and resolved lazily -- never here.** This used
+    to be ``field(default_factory=_default_trend_exit_fee)``, which reads
+    configuration (``tbot.broker.fees.commission_per_contract()``, itself a
+    module-level cache latched on its *first* call and never refreshed) the
+    instant **any** ``ExitRules()`` is constructed -- and
+    ``tbot.compute.watchlist``'s ``Watch`` dataclass has ``ExitRules()`` as
+    one of its own field defaults, evaluated the moment the ``class Watch:``
+    body executes, which is the moment that module is imported.
+    That import happens transitively from ``import tbot.app``, before
+    ``app.build()`` calls ``load_dotenv()``, so the commission latched at
+    whatever the pre-dotenv environment held (the config default, 0.0) and
+    never moved again for the life of the process, whatever the account was
+    actually configured to pay. A dataclass default must never reach for
+    configuration; ``should_exit`` now resolves this, once, only inside its
+    own TREND branch, only when ``trend_mode == "act"`` and only when a
+    caller has not already supplied ``exit_fees`` -- see
+    ``_default_trend_exit_fee`` and
+    ``test_importing_the_exit_rules_latched_the_commission_before_dotenv``.
+
+    Set explicitly here to skip that lazy resolution (a fixed, known-good
+    number for a backtest or a test, for instance). Computed, either way, from
+    ``tbot.broker.fees`` -- regulatory, commission and venue charges for one
+    sell -- **not** CLAUDE.md section 4's $15-46 *bid-ask round-trip spread*
+    figure. That figure was this field's original default, and it
+    double-charged the spread: the profit check nets against ``sellable``
+    (the bid), so the sale's own half of the spread is already inside
+    ``fire_price - entry_price`` before this fee is subtracted. At the old
+    default, TREND could not fire before TARGET for any entry under $0.92 --
+    it needed more than +92% at a $0.50 entry -- which withheld an
+    *optional, profit-only* exit almost everywhere it could have fired, not
+    because the trade was a net loser but because the same real cost was
+    being paid twice on paper. See
     ``test_the_trend_profit_check_counted_the_spread_twice``.
 
     Treating a missing fee figure as free would still be wrong -- unknown
     is not zero, and an assumption standing in for a measurement must not
     be able to under-charge, the same pattern ``assumed_daily_decay``
-    follows for theta -- so this stays a real, nonzero (if now small)
-    number rather than 0.0. See
-    ``test_a_trend_exit_fired_on_a_gross_profit_that_was_a_net_loss_after_fees``.
+    follows for theta -- so the resolved fee stays a real, nonzero (if
+    small) number rather than 0.0, and if it cannot be resolved at all (a
+    NaN or negative configured commission), TREND is withheld rather than
+    priced at a guessed fee. See
+    ``test_a_trend_exit_fired_on_a_gross_profit_that_was_a_net_loss_after_fees``
+    and ``test_a_nan_commission_stopped_the_bot_from_importing``.
     """
 
     trend_mode: str = "off"
@@ -979,6 +1034,20 @@ def update_high_water_mark(
     apart than that they no longer describe the same moment and neither
     proves the other was not itself a flash.
 
+    **``current`` must not be older than ``previous``.** The two are meant to
+    be consecutive readings in arrival order, ``previous`` taken first and
+    ``current`` next; a ``current`` stamped *before* ``previous`` is a reading
+    that arrived out of order (a retried or reordered request, a stale row
+    replayed after a fresher one already updated this call), and pairing it
+    as though it were the newer of the two invents an ordering nobody
+    observed. The old check took the *absolute* gap between the two stamps,
+    which is symmetric and does not notice this at all -- a `previous` stamped
+    30s after `current` passed the same freshness-and-gap test a genuine
+    `current`-after-`previous` pair would, and its lesser price still moved
+    the mark. This freezes instead, exactly as it does for any other
+    unusable pairing. See
+    ``test_an_out_of_order_reading_raised_the_high_water_mark``.
+
     Never returns a value below ``prior_hwm`` -- there is no direction in
     which this function may lower the mark, only decline to raise it.
 
@@ -1011,7 +1080,12 @@ def update_high_water_mark(
         if (age is None or not math.isfinite(age) or age < 0
                 or age > r.trail_max_quote_age_s):
             return prior_hwm
-    gap = abs((curr_ts - prev_ts).total_seconds())
+    gap = (curr_ts - prev_ts).total_seconds()
+    if gap < 0:
+        # `current` arrived stamped earlier than `previous` -- readings out
+        # of order. Freeze rather than pair them as though `current` were
+        # genuinely the newer of the two.
+        return prior_hwm
     if gap > r.trail_hwm_max_gap_s:
         return prior_hwm
     candidate = min(px, prev_px)
@@ -1028,11 +1102,26 @@ class TrendVerdict:
     exit persists while the state holds and withdraws the moment it
     recovers, which is why this is recomputed fresh every cycle rather than
     latched once true.
+
+    **``bar_ts``, if given, must be timezone-aware** (CLAUDE.md section 1: a
+    naive datetime is an error, not a default-to-UTC guess). Refused at
+    construction rather than left to fail confusingly deep inside
+    ``should_exit``, which compares it against an aware ``now`` and
+    ``opened_at`` -- a naive value there would either raise a bare
+    ``TypeError`` far from its cause or, worse, be silently read as the
+    host's zone by an intervening ``.astimezone()`` call and mis-time a bar
+    by up to several hours, exactly the risk G-C's callers are relied on to
+    guard against and must not have to remember to. See
+    ``test_a_naive_trend_bar_stamp_raised_inside_should_exit``.
     """
 
     fired: bool
     bar_ts: dt.datetime | None = None
     reason: str = ""
+
+    def __post_init__(self) -> None:
+        if self.bar_ts is not None:
+            _require_aware(self.bar_ts)
 
 
 def donchian_trend_verdict(
@@ -1060,26 +1149,43 @@ def donchian_trend_verdict(
     be sold on a trend that reversed before it existed. See
     ``test_a_cross_before_the_entry_was_read_as_a_new_trend_signal``.
 
-    **The verdict persists until the trend recovers, not for one bar
-    (design section 3.3, points 1-2).** The state is: has an adverse edge
-    occurred on any closed bar since entry, and does the newest closed bar
-    still sit beyond the level that edge was first measured against? The
-    Donchian level is recorded at the *first* adverse edge found walking
-    forward from entry -- the earliest bar whose close broke the N bars
-    immediately before it -- and every later bar is checked against that
-    same recorded level, not against its own rolling N-bar window. Checking
-    each bar against its own window instead withdrew the verdict as soon as
-    the *newest* bar happened not to itself be a fresh N-bar low, even
-    while every close since the edge remained below it: a flat run at 400
-    for 12 bars, an edge at 390, and the very next bar at 391 -- still 9
-    points below the level the edge was recorded at -- read as "no adverse
-    edge on the newest closed bar" and withdrew after one bar. See
-    ``test_the_trend_exit_withdrew_while_the_close_was_still_below_the_level``.
-    It withdraws for real only once the newest close is back inside the
-    recorded level (``test_trend_withdraws_once_the_state_recovers``), which
-    is why this is recomputed fresh from the full history every call rather
-    than latched in a field somewhere -- there is nowhere else it could live
-    that a restart would not lose.
+    **The verdict persists until the trend recovers, and re-arms on any
+    later edge (design section 3.3, points 1-2).** An adverse edge is a
+    closed bar whose close breaks below (call) or above (put) its own
+    rolling N-bar window. The **most recent** such edge since entry sets the
+    level, the verdict fires while the newest closed bar's close stays
+    beyond that level, it withdraws when the close recovers back inside it,
+    and it arms again on any *later* edge -- so the state is walked forward
+    bar by bar rather than settled once at the first edge found.
+
+    A round-2 fix pinned the level to the **first** edge found walking
+    forward from entry and never updated it again. That wording was wrong:
+    once the trend recovered past that first edge and then made a *new*,
+    later high or low with its own fresh breakdown, this kept comparing the
+    newest close against the stale first-edge level -- which the recovery
+    and the new rally had left far behind -- and read every later close as
+    "inside" that level, permanently. Measured: an edge at 399 that recovers
+    to 401, a rally to 475, then a 470->445 breakdown -- a second, entirely
+    independent adverse move -- read against the first level (~400) as
+    "recovered" forever and never fired again. See
+    ``test_an_early_wobble_blinded_the_trend_exit_for_the_rest_of_the_position``.
+
+    The walk therefore tracks state explicitly, one bar at a time: at each
+    bar with a full N-bar window behind it, check whether *this* bar breaks
+    *its own* rolling window (a fresh edge, which replaces the level and
+    (re)arms the state regardless of what the state already was) and,
+    failing that, whether the state is currently armed and the close has
+    recovered back inside the level currently on record (which disarms it).
+    A flat run at 400 for 12 bars, an edge at 390, and the very next bar at
+    391 -- still 9 points below the level the edge was recorded at, and not
+    itself a fresh edge against its own window -- stays armed rather than
+    withdrawing after one bar, because 391 has not recovered past 400. See
+    ``test_the_trend_exit_withdrew_while_the_close_was_still_below_the_level``
+    and, for the recovery half,
+    ``test_trend_withdraws_once_the_state_recovers``. This is recomputed
+    fresh from the full history every call rather than latched in a field
+    somewhere -- there is nowhere else it could live that a restart would
+    not lose.
 
     Returns ``TrendVerdict(False, ...)`` -- never an exit -- when the contract
     side cannot be read from ``occ_symbol``, fewer than ``n`` usable bars
@@ -1098,36 +1204,41 @@ def donchian_trend_verdict(
             False, reason=f"only {len(usable)} bars since entry, "
                           f"need more than {window_n}")
 
-    # Walk forward from the first bar with a full N-bar window behind it,
-    # and stop at the FIRST bar that breaks it -- that bar's level is what
-    # every later bar is measured against, not its own rolling window.
-    edge_level: float | None = None
+    # Walk every bar that has a full N-bar window behind it. `level`/`edge_ts`
+    # always hold the MOST RECENT edge seen so far (for the reason string,
+    # even once recovered); `active` is the current armed/disarmed state.
+    level: float | None = None
     edge_ts: dt.datetime | None = None
+    active = False
     for i in range(window_n, len(usable)):
         window = [px for _, px in usable[i - window_n:i]]
-        level = min(window) if right == "C" else max(window)
+        window_level = min(window) if right == "C" else max(window)
         ts_i, close_i = usable[i]
-        broke = close_i < level if right == "C" else close_i > level
-        if broke:
-            edge_level, edge_ts = level, ts_i
-            break
+        is_new_edge = (close_i < window_level if right == "C"
+                       else close_i > window_level)
+        if is_new_edge:
+            level, edge_ts = window_level, ts_i
+            active = True
+        elif active:
+            still_beyond = (close_i < level if right == "C"
+                            else close_i > level)
+            if not still_beyond:
+                active = False
 
-    newest_ts, newest_close = usable[-1]
-    if edge_level is None:
+    newest_ts, _ = usable[-1]
+    if level is None:
         return TrendVerdict(
             False, bar_ts=newest_ts,
             reason="no adverse edge on any closed bar since entry")
 
-    still_beyond = (newest_close < edge_level if right == "C"
-                    else newest_close > edge_level)
-    if not still_beyond:
+    if not active:
         return TrendVerdict(
             False, bar_ts=newest_ts,
-            reason=f"TR-DON({window_n}) adverse edge at {edge_level:.4f} "
+            reason=f"TR-DON({window_n}) adverse edge at {level:.4f} "
                    f"on {edge_ts}, recovered")
     return TrendVerdict(
         True, bar_ts=newest_ts,
-        reason=f"TR-DON({window_n}) adverse edge at {edge_level:.4f} "
+        reason=f"TR-DON({window_n}) adverse edge at {level:.4f} "
                f"on {edge_ts}, still holding")
 
 
@@ -1393,7 +1504,7 @@ def should_exit(
     #    `rules.trend_mode == "act"`. `"shadow"` computes the same verdict for
     #    measurement elsewhere and never reaches here with an effect.
     #
-    #    Three independent conditions, all required, because this is the one
+    #    Four independent conditions, all required, because this is the one
     #    exit in the module that is allowed to give a position more time
     #    implicitly (by not firing) as well as less:
     #      (a) the bar is closed -- at least `trend_bar_interval_s` seconds
@@ -1403,33 +1514,67 @@ def should_exit(
     #          in (CLAUDE.md section 5);
     #      (b) the bar is at or after this position's own entry -- a cross
     #          before the position existed is not a signal on it;
-    #      (c) the position is presently in profit **net of its own sale**
-    #          (design section 3.3 point 3): `(fire_price - entry_price) *
+    #      (c) `sellable` -- the price this position can actually be sold at
+    #          -- is present and usable. Design section 3.3 point 3 defines
+    #          the profit check on `sellable`, not on `mark`/`fire_price`:
+    #          unlike STOP and TRAIL (which fall back to the mark rather than
+    #          refuse to fire at all, because firing late on a stale mark is
+    #          worse than firing on it), TREND is optional and profit-only,
+    #          so there is no case where it must fire on a price nobody bid.
+    #          A caller with no sellable price gets TREND withheld, never
+    #          priced at the mid -- unknown is not zero (CLAUDE.md section
+    #          2). See ``test_the_trend_exit_priced_the_sale_at_a_mid_nobody_bid``.
+    #      (d) the position is presently in profit **net of its own sale**
+    #          (design section 3.3 point 3): `(sellable - entry_price) *
     #          100 * qty - exit_fees > 0`, not the raw `stop_change`
     #          fraction STOP and TRAIL use. Round-trip friction runs $15-46
     #          a contract (CLAUDE.md section 4), so a gross cent of profit
     #          is not necessarily a real one; a missing `exit_fees` is never
-    #          read as free (unknown is not zero) and falls back to the
-    #          conservative `trend_exit_fees_assumed`, scaled by `qty`. The
-    #          measured record on the loss side is 0 wins in 6 stops (F10);
-    #          a trend exit there -- gross or net -- would be a second stop
-    #          on the same noise, which design decision D2 explicitly rules
-    #          out for `act` mode.
+    #          read as free (unknown is not zero). It falls back to
+    #          `trend_exit_fees_assumed` if a caller set that explicitly, or
+    #          otherwise is resolved here, lazily, from `tbot.broker.fees`,
+    #          keyed on **this cycle's own market date**
+    #          (`tbot.compute.timeto.market_date(now)`, CLAUDE.md section 1
+    #          -- never `dt.date.today()`, which is the host clock's date
+    #          and can be a different calendar day from the market's for
+    #          hours around every UTC midnight). If that resolution raises
+    #          (a NaN or negative configured commission), the fee is unknown
+    #          and TREND is withheld rather than priced at a guessed number
+    #          -- see `_default_trend_exit_fee`,
+    #          `test_the_trend_fee_used_the_host_date_not_the_market_date`
+    #          and `test_a_nan_commission_stopped_the_bot_from_importing`.
+    #          The measured record on the loss side is 0 wins in 6 stops
+    #          (F10); a trend exit there -- gross or net -- would be a
+    #          second stop on the same noise, which design decision D2
+    #          explicitly rules out for `act` mode.
     if (r.trend_mode == "act" and trend_verdict is not None
             and trend_verdict.fired and trend_verdict.bar_ts is not None
             and now >= trend_verdict.bar_ts
                 + dt.timedelta(seconds=r.trend_bar_interval_s)
-            and trend_verdict.bar_ts >= opened_at):
-        fees = (exit_fees if (exit_fees is not None and math.isfinite(exit_fees)
-                              and exit_fees >= 0)
-               else r.trend_exit_fees_assumed * max(qty, 1))
-        net_profit = (fire_price - entry_price) * 100.0 * qty - fees
-        if net_profit > 0:
-            return ExitDecision(
-                ExitReason.TREND,
-                f"{trend_verdict.reason}, net ${net_profit:,.2f} after "
-                f"${fees:,.2f} assumed exit fees "
-                f"({stop_change:+.0%} gross on the {basis})")
+            and trend_verdict.bar_ts >= opened_at
+            and sellable is not None and math.isfinite(sellable)
+            and sellable > 0.0):
+        if exit_fees is not None and math.isfinite(exit_fees) and exit_fees >= 0:
+            fees: float | None = exit_fees
+        elif r.trend_exit_fees_assumed is not None:
+            fees = r.trend_exit_fees_assumed * max(qty, 1)
+        else:
+            try:
+                fees = _default_trend_exit_fee(market_date(now)) * max(qty, 1)
+            except Exception:
+                # Unresolvable -- a NaN or negative configured commission,
+                # or any other failure inside fees.py. Unknown is not zero:
+                # this must withhold TREND, never price it at a guessed
+                # (possibly free) fee.
+                fees = None
+        if fees is not None:
+            net_profit = (sellable - entry_price) * 100.0 * qty - fees
+            if net_profit > 0:
+                return ExitDecision(
+                    ExitReason.TREND,
+                    f"{trend_verdict.reason}, net ${net_profit:,.2f} after "
+                    f"${fees:,.2f} assumed exit fees "
+                    f"({stop_change:+.0%} gross on the {basis})")
 
     # 8. Decay. The reason this module leads with time rather than price.
     #
