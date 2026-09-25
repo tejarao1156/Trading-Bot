@@ -59,6 +59,10 @@ class ReadingRow:
     direction: str
     confidence: float | None
     spot_at: float | None
+    spot_source: str | None
+    """The chain-router source `spot_at` came from. Carried so `resolve_reading`
+    can refuse to grade against a DIFFERENT cycle's winning source -- see its
+    docstring."""
     horizon_min: float
     resolve_after: dt.datetime
 
@@ -222,8 +226,8 @@ def due_readings(conn: sqlite3.Connection, now: dt.datetime,
     # comparison did to the first live session.
     cutoff = now.astimezone(dt.UTC) if now.tzinfo else now.replace(tzinfo=dt.UTC)
     rows = conn.execute(
-        "SELECT id, cycle_at, tag, direction, confidence, spot_at, horizon_min,"
-        " resolve_after FROM signal_reading WHERE resolved = 0"
+        "SELECT id, cycle_at, tag, direction, confidence, spot_at, spot_source,"
+        " horizon_min, resolve_after FROM signal_reading WHERE resolved = 0"
         " AND resolve_after <= ? ORDER BY resolve_after LIMIT ?",
         (cutoff.isoformat(), int(limit))).fetchall()
     # The floor that was missing, applied in Python for the reason spelled out
@@ -240,6 +244,7 @@ def due_readings(conn: sqlite3.Connection, now: dt.datetime,
             tag=str(r["tag"]), direction=str(r["direction"]),
             confidence=None if r["confidence"] is None else float(r["confidence"]),
             spot_at=None if r["spot_at"] is None else float(r["spot_at"]),
+            spot_source=r["spot_source"],
             horizon_min=float(r["horizon_min"]),
             resolve_after=dt.datetime.fromisoformat(r["resolve_after"])))
     return out
@@ -252,8 +257,27 @@ def resolve_reading(conn: sqlite3.Connection, row: ReadingRow, *,
     An unreadable spot leaves the row unresolved rather than marking it wrong.
     Scoring a prediction against a missing price would quietly convert a feed
     outage into evidence about a signal.
+
+    **The bug this also guards against.** The chain router re-picks its
+    winning source every cycle, and can win a different one between the cycle
+    that recorded this claim's `spot_at` (`row.spot_source`) and the cycle
+    that is about to grade it against `spot_now` (`source`) -- a reading
+    recorded on `cboe_delayed` graded against `nasdaq_chain`'s book. Two
+    sources' books are not the same snapshot: one can be measurably behind the
+    other, so the realised move written into `signal_reading.correct` -- the
+    exact record the learned win rate is built from -- would be partly a
+    source-to-source gap rather than the market's actual move. CLAUDE.md is
+    explicit: "never mix sources inside one snapshot". When both the recorded
+    and the grading source are known and differ, the row is left unresolved,
+    exactly like a missing price: a later cycle back on the SAME source can
+    still settle it honestly, and `expire_stale_readings` closes it out
+    unscored, never as a loss, if none ever does. A row with no recorded
+    source (written before this field existed, or by a caller that cannot name
+    one) has nothing to compare, so it grades exactly as it always did.
     """
     if spot_now is None or spot_now <= 0 or not row.spot_at:
+        return False
+    if row.spot_source and source and row.spot_source != source:
         return False
     move = (float(spot_now) - row.spot_at) / row.spot_at
     if move == 0.0:
@@ -335,13 +359,22 @@ def score_by_tag(conn: sqlite3.Connection, *, market_date: dt.date | None = None
     # every reading an outage swallowed would be counted as a LOSS, which is
     # the poisoning this whole change exists to prevent, arriving by the other
     # door.
+    # The shared connection is opened `check_same_thread=False`: the trading
+    # loop writes `signal_reading` rows on its worker thread while a dashboard
+    # request (`/api/learning` -> `learned_rates` -> here) runs on a threadpool
+    # thread. `db.write_lock()`'s docstring makes it mandatory for "every
+    # writer AND every reader" of that connection -- this read was the fourth
+    # instance of the same unlocked-reader defect the ledger join and trades
+    # readers were fixed for on 2026-09-14; see
+    # test_score_by_tag_read_the_shared_connection_outside_the_write_lock.py.
     where, args = "WHERE resolved = 1 AND correct IS NOT NULL", []
     if market_date is not None:
         where += " AND market_date = ?"
         args.append(market_date.isoformat())
-    rows = conn.execute(
-        f"SELECT tag, cycle_at, horizon_min, correct FROM signal_reading "
-        f"{where} ORDER BY tag, cycle_at", args).fetchall()
+    with write_lock():
+        rows = conn.execute(
+            f"SELECT tag, cycle_at, horizon_min, correct FROM signal_reading "
+            f"{where} ORDER BY tag, cycle_at", args).fetchall()
 
     by_tag: dict[str, list[tuple[dt.datetime, float, int]]] = {}
     for r in rows:
