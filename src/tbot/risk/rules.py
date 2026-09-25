@@ -640,9 +640,29 @@ def r10_event_guard(intent: OrderIntent, ctx: RuleContext) -> Verdict:
             by_expiry.setdefault(e, iv)
         own_iv = by_expiry.get(front)
         if own_iv is not None:
-            behind = sorted(iv for e, iv in curve if e > front)
+            # Sorted by EXPIRY, not by IV: the baseline is what is priced on
+            # the next three expiries behind the candidate, matching both this
+            # rule's own docstring and `Engine._term_structure`. Sorting the
+            # bare IVs instead (dropping the expiry) picked the three LOWEST
+            # prints anywhere on the curve -- a single far-dated, illiquid
+            # low-IV strike dragged the baseline down and manufactured a kink
+            # against every nearer candidate. See
+            # test_r10_baselined_on_the_lowest_ivs_not_the_next_expiries.
+            #
+            # Counted by DISTINCT EXPIRY, not by curve entry: built from
+            # `by_expiry` above, which already collapsed the curve to one
+            # reading per expiry (first one seen), so two readings for the
+            # same expiry occupy one slot here, not two. `_term_structure`
+            # emits exactly one entry per expiry today, so this changes
+            # nothing in production -- it guards the rule against a future
+            # producer that emits more than one reading for an expiry, where
+            # "the next three" must still mean three expiries, not three
+            # prints. See
+            # test_duplicate_readings_for_one_expiry_counted_as_three_expiries.
+            behind = sorted(((e, iv) for e, iv in by_expiry.items() if e > front),
+                            key=lambda pair: pair[0])
             if len(behind) >= 2:
-                own_baseline = statistics.median(behind[:3])
+                own_baseline = statistics.median(iv for _, iv in behind[:3])
                 own_kink = own_iv - own_baseline
                 if own_kink >= threshold:
                     return Verdict.fail(
