@@ -58,6 +58,7 @@ from tbot.storage.db import (
 log = logging.getLogger(__name__)
 
 __all__ = [
+    "PROTECTIVE_EVENT_TYPES",
     "RESIDUAL_COLUMNS",
     "TOUCH_RULE",
     "TouchSettlement",
@@ -66,11 +67,14 @@ __all__ = [
     "fill_residuals",
     "limit_placed_by_us",
     "load_fills",
+    "next_protective_generation",
     "order_key_for",
+    "protective_base_key",
     "rebuild_portfolio",
     "record_account_snapshot",
     "record_decision",
     "record_order",
+    "record_protective_event",
     "record_rejection",
     "residual_of",
     "residual_summary",
@@ -396,6 +400,28 @@ def order_key_for(conn: sqlite3.Connection, order_id: str) -> str | None:
     ``Portfolio.apply_fill`` and the ``ON CONFLICT DO NOTHING`` on
     ``fill.idempotency_key`` both refuse it as already present.
 
+    **A protective stop's order id resolves to its base key, not its raw
+    row.** DESIGN-exits-v2.md §1.2: a generation's lifecycle writes several
+    ``order_events`` rows under one ``order_id`` (created, accepted, replaced
+    zero or more times, then cancelled or filled), each with its own
+    ``idempotency_key`` so the ratchet's history survives. ``ORDER BY seq
+    LIMIT 1`` picks whichever of those happens to be recorded first for this
+    id -- ordinarily ``created``, but a bot that came back up after the venue
+    had already moved the order on (§1.4's UNKNOWN handling) may have only a
+    later event on file. Returning that row's own ``idempotency_key`` as-is
+    would book the fill under a key that names one *event*
+    (``protect|…|g0:replaced:2026-09-24T14:03:00+00:00``) rather than the
+    *generation* -- unique to that one row, useless for de-duplicating a fill
+    discovered again next cycle. So a protective row is detected by its
+    payload's ``"kind": "protective"`` and the generation's stable base key
+    (:func:`protective_base_key`) is rebuilt from the payload's own ``occ``,
+    ``opened_at`` and ``gen`` instead -- the same three values every event of
+    that generation was written with, so it does not matter which one this
+    query happened to land on. That is what lets a stop that filled while the
+    process was down resolve to a **known** key here rather than falling
+    through to ``engine.VENUE_FILL_KEY_PREFIX`` and being booked as if it
+    were a stranger's order.
+
     ``None`` means this ledger has never heard of the order, which is a real
     answer: the fill is genuinely new and gets a venue-anchored key of its own.
 
@@ -409,14 +435,246 @@ def order_key_for(conn: sqlite3.Connection, order_id: str) -> str | None:
     # Taking a lock raises nothing, so the raise contract above is unchanged.
     with write_lock():
         row = conn.execute(
-            "SELECT idempotency_key FROM order_events WHERE order_id = ? "
-            "ORDER BY seq LIMIT 1",
+            "SELECT idempotency_key, payload_json, venue FROM order_events "
+            "WHERE order_id = ? ORDER BY seq LIMIT 1",
             (order_id,),
         ).fetchone()
     if row is None:
         return None
-    key = row["idempotency_key"] if not isinstance(row, tuple) else row[0]
-    return str(key) if key else None
+    if isinstance(row, tuple):
+        key, payload_json, venue = row[0], row[1], row[2]
+    else:
+        key = row["idempotency_key"]
+        payload_json = row["payload_json"]
+        venue = row["venue"]
+    if not key:
+        return None
+    key = str(key)
+    try:
+        data = json.loads(payload_json) if payload_json else {}
+    except (TypeError, ValueError):
+        data = {}
+    if isinstance(data, dict) and data.get("kind") == "protective" and venue:
+        try:
+            opened_at = dt.datetime.fromisoformat(str(data["opened_at"]))
+            base = protective_base_key(str(venue), str(data["occ"]),
+                                       opened_at, int(data["gen"]))
+        except (KeyError, TypeError, ValueError):
+            pass
+        else:
+            return base
+    return key
+
+
+# --------------------------------------------- protective stop lifecycle (G-D)
+#
+# DESIGN-exits-v2.md §1.2. Every write-ahead, acceptance, ratchet, cancel and
+# fill of a resting protective stop is one event here, keyed on the
+# generation's own base key -- never the fill/entry namespace above, and
+# never blended with it, because a protective row answers "what is resting on
+# this lot" and an entry/exit row answers "what did this desk decide to buy
+# or sell", and CLAUDE.md is explicit that tiers are never blended.
+
+PROTECTIVE_EVENT_TYPES = frozenset({
+    "created", "accepted", "replaced", "cancel_requested", "cancelled",
+    "filled",
+})
+"""The protective lifecycle's own vocabulary -- a subset of the ``order_events``
+CHECK list (``_EVENT_TYPES`` below), because a protective stop is never
+``submitted``, ``partially_filled``, ``rejected`` or ``expired`` in this
+desk's own words: the venue speaks those, but the engine's write-ahead speaks
+only the six verbs §1.2 names.
+"""
+
+_PROTECTIVE_REPEATABLE = frozenset({"replaced", "cancel_requested"})
+"""Event types a single generation may legitimately write more than once.
+
+A stop ratchets many times over a lot's life, and a cancel may be re-asked
+every cycle until it is confirmed (§1.5). ``created``, ``accepted``,
+``cancelled`` and ``filled`` are each, by construction, a fact about a
+generation that becomes true at most once.
+"""
+
+
+def protective_base_key(venue: str, occ_symbol: str, opened_at: dt.datetime,
+                        gen: int) -> str:
+    """The natural key namespace for one generation of a lot's protective stop.
+
+    ``protect|{venue}|{occ_symbol}|{opened_at.isoformat()}|g{gen}`` -- the
+    same digest *shape* as ``base.protective_client_order_id(venue, occ,
+    opened_at, gen)``, deliberately not the same string. The venue's id is a
+    one-way SHA-256 hash, chosen there so no order carries a price or a size
+    in its identifier (§1.2); it cannot be read back into ``(venue, occ,
+    opened_at, gen)`` after a restart. This string is built from exactly
+    those four values instead, so it needs no lookup and no digest -- every
+    ``record_protective_event`` row for this generation carries
+    ``idempotency_key = "{base}:{event_type}[:{occurred_at}]"``, and a fill
+    discovered on this generation's order id is booked under
+    ``"{base}:{leg}"``, the same ``"{key}:{leg}"`` shape :func:`record_order`
+    already uses for an entry or an exit.
+
+    ``opened_at`` must be timezone-aware, for the same reason
+    ``protective_client_order_id`` requires it: the digest -- and this string
+    -- is of the *spelling* ``isoformat()`` produces, and a naive stamp that
+    is later read back as Eastern would spell differently and silently name
+    a second generation for the same lot.
+    """
+    if opened_at.tzinfo is None:
+        raise ValueError(
+            f"protective_base_key: opened_at must be timezone-aware, got "
+            f"{opened_at!r}")
+    return f"protect|{venue}|{occ_symbol}|{opened_at.isoformat()}|g{int(gen)}"
+
+
+def record_protective_event(conn: sqlite3.Connection, *, venue: str,
+                            occ_symbol: str, opened_at: dt.datetime,
+                            gen: int, event_type: str, order_id: str,
+                            occurred_at: dt.datetime,
+                            stop: float | None = None,
+                            limit: float | None = None,
+                            qty: int | None = None,
+                            high_water_mark: float | None = None) -> bool:
+    """One event in a protective stop's lifecycle. Idempotent; never raises.
+
+    **Write-ahead.** The caller writes ``event_type="created"`` under the
+    client order id it is *about to* send, before ``place_order`` is called
+    (§1.2). A crash between this write and the send only burns a generation
+    number -- :func:`next_protective_generation` counts ``created`` rows, not
+    ``accepted`` ones, so a generation the venue never got to confirm still
+    counts as used and is never reissued under an id the venue may already
+    hold (F3: a client order id "must be unique per account").
+
+    **The natural key.** ``occurred_at`` is required, deliberately with no
+    ``datetime.now()`` fallback inside this function: it is the caller's own
+    decision instant, and *retrying the identical decision* must produce the
+    identical key. For ``created``, ``accepted``, ``cancelled`` and
+    ``filled`` -- each true of a generation at most once -- the key is
+    ``"{base}:{event_type}"`` and a retry with a different ``occurred_at``
+    still collapses, because none of those can honestly happen twice. For
+    ``replaced`` and ``cancel_requested`` -- which a ratchet or a stuck
+    cancel legitimately repeats -- ``occurred_at`` joins the key, so a retry
+    of *this* attempt collapses onto it while the *next* ratchet, a genuinely
+    new fact with its own timestamp, is not silently absorbed into the first.
+    A key built from ``seq`` instead would get this backwards: ``seq`` is
+    reassigned fresh on every call (see below), so a bare retry -- same
+    event, same instant -- would mint a new row every time it was retried,
+    which is the literal "wrote one event twice" this exists to prevent.
+
+    **The row's own ``seq``** is ``1 + MAX(seq)`` already recorded for this
+    ``order_id``, read and written under one savepoint so a concurrent
+    caller on the same connection can never compute the same value twice.
+    When the insert is a no-op (idempotency conflict), the computed ``seq``
+    is simply unused -- ``order_events`` does not require it to be gapless,
+    only unique per order id.
+
+    **The payload** carries ``kind: "protective"`` plus ``occ``,
+    ``opened_at`` and ``gen`` -- the three values :func:`order_key_for` and
+    :func:`next_protective_generation` read back, so both are pure functions
+    of what is on disk rather than of anything held only in process memory --
+    and ``stop``, ``limit``, ``qty``, with ``high_water_mark`` added only
+    when the caller passes one (a ratchet's payload; a cancel's does not need
+    it). Every reader that scans ``order_events`` generically (today,
+    :func:`backfill_fill_limits`) must skip a row whose ``kind`` is
+    ``"protective"`` rather than trust that its own keys never collide with
+    an entry order's -- the guard is on ``kind``, not on today's field names.
+    """
+    if event_type not in PROTECTIVE_EVENT_TYPES:
+        raise ValueError(f"not a protective event type: {event_type!r}")
+    if occurred_at.tzinfo is None:
+        raise ValueError(
+            "record_protective_event: occurred_at must be timezone-aware, "
+            f"got {occurred_at!r}")
+    base = protective_base_key(venue, occ_symbol, opened_at, gen)
+    if event_type in _PROTECTIVE_REPEATABLE:
+        idempotency_key = f"{base}:{event_type}:{occurred_at.isoformat()}"
+    else:
+        idempotency_key = f"{base}:{event_type}"
+    payload: dict[str, object] = {
+        "kind": "protective",
+        "occ": occ_symbol,
+        "opened_at": opened_at.isoformat(),
+        "gen": int(gen),
+        "stop": stop,
+        "limit": limit,
+        "qty": qty,
+    }
+    if high_water_mark is not None:
+        payload["high_water_mark"] = high_water_mark
+    now = utcnow_iso()
+    try:
+        with write_lock(), _atomic(conn, "record_protective_event"):
+            row = conn.execute(
+                "SELECT COALESCE(MAX(seq), -1) FROM order_events "
+                "WHERE order_id = ?", (order_id,),
+            ).fetchone()
+            seq = int(row[0]) + 1
+            conn.execute(
+                """INSERT INTO order_events
+                     (order_id, seq, event_type, payload_json, occurred_at,
+                      recorded_at, idempotency_key, venue)
+                   VALUES (?,?,?,?,?,?,?,?)
+                   ON CONFLICT(idempotency_key) DO NOTHING""",
+                (order_id, seq, event_type, json.dumps(payload, default=str),
+                 occurred_at.isoformat(), now, idempotency_key, venue),
+            )
+        return True
+    except sqlite3.Error as exc:
+        log.warning("protective event not recorded: %s", exc)
+        return False
+
+
+def next_protective_generation(conn: sqlite3.Connection, venue: str,
+                               occ_symbol: str,
+                               opened_at: dt.datetime) -> int:
+    """1 + the highest generation this ledger has write-ahead recorded for this lot.
+
+    Counts only ``created`` rows, never ``accepted`` -- see
+    :func:`record_protective_event`'s write-ahead note. A generation whose
+    write landed but whose venue confirmation never came back (the process
+    died between the two, or the read that would confirm it came back
+    UNKNOWN) must still be treated as used: the id
+    ``base.protective_client_order_id(venue, occ, opened_at, gen)`` computes
+    for it is a pure function of those four values, so a restart that forgot
+    the placement would recompute the exact same id and offer it to the venue
+    a second time -- the collision F3 exists to prevent. Counting
+    ``accepted`` rows instead would make that crash window the moment a
+    generation number quietly becomes reusable, which is the mistake this
+    function exists to not make.
+
+    Reads ``order_events`` directly on every call, never a counter held in
+    process memory, because the memory is exactly what a restart does not
+    have.
+
+    0 when this lot has never had a protective stop.
+    """
+    if opened_at.tzinfo is None:
+        raise ValueError(
+            "next_protective_generation: opened_at must be timezone-aware, "
+            f"got {opened_at!r}")
+    opened_iso = opened_at.isoformat()
+    with write_lock():
+        rows = conn.execute(
+            "SELECT payload_json FROM order_events "
+            "WHERE event_type = 'created' AND venue = ?", (venue,),
+        ).fetchall()
+    highest = -1
+    for row in rows:
+        payload = row[0] if isinstance(row, tuple) else row["payload_json"]
+        try:
+            data = json.loads(payload) if payload else {}
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(data, dict) or data.get("kind") != "protective":
+            continue
+        if (data.get("occ") != occ_symbol
+                or data.get("opened_at") != opened_iso):
+            continue
+        try:
+            gen = int(data["gen"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        highest = max(highest, gen)
+    return highest + 1
 
 
 _EVENT_TYPES = frozenset({
@@ -835,6 +1093,17 @@ def backfill_fill_limits(conn: sqlite3.Connection) -> int:
             data = {}
         if not isinstance(data, dict):
             data = {}
+        # G-D reader audit (DESIGN-exits-v2.md §1.2): a protective stop's row
+        # is never an entry order and its "limit" is not "the limit an entry
+        # was placed at" -- it is where the resting sell was set, which is a
+        # different number for a different reason. The guard is on `kind`,
+        # not on the two payloads happening to use different field names
+        # today: `data.get("limit_price")` would return `None` for a
+        # protective row as things are spelled now, but a reader that relies
+        # on that is one field rename away from reading a stop's resting
+        # price as if it were what this desk offered on an entry.
+        if data.get("kind") == "protective":
+            continue
         meta = data.get("meta")
         if isinstance(meta, dict) and meta.get("reconciled"):
             offered[order_id] = None

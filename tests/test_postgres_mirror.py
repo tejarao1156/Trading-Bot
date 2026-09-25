@@ -63,11 +63,13 @@ def test_the_real_schema_translates_without_leftovers():
     import pathlib
     src = pathlib.Path("src/tbot/storage/schema.sql")
     out = to_postgres_schema(src.read_text())
-    # Twelve tables with an `INTEGER PRIMARY KEY AUTOINCREMENT` id: eleven, plus
-    # `signal_reading` (tbot.storage.signal_reading), which holds the graded
-    # directional claims that let a bot making three round trips a day still
-    # gather hundreds of independent observations from one session.
-    assert out.count("BIGSERIAL") == 12
+    # Thirteen tables with an `INTEGER PRIMARY KEY AUTOINCREMENT` id: eleven,
+    # plus `signal_reading` (tbot.storage.signal_reading), which holds the
+    # graded directional claims that let a bot making three round trips a day
+    # still gather hundreds of independent observations from one session, and
+    # `exit_shadow` (DESIGN-exits-v2.md §3.5), which holds what the trend exit
+    # would have sold before it is ever allowed to act on it.
+    assert out.count("BIGSERIAL") == 13
     assert "PRAGMA" not in out and "AUTOINCREMENT" not in out
     assert not [ln for ln in out.splitlines()
                 if " REAL " in ln or ln.rstrip().endswith(" REAL")]

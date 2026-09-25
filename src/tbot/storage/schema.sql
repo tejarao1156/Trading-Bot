@@ -546,6 +546,73 @@ CREATE INDEX IF NOT EXISTS ix_shadow_pending
 CREATE INDEX IF NOT EXISTS ix_shadow_market_date
     ON shadow_prediction(market_date);
 
+-- ----------------------------------------------------- exits v2: trend shadow
+-- What the trend exit (`risk.exits.should_exit(trend=...)`) WOULD have sold,
+-- on every closed bar the rule fires on, whether or not `exit_trend_mode` is
+-- armed to act on it. See docs/audit/DESIGN-exits-v2.md §3.5.
+--
+-- `exit_trend_mode` has three settings and this table is the gate between the
+-- last two: `off` writes nothing here at all; `shadow` writes one row every
+-- cycle the verdict would fire and takes no action; `act` refuses to arm
+-- (config default stays `shadow`) until at least 30 of these rows have
+-- RESOLVED -- CLAUDE.md's sample floor ("Nothing adapts below its sample
+-- floor"), enforced by counting `resolved = 1` rather than trusted to
+-- whatever counts every row including the ones still open.
+--
+-- **Natural key: (venue, occ_symbol, opened_at, rule, bar_ts).** Venue is in
+-- the key, not decoration -- DESIGN-exits-v2.md §8 names this explicitly
+-- ("trend shadow rows ... per venue in the key"), because a would-fire
+-- verdict is a claim about what one specific venue's book would have done on
+-- that bar, and two venues computing the same rule on the same bar are two
+-- observations, never one (CLAUDE.md: "never mix sources inside one
+-- snapshot"). `rule` carries the variant along with the rule name (e.g.
+-- "TR-DON(10)" versus "TR-DON(10)+loss_cut", §3.3/§10 D2): the profit-only
+-- rule and its loss-cut sibling are computed on the same bar for the same
+-- position and must never collapse into one row -- CLAUDE.md is explicit
+-- that data provenance travels with every result and tiers are never
+-- blended, and a profit-only verdict is not the same finding as a loss-cut
+-- one just because they shared an instant.
+--
+-- Idempotent on that key, `ON CONFLICT DO NOTHING` exactly like
+-- `order_events`: the same cycle re-evaluating the same closed bar for a
+-- position that has not yet resolved writes nothing a second time.
+--
+-- **Unresolved until the position actually closes.** `resolved_at`,
+-- `would_exit_price` and the `pnl_*` columns stay NULL until then, and the
+-- shadow exit is priced on the bar AFTER the one the verdict fired on, never
+-- the firing bar's own close -- the same same-bar-fill mistake CLAUDE.md
+-- names for every backtest here ("signals fire on a bar's close and fill on
+-- the next"). A row is a real observation, priced against what the market
+-- actually did next, never a promise about what the rule would have gotten.
+--
+-- Point-in-time gated like every lesson this project keeps (CLAUDE.md §5): a
+-- row counts toward the 30-observation floor only once `resolved = 1`, so
+-- `act` cannot arm on verdicts the position has not yet lived through.
+CREATE TABLE IF NOT EXISTS exit_shadow (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    venue             TEXT NOT NULL,
+    occ_symbol        TEXT NOT NULL,
+    opened_at         TEXT NOT NULL,           -- ISO8601, tz-aware; the lot's key
+    rule              TEXT NOT NULL,           -- e.g. "TR-DON(10)", "...+loss_cut"
+    bar_ts            TEXT NOT NULL,           -- the closed bar the verdict fired on
+    signal_at         TEXT NOT NULL,           -- the cycle clock that took the verdict
+    avg_cost          REAL NOT NULL,           -- the lot's entry, for the shadow P&L
+    qty               INTEGER NOT NULL,
+    would_exit_at     TEXT,                    -- the NEXT observation, never the firing bar
+    would_exit_price  REAL,                    -- priced at that observation's bid
+    resolved          INTEGER NOT NULL DEFAULT 0,
+    resolved_at       TEXT,                    -- when the position actually closed
+    exit_reason       TEXT,                    -- how the position actually closed
+    pnl_dollars       REAL,
+    pnl_pct           REAL,
+    recorded_at       TEXT NOT NULL,
+    UNIQUE (venue, occ_symbol, opened_at, rule, bar_ts)
+);
+CREATE INDEX IF NOT EXISTS ix_exit_shadow_pending
+    ON exit_shadow(resolved);
+CREATE INDEX IF NOT EXISTS ix_exit_shadow_rule
+    ON exit_shadow(rule, resolved);
+
 -- Every Databento request that could be billed, and what it cost.
 --
 -- The operator's grant is $125 of credit and the instruction was to stop
