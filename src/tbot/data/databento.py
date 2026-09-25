@@ -57,6 +57,14 @@ Arming is a host action, exactly as it is for the venue adapter
 (``broker/webull.py``): ``TBOT_ALLOW_DATABENTO`` is read from the environment
 **as it was before** ``load_dotenv`` ran, so a key sitting in ``.env`` can never
 by itself start spending the operator's money on an unattended restart.
+``databento_cli._open`` reads it as the first thing it does, before its own
+``load_dotenv()`` call, so the verdict cannot depend on what order the rest of
+that function is written in. And unlike the ceiling, that verdict used to stop
+at the CLI: :meth:`DatabentoClient.billable` never checked it, so a caller
+that built this class directly -- skipping the CLI's check entirely, not just
+reordering it -- spent regardless of the host's answer. ``billable`` now
+refuses whenever it was constructed with ``armed=False``, so the property
+holds at the one door, not only at the one script that happens to check first.
 """
 
 from __future__ import annotations
@@ -275,13 +283,27 @@ class DatabentoClient:
     ``cache_dir`` makes a repeated query free -- which matters more than it
     sounds, because developing a backfill means running it more than once and
     the vendor bills every time.
+
+    ``armed`` decides whether :meth:`billable` may spend. ``None`` (the
+    default, and the value every caller passed before this parameter existed)
+    leaves the door unguarded: ``_status`` and ``_price`` build a client only
+    to read the ledger or call the free ``estimate_usd``, never ``billable``,
+    so they have no arming verdict to report, and a caller that stubs
+    ``_get`` to test the ceiling has no host to speak for either. ``False``
+    refuses every ``billable`` call with :class:`DatabentoUnavailable`, at
+    the one door itself, rather than trusting every present and future caller
+    to check ``allow_databento`` before reaching it -- see the "one door"
+    paragraph above, which this makes true of arming as well as the ceiling.
+    ``databento_cli._open`` computes it once, from the environment as it
+    stood before ``load_dotenv`` ran, and passes it here.
     """
 
     def __init__(self, conn: sqlite3.Connection, *, budget_usd: float,
                  key: str | None = None, cache_dir: str | Path | None = None,
                  env: Mapping[str, str] | None = None,
                  margin: float = DEFAULT_MARGIN,
-                 timeout_s: float = 120.0) -> None:
+                 timeout_s: float = 120.0,
+                 armed: bool | None = None) -> None:
         self._conn = conn
         self._budget = float(budget_usd)
         self._margin = float(margin)
@@ -290,6 +312,7 @@ class DatabentoClient:
         self._cache = Path(cache_dir) if cache_dir else None
         if self._cache is not None:
             self._cache.mkdir(parents=True, exist_ok=True)
+        self._armed = armed
 
     # ---------------------------------------------------------- reporting
     def summary(self) -> SpendSummary:
@@ -406,6 +429,12 @@ class DatabentoClient:
         """
         if endpoint in FREE_ENDPOINTS:
             raise ValueError(f"{endpoint} is free; call `free` instead")
+        if self._armed is False:
+            raise DatabentoUnavailable(
+                "not armed on this host: TBOT_ALLOW_DATABENTO must be truthy "
+                "in the real process environment, not merely in .env -- see "
+                "`allow_databento`. Refused before touching the cache, the "
+                "ledger or the vendor.")
 
         cached = self._cached(endpoint, params)
         if cached is not None:

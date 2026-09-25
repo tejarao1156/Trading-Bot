@@ -45,11 +45,32 @@ CACHE_DIRNAME = "databento_cache"
 VENDOR_HTTP_ERROR = 5
 
 
-def _open(config: dict[str, Any]) -> tuple[Any, DatabentoClient]:
+def _open(config: dict[str, Any]) -> tuple[Any, DatabentoClient, bool]:
+    """Open the ledger and build the client, and say whether this host is armed.
+
+    Was: the arming check lived in ``_fetch``, run *before* this function was
+    called, purely because that was the order the two statements happened to
+    be written in. Nothing stopped a later edit moving ``_open(config)`` above
+    the check, or adding a caller that built ``DatabentoClient`` straight from
+    ``status``'s or ``price``'s import of it -- either one would have read
+    ``os.environ`` *after* ``load_dotenv()`` below had merged ``.env`` into
+    it, so a key sitting only in the operator's file would have started
+    arming spend on an unattended restart. See
+    ``tests/test_databento_spending_armed_by_line_order_alone.py``.
+
+    The fix is to make the property hold by construction rather than by
+    caution: the verdict is read here, as the first thing this function does,
+    in the same breath as the ``load_dotenv()`` call it must precede -- so no
+    reordering of *callers* can put them the wrong way round, only editing
+    this function itself could. It is threaded into the client too
+    (``armed=``), so ``billable`` itself refuses regardless of what the
+    caller remembered to check.
+    """
     from pathlib import Path
 
     from tbot.storage.postgres import load_dotenv
 
+    armed = allow_databento(os.environ)
     load_dotenv()
     conn = connect(config["sqlite_path"])
     migrate(conn)
@@ -57,12 +78,13 @@ def _open(config: dict[str, Any]) -> tuple[Any, DatabentoClient]:
         conn,
         budget_usd=float(config["databento_budget_usd"]),
         cache_dir=Path(config["data_dir"]) / CACHE_DIRNAME,
+        armed=armed,
     )
-    return conn, client
+    return conn, client, armed
 
 
 def _status(config: dict[str, Any], _args: argparse.Namespace) -> int:
-    conn, _ = _open(config)
+    conn, _, _ = _open(config)
     s = summarise_spend(conn, float(config["databento_budget_usd"]))
     print(s.describe())
     for row in conn.execute(
@@ -94,7 +116,7 @@ def _price(config: dict[str, Any], args: argparse.Namespace) -> int:
     an over-committed ledger reads as "$0.0000 <= $0.0000, affordable" here
     while ``already + 0 > budget`` refuses it there.
     """
-    conn, client = _open(config)
+    conn, client, _ = _open(config)
     params = timeseries_params(args.dataset, args.symbols, args.schema,
                                args.start, args.end, stype_in=args.stype_in)
     params.pop("encoding")
@@ -118,14 +140,20 @@ def _price(config: dict[str, Any], args: argparse.Namespace) -> int:
 
 
 def _fetch(config: dict[str, Any], args: argparse.Namespace) -> int:
-    """The only subcommand that can spend money."""
-    if not allow_databento(os.environ):
+    """The only subcommand that can spend money.
+
+    The arming verdict comes back from ``_open`` rather than being read here
+    a second time: see that function's docstring for why re-reading
+    ``os.environ`` at this point, after ``_open`` has already run, would be
+    exactly the ordering bug this file was written to close.
+    """
+    _, client, armed = _open(config)
+    if not armed:
         print("refusing: TBOT_ALLOW_DATABENTO is not set in this environment.\n"
               "Arming is a host action, not a file: run this as\n"
               "  TBOT_ALLOW_DATABENTO=1 python -m tbot.data.databento_cli fetch ...",
               file=sys.stderr)
         return 3
-    _, client = _open(config)
     params = timeseries_params(args.dataset, args.symbols, args.schema,
                                args.start, args.end, stype_in=args.stype_in)
     try:
