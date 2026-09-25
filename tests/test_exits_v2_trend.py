@@ -76,9 +76,49 @@ def test_a_trend_exit_sold_a_losing_position_as_a_loss_cut():
     d2 = decide(trend_verdict=verdict, mark=2.00, sellable=2.00)
     assert d2.reason is not ExitReason.TREND
 
-    # A cent in profit does fire.
-    d3 = decide(trend_verdict=verdict, mark=2.05, sellable=2.05)
+    # A move that clears both the price and the fee-netted profit floor
+    # (see test_a_trend_exit_fired_on_a_gross_profit_that_was_a_net_loss_after_fees
+    # for the netting itself), and stays under the +50% TARGET threshold so
+    # TREND is actually the reason under test, does fire.
+    d3 = decide(trend_verdict=verdict, mark=2.60, sellable=2.60)
     assert d3.reason is ExitReason.TREND
+
+
+# ---------------------- test_a_trend_exit_fired_on_a_gross_profit_that_was_a_net_loss_after_fees
+def test_a_trend_exit_fired_on_a_gross_profit_that_was_a_net_loss_after_fees():
+    """DESIGN-exits-v2.md section 3.3 point 3 defines "in profit" as
+    fee-netted: ``(sellable - avg_cost)*100*qty - exit fees > 0``
+    (fees.py:278), not the raw price change ``should_exit`` used to check.
+    Round-trip friction runs $15-46 a contract (CLAUDE.md section 4), so a
+    gross cent of profit is not a real one, and firing TREND on it is a
+    disguised second stop wearing a profit-only label -- exactly the harm
+    section 3.3's profit-only gate exists to rule out (F10).
+    """
+    closed_bar_ts = NOW - dt.timedelta(seconds=90)
+    verdict = TrendVerdict(fired=True, bar_ts=closed_bar_ts, reason="edge")
+
+    # Gross +$5 on 1 contract (mark 2.05 vs entry 2.00): profitable on raw
+    # price alone, but nowhere near the conservative assumed exit fee.
+    d = decide(trend_verdict=verdict, mark=2.05, sellable=2.05, qty=1)
+    assert d.reason is not ExitReason.TREND
+
+    # The caller's own measured fee figure must also be netted, not only the
+    # conservative default.
+    d2 = decide(trend_verdict=verdict, mark=2.05, sellable=2.05, qty=1,
+                exit_fees=20.0)
+    assert d2.reason is not ExitReason.TREND
+
+    # A gross move large enough to clear even the conservative assumed fee
+    # (and still under the +50% TARGET threshold, so TREND is what fires)
+    # still fires -- this is not a stealth freeze of the whole exit.
+    d3 = decide(trend_verdict=verdict, mark=2.60, sellable=2.60, qty=1)
+    assert d3.reason is ExitReason.TREND
+
+    # The assumed conservative fee scales with quantity (real per-contract
+    # exit fees do too, fees.py:278): raising qty alone cannot turn the same
+    # losing-after-fees per-contract move into a fee-netted profit.
+    d4 = decide(trend_verdict=verdict, mark=2.05, sellable=2.05, qty=10)
+    assert d4.reason is not ExitReason.TREND
 
 
 # --------------------------------------- test_a_cross_before_the_entry_was_read_as_a_new_trend_signal

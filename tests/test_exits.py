@@ -383,7 +383,13 @@ def test_every_exit_reason_can_actually_fire():
             entry_price=2.00, mark=2.90, sellable=2.30, trail_stop=2.35,
             rules=ExitRules(trailing_enabled=True)),
         ExitReason.TREND: decide(
-            entry_price=2.00, mark=2.05, sellable=2.05,
+            # A gross cent of profit is not enough once the fee-netted check
+            # (design section 3.3 point 3) is applied -- see
+            # test_a_trend_exit_fired_on_a_gross_profit_that_was_a_net_loss_after_fees
+            # -- so this worked example uses a move large enough to clear the
+            # conservative assumed exit fee, but still under the +50% TARGET
+            # threshold so TREND, not TARGET, is the reason under test.
+            entry_price=2.00, mark=2.60, sellable=2.60,
             opened_at=NOW - dt.timedelta(minutes=5),
             occ_symbol="TSLA260925C00380000",
             trend_verdict=exits.TrendVerdict(
@@ -959,7 +965,10 @@ def test_every_exit_reason_still_fires_with_a_sellable_price_supplied():
             entry_price=2.00, mark=2.90, sellable=sell(2.90), trail_stop=2.90,
             rules=ExitRules(trailing_enabled=True)),
         ExitReason.TREND: decide(
-            entry_price=2.00, mark=2.05, sellable=sell(2.05),
+            # See the matching comment in test_every_exit_reason_can_actually_fire:
+            # the fee-netted profit check needs more than a gross cent, and
+            # +30% stays clear of the +50% TARGET threshold.
+            entry_price=2.00, mark=2.60, sellable=sell(2.60),
             opened_at=NOW - dt.timedelta(minutes=5),
             occ_symbol="TSLA260925C00380000",
             trend_verdict=exits.TrendVerdict(

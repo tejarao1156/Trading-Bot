@@ -495,6 +495,43 @@ class ExitRules:
     ``test_a_one_cycle_bid_flash_pulled_the_stop_up``.
     """
 
+    trail_max_spread_fraction: float = 0.05
+    """Section 2.5's other freeze condition: the trail must freeze, not
+    size a distance, once the spread is above this fraction of the
+    high-water mark.
+
+    5%, matching ``max_spread_fraction`` (config.py), the same ceiling the
+    entry side already refuses a contract past. This is a separate field
+    rather than a shared import, because a position can cross this line
+    after entry -- the book widening while it is held is exactly the case
+    this freeze exists for -- and ``risk/exits.py`` owns its own thresholds
+    (design section 2.6, "one copy"; ``ExitRules`` is that copy) rather than
+    reaching into the entry filter's module for one that happens to share a
+    name and a number today.
+
+    Sized against the high-water mark rather than a mid, because
+    ``trail_distance`` is never given one: the option's own running high is
+    the closest price level already on hand, and it can only ever be at or
+    above the current sellable price, which makes the fraction computed
+    here a conservative (larger) one than a fraction against the true mid
+    would be. See ``test_a_trail_was_sized_on_a_spread_above_the_freeze_threshold``.
+    """
+
+    trend_exit_fees_assumed: float = 46.0
+    """Conservative round-trip friction assumed for the fee-netted profit
+    check (section 3.3 point 3) when a caller does not supply the
+    position's actual exit fees.
+
+    The worst end of CLAUDE.md section 4's measured $15-46 range, per
+    contract -- the same conservative-on-unknown pattern
+    ``assumed_daily_decay`` follows for theta (unknown is not zero, and an
+    assumption standing in for a measurement must not be able to
+    under-charge). Treating a missing fee figure as free would let a gross
+    cent of profit fire TREND on a position that is a net loser the moment
+    it actually pays to get out -- see
+    ``test_a_trend_exit_fired_on_a_gross_profit_that_was_a_net_loss_after_fees``.
+    """
+
     trend_mode: str = "off"
     """``"off"`` | ``"shadow"`` | ``"act"`` -- the trend exit (section 3).
 
@@ -721,6 +758,7 @@ def trail_distance(
     spread: float | None,
     hwm: float | None,
     quote_age_s: float | None,
+    one_sided: bool | None,
     rules: ExitRules | None = None,
 ) -> float | None:
     """``D`` in DESIGN-exits-v2.md section 2.2, or ``None`` when the trail must
@@ -750,6 +788,20 @@ def trail_distance(
       where it is on a stale quote (section 2.5); this governs only
       *ratcheting*, never firing (F11). See
       ``test_a_trailing_stop_was_lowered_on_a_stale_quote``.
+    * ``one_sided`` true, or ``None`` (unknown, and unknown is not "known
+      two-sided") -- section 2.5's other pure-input freeze condition. A
+      one-sided book is exactly the kind of print a stale or unstamped
+      quote already freezes on, and a caller that has not checked must get
+      the same conservative answer as one that checked and found it
+      one-sided. See ``test_a_trail_ratcheted_from_a_one_sided_quote``.
+    * the spread, as a fraction of ``hwm``, above
+      :attr:`ExitRules.trail_max_spread_fraction` -- section 2.5's spread
+      condition. A numerically valid but very wide spread (CLAUDE.md
+      section 4: options under $0.25 median 100% of mid) must freeze
+      outright rather than only widen the ``trail_min_spread_multiple``
+      floor below, which is a materially looser policy than "freeze, never
+      guess". See
+      ``test_a_trail_was_sized_on_a_spread_above_the_freeze_threshold``.
     * ``spot``, ``sigma_1m``, ``spread`` or ``hwm`` missing, non-finite or
       out of range -- the same "unknown is not zero" reasoning, one field at
       a time.
@@ -769,6 +821,10 @@ def trail_distance(
         return None
     if (quote_age_s is None or not math.isfinite(quote_age_s)
             or quote_age_s < 0 or quote_age_s > r.trail_max_quote_age_s):
+        return None
+    if one_sided is None or one_sided:
+        return None
+    if spread / hwm > r.trail_max_spread_fraction:
         return None
     sigma_opt = abs_delta * spot * sigma_1m * math.sqrt(r.trail_window_min)
     return max(
@@ -962,6 +1018,8 @@ def should_exit(
     trend: float | None = None,
     trail_stop: float | None = None,
     trend_verdict: TrendVerdict | None = None,
+    qty: int = 1,
+    exit_fees: float | None = None,
 ) -> ExitDecision:
     """Decide whether to close one position.
 
@@ -999,11 +1057,26 @@ def should_exit(
       verdict's bar is both closed (at least
       ``rules.trend_bar_interval_s`` seconds old -- a second, independent
       check of what the caller should already have ensured) and at or after
-      ``opened_at``, **and** the position is presently in profit on the same
-      sellable/mark basis STOP uses. A losing position is never closed under
-      ``ExitReason.TREND`` (design D2; F10's measured record on the loss
-      side is 0 wins in 6 stops). In ``"shadow"`` or ``"off"`` mode this
-      parameter changes nothing about the returned decision.
+      ``opened_at``, **and** the position is presently in profit **net of
+      its own sale**: ``(sellable - entry_price) * 100 * qty - exit_fees >
+      0`` (design section 3.3 point 3, fees.py:278's ``round_trip_fees``).
+      This is a dollar check, not the fractional ``stop_change`` STOP and
+      TRAIL use, because a raw price change cannot answer "is this actually
+      worth closing" on its own: round-trip friction runs $15-46 a contract
+      (CLAUDE.md section 4), so a gross cent of profit can be a net loss the
+      moment it is realised, and firing TREND there would be a disguised
+      second stop wearing a profit-only label -- exactly the harm this gate
+      exists to rule out (F10). ``qty`` defaults to 1 (one contract) and
+      ``exit_fees`` to ``None``; unknown is not zero (CLAUDE.md section 2),
+      so an unsupplied ``exit_fees`` is never read as free -- it falls back
+      to :attr:`ExitRules.trend_exit_fees_assumed` scaled by ``qty``, the
+      conservative (worst measured) end of the round-trip range, the same
+      pattern ``assumed_daily_decay`` follows for theta. A losing position
+      is never closed under ``ExitReason.TREND`` (design D2; F10's measured
+      record on the loss side is 0 wins in 6 stops). In ``"shadow"`` or
+      ``"off"`` mode this parameter changes nothing about the returned
+      decision. See
+      ``test_a_trend_exit_fired_on_a_gross_profit_that_was_a_net_loss_after_fees``.
 
     Precedence (section 3.4): expired, UNPRICEABLE, DTE floor, SESSION_END,
     TARGET, STOP, **TRAIL**, **TREND**, THETA, TIME/hold-extension.
@@ -1133,7 +1206,12 @@ def should_exit(
     # `basis`/`stop_change` computed for STOP above are reused for TRAIL and
     # TREND below: both measure the same sellable-first, mark-fallback price
     # STOP already settled on, so the three price rules never disagree about
-    # what "the position's change" means.
+    # what "the position's change" means. `fire_price` is that same price as
+    # an absolute dollar figure rather than a fraction of entry -- TRAIL
+    # compares it to an absolute stop level and TREND's fee-netted profit
+    # check needs a dollar amount, not a percentage.
+    fire_price = sellable if (sellable is not None and math.isfinite(sellable)
+                              and sellable > 0.0) else mark
 
     # 6. The trailing stop (DESIGN-exits-v2.md section 2), off unless
     #    `rules.trailing_enabled` is True. `trail_stop` is an absolute dollar
@@ -1151,15 +1229,12 @@ def should_exit(
     #    `test_a_stale_trail_quote_stopped_the_trail_exit_from_firing` is
     #    named after.
     if (r.trailing_enabled and trail_stop is not None
-            and math.isfinite(trail_stop) and trail_stop > 0):
-        fire_price = sellable if (sellable is not None
-                                  and math.isfinite(sellable)
-                                  and sellable > 0.0) else mark
-        if fire_price <= trail_stop:
-            return ExitDecision(
-                ExitReason.TRAIL,
-                f"{basis} {fire_price:.2f} at or below the trailing stop "
-                f"{trail_stop:.2f}")
+            and math.isfinite(trail_stop) and trail_stop > 0
+            and fire_price <= trail_stop):
+        return ExitDecision(
+            ExitReason.TRAIL,
+            f"{basis} {fire_price:.2f} at or below the trailing stop "
+            f"{trail_stop:.2f}")
 
     # 7. The trend exit (DESIGN-exits-v2.md section 3), off unless
     #    `rules.trend_mode == "act"`. `"shadow"` computes the same verdict for
@@ -1175,19 +1250,33 @@ def should_exit(
     #          in (CLAUDE.md section 5);
     #      (b) the bar is at or after this position's own entry -- a cross
     #          before the position existed is not a signal on it;
-    #      (c) the position is presently in profit on the STOP basis. The
+    #      (c) the position is presently in profit **net of its own sale**
+    #          (design section 3.3 point 3): `(fire_price - entry_price) *
+    #          100 * qty - exit_fees > 0`, not the raw `stop_change`
+    #          fraction STOP and TRAIL use. Round-trip friction runs $15-46
+    #          a contract (CLAUDE.md section 4), so a gross cent of profit
+    #          is not necessarily a real one; a missing `exit_fees` is never
+    #          read as free (unknown is not zero) and falls back to the
+    #          conservative `trend_exit_fees_assumed`, scaled by `qty`. The
     #          measured record on the loss side is 0 wins in 6 stops (F10);
-    #          a trend exit there would be a second stop on the same noise,
-    #          which design decision D2 explicitly rules out for `act` mode.
+    #          a trend exit there -- gross or net -- would be a second stop
+    #          on the same noise, which design decision D2 explicitly rules
+    #          out for `act` mode.
     if (r.trend_mode == "act" and trend_verdict is not None
             and trend_verdict.fired and trend_verdict.bar_ts is not None
             and now >= trend_verdict.bar_ts
                 + dt.timedelta(seconds=r.trend_bar_interval_s)
-            and trend_verdict.bar_ts >= opened_at
-            and stop_change > 0):
-        return ExitDecision(
-            ExitReason.TREND,
-            f"{trend_verdict.reason}, {stop_change:+.0%} on the {basis}")
+            and trend_verdict.bar_ts >= opened_at):
+        fees = (exit_fees if (exit_fees is not None and math.isfinite(exit_fees)
+                              and exit_fees >= 0)
+               else r.trend_exit_fees_assumed * max(qty, 1))
+        net_profit = (fire_price - entry_price) * 100.0 * qty - fees
+        if net_profit > 0:
+            return ExitDecision(
+                ExitReason.TREND,
+                f"{trend_verdict.reason}, net ${net_profit:,.2f} after "
+                f"${fees:,.2f} assumed exit fees "
+                f"({stop_change:+.0%} gross on the {basis})")
 
     # 8. Decay. The reason this module leads with time rather than price.
     #

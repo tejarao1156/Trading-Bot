@@ -38,6 +38,7 @@ def _distance(**kw):
         spread=0.05,
         hwm=2.90,
         quote_age_s=5.0,
+        one_sided=False,
         rules=RULES,
     )
     base.update(kw)
@@ -131,10 +132,20 @@ def test_the_trail_sat_inside_the_spread():
     """The distance must never be smaller than 2x the current spread. Without
     that floor, a wide-spread quote lets D shrink to almost nothing, and the
     trail stop rests inside the bid/ask band instead of clear below it.
+
+    ``trail_min_hwm_fraction`` is zeroed for this one case so the spread
+    floor is the term actually being exercised. A spread wide enough to
+    dominate the HWM floor on its own (>5% of HWM at the defaults) is also
+    past section 2.5's freeze threshold -- see
+    ``test_a_trail_was_sized_on_a_spread_above_the_freeze_threshold`` -- so
+    the two floors can no longer both be demonstrated on the same wide-spread
+    input; that test covers the freeze side, this one the floor.
     """
-    d = _distance(abs_delta=0.05, sigma_1m=0.0001, spread=0.30, hwm=1.00)
+    floor_only = ExitRules(trailing_enabled=True, trail_min_hwm_fraction=0.0)
+    d = _distance(abs_delta=0.05, sigma_1m=0.0001, spread=0.03, hwm=1.00,
+                  rules=floor_only)
     assert d is not None
-    assert d >= 2 * 0.30 - 1e-9
+    assert d >= 2 * 0.03 - 1e-9
 
 
 # ------------------------------------------- test_a_trail_was_sized_on_a_volatility_from_eleven_bars
@@ -160,6 +171,44 @@ def test_an_unknown_delta_became_a_zero_width_trail():
     """
     d = _distance(abs_delta=None)
     assert d is None
+
+
+# --------------------------------------------- test_a_trail_ratcheted_from_a_one_sided_quote
+def test_a_trail_ratcheted_from_a_one_sided_quote():
+    """DESIGN-exits-v2.md section 2.5: the trail must freeze, not size a
+    distance, when the quote is one-sided. A one-sided book (a bid with no
+    ask, or vice versa) is exactly the kind of print section 2.5 names
+    alongside a stale or unstamped quote -- something that must never be
+    trusted enough to size a ratchet from.
+    """
+    d = _distance(one_sided=True)
+    assert d is None
+
+    # Unknown one-sidedness is not "known two-sided" (CLAUDE.md section 2:
+    # unknown is not zero) -- a caller that has not checked must freeze too,
+    # not default to the optimistic answer.
+    d_unknown = _distance(one_sided=None)
+    assert d_unknown is None
+
+    d_ok = _distance(one_sided=False)
+    assert d_ok is not None
+
+
+# ----------------------------- test_a_trail_was_sized_on_a_spread_above_the_freeze_threshold
+def test_a_trail_was_sized_on_a_spread_above_the_freeze_threshold():
+    """Section 2.5 also freezes when the spread is above
+    ``max_spread_fraction`` -- CLAUDE.md section 4's measured case, a
+    sub-$0.25 option with a spread at 100% of mid. A numerically valid but
+    very wide spread must never be read as "just widen the floor"
+    (``trail_min_spread_multiple * spread``); that is a materially different,
+    looser policy than the "freeze, never guess" section 2.5's header states.
+    """
+    # spread is 50% of hwm: far past the 5% default max_spread_fraction.
+    d = _distance(spread=1.00, hwm=2.00)
+    assert d is None
+
+    d_ok = _distance(spread=0.02, hwm=2.00)   # 1%: well inside the threshold
+    assert d_ok is not None
 
 
 # --------------------------------------------- test_a_trail_armed_before_it_could_lock_in_breakeven
