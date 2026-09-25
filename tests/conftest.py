@@ -12,16 +12,20 @@ assertion a statement about test order.
 Every fixture below was written after a leak was measured, not in anticipation
 of one. The measurement is in each docstring.
 """
+import ast
 import datetime as dt
+import functools
 import gzip
 import json
 import os
+import re
 from pathlib import Path
 
 import pytest
 
 FIXTURES = Path(__file__).parent / "fixtures"
 CHAIN_GZ = FIXTURES / "tsla_chain_20260903.json.gz"
+SRC_TBOT = Path(__file__).resolve().parent.parent / "src" / "tbot"
 
 # The fixture is a real Cboe response captured 2026-09-03 13:48:11 UTC.
 SNAP_ASOF = dt.date(2026, 9, 3)
@@ -340,6 +344,185 @@ def _never_the_operators_database(monkeypatch):
     """
     monkeypatch.setenv("SUPABASE_DB_URL", "")
     monkeypatch.setenv("SUPABASE_SERVICE_KEY", "")
+
+
+# ------------------------------------------------- every credential, scanned
+_CREDENTIAL_SHAPE_SUBSTRINGS = (
+    "_KEY", "_SECRET", "_TOKEN", "_URL", "_ENDPOINT", "_ACCOUNT_ID")
+_ENV_NAME_RE = re.compile(r"[A-Z][A-Z0-9_]*")
+
+
+def _looks_credential_shaped(name: str) -> bool:
+    """True for a name shaped like a credential, endpoint or arm switch.
+
+    The design's own patterns (``*_KEY``, ``*_SECRET``, ``*_TOKEN``, ``*_URL``,
+    ``*_ENDPOINT``, ``*_ACCOUNT_ID*``, ``TBOT_ALLOW_*``) are read here as
+    *contains*, not *ends with*: ``WEBULL_APP_KEY_PAPER`` does not end in
+    ``_KEY``, but it is still a real key, one scope narrower than the plain
+    name. Anchoring the match to the end would let every ``_PAPER`` variant --
+    exactly the names F1 measured as unblanked -- slip back through.
+    """
+    if not _ENV_NAME_RE.fullmatch(name):
+        return False
+    if name.startswith("TBOT_ALLOW_"):
+        return True
+    return any(s in name for s in _CREDENTIAL_SHAPE_SUBSTRINGS)
+
+
+@functools.cache
+def credential_shaped_env_names_read_under(root: Path) -> frozenset[str]:
+    """Every credential-, endpoint- or arm-switch-shaped string literal in
+    ``root``'s Python source, found by parsing it -- not a hand list.
+
+    Every string constant in every module is checked, not only the ones
+    written directly inside a ``.get(...)`` or ``os.environ[...]`` call. That
+    is deliberate: ``tbot.broker.webull.PAPER_APP_KEY_ENV`` holds the literal
+    ``"WEBULL_APP_KEY_PAPER"`` and is read as ``env.get(PAPER_APP_KEY_ENV)`` --
+    one level of indirection a call-site-only scan would miss -- and
+    ``LEGACY_TRADING_ENV_NAMES`` holds four more that are read by iterating
+    the tuple. Both are still found here because the literal itself is still
+    somewhere in the tree. A name that turns out to be an unrelated constant
+    (an ``__all__`` entry, a dict key) rather than an environment read is
+    blanked for nothing, which costs nothing; a credential the scan missed
+    would cost real money. Unknown is not zero, so this errs toward finding
+    too much.
+
+    Cached per ``root``: this walks and parses every file under it, and is
+    called once per test by the autouse fixture below. ``root`` must be a
+    resolved, hashable ``Path`` for the cache to key correctly.
+    """
+    names: set[str] = set()
+    if not root.exists():
+        return frozenset(names)
+    for path in sorted(root.rglob("*.py")):
+        try:
+            tree = ast.parse(path.read_text(), filename=str(path))
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Constant) and isinstance(node.value, str)
+                    and _looks_credential_shaped(node.value)):
+                names.add(node.value)
+    return frozenset(names)
+
+
+KNOWN_UNSHAPED_CREDENTIAL_ALIASES = ("DATABENTO", "PYTH")
+"""Real credential names the scan above cannot find on its own.
+
+``tbot.data.databento.api_key`` accepts the bare ``DATABENTO`` (the name the
+operator's ``.env`` used before ``DATABENTO_API_KEY`` existed) and
+``tbot.data.spot.pyth_key`` accepts the bare ``PYTH``, "because a key present
+under the wrong name is not a reason to behave as though there is none." Both
+are real, live-reachable credentials -- but neither carries a ``*_KEY``,
+``*_SECRET``, ``*_TOKEN``, ``*_URL``, ``*_ENDPOINT`` or ``*_ACCOUNT_ID*``
+suffix, and neither starts with ``TBOT_ALLOW_``, so no shape-based scan can
+derive them from the source. Kept as a short, named, cited exception rather
+than widening the shape patterns to match two words that happen to be short
+company names, which would start matching things that are not credentials at
+all. ``test_a_new_credential_name_was_not_blanked_in_tests`` holds this list
+to account, the same as it holds the scan.
+"""
+
+
+def config_derived_env_override_names() -> frozenset[str]:
+    """The ``TBOT_<KEY>`` names ``tbot.config.ENV_OVERRIDES`` generates that a
+    test must never inherit from the operator's ``.env``: the credential- or
+    endpoint-shaped ones, and every arm switch that ships off by default.
+
+    Found by review (FU-1, findings on F1): ``ENV_OVERRIDES`` is built at
+    import time as ``{f"TBOT_{key.upper()}": key for key in DEFAULTS}``, so a
+    name like ``TBOT_PROTECTIVE_ORDERS_ENABLED`` -- a real, currently-wired arm
+    switch that ``broker/webull.py``'s ``protective_orders_armed()`` and
+    ``engine.py`` both gate real order submission on -- never exists as a
+    literal string anywhere in ``src/tbot``. ``credential_shaped_env_names_
+    read_under`` parses source text for string *literals*, so it is
+    structurally blind to this whole class of name: it cannot find
+    ``TBOT_PROTECTIVE_ORDERS_ENABLED`` (which also has no ``*_KEY``/``*_SECRET``/
+    ``*_TOKEN``/``*_URL``/``*_ENDPOINT``/``*_ACCOUNT_ID`` shape and no
+    ``TBOT_ALLOW_`` prefix, so widening the shape patterns would not have
+    caught it either) or ``TBOT_SUPABASE_URL`` (which *is* ``_URL``-shaped, per
+    ``storage/config_table.py``'s own ``NEVER_SHARED`` classification of
+    ``supabase_url`` as a credential, but is likewise never written as a
+    literal).
+
+    This reads the generator itself -- every key in ``tbot.config.DEFAULTS``,
+    the same, single, already-scanned source ``ENV_OVERRIDES`` is built from
+    -- rather than re-deriving the ``TBOT_{key.upper()}`` spelling by hand (a
+    second implementation of that rule would drift from ``config.py``'s own
+    the moment either changed), and keeps *every* name generated that way:
+
+    * ``_looks_credential_shaped(name)`` -- the same test the literal scan
+      applies, run here against the generated name rather than a source
+      literal, which is what catches ``TBOT_SUPABASE_URL``.
+    * ``DEFAULTS[key] is False`` -- an arm switch's own shipped default,
+      derived from source exactly as the shape check is, not a hand-picked
+      name. This is the general form of what ``webull_quotes.py``'s
+      docstring already states as this codebase's rule for arming --
+      "arming is a host action, never a shipped default" -- so any key that
+      ships ``False`` is, by that rule, a switch an inherited ``.env`` must
+      never be able to flip to ``True`` inside a test. It is what catches
+      ``protective_orders_enabled``, whatever it or the next switch like it
+      is named. (Two more keys ship ``False`` today, ``source_cboe_enabled``
+      and ``source_google_news_enabled`` -- ordinary feature flags, not money
+      switches, but blanking them costs nothing: both already default to
+      ``False``, so an empty override changes nothing a test would observe.)
+
+    Deliberately **not** every key ``ENV_OVERRIDES`` can generate:
+    ``TBOT_COMMISSION_PER_CONTRACT`` (default ``0.0``, no credential shape) is
+    a real, intended override path -- ``tests/test_app.py::
+    test_build_writes_the_operators_dotenv_into_the_process_environment``
+    exists specifically to prove a ``.env`` line reaches it through
+    ``build()`` -- and blanking it unconditionally was tried and broke that
+    test and its neighbour, which is why this filters rather than takes the
+    whole ``ENV_OVERRIDES`` set.
+    """
+    from tbot.config import DEFAULTS, ENV_OVERRIDES
+
+    return frozenset(
+        name for name, key in ENV_OVERRIDES.items()
+        if _looks_credential_shaped(name) or DEFAULTS[key] is False)
+
+
+@pytest.fixture(autouse=True)
+def _no_ambient_credential_the_code_reads(monkeypatch):
+    """No test reaches a paid or live service this machine's ``.env`` names,
+    whatever new credential ``src/tbot`` learns to read.
+
+    Measured (F1, ``SIDE-tests-load-real-credentials``): the existing fixtures
+    above blank ``TBOT_ALLOW_WEBULL``, the Webull DATA switches and settings,
+    ``OPENROUTER_API_KEY`` and the ``SUPABASE_*`` names -- a hand-picked list
+    that never grew to match the operator's ``.env``, which also defines
+    ``DATABENTO_API_KEY``, ``TBOT_ALLOW_REAL_MONEY``,
+    ``TBOT_ALLOW_SIMULATOR_ON_VENUE_BOOK``, ``ALPACA_API_KEY``,
+    ``ALPACA_API_SECRET``, ``WEBULL_APP_KEY_PAPER``, ``WEBULL_APP_SECRET_PAPER``,
+    ``WEBULL_ACCOUNT_ID_PAPER``, ``WEBULL_ENDPOINT_PAPER``,
+    ``WEBULL_DATA_APP_KEY``, ``WEBULL_DATA_APP_SECRET``,
+    ``WEBULL_DATA_ENDPOINT`` and more. ``build()`` calls ``load_dotenv()``,
+    which fills only *absent* names, so a test that builds the app could pick
+    any of these up and spend real money, place a real paper order or read a
+    real key.
+
+    This fixture blanks the union of ``credential_shaped_env_names_read_under``
+    (rescanned every session against the live ``src/tbot`` tree, so a new
+    credential added later is blanked without anyone editing this file),
+    :data:`KNOWN_UNSHAPED_CREDENTIAL_ALIASES` (the two the scan cannot find on
+    its own by shape) and :func:`config_derived_env_override_names` (every
+    ``TBOT_<KEY>`` name ``tbot.config.ENV_OVERRIDES`` can generate, which the
+    literal-string scan cannot find at all because the name is built, not
+    written -- added on review, see that function's docstring for the arm
+    switch this closes). It does not replace the fixtures above -- their
+    reasons are kept -- it only stops a *new* one from being the next
+    unblanked name.
+
+    Present-but-empty rather than deleted, for the same reason as every
+    fixture above: ``load_dotenv`` fills in only what is *absent*.
+    """
+    for name in credential_shaped_env_names_read_under(SRC_TBOT):
+        monkeypatch.setenv(name, "")
+    for name in KNOWN_UNSHAPED_CREDENTIAL_ALIASES:
+        monkeypatch.setenv(name, "")
+    for name in config_derived_env_override_names():
+        monkeypatch.setenv(name, "")
 
 
 @pytest.fixture(autouse=True)
