@@ -1194,11 +1194,25 @@ def _order_never_present(exc: Exception) -> bool:
     code alone, because a code this file has not measured must not be read as
     a confident "nothing is there" -- that is exactly the asymmetry every
     other protective reading in this module already keeps.
+
+    Matches only the measured phrase ``"order not present"``, not the bare
+    substring ``"not present"``. An earlier version matched the bare
+    substring, which is strictly broader than the one thing this file has
+    ever measured: any unrelated venue error whose text happened to contain
+    "not present" (an account- or field-level message, say) would have read
+    as TERMINAL -- "nothing here" -- rather than UNKNOWN -- "ask again".
+    Because TERMINAL generations are excluded from the naked-short guard the
+    same way NONE ones are, that could let the engine believe a lot is clear
+    and place a second protective sell while the first is still actually
+    resting under an id this code merely failed to read: the exact
+    two-live-sells hazard EX-B N3 exists to prevent, reached from the
+    opposite direction. Regression test:
+    ``test_an_unrelated_not_present_message_was_not_read_as_order_absence``.
     """
     getter = getattr(exc, "get_error_msg", None)
     msg = getter() if callable(getter) else None
     text = str(msg if msg else exc).strip().lower()
-    return "order not present" in text or "not present" in text
+    return "order not present" in text
 
 
 _UNSUPPLIED: Any = object()

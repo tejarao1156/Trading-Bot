@@ -141,6 +141,35 @@ def test_a_generation_that_could_not_be_read_still_blocks_the_lot():
         f"not be waved through as clear (got {result!r})")
 
 
+def test_an_unrelated_not_present_message_was_not_read_as_order_absence():
+    """A venue error that happens to contain the bare substring "not present"
+    -- but is not the measured "Order not present" answer for an id the
+    venue has never held -- must stay UNKNOWN, not be read as TERMINAL.
+
+    ``_order_never_present`` used to match any exception text containing the
+    bare substring "not present", which is strictly broader than the one
+    phrase this module has ever measured (HTTP 417, "Order not present",
+    2026-09-14). An unrelated account- or field-level error such as "Account
+    is not present for this session" would have been misread as proof the
+    order was never sent, letting a lot that is genuinely unreadable go
+    clear -- and risk a second protective sell landing on top of a first one
+    still resting under an id this code merely failed to read.
+    """
+    gen0_id = protective_client_order_id(VENUE, OCC, OPENED_AT, 0)
+    venue = FakeVenue(
+        open_orders=Resp({"data": []}),
+        details={gen0_id: _NotPresentError(
+            "Account is not present for this session")})
+    b = broker(venue, protective_orders_enabled=True,
+               protective_venue_budget_limit_60s=1000)
+
+    result = b.lot_is_clear(OCC, OPENED_AT, max_gen=0)
+
+    assert result is None, (
+        "an unrelated error that merely contains 'not present' must stay "
+        f"UNKNOWN, not be waved through as clear (got {result!r})")
+
+
 # --------------------------------------------------------------- EXV-1.7
 def test_adoption_hid_two_resting_sells_on_one_lot(caplog):
     """Two generations resting at once must come back as a refusal, never as
