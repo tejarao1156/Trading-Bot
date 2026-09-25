@@ -41,6 +41,7 @@ from tbot.broker.base import (
 )
 from tbot.compute.timeto import expiry_moment, market_date
 from tbot.data.chain import ChainSnapshot
+from tbot.data.events import deliveries_coverage, macro_schedule_coverage
 from tbot.data.news import NewsCluster, NewsItem, cluster_items, score_cluster
 from tbot.market_calendar import ET, session_for
 from tbot.ops.health import (
@@ -999,6 +1000,29 @@ class Engine:
         result.consecutive_loss_halt = self._consecutive_loss_gate()
         if result.consecutive_loss_halt:
             result.errors.append(result.consecutive_loss_halt)
+        # The calendar-exhaustion alarm for the two halves of the scheduled-
+        # event calendar that no refusal rule reads: deliveries (R17's
+        # spanning check is earnings-only on purpose -- extending it cost 11
+        # of 13 candidates in a live session, see r17_no_premium_across_
+        # earnings's own docstring) and the macro releases (a day-granularity
+        # halt there costs 41% of the trading year, see MACRO_NOTE). Neither
+        # `deliveries_coverage` nor `macro_schedule_coverage` refuses a single
+        # order -- see their own docstrings, and
+        # test_macro_schedule_running_out_does_not_change_what_r17_refuses --
+        # but until this call existed the two functions had no caller outside
+        # the test suite: well-tested, pure, and invisible to the actual
+        # running process, the same defect `earnings_coverage` had before
+        # 2026-09-15. Recorded here, every cycle, open or shut, exactly like
+        # the kill switch and the two halts just above -- "unknown is not
+        # zero" applies to a hand-maintained calendar exactly as it applies to
+        # a data feed, and an exhausted calendar must be visibly exhausted,
+        # not silently quiet.
+        for coverage, calendar_name in (
+            (deliveries_coverage(now), "deliveries"),
+            (macro_schedule_coverage(now), "macro"),
+        ):
+            if not coverage.covered:
+                result.errors.append(f"{calendar_name} calendar: {coverage.gap}")
         # The venue's own last self-report, read and never re-taken. The loop
         # takes exactly one liveness round trip per cycle, immediately before
         # this tick, and a second one from in here would double the request rate
