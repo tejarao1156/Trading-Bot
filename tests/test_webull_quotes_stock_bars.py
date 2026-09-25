@@ -1,17 +1,40 @@
 """`WebullQuotes.stock_bars` -- DESIGN-exits-v2 §7 group G-E.
 
 The trend exit (design §3) reads TSLA's own closed 1-minute bars through this
-method. Three mistakes are guarded here, one per named test, matching the
-design's own list for G-E. Each is mutation-proven: undoing the corresponding
-line in `stock_bars` (dropping the `closed_only` call, defaulting an unreadable
-timestamp to `dt.datetime.now(dt.UTC)`, or routing through `get_history_bar`)
-makes its named test fail; restoring the fix makes it pass again.
+method. Each mistake below is guarded by one named test, matching
+`docs/audit/fix-EX-E-round3-required.md`'s own list for G-E round 3. Every one
+is mutation-proven: undoing the corresponding line makes its named test fail;
+restoring the fix makes it pass again.
+
+The round-3 tests (B1, the empty-series companion, NB1, NB2, NB3) load
+`tests/fixtures/webull_stock_bars_1m_recorded_2026-09-24.json`, a byte-for-byte
+copy of `docs/audit/webull-stock-bars-1m-recorded-2026-09-24.json` -- a real
+Webull response, read-only, from the production data key at 2026-09-24 19:22
+ET. It is a measurement, not a guess, and it is what a "guessed fixture" (the
+round-2 verifier's own words) is replaced with.
 """
 
 import datetime as dt
+import json
 import math
+from pathlib import Path
 
+from tbot.data.bars import BarSeries
 from tbot.data.webull_quotes import WebullQuotes, _bar_from_row
+
+_FIXTURE = json.loads(
+    (Path(__file__).parent / "fixtures"
+     / "webull_stock_bars_1m_recorded_2026-09-24.json").read_text())
+_RECORDED_BODY = _FIXTURE["body"]
+"""The recorded batch-bars response body, verbatim: `{result: [{symbol,
+result: [{time, open, high, low, close, volume, trading_session}, ...]}]}`.
+Newest bar first (19:59:00Z), oldest last (19:55:00Z) -- Webull's own order."""
+
+# The recorded session's last bar is stamped 2026-09-24T19:59:00.000+0000,
+# i.e. 15:59:00 ET -- the last minute of the regular session. Under the OPEN
+# convention (`bars.py`: "the timestamp is the bar's OPEN"), that bar covers
+# [15:59:00, 16:00:00) ET and closes at 16:00:00 ET = 20:00:00 UTC.
+_SESSION_CLOSE_UTC = dt.datetime(2026, 9, 24, 20, 0, 0, tzinfo=dt.UTC)
 
 
 class _FakeMarket:
@@ -40,10 +63,14 @@ class _FakeMarket:
 
 
 def _row(ts: dt.datetime, close: float) -> dict:
+    # Tagged RTH explicitly: these fixtures exist to test timestamp/closed_only
+    # handling, not the regular-session filter (round 3, NB3), and `_NOW` is
+    # deliberately offset from the real wall clock so its Eastern time of day
+    # is not guaranteed to fall inside 09:30-16:00 ET.
     return {
         "timestamp": int(ts.timestamp() * 1000),
         "open": close, "high": close, "low": close, "close": close,
-        "volume": 100.0,
+        "volume": 100.0, "trading_session": "RTH",
     }
 
 
@@ -134,3 +161,158 @@ def test_the_single_symbol_bar_path_404_was_read_as_no_bars():
 
     assert series is not None
     assert [b.close for b in series.bars] == [302.5]
+
+
+# --------------------------------------------------------------- round 3 (B1)
+
+def test_the_published_batch_bar_shape_was_read_as_no_bars():
+    """The recorded body -- `{result:[{symbol,result:[{time ISO,...}]}]}` --
+    must yield the recorded 5 bars, oldest first, not an empty series.
+
+    Three independent mismatches each caused an empty series before this fix:
+    the outer group key (`_BATCH_BAR_GROUP_KEYS` had no ``result``), the inner
+    bar-list key (`_BAR_LIST_KEYS` had no ``result``), and the timestamp
+    (`time` is an ISO string here, and the old parser only understood
+    epoch-ms). Each is mutation-proven separately against this same test.
+    """
+    q = _reader(_RECORDED_BODY)
+
+    series = q.stock_bars("TSLA", now=_SESSION_CLOSE_UTC)
+
+    assert series is not None
+    assert len(series.bars) == 5, (
+        f"the recorded response has 5 bars for TSLA; got {len(series.bars)}")
+    # Oldest first: the recorded body is newest first (19:59 .. 19:55), so a
+    # series handed on in the same order the vendor sent it would be backwards.
+    assert [b.ts for b in series.bars] == sorted(b.ts for b in series.bars), (
+        "the series was not sorted oldest first")
+    assert [round(b.close, 4) for b in series.bars] == [
+        378.66, 378.39, 378.52, 378.235, 377.94], (
+        "bar closes did not match the recorded body, in recorded order")
+    assert series.bars[0].ts < series.bars[-1].ts
+    assert series.bars[-1].ts == dt.datetime(2026, 9, 24, 19, 59, tzinfo=dt.UTC)
+
+
+def test_an_empty_bar_response_read_as_fresh():
+    """An empty or unparseable bars response must never read as fresh.
+
+    `BarSeries.missed_bars` returns 0 when there is no newest bar -- an empty
+    series with a 0 threshold reads as perfectly fresh. `stock_bars` must
+    therefore hand back `None`, not an empty `BarSeries`, so a future caller
+    checking `missed_bars(now) <= 1` cannot be fooled into a trend verdict on
+    a feed that answered with nothing. CLAUDE.md §7: stale data must always be
+    visibly stale.
+    """
+    empty = BarSeries("TSLA", "1m", [])
+    assert empty.missed_bars(_NOW) == 0, (
+        "sanity check: an empty series' own missed_bars must read as fresh "
+        "for this test to prove stock_bars compensates for it")
+
+    q = _reader([])
+    assert q.stock_bars("TSLA", now=_NOW) is None, (
+        "an empty vendor response was handed on as an empty BarSeries, which "
+        "reads as fresh via missed_bars() == 0")
+
+    # Rows that exist but none of which parse (no readable close) are the same
+    # degraded mode as an empty body -- also None, never an empty series.
+    q2 = _reader([{"timestamp": int(_NOW.timestamp() * 1000)}])  # no close
+    assert q2.stock_bars("TSLA", now=_NOW) is None
+
+
+# --------------------------------------------------------------------- (NB1)
+
+def test_a_missing_high_was_invented_from_the_close():
+    """A missing open/high/low must read as `nan`, never as the close.
+
+    `_f(row, "open") or close` silently turned an absent field into the
+    close price -- invented data (CLAUDE.md §2) -- and would also have misread
+    a genuine `0.0` as missing, since `0.0 or close` is `close`.
+    """
+    row = {"timestamp": int(_NOW.timestamp() * 1000), "close": 300.5}
+    # no "open", "high" or "low" keys at all
+
+    bar = _bar_from_row(row)
+
+    assert bar is not None
+    assert math.isnan(bar.open), f"missing open was read as {bar.open!r}"
+    assert math.isnan(bar.high), f"missing high was read as {bar.high!r}"
+    assert math.isnan(bar.low), f"missing low was read as {bar.low!r}"
+    assert bar.close == 300.5
+
+
+def test_a_real_zero_open_was_not_read_as_missing():
+    """A real `0.0` is a measurement, not an absence -- `or close` used to
+    silently discard it."""
+    row = {"timestamp": int(_NOW.timestamp() * 1000),
+           "open": 0.0, "high": 0.0, "low": 0.0, "close": 5.0}
+
+    bar = _bar_from_row(row)
+
+    assert bar is not None
+    assert bar.open == 0.0, f"a real 0.0 open was read as {bar.open!r}"
+    assert bar.high == 0.0, f"a real 0.0 high was read as {bar.high!r}"
+    assert bar.low == 0.0, f"a real 0.0 low was read as {bar.low!r}"
+
+
+# --------------------------------------------------------------------- (NB2)
+
+def test_the_last_bar_of_the_session_was_stamped_at_its_close():
+    """Webull stamps a bar at its OPEN, minute-aligned -- settled by the
+    recorded fixture, not a guess.
+
+    The recorded session's last bar is stamped 19:59:00Z (15:59 ET), the last
+    minute of the regular session. Under the OPEN convention that bar covers
+    [15:59:00, 16:00:00) ET and is still forming until 16:00:00 ET (20:00:00
+    UTC). If the convention were flipped (stamped at the bar's CLOSE), that
+    last bar would already read as closed a full minute earlier, and this test
+    would fail.
+    """
+    q = _reader(_RECORDED_BODY)
+
+    just_before_close = _SESSION_CLOSE_UTC - dt.timedelta(seconds=1)
+    still_forming = q.stock_bars("TSLA", now=just_before_close)
+    assert still_forming is not None
+    assert len(still_forming.bars) == 4, (
+        "the last recorded bar (stamped 19:59:00Z) was served as closed one "
+        "full minute before the session's 16:00 ET close")
+    assert all(b.ts < dt.datetime(2026, 9, 24, 19, 59, tzinfo=dt.UTC)
+               for b in still_forming.bars)
+
+    at_close = q.stock_bars("TSLA", now=_SESSION_CLOSE_UTC)
+    assert at_close is not None
+    assert len(at_close.bars) == 5, (
+        "the last recorded bar had still not closed exactly at the session's "
+        "16:00 ET close")
+    assert at_close.bars[-1].close == 377.94
+
+
+# --------------------------------------------------------------------- (NB3)
+
+def test_a_pre_market_bar_voted_in_the_trend():
+    """Only the regular session votes. A pre-market bar (`trading_session`
+    other than ``RTH``) must be dropped, and so must a bar with no session
+    field that falls outside 09:30-16:00 ET.
+    """
+    pre_tagged = {  # 2026-09-24T12:00:00Z = 08:00 ET, tagged PRE
+        "time": "2026-09-24T12:00:00.000+0000",
+        "open": "200.0", "high": "200.0", "low": "200.0", "close": "200.0",
+        "volume": "10", "trading_session": "PRE",
+    }
+    pre_untagged = {  # same pre-market time, no trading_session field at all
+        "time": "2026-09-24T12:05:00.000+0000",
+        "open": "201.0", "high": "201.0", "low": "201.0", "close": "201.0",
+        "volume": "10",
+    }
+    regular = {  # 2026-09-24T14:35:00Z = 10:35 ET, tagged RTH
+        "time": "2026-09-24T14:35:00.000+0000",
+        "open": "202.0", "high": "202.0", "low": "202.0", "close": "202.0",
+        "volume": "10", "trading_session": "RTH",
+    }
+    q = _reader([pre_tagged, pre_untagged, regular])
+
+    series = q.stock_bars("TSLA", now=_SESSION_CLOSE_UTC)
+
+    assert series is not None
+    closes = [b.close for b in series.bars]
+    assert closes == [202.0], (
+        f"a pre-market bar voted in the trend: closes were {closes}")
