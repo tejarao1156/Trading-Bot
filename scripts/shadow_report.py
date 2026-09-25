@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from tbot.learning.evidence import MIN_INDEPENDENT
 from tbot.learning.shadow import stats_for
-from tbot.storage.shadow import load_shadow_predictions
+from tbot.storage.shadow import DETECTS, degraded_windows, load_shadow_predictions
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -42,6 +42,13 @@ def main(argv: list[str] | None = None) -> int:
     conn.row_factory = sqlite3.Row
     try:
         rows = load_shadow_predictions(conn)
+        # An outage is not a market condition (CLAUDE.md section 5). Found
+        # from this same connection, before it closes, so the one shipped
+        # reader of shadow_prediction applies the same exclusion
+        # ``graded_by_signal`` already computes and tests -- it was built,
+        # tested and never called from here, which let a resolved-during-
+        # outage row count as evidence about a strategy.
+        windows = degraded_windows(conn)
     except sqlite3.OperationalError as exc:
         if "no such table" in str(exc):
             print("no shadow_prediction table yet -- the running process has "
@@ -58,6 +65,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.allowed_only:
         rows = [r for r in rows if r.risk_allowed]
 
+    def _degraded(r) -> bool:
+        when = r.outcome_at
+        # A naive stamp cannot be tested against a window built from
+        # tz-aware bounds (comparing naive to aware raises); such a row is
+        # left in rather than guessed about, same as `graded_by_signal`.
+        if when is None or when.tzinfo is None:
+            return False
+        return any(w.covers(when) for w in windows)
+
     print("=" * 78)
     print("FORWARD SHADOW LOOP -- read-side report  (provenance: recorded, "
          "out-of-sample by construction)")
@@ -66,16 +82,24 @@ def main(argv: list[str] | None = None) -> int:
         print("no predictions recorded yet")
         return 0
 
+    print(f"degraded window(s) found: {len(windows)} "
+         f"(searched for: {DETECTS})")
+    for w in windows:
+        print(f"  {w.describe()}")
+
     signals = sorted({r.signal or "" for r in rows})
     for sig in signals:
-        subset = [r for r in rows if (r.signal or "") == sig]
+        subset_all = [r for r in rows if (r.signal or "") == sig]
+        excluded = [r for r in subset_all if _degraded(r)]
+        subset = [r for r in subset_all if not _degraded(r)]
         allowed = [r for r in subset if r.risk_allowed]
         refused = [r for r in subset if not r.risk_allowed]
         stats = stats_for(subset)
         print()
         print(f"signal: {sig or '(unlabelled)'}")
         print(f"  candidates recorded: {len(subset)} "
-             f"(risk allowed {len(allowed)}, refused {len(refused)})")
+             f"(risk allowed {len(allowed)}, refused {len(refused)}); "
+             f"excluded as degraded: {len(excluded)}")
         by_rule: dict[str, int] = {}
         for r in refused:
             for code in (r.refusing_rule or "").split(";"):
