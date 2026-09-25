@@ -49,6 +49,24 @@ must never collapse into zero (CLAUDE.md, data honesty). ``load`` keeps
 ``read_error`` set for the duration of that state, cleared on the next load
 that succeeds, so a caller can tell "this book has done nothing" from "this
 book's history could not be read."
+
+**`read_error` has no caller yet, and that is a known, tracked gap, not a
+closed one (review-REST3-16.json, MAJOR).** The flag is correct and
+mutation-proven on its own terms, but nothing downstream consults it, so a
+live read failure tonight would still leave the leaderboard reporting a book
+as flat -- the exact misreport this file exists to prevent -- with only a log
+line and this in-process flag to show for it. Wiring a consumer needs to sit
+in `StrategyLab` (`research/lab.py:2043-2078` -- `cycles_run`/`replay`
+-- and `:2966-2977` -- `diagnosis`/`book_diagnosis`) and in
+`/api/lab` (`web/api.py:6108-6206`), both files with unmerged, in-flight
+fix groups editing exactly those regions as this docstring is written
+(`git log --all -- src/tbot/research/lab.py` and `-- src/tbot/web/api.py`
+show REST3-4 and REST3-3 respectively). Landing a second, uncoordinated edit
+there now is the specific failure CLAUDE.md's file-disjointness rule
+exists to prevent ("Two agents editing one file is how a clean night becomes
+a bad merge"). The next fix group that legitimately owns either file should
+have this be its first line of work, checked against a caller-added test
+named after this same mistake -- not filed away again as "someday."
 """
 
 from __future__ import annotations
