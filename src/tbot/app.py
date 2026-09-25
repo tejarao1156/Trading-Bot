@@ -3030,9 +3030,21 @@ def _opening_drive_intents(
     confidence = min(earned.confidence,
                      float(result.level.confidence_ceiling))
     if confidence < act_threshold:
+        # `earned.reason` -- unproven vs. measurably losing vs. never graded --
+        # used to be computed and discarded: nothing outside this module or the
+        # tests ever read it, so the distinction this module exists to make was
+        # invisible to the operator and to `record_rejection`'s "why not
+        # trading" panel alike (review-REST3-11.json MAJOR: the commit that
+        # built the distinction claimed it was "visible... in result.errors
+        # when it refuses", and it was not). Appended, not substituted, so the
+        # threshold numbers every existing reader already greps for
+        # (`test_the_drive_confidence_is_compared_to_the_acting_threshold`,
+        # `test_the_ladder_ceiling_on_the_drive_was_only_ever_tested_at_l4`)
+        # still appear verbatim.
         result.errors.append(
             f"{reading.describe()}, and the opening drive's {confidence:.2f} is "
-            f"below the {act_threshold:.2f} threshold this desk is acting at")
+            f"below the {act_threshold:.2f} threshold this desk is acting at "
+            f"({earned.reason})")
         return []
 
     # The volatility the view already computed, which nothing on this path had
