@@ -261,6 +261,7 @@ __all__ = [
     "UNSETTLED_ABSENT_CONFIRMATIONS",
     "UNSETTLED_REPEAT_EVERY",
     "VENUE",
+    "WEBULL_TRUE_LEG_QUANTITY_KEY",
     "WebullBroker",
     "clear_absent_unsettled_armed",
     "client_order_id",
@@ -268,6 +269,7 @@ __all__ = [
     "protective_orders_armed",
     "webull_armed",
     "webull_credentials",
+    "webull_true_leg_quantity_enabled",
 ]
 
 log = logging.getLogger(__name__)
@@ -294,6 +296,21 @@ _EARLIEST_FEE_DATE = min(s.effective_from for s in SCHEDULES)
 
 A fill time before it cannot be priced -- ``schedule_for`` raises -- so
 ``_filled_at`` treats one as unreadable rather than letting it through.
+"""
+
+_LATEST_PLAUSIBLE_FILL_DATE = dt.date(2100, 1, 1)
+"""The far side of the sanity window ``_filled_at`` will accept a fill in.
+
+Symmetric with ``_EARLIEST_FEE_DATE``, and deliberately absolute rather than
+measured against "now": nothing that reads this file's own clock is fed into
+this comparison, because the caller's own reference timestamp is not
+reliably current. It exists for one failure mode -- ``_filled_at``'s only
+seconds-vs-milliseconds test is ``epoch > 1e11``, and a raw epoch between
+1e10 and 1e11 fails it the dangerous way: read as *seconds* it lands around
+the year 2286, past ``_EARLIEST_FEE_DATE`` and so uncaught by that guard
+either. 2100 is chosen wide enough that it will not need revisiting for this
+bot's operating lifetime and narrow enough that it rejects every value this
+mistake can produce by a margin of well over a century.
 """
 
 CONNECT_TIMEOUT_S = 2.0
@@ -774,6 +791,32 @@ _FILLED_PRICE_FIELDS = ("avg_filled_price", "avgFilledPrice", "average_price",
 _FILLED_TIME_FIELDS = ("filled_time", "filledTime", "updated_time",
                        "update_time", "last_filled_time")
 
+_VENUE_FEE_FIELDS = ("fee", "fees", "transaction_fee", "transactionFee",
+                     "commission_fee", "commissionFee", "charge_fee",
+                     "chargeFee")
+"""Where a fill's own itemised fee might be, in the venue's spelling.
+
+**Candidates, in this file's own established sense** -- see
+``_STOP_PRICE_FIELDS`` and ``_FILLED_TIME_FIELDS`` for the same caveat
+attached to fields this adapter has read for years: the row this reads has
+been seen to carry a fee (DESIGN-exits-v2-prereqs §EXV-1.4, the $0.08 row),
+which the SDK's own 297 modules never spell out anywhere -- ``estimated_
+transaction_fee`` on ``preview_order`` is the only fee name this adapter's
+own docstrings had ever measured before now, on an endpoint it never calls.
+This tuple is this file's best reading of a live measurement its author
+could not re-open from this worktree; it should be checked against the
+verifier evidence it was built from (EX-B/EX-D verifier reports,
+``DESIGN-S5-and-venue-2026-09-24.md``, ``INVESTIGATIONS-2026-09-24.md``)
+before this ships, exactly as every other never-fully-confirmed field list in
+this module already asks a reader to do.
+
+Read with :func:`_deep_number`, not a new parser: that walker already
+descends ``base.order_records`` outermost first and already keeps a literal
+``"0"`` rather than refusing it (its own docstring: "a `filled_quantity` of
+`0` is a measurement and must stay one") -- exactly right for a fee, where
+the venue stating it charged nothing is a real answer, not a missing one.
+"""
+
 
 # ------------------------------------------------------------------- arming
 def webull_armed(env: Mapping[str, str]) -> bool:
@@ -894,6 +937,47 @@ def protective_orders_armed(config: Mapping[str, Any]) -> bool:
     standing sells at the venue".
     """
     return bool(config.get(PROTECTIVE_ORDERS_KEY, False))
+
+
+WEBULL_TRUE_LEG_QUANTITY_KEY = "webull_true_leg_quantity"
+"""The switch for true per-leg order sizing (DESIGN-exits-v2-prereqs §EXV-1.1).
+Off in every config today.
+
+**Not yet a `config.DEFAULTS` key.** That addition belongs to exits v2 G-F,
+which owns ``config.py``. Until it lands, :func:`webull_true_leg_quantity_enabled`
+reads this key off whatever dict :func:`tbot.config.load_config` returns, and
+that dict can never carry it: ``config.ENV_OVERRIDES`` is generated from
+``DEFAULTS``, so a name outside that set is read by nothing and coerced by
+nothing, exactly the way ``PROTECTIVE_ORDERS_KEY``'s own docstring already
+describes for a key nobody wired up. The accessor is written now, against the
+default, so that the day G-F adds this key to ``DEFAULTS`` this line starts
+reading real values with no change here -- and until then the switch can only
+ever read **False**, which is the whole of the requirement: off by default,
+armed only by a deliberate later step.
+"""
+
+
+def webull_true_leg_quantity_enabled(config: Mapping[str, Any]) -> bool:
+    """Does every option leg this adapter sends carry the true order size?
+
+    **Why this defaults to, and today can only be, off.** Every order this
+    adapter has ever measured against the sandbox names ``quantity`` on the
+    leg as the leg's *ratio* (1 for a single-leg order), not the number of
+    contracts the order is for -- inferred, never proven, from 8 of 8 orders
+    placed while writing this file. If Webull actually multiplies the
+    order-level quantity by the leg quantity when sizing a fill, a 3-lot sell
+    sent with a leg quantity of 3 would be treated as 9 -- a naked short from
+    the moment it filled. So this ships off, and the only thing that may turn
+    it on is the **operator**, by hand, after placing one 2-lot paper order
+    and reading back ``total_quantity == 2`` at the venue -- never a value an
+    agent, a config default or a rollout could flip.
+
+    Absent means off, the same rule :func:`protective_orders_armed` uses: a
+    config that has never heard of this key is a config from before the
+    feature existed, and the answer for one of those is "send what today
+    sends".
+    """
+    return bool(config.get(WEBULL_TRUE_LEG_QUANTITY_KEY, False))
 
 
 def client_order_id(idempotency_key: str) -> str:
@@ -1086,6 +1170,51 @@ def _order_shape(row: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _order_never_present(exc: Exception) -> bool:
+    """Is this the venue's specific answer for an id it has never held?
+
+    Measured 2026-09-14: ``get_order_detail`` on an unknown id answers HTTP
+    417 with the error message ``"Order not present"`` -- not a transient
+    failure and not a claim that might read differently on a retry. Named
+    after the mistake it exists to fix (EX-B N2,
+    ``test_a_burned_generation_left_the_lot_never_clear``): a generation
+    number that was burned by a counter but never actually sent to the venue
+    answers exactly this way on *every* retry, for ever, so
+    :meth:`WebullBroker.lot_is_clear` reading it as ``UNKNOWN`` (its "ask
+    again" state) would never let the lot go clear -- there is nothing that
+    could ever become readable, because nothing was ever placed.
+
+    Duck-typed against the installed SDK's ``ServerException``
+    (``get_error_msg``) rather than importing the class, so a test can supply
+    a plain object with the one method that matters and nothing else. Falls
+    back to the exception's string form for anything that does not have it,
+    because the one thing this function actually keys on is the message.
+
+    Deliberately narrow: it matches on the venue's own words, not on a status
+    code alone, because a code this file has not measured must not be read as
+    a confident "nothing is there" -- that is exactly the asymmetry every
+    other protective reading in this module already keeps.
+
+    Matches only the measured phrase ``"order not present"``, not the bare
+    substring ``"not present"``. An earlier version matched the bare
+    substring, which is strictly broader than the one thing this file has
+    ever measured: any unrelated venue error whose text happened to contain
+    "not present" (an account- or field-level message, say) would have read
+    as TERMINAL -- "nothing here" -- rather than UNKNOWN -- "ask again".
+    Because TERMINAL generations are excluded from the naked-short guard the
+    same way NONE ones are, that could let the engine believe a lot is clear
+    and place a second protective sell while the first is still actually
+    resting under an id this code merely failed to read: the exact
+    two-live-sells hazard EX-B N3 exists to prevent, reached from the
+    opposite direction. Regression test:
+    ``test_an_unrelated_not_present_message_was_not_read_as_order_absence``.
+    """
+    getter = getattr(exc, "get_error_msg", None)
+    msg = getter() if callable(getter) else None
+    text = str(msg if msg else exc).strip().lower()
+    return "order not present" in text
+
+
 _UNSUPPLIED: Any = object()
 """"The caller did not hand over a book" -- which is not "the book was empty".
 
@@ -1122,6 +1251,33 @@ genuinely answers ``NONE`` or ``TERMINAL`` does the scan return one of those.
 """
 
 
+def _legacy_protective_client_order_id(venue: str, occ_symbol: str,
+                                       opened_at: dt.datetime) -> str:
+    """The id :meth:`WebullBroker.protect` computed for a position's first
+    standing sell **before generations existed** -- EX-B N1.
+
+    ``base.protective_client_order_id`` always digests a generation now, gen
+    0 included: ``f"protect|{venue}|{occ}|{opened_at.isoformat()}|g0"``. Before
+    the ``gen`` parameter was added (commit ``3fbc70d``), the same call
+    digested ``f"protect|{venue}|{occ}|{opened_at.isoformat()}"`` -- no
+    ``|g`` suffix at all -- for the position's *only* standing sell. Those are
+    two different 32-character ids for what is, to an operator, the exact same
+    order: a process that armed protection before this file learned
+    generations placed a real, resting sell under the **old** digest, and
+    every reader in this file that now asks about "generation 0" asks under
+    the **new** one and finds nothing -- reading a real order as a stranger's,
+    or as absent, forever.
+
+    Reproduced here rather than imported, because it is not a generation that
+    could be placed again: it is one specific historical spelling, kept only
+    so :meth:`WebullBroker.adopt_protection` can ask about it once.
+    """
+    occ = "".join(occ_symbol.split()).upper()
+    name = venue.strip()
+    key = f"protect|{name}|{occ}|{opened_at.isoformat()}"
+    return hashlib.sha256(key.encode()).hexdigest()[:32]
+
+
 class WebullBroker(Broker):
     """Webull, behind the same interface the simulator implements.
 
@@ -1151,6 +1307,7 @@ class WebullBroker(Broker):
         venue_fee_per_contract: float | None = None,
         protective_orders_enabled: bool = False,
         protective_venue_budget_limit_60s: int = PROTECTIVE_VENUE_BUDGET_LIMIT_60S,
+        true_leg_quantity: bool = False,
         orders: Any = None,
         clock: Callable[[], dt.datetime] | None = None,
         monotonic: Callable[[], float] = time.monotonic,
@@ -1207,9 +1364,18 @@ class WebullBroker(Broker):
         :class:`_VenueBudget`.
         """
 
+        self._true_leg_quantity = bool(true_leg_quantity)
+        """Send the true per-leg order size instead of the leg ratio?
+        Defaulted **off**. See :data:`WEBULL_TRUE_LEG_QUANTITY_KEY` and
+        :func:`webull_true_leg_quantity_enabled` for why this is not yet
+        wired to any config key an operator can set, and
+        ``test_the_true_leg_quantity_switch_changed_orders_while_off`` for the
+        proof that every payload this adapter sends is unchanged while it is
+        off.
+        """
+
         self._last_open_rows: list[Mapping[str, Any]] | None = None
         self._last_open_rows_ok: bool = False
-        self._last_open_rows_at: dt.datetime | None = None
         """The most recent open-order list this process has read, cached so a
         cycle serving several positions can read it once. See
         :meth:`last_open_rows`, and the mistake this fixes:
@@ -1460,8 +1626,18 @@ class WebullBroker(Broker):
         sdk.propagate = False
 
     # ------------------------------------------------------------- contracts
-    def _leg_payload(self, leg: Leg) -> dict[str, str]:
+    def _leg_payload(self, leg: Leg, *, order_quantity: int = 1) -> dict[str, str]:
         """One option leg, as v3 wants it -- and two independent proofs of it.
+
+        ``order_quantity`` is the order's own size, used only when
+        ``webull_true_leg_quantity`` is armed (see below); ``_order_payload``
+        passes ``intent.quantity``. Defaulted to 1 -- inert while the switch
+        is off, which is every existing caller, this adapter's own tests
+        included -- so a caller that predates this parameter needs no
+        change: ``test_the_true_leg_quantity_switch_changed_orders_while_off``
+        is what actually pins the off-path payload; this default only keeps
+        an older call site from having to know a parameter exists that does
+        nothing for it.
 
         Webull's v3 option leg carries no instrument id. Verified against the
         sandbox on 2026-09-14: ``/trade/security``, the only lookup that could
@@ -1494,7 +1670,19 @@ class WebullBroker(Broker):
             cached = self._resolve_contract(leg.quote)
             self._contracts[occ] = cached
         side = "BUY" if leg.side is Side.BUY else "SELL"
-        return {**cached, "side": side, "quantity": str(leg.ratio)}
+        # `webull_true_leg_quantity` (off by default, DESIGN-exits-v2-prereqs
+        # §EXV-1.1): while off, this is exactly `leg.ratio`, byte for byte
+        # what every payload this adapter has ever sent already carried --
+        # see ``test_the_true_leg_quantity_switch_changed_orders_while_off``.
+        # While on, the leg carries the true number of contracts,
+        # `order_quantity * leg.ratio`, because sizing an option order from
+        # the leg alone -- rather than from `quantity` at the order level --
+        # is inferred from 8 of 8 orders placed against the sandbox, never
+        # proven; see the switch's own docstring for why this may only be
+        # turned on by an operator's hand, never by an agent or a default.
+        leg_quantity = (order_quantity * leg.ratio if self._true_leg_quantity
+                        else leg.ratio)
+        return {**cached, "side": side, "quantity": str(leg_quantity)}
 
     def _resolve_contract(self, quote: OptionQuote) -> dict[str, str]:
         occ = quote.occ_symbol
@@ -1581,7 +1769,8 @@ class WebullBroker(Broker):
             raise BrokerError(
                 f"webull: limit price {intent.limit_price!r} is not a price")
 
-        legs = [self._leg_payload(leg) for leg in intent.legs]
+        legs = [self._leg_payload(leg, order_quantity=intent.quantity)
+               for leg in intent.legs]
         buying = intent.legs[0].side is Side.BUY
         # Rounded in the direction that fills, again. The engine already does it
         # -- `round_to_tick` is idempotent for a price already on a tick -- and
@@ -1965,27 +2154,27 @@ class WebullBroker(Broker):
         quote is the right source and not merely a convenient one: the decision
         was made against that book, so that is the spread the decision crossed.
 
-        ``fees`` come from ``broker.fees``, which is venue-agnostic and reused
-        unchanged. Webull's preview reports its own estimate -- $0.05 on the
-        contract previewed on 2026-09-14 -- and it is deliberately *not* used:
-        the whole record, backtest and simulator alike, is costed on that
-        schedule, and mixing a venue's figure into it would make one trade's cost
-        incomparable with every other.
+        ``fees`` come from the venue's own row when it states one, and from
+        ``broker.fees`` -- venue-agnostic, reused unchanged -- only when it
+        does not.
 
-        **No response read here carries a per-fill fee**, so nothing is being
-        discarded. Checked rather than assumed: the SDK (3.0.0) does not contain
-        the string "fee" in any of its 297 modules; the three order endpoints
-        this adapter reads -- ``list_order_open``, ``list_order_history``,
-        ``get_order_detail`` -- have never returned one; ``list_order_executions``
-        is HTTP 404 on a US account. The only fee this venue was ever seen to
-        publish is ``estimated_transaction_fee`` on ``preview_order``, an
-        estimate for an order that has not happened, on an endpoint this adapter
-        never calls. What the schedule adds instead is
-        ``MEASURED_VENUE_FEE_PER_CONTRACT``, **inferred** from one account-level
-        total across 24 fills and never read per fill -- which is why the
-        schedule carries a ``FeeBasis`` saying so. The day a row does publish a
-        fee, read it here and stamp a third basis; do not quietly swap it in
-        under the one that says "inferred".
+        **Corrected.** This docstring used to say no response read here
+        carries a per-fill fee, on the strength of the SDK's 297 modules never
+        containing the string "fee" and none of the three order endpoints
+        this adapter reads ever having returned one. A row **has** since been
+        seen to carry one -- the $0.08 row, DESIGN-exits-v2-prereqs §EXV-1.4
+        -- so that claim no longer holds, and reading a row for
+        :data:`_VENUE_FEE_FIELDS` and booking what it says, unmodelled, is
+        what "unknown is not zero" demands the moment a number stops being
+        unknown. Modelled and measured are never blended inside one fill:
+        when the row states a fee this **is** the fee, in full, replacing
+        every modelled term rather than adding to it; only when it states
+        none does the schedule -- ``MEASURED_VENUE_FEE_PER_CONTRACT``
+        included, still **inferred**, from one account-level total across 24
+        fills and never read per fill -- price it as a fallback, and each
+        path says which one it took in the log. Historical fills already
+        booked under the modelled figure are not rewritten: this only changes
+        what a *new* fill is priced from.
 
         ``repriced_estimate`` is carried through so simulator-versus-venue
         divergence is measured from the first live fill rather than discovered
@@ -2006,12 +2195,35 @@ class WebullBroker(Broker):
                              commission=self.commission_per_contract,
                              venue_fee=self.venue_fee_per_contract)
         repriced = intent.meta.get("repriced", {}) if intent.meta else {}
+        # Read once, off the row, not per leg -- the venue publishes one fee
+        # for the order, not one per leg. `_order_payload` already refuses
+        # every multi-leg order at placement time for exactly this reason
+        # ("the venue reports one average price per order, and attributing a
+        # net across legs is not a rule that has been verified"); a
+        # multi-leg row can only be reached here through `_describe_foreign`
+        # (a stranger's combo), which this adapter never placed and cannot
+        # attribute a single total fee across either, so the same total is
+        # applied to each leg rather than invented split unevenly -- the
+        # pessimistic direction, and the one that never silently discards a
+        # fee the venue actually charged.
+        venue_fee = _deep_number(row, _VENUE_FEE_FIELDS)
         fills: list[Fill] = []
         for leg in intent.legs:
             n = contracts * leg.ratio
             notional = price * 100.0 * n
-            fees = (sched.buy_fees(n) if leg.side is Side.BUY
-                    else sched.sell_fees(n, notional))
+            if venue_fee is not None:
+                fees = venue_fee
+                log.info(
+                    "webull: fill for %s booked at $%.4f in fees, read "
+                    "directly off the venue's own row (venue-recorded, not "
+                    "modelled)", leg.quote.occ_symbol, fees)
+            else:
+                fees = (sched.buy_fees(n) if leg.side is Side.BUY
+                        else sched.sell_fees(n, notional))
+                log.info(
+                    "webull: fill for %s booked at $%.4f in fees, modelled "
+                    "from broker.fees -- the venue's own row carried none",
+                    leg.quote.occ_symbol, fees)
             fills.append(Fill(
                 occ_symbol=leg.quote.occ_symbol,
                 quantity=n if leg.side is Side.BUY else -n,
@@ -2079,6 +2291,33 @@ class WebullBroker(Broker):
             log.warning("webull sent a fill time of %r, before any fee "
                         "schedule this system holds; the engine's own clock "
                         "is used instead", raw)
+            return fallback
+        if day > _LATEST_PLAUSIBLE_FILL_DATE:
+            # Named after the mistake it fixes:
+            # ``test_a_millisecond_epoch_dated_a_fill_in_the_year_2286``.
+            # ``epoch > 1e11`` is the only test this function makes to decide
+            # milliseconds from seconds, and a raw value between 1e10 and
+            # 1e11 fails it in the dangerous direction: read as *seconds* it
+            # is a date around the year 2286, which is well past
+            # ``_EARLIEST_FEE_DATE`` and so sails straight through the guard
+            # above and is accepted as a real fill.
+            #
+            # Checked against a fixed, absolute ceiling -- **not** against
+            # ``fallback``. ``fallback`` is not reliably "now": the
+            # unsettled-recovery path passes the *decision's own submission
+            # stamp*, which can genuinely be a session or more before a fill
+            # the venue reports later, and a fill dated even a day past that
+            # stamp is completely ordinary, not evidence of a misread unit
+            # (``test_a_recovered_fill_was_dated_by_the_cycle_that_found_it``,
+            # which a relative "close to fallback" bound broke outright). A
+            # bound decades wide, anchored to nothing that varies per call,
+            # is what actually distinguishes "a fill dated next year" from
+            # "a fill dated three centuries from now".
+            log.warning("webull sent a fill time of %r, which parses to %s -- "
+                        "past %s, the latest date this system will treat as a "
+                        "real fill; the epoch unit was likely misread, and "
+                        "the engine's own clock is used instead",
+                        raw, parsed.isoformat(), _LATEST_PLAUSIBLE_FILL_DATE)
             return fallback
         return parsed
 
@@ -2226,8 +2465,23 @@ class WebullBroker(Broker):
         placement (never on a ratchet: see
         :func:`tbot.broker.base.protective_client_order_id`). The caller owns
         the counter; this method only digests whatever it is given. Defaulted
-        to 0 so every construction that predates the generation -- and every
-        caller that only ever places once -- keeps the id it always computed.
+        to 0 so every caller that only ever places once needs no change.
+
+        **Corrected (EX-B N1).** This paragraph used to claim that defaulting
+        ``gen`` to 0 made every construction that predates the generation
+        parameter "keep the id it always computed". That is false: before
+        ``gen`` existed, the digest carried no ``|g`` suffix at all --
+        ``f"protect|{venue}|{occ}|{opened_at.isoformat()}"`` -- and gen 0's
+        digest today always appends ``|g0``. Those are two different
+        32-character ids for the same position's first standing sell, so a
+        process that armed protection before this parameter existed placed a
+        real order under the **old** id, and every reader here that now asks
+        about "generation 0" asks under the **new** one and finds nothing.
+        :meth:`adopt_protection` is what closes that gap: it also asks about
+        the pre-generation id (:func:`_legacy_protective_client_order_id`),
+        so an order the old code placed is read as this position's own rather
+        than as a stranger's or as absent. See
+        ``test_a_stop_placed_by_the_old_code_was_read_as_a_strangers_order``.
         """
         coid = protective_client_order_id(self.venue, occ_symbol, opened_at, gen)
         # Computed before the switch is consulted, so a naive `opened_at` raises
@@ -2311,6 +2565,12 @@ class WebullBroker(Broker):
                       f"account does not own")
 
         payload = self._protective_payload(contract, coid, quantity, stop, limit)
+        # Metered, never gated (EX-B N4): placing the standing sell is
+        # mandatory -- it is the one exit that does not need this process
+        # alive -- so `_VenueBudget` only ever counts this call, exactly like
+        # `open_list` and `detail`'s risk-reducing reads, and counted before
+        # the call resolves so a failure counts too.
+        self._venue_budget.record("place")
         try:
             resp = self._api().place_order(self._account_id, [payload])
         except Exception as exc:
@@ -2439,6 +2699,23 @@ class WebullBroker(Broker):
             # for the order to come back rejected instead of amended.
             return standing
 
+        # Gated, unlike `place` and `cancel` above and below (EX-B N4): a
+        # ratchet is optional -- the stop it tightens is already resting and
+        # already protecting the position -- so it is the one call this
+        # section's budget is allowed to refuse, named after the mistake it
+        # fixes: `test_a_ratchet_replace_ignored_the_budget`. Before this, the
+        # replace endpoint was spent with no budget check at all, which is
+        # exactly the failure `_VenueBudget`'s own docstring describes for
+        # `detail` -- an optimisation that can starve the exit sharing this
+        # endpoint of the room it needs this same minute.
+        if not self._venue_budget.allow("replace", risk_reducing=False):
+            log.warning(
+                "webull: the replace budget for %s is at or past its "
+                "optional threshold; this ratchet is deferred rather than "
+                "spending room an exit's own place or cancel may need this "
+                "same minute. The stop stays where it is.", coid)
+            return standing
+        self._venue_budget.record("replace")
         payload = self._protective_payload(
             contract, coid, standing.quantity, stop, limit)
         try:
@@ -2494,6 +2771,11 @@ class WebullBroker(Broker):
         standing = self.protection_state(occ_symbol, opened_at, gen=gen)
         if not standing.is_protected:
             return standing
+        # Metered, never gated (EX-B N4): a cancel only ever reduces what is
+        # at risk, so `_VenueBudget` counts it beside `place` and `open_list`
+        # but never refuses it -- counted before the call resolves so a
+        # failure counts too.
+        self._venue_budget.record("cancel")
         try:
             self._api().cancel_order(self._account_id, coid)
         except Exception as exc:
@@ -2539,6 +2821,10 @@ class WebullBroker(Broker):
         standing = self._protection_by_id_ignoring_switch(coid)
         if not standing.is_protected:
             return standing
+        # Metered, never gated -- see `release_protection`'s identical
+        # comment. This is the same endpoint whether the switch that guards
+        # *placing* is on or off; withdrawing is never optional here either.
+        self._venue_budget.record("cancel")
         try:
             self._api().cancel_order(self._account_id, coid)
         except Exception as exc:
@@ -2625,6 +2911,20 @@ class WebullBroker(Broker):
         optional). Defaulted ``True`` because the caller of this method is, by
         construction, an exit deciding whether it may finally sell -- exactly
         the risk-reducing case :class:`_VenueBudget` never refuses.
+
+        **Not gated by ``protective_orders_enabled`` (EX-B N5/N6), by
+        decision rather than by oversight.** Every method that may *place* or
+        *amend* a standing sell opens with ``if not self._protective_enabled:
+        return self._disarmed(...)``, because placing is exactly what the
+        switch exists to gate. This method and :meth:`protective_order_detail`
+        never place, amend or cancel anything -- they only read -- so gating
+        them would strand an operator who disarms the switch while a sell
+        placed under an earlier, armed session is still resting: nothing
+        could ever confirm it is gone, and :meth:`cancel_protective` already
+        keeps exactly this door open for the same reason on the write side.
+        See ``test_a_disarmed_adapter_made_a_venue_call_from_a_new_method``,
+        which pins this as the intended behaviour for every method EX-B added
+        rather than leaving it to be rediscovered as a bug.
         """
         if open_rows is _UNSUPPLIED:
             rows, ok = self._read_open_rows()
@@ -2731,6 +3031,22 @@ class WebullBroker(Broker):
         scope) is the authoritative source once it is wired in. 8 is far past
         anything one DAY session's worth of ratchets and cancel/replace cycles
         should ever produce.
+
+        **Also scans the legacy, pre-generation id** (EX-B N1,
+        :func:`_legacy_protective_client_order_id`) alongside gen 0..``max_gen``,
+        so a position whose first standing sell was placed before this file
+        learned generations is found under the id it actually rests at,
+        instead of reading as a stranger's order or as naked. See
+        ``test_a_stop_placed_by_the_old_code_was_read_as_a_strangers_order``.
+
+        **Refuses to pick quietly between two live sells** (EX-B N3): if more
+        than one of the ids this scan asks about -- generations included, the
+        legacy id included -- comes back ``WORKING`` at once, that is two
+        resting sells on one lot, a naked short the instant the first one
+        fills, and no precedence rule may choose one of them as "the" answer.
+        This is logged as a FAULT and the reading returned is ``UNKNOWN``,
+        which licenses nothing: not a further placement, not a sale. See
+        ``test_adoption_hid_two_resting_sells_on_one_lot``.
         """
         placeholder = protective_client_order_id(self.venue, occ_symbol,
                                                   opened_at, 0)
@@ -2746,6 +3062,24 @@ class WebullBroker(Broker):
         readings = [self.protection_state(occ_symbol, opened_at,
                                           open_rows=rows, gen=g)
                    for g in range(max(int(max_gen), 0) + 1)]
+        legacy_coid = _legacy_protective_client_order_id(
+            self.venue, occ_symbol, opened_at)
+        readings.append(self._latch(protection_from_rows(
+            legacy_coid, rows, self.now(), True, venue=self.venue)))
+
+        working = [r for r in readings if r.state is ProtectionState.WORKING]
+        if len(working) > 1:
+            ids = ", ".join(r.client_order_id for r in working)
+            log.error(
+                "webull: FAULT -- adopt_protection for %s opened %s found %d "
+                "resting sells at once (%s). Two live sells on one lot is a "
+                "naked short the moment the first fills, and no precedence "
+                "rule may pick one of them quietly. Nothing is placed, "
+                "amended or sold under this reading until a person cancels "
+                "every id but one.", occ_symbol, opened_at.isoformat(),
+                len(working), ids)
+            return self._reading(placeholder, ProtectionState.UNKNOWN)
+
         for state in _ADOPTION_PRECEDENCE:
             for reading in readings:
                 if reading.state is state:
@@ -2767,7 +3101,10 @@ class WebullBroker(Broker):
         * the side is ``SELL`` and the intent is ``SELL_TO_CLOSE``, always,
           because this order has no other purpose;
         * the order-level quantity is the **whole held position**, and the leg
-          ratio is 1, exactly as a single-leg entry sends it.
+          ratio is 1 -- exactly as a single-leg entry sends it -- unless
+          ``webull_true_leg_quantity`` is armed, in which case the leg
+          carries that same whole held quantity too, rather than "1". Off by
+          default; see :data:`WEBULL_TRUE_LEG_QUANTITY_KEY`.
 
         Both prices are rounded, and in opposite directions. The limit rounds
         *down*, the direction that fills for a sell -- rounding a limit to the
@@ -2790,7 +3127,9 @@ class WebullBroker(Broker):
             "time_in_force": PROTECTIVE_TIME_IN_FORCE,
             "entrust_type": "QTY",
             "position_intent": "SELL_TO_CLOSE",
-            "legs": [{**contract, "side": "SELL", "quantity": "1"}],
+            "legs": [{**contract, "side": "SELL",
+                     "quantity": (str(int(quantity))
+                                 if self._true_leg_quantity else "1")}],
         }
 
     def _protective_contract(self, occ: str) -> dict[str, str]:
@@ -2928,7 +3267,19 @@ class WebullBroker(Broker):
         -- this is the one place besides :meth:`reconcile` itself that reads
         this endpoint, so it is the one place besides ``reconcile`` that has to
         keep the cache honest.
+
+        Metered against the ``open_list`` endpoint's rolling budget
+        (EX-B N4), and unconditionally -- this read is mandatory (every
+        caller here is either an exit deciding whether it may sell, or the
+        backstop :meth:`protect` refuses to place on top of), so it is never
+        refused for budget; it is only ever *counted*, the same way a
+        risk-reducing call to :class:`_VenueBudget` always is. Counted
+        **before** the call resolves, so a failure -- a 429 included -- is
+        counted exactly like a success; a budget that only saw the calls that
+        happened to work would undercount a venue in the middle of throttling
+        this adapter, which is precisely when the count matters.
         """
+        self._venue_budget.record("open_list")
         try:
             rows = self._order_rows(self._body(
                 self._api().list_order_open(self._account_id)))
@@ -2938,10 +3289,8 @@ class WebullBroker(Broker):
                       "which places, amends and cancels nothing",
                       type(exc).__name__, exc)
             self._last_open_rows, self._last_open_rows_ok = None, False
-            self._last_open_rows_at = self.now()
             return None, False
         self._last_open_rows, self._last_open_rows_ok = rows, True
-        self._last_open_rows_at = self.now()
         return rows, True
 
     def _protection_from_answer(self, resp: Any, coid: str,
@@ -3013,6 +3362,11 @@ class WebullBroker(Broker):
         order, is ``UNKNOWN`` -- the same rule :meth:`_protection_from_answer`
         follows, because this is exactly that same kind of question asked on
         a different endpoint.
+
+        **Not gated by ``protective_orders_enabled``**, for the same reason
+        :meth:`lot_is_clear` is not -- see that method's docstring (EX-B
+        N5/N6). A read can only inform, never place or amend, so it stays
+        available while disarmed.
         """
         coid = protective_client_order_id(self.venue, occ_symbol, opened_at, gen)
         return self._protective_order_detail_by_id(
@@ -3027,14 +3381,36 @@ class WebullBroker(Broker):
                 "than spending room an exit's own confirmation may need this "
                 "same minute", coid)
             return self._reading(coid, ProtectionState.UNKNOWN)
+        # Recorded before the call resolves, not after it succeeds (EX-B N4):
+        # a failed call, a 429 included, is still a call the venue's own
+        # rolling window charges this adapter for, and a budget that only
+        # counted the ones that happened to work would undercount a venue in
+        # the middle of throttling it -- the exact moment the count matters.
+        self._venue_budget.record("detail")
         try:
             resp = self._api().get_order_detail(self._account_id, coid)
         except Exception as exc:
+            if _order_never_present(exc):
+                # EX-B N2: a generation number that was **burned but never
+                # sent** answers this way -- HTTP 417 "Order not present" --
+                # on every single retry, for ever. Reading that as UNKNOWN
+                # (`lot_is_clear`'s "ask again" state) blocks the lot from
+                # ever going clear: there is nothing to become readable,
+                # because nothing was ever placed. TERMINAL, not UNKNOWN --
+                # the venue has positively answered, and what it has
+                # answered is "nothing of yours is here", the same claim a
+                # cancelled or expired order makes.
+                log.info(
+                    "webull: order detail for %s says the venue has never "
+                    "held an order under this id (%s); a generation that was "
+                    "never sent cannot be resting, so this reads as "
+                    "TERMINAL rather than UNKNOWN and does not block "
+                    "lot_is_clear for ever", coid, exc)
+                return self._reading(coid, ProtectionState.TERMINAL)
             log.error("webull: order detail for %s could not be read (%s: "
                       "%s); the answer is UNKNOWN", coid, type(exc).__name__,
                       exc)
             return self._reading(coid, ProtectionState.UNKNOWN)
-        self._venue_budget.record("detail")
         try:
             body = self._body(resp)
         except Exception as exc:
@@ -3244,6 +3620,14 @@ class WebullBroker(Broker):
         api = self._api()
         rows: list[Mapping[str, Any]] = []
         history_ok = False
+        # Metered against the same ``open_list`` budget `_read_open_rows`
+        # uses (EX-B N4) -- one endpoint, one count, regardless of which
+        # method made the call. Counted before the call resolves so a
+        # failure, a 429 included, is counted exactly like a success, and
+        # never gated: `reconcile`'s own read is the mandatory case the
+        # design names outright -- it gates the whole trading path, so it is
+        # never refused for budget, only counted.
+        self._venue_budget.record("open_list")
         try:
             open_rows = self._order_rows(
                 self._body(api.list_order_open(self._account_id)))
@@ -3253,13 +3637,11 @@ class WebullBroker(Broker):
             # letting it raise without recording what it saw would leave the
             # halt deciding on a reading older than the failure it is about.
             self._last_open_rows, self._last_open_rows_ok = None, False
-            self._last_open_rows_at = self.now()
             self._note_health(False, f"reconcile: {type(exc).__name__}: {exc}")
             raise BrokerError(
                 f"webull: the venue's open orders could not be read: "
                 f"{type(exc).__name__}: {exc}") from exc
         self._last_open_rows, self._last_open_rows_ok = open_rows, True
-        self._last_open_rows_at = self.now()
         rows.extend(open_rows)
         self._note_health(True, "reconcile read the venue's open orders")
         if self._cycle_budget_s >= RECONCILE_HISTORY_BUDGET_S:
@@ -3625,13 +4007,35 @@ class WebullBroker(Broker):
         quantity = _deep_number(row, ("total_quantity", "quantity", "qty")) or 1
         shape = _order_shape(row)
         if shape["protective"]:
-            # Said out loud, at INFO, because after a restart this is the line
-            # that tells an operator the position was not naked overnight.
-            log.info("webull reports a resting %s under %s with a stop of %s; "
-                     "it is a standing sell, not a foreign order",
-                     shape["venue_order_type"], coid,
-                     "unreadable" if shape["venue_stop_price"] is None
-                     else f"{shape['venue_stop_price']:.2f}")
+            # "Resting" only when the row's own status says so (EX-B/N-item,
+            # DESIGN-exits-v2-prereqs §EXV-1.2). `reconcile` reaches this row
+            # from `list_order_open` *and* `list_order_history` -- see
+            # `reconcile`'s own docstring -- and a CANCELLED or FILLED
+            # protective order shows up in history for a while after it
+            # stopped resting. Logging every one of those at INFO as "a
+            # standing sell ... resting" told an operator the position was
+            # covered when it was not, on the strength of the order *type*
+            # alone. Named after the mistake:
+            # ``test_a_cancelled_standing_sell_was_logged_as_resting``.
+            status, word = _status_of_row(row)
+            stop_text = ("unreadable" if shape["venue_stop_price"] is None
+                        else f"{shape['venue_stop_price']:.2f}")
+            if status in (OrderStatus.ACCEPTED, OrderStatus.PARTIALLY_FILLED):
+                # Said out loud, at INFO, because after a restart this is the
+                # line that tells an operator the position was not naked
+                # overnight.
+                log.info("webull reports a resting %s under %s with a stop "
+                         "of %s; it is a standing sell, not a foreign order",
+                         shape["venue_order_type"], coid, stop_text)
+            else:
+                outcome = status.value if status is not None else (word or
+                                                                    "unreadable")
+                log.warning("webull reports a %s under %s with a stop of %s "
+                            "-- the venue's own status is %s, so it is NOT "
+                            "resting; the position is unprotected unless "
+                            "something else is",
+                            shape["venue_order_type"], coid, stop_text,
+                            outcome)
         # The stop is **not** substituted for the missing limit. A stop price in
         # a limit field is a wrong label, and this repository's rule is that a
         # modelled or re-purposed number is never quoted as a recorded one; the
