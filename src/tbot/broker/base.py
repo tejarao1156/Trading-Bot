@@ -470,14 +470,36 @@ class Protection:
 
 
 def protective_client_order_id(venue: str, occ_symbol: str,
-                               opened_at: dt.datetime) -> str:
-    """The one id a position's standing sell is ever placed under.
+                               opened_at: dt.datetime, gen: int = 0) -> str:
+    """The id one **generation** of a position's standing sell is placed under.
 
-    ``sha256("protect|{venue}|{occ_symbol}|{opened_at}")``, first 32 hex
+    ``sha256("protect|{venue}|{occ_symbol}|{opened_at}|g{gen}")``, first 32 hex
     characters -- the shape :func:`tbot.broker.webull.client_order_id` already
     uses, and the shape the SDK's own samples use.
 
-    What is *not* in it is the point of it:
+    **Why a generation, and why it was not here from the start.** ``gen`` starts
+    at 0 and is meant to advance by exactly one on every *placement* of a new
+    standing sell for this position -- never on a ratchet, which amends the
+    order this same id already names (F4: a replace keeps the id). Before this
+    parameter existed the id was one fixed digest for the position's whole
+    life, and the only place that mattered was the one path that reuses it: an
+    exit that cancels the resting stop and then, next cycle, places a fresh one
+    to cover the position again computed the *same 32 characters* it had just
+    asked the venue to forget -- reusing a client order id Webull's own
+    documentation states "must be unique per account". Whether the venue
+    actually refuses that reuse has never been observed (F3); this parameter
+    removes the dependency on the answer, by giving every placement its own
+    identity regardless. Test named after the mistake:
+    ``test_a_cancelled_protective_id_was_reused_and_the_venue_refused_it``.
+
+    Advancing ``gen`` is the caller's job, not this function's -- it stays a
+    pure digest of its four arguments, with no counter, no clock and no state
+    of its own, for the same reason the id had none of those before: a process
+    that restarts and rebuilds its book from the ledger must compute the same
+    32 characters for the generation it believes is resting, and a function
+    that remembered its own last value could not survive that restart.
+
+    What is *not* in it beyond the generation is the point of it:
 
     * **No price.** A protective stop ratchets as the position moves in our
       favour, and a ratchet must amend or replace this order rather than add to
@@ -486,12 +508,12 @@ def protective_client_order_id(venue: str, occ_symbol: str,
       against one long contract, the second naked the moment the first fills.
       This is why the ordinary order id, which digests an idempotency key that
       *does* embed the limit price, cannot be reused here.
-    * **No counter, no clock, no uuid.** The SDK samples reach for
-      ``uuid.uuid4().hex``, which cannot refuse a duplicate: a lost response on
-      one cycle and the same position examined on the next places a second
-      order. Everything in this digest comes from the position, so a process
-      that restarts and rebuilds its book from the ledger computes the same 32
-      characters and finds its own order waiting.
+    * **No uuid.** The SDK samples reach for ``uuid.uuid4().hex``, which cannot
+      refuse a duplicate: a lost response on one cycle and the same position
+      examined on the next places a second order. Everything else in this
+      digest comes from the position, so a process that restarts and rebuilds
+      its book from the ledger computes the same 32 characters for a given
+      generation and finds its own order waiting.
 
     The restart path is what fixes the input spellings. ``opened_at`` reaches
     this function either from a live fill or from ``trades.py``, which writes
@@ -516,6 +538,10 @@ def protective_client_order_id(venue: str, occ_symbol: str,
     placement path additionally refuses to place when the venue is already
     holding *any* sell against the contract, which is the defence that does not
     depend on getting this right.
+
+    ``gen`` must be a non-negative integer -- a negative one is not a
+    generation that could ever have been placed, and letting it through would
+    silently digest whatever ``str(gen)`` happens to produce.
     """
     if opened_at.tzinfo is None or opened_at.utcoffset() is None:
         raise ValueError(
@@ -530,7 +556,12 @@ def protective_client_order_id(venue: str, occ_symbol: str,
             f"protective_client_order_id: venue={venue!r} occ_symbol="
             f"{occ_symbol!r}; an id built from a blank would be shared by every "
             f"position that is also missing one")
-    key = f"protect|{name}|{occ}|{opened_at.isoformat()}"
+    gen_i = int(gen)
+    if gen_i < 0:
+        raise ValueError(
+            f"protective_client_order_id: gen={gen!r} is negative; a "
+            f"generation counts placements and cannot go backwards")
+    key = f"protect|{name}|{occ}|{opened_at.isoformat()}|g{gen_i}"
     return hashlib.sha256(key.encode()).hexdigest()[:32]
 
 
