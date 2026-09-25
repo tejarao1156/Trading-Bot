@@ -202,15 +202,30 @@ def test_the_losers_explanation_was_printed_twice(tmp_path, running):
 
 
 def test_the_log_never_learned_a_second_bot_had_tried_to_start(tmp_path, caplog,
-                                                               capsys, mine):
+                                                               capsys, mine,
+                                                               monkeypatch):
     """The other half of the guard: once logging *is* configured, it must log.
 
     A guard that silences the duplicate by never logging at all would pass the
     test above and leave the service's log file with no record that a second
     start was attempted. pytest's ``caplog`` installs a handler, so
     ``hasHandlers()`` is true here and the compact line is required.
+
+    Pinned to an operator's shell, not the ambient one: on a machine running
+    several other full suites in parallel tonight, a pytest process can itself
+    be orphaned and reparented to pid 1 (proved by forking a grandchild whose
+    immediate parent exits: its ``getppid()`` becomes 1 within a second) --
+    which flips ``_restartable_by_launchd`` to true and this call's exit code
+    from ``LOSER_EXIT_CODE`` to ``LOCK_UNAVAILABLE_EXIT_CODE``, exactly as
+    happened under the full-suite run (survivor: test-integrity#8 round 2).
+    This test is about the log line, not about who launched pytest, so the
+    ancestry is pinned the same way ``test_instance_lock_exit_status.py``
+    pins it for the hand-run case.
     """
     data = tmp_path / "book"
+    monkeypatch.setattr(os, "getppid", lambda: 4242)
+    monkeypatch.setenv("XPC_SERVICE_NAME",
+                       "application.com.microsoft.VSCode.194027794.194027803")
     mine(data)
     with caplog.at_level("ERROR"):
         outcome = acquire_for_process(data)
@@ -899,7 +914,8 @@ def test_the_owner_reached_the_api_and_stopped_there(tmp_path):
     assert "unowned" in page and "unknown" in page
 
 
-def test_main_never_acquired_the_lock_so_two_bots_could_trade_one_account():
+def test_main_never_acquired_the_lock_so_two_bots_could_trade_one_account(
+        monkeypatch):
     """696 lines, 36 tests, and no caller.
 
     `acquire_for_process` spells out the exact call `main` should make and
@@ -914,24 +930,115 @@ def test_main_never_acquired_the_lock_so_two_bots_could_trade_one_account():
     ``reconcile()`` against the venue, and both ``submit()``. The maps that
     refuse a duplicate -- ``_by_key`` and ``_unsettled`` -- are per-process
     memory, so neither can see the other's working orders.
+
+    This drives ``main`` in-process, so ``acquire_for_process``'s
+    ``_restartable_by_launchd`` reads *this pytest process's* real ancestry.
+    On a machine running several other full suites in parallel tonight that is
+    not stable: a pytest process can itself be orphaned and reparented to pid
+    1 when whatever invoked it exits first (proved by forking a grandchild
+    whose immediate parent exits -- its ``getppid()`` reads 1 within a
+    second), which would make this call look like the launchd service losing
+    to a hand-run bot and exit ``LOCK_UNAVAILABLE_EXIT_CODE`` instead of
+    ``LOSER_EXIT_CODE`` -- exactly the flip measured under the full-suite run
+    (survivor: test-integrity#8 round 2). The property this test is pinning is
+    "a second hand-run start loses", so the ancestry is pinned to an
+    operator's shell rather than left to the machine's mood, the same way
+    ``test_instance_lock_exit_status.py`` pins it.
+
+    Round 2's own independent verifier found this test decorative against its
+    own named defect (`docs/audit/fix-DEF-3-round2-required.md`): disabling
+    the ``acquire_for_process`` call in ``main`` entirely (``if trading_path
+    and False:``) still returned 0, because ``LOSER_EXIT_CODE == 0`` and a
+    normal successful ``--once`` run *also* returns 0 -- ``assert code ==
+    LOSER_EXIT_CODE`` cannot tell "correctly refused" from "the lock call
+    never happened and the cycle ran to completion" apart. Proving that took
+    159s per run, because with the lock skipped ``main`` fell through to a
+    real ``build()`` and a real ``app.run_once()`` against live network
+    sources.
+
+    So this now asserts on the things that actually differ between those two
+    outcomes, not on the exit code alone: `acquire_for_process` must actually
+    have been called (a spy that delegates to the real function -- the lock
+    logic itself stays real, so the ancestry-hazard mutant above still fails
+    this the same way), it must have reported no lock, the first holder's own
+    on-disk record must be untouched, and -- the one that would have caught
+    2026-09-14 directly -- no cycle may have run: `build()`, which opens the
+    ledger and replays the book, must never be reached. `build` is replaced
+    with a spy that returns a stub `Application` rather than the real one, so
+    a mutant that skips the lock is caught by the assertion in well under a
+    second instead of discovered 159s later against real sources.
     """
     import tempfile
+    from unittest.mock import MagicMock
 
+    import tbot.app as app_module
     from tbot.app import main
 
+    monkeypatch.setattr(os, "getppid", lambda: 4242)
+    monkeypatch.setenv("XPC_SERVICE_NAME",
+                       "application.com.microsoft.VSCode.194027794.194027803")
     data_dir = tempfile.mkdtemp()
-    os.environ["TBOT_DATA_DIR"] = data_dir
+    monkeypatch.setenv("TBOT_DATA_DIR", data_dir)
 
     first = InstanceLock(data_dir)
     assert first.acquire(wait_s=0.0) is not None
     try:
+        record_path = lock_path_for(data_dir)
+        record_before = record_path.read_bytes()
+
+        # A spy, not a replacement: the lock decision itself must stay real,
+        # or this test would no longer be exercising `InstanceLock` at all
+        # and the ancestry-hazard mutant it is pinned against (docstring
+        # above) would have nothing left to flip.
+        real_acquire_for_process = acquire_for_process
+        acquire_calls: list = []
+
+        def spy_acquire_for_process(*args, **kwargs):
+            outcome = real_acquire_for_process(*args, **kwargs)
+            acquire_calls.append(outcome)
+            return outcome
+
+        monkeypatch.setattr(app_module, "acquire_for_process",
+                            spy_acquire_for_process)
+
+        # `build` opens the ledger and replays the book -- the one thing a
+        # second, unlocked process must never do. Stubbed so a mutant that
+        # reaches it is caught by the call-count assertion below instead of
+        # by actually running a ~159s cycle against live sources.
+        stub_app = MagicMock(name="stub_application")
+        build_spy = MagicMock(name="build", return_value=stub_app)
+        monkeypatch.setattr(app_module, "build", build_spy)
+
         # A second bot on the same directory, through the real entry point.
         # wait_s is 0.0 on the one-shot path, so this returns rather than
         # blocking for the launchd window.
         code = main(["--once"])
+
         assert code == LOSER_EXIT_CODE, (
             "a second process was allowed to start on a data directory another "
             "bot already holds")
+
+        # The exit code alone is not enough -- LOSER_EXIT_CODE is 0, and so
+        # is a normal successful --once run's exit code. Assert on what
+        # actually differs.
+        assert len(acquire_calls) == 1, (
+            "main() must call acquire_for_process exactly once on the "
+            "trading path; zero calls means the lock check was skipped "
+            f"entirely and 0 was returned by coincidence: {acquire_calls!r}")
+        assert acquire_calls[0].lock is None, (
+            "the second process was handed a lock on a directory the first "
+            "process already holds")
+
+        # No cycle ran: the second process never opened the ledger.
+        assert build_spy.call_count == 0, (
+            "build() ran even though the lock was refused -- a second "
+            "process replayed the book and could have traded on it")
+        stub_app.run_once.assert_not_called()
+
+        # And the first holder's own record is exactly as it left it.
+        assert record_path.read_bytes() == record_before, (
+            "the refused second process modified the first holder's lock "
+            "record")
     finally:
         first.release()
 
