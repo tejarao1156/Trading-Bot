@@ -23,6 +23,13 @@ hypothetical one:
   `load_dotenv()` -- directly or through `build()` -- reaches upward for a
   real `.env` the moment the arm's working directory has one in a parent,
   which H1 alone does not prevent for a *misconfigured* export path.
+  `build()`'s own `load_dotenv()` is **not** `python-dotenv`'s: it is a
+  hand-rolled function of the same name imported from
+  `tbot.storage.postgres` (F13: "`storage/postgres.py:492` resolves `.env`
+  from the working directory"), and never touches the `dotenv` package at
+  all. Patching only the `dotenv` package's own functions -- this guard's
+  earlier shape -- left that real call path completely unprotected, so this
+  guard patches both.
 * **H5 (network guard).** One arm reaching a live host would fetch data
   stamped after its own clock (lookahead) or, worse, place a call the design
   never authorised. `test_the_replay_reached_the_network` is the regression
@@ -230,6 +237,33 @@ def dotenv_disabled():
     Must be entered before the first `tbot` import in the arm process, since
     `build()` calls `load_dotenv()` (F13). Restores the originals on exit,
     including on an exception, so it is safe to nest around a whole segment.
+
+    **`build()` does not call `python-dotenv`.** It calls a hand-rolled
+    function of the same name imported by name from `tbot.storage.postgres`
+    (``from tbot.storage.postgres import ..., load_dotenv, ...`` at the top
+    of `app.py`), which reads a literal ``.env`` relative to the current
+    working directory with plain file I/O and has no relation whatsoever to
+    the `dotenv` PyPI package. Patching only `dotenv.load_dotenv` /
+    `dotenv.find_dotenv` therefore leaves `build()`'s actual `.env` loader
+    completely unguarded, so this also patches
+    `tbot.storage.postgres.load_dotenv` on the module itself.
+
+    That import is safe to do here, before the arm's own `tbot.app` /
+    `tbot.data.sources` are ever touched: `tbot.storage.postgres` pulls in
+    only `tbot.storage.db` and `tbot.config`, neither of which reads
+    `TBOT_DATA_DIR` or arms anything at import time (that happens in
+    `tbot.data.sources` and `tbot.app`, which this guard never imports).
+    Patching the module attribute here -- before the arm process performs
+    its own first `import tbot` / `from tbot.storage.postgres import
+    load_dotenv` -- is what makes the patch visible to that later `from
+    ... import` statement: it binds to whatever `tbot.storage.postgres`
+    holds *at the time it runs*, which is this no-op for as long as the
+    guard is active.
+
+    If `tbot.storage.postgres` cannot be imported at all (an arm export from
+    a SHA old enough to lack the module), that half of the guard is skipped
+    silently -- there is nothing on that SHA for it to protect -- and only
+    the `dotenv` package patch applies.
     """
     import dotenv
 
@@ -244,11 +278,31 @@ def dotenv_disabled():
 
     dotenv.load_dotenv = _load_dotenv_noop
     dotenv.find_dotenv = _find_dotenv_noop
+
+    postgres_module: Any = None
+    original_postgres_load_dotenv: Any = None
+    try:
+        import tbot.storage.postgres as postgres_module
+    except ImportError:
+        postgres_module = None
+
+    if postgres_module is not None and hasattr(postgres_module, "load_dotenv"):
+        original_postgres_load_dotenv = postgres_module.load_dotenv
+
+        def _postgres_load_dotenv_noop(*_args: Any, **_kwargs: Any) -> int:
+            return 0
+
+        postgres_module.load_dotenv = _postgres_load_dotenv_noop
+    else:
+        postgres_module = None
+
     try:
         yield
     finally:
         dotenv.load_dotenv = original_load_dotenv
         dotenv.find_dotenv = original_find_dotenv
+        if postgres_module is not None:
+            postgres_module.load_dotenv = original_postgres_load_dotenv
 
 
 # -------------------------------------------------------- H5: no network

@@ -74,10 +74,26 @@ def test_the_replay_loaded_the_live_env_file(tmp_path, monkeypatch):
     `dotenv.find_dotenv` before importing `tbot`... The test fails if either
     value reaches the arm's `os.environ`."
 
-    The mistake: an arm's `build()` (or anything else) calling the real
-    `load_dotenv`/`find_dotenv` and picking up a canary `.env` sitting in a
-    parent directory of the arm's own working tree.
+    The mistake, in two parts:
+
+    1. The `dotenv` package's own `load_dotenv`/`find_dotenv`, if ever
+       called directly, walking upward and picking up a canary `.env`
+       sitting in a parent of the arm's working tree.
+    2. **The real mistake `build()` can actually make.** `app.py` imports
+       `load_dotenv` by name from `tbot.storage.postgres`
+       (`from tbot.storage.postgres import ..., load_dotenv, ...`), a
+       hand-rolled function that reads a literal `.env` from the *current
+       working directory* with plain file I/O -- it never touches the
+       `dotenv` package. A guard that patches only part 1 (this test's
+       earlier shape) proves nothing about the call path `build()` actually
+       uses, and would pass unchanged even with `dotenv_disabled()` deleted
+       and replaced with a no-op, since python-dotenv is never invoked by
+       this codebase's real `.env`-loading path. Part 2 below is what
+       catches that: it calls `tbot.storage.postgres.load_dotenv()`, the
+       exact function `build()`'s bare `load_dotenv()` resolves to.
     """
+    import tbot.storage.postgres as postgres
+
     parent = tmp_path / "parent"
     child = parent / "arm-working-dir"
     child.mkdir(parents=True)
@@ -86,14 +102,15 @@ def test_the_replay_loaded_the_live_env_file(tmp_path, monkeypatch):
         "TBOT_ALLOW_WEBULL=1\nSUPABASE_DB_URL=postgres://canary/leaked\n"
     )
 
-    # Isolate the real os.environ from this test process entirely: dotenv
-    # writes straight into os.environ, so swap in a throwaway dict for the
-    # duration of the test (monkeypatch restores the real object after).
+    # Isolate the real os.environ from this test process entirely: both
+    # loaders write straight into os.environ, so swap in a throwaway dict
+    # for the duration of the test (monkeypatch restores the real object
+    # after).
     fake_environ: dict[str, str] = {}
     monkeypatch.setattr(os, "environ", fake_environ)
     monkeypatch.chdir(child)
 
-    # Sanity: the fixture is a real, loadable .env, and without the guard
+    # Sanity 1: the fixture is a real, loadable .env, and without the guard
     # dotenv's own upward search finds it from a child directory. This
     # proves the guard below is neutralising something real, not asserting
     # against a fixture that could never have leaked in the first place.
@@ -102,28 +119,55 @@ def test_the_replay_loaded_the_live_env_file(tmp_path, monkeypatch):
     dotenv.load_dotenv(found)
     assert fake_environ.get("SUPABASE_DB_URL") == "postgres://canary/leaked"
     assert fake_environ.get("TBOT_ALLOW_WEBULL") == "1"
-
-    # Reset and now exercise the guard.
     fake_environ.clear()
+
+    # Sanity 2: the *actual* leak path. `postgres.load_dotenv()` does no
+    # upward search -- it reads ".env" relative to cwd -- so give the arm's
+    # own working directory a canary directly, exactly as a misconfigured
+    # scratch export could (the scenario H4's own docstring warns about).
+    child_canary = child / ".env"
+    child_canary.write_text(
+        "TBOT_ALLOW_WEBULL=1\nSUPABASE_DB_URL=postgres://canary/leaked\n"
+    )
+    loaded = postgres.load_dotenv()  # unguarded: exactly what build() calls
+    assert loaded == 2
+    assert fake_environ.get("SUPABASE_DB_URL") == "postgres://canary/leaked"
+    assert fake_environ.get("TBOT_ALLOW_WEBULL") == "1"
+    fake_environ.clear()
+
+    # Now exercise the guard against both call paths.
     original_load_dotenv = dotenv.load_dotenv
     original_find_dotenv = dotenv.find_dotenv
+    original_postgres_load_dotenv = postgres.load_dotenv
     with iso.dotenv_disabled():
         assert dotenv.load_dotenv is not original_load_dotenv
         assert dotenv.find_dotenv is not original_find_dotenv
+        assert postgres.load_dotenv is not original_postgres_load_dotenv
+
         found_guarded = dotenv.find_dotenv(usecwd=True)
         assert found_guarded == ""
         result = dotenv.load_dotenv(str(canary))  # even given the path directly
         assert result is False
+        assert "SUPABASE_DB_URL" not in fake_environ
+
+        # The exact call build() makes -- this is the part that used to
+        # leak even with the (old, package-only) guard active.
+        postgres_result = postgres.load_dotenv()
+        assert postgres_result == 0
 
     assert "SUPABASE_DB_URL" not in fake_environ
     assert "TBOT_ALLOW_WEBULL" not in fake_environ
 
-    # The guard must also restore the real functions afterward, so later
+    # The guard must also restore both real functions afterward, so later
     # code (or a later test) is not silently left with dotenv disabled.
     assert dotenv.load_dotenv is original_load_dotenv
     assert dotenv.find_dotenv is original_find_dotenv
+    assert postgres.load_dotenv is original_postgres_load_dotenv
     found_after = dotenv.find_dotenv(usecwd=True)
-    assert found_after == str(canary)
+    assert found_after == str(child_canary)  # closest .env from cwd now
+    loaded_after = postgres.load_dotenv()
+    assert loaded_after == 2
+    fake_environ.clear()
 
 
 # ============================================================ H5 / network
