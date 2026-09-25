@@ -424,6 +424,65 @@ to account, the same as it holds the scan.
 """
 
 
+def config_derived_env_override_names() -> frozenset[str]:
+    """The ``TBOT_<KEY>`` names ``tbot.config.ENV_OVERRIDES`` generates that a
+    test must never inherit from the operator's ``.env``: the credential- or
+    endpoint-shaped ones, and every arm switch that ships off by default.
+
+    Found by review (FU-1, findings on F1): ``ENV_OVERRIDES`` is built at
+    import time as ``{f"TBOT_{key.upper()}": key for key in DEFAULTS}``, so a
+    name like ``TBOT_PROTECTIVE_ORDERS_ENABLED`` -- a real, currently-wired arm
+    switch that ``broker/webull.py``'s ``protective_orders_armed()`` and
+    ``engine.py`` both gate real order submission on -- never exists as a
+    literal string anywhere in ``src/tbot``. ``credential_shaped_env_names_
+    read_under`` parses source text for string *literals*, so it is
+    structurally blind to this whole class of name: it cannot find
+    ``TBOT_PROTECTIVE_ORDERS_ENABLED`` (which also has no ``*_KEY``/``*_SECRET``/
+    ``*_TOKEN``/``*_URL``/``*_ENDPOINT``/``*_ACCOUNT_ID`` shape and no
+    ``TBOT_ALLOW_`` prefix, so widening the shape patterns would not have
+    caught it either) or ``TBOT_SUPABASE_URL`` (which *is* ``_URL``-shaped, per
+    ``storage/config_table.py``'s own ``NEVER_SHARED`` classification of
+    ``supabase_url`` as a credential, but is likewise never written as a
+    literal).
+
+    This reads the generator itself -- every key in ``tbot.config.DEFAULTS``,
+    the same, single, already-scanned source ``ENV_OVERRIDES`` is built from
+    -- rather than re-deriving the ``TBOT_{key.upper()}`` spelling by hand (a
+    second implementation of that rule would drift from ``config.py``'s own
+    the moment either changed), and keeps *every* name generated that way:
+
+    * ``_looks_credential_shaped(name)`` -- the same test the literal scan
+      applies, run here against the generated name rather than a source
+      literal, which is what catches ``TBOT_SUPABASE_URL``.
+    * ``DEFAULTS[key] is False`` -- an arm switch's own shipped default,
+      derived from source exactly as the shape check is, not a hand-picked
+      name. This is the general form of what ``webull_quotes.py``'s
+      docstring already states as this codebase's rule for arming --
+      "arming is a host action, never a shipped default" -- so any key that
+      ships ``False`` is, by that rule, a switch an inherited ``.env`` must
+      never be able to flip to ``True`` inside a test. It is what catches
+      ``protective_orders_enabled``, whatever it or the next switch like it
+      is named. (Two more keys ship ``False`` today, ``source_cboe_enabled``
+      and ``source_google_news_enabled`` -- ordinary feature flags, not money
+      switches, but blanking them costs nothing: both already default to
+      ``False``, so an empty override changes nothing a test would observe.)
+
+    Deliberately **not** every key ``ENV_OVERRIDES`` can generate:
+    ``TBOT_COMMISSION_PER_CONTRACT`` (default ``0.0``, no credential shape) is
+    a real, intended override path -- ``tests/test_app.py::
+    test_build_writes_the_operators_dotenv_into_the_process_environment``
+    exists specifically to prove a ``.env`` line reaches it through
+    ``build()`` -- and blanking it unconditionally was tried and broke that
+    test and its neighbour, which is why this filters rather than takes the
+    whole ``ENV_OVERRIDES`` set.
+    """
+    from tbot.config import DEFAULTS, ENV_OVERRIDES
+
+    return frozenset(
+        name for name, key in ENV_OVERRIDES.items()
+        if _looks_credential_shaped(name) or DEFAULTS[key] is False)
+
+
 @pytest.fixture(autouse=True)
 def _no_ambient_credential_the_code_reads(monkeypatch):
     """No test reaches a paid or live service this machine's ``.env`` names,
@@ -445,10 +504,15 @@ def _no_ambient_credential_the_code_reads(monkeypatch):
 
     This fixture blanks the union of ``credential_shaped_env_names_read_under``
     (rescanned every session against the live ``src/tbot`` tree, so a new
-    credential added later is blanked without anyone editing this file) and
+    credential added later is blanked without anyone editing this file),
     :data:`KNOWN_UNSHAPED_CREDENTIAL_ALIASES` (the two the scan cannot find on
-    its own). It does not replace the fixtures above -- their reasons are kept
-    -- it only stops a *new* one from being the next unblanked name.
+    its own by shape) and :func:`config_derived_env_override_names` (every
+    ``TBOT_<KEY>`` name ``tbot.config.ENV_OVERRIDES`` can generate, which the
+    literal-string scan cannot find at all because the name is built, not
+    written -- added on review, see that function's docstring for the arm
+    switch this closes). It does not replace the fixtures above -- their
+    reasons are kept -- it only stops a *new* one from being the next
+    unblanked name.
 
     Present-but-empty rather than deleted, for the same reason as every
     fixture above: ``load_dotenv`` fills in only what is *absent*.
@@ -456,6 +520,8 @@ def _no_ambient_credential_the_code_reads(monkeypatch):
     for name in credential_shaped_env_names_read_under(SRC_TBOT):
         monkeypatch.setenv(name, "")
     for name in KNOWN_UNSHAPED_CREDENTIAL_ALIASES:
+        monkeypatch.setenv(name, "")
+    for name in config_derived_env_override_names():
         monkeypatch.setenv(name, "")
 
 
