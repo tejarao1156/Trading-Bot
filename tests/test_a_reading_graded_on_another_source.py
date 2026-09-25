@@ -112,20 +112,53 @@ def test_an_unknown_source_on_either_side_still_grades_as_before(tmp_path):
 
 def test_a_stranded_cross_source_reading_eventually_expires_unscored(
         tmp_path):
-    """A reading whose own source never comes back must not sit pending
-    forever -- it closes out unscored, exactly like an outage-stranded one,
-    never as a loss."""
+    """A reading the cross-source guard actually strands -- the chain router
+    never comes back to `cboe_delayed` before this claim ages out -- must not
+    sit pending forever. It closes out unscored, exactly like an
+    outage-stranded one, never as a loss.
+
+    This has to go through the guard to prove the guard's own failure mode:
+    record on one source, have the router hand back a DIFFERENT source at
+    the grading cycle (so `resolve_reading` refuses and leaves the row
+    pending -- that refusal is the stranding), then let it age past the
+    tolerance window so `expire_stale_readings` is what finally closes it.
+    Without the guard this reading would have graded normally at the first
+    cycle -- `resolve_reading` would return True and leave nothing for
+    `expire_stale_readings` to find -- so this only passes because the guard
+    stranded it first."""
     conn = _db(tmp_path)
     made = dt.datetime(2026, 9, 18, 18, 49, tzinfo=dt.UTC)
     _record(conn, made, source="cboe_delayed")
 
+    # The chain router's winner at the first grading cycle is NOT the source
+    # this claim was recorded on -- the guard must refuse and leave it
+    # pending. If it did not, the row would already be resolved by the time
+    # `expire_stale_readings` runs below, and this test would fail on the
+    # `== 1` assertion -- which is the point.
+    due_at = made + dt.timedelta(minutes=6)
+    (row,) = due_readings(conn, due_at)
+    assert resolve_reading(
+        conn, row, spot_now=404.0, source="nasdaq_chain") is False, (
+        "setup failure: the guard did not strand this reading, so the rest "
+        "of this test would not be exercising expiry of a stranded row")
+    stranded = conn.execute(
+        "SELECT resolved FROM signal_reading").fetchone()
+    assert stranded["resolved"] == 0, (
+        "a cross-source comparison was recorded as a graded verdict instead "
+        "of leaving the reading pending")
+
+    # Still no source match by the time the claim ages past the tolerance
+    # window -- due_readings no longer offers it, and it is expire_stale_
+    # readings, not resolve_reading, that has to close it out.
     late = made + dt.timedelta(minutes=HORIZON * 2 + 1)
+    assert due_readings(conn, late) == [], (
+        "a reading past its grading tolerance was still offered as due")
     assert expire_stale_readings(conn, late) == 1
-    row = conn.execute("SELECT resolved, correct, resolve_source"
-                       " FROM signal_reading").fetchone()
-    assert row["resolved"] == 1
-    assert row["correct"] is None
-    assert row["resolve_source"] == "stale"
+    closed = conn.execute("SELECT resolved, correct, resolve_source"
+                          " FROM signal_reading").fetchone()
+    assert closed["resolved"] == 1
+    assert closed["correct"] is None
+    assert closed["resolve_source"] == "stale"
 
     scores = score_by_tag(conn)
     assert scores == [] or all(s.n == 0 for s in scores), (
