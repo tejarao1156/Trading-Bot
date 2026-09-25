@@ -323,18 +323,30 @@ def record_order(conn: sqlite3.Connection, order: PlacedOrder, *,
                  order.venue),
             )
             limit_price = limit_placed_by_us(order)
-            # The key each fill was booked under. The submit path books
-            # "{idempotency_key}:{leg}", and so does this by default. Venue
-            # discovery books a cumulative's *delta* under
-            # "{base}:{leg}:{cumulative}" and says so on the order
-            # (`engine.DiscoveredBooking.fill_keys`); writing its fills under
-            # the unqualified key dropped a remainder's row onto the partial's
-            # and made a replay unable to rebuild the book. `None` is a leg
-            # that booking did not apply, and nothing is written for it.
+            # The key each fill was booked under. `Portfolio.apply_order`
+            # books the submit path under "{idempotency_key}:{leg}:{quantity:g}"
+            # -- qualified by the leg's own fill quantity, so a later, larger
+            # cumulative on the same leg is a different key rather than a
+            # silent collision (BLIND-RUN-REST2, survivor 101) -- and this
+            # writer has to compute the identical key for the identical fill,
+            # or the two disagree about what "already booked" means the moment
+            # a restart replays this row through `rebuild_portfolio`: the book
+            # would hold the qualified key in memory, the ledger the bare one,
+            # and a rebuilt portfolio applying the same order again would
+            # neither recognise the old fill as booked (double-booking a
+            # re-applied fill) nor let a genuinely larger cumulative through
+            # (dropping a remainder) -- the two are compared as strings and
+            # must match by construction, not by convention. Venue discovery
+            # books a cumulative's *delta* under "{base}:{leg}:{cumulative}"
+            # and says so on the order (`engine.DiscoveredBooking.fill_keys`);
+            # writing its fills under the unqualified key dropped a
+            # remainder's row onto the partial's and made a replay unable to
+            # rebuild the book. `None` is a leg that booking did not apply,
+            # and nothing is written for it.
             booked_as = getattr(order, "fill_keys", None)
             for i, fill in enumerate(order.fills):
                 if booked_as is None:
-                    fill_key = f"{order.idempotency_key}:{i}"
+                    fill_key = f"{order.idempotency_key}:{i}:{abs(fill.quantity):g}"
                 else:
                     fill_key = booked_as[i] if i < len(booked_as) else None
                     if fill_key is None:
@@ -705,9 +717,11 @@ def rebuild_portfolio(conn: sqlite3.Connection, starting_cash: float, *,
     than a second read that may disagree with the first. ``None`` reads here,
     leniently, exactly as before.
 
-    Fill keys are the same `"{order}:{leg}"` the live path uses, so replaying a
-    ledger that already contains a fill the portfolio has seen is a no-op rather
-    than a double count.
+    Fill keys are the same `"{order}:{leg}:{quantity:g}"` the live path uses
+    (`Portfolio.apply_order`), so replaying a ledger that already contains a
+    fill the portfolio has seen is a no-op rather than a double count. This
+    depends on `record_order` writing that exact shape for every ordinary
+    order, not only for a venue-discovered one -- see the comment there.
     """
     from tbot.risk.portfolio import Portfolio, VenueMismatch
 
@@ -715,8 +729,9 @@ def rebuild_portfolio(conn: sqlite3.Connection, starting_cash: float, *,
     applied = 0
     refused: list[str] = []
     for _order_id, key, fill in (load_fills(conn) if fills is None else fills):
-        # The stored key itself, which is already "{idempotency_key}:{leg}" --
-        # or, for a venue-discovered delta, "{base}:{leg}:{cumulative}", the
+        # The stored key itself, which is already
+        # "{idempotency_key}:{leg}:{quantity:g}" -- or, for a venue-discovered
+        # delta, "{base}:{leg}:{cumulative}", the
         # key the live book used (`engine.DiscoveredBooking`).
         # Rebuilding it from the order id would reintroduce the per-process
         # counter the live path no longer uses, and the two sides would then

@@ -257,9 +257,10 @@ again after a restart, is one fill.
 class DiscoveredBooking(PlacedOrder):
     """A discovered order as it is handed to the ledger: with the book's keys.
 
-    ``record_order`` files each fill under ``"{idempotency_key}:{leg}"``, which
-    is the key the submit path books under. Discovery does not book under that
-    key: it books the *delta* of a venue's cumulative fill under
+    ``record_order`` files each fill under
+    ``"{idempotency_key}:{leg}:{quantity:g}"``, which is the key the submit
+    path books under (``Portfolio.apply_order``). Discovery does not book
+    under that key: it books the *delta* of a venue's cumulative fill under
     ``"{base}:{leg}:{cumulative}"`` (see :meth:`Engine._book_discovered`). The
     two disagreed, and on 2026-09-22 three refuters reproduced what that cost:
     PARTIAL_FILLED 1 of 2 then FILLED 2 of 2 wrote the second delta under the
@@ -2508,7 +2509,21 @@ class Engine:
                         self.portfolio.booked_under(
                             f"{order.idempotency_key}:{i}")
                         for i in range(len(order.fills)))
-                    self.portfolio.apply_order(order)
+                    # **Not called when `already_held`.** `apply_order`'s own
+                    # dedup is an *exact* key match, not the prefix match
+                    # above. A fill already in the book under the pre-qualifier
+                    # bare key -- the shape a replayed ledger can still carry --
+                    # would not be recognised by the qualified key `apply_order`
+                    # computes fresh from this order, and would be re-applied: a
+                    # SELL re-applied a second time drives the position toward
+                    # zero for a leg that is still open (BLIND-RUN-REST2,
+                    # survivor 101's mirror image, caught by
+                    # `test_an_exit_that_booked_nothing_was_reported_closed`).
+                    # `already_held` has already answered the only question
+                    # that matters here -- nothing in this order is new -- so
+                    # nothing is applied a second time under a different key.
+                    if not already_held:
+                        self.portfolio.apply_order(order)
                     self._record(order)
                     if already_held:
                         # Fills, and every one already in this book: the

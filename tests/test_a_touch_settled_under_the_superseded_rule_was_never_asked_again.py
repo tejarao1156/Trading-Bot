@@ -67,7 +67,10 @@ def _stamp_as_the_old_rule_did(conn, key, *, price=0.87):
                   touch_gap_s = 10.0,
                   touch_lookup_at = '2026-09-22T20:00:00+00:00'
             WHERE idempotency_key = ?""",
-        (residual_of(1, 1.81, price), INGEST_NEAR.isoformat(), f"{key}:0"))
+        # `record_order` keys a qty=1 fill "{key}:0:1" (REST2-1, survivor
+        # 101: qualified by the fill's own quantity). Every ``order()`` call
+        # in this file passes qty=1.
+        (residual_of(1, 1.81, price), INGEST_NEAR.isoformat(), f"{key}:0:1"))
 
 
 def test_a_touch_settled_under_the_superseded_rule_was_never_asked_again(
@@ -126,7 +129,7 @@ def test_two_touch_definitions_were_served_in_one_column(ledger, tmp_path):
     _stamp_as_the_old_rule_did(ledger, "old")
 
     rows = {r["fill_key"]: r for r in fill_residuals(ledger)}
-    new, old = rows["new:0"], rows["old:0"]
+    new, old = rows["new:0:1"], rows["old:0:1"]
     assert new["touch"] == pytest.approx(1.00) and new["touch_asked"]
     assert old["touch"] is None and old["touch_residual"] is None, (
         "a touch matched under the superseded rule was served beside the "
