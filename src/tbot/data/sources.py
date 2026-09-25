@@ -30,7 +30,7 @@ import time
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from tbot.data.chain import ChainSnapshot, parse_cboe
 from tbot.data.chain_router import SourceNotDue
@@ -46,6 +46,7 @@ from tbot.data.news import (
     NewsItem,
     TimestampKind,
     TimestampPrecision,
+    _publisher_link,
     ir_tesla_allowed,
     origin_from_url,
 )
@@ -273,6 +274,44 @@ def _xml_root(body: bytes) -> ET.Element | None:
         return None
 
 
+def _stable_link_id(link: str | None) -> str | None:
+    """The article's real URL behind an aggregator redirector, or ``None``.
+
+    **bing_news emits no ``<guid>`` at all** -- confirmed live 2026-09-24, two
+    polls two seconds apart, 12 of 12 items on each with no ``<guid>`` element
+    -- so `parse_rss`'s fallback ``node.findtext("guid") or link or title`` fell
+    straight through to ``link``. Bing wraps every link in
+    ``apiclick.aspx?...&tid=<hex>&url=<real>``, and the ``tid`` is a fresh hex
+    token on every single request: the same story, same two polls above, carried
+    ``tid=6ab5c3290a844f34a3b6e9e881e8e843`` and then
+    ``tid=6ab5c32b87334287b623673671a1ecfb``. `news_id` was built as
+    ``f"{source}:{guid}"`` straight from that wrapped link, so a story already
+    on disk minted a brand-new `news_id` on every poll. ``news_store`` upserts
+    ``ON CONFLICT(news_id)``, so a new key is not a rewrite of the existing row,
+    it is a fresh INSERT with a new first-seen ``recorded_at`` -- a story that
+    broke yesterday looked freshly published on every cycle it was re-fetched.
+
+    The story's real URL sits in the wrapper's own ``url`` query parameter and
+    -- measured on the same two live polls -- does NOT change between requests.
+    `_publisher_link` (`tbot.data.news`) already extracts exactly that value to
+    compute `origin_domain`, so this reuses that one unwrapping rather than a
+    second copy of the redirector table: the two can never disagree about which
+    links are wrappers. For a link that is not a recognised redirector,
+    `_publisher_link` hands back the same link it was given, so the rebuilt
+    string is functionally the same identity as `link` and nothing changes for
+    a feed whose `<link>` is already the real article page.
+
+    ``None`` for a link that is missing or cannot be parsed at all, so the
+    existing ``link or title`` fallback still applies -- this never invents an
+    identity, it only stabilises one that already exists.
+    """
+    resolved = _publisher_link(link)
+    if resolved is None:
+        return None
+    _, parts = resolved
+    return urlunsplit(parts)
+
+
 def parse_rss(body: bytes, source: str) -> list[NewsItem]:
     """Parse RSS or Atom into news items.
 
@@ -307,7 +346,11 @@ def parse_rss(body: bytes, source: str) -> list[NewsItem]:
         published = _parse_rfc822(node.findtext("pubDate") or "",
                                   naive_is_utc=naive_is_utc)
         link = node.findtext("link")
-        guid = node.findtext("guid") or link or title
+        # `_stable_link_id` unwraps a redirector-wrapped link (bing_news's
+        # apiclick.aspx carries a per-request `tid` token) to the real article
+        # URL underneath, which does not change between polls. See its
+        # docstring and `tests/test_a_bing_click_token_minted_a_new_story_every_poll.py`.
+        guid = node.findtext("guid") or _stable_link_id(link) or link or title
         src_node = node.find("source")
         # A feed that states who wrote the story is better evidence than the
         # domain it happens to link to, so it still wins where it exists.
