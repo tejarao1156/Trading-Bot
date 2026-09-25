@@ -157,10 +157,12 @@ def _webull_sandbox(env: Mapping[str, str]) -> Broker | None:
             PAPER_APP_KEY_ENV,
             PAPER_APP_SECRET_ENV,
             PROTECTIVE_ORDERS_KEY,
+            PROTECTIVE_VENUE_BUDGET_LIMIT_60S,
             WebullBroker,
             legacy_trading_env_names_present,
             protective_orders_armed,
             webull_credentials,
+            webull_true_leg_quantity_enabled,
         )
     except ImportError as exc:                       # pragma: no cover - env
         log.error("the Webull adapter cannot be imported (%s). %s", exc,
@@ -202,8 +204,22 @@ def _webull_sandbox(env: Mapping[str, str]) -> Broker | None:
                   "is not guessed on or off (%s). %s", VENUE_KEY, key, exc,
                   _WHAT_TRADES_INSTEAD)
         return None
+    # `webull_true_leg_quantity` (DESIGN-exits-v2-prereqs §EXV-1.1): read off
+    # the merged config, off by default, and off in practice today -- see
+    # `webull_true_leg_quantity_enabled`'s own docstring for why `config.py`
+    # cannot yet arm it (that key lands with exits v2 G-F) and why that is
+    # exactly the requirement, not a gap: only an operator's hand, after
+    # reading back a real 2-lot fill at the venue, may ever turn this on.
+    true_leg_quantity = webull_true_leg_quantity_enabled(load_config(env))
     try:
-        return WebullBroker(**creds, protective_orders_enabled=protective)
+        return WebullBroker(
+            **creds, protective_orders_enabled=protective,
+            # Passed explicitly rather than left to the constructor's own
+            # default (EX-B N4): this registry is what decides every other
+            # construction argument, and the venue budget belongs beside
+            # them rather than as an implicit fallback nothing here names.
+            protective_venue_budget_limit_60s=PROTECTIVE_VENUE_BUDGET_LIMIT_60S,
+            true_leg_quantity=true_leg_quantity)
     except Exception as exc:
         log.error("the Webull adapter could not be constructed (%s: %s). %s",
                   type(exc).__name__, exc, _WHAT_TRADES_INSTEAD)
