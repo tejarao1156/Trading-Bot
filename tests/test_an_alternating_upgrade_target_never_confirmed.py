@@ -3,6 +3,20 @@ confirmed, so the ladder stuck at the overnight L0_HALTED for the rest of a
 live session -- reproduced from survivors[51] (id ``ops-time-config#0``) of
 docs/audit/BLIND-RUN-REST3.json.
 
+Also guards the mistake the first fix for that bug introduced: confirming
+with whichever cycle's ``reason`` happened to push the count over the line,
+rather than the reason belonging to the level actually applied
+(docs/audit/review-REST3-12.json, both MAJOR findings). A flap between
+L1_FROZEN (unpriceable position) and L4_FULL (all sources healthy) confirms
+to L1_FROZEN -- the more conservative rung -- but the confirming cycle's own
+``_target`` reading can be the L4 one, so stamping that cycle's bare
+``reason`` onto the confirmed level told an operator "all observed sources
+healthy" at the exact moment the desk was frozen for an unpriceable
+position. Reproduced independently through the real engine
+(``Engine.tick``) on this same flap: ``result.errors`` read ``"L1 forbids
+opening: all observed sources healthy (confirmed 2x)"`` while
+``result.level`` was ``L1_FROZEN``.
+
 ``CapabilityLadder`` starts every day at ``L0_HALTED`` (``health.py:518``,
 ``__init__`` above). ``evaluate``'s upgrade path requires the SAME target on
 ``upgrade_confirmations`` consecutive cycles before it applies: ``self._pending
@@ -63,4 +77,45 @@ def test_an_alternating_upgrade_target_never_confirmed():
     assert level.is_halted is False, (
         f"the ladder settled at {level}, which is still a full halt: an open "
         f"position on a healthy, market-open desk cannot be closed"
+    )
+
+
+def test_confirmed_reason_describes_the_level_actually_applied():
+    """The recorded reason must belong to the level that was confirmed, not
+    to whichever cycle's ``_target`` reading happened to push the streak's
+    count over ``upgrade_confirmations``.
+
+    A held mark that is unpriceable on cycle 0 and priced again on cycle 1
+    confirms the streak to L1_FROZEN, the more conservative of the two
+    targets seen -- but cycle 1's own ``_target`` reading is L4_FULL ("all
+    observed sources healthy"). If ``evaluate`` stamps that cycle's bare
+    ``reason`` onto the confirmation instead of the reason that belongs to
+    L1_FROZEN, the ladder's history (and every ``_why_not_opening`` /
+    hysteresis-hold message that reads it verbatim) tells an operator the
+    desk is fully healthy at the exact moment it is frozen for an
+    unpriceable position -- CLAUDE.md §7, "stale data is always visibly
+    stale," applies to this reason string as much as to the level.
+    """
+    now = dt.datetime(2026, 9, 24, 14, 45, tzinfo=dt.UTC)
+    ladder = CapabilityLadder(_healthy_registry(now), upgrade_confirmations=2)
+
+    ladder.evaluate(now, market_open=True, has_unpriceable_position=True)
+    level = ladder.evaluate(
+        now + dt.timedelta(seconds=1), market_open=True,
+        has_unpriceable_position=False,
+    )
+
+    assert level is Level.L1_FROZEN, (
+        f"premise: the flap should confirm to the more conservative rung, "
+        f"got {level}"
+    )
+    reason = ladder.history[-1][2]
+    assert "healthy" not in reason, (
+        f"L1_FROZEN was confirmed with a reason claiming health: {reason!r} "
+        f"-- the reason belongs to L4_FULL (this cycle's reading), not to "
+        f"the L1_FROZEN level actually applied"
+    )
+    assert "cannot be priced" in reason, (
+        f"the confirmed reason should describe why L1_FROZEN was applied "
+        f"(an unpriceable position), got {reason!r}"
     )

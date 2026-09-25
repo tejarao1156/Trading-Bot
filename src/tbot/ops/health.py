@@ -697,6 +697,7 @@ class CapabilityLadder:
         self.upgrade_confirmations = upgrade_confirmations
         self._level = Level.L0_HALTED
         self._pending: Level | None = None
+        self._pending_reason: str | None = None
         self._pending_count = 0
         self.history: list[tuple[dt.datetime, Level, str]] = []
 
@@ -827,7 +828,7 @@ class CapabilityLadder:
         if order.index(target) <= order.index(self._level):
             if target is not self._level:
                 self._set(now, target, reason)
-            self._pending, self._pending_count = None, 0
+            self._pending, self._pending_reason, self._pending_count = None, None, 0
             return self._level
 
         # Every cycle reaching here asks for a rung ABOVE the one currently
@@ -849,13 +850,28 @@ class CapabilityLadder:
         # ever promoting past what a single cycle actually measured: the
         # level applied on confirmation is always one that `_target` itself
         # returned on some cycle of the streak, never an average or a guess.
+        #
+        # `reason` is `_target`'s explanation for THIS cycle's `target`, which
+        # is not necessarily `self._pending` -- a flap between L1 and L4 keeps
+        # `self._pending` pinned at L1_FROZEN while a cycle in between reads
+        # L4 ("all observed sources healthy"). Confirming with the bare
+        # current-cycle `reason` stamped that L4 sentence onto a confirmed
+        # L1_FROZEN, so an operator reading the history/error text was told
+        # the desk was fully healthy at the exact moment it was frozen --
+        # CLAUDE.md §7, "stale data is always visibly stale" applies to the
+        # reason string as much as to the level. `_pending_reason` travels
+        # WITH `_pending`, so confirmation always stamps the reason that
+        # belongs to the level actually applied, not to whichever cycle
+        # happened to push the count over the line.
         if self._pending is None or order.index(target) < order.index(self._pending):
-            self._pending = target
+            self._pending, self._pending_reason = target, reason
+        elif target is self._pending:
+            self._pending_reason = reason
         self._pending_count += 1
         if self._pending_count >= self.upgrade_confirmations:
             self._set(now, self._pending,
-                      f"{reason} (confirmed {self._pending_count}x)")
-            self._pending, self._pending_count = None, 0
+                      f"{self._pending_reason} (confirmed {self._pending_count}x)")
+            self._pending, self._pending_reason, self._pending_count = None, None, 0
         return self._level
 
     def _set(self, now: dt.datetime, level: Level, reason: str) -> None:

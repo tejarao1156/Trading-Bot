@@ -134,15 +134,25 @@ def test_the_first_cycle_of_every_session_skipped_reconcile_and_exits_for_ladder
         f"the cycle did not say why it managed but did not open: {r.errors}")
 
 
-def test_a_flapping_mark_held_the_ladder_at_L0_so_no_exit_ever_ran():
-    """The pending count resets whenever the target changes.
+def test_a_flapping_mark_no_longer_holds_the_ladder_at_L0_but_exits_still_ran_throughout():
+    """The pending count used to reset whenever the target changed.
 
     A held contract whose mark is present on one cycle and absent the next
-    alternates the target between L4 and L1. Both are upgrades from L0, so the
-    level never leaves L0 -- and while it flapped, stops, theta exits and the
-    session-end flatten were never evaluated although the market was open and
-    the venue answered. Dry run, so the position survives to be looked at on
-    every cycle.
+    alternates the target between L4 and L1. Both are upgrades from L0. This
+    test's original premise, before REST3-12
+    (survivors[51]/ops-time-config#0), was that an exact-match confirmation
+    rule kept the level pinned at L0_HALTED for the whole flap -- reproducing
+    that same bug this file's ``CapabilityLadder`` now fixes: the streak
+    survives any target that is still an upgrade over the level held, and
+    confirms to the most conservative rung actually observed. Under the fix
+    the level rises to L1_FROZEN (the more conservative of L1/L4) after
+    ``upgrade_confirmations`` (2) cycles and stays there for the rest of the
+    flap, rather than sitting at L0 forever.
+
+    The substantive claim this test guards is unchanged by that fix: stops,
+    theta exits and the session-end flatten must keep running throughout the
+    flap, whatever the exact level, because the market is open and the venue
+    answers. Dry run, so the position survives to be looked at on every cycle.
     """
     stopped = quote(bid=0.59, ask=0.63, theta=-0.01)
     snap = snapshot_of(stopped, at=BELL)
@@ -159,7 +169,15 @@ def test_a_flapping_mark_held_the_ladder_at_L0_so_no_exit_ever_ran():
     assert not eng.tick(PRE_OPEN).market_open
     for n in range(8):
         r = eng.tick(BELL + dt.timedelta(minutes=n))
-        assert r.level is Level.L0_HALTED, "premise: the flap pins the ladder"
+        # Cycle 0 is the flap's first reading, not yet confirmed: L0 still
+        # holds. From cycle 1 on, upgrade_confirmations=2 has been reached
+        # and the ladder is confirmed to L1_FROZEN, the more conservative of
+        # the two targets the flap offers -- never back down to L0, and
+        # never past L1 to L4 while the mark keeps flapping.
+        expected = Level.L0_HALTED if n == 0 else Level.L1_FROZEN
+        assert r.level is expected, (
+            f"cycle {n}: expected {expected} under the confirmed-upgrade "
+            f"fix, got {r.level}")
         assert r.exits, (
             f"cycle {n}: an open market and an answering venue, and the exit "
             f"stage never ran: {r.errors}")
