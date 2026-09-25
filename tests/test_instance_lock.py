@@ -202,15 +202,30 @@ def test_the_losers_explanation_was_printed_twice(tmp_path, running):
 
 
 def test_the_log_never_learned_a_second_bot_had_tried_to_start(tmp_path, caplog,
-                                                               capsys, mine):
+                                                               capsys, mine,
+                                                               monkeypatch):
     """The other half of the guard: once logging *is* configured, it must log.
 
     A guard that silences the duplicate by never logging at all would pass the
     test above and leave the service's log file with no record that a second
     start was attempted. pytest's ``caplog`` installs a handler, so
     ``hasHandlers()`` is true here and the compact line is required.
+
+    Pinned to an operator's shell, not the ambient one: on a machine running
+    several other full suites in parallel tonight, a pytest process can itself
+    be orphaned and reparented to pid 1 (proved by forking a grandchild whose
+    immediate parent exits: its ``getppid()`` becomes 1 within a second) --
+    which flips ``_restartable_by_launchd`` to true and this call's exit code
+    from ``LOSER_EXIT_CODE`` to ``LOCK_UNAVAILABLE_EXIT_CODE``, exactly as
+    happened under the full-suite run (survivor: test-integrity#8 round 2).
+    This test is about the log line, not about who launched pytest, so the
+    ancestry is pinned the same way ``test_instance_lock_exit_status.py``
+    pins it for the hand-run case.
     """
     data = tmp_path / "book"
+    monkeypatch.setattr(os, "getppid", lambda: 4242)
+    monkeypatch.setenv("XPC_SERVICE_NAME",
+                       "application.com.microsoft.VSCode.194027794.194027803")
     mine(data)
     with caplog.at_level("ERROR"):
         outcome = acquire_for_process(data)
@@ -899,7 +914,8 @@ def test_the_owner_reached_the_api_and_stopped_there(tmp_path):
     assert "unowned" in page and "unknown" in page
 
 
-def test_main_never_acquired_the_lock_so_two_bots_could_trade_one_account():
+def test_main_never_acquired_the_lock_so_two_bots_could_trade_one_account(
+        monkeypatch):
     """696 lines, 36 tests, and no caller.
 
     `acquire_for_process` spells out the exact call `main` should make and
@@ -914,13 +930,30 @@ def test_main_never_acquired_the_lock_so_two_bots_could_trade_one_account():
     ``reconcile()`` against the venue, and both ``submit()``. The maps that
     refuse a duplicate -- ``_by_key`` and ``_unsettled`` -- are per-process
     memory, so neither can see the other's working orders.
+
+    This drives ``main`` in-process, so ``acquire_for_process``'s
+    ``_restartable_by_launchd`` reads *this pytest process's* real ancestry.
+    On a machine running several other full suites in parallel tonight that is
+    not stable: a pytest process can itself be orphaned and reparented to pid
+    1 when whatever invoked it exits first (proved by forking a grandchild
+    whose immediate parent exits -- its ``getppid()`` reads 1 within a
+    second), which would make this call look like the launchd service losing
+    to a hand-run bot and exit ``LOCK_UNAVAILABLE_EXIT_CODE`` instead of
+    ``LOSER_EXIT_CODE`` -- exactly the flip measured under the full-suite run
+    (survivor: test-integrity#8 round 2). The property this test is pinning is
+    "a second hand-run start loses", so the ancestry is pinned to an
+    operator's shell rather than left to the machine's mood, the same way
+    ``test_instance_lock_exit_status.py`` pins it.
     """
     import tempfile
 
     from tbot.app import main
 
+    monkeypatch.setattr(os, "getppid", lambda: 4242)
+    monkeypatch.setenv("XPC_SERVICE_NAME",
+                       "application.com.microsoft.VSCode.194027794.194027803")
     data_dir = tempfile.mkdtemp()
-    os.environ["TBOT_DATA_DIR"] = data_dir
+    monkeypatch.setenv("TBOT_DATA_DIR", data_dir)
 
     first = InstanceLock(data_dir)
     assert first.acquire(wait_s=0.0) is not None
