@@ -36,7 +36,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
-from tbot.compute.confidence import assess_data
+from tbot.compute.confidence import TradeableBand, assess_data
 from tbot.data.chain import ChainSnapshot
 from tbot.market_calendar import age_at_least_s
 
@@ -393,6 +393,22 @@ class ChainRouter:
     fetchers: list[tuple[str, Callable[[dt.datetime], ChainSnapshot | None]]]
     min_quality: float = 0.70
     min_quotable_share: float = 0.30
+
+    tradeable_band: TradeableBand | None = None
+    """The operator's actual tradeable band, for ``assess_data``'s greek term.
+
+    ``None`` means ``assess_data``'s own default (``DEFAULT_BAND``, the
+    shipped configuration) -- unchanged behaviour for every caller that does
+    not set this. Source selection is supposed to score the same band the
+    engine buys from (design DESIGN-webull-primary-chain.md §2, G3;
+    ``assess_data``'s own docstring: "``app.publish_view`` passes the live
+    one so a tuned delta floor moves the score with it"), but this router's
+    own call was never one of the callers that did -- an operator who
+    narrowed ``single_leg_delta_min`` had source selection still scored
+    against the wider shipped band (BLIND-RUN-REST3 survivor
+    compute-market#18). Set at construction from the live config to close
+    that gap for this caller too.
+    """
 
     deadline_s: float = 12.0
     """Total wall-clock this router may spend across ALL sources in one cycle.
@@ -763,7 +779,7 @@ class ChainRouter:
                 # returned so `_cross_check` never asks it again this cycle.
                 asked_this_cycle[name] = snap
 
-            accuracy = assess_data(snap)
+            accuracy = assess_data(snap, band=self.tradeable_band)
             tradeable = self._tradeable(snap)
             quotable = snap.quotable()
             # The age the ceiling judges, and it is the one R9 judges: the

@@ -171,7 +171,15 @@ def _gex_row(snap: ChainSnapshot, asof: dt.date,
     g = compute_gex(snap)
     expiries = sorted({q.expiry for q in snap.usable_for_gex()})
     front = walls_for_expiry(snap, expiries[0]) if expiries else None
-    flip = zero_gamma_level(gamma_profile(snap, asof))
+    # `now=snap.snapshot_ts`, not the whole-calendar-day fallback: time to
+    # expiry is continuous, never whole days (CLAUDE.md 1). Without a clock
+    # `gamma_profile` reports one flip for the entire session, so the stored
+    # history read $343.77 at the open and the same figure at 15:55 ET on a
+    # book that actually drifted 76 cents. `read_gamma_regime` -- the read the
+    # trading loop consumes -- already supplies this; the history writer did
+    # not, so every recorded `gex_levels.zero_gamma_level` was up to six hours
+    # stale by the close. See `test_gex_history_flip_used_whole_calendar_days`.
+    flip = zero_gamma_level(gamma_profile(snap, asof, now=snap.snapshot_ts))
     # The source travels with the gamma reading. Nasdaq publishes no greeks and
     # this repository solves them from the quoted mid; Cboe publishes the
     # vendor's. Both were landing in one column with no way to tell a modelled
