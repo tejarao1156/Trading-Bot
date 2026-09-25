@@ -27,7 +27,7 @@ from fastapi.staticfiles import StaticFiles
 from tbot.agents.panel import DIRECTIONAL_PRIOR  # noqa: F401  (re-exported for tests)
 from tbot.broker.base import VENUE_UNKNOWN, Protection, ProtectionState
 from tbot.broker.webull import PROTECTIVE_ORDERS_KEY, protective_orders_armed
-from tbot.compute.confidence import BANDS, assess_data, explain
+from tbot.compute.confidence import BANDS, TradeableBand, assess_data, explain
 from tbot.compute.contracts import _row as _contract_row
 from tbot.compute.contracts import forward_table, week_table
 from tbot.compute.decision import (
@@ -37,7 +37,7 @@ from tbot.compute.decision import (
     rank_contracts,
     tenor_bucket,
 )
-from tbot.compute.flow import compute_flow
+from tbot.compute.flow import compute_flow, interval_flow
 from tbot.compute.freshmark import refusal_reason
 from tbot.compute.gex import compute_gex, gamma_profile, zero_gamma_level
 from tbot.compute.polarity import direction_for_cluster
@@ -80,7 +80,7 @@ from tbot.storage.ledger_join import (
     join_round_trips,
     tier_of,
 )
-from tbot.storage.roundtrips import load_round_trips, order_details, pnl_summary
+from tbot.storage.roundtrips import order_details, pnl_summary, read_round_trips
 from tbot.storage.trades import fill_residuals, residual_summary
 from tbot.web.buystate import (
     CONSIDERED,
@@ -656,6 +656,19 @@ class DashboardState:
     portfolio: Portfolio | None = None
     registry: SourceRegistry | None = None
     snapshot: ChainSnapshot | None = None
+    prior_snapshot: ChainSnapshot | None = None
+    """The snapshot ``publish_cycle`` held immediately before this one.
+
+    Kept for exactly one reason: ``compute_flow`` prices cumulative volume
+    times the current mid and says so in its own docstring -- "an
+    approximation, not premium actually paid." ``interval_flow`` is the
+    honest computation (``delta_volume * mid`` between two snapshots) and had
+    no caller anywhere under ``src/`` or ``scripts/`` (BLIND-RUN-REST3
+    survivor compute-market#15) -- built, tested, never wired in. ``/api/market``
+    uses this field to call it when the two snapshots actually pair (same
+    source, in order, same market date) and falls back to the cumulative
+    approximation, labelled as such, otherwise.
+    """
     cycles: list[CycleResult] = field(default_factory=list)
     marks: dict[str, float] = field(default_factory=dict)
     clusters: list[NewsCluster] = field(default_factory=list)
@@ -1033,6 +1046,7 @@ class DashboardState:
         previous_snapshot = self.snapshot
         self.record_cycle(result, keep=keep)
         self.marks = marks
+        self.prior_snapshot = previous_snapshot
         self.snapshot = snapshot
         self.clusters = list(clusters or [])
         # Did propose run? It rebinds `signals` to a new list on every call
@@ -1474,7 +1488,7 @@ def _news_skip_reason(cycle) -> str:
     return "the engine recorded no reason"
 
 
-def _break_even_for(r, quote=None) -> float | None:
+def _break_even_for(r, quote=None, rules: ExitRules | None = None) -> float | None:
     """What this contract needs to hit before it pays, or None if unmeasurable.
 
     **A ROUND TRIP IS SPREAD PLUS DECAY, and the first version of this charged
@@ -1490,6 +1504,14 @@ def _break_even_for(r, quote=None) -> float | None:
     and from ``ExitRules.assumed_daily_decay`` where it does not -- the measured
     worst case rather than zero, because "unknown is not zero" and reading an
     absent theta as free is exactly how a hold becomes unmanaged.
+
+    ``rules`` is the engine's own published :class:`ExitRules`, when the
+    caller has one (``_buy_context``'s ``"exit_rules"``); ``ExitRules()`` --
+    the previous, unconditional behaviour -- only when it does not. A
+    hardcoded default here silently ignored any operator tuning of
+    ``assumed_daily_decay`` or ``max_hold_hours``, the exact defect
+    ``DashboardState.exit_rules``'s own docstring exists to close
+    (BLIND-RUN-REST3 survivor api-1#17).
     """
     from tbot.research.readiness import breakeven_win_rate
     from tbot.risk.exits import SESSION_HOURS, ExitRules
@@ -1498,7 +1520,7 @@ def _break_even_for(r, quote=None) -> float | None:
     friction = getattr(r, "friction", None)
     if not cost or cost <= 0 or friction is None:
         return None
-    rules = ExitRules()
+    rules = rules if rules is not None else ExitRules()
     mid = getattr(r, "premium", None)
     theta = getattr(quote, "theta", None) if quote is not None else None
     if theta is not None and theta < 0:
@@ -1561,7 +1583,7 @@ def _week_row(r, quote, ctx: dict) -> dict:
         # geometry lives in `app._hit_rate_needed` and a second copy of a
         # decision is a second decision. Verified to reproduce ExitRules' own
         # `0.5 + c/P` exactly across the live book.
-        "break_even": _break_even_for(r, quote),
+        "break_even": _break_even_for(r, quote, ctx.get("exit_rules")),
         "buy": state.as_dict(),
     }
 
@@ -1606,6 +1628,13 @@ def _buy_context(state, view: CycleView) -> dict:
         # row as forbidden: a fresh process has not yet decided anything, and
         # "the ladder forbids it" would be a claim about a level nobody set.
         "may_open": bool(getattr(level, "may_open", True)) if level else True,
+        # The engine's own exit rules when published, `ExitRules()` when not
+        # -- the same fallback `/api/positions` already uses and already
+        # labels. `_break_even_for` used to hardcode `ExitRules()`
+        # unconditionally, so a non-default `assumed_daily_decay` or
+        # `max_hold_hours` never reached the one number on this panel that
+        # depends on them (BLIND-RUN-REST3 survivor api-1#17).
+        "exit_rules": getattr(state, "exit_rules", None) or ExitRules(),
     }
 
 
@@ -3422,7 +3451,17 @@ def _webull_trades(state: DashboardState, limit: int) -> dict[str, Any]:
         return {"available": False, "trades": [],
                 "note": "no ledger is attached to this dashboard",
                 "slippage": None}
-    trips, orphans = load_round_trips(state.conn)
+    # `read_round_trips`, not `load_round_trips`: the latter never raises and
+    # answers an unreadable ledger with `([], [])`, indistinguishable from a
+    # genuinely empty one -- this panel then served `available=True` with no
+    # trades on a read failure (BLIND-RUN-REST3 survivor api-2#7). Unknown is
+    # not zero.
+    read = read_round_trips(state.conn)
+    if read is None:
+        return {"available": False, "trades": [],
+                "note": "the trade ledger could not be read",
+                "slippage": None}
+    trips, orphans = read
     orders = order_details(state.conn)
     # Read as stored, per fill, rather than subtracted here. `residual_of` is
     # the one place the sign of a residual is decided, and a second subtraction
@@ -3606,13 +3645,26 @@ def _binding_factor_note(state: DashboardState) -> str:
     The blockers endpoint already computes this every cycle. Repeating the
     computation here would be a second implementation of the same decision, so
     this reads the same `state` it does and says nothing when it cannot.
+
+    ``CycleView`` has neither a ``best_confidence`` nor a ``reading``
+    attribute and never has -- ``getattr(..., "best_confidence", None)``
+    always fell through to its default, so this returned ``""`` on every
+    cycle since it was written, and the caller's ``elif reading is None``
+    branch (below, in ``/api/signals``) was unreachable dead code for the
+    same reason (BLIND-RUN-REST3 survivor api-2#3). Fixed to read
+    ``CycleResult.top_confidence`` -- the news reading's own peak this
+    cycle, already computed by ``Engine.tick`` and published on
+    ``view.cycle`` -- rather than a field that was never wired to anything.
     """
     try:
-        best = getattr(state.view, "best_confidence", None)
+        cycle = getattr(state.view, "cycle", None)
+        best = getattr(cycle, "top_confidence", None) if cycle is not None else None
         thresh = getattr(state.view, "signals_threshold", None)
+        if thresh is None:
+            thresh = _threshold_in_force(state)
         if best is None or thresh is None:
             return ""
-        return (f" -- the strongest read {best:.2f} against a "
+        return (f" -- the strongest news reading {best:.2f} against a "
                 f"{thresh:.2f} bar")
     except Exception:
         return ""
@@ -3636,8 +3688,19 @@ def _learned_block(state: DashboardState) -> dict[str, Any]:
     from tbot.learning.learned_rate import learned_rates
 
     out: dict[str, Any] = {
-        "buy_condition": ("buys when a strategy's LEARNED rate beats that "
-                          "contract's own break-even"),
+        # NOT a description of what the bot does: `learned_rate.verdict_for`,
+        # which compares a tag's learned rate to a contract's own break-even,
+        # has no production caller anywhere in this repository, and this
+        # panel is a per-TAG summary with no contract to compare against. The
+        # live entry gate is `learning_act_threshold` against `score_contract`
+        # (see /api/blockers and /api/confidence for what actually decided
+        # this cycle). This line used to read "buys when a strategy's
+        # LEARNED rate beats that contract's own break-even", asserting an
+        # enforced rule that no code path enforces (BLIND-RUN-REST3 survivor
+        # learning-rest#8).
+        "buy_condition": ("informational only, NOT the live buying gate: "
+                          "the rate each strategy's directional calls have "
+                          "actually won, once graded enough of them"),
         "learned": [],
         "learned_ready": 0,
     }
@@ -3674,6 +3737,23 @@ def _learned_block(state: DashboardState) -> dict[str, Any]:
     if not rows:
         out["learned_why"] = "no graded readings yet"
     return out
+
+
+def _masked_account(account: str | None) -> str | None:
+    """The venue's account identifier, with everything but a short suffix hidden.
+
+    This page is served through a public tunnel with no authentication of
+    its own (``index.html``'s own comment says so), and the full identifier
+    is display-only -- nothing here compares it to anything. Serving it in
+    full turned a leaked dashboard URL into a leaked brokerage account
+    identifier for no operational benefit: the suffix alone is enough for
+    an operator to confirm it is the account they expect (BLIND-RUN-REST3
+    survivor critic#5).
+    """
+    if not account:
+        return account
+    tail = account[-4:]
+    return "•" * max(0, len(account) - 4) + tail
 
 
 def _realtime_spot(state: DashboardState) -> dict[str, Any]:
@@ -3741,11 +3821,18 @@ def _realised_by_venue(conn) -> list[dict[str, Any]] | None:
     """
     if conn is None:
         return None
+    # `read_round_trips`, not `load_round_trips`: the latter never raises, so
+    # this `try/except` could never catch the read failure it was written
+    # for, and a read failure silently reported "no trips at any venue"
+    # rather than "unknown" (BLIND-RUN-REST3 survivor api-2#7).
     try:
-        trips, _orphans = load_round_trips(conn)
+        read = read_round_trips(conn)
     except Exception:
         log.exception("could not read round trips for the venue split")
         return None
+    if read is None:
+        return None
+    trips, _orphans = read
     agg: dict[str, dict[str, float]] = {}
     for t in trips:
         # `None` is provenance nobody recorded, and it is its own tier. Folding
@@ -4265,17 +4352,24 @@ def create_app(state: DashboardState) -> FastAPI:
 
         `/api/trades` has always read `load_round_trips`, so the same page
         showed 13 trades in one panel and 8 in another. One source now.
+
+        `read_round_trips`, not `load_round_trips`: the latter never raises
+        and answers an unreadable ledger with ``[]``, which this handler's
+        own `except` could then never actually catch -- so a read failure
+        returned an empty list directly instead of falling through to the
+        book fallback below, exactly the "unknown reported as zero" this
+        endpoint's own fallback exists to avoid (BLIND-RUN-REST3 survivor
+        api-2#7).
         """
         conn = state.conn
         if conn is not None:
             try:
-                trips, _orphans = load_round_trips(conn)
+                read = read_round_trips(conn)
             except Exception:
-                # `load_round_trips` logs and returns empty on a ledger it
-                # cannot read; an unexpected failure here falls through to the
-                # book rather than 500ing a panel.
                 log.exception("could not read round trips for /api/closed")
-            else:
+                read = None
+            if read is not None:
+                trips, _orphans = read
                 # Sorted on the datetimes, not on their ISO strings. Eastern
                 # offsets change at a DST boundary (-05:00 to -04:00), and
                 # comparing those as text puts an autumn trade before a summer
@@ -4644,7 +4738,14 @@ def create_app(state: DashboardState) -> FastAPI:
         """
         if state.conn is None:
             return {"available": False, "note": "no ledger"}
-        trips, orphans = load_round_trips(state.conn)
+        # `read_round_trips`, not `load_round_trips`: an unreadable ledger
+        # must not be reported as a realised P&L of zero, "available": True
+        # (BLIND-RUN-REST3 survivor api-2#7). Unknown is not zero.
+        read = read_round_trips(state.conn)
+        if read is None:
+            return {"available": False,
+                    "note": "the trade ledger could not be read"}
+        trips, orphans = read
         out = pnl_summary(trips, now=dt.datetime.now(dt.UTC))
         out["available"] = True
         # Surfaced rather than dropped: a sell with no recorded buy means the
@@ -4663,7 +4764,12 @@ def create_app(state: DashboardState) -> FastAPI:
         """
         if state.conn is None:
             return {"available": False, "trades": [], "note": "no ledger"}
-        trips, orphans = load_round_trips(state.conn)
+        # `read_round_trips`, not `load_round_trips`: see /api/pnl.
+        read = read_round_trips(state.conn)
+        if read is None:
+            return {"available": False, "trades": [],
+                    "note": "the trade ledger could not be read"}
+        trips, orphans = read
         rows = [t.as_row() for t in reversed(trips)][:limit]
         return {"available": True, "trades": rows,
                 "count": len(trips), "unmatched_sells": orphans}
@@ -4767,8 +4873,8 @@ def create_app(state: DashboardState) -> FastAPI:
             # `None` is "the venue has not told us", never zero -- an account
             # rendered as $0 reads as a funding failure that has not happened.
             "broker_balance": (status.balance if status is not None else None),
-            "broker_balance_account": (status.account if status is not None
-                                       else None),
+            "broker_balance_account": (_masked_account(status.account)
+                                       if status is not None else None),
             "broker_balance_as_of": checked_at.isoformat() if checked_at else None,
             "broker_balance_note": (
                 "the venue's own reported account balance. The Webull paper "
@@ -4841,8 +4947,31 @@ def create_app(state: DashboardState) -> FastAPI:
             return {"available": False}
         asof = market_date(snap.snapshot_ts)
         g = compute_gex(snap)
-        flip = zero_gamma_level(gamma_profile(snap, asof, points=15))
+        # `now=snap.snapshot_ts`: without a clock the profile falls back to
+        # whole calendar days, so /api/market reported one flip level for the
+        # whole session -- up to six hours stale by the close on the same
+        # book `read_gamma_regime` (the trading path) already prices
+        # continuously. CLAUDE.md 1: time to expiry is continuous, never
+        # whole days.
+        flip = zero_gamma_level(gamma_profile(snap, asof, points=15, now=snap.snapshot_ts))
+        # `interval_flow` when the previous cycle's snapshot actually pairs
+        # with this one (same source, in order, same market date); it is the
+        # honest computation and was built, tested and never called
+        # (compute-market#15). `compute_flow`'s cumulative-volume
+        # approximation is the fallback, same as before this fix, and
+        # `flow_kind` travels with the number so the page never reports one
+        # as the other.
+        prior = state.prior_snapshot
+        flow_kind = "cumulative"
         f = compute_flow(snap, asof, max_dte=7)
+        if (prior is not None and prior.source == snap.source
+                and prior.snapshot_ts < snap.snapshot_ts):
+            try:
+                if market_date(prior.snapshot_ts) == asof:
+                    f = interval_flow(prior, snap, asof, max_dte=7)
+                    flow_kind = "interval"
+            except ValueError:
+                pass  # sources/ordering/date mismatch: keep the fallback
         floor_age = _age_at_least_s(snap, dt.datetime.now(dt.UTC))
         return {
             "available": True,
@@ -4924,6 +5053,7 @@ def create_app(state: DashboardState) -> FastAPI:
                 ],
             },
             "flow": {
+                "kind": flow_kind,
                 "call_volume": f.call_volume, "put_volume": f.put_volume,
                 "put_call_ratio": f.put_call_volume_ratio,
                 "call_premium_share": f.call_premium_share,
@@ -4967,8 +5097,13 @@ def create_app(state: DashboardState) -> FastAPI:
         # None before any cycle: no ladder has set a level, and serving 1.0
         # asserted one nobody set (BLIND-RUN-BCD-W5, survivor 62).
         ceiling = last.level.confidence_ceiling if last else None
+        # `band=`, not the bare default: an operator who has narrowed
+        # `single_leg_delta_min` must not leave this panel scoring the
+        # shipped configuration's band while the engine trades a narrower
+        # one (compute-market#18).
         accuracy = (
-            assess_data(view.snapshot) if view.snapshot is not None else None
+            assess_data(view.snapshot, band=TradeableBand.from_config(state.config))
+            if view.snapshot is not None else None
         )
         window = is_in_event_window(now)
 
@@ -5002,6 +5137,10 @@ def create_app(state: DashboardState) -> FastAPI:
                 sources=sorted(cluster.origins),
                 data=accuracy,
                 in_event_window=window.name if window else None,
+                # `learned=`: a calibrated band floor must actually classify
+                # readings, not sit unread beside a frozen prior
+                # (compute-market#18's sibling, learning-core#8).
+                learned=getattr(state.calibration, "band_floors", None),
             )
             first = cluster.first_seen
             rows.append({
@@ -5189,17 +5328,25 @@ def create_app(state: DashboardState) -> FastAPI:
             # already in hand, so the guess-list was a choice not to look.
             snap = getattr(state.view, "snapshot", None)
             quotes = len(getattr(snap, "quotes", ()) or ()) if snap else 0
-            reading = getattr(state.view, "reading", None)
+            # `CycleView` never carried a `reading` attribute -- this always
+            # read the `getattr` default, so the "a view was formed" branch
+            # below was dead code and `had_reading` was always False
+            # (BLIND-RUN-REST3 survivor api-2#3). `CycleResult.candidates`
+            # is the real, already-published count of what `propose`
+            # actually formed this cycle before ranking, so a positive count
+            # is genuine evidence a view was formed.
+            candidates = getattr(view.cycle, "candidates", None)
+            reading = candidates if candidates else None
             if snap is None or not quotes:
                 why = ("no option chain this cycle, so there was nothing to "
                        "rank at all")
-            elif reading is None:
+            elif not reading:
                 blocker = _binding_factor_note(state)
                 why = (f"the chain had {quotes:,} contracts, but no strategy "
                        f"formed a view{blocker}")
             else:
-                why = (f"a view was formed, but none of the {quotes:,} "
-                       f"contracts survived the affordability and liquidity "
+                why = (f"a view was formed ({reading} candidate(s)), but none of "
+                       f"the {quotes:,} contracts survived the affordability and liquidity "
                        f"funnel -- see the cost cap and the spread limit")
             if stale_ranking:
                 why = (f"this cycle ranked nothing -- the engine returned before "
@@ -5286,8 +5433,10 @@ def create_app(state: DashboardState) -> FastAPI:
         if snap is None:
             return {"available": False, "note": "no chain snapshot yet"}
         asof = market_date(snap.snapshot_ts)
-        acc = assess_data(snap)
         cfg = state.config
+        # `band=`: score the operator's actual tradeable band, not the
+        # shipped default (compute-market#18).
+        acc = assess_data(snap, band=TradeableBand.from_config(cfg))
         # Marks come off the view, not off the state: a handler reading a
         # per-cycle field directly can straddle two cycles, which is the whole
         # reason CycleView exists.
@@ -5309,7 +5458,8 @@ def create_app(state: DashboardState) -> FastAPI:
                 continue
         mk = lambda d: explain(  # noqa: E731
             best, direction=d, timing="unscheduled", components={},
-            sources=["live"], data=acc)
+            sources=["live"], data=acc,
+            learned=getattr(state.calibration, "band_floors", None))
         regime = view.regime
         # The bar the desk decides with, the bot's own config for the R3 gate,
         # and the exit rules the engine holds. This ranked at the module's 0.75
@@ -5452,7 +5602,10 @@ def create_app(state: DashboardState) -> FastAPI:
         view = state.view
         snap = view.snapshot
         last = view.cycle
-        accuracy = assess_data(snap) if snap is not None else None
+        # `band=`: score the operator's tuned tradeable band, not the shipped
+        # default (compute-market#18).
+        accuracy = (assess_data(snap, band=TradeableBand.from_config(state.config))
+                    if snap is not None else None)
 
         best_news = 0.0
         best_headline = ""
@@ -5817,7 +5970,10 @@ def create_app(state: DashboardState) -> FastAPI:
     def confidence() -> dict[str, Any]:
         """What the confidence rate means, and how good the data behind it is."""
         snap = state.view.snapshot
-        accuracy = assess_data(snap) if snap is not None else None
+        # `band=`: score the operator's tuned tradeable band, not the shipped
+        # default (compute-market#18).
+        accuracy = (assess_data(snap, band=TradeableBand.from_config(state.config))
+                    if snap is not None else None)
         cal = state.calibration
         learned = getattr(cal, "band_floors", {}) if cal else {}
         # The age FLOOR beside the assumed staleness, and `tradeable` withheld
@@ -5835,7 +5991,16 @@ def create_app(state: DashboardState) -> FastAPI:
             "bands": [
                 {"band": str(s.band), "floor": learned.get(str(s.band), s.floor),
                  "prior_floor": s.floor,
-                 "learned": str(s.band) in learned,
+                 # NOT `str(s.band) in learned`: `calibration.band_floors`
+                 # seeds every key from the priors
+                 # (`band_floors=dict(prior_band_floors)`), so that
+                 # membership test was True before a single observation was
+                 # ever graded -- "any calibration exists, including one
+                 # with zero adjustments" (BLIND-RUN-REST3 survivor
+                 # learning-core#7). The real signal is whether the stored
+                 # floor actually MOVED from the prior.
+                 "learned": (str(s.band) in learned
+                            and learned[str(s.band)] != s.floor),
                  "action": str(s.action), "size_multiplier": s.size_multiplier,
                  "delta_min": s.delta_min, "delta_max": s.delta_max,
                  "meaning": s.meaning}

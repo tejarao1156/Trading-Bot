@@ -146,7 +146,10 @@ def test_data_accuracy_served_tradeable_for_a_book_past_its_staleness_bound(
 def test_a_cross_venue_round_trip_was_split_out_as_a_real_venue(monkeypatch):
     trips = [SimpleNamespace(venue="webull->simulator", gross=-64.0, fees=1.08),
              SimpleNamespace(venue="webull", gross=170.0, fees=0.97)]
-    monkeypatch.setattr(api, "load_round_trips", lambda conn: (trips, []))
+    # `read_round_trips`, not `load_round_trips`: api-2#7 swapped every reader
+    # over to the honest function, which distinguishes a read failure (`None`)
+    # from a genuinely empty ledger (`([], [])`).
+    monkeypatch.setattr(api, "read_round_trips", lambda conn: (trips, []))
     rows = {r["venue"]: r for r in api._realised_by_venue(object())}
     assert rows["webull->simulator"]["simulated"] is True
     assert rows["webull->simulator"]["cross_venue"] is True

@@ -102,7 +102,11 @@ def test_the_row_carries_it_and_the_page_reads_it():
     import tbot.web.api as api_mod
 
     src = pathlib.Path(api_mod.__file__).read_text()
-    assert '"break_even": _break_even_for(r, quote),' in src, (
+    # `ctx.get("exit_rules")` joined the call (api-1#17: the engine's own
+    # published exit rules, when published, rather than a hardcoded
+    # `ExitRules()` every time) -- still one call, still one per-contract
+    # number.
+    assert '"break_even": _break_even_for(r, quote, ctx.get("exit_rules")),' in src, (
         "the potential row no longer carries a per-contract number")
 
     page = (pathlib.Path(api_mod.__file__).parent / "static" / "index.html").read_text()

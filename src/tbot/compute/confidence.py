@@ -100,9 +100,24 @@ BANDS: list[BandSpec] = [
 ]
 
 
-def band_for(confidence: float) -> BandSpec:
+def band_for(confidence: float, *,
+            learned: Mapping[str, float] | None = None) -> BandSpec:
+    """Which band a confidence score falls into.
+
+    ``learned`` is optional and ``None`` by default -- every existing caller
+    that does not pass it gets exactly the frozen ``BANDS`` priors, unchanged.
+    When given (``calibration.band_floors``, keyed by ``str(Band)``), a
+    band's own learned floor is used in place of its prior for the
+    comparison. Without this, 30+ graded lessons could move a band's floor
+    in ``calibration.py`` and the display could even show the moved number
+    (``/api/confidence``), while every classification through this function
+    -- the one thing a floor is *for* -- went on reading the unmoved prior
+    forever (BLIND-RUN-REST3 survivor learning-core#8).
+    """
     for spec in BANDS:
-        if confidence >= spec.floor:
+        floor = (learned.get(str(spec.band), spec.floor)
+                 if learned is not None else spec.floor)
+        if confidence >= floor:
             return spec
     return BANDS[-1]
 
@@ -635,9 +650,16 @@ def explain(
     in_event_window: str | None = None,
     carried_by: str = "news",
     ceiling: float = 1.0,
+    learned: Mapping[str, float] | None = None,
 ) -> ConfidenceReading:
-    """Turn a score into a stated recommendation, with its reasoning visible."""
-    spec = band_for(confidence)
+    """Turn a score into a stated recommendation, with its reasoning visible.
+
+    ``learned``: see :func:`band_for`. ``None`` by default, so every caller
+    that does not pass it -- including the research lab -- classifies
+    against the frozen priors exactly as before; this fix's scope is the
+    dashboard's own reading, not the lab's grading criteria.
+    """
+    spec = band_for(confidence, learned=learned)
     reasons: list[str] = []
     blockers: list[str] = []
 
