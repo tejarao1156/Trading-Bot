@@ -292,6 +292,20 @@ def _calendar_runs_out_at() -> dt.datetime:
     return earnings[-1].when
 
 
+# N1, round 2 (DEF-2): this was the older instance of the same time bomb --
+# `dt.datetime.now(ET)` against the REAL `TSLA_SCHEDULE` earnings entry, due
+# 2026-10-07, which would then fail the "full suite green before merge" gate
+# for every fix group in the repository regardless of what they touched.
+# Pinned to a fixed instant and a synthetic schedule instead, mirroring the
+# deliveries and macro alarms in `tests/test_deliveries_calendar_running_
+# out_had_no_coverage_check.py` and `tests/test_macro_schedule_running_out_
+# had_no_coverage_check.py`. The runtime alarm (`Engine.tick`'s calendar
+# check and R17's own earnings_coverage read, every cycle) still watches the
+# real calendar; see `test_the_suite_went_red_on_a_calendar_date_not_a_
+# code_change`.
+_PINNED_NOW = dt.datetime(2026, 1, 1, 11, 0, tzinfo=ET)
+
+
 def test_the_earnings_calendar_goes_red_before_r17_starts_refusing_everything():
     """The halt had a date and nothing named it.
 
@@ -301,18 +315,23 @@ def test_the_earnings_calendar_goes_red_before_r17_starts_refusing_everything():
     is a refusal log, on the day, with the events panel beside it still
     cheerfully counting down to an event the gate no longer trusts.
 
-    So the suite carries the date instead. This goes red ``_LEAD_DAYS - 1`` days
-    before the calendar stops covering the present, and the message names the
-    moment and what to do about it.
+    Pinned (N1): the runs-out date is synthetic, built ``_LEAD_DAYS + 20``
+    days ahead of a fixed ``now``, so this never depends on the wall clock or
+    on how close the real ``TSLA_SCHEDULE`` happens to be to running out
+    today.
     """
-    now = dt.datetime.now(ET)
-    runs_out = _calendar_runs_out_at()
-    assert earnings_coverage(now).covered, (
+    now = _PINNED_NOW
+    runs_out = now + dt.timedelta(days=_LEAD_DAYS + 20)
+    schedule = [ScheduledEvent(
+        "synthetic earnings", runs_out, "earnings",
+        source="synthetic, built only to pin this lead-time proof",
+        confirmed=False)]
+    assert earnings_coverage(now, schedule=schedule).covered, (
         f"the earnings calendar stopped covering the present at "
         f"{runs_out:%Y-%m-%d %H:%M %Z}, so R17 is refusing every entry intent "
-        f"right now: {earnings_coverage(now).gap}")
+        f"right now: {earnings_coverage(now, schedule=schedule).gap}")
     horizon = now + dt.timedelta(days=_LEAD_DAYS)
-    assert earnings_coverage(horizon).covered, (
+    assert earnings_coverage(horizon, schedule=schedule).covered, (
         f"the earnings calendar runs out at {runs_out:%Y-%m-%d %H:%M %Z}, "
         f"{(runs_out - now).days} days from now. From that moment R17 refuses "
         f"every entry intent until TSLA_SCHEDULE is refreshed against Tesla's "

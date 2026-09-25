@@ -153,6 +153,41 @@ def test_the_real_deliveries_calendar_running_out_reaches_a_live_cycle(snapshot)
         f"errors were {result.errors}")
 
 
+# ------------------------------------------------------------------- N2
+def test_the_calendar_alarm_does_not_masquerade_as_no_candidate(snapshot):
+    """DEF-2, round 2, N2: a calendar that has stopped covering the present
+    is a different problem from an ordinary quiet cycle, and must not be
+    filed the same way.
+
+    ``_record_refusals`` (app.py) files every ``CycleResult.errors`` entry
+    through ``_refusal_code``, which falls through to ``NO_CANDIDATE`` --
+    "the cycle produced nothing worth buying" -- for anything it does not
+    recognise by a distinct prefix. Before round 2 the calendar lines
+    (``"deliveries calendar: ..."``, ``"macro calendar: ..."``) carried no
+    such prefix, so a stale hand-written list and an ordinary quiet session
+    would land in the same bucket, exactly the ambiguity this repository has
+    already split ``VENUE_HALT``, ``EXIT_BLOCKED`` and others out of
+    ``NO_CANDIDATE`` to avoid.
+
+    ``app.py`` belongs to another group and is untouched here (mapping the
+    prefix to its own ``CALENDAR_STALE`` code is recorded as a follow-up in
+    the commit message); this proves the prefix a future ``_refusal_code``
+    branch there needs is actually present in what the running cycle
+    records, on the real calendar, through the real call path -- not only
+    on a synthetic ``EarningsCoverage`` in a unit test.
+    """
+    after = _deliveries_runs_out_at() + dt.timedelta(seconds=1)
+    eng = make_engine(_fresh_ladder(after), snapshot,
+                      propose=lambda *a, **k: [])
+    result = eng.tick(after)
+    stale = [e for e in result.errors if e.startswith("deliveries calendar:")]
+    assert stale, f"expected a deliveries calendar alarm -- errors were {result.errors}"
+    assert "CALENDAR_STALE:" in stale[0], (
+        f"the calendar alarm's detail carries no distinct marker, so a "
+        f"future app.py branch could not tell it apart from an ordinary "
+        f"NO_CANDIDATE cycle: {stale[0]!r}")
+
+
 def test_a_calendar_that_still_covers_the_present_records_no_alarm(
         ladder, snapshot):
     """The other direction of the same regression, against the real

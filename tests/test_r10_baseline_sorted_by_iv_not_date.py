@@ -66,12 +66,29 @@ def test_r10_still_rejects_a_genuine_kink_in_the_next_three_expiries():
     far-dated low print (0.05) sits well behind them. A baseline that still
     picked the lowest three prints anywhere would call this calm; the correct
     by-date baseline must still refuse it.
+
+    **N3, round 2: this was decorative.** With ``front_iv=0.90,
+    baseline_iv=0.68`` and the candidate expiring on ``asof``, the
+    *fallback* front/baseline test (the aggregate kink inside the fixed
+    ``asof + 1`` day window, which runs whenever ``ctx.front_iv`` is not
+    ``None``) refuses this intent all by itself -- 0.90 - 0.68 = 0.22 is
+    already above the 0.15 threshold, and ``front <= ctx.asof + 1 day`` is
+    true for a same-day candidate. So the assertion below passed whether or
+    not the own-expiry branch's baseline was computed correctly: it stayed
+    green with defect 34 reinstated, with the own-expiry refusal disabled
+    outright, and even with the fallback's own refusal short-circuited by an
+    unrelated bug -- it failed only when R10 was deleted entirely. Setting
+    ``front_iv=None`` makes the fallback return ``ok`` immediately (the
+    branch that runs when no term structure is available) if the own-expiry
+    branch does not refuse first, so only the own-expiry path -- the one
+    this test is actually meant to guard -- can produce the refusal the
+    assertion checks for.
     """
     curve = (
         (MON, 0.90), (WED, 0.70), (FRI, 0.68), (NEXT_MON, 0.66),
         (NEXT_WED, 0.05),
     )
-    ctx = _ctx(front_iv=0.90, baseline_iv=0.68, iv_curve=curve)
+    ctx = _ctx(front_iv=None, baseline_iv=None, iv_curve=curve)
     intent = _intent(MON, "TSLA260921C00380000")
 
     verdict = r10_event_guard(intent, ctx)
@@ -79,3 +96,40 @@ def test_r10_still_rejects_a_genuine_kink_in_the_next_three_expiries():
     assert not verdict.passed, (
         "a genuine kink in the next three expiries by date must still be "
         "refused, even with a lower print further out on the curve")
+
+
+def test_duplicate_readings_for_one_expiry_counted_as_three_expiries():
+    """N4 (BLIND-RUN-DEFERRED survivor 34, round 2): ``behind[:3]`` counted
+    curve ENTRIES, not distinct expiries.
+
+    ``_term_structure`` emits one entry per expiry today, so this is correct
+    in production as things stand -- but ``by_expiry.setdefault`` a few
+    lines above already shows the rule anticipates a curve with more than
+    one reading for an expiry, and nothing stopped two such readings from
+    occupying two of the three "next expiry" slots instead of one.
+
+    Two readings for WED (0.10 twice, as if a producer emitted a duplicate
+    quote) sit ahead of FRI and NEXT_MON. Counting entries, the "next
+    three" are WED/WED/FRI -- median 0.10, an 0.40 kink against the 0.50
+    candidate, well above threshold: a spurious refusal driven entirely by
+    double-counting one expiry. Counting distinct expiries, the next three
+    are WED/FRI/NEXT_MON -- median 0.43 (of 0.10, 0.44, 0.43), an 0.07 kink,
+    correctly calm.
+    """
+    curve = (
+        (MON, 0.50), (WED, 0.10), (WED, 0.10), (FRI, 0.44), (NEXT_MON, 0.43),
+    )
+    # front_iv/baseline_iv are None so the fallback (which does not read the
+    # per-expiry curve at all) cannot itself pass or fail this candidate --
+    # see the same reasoning in
+    # test_r10_still_rejects_a_genuine_kink_in_the_next_three_expiries above.
+    ctx = _ctx(front_iv=None, baseline_iv=None, iv_curve=curve)
+    intent = _intent(MON, "TSLA260921C00380000")
+
+    verdict = r10_event_guard(intent, ctx)
+
+    assert verdict.passed, (
+        f"the next three DISTINCT expiries behind MON price 0.10/0.44/0.43, "
+        f"median 0.43 -- a 7-point gap, not a kink -- but R10 refused it "
+        f"({verdict.detail!r}), which means the duplicate WED reading was "
+        f"counted as two of the three 'next expiry' slots instead of one")

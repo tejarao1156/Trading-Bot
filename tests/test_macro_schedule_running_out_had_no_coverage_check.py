@@ -96,23 +96,37 @@ def test_macro_schedule_running_out_does_not_change_what_r17_refuses():
 _LEAD_DAYS = 30
 
 
+# N1, round 2: same time bomb as the deliveries alarm, on the macro half of
+# the calendar. Pinned to a fixed instant and a synthetic schedule instead
+# of the wall clock and the real MACRO_SCHEDULE -- see the long comment in
+# `test_deliveries_calendar_running_out_had_no_coverage_check.py` for the
+# full reasoning. The runtime alarm (`Engine.tick`, every cycle) still
+# watches the real calendar; see
+# `test_the_real_macro_calendar_running_out_reaches_a_live_cycle` and
+# `test_the_suite_went_red_on_a_calendar_date_not_a_code_change`.
+_PINNED_NOW = dt.datetime(2026, 1, 1, 11, 0, tzinfo=ET)
+
+
 def test_the_macro_calendar_goes_red_before_it_runs_out():
     """The moment MACRO_SCHEDULE stops covering the present has a date, and
     nothing named it before this test existed.
 
-    This goes red `_LEAD_DAYS - 1` days before the real 2026 calendar's last
-    entry, so the operator has a month's warning to add the next year's FOMC
-    and BLS dates -- rather than finding out the way the earnings calendar
-    would have: silently, on the day, from a rule that stopped objecting.
+    Pinned (N1): the runs-out date is synthetic, built `_LEAD_DAYS + 20`
+    days ahead of a fixed `now`, so this never depends on the wall clock or
+    on how close the real MACRO_SCHEDULE happens to be to running out today.
     """
-    now = dt.datetime.now(ET)
-    last = max(e.when for e in MACRO_SCHEDULE)
-    assert macro_schedule_coverage(now).covered, (
+    now = _PINNED_NOW
+    last = now + dt.timedelta(days=_LEAD_DAYS + 20)
+    schedule = [ScheduledEvent(
+        "synthetic FOMC statement", last, "macro",
+        source="synthetic, built only to pin this lead-time proof",
+        confirmed=True)]
+    assert macro_schedule_coverage(now, schedule=schedule).covered, (
         f"MACRO_SCHEDULE's last entry, {last:%Y-%m-%d %H:%M %Z}, is already "
         f"behind us: extend it with the next calendar year's FOMC and BLS "
         f"dates now")
     horizon = now + dt.timedelta(days=_LEAD_DAYS)
-    assert macro_schedule_coverage(horizon).covered, (
+    assert macro_schedule_coverage(horizon, schedule=schedule).covered, (
         f"MACRO_SCHEDULE runs out at {last:%Y-%m-%d %H:%M %Z}, "
         f"{(last - now).days} days from now: extend it with the next "
         f"calendar year's FOMC and BLS dates before then")

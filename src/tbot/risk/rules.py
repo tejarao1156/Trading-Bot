@@ -648,7 +648,18 @@ def r10_event_guard(intent: OrderIntent, ctx: RuleContext) -> Verdict:
             # low-IV strike dragged the baseline down and manufactured a kink
             # against every nearer candidate. See
             # test_r10_baselined_on_the_lowest_ivs_not_the_next_expiries.
-            behind = sorted(((e, iv) for e, iv in curve if e > front),
+            #
+            # Counted by DISTINCT EXPIRY, not by curve entry: built from
+            # `by_expiry` above, which already collapsed the curve to one
+            # reading per expiry (first one seen), so two readings for the
+            # same expiry occupy one slot here, not two. `_term_structure`
+            # emits exactly one entry per expiry today, so this changes
+            # nothing in production -- it guards the rule against a future
+            # producer that emits more than one reading for an expiry, where
+            # "the next three" must still mean three expiries, not three
+            # prints. See
+            # test_duplicate_readings_for_one_expiry_counted_as_three_expiries.
+            behind = sorted(((e, iv) for e, iv in by_expiry.items() if e > front),
                             key=lambda pair: pair[0])
             if len(behind) >= 2:
                 own_baseline = statistics.median(iv for _, iv in behind[:3])

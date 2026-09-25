@@ -441,6 +441,23 @@ def next_scheduled(now: dt.datetime,
     return upcoming[0] if upcoming else None
 
 
+# DEF-2 round 2, N2: `Engine.tick` writes this gap sentence into
+# `CycleResult.errors` as ``f"{kind} calendar: {gap}"``, and `app.py`'s
+# `_record_refusals` files every entry intent that never gets proposed under
+# `_refusal_code`, which falls through to ``NO_CANDIDATE`` -- "the cycle
+# produced nothing worth buying" -- for anything it does not recognise. A
+# calendar that has stopped covering the present is a different problem with
+# a different fix (refresh the hard-coded list, not "wait for a better
+# candidate"), and it must not be filed under the same code as an ordinary
+# quiet session. This prefix is what a future `_refusal_code` branch in
+# `app.py` (out of this group's reach -- app.py belongs to another group) can
+# match on to give it its own ``CALENDAR_STALE`` code, the same way
+# ``VENUE_HALT`` and ``DRAWDOWN_HALT`` already got their own codes instead of
+# drowning in ``NO_CANDIDATE``. See
+# ``test_the_calendar_alarm_does_not_masquerade_as_no_candidate``.
+_CALENDAR_STALE_PREFIX = "CALENDAR_STALE: "
+
+
 def _schedule_coverage(now: dt.datetime, kind: str,
                        schedule: list[ScheduledEvent],
                        refresh_hint: str) -> EarningsCoverage:
@@ -461,7 +478,8 @@ def _schedule_coverage(now: dt.datetime, kind: str,
     """
     events = sorted((e for e in schedule if e.kind == kind), key=lambda e: e.when)
     if not events:
-        return EarningsCoverage(None, f"the calendar holds no {kind} announcement at all")
+        return EarningsCoverage(
+            None, f"{_CALENDAR_STALE_PREFIX}the calendar holds no {kind} announcement at all")
 
     for event in events:
         if event.when > now:
@@ -474,7 +492,7 @@ def _schedule_coverage(now: dt.datetime, kind: str,
             # told the calendar has stopped working but not which of several
             # look-alike lines to replace.
             return EarningsCoverage(None, (
-                f"{event.name} was pencilled in for "
+                f"{_CALENDAR_STALE_PREFIX}{event.name} was pencilled in for "
                 f"{event.when.astimezone(ET):%Y-%m-%d} and never confirmed, and "
                 f"that date has passed, so whether the announcement is still ahead "
                 f"is unknown. Where that date came from: {event.source}. "
@@ -482,7 +500,7 @@ def _schedule_coverage(now: dt.datetime, kind: str,
 
     last = events[-1]
     return EarningsCoverage(None, (
-        f"the calendar ends at {last.name} on "
+        f"{_CALENDAR_STALE_PREFIX}the calendar ends at {last.name} on "
         f"{last.when.astimezone(ET):%Y-%m-%d} and has not been refreshed since. "
         f"Where that date came from: {last.source}. {refresh_hint}"))
 

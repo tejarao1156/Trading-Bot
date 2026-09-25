@@ -105,18 +105,47 @@ def _deliveries_runs_out_at() -> dt.datetime:
     return deliveries[-1].when
 
 
+# N1, round 2: this alarm used to read `dt.datetime.now(ET)` against the
+# REAL `TSLA_SCHEDULE`, which makes it a timer wired to the suite's own exit
+# code rather than a test of the code under change: the real unconfirmed
+# Q3 2026 deliveries entry was due 2026-09-27 09:01 ET, three days after
+# this was written, and from that moment the "full suite green before
+# merge" gate would have failed for every fix group in the repository,
+# whether or not the code they touched had anything to do with this
+# calendar. Below is pinned to a fixed, synthetic instant instead: it proves
+# the LEAD-TIME ARITHMETIC (silent this far out, red `_LEAD_DAYS` days
+# before a runs-out date) against a schedule built relative to that fixed
+# instant, never against the wall clock or the real TSLA_SCHEDULE dates.
+# The real calendar's real staleness is the runtime alarm's job now --
+# `Engine.tick` calls `deliveries_coverage` every cycle and the result is a
+# visible WARNING in `CycleResult.errors` and the dashboard, not a failing
+# test -- see
+# `test_the_real_deliveries_calendar_running_out_reaches_a_live_cycle` and
+# `test_the_suite_went_red_on_a_calendar_date_not_a_code_change`.
+_PINNED_NOW = dt.datetime(2026, 1, 1, 11, 0, tzinfo=ET)
+
+
 def test_the_deliveries_calendar_goes_red_before_it_runs_out():
     """The halt had a date and nothing named it -- the same gap
     `test_the_earnings_calendar_goes_red_before_r17_starts_refusing_everything``
     closed for earnings, now closed for the other half of the same list.
+
+    Pinned (N1): the runs-out date is synthetic, built `_LEAD_DAYS + 20`
+    days ahead of a fixed `now`, so this never depends on the wall clock or
+    on how close the real TSLA_SCHEDULE happens to be to running out today.
     """
-    now = dt.datetime.now(ET)
-    runs_out = _deliveries_runs_out_at()
-    assert deliveries_coverage(now).covered, (
+    now = _PINNED_NOW
+    runs_out = now + dt.timedelta(days=_LEAD_DAYS + 20)
+    schedule = [ScheduledEvent(
+        "synthetic deliveries", runs_out, "deliveries",
+        source="synthetic, built only to pin this lead-time proof",
+        confirmed=False)]
+    assert deliveries_coverage(now, schedule=schedule).covered, (
         f"the deliveries calendar stopped covering the present at "
-        f"{runs_out:%Y-%m-%d %H:%M %Z}: {deliveries_coverage(now).gap}")
+        f"{runs_out:%Y-%m-%d %H:%M %Z}: "
+        f"{deliveries_coverage(now, schedule=schedule).gap}")
     horizon = now + dt.timedelta(days=_LEAD_DAYS)
-    assert deliveries_coverage(horizon).covered, (
+    assert deliveries_coverage(horizon, schedule=schedule).covered, (
         f"the deliveries calendar runs out at {runs_out:%Y-%m-%d %H:%M %Z}, "
         f"{(runs_out - now).days} days from now: refresh TSLA_SCHEDULE's "
         f"deliveries entries against Tesla's own release before then")
