@@ -377,6 +377,25 @@ def test_every_exit_reason_can_actually_fire():
             now=dt.datetime(2026, 9, 4, 13, 0, tzinfo=ET), entry_price=1.20,
             mark=1.20, opened_at=open_bell, expiry=EXPIRY, theta=-0.01),
         ExitReason.HOLD: decide(),
+        # exits v2 (DESIGN-exits-v2.md sections 2 and 3): both switches are
+        # off by default, so both worked examples flip the relevant one on.
+        ExitReason.TRAIL: decide(
+            entry_price=2.00, mark=2.90, sellable=2.30, trail_stop=2.35,
+            rules=ExitRules(trailing_enabled=True)),
+        ExitReason.TREND: decide(
+            # A gross cent of profit is not enough once the fee-netted check
+            # (design section 3.3 point 3) is applied -- see
+            # test_a_trend_exit_fired_on_a_gross_profit_that_was_a_net_loss_after_fees
+            # -- so this worked example uses a move large enough to clear the
+            # conservative assumed exit fee, but still under the +50% TARGET
+            # threshold so TREND, not TARGET, is the reason under test.
+            entry_price=2.00, mark=2.60, sellable=2.60,
+            opened_at=NOW - dt.timedelta(minutes=5),
+            occ_symbol="TSLA260925C00380000",
+            trend_verdict=exits.TrendVerdict(
+                fired=True, bar_ts=NOW - dt.timedelta(seconds=90),
+                reason="TR-DON(10) adverse edge, still holding"),
+            rules=ExitRules(trend_mode="act")),
     }
     assert set(cases) == set(ExitReason), "a reason with no worked example"
     for reason, decision in cases.items():
@@ -942,6 +961,20 @@ def test_every_exit_reason_still_fires_with_a_sellable_price_supplied():
         # 1.20 against a 1.20 entry is 0% on the mark and -1.7% on the bid:
         # comfortably inside the stop, so the position is still held.
         ExitReason.HOLD: decide(sellable=sell(1.20)),
+        ExitReason.TRAIL: decide(
+            entry_price=2.00, mark=2.90, sellable=sell(2.90), trail_stop=2.90,
+            rules=ExitRules(trailing_enabled=True)),
+        ExitReason.TREND: decide(
+            # See the matching comment in test_every_exit_reason_can_actually_fire:
+            # the fee-netted profit check needs more than a gross cent, and
+            # +30% stays clear of the +50% TARGET threshold.
+            entry_price=2.00, mark=2.60, sellable=sell(2.60),
+            opened_at=NOW - dt.timedelta(minutes=5),
+            occ_symbol="TSLA260925C00380000",
+            trend_verdict=exits.TrendVerdict(
+                fired=True, bar_ts=NOW - dt.timedelta(seconds=90),
+                reason="TR-DON(10) adverse edge, still holding"),
+            rules=ExitRules(trend_mode="act")),
     }
     assert set(cases) == set(ExitReason), "a reason with no worked example"
     for reason, decision in cases.items():

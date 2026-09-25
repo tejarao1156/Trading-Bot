@@ -102,12 +102,17 @@ __all__ = [
     "ExitReason",
     "ExitRules",
     "SpotTrail",
+    "TrendVerdict",
+    "desired_stop",
+    "donchian_trend_verdict",
     "exit_limit",
     "sellable_mark",
     "should_exit",
     "too_late_to_open",
     "trading_hours_between",
+    "trail_distance",
     "trend_favours",
+    "update_high_water_mark",
 ]
 
 MIN_TICK = 0.01
@@ -139,6 +144,8 @@ compares the result against a threshold of two.
 class ExitReason(StrEnum):
     TARGET = "target"                 # the profit target was reached
     STOP = "stop"                     # the loss limit was reached
+    TRAIL = "trail"                   # the volatility-scaled trailing stop was reached
+    TREND = "trend"                   # a profitable position's trend turned adverse
     THETA = "theta"                   # decay is outrunning the remaining upside
     TIME = "time"                     # the holding window expired
     SESSION_END = "session_end"       # never hold this universe overnight
@@ -407,6 +414,151 @@ class ExitRules:
     already refuses to open a 0DTE after 15:00 ET.
     """
 
+    # ---------------------------------------------------------------- exits v2
+    # DESIGN-exits-v2.md sections 2 and 3. Every field below is off, or has no
+    # effect while its switch is off, by construction: `trailing_enabled` and
+    # `trend_mode` default to the values that reproduce the pre-v2 decision on
+    # every input, and `should_exit` checks them independently of whatever a
+    # caller passes in `trail_stop` or `trend` -- see
+    # `test_a_trail_stop_supplied_with_the_switch_off_changed_nothing` and
+    # `test_a_trend_verdict_supplied_with_the_mode_off_changed_nothing`
+    # (tests/test_exits_v2_switch_off.py). This is Requirement Zero: nothing
+    # here may degrade the app with the switch off.
+
+    trailing_enabled: bool = False
+    """Master switch for the volatility-scaled trailing stop (section 2).
+
+    Off by default. While off, ``should_exit`` never returns
+    ``ExitReason.TRAIL`` however a caller computed ``trail_stop``.
+    """
+
+    trail_k: float = 2.0
+    """How many ``sigma_opt(15)`` the trail sits below the high-water mark.
+
+    Measured (design F8): the 15-minute noise drawdown's p95 across the two
+    quiet sessions sampled is 1.46-1.52 sigma_opt. k=2.0 sits beyond that,
+    on a check against two sessions, not a fit -- see the design's section
+    2.2 for the arithmetic and its stated limits.
+    """
+
+    trail_window_min: float = 15.0
+    """The volatility look-back, ``h`` in ``sigma_opt(h) = |delta|*S*sigma_1m*sqrt(h)``.
+
+    Minutes, matching the per-minute unit of ``sigma_1m``.
+    """
+
+    trail_min_spread_multiple: float = 2.0
+    """Distance floor: the trail is never closer than this many spreads.
+
+    Without it, a quiet, wide-spread quote can shrink the volatility term to
+    almost nothing and rest the trail stop inside the bid/ask band instead
+    of clear below it -- see
+    ``test_the_trail_sat_inside_the_spread``.
+    """
+
+    trail_min_hwm_fraction: float = 0.10
+    """Distance floor as a fraction of the high-water mark.
+
+    A pure-volatility distance can be too tight relative to the price level
+    itself on a contract whose measured volatility happens to be unusually
+    low; this floor keeps a minimum percentage buffer regardless.
+    """
+
+    trail_min_sample: int = 30
+    """The sample floor (CLAUDE.md section 5) below which ``sigma_1m`` is not
+    trusted to size anything.
+
+    Thirty one-minute returns, never fewer. ``trail_distance`` freezes
+    (returns ``None``) rather than size a trail on a thinner distribution --
+    see ``test_a_trail_was_sized_on_a_volatility_from_eleven_bars``.
+    """
+
+    trail_max_quote_age_s: float = 30.0
+    """How old a quote may be and still be trusted to *ratchet* the trail.
+
+    30 seconds, matching ``MAX_PYTH_STAMP_AGE_S`` and the real-time gate M1
+    in DESIGN-webull-primary-chain section 7. This governs only whether the
+    stop may move (freeze rather than guess, section 2.5); it has no effect
+    on whether the trail *fires* -- see F11 at the top of this module and
+    ``test_a_stale_trail_quote_stopped_the_trail_exit_from_firing``, which
+    holds the two apart.
+    """
+
+    trail_hwm_max_gap_s: float = 90.0
+    """The high-water mark moves only on the lesser of the last two fresh
+    sellables, taken no more than this many seconds apart (section 2.3).
+
+    A single reading -- a one-cycle bid flash, or a phantom high from a
+    delayed book -- can never pull the stop up on its own; two agreeing
+    readings, paired at the lesser of them, can. See
+    ``test_a_trail_ratcheted_on_a_phantom_high_from_a_delayed_book`` and
+    ``test_a_one_cycle_bid_flash_pulled_the_stop_up``.
+    """
+
+    trail_max_spread_fraction: float = 0.05
+    """Section 2.5's other freeze condition: the trail must freeze, not
+    size a distance, once the spread is above this fraction of the
+    high-water mark.
+
+    5%, matching ``max_spread_fraction`` (config.py), the same ceiling the
+    entry side already refuses a contract past. This is a separate field
+    rather than a shared import, because a position can cross this line
+    after entry -- the book widening while it is held is exactly the case
+    this freeze exists for -- and ``risk/exits.py`` owns its own thresholds
+    (design section 2.6, "one copy"; ``ExitRules`` is that copy) rather than
+    reaching into the entry filter's module for one that happens to share a
+    name and a number today.
+
+    Sized against the high-water mark rather than a mid, because
+    ``trail_distance`` is never given one: the option's own running high is
+    the closest price level already on hand, and it can only ever be at or
+    above the current sellable price, which makes the fraction computed
+    here a conservative (larger) one than a fraction against the true mid
+    would be. See ``test_a_trail_was_sized_on_a_spread_above_the_freeze_threshold``.
+    """
+
+    trend_exit_fees_assumed: float = 46.0
+    """Conservative round-trip friction assumed for the fee-netted profit
+    check (section 3.3 point 3) when a caller does not supply the
+    position's actual exit fees.
+
+    The worst end of CLAUDE.md section 4's measured $15-46 range, per
+    contract -- the same conservative-on-unknown pattern
+    ``assumed_daily_decay`` follows for theta (unknown is not zero, and an
+    assumption standing in for a measurement must not be able to
+    under-charge). Treating a missing fee figure as free would let a gross
+    cent of profit fire TREND on a position that is a net loser the moment
+    it actually pays to get out -- see
+    ``test_a_trend_exit_fired_on_a_gross_profit_that_was_a_net_loss_after_fees``.
+    """
+
+    trend_mode: str = "off"
+    """``"off"`` | ``"shadow"`` | ``"act"`` -- the trend exit (section 3).
+
+    ``off``: no verdict is acted on. ``shadow``: a caller may still compute
+    and log a verdict (``donchian_trend_verdict``), but ``should_exit`` never
+    returns ``ExitReason.TREND``. ``act``: it may. Defaults to ``off`` --
+    Requirement Zero again, and per D2 the loss-cut variant is never armed
+    by this field at all; see ``should_exit``'s profit-only check.
+    """
+
+    trend_donchian_n: int = 10
+    """The default Donchian window for TR-DON(N) (section 3.2): the
+    pre-registered default, not a fitted value; the replay (G-R) may only
+    reject it in favour of a wider pre-registered N.
+    """
+
+    trend_bar_interval_s: float = 60.0
+    """The bar interval the trend exit is built on (TSLA 1-minute bars).
+
+    A bar stamped T is usable at T+60s or later (section 3.1): acting on it
+    sooner is the same-bar fill CLAUDE.md section 5 warns against, worn as a
+    live decision. ``should_exit`` checks this against ``trend.bar_ts``
+    independently of whatever bar-closing logic produced the verdict, as a
+    defence in depth -- see
+    ``test_a_trend_exit_fired_on_a_bar_that_had_not_closed``.
+    """
+
 
 @dataclass(frozen=True, slots=True)
 class ExitDecision:
@@ -597,6 +749,261 @@ def trend_favours(occ_symbol: str, trend: float | None, *,
     return False
 
 
+def trail_distance(
+    *,
+    abs_delta: float | None,
+    spot: float | None,
+    sigma_1m: float | None,
+    sigma_1m_sample_count: int,
+    spread: float | None,
+    hwm: float | None,
+    quote_age_s: float | None,
+    one_sided: bool | None,
+    rules: ExitRules | None = None,
+) -> float | None:
+    """``D`` in DESIGN-exits-v2.md section 2.2, or ``None`` when the trail must
+    freeze rather than guess.
+
+    ``D = max(k * sigma_opt(15), 2 * spread, 0.10 * HWM)`` where
+    ``sigma_opt(h) = |delta| * spot * sigma_1m * sqrt(h)``, ``h`` in minutes
+    (:attr:`ExitRules.trail_window_min`), matching the per-minute unit of
+    ``sigma_1m``.
+
+    Every input this needs to be sized safely is checked, and a missing or
+    stale one freezes the whole computation -- never a partial, optimistic
+    answer:
+
+    * ``abs_delta`` absent -- unknown is not zero (CLAUDE.md section 2). A
+      missing delta must never be read as delta=0, which would silently
+      drop the volatility term and let the floors alone decide, a materially
+      different policy behind the same return value. See
+      ``test_an_unknown_delta_became_a_zero_width_trail``.
+    * ``sigma_1m_sample_count`` below :attr:`ExitRules.trail_min_sample` --
+      the sample floor (CLAUDE.md section 5): thirty 1-minute returns
+      minimum, and a trail sized on fewer is reporting a different, thinner
+      quantity as though it were the real one. See
+      ``test_a_trail_was_sized_on_a_volatility_from_eleven_bars``.
+    * ``quote_age_s`` absent or older than
+      :attr:`ExitRules.trail_max_quote_age_s` -- the stop stays exactly
+      where it is on a stale quote (section 2.5); this governs only
+      *ratcheting*, never firing (F11). See
+      ``test_a_trailing_stop_was_lowered_on_a_stale_quote``.
+    * ``one_sided`` true, or ``None`` (unknown, and unknown is not "known
+      two-sided") -- section 2.5's other pure-input freeze condition. A
+      one-sided book is exactly the kind of print a stale or unstamped
+      quote already freezes on, and a caller that has not checked must get
+      the same conservative answer as one that checked and found it
+      one-sided. See ``test_a_trail_ratcheted_from_a_one_sided_quote``.
+    * the spread, as a fraction of ``hwm``, above
+      :attr:`ExitRules.trail_max_spread_fraction` -- section 2.5's spread
+      condition. A numerically valid but very wide spread (CLAUDE.md
+      section 4: options under $0.25 median 100% of mid) must freeze
+      outright rather than only widen the ``trail_min_spread_multiple``
+      floor below, which is a materially looser policy than "freeze, never
+      guess". See
+      ``test_a_trail_was_sized_on_a_spread_above_the_freeze_threshold``.
+    * ``spot``, ``sigma_1m``, ``spread`` or ``hwm`` missing, non-finite or
+      out of range -- the same "unknown is not zero" reasoning, one field at
+      a time.
+    """
+    r = rules or ExitRules()
+    if abs_delta is None or not math.isfinite(abs_delta):
+        return None
+    if spot is None or not math.isfinite(spot) or spot <= 0:
+        return None
+    if sigma_1m is None or not math.isfinite(sigma_1m) or sigma_1m < 0:
+        return None
+    if sigma_1m_sample_count < r.trail_min_sample:
+        return None
+    if spread is None or not math.isfinite(spread) or spread < 0:
+        return None
+    if hwm is None or not math.isfinite(hwm) or hwm <= 0:
+        return None
+    if (quote_age_s is None or not math.isfinite(quote_age_s)
+            or quote_age_s < 0 or quote_age_s > r.trail_max_quote_age_s):
+        return None
+    if one_sided is None or one_sided:
+        return None
+    if spread / hwm > r.trail_max_spread_fraction:
+        return None
+    sigma_opt = abs_delta * spot * sigma_1m * math.sqrt(r.trail_window_min)
+    return max(
+        r.trail_k * sigma_opt,
+        r.trail_min_spread_multiple * spread,
+        r.trail_min_hwm_fraction * hwm,
+    )
+
+
+def desired_stop(
+    *,
+    hwm: float,
+    entry_price: float,
+    base_stop: float,
+    last_confirmed_stop: float | None,
+    distance: float | None,
+) -> float | None:
+    """The stop the trail wants resting, or ``None`` while it is not (yet)
+    active.
+
+    ``stop = max(base_stop, last_confirmed_stop, hwm - distance)``, rounded
+    up to the tick so it fires sooner rather than resting a cent below a
+    fillable level -- the same rounding direction :func:`exit_limit` and the
+    venue adapter use for a stop (design section 1.3).
+
+    Returns ``None`` -- never a number below what is already resting --
+    whenever:
+
+    * ``distance`` is ``None`` (the trail is frozen, :func:`trail_distance`
+      had nothing safe to size it from); or
+    * the trail would sit below ``entry_price``. The trail activates only
+      once it can lock in breakeven or better (section 2.2); sending it
+      below entry turns a rule meant to protect an unrealised gain into a
+      second, tighter loss cut on the downside -- the exact leak this
+      design's F10 measured. See
+      ``test_a_trail_armed_before_it_could_lock_in_breakeven``.
+
+    The caller keeps sending whatever stop was last confirmed while this
+    returns ``None``; nothing here ever constructs a value smaller than
+    that, so a stale or frozen trail cannot lower the resting stop (section
+    2.3: only up, ever). See
+    ``test_a_trailing_stop_was_lowered_on_a_stale_quote``.
+    """
+    from tbot.compute.repricer import round_to_tick
+
+    if distance is None or not math.isfinite(distance) or distance < 0:
+        return None
+    if hwm is None or not math.isfinite(hwm):
+        return None
+    trail = hwm - distance
+    if trail < entry_price:
+        return None
+    floor_stop = base_stop
+    if last_confirmed_stop is not None and math.isfinite(last_confirmed_stop):
+        floor_stop = max(floor_stop, last_confirmed_stop)
+    return round_to_tick(max(floor_stop, trail), "up")
+
+
+def update_high_water_mark(
+    *,
+    prior_hwm: float,
+    entry_price: float,
+    previous: tuple[dt.datetime, float] | None,
+    current: tuple[dt.datetime, float],
+    rules: ExitRules | None = None,
+) -> float:
+    """The high-water mark, moved only on evidence two readings agree on.
+
+    **A single reading can never raise it.** ``current`` is paired with the
+    last reading before it (``previous``), and the *lesser* of the pair is
+    the candidate -- so a one-cycle bid flash that reverts, or a phantom
+    high printed by a delayed book, is discounted rather than trusted (design
+    section 2.3). This is the opposite direction from the persistence rule
+    this module's own header rejected for *firing* a stop (F11): raising a
+    mark that can only ever ratchet the stop up is a one-way ratchet with no
+    urgency behind it, so it can afford to wait for the second reading. A
+    breach that must be sold on cannot.
+
+    The candidate counts only when the two readings are within
+    :attr:`ExitRules.trail_hwm_max_gap_s` (default 90s) of each other; wider
+    apart than that they no longer describe the same moment and neither
+    proves the other was not itself a flash.
+
+    Never returns a value below ``prior_hwm`` -- there is no direction in
+    which this function may lower the mark, only decline to raise it.
+
+    ``previous`` is ``None`` on the very first reading (a restart, or a lot
+    just opened): with nothing to pair against, the mark is left unmoved
+    rather than trusted on one number.
+
+    See ``test_a_trail_ratcheted_on_a_phantom_high_from_a_delayed_book`` and
+    ``test_a_one_cycle_bid_flash_pulled_the_stop_up``.
+    """
+    r = rules or ExitRules()
+    _, px = current
+    if px is None or not math.isfinite(px) or px <= 0:
+        return prior_hwm
+    if previous is None:
+        return prior_hwm
+    prev_ts, prev_px = previous
+    curr_ts, _ = current
+    if prev_px is None or not math.isfinite(prev_px) or prev_px <= 0:
+        return prior_hwm
+    gap = abs((curr_ts - prev_ts).total_seconds())
+    if gap > r.trail_hwm_max_gap_s:
+        return prior_hwm
+    candidate = min(px, prev_px)
+    return max(prior_hwm, candidate)
+
+
+@dataclass(frozen=True, slots=True)
+class TrendVerdict:
+    """The TR-DON(N) verdict for one position on the newest closed bar.
+
+    ``fired`` is true only when an adverse edge has occurred on a closed bar
+    since the position opened **and** the adverse state still holds on the
+    newest closed bar (design section 3.3, points 1-2): an unfilled trend
+    exit persists while the state holds and withdraws the moment it
+    recovers, which is why this is recomputed fresh every cycle rather than
+    latched once true.
+    """
+
+    fired: bool
+    bar_ts: dt.datetime | None = None
+    reason: str = ""
+
+
+def donchian_trend_verdict(
+    *,
+    occ_symbol: str,
+    closes: list[tuple[dt.datetime, float]],
+    opened_at: dt.datetime,
+    n: int | None = None,
+    rules: ExitRules | None = None,
+) -> TrendVerdict:
+    """TR-DON(N): a call's adverse edge is a new N-bar low, a put's a new
+    N-bar high, checked only on bars at or after the position opened.
+
+    ``closes`` is a list of ``(bar_ts, close)`` pairs for **closed** bars
+    only, oldest first -- whether a bar has finished printing is a fact
+    about the bar feed (``BarSeries.closed_only``, owned elsewhere in this
+    design) and this function trusts what it is given. ``should_exit``
+    still re-checks bar age as a defence in depth (section 3.1;
+    :attr:`ExitRules.trend_bar_interval_s`), because trusting a single
+    caller to always filter correctly is exactly how a same-bar fill gets
+    in.
+
+    **A cross before the entry is not a signal on this position.** Only bars
+    with ``bar_ts >= opened_at`` are ever looked at -- a position must not
+    be sold on a trend that reversed before it existed. See
+    ``test_a_cross_before_the_entry_was_read_as_a_new_trend_signal``.
+
+    Returns ``TrendVerdict(False, ...)`` -- never an exit -- when the contract
+    side cannot be read from ``occ_symbol``, or fewer than ``n`` usable bars
+    since entry exist to measure a window against.
+    """
+    r = rules or ExitRules()
+    window_n = n if n is not None else r.trend_donchian_n
+    right = occ_symbol[-9:-8].upper() if len(occ_symbol) >= 9 else ""
+    if right not in ("C", "P"):
+        return TrendVerdict(False, reason="unreadable contract side")
+
+    usable = [(ts, px) for ts, px in closes if ts >= opened_at]
+    if len(usable) <= window_n:
+        return TrendVerdict(
+            False, reason=f"only {len(usable)} bars since entry, "
+                          f"need more than {window_n}")
+
+    newest_ts, newest_close = usable[-1]
+    window = [px for _, px in usable[-(window_n + 1):-1]]
+    edge = (newest_close < min(window) if right == "C"
+            else newest_close > max(window))
+    if not edge:
+        return TrendVerdict(False, bar_ts=newest_ts,
+                            reason="no adverse edge on the newest closed bar")
+    return TrendVerdict(True, bar_ts=newest_ts,
+                        reason=f"TR-DON({window_n}) adverse edge, still holding")
+
+
 def should_exit(
     *,
     now: dt.datetime,
@@ -609,6 +1016,10 @@ def should_exit(
     rules: ExitRules | None = None,
     occ_symbol: str = "",
     trend: float | None = None,
+    trail_stop: float | None = None,
+    trend_verdict: TrendVerdict | None = None,
+    qty: int = 1,
+    exit_fees: float | None = None,
 ) -> ExitDecision:
     """Decide whether to close one position.
 
@@ -620,6 +1031,55 @@ def should_exit(
     measured against it, because a stop is a sell and the mid is a price nobody
     is offering. It is optional and falls back to ``mark``: an unreadable spread
     must never be the reason a stop does not fire.
+
+    ``trend`` (a signed fractional move of the underlying, from
+    :class:`SpotTrail`) is unrelated to ``trend_verdict`` below, despite the
+    name: it only ever *extends* a hold already past ``max_hold_hours`` (step
+    10) and predates this design. It is kept exactly as it was --
+    DESIGN-exits-v2.md section 3.4 leaves TIME and the hold extension
+    unchanged.
+
+    ``trail_stop`` and ``trend_verdict`` are DESIGN-exits-v2.md sections 2 and
+    3, both off by default and both gated a second time inside this function
+    regardless of what a caller passes:
+
+    * ``trail_stop`` is the trailing stop's current desired level (from
+      :func:`desired_stop`), an absolute dollar price. While
+      ``rules.trailing_enabled`` is ``True``, ``ExitReason.TRAIL`` fires the
+      moment the sellable price (or the mark, on the same fallback as STOP)
+      is at or below it -- on *whatever* quote there is, stale or not, the
+      same rule STOP already follows and F11 (module header) explains: a
+      firing rule is never gated on freshness, only a raising one is (see
+      :func:`desired_stop`, :func:`trail_distance`).
+    * ``trend_verdict`` is a :class:`TrendVerdict` from
+      :func:`donchian_trend_verdict` (or an equivalent rule). While
+      ``rules.trend_mode == "act"``, ``ExitReason.TREND`` fires only when the
+      verdict's bar is both closed (at least
+      ``rules.trend_bar_interval_s`` seconds old -- a second, independent
+      check of what the caller should already have ensured) and at or after
+      ``opened_at``, **and** the position is presently in profit **net of
+      its own sale**: ``(sellable - entry_price) * 100 * qty - exit_fees >
+      0`` (design section 3.3 point 3, fees.py:278's ``round_trip_fees``).
+      This is a dollar check, not the fractional ``stop_change`` STOP and
+      TRAIL use, because a raw price change cannot answer "is this actually
+      worth closing" on its own: round-trip friction runs $15-46 a contract
+      (CLAUDE.md section 4), so a gross cent of profit can be a net loss the
+      moment it is realised, and firing TREND there would be a disguised
+      second stop wearing a profit-only label -- exactly the harm this gate
+      exists to rule out (F10). ``qty`` defaults to 1 (one contract) and
+      ``exit_fees`` to ``None``; unknown is not zero (CLAUDE.md section 2),
+      so an unsupplied ``exit_fees`` is never read as free -- it falls back
+      to :attr:`ExitRules.trend_exit_fees_assumed` scaled by ``qty``, the
+      conservative (worst measured) end of the round-trip range, the same
+      pattern ``assumed_daily_decay`` follows for theta. A losing position
+      is never closed under ``ExitReason.TREND`` (design D2; F10's measured
+      record on the loss side is 0 wins in 6 stops). In ``"shadow"`` or
+      ``"off"`` mode this parameter changes nothing about the returned
+      decision. See
+      ``test_a_trend_exit_fired_on_a_gross_profit_that_was_a_net_loss_after_fees``.
+
+    Precedence (section 3.4): expired, UNPRICEABLE, DTE floor, SESSION_END,
+    TARGET, STOP, **TRAIL**, **TREND**, THETA, TIME/hold-extension.
     """
     r = rules or ExitRules()
 
@@ -743,7 +1203,82 @@ def should_exit(
             detail += f" (the mark shows {change:+.0%})"
         return ExitDecision(ExitReason.STOP, detail)
 
-    # 6. Decay. The reason this module leads with time rather than price.
+    # `basis`/`stop_change` computed for STOP above are reused for TRAIL and
+    # TREND below: both measure the same sellable-first, mark-fallback price
+    # STOP already settled on, so the three price rules never disagree about
+    # what "the position's change" means. `fire_price` is that same price as
+    # an absolute dollar figure rather than a fraction of entry -- TRAIL
+    # compares it to an absolute stop level and TREND's fee-netted profit
+    # check needs a dollar amount, not a percentage.
+    fire_price = sellable if (sellable is not None and math.isfinite(sellable)
+                              and sellable > 0.0) else mark
+
+    # 6. The trailing stop (DESIGN-exits-v2.md section 2), off unless
+    #    `rules.trailing_enabled` is True. `trail_stop` is an absolute dollar
+    #    price -- the level `desired_stop` last computed -- and this fires the
+    #    moment the position could only be sold at or below it.
+    #
+    #    Deliberately on the same basis as STOP (`stop_change`'s numerator),
+    #    and deliberately with **no** freshness check of any kind: F11 (this
+    #    module's own header) measured that refusing to act on a stale mark
+    #    costs $54,470 over 139,000 replayed positions, because freshness may
+    #    only ever *add* an exit, never take one away. `trail_stop` was itself
+    #    computed from a fresh quote when it was set (`trail_distance`'s
+    #    `quote_age_s` gate) -- that gate belongs to *raising* the stop, not to
+    #    firing it, and conflating the two was exactly the mistake
+    #    `test_a_stale_trail_quote_stopped_the_trail_exit_from_firing` is
+    #    named after.
+    if (r.trailing_enabled and trail_stop is not None
+            and math.isfinite(trail_stop) and trail_stop > 0
+            and fire_price <= trail_stop):
+        return ExitDecision(
+            ExitReason.TRAIL,
+            f"{basis} {fire_price:.2f} at or below the trailing stop "
+            f"{trail_stop:.2f}")
+
+    # 7. The trend exit (DESIGN-exits-v2.md section 3), off unless
+    #    `rules.trend_mode == "act"`. `"shadow"` computes the same verdict for
+    #    measurement elsewhere and never reaches here with an effect.
+    #
+    #    Three independent conditions, all required, because this is the one
+    #    exit in the module that is allowed to give a position more time
+    #    implicitly (by not firing) as well as less:
+    #      (a) the bar is closed -- at least `trend_bar_interval_s` seconds
+    #          old -- checked again here even though `donchian_trend_verdict`
+    #          already filters on `opened_at`, because trusting a single
+    #          caller to have filtered correctly is how a same-bar fill gets
+    #          in (CLAUDE.md section 5);
+    #      (b) the bar is at or after this position's own entry -- a cross
+    #          before the position existed is not a signal on it;
+    #      (c) the position is presently in profit **net of its own sale**
+    #          (design section 3.3 point 3): `(fire_price - entry_price) *
+    #          100 * qty - exit_fees > 0`, not the raw `stop_change`
+    #          fraction STOP and TRAIL use. Round-trip friction runs $15-46
+    #          a contract (CLAUDE.md section 4), so a gross cent of profit
+    #          is not necessarily a real one; a missing `exit_fees` is never
+    #          read as free (unknown is not zero) and falls back to the
+    #          conservative `trend_exit_fees_assumed`, scaled by `qty`. The
+    #          measured record on the loss side is 0 wins in 6 stops (F10);
+    #          a trend exit there -- gross or net -- would be a second stop
+    #          on the same noise, which design decision D2 explicitly rules
+    #          out for `act` mode.
+    if (r.trend_mode == "act" and trend_verdict is not None
+            and trend_verdict.fired and trend_verdict.bar_ts is not None
+            and now >= trend_verdict.bar_ts
+                + dt.timedelta(seconds=r.trend_bar_interval_s)
+            and trend_verdict.bar_ts >= opened_at):
+        fees = (exit_fees if (exit_fees is not None and math.isfinite(exit_fees)
+                              and exit_fees >= 0)
+               else r.trend_exit_fees_assumed * max(qty, 1))
+        net_profit = (fire_price - entry_price) * 100.0 * qty - fees
+        if net_profit > 0:
+            return ExitDecision(
+                ExitReason.TREND,
+                f"{trend_verdict.reason}, net ${net_profit:,.2f} after "
+                f"${fees:,.2f} assumed exit fees "
+                f"({stop_change:+.0%} gross on the {basis})")
+
+    # 8. Decay. The reason this module leads with time rather than price.
     #
     #    ``held_h`` counts sessions, not nights: a position is only decaying
     #    while the market is open to it, and theta is quoted per day, so the
@@ -768,7 +1303,7 @@ def should_exit(
             f"decay has taken {spent:.0%} of the premium in "
             f"{held_h:.1f} trading hours{provenance}")
 
-    # 7. The hard clock.
+    # 9. The hard clock.
     if held_h >= r.max_hold_hours:
         # The stopwatch is where the decision *starts*, not where it ends. Every
         # rule that protects money has already been checked above and none of
