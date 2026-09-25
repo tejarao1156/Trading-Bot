@@ -1,0 +1,46 @@
+{
+  "written_by": "scripts/replay_exits_v2.py",
+  "design": "docs/audit/DESIGN-exits-v2.md sections 5 and 9",
+  "arms_run": [
+    "B0 (today's live ladder)",
+    "B0r (pre-v2 0.5*max(entry,mark) ratchet)",
+    "TR-DON(10) profit-only, default",
+    "TR-DON(15) profit-only",
+    "TR-DON(5) profit-only",
+    "V1(k=1.5)",
+    "V1(k=2.0) without TARGET",
+    "V1(k=2.0, default)",
+    "V1(k=2.5)",
+    "V1(k=3.0)"
+  ],
+  "arms_not_run": {
+    "V2 (vol-scaled trail active from entry)": "needs a trail_distance variant that bypasses the breakeven-activation floor; tbot.risk.exits.trail_distance does not expose that as a parameter, and adding a second, script-local distance predicate would be the two-copies defect this design's own G-R test (test_the_lab_and_the_desk_trail_on_different_predicates) exists to catch",
+    "V3(p) percent trail, p in {0.15, 0.20, 0.25}": "needs a flat-percent distance formula ExitLadder's wiring does not expose as an override; same reasoning as V2",
+    "TR-EMA(5,20) and TR-EMA(9,21), profit-only and loss-cut": "no EMA trend verdict function exists in tbot.risk.exits yet (G-A's own grid names it; it has not been built) -- reimplementing one here would be a second copy of a live predicate",
+    "trend tightens the stop instead of selling": "needs the resting venue-stop-limit machinery DESIGN-exits-v2.md section 1 describes; that belongs to G-B/G-C, not G-R",
+    "TR-DON(5/10/15) loss-cut": "should_exit's TREND branch is profit-only by construction (design decision D2); an honest loss-cut arm has to bypass that gate on a path outside should_exit while still respecting every price/time rule ahead of it in precedence, and this build did not construct and verify that second decision path. Shipping a same-named arm whose rules are indistinguishable from its profit-only twin would be a number that looks like a measurement and is not -- exactly what CLAUDE.md section 8 exists to prevent. Left for a build that gives ExitLadder an explicit hook for it."
+  },
+  "sessions": {
+    "main": [
+      "2026-09-21",
+      "2026-09-22"
+    ],
+    "also": [
+      "2026-09-16",
+      "2026-09-17",
+      "2026-09-18"
+    ],
+    "excluded": {
+      "2026-09-23": "no recorded book partition exists for this date (a gap, not a zero)",
+      "2026-09-24": "cboe_delayed frozen since about 03:40 UTC -- a degraded feed, excluded per CLAUDE.md section 5 ('periods when the system was degraded are excluded')"
+    },
+    "rule": "one chain source per session, whichever won most of the session's cycles; the other is dropped, never merged"
+  },
+  "entries": {
+    "P1": "every real round trip in the ledger, via load_ledger_round_trips",
+    "P2": "NOT RUN in this build -- neutral 15-minute entries need the live hard-constraint universe applied to the recorded book's own schema, which this build did not construct; only P1 (the account's real fills) is replayed"
+  },
+  "fill_model": "buy at the ask (the account's real fill), sell at the bid; decide on one observation, fill on the next; never same-bar",
+  "min_sample": 30,
+  "decision_rule": "REJECT ONLY. Below the sample floor every arm's number is printed INSUFFICIENT and none is promoted; at or above it, a default is rejected if its p05 or worst trip is worse than B0 in the majority of sessions, its budget peak exceeds 50% of the venue rate limit (N/A to a backtest, always false here), or its paired mean trails B0 by more than one session-clustered SE. A rejected default escalates to the next wider pre-registered value; nothing is fitted."
+}
