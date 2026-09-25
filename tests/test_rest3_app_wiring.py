@@ -12,6 +12,8 @@ import datetime as dt
 import socket
 import types
 
+import httpx
+
 import tbot.app as app_mod
 from tbot.app import (
     ALLOW_SIMULATOR_ON_VENUE_BOOK_ENV,
@@ -191,6 +193,39 @@ def test_the_lock_directory_matches_the_default_sqlite_path_unchanged():
     assert _lock_dir_for(cfg) == str(Path(cfg["data_dir"]).resolve())
 
 
+def test_data_dir_owner_reads_the_same_directory_the_lock_writer_locks(
+        tmp_path):
+    """review-REST3-1 BLOCKING: the writer (`main()`'s `acquire_for_process`,
+    via `_lock_dir_for`) moved to locking `sqlite_path`'s directory, but the
+    reader -- `/api/resilience`'s `data_dir_owner`, served from
+    `web.api._data_dir_owner` -- still peeked at raw `config["data_dir"]`.
+    In the exact blue-green / explicit-TBOT_SQLITE_PATH scenario
+    ops-time-config#12 is about, instance A correctly locks the shared
+    sqlite directory, but its own dashboard panel -- asked "is a second bot
+    about to start on this data?", the one question that must never be
+    wrong -- read the wrong directory and reported it free."""
+    from tbot.ops import instance_lock
+    from tbot.web.api import DashboardState, _data_dir_owner
+
+    blue = tmp_path / "blue"
+    shared = tmp_path / "shared"
+    blue.mkdir()
+    shared.mkdir()
+    cfg = {"data_dir": str(blue), "sqlite_path": str(shared / "tbot.sqlite3")}
+
+    lock = instance_lock.acquire_for_process(str(shared), wait_s=0)
+    try:
+        assert lock.lock is not None, "test setup: could not take the real lock"
+        state = DashboardState(config=cfg)
+        owner = _data_dir_owner(state)
+        assert owner["state"] == instance_lock.HELD, (
+            "the panel read config['data_dir'] (unlocked) instead of the "
+            f"directory the writer actually locks (sqlite_path's parent): {owner}")
+    finally:
+        if lock.lock is not None:
+            lock.lock.release()
+
+
 # --------------------------------------------------------------------- llm-agents#3
 def test_the_router_kept_a_boot_time_copy_of_the_model_catalogue():
     """`FreeFirstRouter` was handed `list(catalog.models)` once, at boot, in
@@ -272,6 +307,33 @@ def test_port_free_reports_a_held_port_as_not_free():
     assert _port_free("127.0.0.1", port) is True
 
 
+def test_port_free_does_not_report_a_time_wait_port_as_held():
+    """review-REST3-1 BLOCKING: the probe bound with no ``SO_REUSEADDR``, so
+    the routine TIME_WAIT a just-closed dashboard connection leaves behind --
+    the ordinary shape of restarting a service that was recently polled --
+    read as "held by another process" even though nothing is listening.
+    uvicorn's own bind (``Config.bind_socket``) sets ``SO_REUSEADDR`` and
+    sails straight through the identical state; the preflight must match it
+    or it refuses a legitimate restart, which requirement zero forbids for a
+    guard on this path. Reproduced here by actively closing from the server
+    side, which is what leaves the *local* (listening) address in TIME_WAIT,
+    then confirming nothing is bound to the port any more before asking
+    ``_port_free``."""
+    port = _free_port()
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", port))
+    listener.listen(1)
+    client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    client.connect(("127.0.0.1", port))
+    server_side, _ = listener.accept()
+    listener.close()  # nothing is listening on the port from here on
+    server_side.close()  # server-initiated close -> local TIME_WAIT on the port
+    client.close()
+    assert _port_free("127.0.0.1", port) is True, (
+        "a TIME_WAIT port with nothing listening was reported as held")
+
+
 # ------------------------------------------------------------------------ critic#3
 def test_a_failing_daily_close_fetch_was_retried_every_cycle():
     """`daily_at` is set only on success, so a FAILURE fell through the same
@@ -292,6 +354,135 @@ def test_a_failing_daily_close_fetch_was_retried_every_cycle():
     # Never fetched at all, never failed: due.
     assert _daily_closes_due(last_success=None, last_failure=None,
                              now=now) is True
+
+
+# review-REST3-1 MAJOR: critic#3's own location list also named
+# data/bars.py:371-376/550-555 (25s clients, no breaker) and
+# data/quote.py:236-246 (10s client, no breaker). The app.py-level retry
+# storm at the daily-close call site above is one leg of the finding; these
+# two are the other two. quote.py already carries a breaker as of W2-11
+# (`StockAnalysisQuoteClient`, `QUOTE_BREAKER_FAILURES`/`_COOLDOWN_S`,
+# unmodified by this fix group -- see test_quote_already_had_a_breaker_
+# before_this_fix_group below, which is the refutation, not a fix). bars.py
+# had none in either of its two stockanalysis.com clients; both get one here.
+def test_intraday_bar_client_paid_full_timeout_every_cycle_with_no_breaker():
+    """`get_regime` calls `StockAnalysisIntradayClient.fetch` every cycle
+    unconditionally (unlike the daily client's own backoff). With no
+    breaker, a host that kept failing paid its full client timeout inside
+    the 60s cycle budget on every single cycle it stayed down."""
+    import respx
+
+    from tbot.data.bars import SA_BREAKER_FAILURES, StockAnalysisIntradayClient
+
+    host = "https://stockanalysis.com/api/charts"
+    now = dt.datetime(2026, 9, 24, 15, 0, tzinfo=UTC)
+    client = StockAnalysisIntradayClient()
+    try:
+        with respx.mock:
+            route = respx.get(url__startswith=host).mock(
+                return_value=httpx.Response(503))
+            for _ in range(SA_BREAKER_FAILURES):
+                assert client.fetch("TSLA", interval="5m", now=now) is None
+            calls_to_open = route.call_count
+            assert calls_to_open == SA_BREAKER_FAILURES
+
+            # Breaker open: no further request is made this cycle.
+            assert client.fetch("TSLA", interval="5m", now=now) is None
+            assert route.call_count == calls_to_open, (
+                "the host was dialled again while the breaker should still "
+                "be open, paying its client timeout with nothing gained")
+
+            # Cooldown elapsed: one probe reopens the question.
+            from tbot.data.bars import SA_BREAKER_COOLDOWN_S
+            later = now + dt.timedelta(seconds=SA_BREAKER_COOLDOWN_S + 1)
+            assert client.fetch("TSLA", interval="5m", now=later) is None
+            assert route.call_count == calls_to_open + 1
+    finally:
+        client.close()
+
+
+def test_daily_bar_client_paid_full_timeout_every_cycle_with_no_breaker():
+    """Same gap, the daily leg: `StockAnalysisBarClient.closes` had no
+    breaker of its own, so a still-failing host kept paying its full client
+    timeout on every cycle `_daily_closes_due` allowed through -- and every
+    cycle in between the app.py-level backoff was fixed for, before this."""
+    import respx
+
+    from tbot.data.bars import SA_BREAKER_FAILURES, StockAnalysisBarClient
+
+    host = "https://stockanalysis.com/api/symbol"
+    now = dt.datetime(2026, 9, 24, 15, 0, tzinfo=UTC)
+    client = StockAnalysisBarClient()
+    try:
+        with respx.mock:
+            route = respx.get(url__startswith=host).mock(
+                return_value=httpx.Response(503))
+            for _ in range(SA_BREAKER_FAILURES):
+                assert client.closes("TSLA", now=now) == []
+            calls_to_open = route.call_count
+            assert calls_to_open == SA_BREAKER_FAILURES
+
+            assert client.closes("TSLA", now=now) == []
+            assert route.call_count == calls_to_open, (
+                "the host was dialled again while the breaker should still "
+                "be open, paying its client timeout with nothing gained")
+    finally:
+        client.close()
+
+
+def test_intraday_breaker_does_not_block_a_recovering_host_below_threshold():
+    """Requirement zero, the other direction: a guard that can refuse a
+    legitimate fetch must be proven not to. One failure short of
+    `SA_BREAKER_FAILURES`, followed by a real success, must reach the
+    network and return data -- the breaker must never block on a host that
+    is merely having an intermittent bad moment."""
+    import respx
+
+    from tbot.data.bars import SA_BREAKER_FAILURES, StockAnalysisIntradayClient
+
+    host = "https://stockanalysis.com/api/charts"
+    now = dt.datetime(2026, 9, 24, 15, 0, tzinfo=UTC)
+    good_payload = {"status": 200, "data": [
+        {"t": int(dt.datetime(2026, 9, 24, 13, 30, tzinfo=UTC).timestamp()),
+         "o": 350.0, "h": 351.0, "l": 349.0, "c": 350.5, "v": 1000},
+    ]}
+    client = StockAnalysisIntradayClient()
+    try:
+        with respx.mock:
+            route = respx.get(url__startswith=host).mock(side_effect=[
+                httpx.Response(503) for _ in range(SA_BREAKER_FAILURES - 1)
+            ] + [httpx.Response(200, json=good_payload)])
+            for _ in range(SA_BREAKER_FAILURES - 1):
+                assert client.fetch("TSLA", interval="5m", now=now) is None
+            series = client.fetch("TSLA", interval="5m", now=now)
+            assert series is not None and len(series.bars) == 1, (
+                "a host one failure short of the breaker threshold, now "
+                "recovered, was refused instead of dialled")
+            assert route.call_count == SA_BREAKER_FAILURES
+    finally:
+        client.close()
+
+
+def test_quote_already_had_a_breaker_before_this_fix_group():
+    """Refutation, not a fix: review-REST3-1's MAJOR finding names
+    `data/quote.py:236-246 (10s client, no breaker)` among critic#3's
+    unclosed locations. `StockAnalysisQuoteClient` already carries
+    `QUOTE_BREAKER_FAILURES`/`QUOTE_BREAKER_COOLDOWN_S` as of commit
+    1825f9d ("Fix W2-11: the stockanalysis quote read an unknown age as
+    fresh, and had no breaker"), which predates this fix group and is
+    unmodified by it (`git log -1 -- src/tbot/data/quote.py` names 1825f9d,
+    not this commit). The finding's quote.py leg is already closed; only
+    bars.py's two clients, fixed above, were the real gap."""
+    from tbot.data.quote import (
+        QUOTE_BREAKER_COOLDOWN_S,
+        QUOTE_BREAKER_FAILURES,
+        StockAnalysisQuoteClient,
+    )
+
+    assert QUOTE_BREAKER_FAILURES > 0
+    assert QUOTE_BREAKER_COOLDOWN_S > 0
+    client = StockAnalysisQuoteClient()
+    assert hasattr(client, "_failures") and hasattr(client, "_open_until")
 
 
 # ------------------------------------------------------------------------ critic#4

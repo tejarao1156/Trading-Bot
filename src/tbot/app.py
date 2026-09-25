@@ -136,6 +136,7 @@ from tbot.llm.router import DEFAULT_MODELS, DEFAULT_QUOTAS, FreeFirstRouter
 from tbot.market_calendar import ET, session_for
 from tbot.ops.health import CapabilityLadder, SourceRegistry
 from tbot.ops.instance_lock import LOCK_WAIT_S, acquire_for_process
+from tbot.ops.instance_lock import lock_dir_for as _lock_dir_for_impl
 from tbot.ops.notify import Notifier, build_notifier
 from tbot.ops.supervisor import Checkpoint, Restart, Supervisor, Watchdog
 from tbot.research.lab import StrategyLab
@@ -4707,7 +4708,8 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         # costs one request a minute to a source whose robots.txt permits it.
         last = bar_cache["at"]
         if last is None or (now_ - last).total_seconds() > BAR_REFRESH_S:
-            series = intraday_client.fetch(config["symbol"], interval="5m")
+            series = intraday_client.fetch(config["symbol"], interval="5m",
+                                           now=now_)
             if series is None and bars_allowed:
                 series = bars_client.fetch(config["symbol"], interval="5m")
             if series is not None:
@@ -4725,7 +4727,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
             # Daily closes come from stockanalysis.com rather than Yahoo: its
             # robots.txt permits the /api/ path, whereas Yahoo's host is a
             # blanket disallow. Ten years of daily bars with volume, keyless.
-            closes = daily_client.closes(config["symbol"])
+            closes = daily_client.closes(config["symbol"], now=now_)
             if closes:
                 bar_cache["daily"] = closes
                 bar_cache["daily_at"] = now_
@@ -5820,18 +5822,19 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
 def _lock_dir_for(cfg: dict) -> str:
     """The directory whose lock actually guards this process's ledger.
 
-    NOT ``cfg["data_dir"]`` alone. ``sqlite_path`` can be set independently
-    (``TBOT_SQLITE_PATH``), and ``service.install`` copies every ``TBOT_*``
-    into the launchd job it writes -- so a deliberate blue-green deploy that
-    gives each instance its own ``TBOT_DATA_DIR`` but has inherited one
-    explicit ``TBOT_SQLITE_PATH`` from the environment it was installed from
-    ends up with two data directories, two UNCONTESTED locks, and one
-    ledger both write fills into. The default case is unaffected:
-    ``sqlite_path`` defaults to exactly ``data_dir/tbot.sqlite3``
-    (``config.py``), so this returns the same directory ``data_dir`` already
-    named unless an operator overrode ``sqlite_path`` on its own.
+    Thin wrapper around ``instance_lock.lock_dir_for``, kept here as the
+    name the boot path (``main()``) already calls. The logic lives in
+    ``instance_lock`` so that ``web/api.py``'s ``_data_dir_owner`` -- the
+    reader for the exact same question -- can use the identical
+    computation without an ``app.py``<->``web/api.py`` import cycle
+    (``app.py`` already imports ``DashboardState``/``VenueStatus`` from
+    ``web/api.py`` at module load). review-REST3-1 BLOCKING: the reader used
+    to peek at raw ``data_dir`` while this writer locked ``sqlite_path``'s
+    directory, so an explicit ``TBOT_SQLITE_PATH`` made the two disagree and
+    the dashboard reported the one resource this fix protects as free while
+    it was actually held.
     """
-    return str(Path(cfg["sqlite_path"]).resolve().parent)
+    return _lock_dir_for_impl(cfg)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -6237,11 +6240,20 @@ def _port_free(host: str, port: int) -> bool:
     cannot tell "nothing is listening" from "something is listening but not
     accepting yet", and the second is exactly the state a predecessor mid-way
     through startup would be in. Binding is the same check ``uvicorn`` itself
-    is about to make.
+    is about to make -- including ``SO_REUSEADDR``, which uvicorn's own
+    ``Config.bind_socket`` sets before it binds. Without it, this probe reads
+    the routine post-restart TIME_WAIT state left by a just-closed dashboard
+    connection as "held by another process": nothing is listening, the prior
+    process is fully gone, and uvicorn's own bind (with ``SO_REUSEADDR``)
+    would succeed immediately, but a plain bind fails until TIME_WAIT clears
+    (~2*MSL, tens of seconds). That refused a legitimate restart of the live
+    launchd service on every redeploy that followed recent dashboard traffic
+    -- see test_port_free_does_not_report_a_time_wait_port_as_held.
     """
     import socket
 
     probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
         probe.bind((host, port))
         return True

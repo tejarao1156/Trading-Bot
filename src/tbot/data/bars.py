@@ -30,6 +30,8 @@ from tbot.market_calendar import ET
 log = logging.getLogger(__name__)
 
 __all__ = [
+    "SA_BREAKER_COOLDOWN_S",
+    "SA_BREAKER_FAILURES",
     "SA_INTRADAY_RANGE",
     "Bar",
     "BarSeries",
@@ -53,6 +55,46 @@ MAX_RANGE = {"1m": "7d", "2m": "60d", "5m": "60d", "15m": "60d",
 # compares it against a threshold of a handful of bars, so the walk is skipped.
 _MISSED_HORIZON_DAYS = 14
 _MISSED_UNBOUNDED = 1_000_000
+
+SA_BREAKER_FAILURES = 3
+SA_BREAKER_COOLDOWN_S = 300.0
+"""Per-host breaker for stockanalysis.com's daily and intraday bar clients,
+mirroring :data:`tbot.data.quote.QUOTE_BREAKER_FAILURES` /
+``QUOTE_BREAKER_COOLDOWN_S` -- same vendor, same shape of failure. Before
+this, a hung or black-holing host paid its full client timeout (25s) inside
+the 60s cycle budget on every single cycle for as long as it stayed down:
+``get_regime`` calls both clients every cycle regardless of the daily-close
+backoff at the ``app.py`` call site (critic#3, review-REST3-1 MAJOR -- the
+app.py-level retry-storm at the daily-close call site was fixed and
+mutation-tested in REST3-1's first pass, but the clients themselves had no
+cross-cycle breaker of their own, so the intraday fetch -- called every
+cycle unconditionally -- and a still-failing daily fetch both kept paying
+the full timeout). Three consecutive failures open it for five minutes, one
+success closes it, and the state is in memory only: a restart dials once,
+the right first move."""
+
+
+class _StockAnalysisBreaker:
+    """In-memory failure counter shared by the stockanalysis.com bar
+    clients. Not persisted -- see :data:`SA_BREAKER_COOLDOWN_S`."""
+
+    def __init__(self) -> None:
+        self._failures = 0
+        self._open_until: dt.datetime | None = None
+
+    def blocked(self, now: dt.datetime) -> bool:
+        return self._open_until is not None and now < self._open_until
+
+    def ok(self) -> None:
+        self._failures = 0
+        self._open_until = None
+
+    def failed(self, now: dt.datetime) -> None:
+        self._failures += 1
+        if self._failures >= SA_BREAKER_FAILURES:
+            self._open_until = now + dt.timedelta(seconds=SA_BREAKER_COOLDOWN_S)
+            log.info("stockanalysis.com breaker open for %.0fs after %d "
+                     "failures", SA_BREAKER_COOLDOWN_S, self._failures)
 
 
 @dataclass(frozen=True, slots=True)
@@ -389,6 +431,7 @@ class StockAnalysisBarClient:
             headers={"User-Agent": ("Mozilla/5.0 (Macintosh) TSLA-PaperBot/0.1 "
                                     "(contact: aiteam@wybe.ai)")},
         )
+        self._breaker = _StockAnalysisBreaker()
 
     def close(self) -> None:
         self._client.close()
@@ -418,20 +461,33 @@ class StockAnalysisBarClient:
         current. Anything older returns ``[]`` -- the same degraded mode as a
         failed request, a realised-vol baseline that is absent rather than old.
 
+        **Breaker.** After :data:`SA_BREAKER_FAILURES` consecutive request
+        failures the host is not dialled for :data:`SA_BREAKER_COOLDOWN_S`,
+        returning ``[]`` without paying the client timeout -- the same
+        pattern as :class:`tbot.data.quote.StockAnalysisQuoteClient`.
+        Staleness (a 200 with old data) is not a request failure and does
+        not trip the breaker; only a non-200, a transport error or an
+        unparseable body does.
+
         ``now`` defaults to the wall clock; a naive one is an error.
         """
         if now is None:
             now = dt.datetime.now(dt.UTC)
         elif now.tzinfo is None:
             raise ValueError("timestamp must be timezone-aware")
+        if self._breaker.blocked(now):
+            return []
         try:
             resp = self._client.get(_SA_URL.format(symbol=symbol),
                                     params={"range": range_, "period": "Day"})
             if resp.status_code != 200:
+                self._breaker.failed(now)
                 return []
             payload = resp.json()
         except (httpx.HTTPError, ValueError):
+            self._breaker.failed(now)
             return []
+        self._breaker.ok()
         dated = _dated_daily_closes(payload)
         if not dated:
             return []
@@ -660,12 +716,13 @@ class StockAnalysisIntradayClient:
             headers={"User-Agent": ("Mozilla/5.0 (Macintosh) TSLA-PaperBot/0.1 "
                                     "(contact: aiteam@wybe.ai)")},
         )
+        self._breaker = _StockAnalysisBreaker()
 
     def close(self) -> None:
         self._client.close()
 
-    def fetch(self, symbol: str = "TSLA", *,
-              interval: str = "5m") -> BarSeries | None:
+    def fetch(self, symbol: str = "TSLA", *, interval: str = "5m",
+              now: dt.datetime | None = None) -> BarSeries | None:
         """Fetch intraday bars, or ``None`` on any failure.
 
         Never raises: a cycle that dies on a bar fetch is a cycle that stops
@@ -675,21 +732,41 @@ class StockAnalysisIntradayClient:
         back to a different one. The sibling ``/history`` endpoint accepts
         ``period=Minute`` and returns **daily** rows regardless, which is the
         exact shape of mistake this refuses to repeat.
+
+        **Breaker.** ``get_regime`` calls this every cycle unconditionally
+        (unlike the daily client's own backoff), so a hung or black-holing
+        host used to pay its full client timeout (25s) inside the 60s cycle
+        budget every single cycle. After :data:`SA_BREAKER_FAILURES`
+        consecutive request failures the host is not dialled for
+        :data:`SA_BREAKER_COOLDOWN_S`, returning ``None`` immediately
+        instead (critic#3, review-REST3-1 MAJOR). ``now`` defaults to the
+        wall clock; a naive one is an error, matching every other timestamp
+        in this codebase.
         """
+        if now is None:
+            now = dt.datetime.now(dt.UTC)
+        elif now.tzinfo is None:
+            raise ValueError("timestamp must be timezone-aware")
         range_ = SA_INTRADAY_RANGE.get(interval)
         if range_ is None:
+            return None
+        if self._breaker.blocked(now):
             return None
         try:
             resp = self._client.get(
                 _SA_CHART.format(symbol=symbol.lower(), range_=range_))
         except httpx.HTTPError:
+            self._breaker.failed(now)
             return None
         if resp.status_code != 200:
+            self._breaker.failed(now)
             return None
         try:
             payload = resp.json()
         except ValueError:
+            self._breaker.failed(now)
             return None
+        self._breaker.ok()
         if not isinstance(payload, dict):
             return None
         # The body carries its own status, and an error body can arrive under a
