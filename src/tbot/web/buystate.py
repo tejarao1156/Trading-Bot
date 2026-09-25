@@ -145,6 +145,9 @@ def buy_state(
     config: dict,
     dry_run: bool,
     may_open: bool,
+    repriceable: bool | None = None,
+    fair_value_ok: bool | None = None,
+    sized_quantity: int | None = None,
 ) -> BuyState:
     """Classify one contract. First match wins, in this order.
 
@@ -153,6 +156,26 @@ def buy_state(
     the ladder forbids opening would be the most misleading state on the page.
     Held positions survive that collapse: they are still held, and exits still
     run at every level but L0.
+
+    ``repriceable``, ``fair_value_ok`` and ``sized_quantity`` are the
+    proposer's own remaining pre-order gates (``app.py``'s candidate loop,
+    same stage as ``is_actionable`` and the ask-vs-cap check this function
+    already makes): can ``reprice()`` find a volatility to price the quote
+    from at all, does ``entry_limit()`` find the ask at or below what that
+    repricing considers fair, and does the capability level's own sizing
+    (``sized_for_level``) leave more than zero contracts. Without them an
+    actionable signal under the cap on the ask could still be one the
+    proposer drops as "unrepriceable", "asking above fair value" or "sized
+    to zero" -- three real refusals this module used to have no way to see,
+    so it promised BUYING for an order that had already been refused.
+
+    Each defaults to ``None``, meaning *not checked here* -- unknown, never a
+    rejection. A caller that has not computed these (today's only caller,
+    ``api.py``'s week table, which has no vol surface or capability level
+    at hand) sees exactly the BUYING it saw before this parameter existed.
+    Only an explicit ``False`` (or a non-positive ``sized_quantity``)
+    downgrades the row, because a guard built from a caller's *absence* of
+    data would refuse contracts nobody has actually shown would be refused.
     """
     if held_quantity:
         return BuyState(
@@ -214,11 +237,36 @@ def buy_state(
                     "CLOSE", "CLOSE",
                     f"scores {conf:.0%}, but the ask is ${ask_cost:,.0f} against "
                     f"a ${cap:,.0f} cap", confidence=conf)
+            # The proposer's remaining pre-order gates -- reprice(), then
+            # entry_limit(), then the level's own sizing -- read exactly as
+            # `app.py`'s candidate loop applies them, in that order, and only
+            # when the caller has actually run them. A `None` here means
+            # "not checked", not "clear": see the docstring above.
+            if repriceable is False:
+                return BuyState(
+                    "CLOSE", "CLOSE",
+                    f"scores {conf:.0%}, but the repricer finds no volatility "
+                    f"to price this quote from (unrepriceable), so no order "
+                    f"forms", confidence=conf)
+            if fair_value_ok is False:
+                return BuyState(
+                    "CLOSE", "CLOSE",
+                    f"scores {conf:.0%}, but the ask is above what repricing "
+                    f"considers fair value, so no order forms", confidence=conf)
+            qty = signal.quantity if sized_quantity is None else sized_quantity
+            if qty <= 0:
+                return BuyState(
+                    "CLOSE", "CLOSE",
+                    f"scores {conf:.0%}, but the capability level sizes this "
+                    f"to zero contracts, so no order forms", confidence=conf)
             label = "WOULD BUY" if dry_run else "BUYING"
+            checked = (repriceable is not None and fair_value_ok is not None
+                       and sized_quantity is not None)
+            why = (f"scores {conf:.0%} against a {threshold:.0%} bar, "
+                   + ("nothing blocking" if checked
+                      else "clears every gate this page can check"))
             return BuyState(
-                "BUYING", label,
-                f"scores {conf:.0%} against a {threshold:.0%} bar, nothing blocking",
-                confidence=conf, quantity=signal.quantity)
+                "BUYING", label, why, confidence=conf, quantity=qty)
         if conf >= threshold / VOLATILITY_CEILING:
             return BuyState(
                 "CLOSE", "CLOSE",
