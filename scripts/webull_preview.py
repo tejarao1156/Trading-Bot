@@ -104,11 +104,13 @@ order a preview created. The script therefore refuses, before any read or
 preview, while ``<data_dir>/tbot.lock`` is held, and also when whether it is
 held cannot be determined.
 
-Reads ``WEBULL_APP_KEY``, ``WEBULL_APP_SECRET``, ``WEBULL_ACCOUNT_ID`` and
-``WEBULL_ENDPOINT`` from the environment or ``.env``. It never prints any of
-them. ``TBOT_ALLOW_WEBULL`` is deliberately **not** consulted: arming the
-trading loop and asking the venue a question by hand are different decisions,
-and this is the one that has to come first.
+Reads ``WEBULL_APP_KEY_PAPER``, ``WEBULL_APP_SECRET_PAPER``,
+``WEBULL_ACCOUNT_ID_PAPER`` and ``WEBULL_ENDPOINT_PAPER`` from the environment
+or ``.env`` (via :func:`tbot.broker.webull.webull_credentials`, the one
+reader -- design §11.1: trading reads only the ``_PAPER`` names). It never
+prints any of them. ``TBOT_ALLOW_WEBULL`` is deliberately **not** consulted:
+arming the trading loop and asking the venue a question by hand are different
+decisions, and this is the one that has to come first.
 """
 from __future__ import annotations
 
@@ -931,8 +933,9 @@ def main(argv: list[str] | None = None) -> int:
     dirs.append(_configured_data_dir())
     creds = webull_credentials(os.environ)
     if creds is None:
-        print("WEBULL_APP_KEY, WEBULL_APP_SECRET and WEBULL_ACCOUNT_ID must all "
-              "be set (in the environment or in .env). Nothing was sent.")
+        print("WEBULL_APP_KEY_PAPER, WEBULL_APP_SECRET_PAPER and "
+              "WEBULL_ACCOUNT_ID_PAPER must all be set (in the environment or "
+              "in .env). Nothing was sent.")
         return EXIT_NO_CREDENTIALS
 
     try:
