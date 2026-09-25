@@ -91,6 +91,16 @@ _NOTHING_CLAIMED = {"realised": 0.0, "fees": 0.0}
 _SPOT_TRAIL_MAX = 1440
 _SPOT_TRAIL_TOLERANCE_S = 300.0
 
+# The IV analogue of the spot trail, one per contract rather than one for the
+# whole book: vega is priced on the CONTRACT's own implied volatility, not on
+# the underlying's. Bounded to the contracts a decision is still pending on
+# (see `_remember_iv`), so a process that runs for weeks does not accumulate a
+# trail for every symbol it has ever quoted -- only for the handful actually
+# awaiting a grade at any moment. 500 samples at a 60-second cycle budget is
+# over eight hours of history for one contract, comfortably past any horizon
+# this loop uses.
+_IV_TRAIL_MAX = 500
+
 
 def _aware(raw) -> dt.datetime:
     """Parse a stored timestamp, refusing one with no zone.
@@ -178,6 +188,14 @@ class LearningLoop:
     # into lessons.json on every save and still not cover the case that matters,
     # because `save` runs on a fill or a resolved lesson and an exit is neither.
     _spots: list[tuple[dt.datetime, float]] = field(default_factory=list)
+    # The same trail, per contract, for implied volatility. See
+    # `_remember_iv` and `_iv_at`. In memory only, for the same reason as
+    # `_spots`: `_freeze_one` copies the one value that matters -- the IV at
+    # the moment a position closed, or the latest reading while it is still
+    # open -- into that decision's entry conditions, and that is what
+    # `save` persists.
+    _iv_trail: dict[str, list[tuple[dt.datetime, float]]] = field(
+        default_factory=dict)
 
     # Resolved rows `load` could not parse, kept VERBATIM so `save` can write
     # them back. `load` skips a malformed row per-row so the process can start
@@ -232,7 +250,8 @@ class LearningLoop:
                spot: float, quantity: int = 1,
                entry_friction: float | None = None, portfolio=None,
                carried_by: str = "news", venue: str | None = None,
-               greeks: dict | None = None) -> bool:
+               greeks: dict | None = None,
+               model_price: float | None = None) -> bool:
         """Store what the bot believed, before the outcome is known.
 
         Returns False if this decision was already recorded. Idempotency matters
@@ -250,6 +269,14 @@ class LearningLoop:
         ``portfolio`` is optional and read only to note where the contract's
         ledger stood before this trade, so a second round trip in the same
         contract is graded on its own profit and loss.
+
+        ``model_price`` is the repricer's own theoretical value for this
+        contract at the moment of the fill -- the caller already computes it
+        (``meta["repriced"]``) to build the entry's limit and used to discard
+        it here. Without it :meth:`_fill_errors` has nothing to measure, the
+        repricer's ``model_error_abs`` never moves off its $0.20 default, and
+        the docstring's claim that "the live calibration loop updates" it was
+        false on every restart (learning-core#12).
         """
         stored = self.reflections.store(PendingDecision(
             decision_id=decision_id, made_at=now, direction=direction,
@@ -282,6 +309,12 @@ class LearningLoop:
                 # afterwards would explain the market instead, which is a
                 # different and much less useful thing.
                 "greeks": greeks or {},
+                # The repricer's theoretical value at the fill, so
+                # `_fill_errors` can measure how far the market traded from
+                # the model. `None` when the caller did not have one -- never
+                # coerced to the fill price, which would report a perfect
+                # model on every trade nobody actually priced.
+                "model_price": model_price,
             }
             # Bring every lot of this contract into agreement about how many
             # lots share its realised pool, INCLUDING the ones recorded before
@@ -305,7 +338,8 @@ class LearningLoop:
 
     # ---------------------------------------------------------------- settle
     def settle(self, now: dt.datetime, *, marks: dict[str, float],
-               spot: float | None, portfolio=None) -> list[Reflection]:
+               spot: float | None, portfolio=None, level: str | None = None,
+               iv_marks: dict[str, float] | None = None) -> list[Reflection]:
         """Judge every decision whose window has fully elapsed.
 
         A position still open at the end of its window is judged on its mark,
@@ -317,8 +351,25 @@ class LearningLoop:
         ledger, friction from what the caller measured on the way in. Neither
         is ever defaulted to zero. A lesson that says the trade was free is
         worse than one that says the cost was not measured.
+
+        ``level`` is THIS cycle's capability level, watched against every
+        decision still pending -- not only the ones resolving today. Entries
+        are gated to L4/L3, so a decision's own entry level is always healthy;
+        without this, a trade opened cleanly and left to run through an
+        outage that froze its exit was taught as an ordinary market loss.
+        Every cycle this loop is called stamps the decisions it is watching,
+        and the stamp is sticky for the life of the decision (learning-core#6).
+
+        ``iv_marks`` is the current implied volatility for every contract a
+        decision is pending on, keyed by occ symbol. Without it the vega leg
+        of every attribution is permanently unmeasured, and IV crush can never
+        be named as a cause -- it is misfiled as a wrong call or as decay
+        (learning-core#13). ``None`` is a supported state: the leg stays
+        unmeasured exactly as it always has, never invented.
         """
         self._remember_spot(now, spot)
+        self._remember_iv(now, iv_marks)
+        self._mark_impaired_pending(level)
         self._freeze_exit_spots(portfolio)
         out: list[Reflection] = []
         resolvable = self._resolvable(now)
@@ -337,6 +388,90 @@ class LearningLoop:
             except Exception:
                 log.exception("could not settle %s; it stays pending and the "
                               "rest settle without it", pending.decision_id)
+        return out
+
+    def _mark_impaired_pending(self, level: str | None) -> None:
+        """Stamp every pending decision if the system is degraded THIS cycle.
+
+        Sticky, and written into the persisted entry row rather than an
+        in-memory trail: once impaired during the hold, a decision stays
+        impaired even if the level recovers before the window elapses and
+        even across a restart. An outage during any part of the hold
+        contaminates the whole observation, not only the instant it happens
+        to be checked (learning-core#6). ``level in (None, "L4", "L3")`` is
+        healthy or unknown, and unknown is never treated as degraded here --
+        the entry-level gate in `ReflectionLog.resolve` is the floor this
+        adds to, not a floor this could lower.
+        """
+        if not level or level in ("L4", "L3"):
+            return
+        for decision_id in self.reflections.pending:
+            entry = self._entry.get(decision_id)
+            if entry is not None:
+                entry["impaired"] = True
+
+    def _remember_iv(self, now: dt.datetime,
+                     iv_marks: dict[str, float] | None) -> None:
+        """Note each pending contract's implied vol this cycle.
+
+        Mirrors `_remember_spot`, one trail per occ_symbol rather than one for
+        the whole book, because vega is priced on the CONTRACT's own IV.
+        Bounded to the contracts a decision is still pending on: a trail for a
+        symbol nothing is waiting on is pruned, so a process that runs for
+        weeks does not accumulate one per symbol it has ever quoted.
+        """
+        if not iv_marks:
+            return
+        live = {p.occ_symbol for p in self.reflections.pending.values()}
+        for occ in list(self._iv_trail):
+            if occ not in live:
+                del self._iv_trail[occ]
+        for occ in live:
+            iv = iv_marks.get(occ)
+            if iv is None:
+                continue
+            trail = self._iv_trail.setdefault(occ, [])
+            trail.append((now, float(iv)))
+            del trail[:-_IV_TRAIL_MAX]
+
+    def _iv_at(self, occ_symbol: str, when: dt.datetime) -> float | None:
+        """The remembered IV of one contract nearest ``when``, within tolerance.
+
+        Same contract as :meth:`_spot_at`: never interpolated, never extended
+        past the tolerance, and ``None`` -- not the caller's current reading
+        -- when the trail has nothing near enough to answer honestly.
+        """
+        trail = self._iv_trail.get(occ_symbol)
+        if not trail:
+            return None
+        best: float | None = None
+        best_gap: float | None = None
+        for ts, iv in trail:
+            gap = abs((ts - when).total_seconds())
+            if best_gap is None or gap < best_gap:
+                best, best_gap = iv, gap
+        if best is None or best_gap > _SPOT_TRAIL_TOLERANCE_S:
+            return None
+        return best
+
+    def _fill_errors(self) -> list[float]:
+        """Every entry's fill price against the repriced estimate, all-time.
+
+        Independent of how the trade went: this measures the MODEL, not the
+        strategy, so a decision still pending contributes exactly as much as
+        one long resolved -- the same convention `recalibrate`'s
+        ``confidence_of`` already uses over `self._entry`. A decision recorded
+        before this field existed, or recorded without a repriced estimate
+        available, carries no ``model_price`` and is skipped rather than
+        treated as a zero error.
+        """
+        out: list[float] = []
+        for e in self._entry.values():
+            model_price = e.get("model_price")
+            price = e.get("price")
+            if model_price is None or price is None:
+                continue
+            out.append(price - model_price)
         return out
 
     def _resolvable(self, now: dt.datetime) -> list:
@@ -465,6 +600,15 @@ class LearningLoop:
         spot_out = entry.get("spot_out") if closed else None
         if spot_out is None:
             spot_out = self._spot_at(ended_at)
+        # Same convention as `spot_out`, one contract at a time: frozen at the
+        # close for a closed position, read fresh off this cycle's trail for
+        # one still open. `None` when neither trail has an answer within
+        # tolerance -- never the entry IV, which would make the vega leg
+        # exactly zero and misreport "volatility did not move" about a leg
+        # nobody observed (learning-core#13).
+        iv_out = entry.get("iv_out") if closed else None
+        if iv_out is None:
+            iv_out = self._iv_at(pending.occ_symbol, ended_at)
         # An entry spot of 0.0 is the writer saying nobody observed it --
         # `app.py` records 0.0 when the engine has no snapshot -- and a move
         # needs BOTH ends. The move below was already guarded on it; the
@@ -502,7 +646,7 @@ class LearningLoop:
             # unmeasured delta as unmeasured.
             spot_in=spot_in or 0.0, spot_out=spot_out,
             delta_at_entry=g.get("delta"), theta_at_entry=g.get("theta"),
-            iv_in=g.get("iv"), iv_out=g.get("iv_now"),
+            iv_in=g.get("iv"), iv_out=iv_out,
             vega_at_entry=g.get("vega"),
             holding_days=holding_s / 86400.0,
             friction=(friction or 0.0) + (fees or 0.0)
@@ -536,6 +680,12 @@ class LearningLoop:
             # -- is more informative than saying the trade is a mystery.
             lesson=(split.lesson if split.primary_cause != "unmeasured"
                     else ""),
+            # Sticky across the whole hold, not only the entry gate: see
+            # `_mark_impaired_pending` and the docstring on `resolve` itself.
+            # `entry.get("impaired")` is unset, not False, until a degraded
+            # cycle has actually stamped it, so `bool(...)` is the correct
+            # default for a decision that was never once watched degraded.
+            impaired=bool(entry.get("impaired")),
         )
         if reflection is None:
             return
@@ -728,20 +878,25 @@ class LearningLoop:
             entry["realised_at_close"] = pos.realised
             entry["fees_at_close"] = pos.fees_paid
             wrote = 1
-        if entry.get("spot_out") is not None:
-            return wrote
         if entry.get("closed_at") is not None:
             closed_at = _aware(entry["closed_at"])
         if closed_at is None:
             return wrote
-        px = self._spot_at(closed_at)
-        if px is None:
-            # The trail only ever gets further from a past instant, so this
-            # will not improve. It is left unset rather than filled with
-            # something else, and the lesson is graded as unmeasured.
-            return wrote
-        entry["spot_out"] = px
-        return 1
+        if entry.get("spot_out") is None:
+            px = self._spot_at(closed_at)
+            if px is not None:
+                entry["spot_out"] = px
+                wrote = 1
+        if entry.get("iv_out") is None:
+            iv = self._iv_at(pending.occ_symbol, closed_at)
+            if iv is not None:
+                entry["iv_out"] = iv
+                wrote = 1
+            # Neither trail ever gets closer to a past instant once it has
+            # moved on, so a miss here will not improve on a later cycle.
+            # Left unset rather than filled with something else, and the leg
+            # it belongs to is graded as unmeasured.
+        return wrote
 
     @staticmethod
     def _frozen_close(entry: dict):
@@ -842,6 +997,11 @@ class LearningLoop:
             prior_source_weights=source_weights,
             prior_class_direction=class_direction,
             now=now,
+            # Every entry's fill against the repriced estimate, all-time --
+            # not only today's. Below `MIN_FILL_SAMPLE` `calibrate` reports
+            # `model_error_abs` as unchanged rather than guessed, the same
+            # convention as every other arm here.
+            fill_errors=self._fill_errors(),
             confidence_of={d: e["confidence"] for d, e in self._entry.items()},
             round_trip_net=self.round_trip_net(ledger),
             venue_of=self.recorded_venues(ledger),

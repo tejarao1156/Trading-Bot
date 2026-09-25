@@ -206,17 +206,23 @@ def _read(*, net, d, t, v, f, holding_days, entry_price, quantity,
     # whole cost.
     unpriced = (" The spread crossed was not measured, so the cost above is a "
                 "floor and the net is a ceiling." if f is None else "")
-    # Volatility nobody measured is not volatility of zero either. The live
-    # loop passes `iv_out=g.get("iv_now")` and nothing writes `iv_now`, so on
-    # every live trade `v` is None. The winning-on-a-wrong-move verdict
-    # printed that as `(v or 0)` -- "offset by $0 of volatility" -- and the
-    # live lessons.json carried the sentence three times: a measured-sounding
-    # claim that volatility contributed nothing, about a leg never observed.
-    # On a loss the same gap is quieter and worse: the "volatility collapsed"
-    # verdict cannot fire without `v`, so a loss to falling implied volatility
-    # is filed as a wrong call or as decay with no word that the one term that
-    # separates them was missing. The verdict itself is unchanged -- it rests
-    # on what was measured -- and the reader is told what was not.
+    # Volatility nobody measured is not volatility of zero either. Until
+    # learning-core#13 was closed, the loop passed `iv_out=g.get("iv_now")`
+    # and nothing ever wrote `iv_now`, so on every live trade `v` was None.
+    # The winning-on-a-wrong-move verdict printed that as `(v or 0)` --
+    # "offset by $0 of volatility" -- and the live lessons.json carried the
+    # sentence three times: a measured-sounding claim that volatility
+    # contributed nothing, about a leg never observed. On a loss the same gap
+    # is quieter and worse: the "volatility collapsed" verdict cannot fire
+    # without `v`, so a loss to falling implied volatility is filed as a wrong
+    # call or as decay with no word that the one term that separates them was
+    # missing. `LearningLoop` now reads `iv_out` from a real per-contract IV
+    # trail (`_iv_at`), so `v` is populated whenever that trail has a reading
+    # within tolerance of the moment the position ended -- and this module's
+    # own guard below still applies when it does not, which is why the guard
+    # was written to key on the VALUE rather than trust a caller's promise.
+    # The verdict itself is unchanged -- it rests on what was measured -- and
+    # the reader is told what was not.
     unvolled = (" Implied volatility was not measured at both ends, so a "
                 "volatility collapse cannot be ruled out." if v is None else "")
 
