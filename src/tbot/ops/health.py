@@ -830,12 +830,31 @@ class CapabilityLadder:
             self._pending, self._pending_count = None, 0
             return self._level
 
-        if self._pending is target:
-            self._pending_count += 1
-        else:
-            self._pending, self._pending_count = target, 1
+        # Every cycle reaching here asks for a rung ABOVE the one currently
+        # held, but not always the SAME rung: one held contract's mark
+        # coming and going toggles the target between L1_FROZEN and
+        # L4_FULL every cycle, and a non-critical feed flipping
+        # DEGRADED/HEALTHY toggles L3_REDUCED and L4_FULL the same way.
+        # Resetting the streak whenever `target` differs -- the original
+        # rule, exact-match only -- never confirms anything while the flap
+        # continues: the count is stuck at 1 for as long as one source is
+        # noisy, which is routinely the rest of a session, and the ladder
+        # never leaves L0_HALTED even though every single cycle in the flap
+        # asked for something better than L0 (survivors[51], ops-time-config#0).
+        #
+        # Keeping the streak alive whenever the new reading is STILL an
+        # upgrade -- true of everything reaching this line, since the
+        # downgrade/no-change case already returned above -- and tracking the
+        # MOST CONSERVATIVE rung seen during it closes the deadlock without
+        # ever promoting past what a single cycle actually measured: the
+        # level applied on confirmation is always one that `_target` itself
+        # returned on some cycle of the streak, never an average or a guess.
+        if self._pending is None or order.index(target) < order.index(self._pending):
+            self._pending = target
+        self._pending_count += 1
         if self._pending_count >= self.upgrade_confirmations:
-            self._set(now, target, f"{reason} (confirmed {self._pending_count}x)")
+            self._set(now, self._pending,
+                      f"{reason} (confirmed {self._pending_count}x)")
             self._pending, self._pending_count = None, 0
         return self._level
 
