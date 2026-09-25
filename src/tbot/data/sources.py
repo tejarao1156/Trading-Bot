@@ -301,6 +301,16 @@ def _stable_link_id(link: str | None) -> str | None:
     string is functionally the same identity as `link` and nothing changes for
     a feed whose `<link>` is already the real article page.
 
+    A quarter of stored `bing_news` rows (measured against the live ledger,
+    2026-09-24: 18,527 of 76,180, 24.3%) wrap an msn.com story rather than an
+    outlet's own site. msn.com is itself listed as a redirector host in
+    `_publisher_link` (it republishes other outlets, so its bare hostname is
+    not a publisher name for `origin_domain`'s purposes) -- but it is still a
+    real, stable destination URL with nothing further to unwrap, and
+    `_publisher_link` hands that back rather than ``None`` once it has
+    already unwrapped one layer to get there. This id is never used as an
+    origin, only as an identity, so it uses that address.
+
     ``None`` for a link that is missing or cannot be parsed at all, so the
     existing ``link or title`` fallback still applies -- this never invents an
     identity, it only stabilises one that already exists.

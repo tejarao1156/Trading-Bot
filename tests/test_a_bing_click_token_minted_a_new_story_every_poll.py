@@ -97,3 +97,84 @@ def test_a_bing_story_with_no_guid_still_keys_differently_from_a_different_story
     a = parse_rss(_POLL_1, "bing_news")[0]
     b = parse_rss(other, "bing_news")[0]
     assert a.news_id != b.news_id
+
+
+# ---------------------------------------------------------------- msn.com
+# msn.com is itself listed alongside bing.com in `_REDIRECTOR_HOSTS` (it
+# republishes other outlets, so its bare hostname is never a publisher name
+# for origin purposes) -- and the first cut of this fix inherited
+# `_publisher_link`'s single-level loop guard verbatim: `if _depth: return
+# None` bailed on the very first recursive call into the unwrapped msn.com
+# URL, before ever checking whether msn.com had anything further to unwrap
+# (it doesn't -- msn.com is the real destination, not a second layer of
+# wrapping). That reproduced the exact "fresh news_id every poll" defect this
+# module exists to close, unpatched, for every Bing story that happens to
+# point at msn.com. Measured against the live ledger (read-only copy of
+# ~/.trading-bot/tbot.sqlite3, deleted after use), 2026-09-24: 18,527 of
+# 76,180 stored `bing_news` rows (24.3%) point to msn.com.
+_MSN_POLL_1 = b"""<?xml version="1.0"?><rss version="2.0"><channel>
+<item><title>Tesla Cybertruck Recall Widens After More Reports of Panel Failures</title>
+<pubDate>Thu, 24 Sep 2026 12:00:00 GMT</pubDate>
+<link>http://www.bing.com/news/apiclick.aspx?ref=FexRss&amp;aid=&amp;tid=7cd6d34039955g45b4c7f9992f9f954d&amp;url=https%3a%2f%2fwww.msn.com%2fen-us%2fautos%2fnews%2ftesla-cybertruck-recall-widens%2far-AA1cybrtk&amp;c=1839261933640955871&amp;mkt=en-us</link>
+</item>
+</channel></rss>"""
+
+_MSN_POLL_2 = b"""<?xml version="1.0"?><rss version="2.0"><channel>
+<item><title>Tesla Cybertruck Recall Widens After More Reports of Panel Failures</title>
+<pubDate>Thu, 24 Sep 2026 12:00:02 GMT</pubDate>
+<link>http://www.bing.com/news/apiclick.aspx?ref=FexRss&amp;aid=&amp;tid=7cd6d34c98066h56c5d8g0aa3g0g065e&amp;url=https%3a%2f%2fwww.msn.com%2fen-us%2fautos%2fnews%2ftesla-cybertruck-recall-widens%2far-AA1cybrtk&amp;c=1839261933640955871&amp;mkt=en-us</link>
+</item>
+</channel></rss>"""
+
+
+def test_an_msn_wrapped_bing_story_also_keeps_its_news_id_across_tid_changes():
+    """The single-level loop guard must not treat msn.com's own dead end as a
+    reason to give up and fall back to the raw, tid-bearing wrapper link.
+
+    Reproduces live: same story, `tid` regenerated between polls, `url=`
+    payload pointing at msn.com rather than an outlet's own domain.
+    """
+    first = parse_rss(_MSN_POLL_1, "bing_news")
+    second = parse_rss(_MSN_POLL_2, "bing_news")
+
+    assert len(first) == 1 and len(second) == 1
+    assert first[0].news_id == second[0].news_id, (
+        "a Bing story that wraps an msn.com URL must not mint a new news_id "
+        "on every poll just because msn.com is also a listed redirector host"
+    )
+    assert "tid=" not in first[0].news_id
+    assert "msn.com" in first[0].news_id
+
+
+def test_msn_still_does_not_corroborate_as_an_origin():
+    """Unwrapping through to msn.com must not turn it into a publisher name.
+
+    msn.com republishes other outlets' work same as bing.com does, so
+    resolving the story's identity through it must not make `origin_domain`
+    report "msn.com" -- that would let an aggregator corroborate on its own
+    hostname again, the exact EC-93 inflation `origin_from_url` exists to
+    stop (see `tests/test_fetch.py::test_an_aggregator_was_its_own_origin`).
+    """
+    item = parse_rss(_MSN_POLL_1, "bing_news")[0]
+    assert item.origin_domain is None, (
+        "msn.com is a redirector host, not a publisher -- its own address "
+        "being usable as a stable id must not make it a usable origin"
+    )
+
+
+def test_a_redirector_wrapping_itself_is_still_a_loop_not_an_identity():
+    """The fix from single-level depth to a seen-hosts set must still catch
+    an actual loop: a redirector's `url=` param pointing at another link on
+    the SAME redirector host, which is not a real destination either.
+    """
+    from urllib.parse import quote
+
+    from tbot.data.news import _publisher_link
+
+    inner = "http://www.bing.com/news/apiclick.aspx?tid=bbb&url=" + quote(
+        "https://example.com/story", safe="")
+    looped = "http://www.bing.com/news/apiclick.aspx?tid=aaa&url=" + quote(inner, safe="")
+    assert _publisher_link(looped) is None, (
+        "bing.com wrapping another bing.com wrapper is a loop, not a chain "
+        "of two real unwraps -- the seen-hosts guard must still catch it"
+    )
