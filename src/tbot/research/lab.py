@@ -117,6 +117,7 @@ import logging
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import ClassVar
 
 from tbot.broker.base import Fill
 from tbot.broker.simulator import SimulatedBroker
@@ -153,6 +154,7 @@ from tbot.research.strategy import eliminate as eliminate_weak
 from tbot.research.strategy import rank as rank_survivors
 from tbot.research.trials import TrialRegistry
 from tbot.risk.exits import (
+    ExitReason,
     ExitRules,
     SpotTrail,
     exit_limit,
@@ -675,6 +677,34 @@ class BookSpec:
                  "signal", "invert", "dte_aware", "schedule", "delta_min",
                  "delta_max")
 
+    # LAB-CORE-13. Pinned literals, not `BookSpec.__dataclass_fields__[name]
+    # .default`: a dataclass field's default is read fresh from the *current*
+    # module every time it is asked, so comparing a book's value against it
+    # moves whenever the constant behind it does. `capital`'s default is
+    # `BOOK_CAPITAL`, and a book that leaves `capital` unset inherits whatever
+    # that constant currently says -- so raising it edits every such book's
+    # economics while its `trial_key()` string, which omits a field equal to
+    # "the" default, stays byte-identical. That is the opposite of what the
+    # docstring below promises: "raising a cap can never ride in under an old
+    # book's name." A field's *true* identity default is the value the roster
+    # was built to mean by "the default", frozen here independently of
+    # whatever the constant currently reads -- so a future change to it is
+    # exactly the new configuration it is, and shows up in every affected
+    # book's key rather than nowhere. Changing one of these values is a
+    # deliberate registry decision, not a side effect of editing a constant
+    # three functions away.
+    _IDENTITY_PINNED_DEFAULTS: ClassVar[dict[str, object]] = {
+        "capital": 5_000.0,
+        "gates": "live",
+        "act_threshold": None,
+        "signal": "conviction",
+        "invert": False,
+        "dte_aware": False,
+        "schedule": None,
+        "delta_min": None,
+        "delta_max": None,
+    }
+
     def trial_key(self) -> str:
         """The natural key this configuration is counted under in the registry.
 
@@ -690,13 +720,19 @@ class BookSpec:
         key: it did not change the experiment, so it cannot change its identity.
         A parameter that is actually set is included, so a changed hold, cap or
         signal counts as the new configuration it is. The required economics
-        have no default and are always present, which is why raising a cap can
-        never ride in under an old book's name.
+        have no default (`_IDENTITY_PINNED_DEFAULTS` has no entry for them) and
+        are always present, which is why raising a cap can never ride in under
+        an old book's name -- see `_IDENTITY_PINNED_DEFAULTS` for why the same
+        is now also true of `capital` and the rest of the fields that do have a
+        default.
         """
         parts = []
         for name in self._IDENTITY:
             value = getattr(self, name)
-            if value == BookSpec.__dataclass_fields__[name].default:
+            if name in self._IDENTITY_PINNED_DEFAULTS:
+                if value == self._IDENTITY_PINNED_DEFAULTS[name]:
+                    continue
+            elif value == BookSpec.__dataclass_fields__[name].default:
                 continue
             parts.append(f"{name}={value}")
         return f"strategy_lab:{self.book_id}:" + ",".join(parts)
@@ -1581,6 +1617,21 @@ class LabTrade:
     it. `Fill.divergence` measures the same thing on the fill; this keeps it on
     the trade, where the profit and loss is."""
 
+    exit_spread: float | None = None
+    """The closing quote's spread, ``fill.spread_at_fill`` off the exit leg.
+
+    LAB-CORE-3. The close row never carried this, so ``replay()``'s closing
+    ``Fill(spread_at_fill=row.get("spread"))`` (see :meth:`row`) always got
+    ``None`` for a round trip's exit half, and ``Portfolio.apply_fill`` only
+    books ``friction_by_day`` ``if fill.spread_at_fill`` -- so every replay
+    silently dropped the exit half of every closed trade's friction. Measured:
+    open at 10:30, TIME close at 13:00, ``StrategyLab.build`` from the same
+    journal gave friction live $7.50 vs replayed $5.00 with cash identical.
+    R7's daily friction budget is looser after every restart than it was
+    before one, which a lab whose whole point is comparing runs to the desk
+    cannot afford.
+    """
+
     @property
     def gross(self) -> float:
         """Before fees. The spread is already inside the fill prices."""
@@ -1614,6 +1665,11 @@ class LabTrade:
             "entry": self.entry_price, "exit": self.exit_price,
             "quantity": self.quantity, "fees": round(self.fees, 6),
             "exit_fees": round(self.exit_fees, 6),
+            # LAB-CORE-3: without this key, replay's closing Fill always built
+            # spread_at_fill=None, which Portfolio.apply_fill reads as "book no
+            # friction for this fill" -- understating every restarted book's
+            # friction_by_day by the exit half of every trade.
+            "spread": self.exit_spread,
             "friction": round(self.friction, 4), "net": round(self.net, 2),
             "held_hours": round(self.held_hours, 3), "reason": self.exit_reason,
             "dte": self.dte, "delta": self.delta, "carried_by": self.carried_by,
@@ -1650,10 +1706,51 @@ class LabBook:
     """What was believed when each open position was entered, kept until it
     closes so the trade can be attributed rather than reconstructed."""
 
+    _view: MarketView | None = field(default=None, repr=False, compare=False)
+    """The view `run_cycle` is currently scoring this book against.
+
+    LAB-CORE-6. Set once a cycle, before this book's exits and entries run, so
+    :meth:`corrected_marks` -- bound to the broker at :meth:`build` -- can read
+    it lazily at fill time, exactly as `app.py`'s own ``corrected_marks``
+    lambda closes over its mutable ``latest`` dict rather than over one cycle's
+    view. Not part of the book's identity: excluded from ``__eq__`` so two
+    books holding the same trades still compare equal regardless of which
+    cycle last touched them.
+    """
+
     @classmethod
     def build(cls, spec: BookSpec) -> LabBook:
-        return cls(spec=spec, portfolio=Portfolio(starting_cash=spec.capital),
+        book = cls(spec=spec, portfolio=Portfolio(starting_cash=spec.capital),
                    broker=SimulatedBroker())
+        # LAB-CORE-6. Bound now so it is armed for every submit this book's
+        # broker ever makes, and lazy -- `corrected_marks` is a callable, read
+        # at fill time -- so it always reads *this* cycle's view rather than
+        # whichever one was current when the book was built. Mirrors
+        # `app.py`'s own `SimulatedBroker(corrected_marks=...)` construction:
+        # same shape, same reason (`SimulatedBroker._fill_price` takes the
+        # worse of the recorded and the corrected price, never the better),
+        # fed from `MarketView.marks` -- which `build_view` computes
+        # unconditionally for the lab as much as for the desk -- rather than
+        # from the engine's `marks_detail`, which the lab does not have.
+        book.broker.corrected_marks = book.corrected_marks
+        return book
+
+    def corrected_marks(self) -> dict[str, float]:
+        """This cycle's freshness-shifted marks, for the broker's fill price.
+
+        LAB-CORE-6. ``{}`` before the first cycle or if the view carried no
+        correction -- `SimulatedBroker._corrected_mid` already reads a missing
+        key as "nothing to correct with" and falls back to the recorded book,
+        which is the safe reading here too. Only ``basis == "shifted"``: a
+        ``"recorded"`` mark is a copy of the mid `_fill_price` already prices
+        against, and handing it back as a "correction" would be modelling
+        nothing while claiming to.
+        """
+        view = self._view
+        if view is None:
+            return {}
+        return {occ: m.value for occ, m in view.marks.items()
+                if getattr(m, "basis", "") == "shifted"}
 
     def equity(self, marks: dict[str, float]) -> float:
         return self.portfolio.equity(marks)
@@ -1681,7 +1778,17 @@ class LabBook:
                    for p in self.portfolio.open_positions)
 
     def metrics(self) -> Metrics:
-        return compute_metrics([t.as_result() for t in self.trades],
+        """LAB-CORE-7: over the healthy subset, exactly as `readiness` grades.
+
+        `taken_while_healthy`, not `self.trades`. "Periods when the system was
+        degraded are excluded. An outage is not a market condition" (CLAUDE.md
+        5) names a rule, not a suggestion for one reader alone: the live loop
+        opened nothing below L3, so a trade recorded at L2/L1 or with no level
+        at all measures a broken feed, not a strategy, and `metrics()` feeds
+        the leaderboard's verdict, score and row order -- everywhere but
+        `readiness()` itself used to grade the outage as the market.
+        """
+        return compute_metrics([t.as_result() for t in self.taken_while_healthy()],
                                starting_equity=self.spec.capital)
 
     def cleared_live_bar(self) -> list[LabTrade]:
@@ -1694,8 +1801,14 @@ class LabBook:
 
         A trade whose recorded bar is 0.0 -- a row written before the field
         existed -- is excluded. Unknown is not the favourable value.
+
+        LAB-CORE-7: also over `taken_while_healthy`, for the same reason
+        `metrics` is -- see there. This row travels onto the leaderboard as
+        `BookStanding.cleared_live_bar`, and a count that includes an outage's
+        trades would overstate how much of the record the desk could actually
+        have taken.
         """
-        return [t for t in self.trades
+        return [t for t in self.taken_while_healthy()
                 if t.act_threshold >= LIVE.act_threshold > 0.0]
 
     def taken_while_healthy(self) -> list[LabTrade]:
@@ -2177,10 +2290,23 @@ class StrategyLab:
         at = now or view.now
         self.cycles += 1
         self.spot_trail.note(view.snapshot.spot if view.snapshot else None, at)
-        marks = {sym: q.mid for sym, q in view.quotes.items() if q.mid is not None}
+        # LAB-CORE-6. `view.marks`, not the raw `q.mid`: `build_view` runs
+        # `shift_marks` unconditionally for every caller, the lab included
+        # (see `MarketView.marks`'s own docstring), so a corrected value is
+        # already sitting there for every quote that has a mid -- and a
+        # ``"recorded"`` mark's value *is* that mid, so nothing changes for a
+        # book with no correction to apply. Trading on the raw mid instead
+        # measured the desk fills a stop kinder than the venue would: the
+        # trigger and the fill were on different clocks, which is the failure
+        # `exit_limit`'s own docstring is written around.
+        marks = {sym: m.value for sym, m in view.marks.items()}
         report: dict = {"at": at, "books": {}}
         level = _capability(capability_level)
         for book in self.books:
+            # LAB-CORE-6. Bound before this book's exits and entries run, so
+            # `LabBook.corrected_marks` -- what its broker's fill price reads
+            # -- sees this cycle's view rather than a stale or absent one.
+            book._view = view
             # Made before the try, so a book that raises still has a beat to
             # record. A failing book that vanished from the heartbeat would be
             # the exact silence this record exists to end.
@@ -2251,6 +2377,10 @@ class StrategyLab:
             meta = book.open_meta.get(pos.occ_symbol, {})
             expiry = _expiry_of(quote, pos.occ_symbol)
             mark = marks.get(pos.occ_symbol)
+            # Shared between the trigger and the limit, and it must be: see
+            # `exit_limit`'s own docstring for the incident where the two used
+            # different bases and a stop that had fired could never fill.
+            sellable = sellable_mark(mark, quote)
             decision = should_exit(
                 now=at, entry_price=pos.avg_cost, mark=mark,
                 # The same predicate the desk closes on, identically to
@@ -2270,7 +2400,7 @@ class StrategyLab:
                 # it lives beside `should_exit` rather than inside the engine,
                 # and `test_the_lab_and_the_desk_close_on_the_same_predicate`
                 # now reads both call sites rather than trusting that sentence.
-                sellable=sellable_mark(mark, quote),
+                sellable=sellable,
                 # The trend half of the same predicate. The engine consults the
                 # underlying's recent direction before selling a position purely
                 # because the clock ran out, and a lab that did not would grade
@@ -2285,23 +2415,53 @@ class StrategyLab:
             if not decision.should_close:
                 continue
             if quote is None:
-                # An unclosable position is a real problem, not a skip: the
-                # contracts that vanish from a snapshot first are the delisted
-                # and the deep out-of-the-money, which are exactly the ones most
-                # in need of an exit.
+                if decision.reason == ExitReason.EXPIRY:
+                    # LAB-CORE-1. Past its own expiry with no quote to price
+                    # it, which is the position never coming back: no later
+                    # cycle will ever see this contract in a snapshot again.
+                    # Left as "stuck" forever, this position sat open at cost
+                    # (`Portfolio.equity` falls back to `avg_cost` for an
+                    # unmarked position), never in `book.trades`, holding one
+                    # of R15's slots for the rest of the run. Settled here
+                    # instead, at $0.00 -- the conservative reading CLAUDE.md 2
+                    # requires ("a conservative assumption that is stated,
+                    # never an optimistic one that is silent"): the contracts
+                    # that vanish from a snapshot first are the delisted and
+                    # the deep out-of-the-money, so a total loss is the honest
+                    # default for one this file cannot re-price.
+                    self._settle_unpriceable_expiry(book, pos, meta, at, decision)
+                    closed.append(f"{pos.occ_symbol} settled expired, no quote")
+                    continue
+                # LAB-CORE-10. Bucketed like `_record_skip`/`_record_rejection`
+                # rather than keyed on the minute: an unclosable position that
+                # is not (yet) past expiry re-fires this branch every cycle for
+                # as long as the quote stays missing, and a minute key wrote
+                # one journal row per book per minute forever on an append-only
+                # log the disk has no room for.
                 self.journal.append({
-                    "key": f"{book.spec.book_id}|stuck|{pos.occ_symbol}|{at:%Y%m%dT%H%M}",
+                    "key": f"{book.spec.book_id}|stuck|{pos.occ_symbol}|{self._example_key(at)}",
                     "event": "stuck", "book": book.spec.book_id,
                     "ts": at.isoformat(), "occ": pos.occ_symbol,
                     "reason": decision.describe()})
                 continue
             intent = OrderIntent(
                 legs=[Leg(quote=quote, side=Side.SELL)], quantity=abs(pos.quantity),
-                limit_price=exit_limit(quote, decision.urgency), submitted_at=at,
+                limit_price=exit_limit(quote, decision.urgency, sellable=sellable),
+                submitted_at=at,
                 meta={"exit": True, "reason": str(decision.reason)})
             order = book.broker.submit(
                 intent, f"{book.spec.book_id}|exit|{pos.occ_symbol}|{at:%Y%m%dT%H%M}")
             if not order.fills:
+                # LAB-CORE-0. A resting or refused exit is a real problem, not
+                # a skip: the position is carried through the flatten and
+                # overnight, at cost, with nothing in the journal to say an
+                # exit was ever attempted. Bucketed like the "stuck" row above,
+                # for the same reason.
+                self.journal.append({
+                    "key": f"{book.spec.book_id}|exit_rejected|{pos.occ_symbol}|{self._example_key(at)}",
+                    "event": "exit_rejected", "book": book.spec.book_id,
+                    "ts": at.isoformat(), "occ": pos.occ_symbol,
+                    "reason": order.reject_reason or decision.describe()})
                 continue
             entry_price, quantity = pos.avg_cost, abs(pos.quantity)
             book.portfolio.apply_order(order)
@@ -2314,6 +2474,10 @@ class StrategyLab:
                 fees=float(meta.get("fees", 0.0)) + order.total_fees,
                 exit_fees=order.total_fees,
                 friction=float(meta.get("friction", 0.0)),
+                # LAB-CORE-3: the exit leg's own spread, so a replay can charge
+                # the exit half of friction exactly as the live cycle did. See
+                # `LabTrade.exit_spread`.
+                exit_spread=fill.spread_at_fill,
                 held_hours=trading_hours_between(pos.opened_at or at, at),
                 exit_reason=str(decision.reason), dte=int(meta.get("dte", 0)),
                 delta=float(meta.get("delta", 0.0)),
@@ -2347,6 +2511,53 @@ class StrategyLab:
             self.journal.append(trade.row())
             closed.append(f"{pos.occ_symbol} {decision.describe()}")
         return closed
+
+    def _settle_unpriceable_expiry(self, book: LabBook, pos, meta: dict,
+                                   at: dt.datetime, decision) -> None:
+        """Close a position that expired with no quote to sell it against.
+
+        LAB-CORE-1. No venue is involved -- the lab's broker is the internal
+        simulator -- and `SimulatedBroker.submit` refuses an order with no
+        two-sided quote, so the ordinary sell path (`_run_exits` above) can
+        never reach this contract. Settled directly through
+        :meth:`Portfolio.apply_fill`, at $0.00: unknown is not zero everywhere
+        else in this repository, but a settlement value is not a market
+        reading, and $0.00 is the stated, conservative assumption for a
+        contract that has dropped out of every snapshot past its own expiry --
+        never the optimistic one of leaving it marked at cost forever.
+        """
+        quantity = abs(pos.quantity)
+        fill = Fill(occ_symbol=pos.occ_symbol, quantity=-pos.quantity,
+                    price=0.0, fees=0.0, filled_at=at, spread_at_fill=None,
+                    venue="simulator")
+        key = f"{book.spec.book_id}|expire|{pos.occ_symbol}|{at:%Y%m%dT%H%M}"
+        if not book.portfolio.apply_fill(fill, fill_key=key):
+            log.error("lab %s could not settle expired %s; left open",
+                      book.spec.book_id, pos.occ_symbol)
+            return
+        trade = LabTrade(
+            book_id=book.spec.book_id, occ_symbol=pos.occ_symbol,
+            opened=(pos.opened_at or at).astimezone(ET).date(),
+            opened_at=pos.opened_at or at, closed_at=at,
+            entry_price=pos.avg_cost, exit_price=0.0, quantity=quantity,
+            fees=float(meta.get("fees", 0.0)), exit_fees=0.0,
+            friction=float(meta.get("friction", 0.0)),
+            held_hours=trading_hours_between(pos.opened_at or at, at),
+            exit_reason=str(decision.reason), dte=int(meta.get("dte", 0)),
+            delta=float(meta.get("delta", 0.0)),
+            carried_by=str(meta.get("carried_by", "unknown")),
+            confidence=float(meta.get("confidence", 0.0)),
+            unusual=bool(meta.get("unusual", False)),
+            repriced_theo=meta.get("theo"),
+            act_threshold=float(meta.get("act_threshold", 0.0) or 0.0),
+            gates=str(meta.get("gates", "live")),
+            trigger=str(meta.get("trigger", "signal")),
+            scheduled_at=str(meta.get("scheduled_at", "")),
+            capability_level=_capability(meta.get("capability_level", "")),
+        )
+        book.trades.append(trade)
+        book.open_meta.pop(pos.occ_symbol, None)
+        self.journal.append(trade.row())
 
     def _run_entries(self, book: LabBook, view: MarketView,
                      marks: dict[str, float], at: dt.datetime,
@@ -2790,11 +3001,59 @@ class StrategyLab:
             friction_spent_today=book.portfolio.friction_spent(day),
             open_positions=len(book.portfolio.open_positions),
             maintenance_excess=max(book.portfolio.cash, 0.0),
-            trades_today=sum(
-                1 for p in book.portfolio.positions.values()
-                if p.opened_at is not None
-                and p.opened_at.astimezone(ET).date() == day),
+            # LAB-CORE-5. `book.portfolio.positions` is keyed by contract, one
+            # entry per occ_symbol, so a contract entered twice today (open,
+            # close, reopen) held one dict entry and counted as one trade --
+            # measured directly: 2 "open" journal rows on one contract today,
+            # `trades_today` 1. Counted as entries instead: every closed round
+            # trip opened today, from `book.trades` (an entry that has already
+            # closed still counts, the same reasoning `Engine.trades_today`'s
+            # own docstring gives), plus every position still open that was
+            # opened today. The two are disjoint -- a trade only reaches
+            # `book.trades` once it has closed -- so nothing here is counted
+            # twice.
+            trades_today=(
+                sum(1 for t in book.trades if t.opened == day)
+                + sum(1 for p in book.portfolio.open_positions
+                      if p.opened_at is not None
+                      and p.opened_at.astimezone(ET).date() == day)),
+            # LAB-CORE-4. Never supplied before this, so R16's daily budget
+            # (rules.py's `spent_today` arm) fell back to `equity - cash`,
+            # mark-to-market exposure that a closed, profitable exit *shrinks*
+            # -- an adversarial probe measured 12 entries and $3,660 spent in
+            # one session against a $1,200 budget. Summed from the book's own
+            # record rather than accumulated online: `LabBook` has no
+            # restart-survival problem `Engine._spend_by_day` was built to
+            # solve, because the whole book is rebuilt from the journal by
+            # `replay()` on every start, so there is nothing an incremental
+            # counter would know that this sum, read fresh every candidate,
+            # does not.
+            #
+            # An approximation in one direction only: a position added to on a
+            # *later* day than it was first opened has its whole
+            # quantity-weighted `avg_cost` attributed to the day of that later
+            # fill (`Position.entry_day`), not only the incremental premium the
+            # add spent. That over-counts the add's day and under-counts
+            # nothing, which is the safe direction for a budget gate -- and the
+            # desk's own `spent_today` has no equivalent case, since R16 caps
+            # `max_concurrent_positions` at what a book's economics can
+            # actually hold and every book here closes well inside a session.
+            spent_today=self._spent_today(book, day),
         )
+
+    def _spent_today(self, book: LabBook, day: dt.date) -> float:
+        """Premium paid to open positions on one Eastern market date.
+
+        See the note on `spent_today` in :meth:`_account_state` for what this
+        does and does not measure precisely.
+        """
+        spent = sum(
+            p.cost_basis() for p in book.portfolio.open_positions
+            if p.entry_day == day)
+        spent += sum(
+            t.entry_price * 100.0 * t.quantity
+            for t in book.trades if t.opened == day)
+        return spent
 
     def _example_key(self, at: dt.datetime) -> str:
         """The heartbeat bucket these exemplar rows are keyed on.
@@ -2926,13 +3185,19 @@ class StrategyLab:
 
         The day is the one the trade *closed* in Eastern, which is when the
         money moved.
+
+        LAB-CORE-7: over each book's `taken_while_healthy` trades, not every
+        trade it holds. `diversity()` correlates these series to find one
+        strategy wearing two costumes, and an outage that hit every book at
+        once -- a dead critical feed, the kill switch -- would otherwise read
+        as the correlated *day* it is, not as the two strategies it is not.
         """
         days = sorted({t.closed_at.astimezone(ET).date()
-                       for b in self.books for t in b.trades})
+                       for b in self.books for t in b.taken_while_healthy()})
         out: dict[str, list[float]] = {}
         for book in self.books:
             by_day: dict[dt.date, float] = {}
-            for t in book.trades:
+            for t in book.taken_while_healthy():
                 d = t.closed_at.astimezone(ET).date()
                 by_day[d] = by_day.get(d, 0.0) + t.net
             out[book.spec.book_id] = [by_day.get(d, 0.0) for d in days]
@@ -3122,6 +3387,10 @@ def _trade_from_row(row: dict) -> LabTrade:
         confidence=float(row.get("confidence", 0.0)),
         unusual=bool(row.get("unusual", False)), repriced_theo=row.get("theo"),
         exit_fees=float(row.get("exit_fees", 0.0)),
+        # Absent on a row written before this field existed; None there is the
+        # truth, not a loss -- such a row's friction was never charged on
+        # replay to begin with, and there is nothing left to recover from it.
+        exit_spread=row.get("spread"),
         # Absent means "written before the bar was recorded", and that reads as
         # 0.0 -- an unknown bar, which `readiness` then refuses to count as
         # having cleared the live one. Unknown is not the favourable value.

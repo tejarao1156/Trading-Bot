@@ -173,11 +173,63 @@ def test_the_first_exit_is_still_offered_at_the_book_bid():
     assert not pf.open_positions
 
 
-def test_the_strategy_lab_prices_its_exits_without_a_concession():
-    """The lab has no venue to decline it and passes no count; it is unchanged."""
-    import inspect
-    src = inspect.getsource(lab)
-    assert "exit_limit(quote, decision.urgency)" in src
+def test_the_strategy_lab_prices_its_exits_without_a_concession(monkeypatch):
+    """The lab has no venue to decline it and passes no ``unfilled=`` count.
+
+    Was a literal ``inspect.getsource`` match on the exact text
+    ``"exit_limit(quote, decision.urgency)"``, which breaks on any change to
+    that call site whether or not it touches the concession -- and did:
+    LAB-CORE-6 (REST3-4) adds ``sellable=`` there so the lab's exit trigger,
+    limit and fill share one freshness-corrected basis, a property this test
+    does not concern itself with and must not gate on. The property this test
+    actually owns -- that the lab passes no ``unfilled=`` count, unlike the
+    desk (`test_a_concession_lowers_the_limit_once_per_unfilled_cycle` above)
+    -- is checked behaviourally instead: spy on every call the lab makes to
+    ``exit_limit`` across repeated cycles where the exit is refused, and
+    assert none of them ever carries a nonzero ``unfilled``. Reinstate a
+    concession in the lab's call site (``unfilled=rejections`` or similar)
+    and this fails; add an unrelated keyword such as ``sellable=`` and it does
+    not.
+    """
+    from tests.test_rest3_lab_core import FAR_EXPIRY as LAB_EXPIRY
+    from tests.test_rest3_lab_core import NOW as LAB_NOW
+    from tests.test_rest3_lab_core import _lab, _seed_open, _view
+    from tests.test_rest3_lab_core import _quote as _lab_quote
+
+    strategy_lab = _lab()
+    book = strategy_lab.books[0]
+    occ = f"TSLA{LAB_EXPIRY:%y%m%d}C{360000:08d}"
+    # max_hold_hours=2.0 in `_spec`'s defaults; opened 3h ago so every cycle
+    # below closes on TIME, and the position stays open (REJECTED, no fills)
+    # for the next cycle to exercise identically.
+    _seed_open(book, occ=occ, quantity=1, avg_cost=3.00,
+              opened_at=LAB_NOW - dt.timedelta(hours=3))
+    # One-sided: `OptionQuote.mid` is None, so `SimulatedBroker.submit`
+    # rejects outright, every cycle, with no fills -- the position is never
+    # closed and never stops being a candidate for the next cycle's exit.
+    quote = _lab_quote(LAB_EXPIRY, 360.0, "C", 0.0, 0.05)
+    view = _view([quote])
+    marks = {sym: m.value for sym, m in view.marks.items()}
+
+    calls: list[dict] = []
+    real_exit_limit = lab.exit_limit
+
+    def _spy(quote, urgency="normal", **kw):
+        calls.append(kw)
+        return real_exit_limit(quote, urgency, **kw)
+
+    monkeypatch.setattr(lab, "exit_limit", _spy)
+
+    for n in range(5):
+        closed = strategy_lab._run_exits(
+            book, view, marks, LAB_NOW + dt.timedelta(minutes=n))
+        assert closed == [], "a rejected exit must not be reported as a close"
+
+    assert len(calls) == 5, (
+        f"expected the lab to attempt the exit every cycle, got {len(calls)}")
+    assert all(kw.get("unfilled", 0) == 0 for kw in calls), (
+        f"the lab conceded a limit across refused cycles like the desk does: "
+        f"{calls}")
 
 
 def test_the_concession_is_capped_and_never_below_the_minimum_tick():
