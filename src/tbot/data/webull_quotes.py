@@ -171,6 +171,7 @@ from typing import Any
 from tbot.data.bars import Bar, BarSeries
 from tbot.data.chain import OptionQuote, parse_occ_symbol
 from tbot.data.quote_overlay import Overlay
+from tbot.market_calendar import ET
 
 __all__ = [
     "ARM_KEY",
@@ -708,6 +709,14 @@ def _bar_rows_for_symbol(body: Any, symbol: str) -> list[dict]:
     :data:`_BAR_LIST_KEYS` and no ``close`` of its own; otherwise every
     top-level row is read as a bar directly. Rows are never mixed across the
     two readings (CLAUDE.md §2: "never mix sources inside one snapshot").
+
+    **A lone group is read as this symbol's only when its own ``symbol`` is
+    absent or blank (round 4, N1).** `top[0]` used to be taken whenever
+    exactly one group came back, even when that group named a *different*
+    symbol -- a batch of one asks the venue for one symbol, but nothing
+    guarantees the venue echoes an empty or matching key on every shape, and
+    a group that plainly says ``"AAPL"`` must never be read as TSLA's bars.
+    `test_another_symbols_bars_were_read_as_this_symbols` guards this.
     """
     top = [r for r in _rows_from_body(body, _BATCH_BAR_GROUP_KEYS)
            if isinstance(r, dict)]
@@ -725,10 +734,13 @@ def _bar_rows_for_symbol(body: Any, symbol: str) -> list[dict]:
              if str(g.get("symbol") or "").strip().upper() == wanted),
             None)
         if group is None and len(top) == 1:
-            # A lone un-keyed group is read as this symbol's, since nothing
-            # else was asked for on a batch of one. More than one un-keyed
-            # group is not this symbol's to guess.
-            group = top[0]
+            lone = top[0]
+            lone_symbol = str(lone.get("symbol") or "").strip()
+            if not lone_symbol:
+                # A lone un-keyed group is read as this symbol's, since
+                # nothing else was asked for on a batch of one. A lone group
+                # that names another symbol is never mixed in (CLAUDE.md §2).
+                group = lone
         return ([r for r in _rows_from_body(group, _BAR_LIST_KEYS)
                  if isinstance(r, dict)] if group is not None else [])
     # Flat shape: the top-level rows are the bars themselves. A `symbol`
@@ -748,14 +760,24 @@ def _bar_ts_from_value(raw: Any) -> dt.datetime | None:
     as a defensive fallback for the same reason the key tuples above are
     plural. Never guesses: an unparseable value is ``None``, dropped by
     :func:`_bar_from_row` rather than stamped with the current time.
+
+    **Never raises (round 4, N2a).** An ISO stamp at the datetime bounds --
+    e.g. ``"0001-01-01T00:00:00.000+1400"`` -- parses under `strptime`, but
+    converting it to UTC subtracts 14 hours from `datetime.min` and
+    `astimezone` raises `OverflowError`. The epoch-millis fallback already
+    caught that; the ISO path did not, and it escaped `stock_bars` uncaught
+    -- "a cycle never raises" (CLAUDE.md §6). Caught here the same way, and
+    read as an unreadable stamp rather than a crash.
+    `test_an_overflowing_timestamp_escaped_the_bar_reader` guards this.
     """
     if isinstance(raw, str):
         try:
             parsed = dt.datetime.strptime(raw, "%Y-%m-%dT%H:%M:%S.%f%z")
+            return parsed.astimezone(dt.UTC)
         except ValueError:
             pass
-        else:
-            return parsed.astimezone(dt.UTC)
+        except OverflowError:
+            return None
     # Epoch-millis fallback, the same reading `_when` gives every other
     # vendor stamp on this class.
     if raw in (None, "", 0):
@@ -788,6 +810,17 @@ def _bar_from_row(row: dict) -> Bar | None:
     missing, since ``0.0 or close`` evaluates to ``close``
     (`test_a_missing_high_was_invented_from_the_close`,
     `test_a_real_zero_open_was_not_read_as_missing`).
+
+    **A non-finite price drops the whole bar (round 4, N3).** ``_f`` does
+    ``float(raw)``, so a vendor ``"NaN"`` or ``"Infinity"`` close parses
+    cleanly into a `nan`/`inf` float rather than failing -- and a `nan`
+    close would still pass the ``close is None`` check above and become a
+    bar that ``BarSeries.missed_bars`` reads as fresh. This is deliberately
+    distinct from a *missing* field (`_f` returning ``None``, read as `nan`
+    two paragraphs above): a present-but-non-finite value is a bad
+    measurement, not an absent one, and CLAUDE.md §2 asks for it to be
+    dropped rather than silently believed. `test_a_nan_close_became_a_fresh_
+    bar` guards this.
     """
     ts = None
     for key in _BAR_TS_KEYS:
@@ -797,10 +830,14 @@ def _bar_from_row(row: dict) -> Bar | None:
     close = _f(row, "close")
     if ts is None or close is None:
         return None
+    if not math.isfinite(close):
+        return None
     volume = _f(row, "volume")
     open_ = _f(row, "open")
     high = _f(row, "high")
     low = _f(row, "low")
+    if any(v is not None and not math.isfinite(v) for v in (open_, high, low)):
+        return None
     return Bar(
         ts=ts,
         open=open_ if open_ is not None else math.nan,
@@ -809,6 +846,31 @@ def _bar_from_row(row: dict) -> Bar | None:
         close=close,
         volume=volume if volume is not None else math.nan,
     )
+
+
+def _in_regular_session_by_calendar(ts: dt.datetime) -> bool:
+    """Whether ``ts`` falls inside its own trading day's session -- the
+    **exchange calendar**, not the Eastern clock alone (round 4, N4).
+
+    Used only for the untagged-bar fallback in :meth:`WebullQuotes.stock_bars`
+    (Webull tags every recorded row ``trading_session``, so this is inert
+    against the measured shape). `Bar.is_regular_session` checks only whether
+    the clock time falls inside 09:30-16:00 ET, which reads a bar timestamped
+    10:00 ET on a full NYSE closure (July 3 2026), or 14:00 ET after a 13:00
+    early close, as regular-session -- CLAUDE.md §1 is explicit that holidays
+    and early closes "come from the exchange calendar" rather than a
+    hard-coded list or a bare clock check.
+
+    `session_for` is imported lazily here, matching `BarSeries.missed_bars`'s
+    own use of it (`tbot/data/bars.py`) -- `tbot.data.bars` is already an
+    unconditional import of this module, so `ET` costs nothing extra at
+    module load; only the calendar schedule lookup itself is deferred to the
+    one fallback path that needs it.
+    """
+    from tbot.market_calendar import session_for
+
+    session = session_for(ts.astimezone(ET).date())
+    return session is not None and session.contains(ts)
 
 
 def _rows_from_body(body: Any, keys: tuple[str, ...]) -> list[dict]:
@@ -886,6 +948,15 @@ class WebullQuotes:
         self._clock: Callable[[], float] = time.monotonic
         self._failures = 0
         self._open_until: float | None = None
+        # `stock_bars` (design §3, G-E) gets its OWN breaker state, kept
+        # entirely separate from the pair above. Design §5's "one reader, one
+        # per-host breaker" is about credentials and connection, not about
+        # every endpoint sharing one failure count: a single HTTP 429 on the
+        # bars endpoint must not silence the option-chain snapshot and
+        # listing calls this same reader serves for up to 900s (round 4, N5).
+        # `test_a_bar_rate_limit_silenced_the_option_chain` guards this.
+        self._bar_failures = 0
+        self._bar_open_until: float | None = None
 
     # ------------------------------------------------------------------ arming
     @classmethod
@@ -1089,6 +1160,37 @@ class WebullQuotes:
         self._failures = 0
         self._open_until = None
 
+    # -------------------------------------------------------- the bars breaker
+    # A second, independent breaker for `stock_bars` alone (round 4, N5). Same
+    # shape as the pair above -- same threshold, same 429 fast-path, same
+    # cooldown -- but its own state, so tripping it can never silence
+    # `snapshot`/`list_contracts`/`stock_snapshot`, and the reverse.
+    def _bar_breaker_open(self) -> bool:
+        return (self._bar_open_until is not None
+                and self._clock() < self._bar_open_until)
+
+    def _record_bar_failure(self, exc: BaseException) -> None:
+        self._bar_failures += 1
+        log.warning("webull quotes: bars fetch failed (%s: %s)",
+                    type(exc).__name__, self._redacted(exc))
+        rate_limited = getattr(exc, "http_status", None) == RATE_LIMIT_HTTP_STATUS
+        if rate_limited or self._bar_failures >= BREAKER_THRESHOLD:
+            self._bar_open_until = self._clock() + BREAKER_COOLDOWN_S
+            log.warning(
+                "webull quotes: bars %s against %s; not asking again for "
+                "%.0fs. The option-chain snapshot and listing calls on this "
+                "reader are unaffected -- they have their own breaker.",
+                ("rate limited (HTTP 429)" if rate_limited else
+                 f"{self._bar_failures} consecutive failures"),
+                self._endpoint, BREAKER_COOLDOWN_S)
+
+    def _record_bar_success(self) -> None:
+        if self._bar_open_until is not None:
+            log.info("webull quotes: bars %s answered again; bars breaker "
+                     "closed", self._endpoint)
+        self._bar_failures = 0
+        self._bar_open_until = None
+
     # ------------------------------------------------------------------- reads
     def snapshot(self, symbols: list[str]) -> dict[str, Snapshot]:
         """Quotes for these OCC symbols, keyed by symbol.
@@ -1255,7 +1357,25 @@ class WebullQuotes:
         engine has no bar input today; this is the one new read this module
         adds for it, kept here rather than in a second client for the same
         reason :meth:`list_contracts` and :meth:`stock_snapshot` are: one
-        credentialed client, one per-host breaker, shared across every read.
+        credentialed client, shared across every read.
+
+        **Its own breaker (round 4, N5).** Unlike the other three reads on
+        this class, this method does NOT share :meth:`_breaker_open` /
+        :meth:`_record_failure` / :meth:`_record_success` with
+        `snapshot`/`list_contracts`/`stock_snapshot`. A single HTTP 429 on
+        the bars endpoint opens the shared breaker for
+        :data:`BREAKER_COOLDOWN_S` (900s) -- which would also silence the
+        option-chain snapshot and listing calls this same reader serves,
+        for a failure on an endpoint neither of them asked. The credentialed
+        client and the connection are still shared (design §5); only the
+        failure count and cooldown are per-endpoint.
+        `test_a_bar_rate_limit_silenced_the_option_chain` guards this.
+
+        **``now`` must be timezone-aware (round 4, N2b).** Passed straight
+        through to `BarSeries.closed_only`, which raises `ValueError` on a
+        naive value -- CLAUDE.md §1: "a naive datetime is an error, not a
+        default-to-UTC." This is the one place `stock_bars` is allowed to
+        raise: it is a caller's programming error, not a vendor answer.
 
         **Always the multi-symbol path, never the single-symbol one (F12).**
         Sandbox 1-minute stock bars work through `get_batch_history_bar`
@@ -1284,12 +1404,21 @@ class WebullQuotes:
 
         **Regular session only.** A bar is kept only when its own
         ``trading_session`` field reads ``RTH``; a bar with no such field is
-        kept only when its stamp falls inside 09:30-16:00 ET on the exchange
-        calendar (`Bar.is_regular_session`). Webull's published shape (see
+        kept only when its stamp falls inside that day's session on the
+        **exchange calendar** (`tbot.market_calendar.session_for`), not the
+        Eastern clock alone. Webull's published shape (see
         :data:`_BATCH_BAR_GROUP_KEYS`) does send ``trading_session`` on every
         row, so the calendar fallback exists only for a shape that omits it.
         `test_a_pre_market_bar_voted_in_the_trend` guards this -- a pre-market
         or after-hours bar must never reach the trend rules (design §3.2).
+        **A clock-only check is not enough (round 4, N4, CLAUDE.md §1:
+        "holidays and early closes come from the exchange calendar, never a
+        hard-coded list").** A bar timestamped 10:00 ET on July 3 2026 (a
+        full NYSE closure) or 14:00 ET on a 13:00 early close reads as
+        "inside 09:30-16:00" under the clock alone, but the market was not
+        open then, and a bar the venue could not have printed must not vote
+        in the trend. `test_an_untagged_bar_on_a_holiday_was_kept_as_regular_
+        session` guards this.
 
         **Body order is not trusted.** Webull's own recorded response is
         newest bar first; the series handed on is always sorted oldest first,
@@ -1308,15 +1437,15 @@ class WebullQuotes:
         """
         if not symbol:
             return None
-        if self._breaker_open():
+        if self._bar_breaker_open():
             return None
         try:
             resp = self._market_client().get_batch_history_bar(
                 [symbol], _STOCK_CATEGORY, _BAR_TIMESPAN_1M, count=str(count))
         except Exception as exc:
-            self._record_failure(exc, 1)
+            self._record_bar_failure(exc)
             return None
-        self._record_success()
+        self._record_bar_success()
         try:
             body = resp.json() if hasattr(resp, "json") else resp
         except Exception:
@@ -1333,7 +1462,7 @@ class WebullQuotes:
             if session is not None:
                 if str(session).strip().upper() != "RTH":
                     continue
-            elif not bar.is_regular_session:
+            elif not _in_regular_session_by_calendar(bar.ts):
                 continue
             bars.append(bar)
         bars.sort(key=lambda b: b.ts)

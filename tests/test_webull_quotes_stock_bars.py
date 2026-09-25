@@ -2,9 +2,10 @@
 
 The trend exit (design §3) reads TSLA's own closed 1-minute bars through this
 method. Each mistake below is guarded by one named test, matching
-`docs/audit/fix-EX-E-round3-required.md`'s own list for G-E round 3. Every one
-is mutation-proven: undoing the corresponding line makes its named test fail;
-restoring the fix makes it pass again.
+`docs/audit/fix-EX-E-round3-required.md`'s (round 3) and
+`docs/audit/fix-EX-E-round4-required.md`'s (round 4) own lists for G-E. Every
+one is mutation-proven: undoing the corresponding line makes its named test
+fail; restoring the fix makes it pass again.
 
 The round-3 tests (B1, the empty-series companion, NB1, NB2, NB3) load
 `tests/fixtures/webull_stock_bars_1m_recorded_2026-09-24.json`, a byte-for-byte
@@ -20,7 +21,12 @@ import math
 from pathlib import Path
 
 from tbot.data.bars import BarSeries
-from tbot.data.webull_quotes import WebullQuotes, _bar_from_row
+from tbot.data.webull_quotes import (
+    BREAKER_COOLDOWN_S,
+    WebullQuotes,
+    _bar_from_row,
+    _bar_ts_from_value,
+)
 
 _FIXTURE = json.loads(
     (Path(__file__).parent / "fixtures"
@@ -108,10 +114,24 @@ def test_the_bar_feed_went_quiet_and_the_trend_kept_voting():
     """A row with no readable timestamp must be dropped, never stamped with
     the reader's own wall clock. Inventing 'now' would make a vendor that has
     stopped advancing look perpetually fresh, and the trend exit (design §3)
-    would keep voting on a bar that never actually closed at that time."""
+    would keep voting on a bar that never actually closed at that time.
+
+    **Tagged RTH explicitly (round 4, B1).** Round 3's regular-session filter
+    (NB3) reads an untagged row's session from `is_regular_session`, which
+    checks the clock time the invented "now" stamp happens to carry. Left
+    untagged, this test only caught the defect when the suite happened to run
+    inside 09:30-16:00 ET: outside that window the session filter dropped the
+    invented bar for an unrelated reason, and the test passed whether or not
+    the timestamp bug was present -- "a test that passes both ways is
+    decoration." This test is about the timestamp, not the session filter
+    (NB3 has its own test), so the row is tagged RTH the same way `_row()`
+    already tags every other fixture here, and the defect is caught
+    regardless of the wall clock at run time.
+    """
     good = _row(_NOW - dt.timedelta(seconds=180), 299.0)
     no_timestamp = {"open": 300.0, "high": 300.0, "low": 300.0,
-                     "close": 300.0, "volume": 50.0}  # no timestamp field
+                     "close": 300.0, "volume": 50.0,
+                     "trading_session": "RTH"}  # no timestamp field
     q = _reader([good, no_timestamp])
 
     series = q.stock_bars("TSLA", now=_NOW)
@@ -287,6 +307,196 @@ def test_the_last_bar_of_the_session_was_stamped_at_its_close():
 
 
 # --------------------------------------------------------------------- (NB3)
+
+# --------------------------------------------------------------- round 4 (N1)
+
+def test_another_symbols_bars_were_read_as_this_symbols():
+    """A lone batch-bars group naming a DIFFERENT symbol must never be read
+    as this symbol's bars, even when it is the only group in the body.
+
+    `top[0]` used to be taken whenever exactly one group came back, whatever
+    that group's own `symbol` field said -- so `{"result":[{"symbol":"AAPL",
+    "result":[...]}]}` was read as TSLA's bars on a `stock_bars("TSLA")`
+    call. CLAUDE.md §2: "never mix sources inside one snapshot." A batch of
+    one asks the venue for one symbol, but nothing about that guarantees the
+    one group it answers with actually names it.
+    """
+    body = {"result": [{
+        "symbol": "AAPL",
+        "result": [{
+            "time": "2026-09-24T19:55:00.000+0000",
+            "open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0,
+            "volume": 1.0, "trading_session": "RTH",
+        }],
+    }]}
+    q = _reader(body)
+
+    series = q.stock_bars("TSLA", now=_SESSION_CLOSE_UTC)
+
+    assert series is None, (
+        f"a lone group naming AAPL was read as TSLA's bars: {series}")
+
+
+# -------------------------------------------------------------- round 4 (N2a)
+
+def test_an_overflowing_timestamp_escaped_the_bar_reader():
+    """An ISO stamp at the datetime bounds overflows `astimezone` (subtracting
+    a positive UTC offset from `datetime.min` cannot be represented as a
+    `datetime`) and must read as unreadable, never raise out of the parser --
+    CLAUDE.md §6: "a cycle never raises." The epoch-millis fallback already
+    caught `OverflowError`; the ISO path, tried first, did not.
+    """
+    assert _bar_ts_from_value("0001-01-01T00:00:00.000+1400") is None, (
+        "an overflowing ISO timestamp was not read as unreadable")
+
+    row = {"time": "0001-01-01T00:00:00.000+1400",
+           "open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0, "volume": 1.0}
+    assert _bar_from_row(row) is None, (
+        "a bar row with an overflowing timestamp was not dropped")
+
+    # And it must never escape the batch reader either -- no exception, and
+    # no bar in the series.
+    q = _reader({"result": [{"symbol": "TSLA", "result": [row]}]})
+    assert q.stock_bars("TSLA", now=_SESSION_CLOSE_UTC) is None, (
+        "an overflowing timestamp escaped stock_bars instead of being dropped")
+
+
+# --------------------------------------------------------------- round 4 (N3)
+
+def test_a_nan_close_became_a_fresh_bar():
+    """A vendor close of `"NaN"` or `"Infinity"` parses cleanly through
+    `_f`'s `float()` into a non-finite value that still passes the `close is
+    None` check -- and a `nan` close would read as a perfectly fresh bar to
+    `BarSeries.missed_bars`, never as the bad measurement it actually is.
+    CLAUDE.md §2: missing OR bad data must never become invented data; a
+    non-finite price is dropped, not silently believed.
+    """
+    nan_close = {"timestamp": int(_NOW.timestamp() * 1000),
+                 "open": 300.0, "high": 300.0, "low": 300.0, "close": "NaN",
+                 "volume": 1.0}
+    assert _bar_from_row(nan_close) is None, (
+        "a NaN close was read as a bar instead of being dropped")
+
+    inf_close = {**nan_close, "close": "Infinity"}
+    assert _bar_from_row(inf_close) is None, (
+        "an Infinity close was read as a bar instead of being dropped")
+
+    # A non-finite open/high/low, with an otherwise-good close, is the same
+    # defect -- it must drop the whole bar, not just the bad field.
+    nan_open = {"timestamp": int(_NOW.timestamp() * 1000),
+                "open": "NaN", "high": 300.0, "low": 300.0, "close": 300.0,
+                "volume": 1.0}
+    assert _bar_from_row(nan_open) is None, (
+        "a NaN open was read as a bar instead of being dropped")
+
+    # And it must never reach `stock_bars` as a fresh bar either.
+    q = _reader([nan_close])
+    assert q.stock_bars("TSLA", now=_NOW) is None, (
+        "a NaN close reached stock_bars as a fresh bar")
+
+
+# --------------------------------------------------------------- round 4 (N4)
+
+def test_an_untagged_bar_on_a_holiday_was_kept_as_regular_session():
+    """An untagged bar's regular-session fallback must consult the exchange
+    calendar (`market_calendar.session_for`), not the Eastern clock alone.
+
+    2026-07-03 is a full NYSE closure (CLAUDE.md §1: "July 3 2026 is a full
+    closure, not the half day a casual reading assumes"). A bar timestamped
+    10:00 ET that day reads as "inside 09:30-16:00" under the clock check
+    alone, but the venue never opened and could not have printed it -- it
+    must not vote in the trend (design §3.2).
+    """
+    holiday_bar = {
+        # 2026-07-03T14:00:00Z = 10:00 ET, a full NYSE closure
+        "time": "2026-07-03T14:00:00.000+0000",
+        "open": "500.0", "high": "500.0", "low": "500.0", "close": "500.0",
+        "volume": "10",
+        # deliberately no "trading_session" -- exercises the untagged
+        # fallback path only
+    }
+    trading_day_bar = {
+        # 2026-07-02T14:00:00Z = 10:00 ET, an ordinary trading day
+        "time": "2026-07-02T14:00:00.000+0000",
+        "open": "501.0", "high": "501.0", "low": "501.0", "close": "501.0",
+        "volume": "10",
+    }
+    q = _reader([holiday_bar, trading_day_bar])
+
+    now = dt.datetime(2026, 7, 3, 20, 0, 0, tzinfo=dt.UTC)
+    series = q.stock_bars("TSLA", now=now)
+
+    assert series is not None
+    closes = [b.close for b in series.bars]
+    assert closes == [501.0], (
+        f"an untagged bar timestamped inside 09:30-16:00 ET on a full NYSE "
+        f"closure was kept as regular session: closes were {closes}")
+
+
+# --------------------------------------------------------------- round 4 (N5)
+
+def test_a_bar_rate_limit_silenced_the_option_chain():
+    """A single HTTP 429 on the bars endpoint must not open the breaker that
+    `snapshot`/`overlays` (the option-chain quotes) and `list_contracts`
+    share on this same reader.
+
+    Before round 4, `stock_bars` used the exact same `_breaker_open` /
+    `_record_failure` pair as every other read on this class, so one 429 on
+    the bars endpoint silenced Webull option prices for the full
+    `BREAKER_COOLDOWN_S` (900s) -- for a failure on an endpoint the chain
+    overlay never asked.
+    """
+    class _RateLimited(Exception):
+        http_status = 429
+
+    class _BarsRateLimited:
+        def __init__(self):
+            self.calls = 0
+
+        def get_batch_history_bar(self, *a, **kw):
+            self.calls += 1
+            raise _RateLimited("too many requests")
+
+        def get_history_bar(self, *a, **kw):  # pragma: no cover - guard
+            raise AssertionError(
+                "the single-symbol bar path must never be asked (F12)")
+
+    class _WorkingSnapshot:
+        def __init__(self):
+            self.calls = 0
+
+        def get_option_snapshot(self, symbols, category):
+            self.calls += 1
+            return [{"symbol": "TSLA260101C00300000", "bid": "1.00",
+                      "ask": "1.10"}]
+
+    q = WebullQuotes(app_key="k", app_secret="s")
+    fake_bars = _BarsRateLimited()
+    fake_snapshot = _WorkingSnapshot()
+    q._market_api = fake_bars
+    q._api = fake_snapshot
+
+    series = q.stock_bars("TSLA", now=_NOW)
+
+    assert series is None
+    assert fake_bars.calls == 1
+    assert q._bar_breaker_open() is True, (
+        "one HTTP 429 on the bars endpoint did not open the bars breaker "
+        f"at once (BREAKER_COOLDOWN_S={BREAKER_COOLDOWN_S})")
+
+    # The critical assertion: the option-chain breaker must be untouched.
+    assert q._breaker_open() is False, (
+        "a 429 on the bars endpoint opened the breaker the option-chain "
+        "snapshot and listing calls share -- one bad bars request must not "
+        "silence Webull prices for BREAKER_COOLDOWN_S")
+
+    out = q.snapshot(["TSLA260101C00300000"])
+    assert fake_snapshot.calls == 1, (
+        "the option-chain snapshot call was skipped -- the bars 429 opened "
+        "the breaker it shares with snapshot/list_contracts")
+    assert "TSLA260101C00300000" in out, (
+        "the option-chain snapshot returned nothing after a bars-only 429")
+
 
 def test_a_pre_market_bar_voted_in_the_trend():
     """Only the regular session votes. A pre-market bar (`trading_session`
