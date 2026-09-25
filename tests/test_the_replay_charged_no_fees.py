@@ -5,6 +5,16 @@ the paper venue does not." Design §5 rule 5: fees come from the schedule
 "plus TAF and SEC fees on sells. Never zero." A replay that charges nothing
 flatters the comparison this whole harness exists to run: OLD and NEW would
 both look cheaper than either arm could actually have traded.
+
+`docs/audit/fix-CR-3-verify.md` §2 found this test partially decorative: the
+regulatory-only floor (`occ_per_contract + orf_per_contract = $0.0375`)
+already clears both `0.0` and the old `fees > 0.0` / `fees >=
+MEASURED_VENUE_FEE_PER_CONTRACT` assertions on its own, so a mutation that
+silently zeroed the venue add-on (`venue = 0.0 if venue_fee is None else
+venue_fee`) passed anyway -- the test never actually exercised the "never
+zero" default it claims to guard. The fix, per the verifier's own
+recommendation: pin the assertion to the regulatory floor *plus* the venue
+add-on together, so zeroing either component fails it.
 """
 from __future__ import annotations
 
@@ -23,6 +33,8 @@ from research.controlled_replay.fill_oracle import (
 
 OCC = "TSLA260925C00400000"
 AT = dt.datetime(2026, 9, 21, 14, 30, 0, tzinfo=dt.UTC)
+
+_REGULATORY_BUY_FLOOR_PER_CONTRACT = 0.025 + 0.0125  # occ + orf, 2026-09-21 schedule
 
 
 def test_the_replay_charged_no_fees():
@@ -45,4 +57,9 @@ def test_the_replay_charged_no_fees():
     assert decision.status is FillStatus.FILLED
     fees = decision.fills[0].fees
     assert fees > 0.0
-    assert fees >= MEASURED_VENUE_FEE_PER_CONTRACT
+    # Pinned to regulatory-floor-plus-venue-addon together (not either alone):
+    # the regulatory floor alone ($0.0375) already clears the old, weaker
+    # `fees >= MEASURED_VENUE_FEE_PER_CONTRACT` ($0.02) assertion even when
+    # the venue add-on is silently zeroed, which is exactly the mutation
+    # that slipped through it (fix-CR-3-verify.md §2).
+    assert fees >= _REGULATORY_BUY_FLOOR_PER_CONTRACT + MEASURED_VENUE_FEE_PER_CONTRACT

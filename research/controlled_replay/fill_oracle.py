@@ -85,6 +85,36 @@ simulator is pessimistic by construction... charge fees the paper venue does
 not" -- applies to this oracle exactly as it does to `SimulatedBroker`.
 """
 
+MEASURED_VENUE_BUY_FEE_FLOOR_PER_CONTRACT = 0.05
+MEASURED_VENUE_SELL_FEE_FLOOR_PER_CONTRACT = 0.08
+"""CR-3b correction. `MEASURED_VENUE_FEE_PER_CONTRACT` above is an
+account-level *inference* (`tbot.broker.fees`'s own docstring: "inferred,
+not read... across four sessions"), blended across buys and sells alike. It
+priced a sell's all-in fee (regulatory schedule + that inferred $0.02 +
+SEC) at roughly $0.06/contract at ordinary TSLA weekly premiums --
+pessimistic against zero, but not against the venue.
+
+`docs/audit/INVESTIGATIONS-2026-09-24.md` V4 later read the live paper
+venue's own itemised per-row `fees` array off the ledger directly (not
+inferred): 24 BUY rows at $0.05/contract, 23 SELL rows at $0.07 and one at
+$0.08 (refuter-found), every one above what the modelled buy or sell fee
+would have priced it at. A fill model whose sells were cheaper than what the
+venue it stands in for actually charged is not pessimistic by construction
+-- it is CLAUDE.md §4's "kind simulator [that] produces a strategy that
+dies on contact with a venue" -- and design §5 rule 5 ("never zero") did not
+by itself rule that out.
+
+These are **floors on the total, all-in per-contract fee** (`buy_fees` /
+`sell_fees` below), applied after every other component -- regulatory
+schedule, commission, the inferred venue add-on, and SEC on sells -- so a
+component that already prices above the measured floor is never reduced,
+and a config that would otherwise underprice a fill is raised to at least
+what Webull's own ledger rows show it took. Sourced directly from V4's
+itemised rows, not from the older account-level inference, and floored at
+the *measured maximum* ($0.08 for a sell) rather than the median, matching
+CLAUDE.md §2's cadence-threshold rule ("90th percentile, not the median")
+applied here to a fee instead of a cadence."""
+
 _RECORDED_DELAY_ASSUMPTION_S = 900.0
 """The `assumed_delay_s` already folded into every recorded row's own
 `data_age_s` (design F5: "assumed_delay_s is 900"). See `effective_at`."""
@@ -100,16 +130,20 @@ class _FeeSchedule:
     venue_fee_per_contract: float = 0.0
 
     def buy_fees(self, contracts: int) -> float:
-        return contracts * (self.occ_per_contract + self.orf_per_contract
-                            + self.commission_per_contract
-                            + self.venue_fee_per_contract)
+        natural = contracts * (self.occ_per_contract + self.orf_per_contract
+                               + self.commission_per_contract
+                               + self.venue_fee_per_contract)
+        floor = contracts * MEASURED_VENUE_BUY_FEE_FLOOR_PER_CONTRACT
+        return max(natural, floor)
 
     def sell_fees(self, contracts: int, premium_notional: float) -> float:
         per_contract = (self.occ_per_contract + self.orf_per_contract
                         + self.taf_per_contract_sell + self.commission_per_contract
                         + self.venue_fee_per_contract)
         sec = self.sec_per_million_sell * premium_notional / 1_000_000.0
-        return contracts * per_contract + sec
+        natural = contracts * per_contract + sec
+        floor = contracts * MEASURED_VENUE_SELL_FEE_FLOOR_PER_CONTRACT
+        return max(natural, floor)
 
 
 # Ordered oldest first, exactly as `tbot.broker.fees.SCHEDULES`.
