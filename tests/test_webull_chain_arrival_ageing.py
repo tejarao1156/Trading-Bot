@@ -37,6 +37,7 @@ from tbot.compute.timeto import years_to_expiry
 from tbot.data.chain import OptionQuote
 from tbot.data.webull_chain import (
     COLD_IV,
+    DELTA_CACHE_MAX_AGE_S,
     ListingRow,
     StockPrint,
     WebullChainBuilder,
@@ -306,12 +307,20 @@ def test_hot_coverage_counted_selected_not_tradeable(tmp_path):
     buy').
 
     Mutation: removing the ``tradeable``/``tradeable_answered`` computation
-    (or reverting :meth:`WebullChainBuilder._tradeable_band` to reuse the
-    freshness-gated :data:`~tbot.data.webull_chain.DELTA_CACHE_MAX_AGE_S`
-    the way ordinary selection does) makes this fail: either the keys are
-    absent/zero, or the sixth contract -- answered on THIS cycle's warm
-    pass, so its delta is fresh either way -- would still be missed for
-    some other reason and the two figures would come out equal."""
+    makes this fail outright (the keys are absent/zero). Reverting
+    :meth:`WebullChainBuilder._tradeable_band` to reuse the freshness-gated
+    :data:`~tbot.data.webull_chain.DELTA_CACHE_MAX_AGE_S` the way ordinary
+    selection does is a *different*, narrower defect that this first
+    end-to-end scenario alone cannot catch: every answer above is fetched
+    2s ago, so nothing here is old enough for the two gates to disagree.
+    The second scenario below, appended for exactly that reason, seeds a
+    cached delta directly past :data:`DELTA_CACHE_MAX_AGE_S` and calls
+    :meth:`WebullChainBuilder._tradeable_band` on its own -- an end-to-end
+    :meth:`WebullChainBuilder.fetch` cycle cannot exercise this path at
+    all, because :meth:`WebullChainBuilder._prune_memory` runs earlier in
+    that very same cycle, with the identical ``now``, and already evicts
+    any ``_last_delta`` entry older than ``DELTA_CACHE_MAX_AGE_S`` before
+    ``_tradeable_band`` ever reads it."""
     stock = StockPrint(price=100.0, bid=99.9, ask=100.1,
                        quote_time=NOW - dt.timedelta(seconds=1))
     t = years_to_expiry(NOW, EXPIRY)
@@ -367,3 +376,37 @@ def test_hot_coverage_counted_selected_not_tradeable(tmp_path):
         "the sixth, genuinely tradeable contract must not be counted as "
         "answered -- it was answered on the WARM pass, never asked as HOT: "
         f"{stats!r}")
+
+    # Second scenario, isolated from the fetch cycle above: a contract whose
+    # cached vendor delta is 601s old -- past DELTA_CACHE_MAX_AGE_S (600s) --
+    # but whose Black-Scholes fallback misses the hot band. A fresh builder,
+    # so `_atm_iv_by_expiry` is empty and the fallback sigma is exactly
+    # COLD_IV, matching `stale_cold_estimate` below.
+    stale_reader = _FakeReader()
+    stale_builder = _builder(stale_reader, tmp_path)
+    band = stale_builder._band
+
+    stale_strike = 144.0
+    stale_cold_estimate = bs_delta(100.0, stale_strike, t, COLD_IV, "C")
+    assert stale_cold_estimate < band.hot_delta_min, (
+        "this scenario needs the stale contract's flat estimate below the "
+        f"hot floor; got {stale_cold_estimate:.4f}")
+    stale_true_delta = 0.065
+    assert band.hot_delta_min <= stale_true_delta <= band.hot_delta_max
+
+    stale_sym = _sym(stale_strike)
+    stale_row = ListingRow(occ_symbol=stale_sym, root="TSLA", expiry=EXPIRY,
+                           right="C", strike=stale_strike)
+    stale_observed_at = NOW - dt.timedelta(seconds=DELTA_CACHE_MAX_AGE_S + 1)
+    # Seeded directly, never through `fetch()`: `_prune_memory` would evict
+    # this entry, using the same `now`, before `_tradeable_band` ever saw
+    # it -- exactly why this has to bypass the fetch cycle to test anything.
+    stale_builder._last_delta[stale_sym] = (stale_true_delta, stale_observed_at)
+
+    stale_tradeable = stale_builder._tradeable_band([stale_row], ref_spot=100.0,
+                                                     now=NOW)
+    assert stale_sym in stale_tradeable, (
+        "a cached vendor delta 601s old -- past DELTA_CACHE_MAX_AGE_S -- was "
+        "excluded from the tradeable band; _tradeable_band must judge "
+        "tradeability on the best-ever-observed delta, never gated by "
+        "DELTA_CACHE_MAX_AGE_S the way ordinary selection is")
