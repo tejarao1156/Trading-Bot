@@ -130,22 +130,34 @@ def test_the_monotonic_budget_diverged_silently():
 
 def test_the_monotonic_budget_diverged_silently_resets_between_cycles():
     """Each cycle gets its own budget: an advance credited in one cycle
-    must not leak into the next one's elapsed reading."""
+    must not leak into the next one's elapsed reading, as reported in
+    `CycleResult.monotonic_elapsed_s` (the §6.1 JSONL field a validation
+    or report stage would actually read).
+
+    The mistake: `MonotonicHarnessClock.__enter__` failing to reset
+    `self._offset` back to 0.0 at the start of each cycle. A same-cycle
+    `time.monotonic() - start` delta (what this test used to measure) is
+    invariant to any constant carried-over offset -- both readings are
+    taken *inside* the same `with self.harness_clock:` block, so a leaked
+    offset shifts both equally and cancels out of the subtraction. Only
+    `CycleResult.monotonic_elapsed_s`, which is `self.harness_clock.elapsed_s`
+    read fresh at the end of each cycle, actually shows a carried-over
+    offset: with the reset removed, the second cycle's advance(5.0) lands
+    on top of the first cycle's un-reset 5.0, reading 10.0 instead of 5.0.
+    """
     clock = m.MonotonicHarnessClock()
-    elapsed_per_cycle: list[float] = []
 
     class FakeApp:
         def run_once(self, now):
-            start = time.monotonic()
             clock.advance(5.0)
-            elapsed_per_cycle.append(time.monotonic() - start)
             return None
 
     runner = m.ArmRunner(app=FakeApp(), harness_clock=clock)
-    runner.run_cycle(_at(9, 30))
-    runner.run_cycle(_at(9, 31))
+    result1 = runner.run_cycle(_at(9, 30))
+    result2 = runner.run_cycle(_at(9, 31))
 
-    assert elapsed_per_cycle == [pytest.approx(5.0), pytest.approx(5.0)]
+    assert result1.monotonic_elapsed_s == pytest.approx(5.0)
+    assert result2.monotonic_elapsed_s == pytest.approx(5.0)
 
 
 def test_a_sleep_on_the_frozen_decision_path_voids_the_cycle_instead_of_waiting(monkeypatch):
@@ -220,15 +232,6 @@ def test_run_cycle_accepts_data_visible_exactly_at_the_cycle_instant():
 # primitives fail closed; this proves `ArmRunner.boot` actually calls them
 # before an arm is ever considered ready to run a cycle.)
 # =============================================================================
-class _FakeApp:
-    def __init__(self):
-        self.ran_with: list[dt.datetime] = []
-
-    def run_once(self, now):
-        self.ran_with.append(now)
-        return "decided"
-
-
 class _FakeRouter:
     def __init__(self):
         self.fetch = self._live_fetch
@@ -240,6 +243,27 @@ class _FakeRouter:
 class _FakeDashboard:
     def __init__(self, router):
         self.chain_router = router
+
+
+class _FakeApp:
+    def __init__(self):
+        self.ran_with: list[dt.datetime] = []
+        # §3.2: "reached through `dashboard.chain_router`" -- the app
+        # itself owns the dashboard `extract_targets` is handed, so an
+        # instance-level seam install on `targets.dashboard.chain_router`
+        # is visible through this same object, exactly as it would be on
+        # a real built `app.dashboard`.
+        self.dashboard = _FakeDashboard(router=_FakeRouter())
+
+    def run_once(self, now):
+        self.ran_with.append(now)
+        # If `boot` failed to replace the live router's fetch with the
+        # recorded adapter, this reaches `_FakeRouter._live_fetch` and
+        # raises -- the regression surface
+        # `test_boot_builds_frozen_at_the_boot_instant_and_installs_the_recorded_chain_fetch`
+        # guards.
+        selection = self.dashboard.chain_router.fetch(now)
+        return {"chain_selection": selection}
 
 
 class _FakeEngine:
@@ -260,7 +284,7 @@ def _extract_complete_targets(app) -> seams.SeamTargets:
     return seams.SeamTargets(
         app=app,
         engine=_FakeEngine(),
-        dashboard=_FakeDashboard(router=_FakeRouter()),
+        dashboard=app.dashboard,
         chain_selection_cls=dc.make_dataclass("ChainSelection", [("occ", str)]),
         chain_attempt_cls=dc.make_dataclass("ChainAttempt", [("source", str)]),
         bar_intraday_client=type("Bars", (), {"fetch": lambda self, **kw: []})(),
@@ -283,6 +307,18 @@ def _extract_complete_targets(app) -> seams.SeamTargets:
 
 
 def test_boot_builds_frozen_at_the_boot_instant_and_installs_the_recorded_chain_fetch():
+    """§4.2/§3.2: `boot` must install the recorded `chain_fetch` adapter
+    onto the arm's own `dashboard.chain_router` before the arm is ever
+    considered ready to run a cycle.
+
+    The mistake this guards against: `ArmRunner.boot` building the app and
+    probing seams, but never actually calling `seams.install_seams(...)`.
+    `_FakeApp.run_once` (like the real `run_once`, per §3.2) reaches
+    through `self.dashboard.chain_router.fetch(now)` -- if `boot` skipped
+    installing the seam, that call would still be `_FakeRouter._live_fetch`,
+    which raises `AssertionError`, rather than the recorded adapter this
+    test supplies.
+    """
     at = _at(6, 0, 16)
     runner = m.ArmRunner.boot(
         at=at,
@@ -298,7 +334,7 @@ def test_boot_builds_frozen_at_the_boot_instant_and_installs_the_recorded_chain_
     # if `boot` had failed to replace it -- proving the recorded adapter,
     # not a live client, answers.
     result = runner.run_cycle(at)
-    assert result.result == "decided"
+    assert result.result == {"chain_selection": "recorded-selection"}
 
 
 def test_a_missing_seam_was_replaced_by_a_live_client_at_boot():

@@ -204,14 +204,44 @@ def test_install_seams_raises_before_touching_anything_when_several_seams_are_mi
     """The same fail-closed contract, with more than one seam missing at
     once: `install_seams` must not install the seams that *are* present
     before discovering the ones that are not.
+
+    The mistake this guards against: reordering `install_seams` to install
+    every *present* seam before calling `probe.require()`. With several
+    seams missing, that still ends by raising `MissingSeamError` with the
+    same `.missing` set -- the exception alone can't tell the two orderings
+    apart. What it cannot hide is a seam that both (a) is present and (b)
+    has a recorded adapter: `bar_intraday_client` here. If installation
+    happened before the raise, its `.fetch` would already have been
+    overwritten with the recorded adapter by the time this test inspects
+    it, even though the segment as a whole is void.
     """
-    targets = seams.SeamTargets(app=_App(), build_fn=_build_fn, dashboard=_Dashboard())
+    original_bar_fetch = lambda **kw: []  # noqa: E731
+    bar_client = _BarClient("fetch", original_bar_fetch)
+    dashboard = _Dashboard()  # router=None: chain_router_fetch is missing
+    targets = seams.SeamTargets(
+        app=_App(),
+        build_fn=_build_fn,
+        dashboard=dashboard,
+        bar_intraday_client=bar_client,
+        # engine, chain_selection_cls, chain_attempt_cls, bar_daily_client,
+        # quote_client, spot_rotation, source_health, set_rates and
+        # broker_cls are all left unset: several more seams missing.
+    )
     probe = seams.probe_seams(targets)
     assert len(probe.missing) > 1
+    assert "bar_intraday_fetch" not in probe.missing  # this one IS present
+
+    adapters = seams.RecordedAdapters(bar_intraday_fetch=lambda **kw: "recorded-intraday")
 
     with pytest.raises(seams.MissingSeamError) as exc_info:
-        seams.install_seams(targets, seams.RecordedAdapters())
+        seams.install_seams(targets, adapters)
     assert set(exc_info.value.missing) == set(probe.missing)
+
+    # The property an exception alone cannot prove: a present-and-adapted
+    # seam was never touched just because it sorted before the missing
+    # ones in SEAM_NAMES.
+    assert targets.bar_intraday_client.fetch is original_bar_fetch
+    assert dashboard.chain_router is None
 
 
 # ================================================================ install
@@ -264,5 +294,25 @@ def test_build_dataclass_from_mapping_uses_only_the_classs_own_fields():
 
 
 def test_build_dataclass_from_mapping_rejects_a_non_dataclass():
-    with pytest.raises(TypeError):
-        seams.build_dataclass_from_mapping(_Router, {"x": 1})
+    """The explicit `dataclasses.is_dataclass(cls)` guard is what turns a
+    non-dataclass `cls` into this function's own, clearly-worded error.
+
+    The mistake: removing that guard. The old fixture (`_Router`, whose
+    `__init__` takes no arguments) happened to raise `TypeError` from
+    `_Router(**kwargs)` for an unrelated reason -- an unexpected keyword --
+    so an unqualified `pytest.raises(TypeError)` passed whether or not the
+    guard existed. This fixture's `__init__` accepts any keyword, so a
+    `cls(**kwargs)` call would succeed silently if ever reached; and the
+    assertion pins the guard's own message text, which
+    `dataclasses.fields()`'s unrelated "must be called with a dataclass
+    type or instance" TypeError (raised on the very next line if the guard
+    is gone, for a plain non-dataclass class) never produces. Only the
+    explicit guard's own raise can satisfy this test.
+    """
+
+    class _AcceptsAnyKeyword:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    with pytest.raises(TypeError, match=r"_AcceptsAnyKeyword.*is not a dataclass"):
+        seams.build_dataclass_from_mapping(_AcceptsAnyKeyword, {"x": 1})
