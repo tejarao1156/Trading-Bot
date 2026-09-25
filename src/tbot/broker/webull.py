@@ -257,6 +257,7 @@ __all__ = [
     "PROTECTIVE_ORDERS_KEY",
     "PROTECTIVE_ORDER_TYPE",
     "PROTECTIVE_TIME_IN_FORCE",
+    "PROTECTIVE_VENUE_BUDGET_LIMIT_60S",
     "UNSETTLED_ABSENT_CONFIRMATIONS",
     "UNSETTLED_REPEAT_EVERY",
     "VENUE",
@@ -620,6 +621,107 @@ hours after it that this process may not be running for; it does not protect an
 overnight gap after the venue has cancelled it. Nothing in this repository can
 fix that, and pretending otherwise would be the worse failure.
 """
+
+PROTECTIVE_VENUE_BUDGET_LIMIT_60S = 30
+"""Calls a single protective endpoint may make in a rolling 60 seconds.
+
+The sandbox figure (F2: "Orders — Trading/Query", fetched from
+``developer.webull.com/apis/docs/rate-limits.md``): 30 per endpoint per 60
+seconds per app key, and a 429 rejects the request outright, with repeated
+429s risking a temporary IP-level block. Production's own numbers are tighter
+on the endpoints that matter here -- open orders and order detail are 2 calls
+per 2 seconds -- which is exactly why this budget exists rather than a
+comment: a burst of *optional* calls (a trail ratchet's own confirmation read)
+must not be able to spend the room an *exit* needs on the same endpoint this
+same minute. Sandbox is the default because sandbox is what this adapter talks
+to; a production deployment passes its own tighter figure through
+``protective_venue_budget_limit_60s``.
+"""
+
+_VENUE_BUDGET_OPTIONAL_THRESHOLD = 0.70
+"""Share of an endpoint's rolling budget an optional call may still spend.
+
+Once at or past this, an optional (non risk-reducing) call refuses itself
+rather than being sent: "Optional calls (trail ratchets) are refused once an
+endpoint is >= 70% used." A risk-reducing call -- a cancel, a quantity-down
+replace, an exit's own confirmation -- never consults this at all.
+"""
+
+
+class _VenueBudget:
+    """A rolling 60-second call count per venue endpoint, kept so an
+    **optional** call can refuse itself before it spends the room a
+    **risk-reducing** one will need this same minute.
+
+    Named after the mistake it fixes: adding a genuine read-back confirmation
+    to the trailing-stop ratchet (see :meth:`WebullBroker.reprice_protection`,
+    ``confirm_by_detail``) means the ratchet now calls ``get_order_detail`` --
+    the exact endpoint an exit's own release also has to read, to confirm a
+    cancelled generation is truly gone (F13, DESIGN-exits-v2 §1.6). Production
+    limits that endpoint to 2 calls per 2 seconds. A ratchet that spent that
+    budget confirming a stop it was only ever going to *raise* would leave an
+    exit unable to confirm the cancel it needs to release the lot -- the exit
+    the position's actual money depends on, starved by an optimisation. Test:
+    ``test_a_trail_ratchet_spent_the_budget_an_exit_needed``.
+
+    Endpoints are named by the caller (``"detail"``, ``"replace"``, ...) and
+    tracked independently, because the venue's own limits are per endpoint
+    (F2): a ratchet's replace calls have nothing to do with an exit's cancel
+    calls, and only the endpoints an optional and a risk-reducing caller
+    actually share are worth this bookkeeping at all.
+
+    The clock is injected (``monotonic``), never ``time.monotonic`` read
+    directly, so a test can drive it without a real sixty seconds of wall
+    time -- the same pattern :class:`WebullBroker` already uses for its own
+    ``monotonic``.
+    """
+
+    def __init__(self, *, limit: int = PROTECTIVE_VENUE_BUDGET_LIMIT_60S,
+                window_s: float = 60.0,
+                monotonic: Callable[[], float] = time.monotonic) -> None:
+        self._limit = max(int(limit), 0)
+        self._window_s = float(window_s)
+        self._monotonic = monotonic
+        self._calls: dict[str, list[float]] = {}
+
+    def _prune(self, endpoint: str) -> list[float]:
+        now = self._monotonic()
+        calls = [t for t in self._calls.get(endpoint, ())
+                 if now - t < self._window_s]
+        self._calls[endpoint] = calls
+        return calls
+
+    def used_fraction(self, endpoint: str) -> float:
+        """How much of this endpoint's rolling budget is spent, 0.0 to 1.0+.
+
+        ``0.0`` when the limit is not a positive number: a budget of zero
+        cannot be "70% used" in any way that means anything, and reading it as
+        always-exhausted would refuse every optional call for ever rather than
+        the one cycle a real limit of zero would call for.
+        """
+        if self._limit <= 0:
+            return 0.0
+        return len(self._prune(endpoint)) / self._limit
+
+    def record(self, endpoint: str) -> None:
+        """One more call against ``endpoint``, counted from now."""
+        self._prune(endpoint).append(self._monotonic())
+
+    def allow(self, endpoint: str, *, risk_reducing: bool) -> bool:
+        """May a call against ``endpoint`` be made right now?
+
+        ``True`` unconditionally for a risk-reducing call -- a cancel, a
+        quantity-down replace, an exit's own confirmation -- because the venue
+        is never asked to hold back the one kind of call that can only reduce
+        what is at risk. ``True`` for an optional call only below
+        :data:`_VENUE_BUDGET_OPTIONAL_THRESHOLD` of this endpoint's rolling
+        budget, so a burst of ratchets backs off before it can starve
+        something that actually needed the room.
+        """
+        if risk_reducing:
+            return True
+        return self.used_fraction(endpoint) < _VENUE_BUDGET_OPTIONAL_THRESHOLD
+
 
 PROTECTIVE_ORDERS_KEY = "protective_orders_enabled"
 """The one config key that arms any of this. Off in ``DEFAULTS``.
@@ -997,6 +1099,28 @@ skipped read reported as an empty venue is a position declared naked, and the
 cure for naked is to place a sell on top of the one already resting.
 """
 
+_ADOPTION_PRECEDENCE = (
+    ProtectionState.WORKING,
+    ProtectionState.FILLED,
+    ProtectionState.UNKNOWN,
+    ProtectionState.TERMINAL,
+    ProtectionState.NONE,
+)
+"""Which reading wins when :meth:`WebullBroker.adopt_protection` scans several
+generations of one position's standing sell.
+
+``WORKING`` first: that is the order actually resting, and finding it is the
+whole point of the scan. ``FILLED`` next: the position closed, which
+outranks a *different* generation reading ``NONE`` -- a generation that was
+never placed says nothing about one that filled and left the open book.
+``UNKNOWN`` before ``TERMINAL`` and ``NONE`` for the same reason
+``base._PROTECTION_PRECEDENCE`` puts it ahead of a finished reading for one
+row: a generation this scan could not read might be the one that is resting,
+and the answer that must never come out of a scan holding an unreadable
+generation is "nothing is resting anywhere". Only when every generation
+genuinely answers ``NONE`` or ``TERMINAL`` does the scan return one of those.
+"""
+
 
 class WebullBroker(Broker):
     """Webull, behind the same interface the simulator implements.
@@ -1026,6 +1150,7 @@ class WebullBroker(Broker):
         commission_per_contract: float | None = None,
         venue_fee_per_contract: float | None = None,
         protective_orders_enabled: bool = False,
+        protective_venue_budget_limit_60s: int = PROTECTIVE_VENUE_BUDGET_LIMIT_60S,
         orders: Any = None,
         clock: Callable[[], dt.datetime] | None = None,
         monotonic: Callable[[], float] = time.monotonic,
@@ -1073,6 +1198,22 @@ class WebullBroker(Broker):
         else -- keeps the behaviour it had. ``app.build`` passes
         :func:`protective_orders_armed` of the loaded config, which is the only
         place the operator's switch is read.
+        """
+
+        self._venue_budget = _VenueBudget(
+            limit=protective_venue_budget_limit_60s, monotonic=monotonic)
+        """Rolling per-endpoint call counts, shared by every optional and
+        risk-reducing protective call this adapter makes. See
+        :class:`_VenueBudget`.
+        """
+
+        self._last_open_rows: list[Mapping[str, Any]] | None = None
+        self._last_open_rows_ok: bool = False
+        self._last_open_rows_at: dt.datetime | None = None
+        """The most recent open-order list this process has read, cached so a
+        cycle serving several positions can read it once. See
+        :meth:`last_open_rows`, and the mistake this fixes:
+        ``test_the_open_order_list_was_read_once_per_position_per_cycle``.
         """
 
         self._protective_filled: set[str] = set()
@@ -2044,7 +2185,7 @@ class WebullBroker(Broker):
     # exactly the moment it decided things were going badly.
     def protect(self, occ_symbol: str, quantity: int, opened_at: dt.datetime,
                 stop_price: float | None,
-                limit_price: float | None) -> Protection:
+                limit_price: float | None, *, gen: int = 0) -> Protection:
         """Place the standing sell and **leave it working at the venue**.
 
         The opposite of :meth:`submit`, in its own words: ``submit`` "places,
@@ -2079,8 +2220,16 @@ class WebullBroker(Broker):
         placing a second one, and the next cycle's read of the open book settles
         it. Raising instead would take down the in-process exits that are the
         only protection there is while this one is being established.
+
+        ``gen`` names which **generation** of this position's standing sell is
+        being placed -- 0 for the first one, advancing by one on every later
+        placement (never on a ratchet: see
+        :func:`tbot.broker.base.protective_client_order_id`). The caller owns
+        the counter; this method only digests whatever it is given. Defaulted
+        to 0 so every construction that predates the generation -- and every
+        caller that only ever places once -- keeps the id it always computed.
         """
-        coid = protective_client_order_id(self.venue, occ_symbol, opened_at)
+        coid = protective_client_order_id(self.venue, occ_symbol, opened_at, gen)
         # Computed before the switch is consulted, so a naive `opened_at` raises
         # whether the feature is armed or not. The id digests the *spelling* of
         # that stamp; an unzoned one read back as Eastern gives one position two
@@ -2108,7 +2257,20 @@ class WebullBroker(Broker):
                       "longer owns",
                 state=ProtectionState.FILLED)
 
-        standing = self.protection_state(occ_symbol, opened_at)
+        # ONE read of the open book serves both questions below. This used to
+        # be two separate `list_order_open` round trips inside one `protect()`
+        # call -- `protection_state` made its own, unsupplied, and then this
+        # method made a second for the backstop -- which meant the open-order
+        # list was read once *per position, per method call* rather than once
+        # per cycle: `reconcile` already reads it once for the whole cycle
+        # (see `last_open_rows`), and `_arm_protection` calling `protect` for
+        # N new positions on one cycle would cost N-1 calls nobody needed,
+        # against a production limit of 2 calls per 2 seconds on this exact
+        # endpoint (F2). Test:
+        # `test_the_open_order_list_was_read_once_per_position_per_cycle`.
+        rows, read_ok = self._read_open_rows()
+        standing = self.protection_state(occ_symbol, opened_at, open_rows=rows,
+                                         gen=gen)
         if not standing.may_place:
             log.info("webull: no standing sell placed for %s; the venue says "
                      "%s", coid, standing.state)
@@ -2117,24 +2279,24 @@ class WebullBroker(Broker):
         # THE BACKSTOP, and it is not redundant with the check above.
         #
         # `protection_state` matches the venue's open orders on our client order
-        # id, which is a digest of `protect|{venue}|{occ}|{opened_at}`. Matching
-        # on it is matching on a *spelling*, and two things defeat a spelling:
-        # the same instant handed in as `11:00-04:00` and `15:00+00:00` digests
-        # to two different ids, and a row carrying our own id under a field name
-        # outside `_PROTECTION_ID_FIELDS` reads as no match at all. Either one
-        # yields state NONE, may_place True, and a second full-size sell against
-        # a position that can only be sold once.
+        # id, which is a digest of `protect|{venue}|{occ}|{opened_at}|g{gen}`.
+        # Matching on it is matching on a *spelling*, and two things defeat a
+        # spelling: the same instant handed in as `11:00-04:00` and
+        # `15:00+00:00` digests to two different ids, and a row carrying our
+        # own id under a field name outside `_PROTECTION_ID_FIELDS` reads as no
+        # match at all. Either one yields state NONE, may_place True, and a
+        # second full-size sell against a position that can only be sold once.
         #
         # Two resting sells on a one-lot is a naked short this codebase cannot
         # close -- `Portfolio.apply_fill` refuses the second sale, so the venue
         # and the book diverge permanently and silently. It is the failure that
         # killed all four designs considered before this one, and it must not
-        # depend on getting a field name right.
+        # depend on getting a field name right. Test:
+        # `test_two_resting_sells_on_one_lot_went_short`.
         #
         # So this asks the cruder question no spelling can dodge, and it is
         # deliberately asymmetric: a false positive costs one skipped protective
         # order and is reported; a false negative is a naked short.
-        rows, read_ok = self._read_open_rows()
         resting = resting_sell_on(occ_symbol, rows, ok=read_ok)
         if resting is None:
             return self._protective_refusal(
@@ -2175,7 +2337,8 @@ class WebullBroker(Broker):
 
     def reprice_protection(self, occ_symbol: str, opened_at: dt.datetime,
                            stop_price: float | None,
-                           limit_price: float | None) -> Protection:
+                           limit_price: float | None, *, gen: int = 0,
+                           confirm_by_detail: bool = False) -> Protection:
         """Ratchet the resting stop, **and leave the order working**.
 
         Like :meth:`protect` and unlike :meth:`submit`, this returns a WORKING
@@ -2208,8 +2371,33 @@ class WebullBroker(Broker):
           restored the original size would be selling contracts the account no
           longer owns. ``ProtectionState.WORKING`` covers a partial fill, so
           there is no way to tell the two apart from a status word alone.
+
+        ``confirm_by_detail``, off by default so every existing caller keeps
+        the behaviour it had, asks for a genuine **read-back** of the result
+        rather than trusting the replace call's own response body.
+
+        **The mistake this guards, named for the test that catches it:**
+        ``test_a_replace_was_confirmed_on_the_http_status_alone``. A REST
+        ``replace`` response that comes back HTTP 200 with a body that merely
+        *echoes* the request is not evidence the amend was actually applied --
+        F4 states plainly that whether replace even changes an option
+        stop-limit's price fields has never been measured. Trusting that echo
+        as the new resting state would report a stop as raised when the venue
+        may have silently kept the old one. With ``confirm_by_detail=True``
+        this method, once the replace call itself succeeds, asks a second and
+        genuinely independent question -- :meth:`protective_order_detail`,
+        Path 2 in the design's terms -- and returns *that* answer rather than
+        the echo. A read-back that could not be made (the shared endpoint
+        budget is tight, or the read itself fails) comes back ``UNKNOWN``
+        rather than falling back to the untrusted echo, because an unconfirmed
+        ratchet is exactly the case the next cycle's open-list read exists to
+        settle.
+
+        Left off, the echoed reading is still returned, exactly as before --
+        this parameter is additive, and wiring a caller to set it is future
+        work for the engine, not this adapter.
         """
-        coid = protective_client_order_id(self.venue, occ_symbol, opened_at)
+        coid = protective_client_order_id(self.venue, occ_symbol, opened_at, gen)
         if not self._protective_enabled:
             return self._disarmed(coid)
 
@@ -2222,7 +2410,7 @@ class WebullBroker(Broker):
         except BrokerError as exc:
             return self._protective_refusal(coid, str(exc))
 
-        standing = self.protection_state(occ_symbol, opened_at)
+        standing = self.protection_state(occ_symbol, opened_at, gen=gen)
         if not standing.is_protected:
             log.info("webull: nothing to reprice under %s; the venue says %s",
                      coid, standing.state)
@@ -2261,10 +2449,22 @@ class WebullBroker(Broker):
                       "amended, unchanged, or gone.",
                       coid, type(exc).__name__, exc)
             return self._reading(coid, ProtectionState.UNKNOWN)
-        return self._protection_from_answer(resp, coid, "replace")
+        echoed = self._protection_from_answer(resp, coid, "replace")
+        if not confirm_by_detail:
+            return echoed
+        # The replace call itself answered -- but not with evidence, only with
+        # an echo. `_protective_order_detail_by_id` is a second, independent
+        # question, on a different endpoint (Path 2), and it is what this
+        # method actually trusts. `risk_reducing=False`: a ratchet is optional,
+        # so it is the caller this shared budget is allowed to refuse -- an
+        # exit's own confirmation, always `risk_reducing=True`, is never held
+        # back by it. See `_VenueBudget` and
+        # `test_a_trail_ratchet_spent_the_budget_an_exit_needed`.
+        return self._protective_order_detail_by_id(coid, risk_reducing=False)
 
     def release_protection(self, occ_symbol: str,
-                           opened_at: dt.datetime) -> Protection:
+                           opened_at: dt.datetime, *,
+                           gen: int = 0) -> Protection:
         """Withdraw the standing sell, and say so only once the venue agrees.
 
         Called when this process means to close the position itself. The order
@@ -2280,12 +2480,18 @@ class WebullBroker(Broker):
         Never cancels on ``UNKNOWN``. A cancel sent on no evidence is bad
         enough; the caller reading the answer as "unprotected, free to sell" is
         worse.
+
+        This is the **armed** release, gated on ``protective_orders_enabled``
+        like every other method here. See :meth:`cancel_protective` for the
+        one that is not -- a cancel only ever reduces risk, so it must still be
+        possible to withdraw an order this adapter placed while it was armed
+        even after the switch has since been turned off.
         """
-        coid = protective_client_order_id(self.venue, occ_symbol, opened_at)
+        coid = protective_client_order_id(self.venue, occ_symbol, opened_at, gen)
         if not self._protective_enabled:
             return self._disarmed(coid)
 
-        standing = self.protection_state(occ_symbol, opened_at)
+        standing = self.protection_state(occ_symbol, opened_at, gen=gen)
         if not standing.is_protected:
             return standing
         try:
@@ -2296,12 +2502,69 @@ class WebullBroker(Broker):
                       "not be sold on this cycle",
                       coid, type(exc).__name__, exc)
             return self._reading(coid, ProtectionState.UNKNOWN)
-        confirmed = self.protection_state(occ_symbol, opened_at)
+        confirmed = self.protection_state(occ_symbol, opened_at, gen=gen)
         if confirmed.is_protected:
             log.warning("webull: the standing sell %s was asked to cancel and "
                         "the venue still reports it %s; the position is not "
                         "free to sell yet", coid, confirmed.state)
         return confirmed
+
+    def cancel_protective(self, occ_symbol: str, opened_at: dt.datetime, *,
+                          gen: int = 0) -> Protection:
+        """Withdraw one generation of a standing sell, **even while disarmed**.
+
+        Named after the mistake it fixes:
+        ``test_a_disarmed_adapter_could_not_withdraw_its_own_stop``. Every
+        other protective method opens with ``if not self._protective_enabled:
+        return self._disarmed(coid)`` -- a no-op, on purpose, because *placing*
+        a standing sell is exactly the action the switch exists to gate. Before
+        this method existed, :meth:`release_protection` opened the same way,
+        which meant turning the switch off did not withdraw a single order:
+        anything already resting from an earlier armed session stayed exactly
+        where it was, covered only until its DAY order expired at the close,
+        naked from the next session on, and there was nothing in the log to
+        say so -- (DESIGN-exits-v2 §1.9): "the switch-off path only makes
+        exits wait on an orphan and nothing ever withdraws it."
+
+        A cancel can only ever reduce what is at risk, so it is the one
+        protective action that must work whether the switch is on or off.
+        This method therefore reads and writes the venue directly, bypassing
+        :meth:`protection_state` and :meth:`release_protection`'s own switch
+        check, but keeps every other safeguard those methods hold: it never
+        cancels on an unreadable book, and it confirms the cancel against a
+        fresh read before saying so, the same asymmetry
+        :meth:`release_protection` uses armed.
+        """
+        coid = protective_client_order_id(self.venue, occ_symbol, opened_at, gen)
+        standing = self._protection_by_id_ignoring_switch(coid)
+        if not standing.is_protected:
+            return standing
+        try:
+            self._api().cancel_order(self._account_id, coid)
+        except Exception as exc:
+            log.error("webull: the standing sell %s could not be withdrawn "
+                      "while disarmed (%s: %s); it may still be resting",
+                      coid, type(exc).__name__, exc)
+            return self._reading(coid, ProtectionState.UNKNOWN)
+        confirmed = self._protection_by_id_ignoring_switch(coid)
+        if confirmed.is_protected:
+            log.warning("webull: %s was asked to cancel while disarmed and the "
+                        "venue still reports it %s", coid, confirmed.state)
+        return confirmed
+
+    def _protection_by_id_ignoring_switch(self, coid: str) -> Protection:
+        """One fresh reading of ``coid``, regardless of the switch.
+
+        The primitive :meth:`cancel_protective` is built on. It duplicates the
+        two lines of :meth:`protection_state`'s body that read the venue,
+        rather than calling that method, because :meth:`protection_state`
+        computes the id itself from ``(occ_symbol, opened_at, gen)`` and opens
+        with the switch check this one method must not have.
+        """
+        read_at = self.now()
+        rows, ok = self._read_open_rows()
+        return self._latch(protection_from_rows(
+            coid, rows, read_at, ok, venue=self.venue))
 
     def resting_sell_on_contract(self, occ_symbol: str) -> bool | None:
         """Is the venue holding **any** sell against this contract, by any id?
@@ -2328,15 +2591,77 @@ class WebullBroker(Broker):
         rows, ok = self._read_open_rows()
         return resting_sell_on(occ_symbol, rows, ok=ok)
 
+    def lot_is_clear(self, occ_symbol: str, opened_at: dt.datetime, *,
+                     max_gen: int = 0, open_rows: Any = _UNSUPPLIED,
+                     risk_reducing: bool = True) -> bool | None:
+        """Is it safe to say **nothing of ours** rests on this lot -- by
+        *both* read paths, not one?
+
+        Named after the mistake it fixes:
+        ``test_the_two_read_paths_disagreed_and_the_lot_was_called_clear``.
+        The design's own words for this question (DESIGN-exits-v2 §1.6):
+        '"The lot is clear" requires both of these: every live generation
+        reports CANCELLED, FILLED or EXPIRED on path 2; and
+        ``resting_sell_on`` on a *fresh* path-1 read returns ``False``.' A
+        caller that asked only :meth:`resting_sell_on_contract` (path 1, the
+        open-order list) would call the lot clear the moment a cancelled
+        generation drops off that list -- which can happen before the venue's
+        order-detail endpoint (path 2) has caught up, on the 9/21 evidence
+        this design is built against (F6): three ``STOP_LOSS_LIMIT`` orders the
+        venue reported ``unknown`` for 22+ consecutive cycles while path 2
+        still resolved them. Selling into a "clear" lot that path 2 still
+        calls ``WORKING`` is exactly the naked-short risk every other method
+        in this file exists to refuse.
+
+        Returns ``True`` only when path 1 answers ``False`` (nothing of ours
+        resting, by contract) **and** every generation ``0..max_gen`` answers
+        something other than ``WORKING`` on path 2. Returns ``False`` when
+        either path says something is resting, or the two paths disagree in a
+        way that cannot license a sell. Returns ``None`` when either path
+        could not be read at all -- never a guess in the reassuring direction.
+
+        ``risk_reducing`` governs only the path-2 calls this makes (path 1 is
+        never budget-gated: it is `reconcile`'s own read or a fresh one, never
+        optional). Defaulted ``True`` because the caller of this method is, by
+        construction, an exit deciding whether it may finally sell -- exactly
+        the risk-reducing case :class:`_VenueBudget` never refuses.
+        """
+        if open_rows is _UNSUPPLIED:
+            rows, ok = self._read_open_rows()
+        else:
+            rows, ok = open_rows, open_rows is not None
+        path1 = resting_sell_on(occ_symbol, rows, ok=ok)
+        if path1 is None:
+            return None
+        if path1:
+            return False
+        for gen in range(max(int(max_gen), 0) + 1):
+            reading = self.protective_order_detail(
+                occ_symbol, opened_at, gen=gen, risk_reducing=risk_reducing)
+            if reading.state is ProtectionState.WORKING:
+                return False
+            if reading.state is ProtectionState.UNKNOWN:
+                return None
+        return True
+
     def protection_state(self, occ_symbol: str, opened_at: dt.datetime,
-                         open_rows: Any = _UNSUPPLIED) -> Protection:
+                         open_rows: Any = _UNSUPPLIED, *,
+                         gen: int = 0) -> Protection:
         """What the venue says about this position's standing sell, right now.
 
         ``open_rows`` is the cycle's already-read ``list_order_open`` rows, so
         one round trip serves every open position rather than one each. Omit it
-        and this reads the venue itself. Pass ``None`` to say a read was
-        attempted or skipped and did not answer -- which is ``UNKNOWN``, and is
-        emphatically not the empty list.
+        and this reads the venue itself -- and that read is cached; see
+        :meth:`last_open_rows`. Pass ``None`` to say a read was attempted or
+        skipped and did not answer -- which is ``UNKNOWN``, and is emphatically
+        not the empty list.
+
+        ``gen`` names which generation of the standing sell is being asked
+        about. Defaulted to 0, the same as every other protective method, so
+        an unmodified caller asks the same question it always did. A caller
+        that does not know which generation is currently resting -- the
+        situation right after a restart -- wants :meth:`adopt_protection`
+        instead, which asks this same question across a range of generations.
 
         This reads the **open** book, which has one consequence that has to be
         said rather than discovered: a protection that has filled leaves the
@@ -2351,7 +2676,7 @@ class WebullBroker(Broker):
         close on its own, and ``reconcile`` skips that read when the cycle budget
         is short.
         """
-        coid = protective_client_order_id(self.venue, occ_symbol, opened_at)
+        coid = protective_client_order_id(self.venue, occ_symbol, opened_at, gen)
         if not self._protective_enabled:
             return self._disarmed(coid)
 
@@ -2362,6 +2687,70 @@ class WebullBroker(Broker):
             rows, ok = open_rows, open_rows is not None
         return self._latch(protection_from_rows(
             coid, rows, read_at, ok, venue=self.venue))
+
+    def adopt_protection(self, occ_symbol: str, opened_at: dt.datetime, *,
+                         max_gen: int = 8,
+                         open_rows: Any = _UNSUPPLIED) -> Protection:
+        """Find this position's standing sell **without already knowing which
+        generation is resting** -- the question a restart asks.
+
+        Named after the mistake it fixes:
+        ``test_a_restarted_process_could_not_find_its_own_second_generation_stop``.
+        Before generations existed there was only ever one id to ask about, so
+        asking :meth:`protection_state` with no arguments beyond the position
+        was always the right question. With F3 fixed by giving every placement
+        its own id (`base.protective_client_order_id`'s ``gen``), that stops
+        being true: a process that crashed after its own ratchet-then-cancel
+        replaced generation 0 with generation 1 restarts holding only the
+        position's ``opened_at`` from the ledger, with no record yet of which
+        generation is actually resting (that record is the engine's
+        ``order_events`` write-ahead, not this adapter's). Asking about
+        generation 0 alone reads CANCELLED -- true, and also the wrong
+        question -- concludes the lot is naked, and is one :meth:`protect`
+        call away from a second live sell beside the generation 1 stop that
+        was resting the whole time.
+
+        So this asks about every generation from 0 up to ``max_gen`` against
+        **one** shared read of the open book (never one read per generation:
+        that would reintroduce the mistake
+        :meth:`protect`'s own fix guards), and returns the most informative
+        answer across all of them, in this order: any generation reporting
+        ``WORKING`` wins outright, because that is the order actually resting.
+        Failing that, ``FILLED`` outranks everything else not resting, because
+        it means the position closed rather than that nothing was ever placed.
+        ``UNKNOWN`` outranks ``TERMINAL`` and ``NONE``, the same asymmetry
+        :data:`tbot.broker.base._PROTECTION_PRECEDENCE` uses for one row: an
+        unreadable generation might be the one that is resting, and the
+        answer that must never come out of this scan is "nothing is there"
+        when one generation could not be read. Only when every generation
+        genuinely answers ``NONE`` or ``TERMINAL`` does this return one of
+        those -- correctly saying the lot needs a fresh placement.
+
+        ``max_gen`` is a scan bound, not a claim about how many generations
+        exist; the engine's own ``order_events`` count (out of this adapter's
+        scope) is the authoritative source once it is wired in. 8 is far past
+        anything one DAY session's worth of ratchets and cancel/replace cycles
+        should ever produce.
+        """
+        placeholder = protective_client_order_id(self.venue, occ_symbol,
+                                                  opened_at, 0)
+        if not self._protective_enabled:
+            return self._disarmed(placeholder)
+        if open_rows is _UNSUPPLIED:
+            rows, ok = self._read_open_rows()
+        else:
+            rows, ok = open_rows, open_rows is not None
+        if not ok or rows is None:
+            return self._reading(placeholder, ProtectionState.UNKNOWN)
+
+        readings = [self.protection_state(occ_symbol, opened_at,
+                                          open_rows=rows, gen=g)
+                   for g in range(max(int(max_gen), 0) + 1)]
+        for state in _ADOPTION_PRECEDENCE:
+            for reading in readings:
+                if reading.state is state:
+                    return reading
+        return readings[-1]
 
     # --------------------------------------------------- the protective plumbing
     def _protective_payload(self, contract: Mapping[str, str], coid: str,
@@ -2503,6 +2892,29 @@ class WebullBroker(Broker):
             return None
         return stop_px, limit_px
 
+    def last_open_rows(self) -> tuple[list[Mapping[str, Any]] | None, bool]:
+        """The most recent open-order list this process has read. Never a
+        fresh call.
+
+        Written by :meth:`_read_open_rows` (every path through this adapter
+        that reads the open book) and by :meth:`reconcile`'s own read of it,
+        so this always reflects the latest attempt regardless of which method
+        made it. Path 1 in the design's terms (DESIGN-exits-v2 §1.6):
+        ``reconcile`` already reads ``list_order_open`` once a cycle, and a
+        caller that wants to ask :meth:`protection_state` about several
+        positions on the same cycle passes ``last_open_rows()[0]`` as
+        ``open_rows`` to each one, rather than triggering a fresh read per
+        position. See :meth:`protect`'s own fix for the mistake this exists to
+        stop repeating,
+        ``test_the_open_order_list_was_read_once_per_position_per_cycle``.
+
+        ``(None, False)`` before anything has ever read the open book, which
+        is the same shape a failed read leaves behind: a caller must not read
+        the absence of a cache as an empty venue any more than it may read a
+        failed call that way.
+        """
+        return self._last_open_rows, self._last_open_rows_ok
+
     def _read_open_rows(self) -> tuple[list[Mapping[str, Any]] | None, bool]:
         """The venue's open orders, or ``(None, False)``. Never an empty list.
 
@@ -2511,16 +2923,26 @@ class WebullBroker(Broker):
         thing that is worse here: an unreadable venue read as an unprotected
         position produces a second standing sell against a position that already
         has one.
+
+        Every call, success or failure, updates :meth:`last_open_rows`'s cache
+        -- this is the one place besides :meth:`reconcile` itself that reads
+        this endpoint, so it is the one place besides ``reconcile`` that has to
+        keep the cache honest.
         """
         try:
-            return self._order_rows(self._body(
-                self._api().list_order_open(self._account_id))), True
+            rows = self._order_rows(self._body(
+                self._api().list_order_open(self._account_id)))
         except Exception as exc:
             log.error("webull: the venue's open orders could not be read while "
                       "checking a standing sell (%s: %s); the answer is UNKNOWN, "
                       "which places, amends and cancels nothing",
                       type(exc).__name__, exc)
+            self._last_open_rows, self._last_open_rows_ok = None, False
+            self._last_open_rows_at = self.now()
             return None, False
+        self._last_open_rows, self._last_open_rows_ok = rows, True
+        self._last_open_rows_at = self.now()
+        return rows, True
 
     def _protection_from_answer(self, resp: Any, coid: str,
                                 what: str) -> Protection:
@@ -2558,6 +2980,79 @@ class WebullBroker(Broker):
             log.error("webull: the %s of %s answered about order %s instead; "
                       "nothing is claimed about ours", what, coid, named)
             return unknown
+        return self._latch(protection_from_rows(
+            coid, [{**row, "client_order_id": coid}], self.now(), True,
+            venue=self.venue))
+
+    def protective_order_detail(self, occ_symbol: str, opened_at: dt.datetime,
+                                *, gen: int = 0,
+                                risk_reducing: bool = False) -> Protection:
+        """Path 2: read one generation's standing sell **straight from the
+        venue, by its own id**, on ``get_order_detail`` -- never by trusting
+        the response body of whatever call last touched it.
+
+        This is the genuine read-back :meth:`reprice_protection`'s
+        ``confirm_by_detail`` uses, and it is exposed on its own because the
+        design's §1.6 needs it for a second purpose too: confirming, one
+        generation at a time, that a cancelled order is truly gone before an
+        exit may sell (see :meth:`lot_is_clear`).
+
+        ``risk_reducing`` decides whether this call may be refused for budget.
+        The venue's own limits put ``get_order_detail`` and
+        ``list_order_open`` at 2 calls per 2 seconds in production (F2) --
+        the tightest bucket this adapter touches -- and it is the same
+        endpoint an optional ratchet confirmation and a risk-reducing exit
+        confirmation would otherwise compete for. ``False`` (the default, for
+        a ratchet) consults :class:`_VenueBudget` and refuses -- returning
+        ``UNKNOWN`` without making the call -- once the endpoint is at or past
+        70% used. ``True`` (for an exit's own confirmation, via
+        :meth:`lot_is_clear`) is never refused: see
+        ``test_a_trail_ratchet_spent_the_budget_an_exit_needed``.
+
+        Never raises. A read that failed, or a body that named a different
+        order, is ``UNKNOWN`` -- the same rule :meth:`_protection_from_answer`
+        follows, because this is exactly that same kind of question asked on
+        a different endpoint.
+        """
+        coid = protective_client_order_id(self.venue, occ_symbol, opened_at, gen)
+        return self._protective_order_detail_by_id(
+            coid, risk_reducing=risk_reducing)
+
+    def _protective_order_detail_by_id(self, coid: str, *,
+                                       risk_reducing: bool) -> Protection:
+        if not self._venue_budget.allow("detail", risk_reducing=risk_reducing):
+            log.warning(
+                "webull: the order-detail budget for %s is at or past its "
+                "optional threshold; this confirmation is deferred rather "
+                "than spending room an exit's own confirmation may need this "
+                "same minute", coid)
+            return self._reading(coid, ProtectionState.UNKNOWN)
+        try:
+            resp = self._api().get_order_detail(self._account_id, coid)
+        except Exception as exc:
+            log.error("webull: order detail for %s could not be read (%s: "
+                      "%s); the answer is UNKNOWN", coid, type(exc).__name__,
+                      exc)
+            return self._reading(coid, ProtectionState.UNKNOWN)
+        self._venue_budget.record("detail")
+        try:
+            body = self._body(resp)
+        except Exception as exc:
+            log.error("webull: order detail for %s was not readable (%s: %s)",
+                      coid, type(exc).__name__, exc)
+            return self._reading(coid, ProtectionState.UNKNOWN)
+        rows = self._order_rows(body)
+        if len(rows) != 1:
+            log.warning("webull: order detail for %s answered with %d order "
+                        "rows; the state is UNKNOWN until the open book is "
+                        "read", coid, len(rows))
+            return self._reading(coid, ProtectionState.UNKNOWN)
+        row = rows[0]
+        named = _deep_text(row, _CLIENT_ID_FIELDS)
+        if named is not None and named.strip().lower() != coid.lower():
+            log.error("webull: order detail for %s answered about order %s "
+                      "instead; nothing is claimed about ours", coid, named)
+            return self._reading(coid, ProtectionState.UNKNOWN)
         return self._latch(protection_from_rows(
             coid, [{**row, "client_order_id": coid}], self.now(), True,
             venue=self.venue))
@@ -2734,22 +3229,38 @@ class WebullBroker(Broker):
         endpoint on 2026-09-14, and the SDK's own docstring says it is "currently
         supported only for Webull HK". A call that is known to fail is not
         diligence.
+
+        **This is Path 1** (DESIGN-exits-v2 §1.6): its own ``list_order_open``
+        read is cached as :meth:`last_open_rows`, so a caller asking
+        :meth:`protection_state` about several positions on this same cycle
+        can pass that cache in as ``open_rows`` rather than triggering a fresh
+        read per position -- see
+        ``test_the_open_order_list_was_read_once_per_position_per_cycle``. The
+        cache holds only this call's own open-order rows, never the merged
+        open-plus-history list built below: history is where a *filled* order
+        shows up, and mixing it into what ``protection_state`` reads would
+        read a filled order as still resting.
         """
         api = self._api()
         rows: list[Mapping[str, Any]] = []
         history_ok = False
         try:
-            rows.extend(self._order_rows(
-                self._body(api.list_order_open(self._account_id))))
+            open_rows = self._order_rows(
+                self._body(api.list_order_open(self._account_id)))
         except Exception as exc:
             # Evidence, taken on the way past. A reconcile that cannot read the
             # venue's open orders is the same round trip `health` makes, and
             # letting it raise without recording what it saw would leave the
             # halt deciding on a reading older than the failure it is about.
+            self._last_open_rows, self._last_open_rows_ok = None, False
+            self._last_open_rows_at = self.now()
             self._note_health(False, f"reconcile: {type(exc).__name__}: {exc}")
             raise BrokerError(
                 f"webull: the venue's open orders could not be read: "
                 f"{type(exc).__name__}: {exc}") from exc
+        self._last_open_rows, self._last_open_rows_ok = open_rows, True
+        self._last_open_rows_at = self.now()
+        rows.extend(open_rows)
         self._note_health(True, "reconcile read the venue's open orders")
         if self._cycle_budget_s >= RECONCILE_HISTORY_BUDGET_S:
             try:
