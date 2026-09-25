@@ -612,8 +612,14 @@ def test_a_retry_after_an_unknown_outcome_does_not_become_a_second_order(ladder,
     # had never heard of it. The next cycle's reconcile finds it and books it
     # under the very key the lost submit would have used -- which is why the
     # entry above is still one order and not two.
+    #
+    # Qualified by the fill's own quantity (`:1`), not the bare
+    # "...#0:0": `Portfolio.apply_order` and `Engine._book_discovered` both
+    # book under `"{key}:{leg}:{quantity:g}"` (REST2-1, survivor 101), so a
+    # key asserted without the qualifier is asserting a shape nothing writes
+    # any more.
     assert eng.portfolio.has_fill(
-        "entry|2026-09-03|TSLA260918C00380000:buy:1|1|1.42#0:0"), \
+        "entry|2026-09-03|TSLA260918C00380000:buy:1|1|1.42#0:0:1"), \
         "the lost fill was never booked"
 
 

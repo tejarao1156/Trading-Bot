@@ -212,8 +212,8 @@ def test_the_backfill_never_overwrites_a_limit_the_writer_already_stored(
         "the backfill claimed to recover a limit that was already decided")
     assert residual_state(conn) == before
     rows = {r["fill_key"]: r for r in fill_residuals(conn)}
-    assert rows["discovered:0"]["limit"] is None
-    assert rows["placed:0"]["limit"] == pytest.approx(1.81)
+    assert rows["discovered:0:1"]["limit"] is None
+    assert rows["placed:0:1"]["limit"] == pytest.approx(1.81)
 
 
 def test_a_reconciled_order_in_the_payload_is_not_backfilled_from_its_placeholder(

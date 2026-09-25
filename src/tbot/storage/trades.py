@@ -42,7 +42,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from tbot.broker.base import VENUE_UNKNOWN, Fill, PlacedOrder
+from tbot.broker.base import VENUE_UNKNOWN, Fill, PlacedOrder, booked_delta
 from tbot.compute.timeto import market_date
 from tbot.storage.db import (
     NO_CANDIDATE,
@@ -323,22 +323,62 @@ def record_order(conn: sqlite3.Connection, order: PlacedOrder, *,
                  order.venue),
             )
             limit_price = limit_placed_by_us(order)
-            # The key each fill was booked under. The submit path books
-            # "{idempotency_key}:{leg}", and so does this by default. Venue
-            # discovery books a cumulative's *delta* under
-            # "{base}:{leg}:{cumulative}" and says so on the order
-            # (`engine.DiscoveredBooking.fill_keys`); writing its fills under
-            # the unqualified key dropped a remainder's row onto the partial's
-            # and made a replay unable to rebuild the book. `None` is a leg
-            # that booking did not apply, and nothing is written for it.
+            # The key each fill was booked under, and the quantity filed
+            # beside it. `Portfolio.apply_order` books the submit path under
+            # "{idempotency_key}:{leg}:{cumulative:g}" -- qualified by the
+            # leg's cumulative fill quantity, so a later, larger cumulative on
+            # the same leg is a different key rather than a silent collision
+            # (BLIND-RUN-REST2, survivor 101) -- and this writer has to
+            # compute the identical key for the identical fill, or the two
+            # disagree about what "already booked" means the moment a restart
+            # replays this row through `rebuild_portfolio`: the book would
+            # hold the qualified key in memory, the ledger the bare one, and a
+            # rebuilt portfolio applying the same order again would neither
+            # recognise the old fill as booked (double-booking a re-applied
+            # fill) nor let a genuinely larger cumulative through (dropping a
+            # remainder) -- the two are compared as strings and must match by
+            # construction, not by convention.
+            #
+            # **The row stores the delta, not the raw cumulative.** A venue's
+            # fill carries the cumulative filled quantity for its leg
+            # (`WebullBroker._fills_from_row`), so writing it as-is under a
+            # cumulative-qualified key means a second row for the same order,
+            # at a larger cumulative, records that whole larger number again --
+            # `rebuild_portfolio` sums every row's `qty` unconditionally, so
+            # 1-of-2 then 2-of-2 would replay as 3. `broker.base.booked_delta`
+            # is asked the same question `Portfolio.apply_order` asks of the
+            # in-memory book, here against this ledger's own already-written
+            # keys for the base, so a bare pre-qualifier row (every fill on
+            # record before this qualifier existed) is read as the whole
+            # cumulative then known and only a genuinely new remainder is
+            # written. Venue discovery already stores its delta this way and
+            # says so on the order (`engine.DiscoveredBooking.fill_keys`);
+            # writing its fills under the unqualified key dropped a
+            # remainder's row onto the partial's and made a replay unable to
+            # rebuild the book. `None` is a leg that booking did not apply
+            # (nothing new to write) or that discovery did not apply, and
+            # nothing is written for it.
             booked_as = getattr(order, "fill_keys", None)
             for i, fill in enumerate(order.fills):
                 if booked_as is None:
-                    fill_key = f"{order.idempotency_key}:{i}"
+                    base = f"{order.idempotency_key}:{i}"
+                    cumulative = abs(fill.quantity)
+                    existing = [row[0] for row in conn.execute(
+                        "SELECT idempotency_key FROM fill WHERE "
+                        "idempotency_key = ? OR idempotency_key LIKE ?",
+                        (base, base + ":%"),
+                    ).fetchall()]
+                    delta_result = booked_delta(base, cumulative, existing)
+                    if delta_result is None:
+                        continue
+                    delta, fill_key = delta_result
+                    sign = 1 if fill.quantity > 0 else -1
+                    write_qty = sign * delta
                 else:
                     fill_key = booked_as[i] if i < len(booked_as) else None
                     if fill_key is None:
                         continue
+                    write_qty = fill.quantity
                 cid = _contract_id(conn, fill.occ_symbol, underlying, now)
                 if cid is None:
                     continue
@@ -349,7 +389,7 @@ def record_order(conn: sqlite3.Connection, order: PlacedOrder, *,
                           spread_estimated, limit_price, limit_residual)
                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
                        ON CONFLICT(idempotency_key) DO NOTHING""",
-                    (order.order_id, cid, fill.quantity, fill.price, fill.fees,
+                    (order.order_id, cid, write_qty, fill.price, fill.fees,
                      fill.spread_at_fill, fill.repriced_estimate,
                      fill.filled_at.isoformat(),
                      fill_key, fill.venue,
@@ -367,7 +407,7 @@ def record_order(conn: sqlite3.Connection, order: PlacedOrder, *,
                      # recorder is in `_record_history`, after `engine.tick`
                      # returns), so it is settled afterwards by
                      # `settle_fill_touch`.
-                     limit_price, residual_of(fill.quantity, limit_price,
+                     limit_price, residual_of(write_qty, limit_price,
                                               fill.price)),
                 )
         return True
@@ -705,9 +745,11 @@ def rebuild_portfolio(conn: sqlite3.Connection, starting_cash: float, *,
     than a second read that may disagree with the first. ``None`` reads here,
     leniently, exactly as before.
 
-    Fill keys are the same `"{order}:{leg}"` the live path uses, so replaying a
-    ledger that already contains a fill the portfolio has seen is a no-op rather
-    than a double count.
+    Fill keys are the same `"{order}:{leg}:{quantity:g}"` the live path uses
+    (`Portfolio.apply_order`), so replaying a ledger that already contains a
+    fill the portfolio has seen is a no-op rather than a double count. This
+    depends on `record_order` writing that exact shape for every ordinary
+    order, not only for a venue-discovered one -- see the comment there.
     """
     from tbot.risk.portfolio import Portfolio, VenueMismatch
 
@@ -715,8 +757,9 @@ def rebuild_portfolio(conn: sqlite3.Connection, starting_cash: float, *,
     applied = 0
     refused: list[str] = []
     for _order_id, key, fill in (load_fills(conn) if fills is None else fills):
-        # The stored key itself, which is already "{idempotency_key}:{leg}" --
-        # or, for a venue-discovered delta, "{base}:{leg}:{cumulative}", the
+        # The stored key itself, which is already
+        # "{idempotency_key}:{leg}:{quantity:g}" -- or, for a venue-discovered
+        # delta, "{base}:{leg}:{cumulative}", the
         # key the live book used (`engine.DiscoveredBooking`).
         # Rebuilding it from the order id would reintroduce the per-process
         # counter the live path no longer uses, and the two sides would then

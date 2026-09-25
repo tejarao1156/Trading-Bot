@@ -135,6 +135,56 @@ class Fill:
         return self.price - self.repriced_estimate
 
 
+def booked_delta(base: str, cumulative: float,
+                 existing_keys: Iterable[str]) -> tuple[float, str] | None:
+    """What a growing cumulative still owes, and the key to file it under.
+
+    **One convention, three writers.** ``Portfolio.apply_order`` (the
+    in-memory book), ``Engine._unbooked_deltas`` (venue rediscovery) and
+    ``storage.trades.record_order`` (the ledger) each ask a different store
+    "what is already booked under this base" -- ``Portfolio._seen_fills``, the
+    live book's own keys, and the ``fill`` table's ``idempotency_key`` column
+    respectively -- and must agree on the answer once they have it, or a
+    fill applied under one qualifier and re-read under another either drops a
+    remainder or books it twice (BLIND-RUN-REST2, survivor 101, and its
+    review round's follow-on findings N1/N2). This owns only the part that
+    must not drift between them.
+
+    ``existing_keys`` is every key already recorded that starts with
+    ``base`` -- a bare, pre-qualifier ``base`` itself, or a qualified
+    ``"{base}:{n}"``. A bare key is read as the *whole* cumulative that was
+    known when it was written, which is the conservative reading: it can
+    only under-book a later, larger cumulative, never double-book one. This
+    is what lets a ledger row written before this qualifier existed -- every
+    fill on record before it did -- still count as "already booked" rather
+    than being silently re-applied in full the next time its order is read.
+
+    Returns ``None`` when there is nothing new (the ordinary case, and the
+    one that must stay silent), otherwise ``(delta, key)`` where ``key`` is
+    qualified by the cumulative this call brings the leg to -- so a further,
+    larger cumulative is a different key again, and this same idempotency
+    holds the next time too.
+    """
+    already = 0.0
+    for key in existing_keys:
+        if not (key == base or key.startswith(base + ":")):
+            continue
+        tail = key[len(base):]
+        if tail == "":
+            already = max(already, cumulative)
+        else:
+            try:
+                already = max(already, abs(float(tail[1:])))
+            except ValueError:
+                continue
+    delta = cumulative - already
+    if delta <= 0:
+        return None
+    if float(delta).is_integer():
+        delta = int(delta)
+    return delta, f"{base}:{cumulative:g}"
+
+
 @dataclass(frozen=True, slots=True)
 class PlacedOrder:
     order_id: str

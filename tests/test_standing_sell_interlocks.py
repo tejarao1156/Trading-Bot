@@ -223,6 +223,14 @@ def test_a_failed_exit_submit_does_not_lock_out_every_later_exit_while_a_standin
     that would have taken the stop off. Measured on 134b174: one submit in
     eight cycles and the position still open, SESSION_END included. The parent
     commit exited on the next cycle.
+
+    REST2-1's survivor 99 closes this at its source instead of leaving it to
+    the survivor-3 gate: `_place_protection` now refuses to arm a fresh
+    standing sell at all while the contract's exit outcome is unknown, so the
+    re-arm this test used to have to work around, and the release that used
+    to have to undo it, never happen. What has to keep holding either way is
+    the outcome this test is actually named after: one failed submit does not
+    lock the position out of ever exiting.
     """
     q = quote(bid=0.59, ask=0.63, last=0.61)       # -51% on the bid: STOP
     broker = _FirstExitRaises(clock=NOW, resting=resting_at(q, 0.60))
@@ -230,9 +238,14 @@ def test_a_failed_exit_submit_does_not_lock_out_every_later_exit_while_a_standin
 
     eng.tick(NOW)
     assert broker.raised and eng.portfolio.open_positions, broker.log
-    assert broker.sells_on(q.occ_symbol), (
-        "the premise: the maintain stage re-placed the standing sell after "
-        f"the failed exit: {broker.log}")
+    # Survivor 99's own guarantee: nothing re-arms a standing sell over an
+    # exit whose outcome is still unknown. Reinstating the pre-fix
+    # `_place_protection` (drop its `_exit_outcome_unknown` refusal) re-arms
+    # one here and this fails.
+    assert broker.sells_on(q.occ_symbol) == [], (
+        "a standing sell was re-armed over an exit whose outcome is still "
+        f"unknown, which is exactly what survivor 99 exists to refuse: "
+        f"{broker.log}")
 
     for n in range(1, 5):
         eng.tick(NOW + dt.timedelta(minutes=n))
@@ -243,11 +256,6 @@ def test_a_failed_exit_submit_does_not_lock_out_every_later_exit_while_a_standin
     assert not eng.portfolio.open_positions, "the position was never closed"
     assert n == 1, f"the exit waited {n} cycles on the bot's own stop"
     assert broker.sells_on(q.occ_symbol) == [], broker.rows
-    kinds = broker.kinds()
-    submitted = kinds.index("submit")
-    assert "release" in kinds[kinds.index("submit-raised") + 1:submitted], (
-        f"the exit went out without the standing sell being released: "
-        f"{broker.log}")
 
 
 def test_a_lost_exit_still_blocks_a_second_sell_when_armed_and_the_release_asks_nothing(
