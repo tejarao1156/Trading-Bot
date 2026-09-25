@@ -918,11 +918,15 @@ class WebullChainBuilder:
             "warm_asked": 0,
             "warm_answered": 0,
             "listing_size": len(listing),
-            # Populated below, once this cycle's own answers have joined
-            # `_last_delta`: coverage against the TRADEABLE band (F2.1),
-            # never left at these defaults on a cycle that ships a book.
-            "tradeable": 0,
-            "tradeable_answered": 0,
+            # `None`, never `0` (FU-2 round-2 verifier N1, "unknown is not
+            # zero"): populated below, once this cycle's own answers have
+            # joined `_last_delta` -- coverage against the TRADEABLE band
+            # (F2.1) -- but ONLY on a cycle that clears the hot coverage
+            # floor below and goes on to ship a book. A refused cycle never
+            # reaches that point, and `0` here would read as "nothing is
+            # tradeable" rather than "not computed this cycle".
+            "tradeable": None,
+            "tradeable_answered": None,
         }
         if coverage < self._hot_min_coverage:
             if asked_hot == 0:
@@ -1100,11 +1104,19 @@ class WebullChainBuilder:
         self._last_book_spot = (spot, now)
         declared = [a.delay_minutes for a in quotable_hot
                     if a.delay_minutes is not None]
+        # (FU-2 round-2 verifier B1): computed and tested since F2.1, but
+        # unread until this line -- CLAUDE.md, "a component that is built,
+        # tested and never called is not a feature". Read from
+        # `last_cycle_stats` rather than the local `tradeable`/`sum(...)`
+        # above so the two can never drift.
         log.info(
-            "webull_chain: hot %d/%d warm %d/%d, %d requests in %.2fs, "
+            "webull_chain: hot %d/%d warm %d/%d tradeable %d/%d, "
+            "%d requests in %.2fs, "
             "age %.0fs (%s: measured %s, declared %s), stock %s, "
             "spot %.2f",
             answered_hot, asked_hot, len(warm_answers), len(warm_asked),
+            self.last_cycle_stats["tradeable_answered"],
+            self.last_cycle_stats["tradeable"],
             self._cycle_requests, self._clock() - started, hot_age_s,
             age_basis,
             # An unstamped book has no measured age; its `snapshot_ts` is

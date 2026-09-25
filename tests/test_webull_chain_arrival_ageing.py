@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as dt
+import logging
 
 import pytest
 
@@ -315,12 +316,24 @@ def test_hot_coverage_counted_selected_not_tradeable(tmp_path):
     2s ago, so nothing here is old enough for the two gates to disagree.
     The second scenario below, appended for exactly that reason, seeds a
     cached delta directly past :data:`DELTA_CACHE_MAX_AGE_S` and calls
-    :meth:`WebullChainBuilder._tradeable_band` on its own -- an end-to-end
-    :meth:`WebullChainBuilder.fetch` cycle cannot exercise this path at
-    all, because :meth:`WebullChainBuilder._prune_memory` runs earlier in
-    that very same cycle, with the identical ``now``, and already evicts
-    any ``_last_delta`` entry older than ``DELTA_CACHE_MAX_AGE_S`` before
-    ``_tradeable_band`` ever reads it."""
+    :meth:`WebullChainBuilder._tradeable_band` on its own.
+
+    That isolated seeding is still needed to pin the exact boundary (601s,
+    one second past the gate), but the ungated read this test guards is NOT
+    unreachable in an end-to-end cycle (round-1 FU-2 verifier N4, correcting
+    this docstring's earlier claim that it was). :meth:`WebullChainBuilder.
+    _prune_memory` does evict any ``_last_delta`` entry older than
+    ``DELTA_CACHE_MAX_AGE_S`` early in the cycle -- but
+    :meth:`WebullChainBuilder._learn_deltas` runs again later in that same
+    cycle, over the warm cache, dating each entry by its own recorded
+    *arrival* (F2.1) rather than by ``now``. On a delayed feed a warm row's
+    arrival can be up to ``WARM_MAX_AGE_S`` (900s) old, well past
+    ``DELTA_CACHE_MAX_AGE_S`` (600s), so this second ``_learn_deltas`` call
+    re-inserts exactly the kind of 600-900s-old delta :meth:`_prune_memory`
+    just evicted, and :meth:`_tradeable_band` -- which runs after it,
+    reading ``_last_delta`` ungated -- sees it. The path is live in
+    production; the isolated scenario below exists only to pin the boundary
+    precisely, not because the ungated read is otherwise unreachable."""
     stock = StockPrint(price=100.0, bid=99.9, ask=100.1,
                        quote_time=NOW - dt.timedelta(seconds=1))
     t = years_to_expiry(NOW, EXPIRY)
@@ -398,9 +411,11 @@ def test_hot_coverage_counted_selected_not_tradeable(tmp_path):
     stale_row = ListingRow(occ_symbol=stale_sym, root="TSLA", expiry=EXPIRY,
                            right="C", strike=stale_strike)
     stale_observed_at = NOW - dt.timedelta(seconds=DELTA_CACHE_MAX_AGE_S + 1)
-    # Seeded directly, never through `fetch()`: `_prune_memory` would evict
-    # this entry, using the same `now`, before `_tradeable_band` ever saw
-    # it -- exactly why this has to bypass the fetch cycle to test anything.
+    # Seeded directly, never through `fetch()`, only to pin the boundary at
+    # exactly 601s past DELTA_CACHE_MAX_AGE_S. The ungated read this proves
+    # is NOT otherwise unreachable: in a real cycle, `_learn_deltas` running
+    # over the warm cache (see the docstring above) re-inserts entries in
+    # exactly this age range, past what `_prune_memory` just evicted.
     stale_builder._last_delta[stale_sym] = (stale_true_delta, stale_observed_at)
 
     stale_tradeable = stale_builder._tradeable_band([stale_row], ref_spot=100.0,
@@ -410,3 +425,102 @@ def test_hot_coverage_counted_selected_not_tradeable(tmp_path):
         "excluded from the tradeable band; _tradeable_band must judge "
         "tradeability on the best-ever-observed delta, never gated by "
         "DELTA_CACHE_MAX_AGE_S the way ordinary selection is")
+
+
+# ===================================================== B1 (round-2, FU-2 verifier)
+def test_the_tradeable_coverage_figure_was_computed_and_read_by_nobody(
+        tmp_path, caplog):
+    """FU-2 round-1 verifier, B1 (blocking): F2.1 computed ``last_cycle_
+    stats["tradeable"]``/``["tradeable_answered"]`` and tested them, but
+    nothing read the figure -- not the builder's own per-cycle log line, not
+    the dashboard, not ``scripts/measure_webull_chain.py``. CLAUDE.md: "a
+    component that is built, tested and never called is not a feature."
+
+    The fix is the builder's own ``webull_chain: hot ... warm ...`` per-cycle
+    ``log.info`` line, the one place every other coverage figure it reports
+    already reaches an operator.
+
+    Mutation: removing the ``tradeable %d/%d`` field from that log.info call
+    makes this fail -- ``last_cycle_stats`` still has the figure, computed
+    and correct, but the one reader this fix wires it to no longer prints
+    it."""
+    stock = StockPrint(price=100.0, bid=99.9, ask=100.1,
+                       quote_time=NOW - dt.timedelta(seconds=1))
+    t = years_to_expiry(NOW, EXPIRY)
+    # At the money: the flat COLD_IV estimate clears the hot band (verified
+    # inline, matching the same scenario in test_hot_coverage_counted_
+    # selected_not_tradeable), so a normal cycle asks and answers it on the
+    # HOT pass and the cycle ships a book.
+    strike = 100.0
+    assert bs_delta(100.0, strike, t, COLD_IV, "C") >= 0.06
+    sym = _sym(strike)
+    rows = [_raw(sym)]
+    answers = {sym: _answer(sym, strike,
+                            quote_time=NOW - dt.timedelta(seconds=2))}
+    reader = _FakeReader(listing_pages=[rows], answers=answers, stock=stock)
+    builder = _builder(reader, tmp_path)
+
+    with caplog.at_level(logging.INFO):
+        snap = builder.fetch(NOW)
+    assert snap is not None, "this scenario needs a shipped cycle, or it proves nothing"
+    stats = builder.last_cycle_stats
+    assert stats is not None
+    assert stats["tradeable"] is not None and stats["tradeable_answered"] is not None, (
+        "this scenario needs the tradeable figure actually computed, or it "
+        "proves nothing")
+
+    expected = f"tradeable {stats['tradeable_answered']}/{stats['tradeable']}"
+    assert expected in caplog.text, (
+        f"the builder's per-cycle log line never printed the tradeable "
+        f"coverage figure ({expected!r} not found in: {caplog.text!r}) -- "
+        "it is computed and tested, and nobody reads it")
+
+
+def test_a_refused_cycle_reported_zero_tradeable_instead_of_unknown(tmp_path):
+    """FU-2 round-1 verifier, N1: ``last_cycle_stats["tradeable"]`` and
+    ``["tradeable_answered"]`` were initialised to ``0`` at the top of every
+    cycle, and only ever overwritten once that cycle both computes them AND
+    clears the hot-coverage floor. On a refused cycle (hot band asked
+    nothing, or hot coverage below the floor), the figure is never
+    computed, but the ``0`` initial value reads as "nothing is tradeable"
+    -- CLAUDE.md, "unknown is not zero" -- when the truth is "not computed
+    this cycle".
+
+    Mutation: reverting the initial value from ``None`` back to ``0`` makes
+    this fail."""
+    stock = StockPrint(price=100.0, bid=99.9, ask=100.1,
+                       quote_time=NOW - dt.timedelta(seconds=1))
+    t = years_to_expiry(NOW, EXPIRY)
+
+    # Strike 143 (same as the retention test above): its flat COLD_IV
+    # estimate falls below the hot band's floor, so it is never a hot
+    # candidate -- the whole listing here is this one contract, so
+    # `asked_hot == 0` and the cycle is refused before `tradeable` is ever
+    # computed.
+    strike = 143.0
+    cold_estimate = bs_delta(100.0, strike, t, COLD_IV, "C")
+    band_check = WebullChainBuilder(_FakeReader(), tmp_path,
+                                    wall_clock=lambda: NOW)._band
+    assert cold_estimate < band_check.hot_delta_min, (
+        "this scenario needs a strike whose flat estimate misses the hot "
+        f"band; the flat estimate was {cold_estimate:.4f}")
+
+    sym = _sym(strike)
+    rows = [_raw(sym)]
+    reader = _FakeReader(listing_pages=[rows], answers={}, stock=stock)
+    builder = _builder(reader, tmp_path)
+
+    snap = builder.fetch(NOW)
+    assert snap is None, (
+        "this scenario needs a refused (asked_hot == 0) cycle, or it "
+        "proves nothing")
+    stats = builder.last_cycle_stats
+    assert stats is not None
+    assert stats["hot_asked"] == 0, (
+        f"this scenario needs asked_hot == 0, got {stats!r}")
+    assert stats["tradeable"] is None, (
+        f"a refused cycle reported tradeable={stats['tradeable']!r}, not "
+        "None -- unknown must never be reported as zero")
+    assert stats["tradeable_answered"] is None, (
+        f"a refused cycle reported tradeable_answered="
+        f"{stats['tradeable_answered']!r}, not None")
