@@ -610,7 +610,7 @@ def classify(title: str, *, is_filing: bool = False) -> EventClass:
     return EventClass.UNCLASSIFIED
 
 
-def origin_from_url(url: str | None, *, _depth: int = 0) -> str | None:
+def origin_from_url(url: str | None) -> str | None:
     """The publishing domain behind an article link, or ``None`` if unknowable.
 
     This is what makes corroboration count origination rather than delivery.
@@ -627,21 +627,60 @@ def origin_from_url(url: str | None, *, _depth: int = 0) -> str | None:
     netloc names no publisher: every Bing link is ``bing.com`` whoever wrote the
     story. Where nothing can be unwrapped the answer is ``None`` -- unknown, not
     the aggregator, and not invented.
+
+    `_publisher_link` may resolve all the way through to a host that is
+    *itself* a redirector host (msn.com republishes other outlets and is
+    listed alongside bing.com and google.com for exactly that reason) when
+    that host has nothing further to unwrap -- see its docstring. Such a host
+    is still not a publisher name, so it is filtered back out to ``None``
+    here rather than in `_publisher_link`, which callers that only need a
+    stable identity (`_stable_link_id`, `article_key`) do not want filtered.
     """
-    link = _publisher_link(url, _depth=_depth)
-    return link[0] if link is not None else None
+    link = _publisher_link(url)
+    if link is None:
+        return None
+    host, _ = link
+    registrable = ".".join(host.rsplit(".", 2)[-2:]) if "." in host else host
+    return None if registrable in _REDIRECTOR_HOSTS else host
 
 
-def _publisher_link(url: str | None, *, _depth: int = 0) -> tuple[str, SplitResult] | None:
-    """The publisher's host and parsed link behind ``url``, redirectors unwrapped.
+def _publisher_link(
+    url: str | None, *, _seen: frozenset[str] = frozenset(),
+) -> tuple[str, SplitResult] | None:
+    """The real URL behind ``url``, aggregator redirectors unwrapped.
 
-    A link that cannot be parsed is an unknown origin, not an exception.
+    A link that cannot be parsed is an unknown identity, not an exception.
     ``urlsplit`` raises ``ValueError`` on an unclosed bracketed host
     (``http://[foo/bar``), and this runs inside `parse_rss` for every item, so
     one bad ``<link>`` used to take every good item in the same body down with
     it -- and the fetch catch-all then replayed the feed's old items without
     marking it unhealthy. See
     `tests/test_one_malformed_link_dropped_the_whole_feed.py`.
+
+    ``_seen`` guards against an actual loop -- a redirector wrapping itself,
+    or two redirectors wrapping each other -- by tracking which redirector
+    *hosts* have already been unwrapped on this chain, not how many levels
+    deep the chain is. Depth alone was wrong: for a Bing link whose ``url=``
+    payload is an msn.com story (measured against the live ledger,
+    2026-09-24: 18,527 of 76,180 stored `bing_news` rows, 24.3%), the old
+    ``if _depth: return None`` bailed on the very first recursive call --
+    before ever checking whether msn.com had anything further to unwrap (it
+    doesn't; msn.com is the real destination, not a second layer of
+    wrapping) -- so every msn.com-hosted Bing story still got a fresh
+    identity on every poll, tid and all, reproducing unpatched the defect
+    `_stable_link_id` exists to close. See
+    `tests/test_a_bing_click_token_minted_a_new_story_every_poll.py`.
+
+    A redirector host reached partway down a chain (``_seen`` non-empty) that
+    has nothing further to unwrap is the trail's end, and its own address is
+    returned: not necessarily a publisher name (msn.com republishes many
+    outlets, which is why `origin_from_url` still refuses to call it an
+    origin), but a stable identity, which is all `_stable_link_id` and
+    `article_key` need. A *top-level* redirector link with nothing to unwrap
+    (Bing's own bare search page, not an article wrapper at all) still
+    answers ``None`` as before -- there is no inner URL to fall back to, and
+    falling back to the wrapper's own address would let its volatile `tid`
+    back into the stable id it was built to strip out.
     """
     if not url:
         return None
@@ -654,13 +693,15 @@ def _publisher_link(url: str | None, *, _depth: int = 0) -> tuple[str, SplitResu
         return None
     registrable = ".".join(host.rsplit(".", 2)[-2:])
     if registrable in _REDIRECTOR_HOSTS:
-        if _depth:                      # a wrapper inside a wrapper is a loop
+        if registrable in _seen:        # a wrapper inside itself is a loop
             return None
         params = parse_qs(parts.query)
         for key in _NESTED_URL_PARAMS:
             for value in params.get(key, ()):
                 if value.lower().startswith(("http://", "https://")):
-                    return _publisher_link(value, _depth=_depth + 1)
+                    return _publisher_link(value, _seen=_seen | {registrable})
+        if _seen:
+            return host, parts          # nothing further to unwrap: trail ends here
         return None
     return host, parts
 
