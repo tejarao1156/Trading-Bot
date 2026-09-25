@@ -220,10 +220,19 @@ def propose_signal_desk(
             # recorded confidence stays the signal's own, uncapped claim.
             if float(getattr(reading, "ceiling", 1.0)) > level_ceiling:
                 reading = dataclasses.replace(reading, ceiling=level_ceiling)
-            cleared = (_actable(reading, chart_cap=chart_cap)
-                       >= act_threshold)
+            actable = _actable(reading, chart_cap=chart_cap)
+            cleared = actable >= act_threshold
+            # Report the number `cleared` was actually computed from, not
+            # `reading.confidence` -- the signal's raw, uncapped claim. A
+            # chart-carried reading (momentum, negative_gamma) can sit above
+            # the bar on its raw confidence while the chart cap (at most
+            # 0.8x the bar with live money) holds its actable value under
+            # it, so the desk used to log "momentum: up 0.61 (<0.40)": a
+            # number above the bar, printed as if it were below it. Print
+            # `actable`, the number the "(<act_threshold)" suffix actually
+            # describes. `cleared`, and every intent below, is unchanged.
             reports.append(
-                f"{tag}: {reading.direction} {reading.confidence:.2f}"
+                f"{tag}: {reading.direction} {actable:.2f}"
                 + ("" if cleared else f" (<{act_threshold:.2f})"))
             # Every reading is a testable claim, and the ones BELOW the acting
             # threshold are the bulk of them. Collected here -- an out-parameter
@@ -232,6 +241,9 @@ def propose_signal_desk(
             # recorder grades these against the underlying; it never trades
             # them, and `tbot.storage.signal_reading` keeps them in their own
             # table so a graded reading can never be mistaken for a fill.
+            # `readings_out` still records `reading.confidence`, the raw,
+            # uncapped claim -- unaffected by this report-line fix, per this
+            # function's own contract above.
             if readings_out is not None:
                 readings_out.append(
                     (tag, reading.direction, float(reading.confidence),
