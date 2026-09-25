@@ -96,13 +96,24 @@ ON CONFLICT(news_id) DO UPDATE SET
     origin_domain = excluded.origin_domain,
     url           = excluded.url,
     title         = excluded.title,
-    published_ts  = excluded.published_ts,
-    ts_kind       = excluded.ts_kind,
-    ts_precision  = excluded.ts_precision,
+    published_ts  = COALESCE(excluded.published_ts, news_item.published_ts),
+    ts_kind       = CASE WHEN excluded.published_ts IS NOT NULL
+                        THEN excluded.ts_kind ELSE news_item.ts_kind END,
+    ts_precision  = CASE WHEN excluded.published_ts IS NOT NULL
+                        THEN excluded.ts_precision ELSE news_item.ts_precision END,
     title_hash    = excluded.title_hash
 """
 # `recorded_at` is absent from the DO UPDATE on purpose: see the module
 # docstring and the column's own comment in schema.sql. It is first-seen.
+#
+# `published_ts`/`ts_kind`/`ts_precision` move together and only when the new
+# sighting actually HAS an instant. Unknown is not zero, and it is not a
+# license to overwrite a known instant either: the same item re-read after its
+# feed briefly drops the date (or delivers a naive one, which `_utc_iso` above
+# already maps to NULL) would otherwise erase an already-known arrival time --
+# the one fact this table exists to keep for the sources worst at giving it. A
+# later sighting that DOES carry a real instant still replaces the stored one,
+# including a different one: that is a source correcting itself, not noise.
 
 _CLUSTER_SQL = """
 INSERT INTO news_cluster
@@ -167,9 +178,10 @@ class NewsWriteSummary:
     clusters: int = 0
     members: int = 0
     skipped_clusters: int = 0
-    """Clusters with no usable ``first_seen``. The column is NOT NULL and an
-    invented arrival time is worse than an absent cluster, so they are counted
-    and named in the log rather than back-filled with the clock."""
+    """Clusters not recorded this cycle: no usable ``first_seen`` (the column
+    is NOT NULL and an invented arrival time is worse than an absent cluster),
+    or ``score_cluster`` itself raised. Either way counted and named in the
+    log rather than silently dropped or allowed to fail the whole cycle."""
     failed_rows: int = 0
     """Rows the row-by-row retry could still not write. Never silent."""
     elapsed_ms: float = 0.0
@@ -297,7 +309,20 @@ def record_cycle(conn: sqlite3.Connection,
             log.debug("news: cluster %s has no arrival time; not recorded",
                       cluster.cluster_id)
             continue
-        score = score_cluster(cluster, now, ceiling=ceiling)
+        try:
+            score = score_cluster(cluster, now, ceiling=ceiling)
+        except Exception as exc:
+            # `record_cycle` is documented as never raising, and this is the
+            # last stage of a cycle that has already decided and already
+            # traded -- not a place to discover a naive `now` or any other
+            # non-sqlite failure for the first time. One cluster that cannot
+            # be scored is skipped and logged, the same tolerance the item
+            # writes below already get for one malformed row; the rest of the
+            # cycle's news still lands.
+            skipped += 1
+            log.warning("news: cluster %s could not be scored (%s); not "
+                        "recorded", cluster.cluster_id, exc)
+            continue
         cluster_rows.append((
             str(cluster.cluster_id), first, str(cluster.event_class),
             score.r, score.c, score.d, score.confidence, now_iso,
@@ -333,15 +358,29 @@ def record_cycle(conn: sqlite3.Connection,
                 raise
             if not outer:
                 conn.execute("COMMIT")
-    except sqlite3.Error as exc:
+    except Exception as exc:
+        # sqlite3.Error covers the ordinary cases (a closed or locked
+        # connection). Widened to Exception so this stage genuinely never
+        # raises, matching its own docstring, rather than only when the
+        # failure happens to be sqlite's own error type -- the same gap that
+        # let a non-sqlite `score_cluster` failure escape from this function
+        # before the try/except a few lines up was added.
         log.warning("news not recorded this cycle: %s", exc)
         return NewsWriteSummary(
             skipped_clusters=skipped, ok=False,
             elapsed_ms=(time.monotonic() - started) * 1000.0)
 
+    offered = len(item_rows) + len(cluster_rows) + len(member_rows)
+    # `ok` means "the cycle's news is on disk", not merely "no exception
+    # escaped". A batch that raises is retried row by row (`_executemany`)
+    # so one malformed row does not cost the other 485 -- but if literally
+    # every offered row then failed too (a lock held for the whole retry, a
+    # connection about to be closed), nothing landed, and that is exactly the
+    # case `ok` exists to distinguish from a healthy write.
+    ok = failed < offered if offered else True
     return NewsWriteSummary(
         items=len(item_rows), clusters=len(cluster_rows),
         members=len(member_rows), skipped_clusters=skipped,
-        failed_rows=failed, ok=True,
+        failed_rows=failed, ok=ok,
         elapsed_ms=(time.monotonic() - started) * 1000.0,
     )
