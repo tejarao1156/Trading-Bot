@@ -64,14 +64,36 @@ def test_a_trail_stop_supplied_with_the_switch_off_changed_nothing():
 
 
 def test_a_trend_verdict_supplied_with_the_mode_off_changed_nothing():
+    """The mistake: the verdict used here had ``bar_ts`` before
+    ``opened_at`` (both defaulted from the same ``NOW``), so the
+    ``bar_ts >= opened_at`` guard already withheld TREND before the
+    ``trend_mode == "act"`` gate was ever reached -- removing the mode
+    check entirely still left this test green. ``opened_at`` is set well
+    before ``bar_ts`` here, and the position is priced fee-net profitable
+    (see ``test_the_trend_profit_check_counted_the_spread_twice`` for why
+    the default fee is small), so the mode switch is the ONLY thing left
+    that can withhold TREND -- a mutation that ignores ``trend_mode`` must
+    fail this test.
+    """
     from tbot.risk.exits import TrendVerdict
     off = ExitRules(trend_mode="off")
-    verdict = TrendVerdict(fired=True, bar_ts=NOW - dt.timedelta(minutes=2),
-                           reason="edge")
+    opened_at = NOW - dt.timedelta(minutes=10)
+    bar_ts = NOW - dt.timedelta(minutes=2)      # after opened_at, bar closed
+    verdict = TrendVerdict(fired=True, bar_ts=bar_ts, reason="edge")
     with_trend = decide(entry_price=2.00, mark=2.50, sellable=2.50,
-                        trend_verdict=verdict, rules=off,
+                        trend_verdict=verdict, rules=off, opened_at=opened_at,
                         occ_symbol="TSLA260925C00380000")
     without_trend = decide(entry_price=2.00, mark=2.50, sellable=2.50,
-                           rules=off, occ_symbol="TSLA260925C00380000")
+                           rules=off, opened_at=opened_at,
+                           occ_symbol="TSLA260925C00380000")
     assert with_trend.reason == without_trend.reason
     assert with_trend.reason is not ExitReason.TREND
+
+    # And with mode="act" (everything else identical), the same verdict DOES
+    # fire -- proving the mode switch, not the bar-age or profit guards, is
+    # what the "off" case above is actually exercising.
+    on = ExitRules(trend_mode="act")
+    with_act = decide(entry_price=2.00, mark=2.50, sellable=2.50,
+                      trend_verdict=verdict, rules=on, opened_at=opened_at,
+                      occ_symbol="TSLA260925C00380000")
+    assert with_act.reason is ExitReason.TREND

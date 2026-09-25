@@ -36,6 +36,7 @@ def _distance(**kw):
         sigma_1m=0.00063,
         sigma_1m_sample_count=30,
         spread=0.05,
+        mid=2.90,
         hwm=2.90,
         quote_age_s=5.0,
         one_sided=False,
@@ -87,34 +88,114 @@ def test_a_trailing_stop_was_lowered_on_a_stale_quote():
 
 # ---------------------------------- test_a_trail_ratcheted_on_a_phantom_high_from_a_delayed_book
 def test_a_trail_ratcheted_on_a_phantom_high_from_a_delayed_book():
-    """A single delayed-book print far above the surrounding readings must
-    not become the high-water mark on its own. HWM only moves on the LESSER
-    of the last two fresh sellables (design section 2.3), which discounts a
-    spike rather than trusting it.
+    """A delayed book (F1: 900s old on its best day) can print the SAME
+    phantom high on cycle after cycle: two readings taken 60s apart on the
+    wallclock that agree with each other, while both are 900s stale. The
+    pairing rule (design section 2.3, "the lesser of the last two *fresh*
+    sellables") requires both readings to be independently fresh, not
+    merely to agree with each other -- agreement is exactly what a frozen
+    book manufactures for free. Freezing only the *sizing*
+    (``trail_distance``'s own quote-age gate) is not enough on its own: the
+    polluted HWM would survive that freeze and be used the moment a fresh
+    quote finally arrives and unfreezes the sizing. The HWM's own inputs
+    must be fresh.
+    """
+    t0 = NOW
+    t1 = NOW + dt.timedelta(seconds=60)
+    t2 = NOW + dt.timedelta(seconds=120)
+
+    # The delayed book repeats the same 3.50 print, 900s stale both times.
+    # Agreeing readings alone must not raise the mark.
+    hwm = update_high_water_mark(
+        prior_hwm=2.40, entry_price=2.00,
+        previous=(t0, 3.50), current=(t1, 3.50),
+        previous_quote_age_s=900.0, current_quote_age_s=900.0, rules=RULES,
+    )
+    assert hwm == pytest.approx(2.40)   # frozen: neither reading is fresh
+
+    # Nor does pairing the stale phantom against a later, genuinely fresh
+    # reading count -- both of the pair must be fresh, not just the newest.
+    hwm2 = update_high_water_mark(
+        prior_hwm=2.40, entry_price=2.00,
+        previous=(t1, 3.50), current=(t2, 3.50),
+        previous_quote_age_s=900.0, current_quote_age_s=5.0, rules=RULES,
+    )
+    assert hwm2 == pytest.approx(2.40)
+
+    # Two genuinely fresh readings that happen to agree at 2.42 DO raise the
+    # mark -- freshness is what was missing above, not agreement itself.
+    hwm3 = update_high_water_mark(
+        prior_hwm=2.40, entry_price=2.00,
+        previous=(t0, 2.42), current=(t1, 2.42),
+        previous_quote_age_s=5.0, current_quote_age_s=5.0, rules=RULES,
+    )
+    assert hwm3 == pytest.approx(2.42)
+
+
+# ---------------------------- test_two_identical_stale_prints_moved_the_high_water_mark
+def test_two_identical_stale_prints_moved_the_high_water_mark():
+    """Two IDENTICAL stale prints, taken within the pairing gap, must still
+    not move the HWM: agreement is not freshness. A delayed book repeating
+    itself byte-for-byte is evidence the book has not updated, not evidence
+    of a real price.
     """
     t0 = NOW
     t1 = NOW + dt.timedelta(seconds=30)
-    # A phantom high of 3.50 shows up for one reading, sandwiched between two
-    # readings around 2.40. Paired with the reading either side of it, the
-    # lesser of each pair keeps the phantom out of the HWM.
     hwm = update_high_water_mark(
-        prior_hwm=2.40, entry_price=2.00,
-        previous=(t0, 2.42), current=(t1, 3.50), rules=RULES,
+        prior_hwm=2.00, entry_price=2.00,
+        previous=(t0, 2.60), current=(t1, 2.60),
+        previous_quote_age_s=900.0, current_quote_age_s=900.0, rules=RULES,
     )
-    assert hwm == pytest.approx(2.42)   # the lesser of the pair, not 3.50
+    assert hwm == pytest.approx(2.00)
+
+    # Missing ages are unknown, not fresh (CLAUDE.md section 2: unknown is
+    # not zero) -- the same freeze applies when the caller states nothing.
+    hwm2 = update_high_water_mark(
+        prior_hwm=2.00, entry_price=2.00,
+        previous=(t0, 2.60), current=(t1, 2.60), rules=RULES,
+    )
+    assert hwm2 == pytest.approx(2.00)
+
+
+# ------------------------------------------------- test_a_naive_stamp_moved_the_high_water_mark
+def test_a_naive_stamp_moved_the_high_water_mark():
+    """CLAUDE.md section 1: a naive datetime is an error, not a
+    default-to-UTC guess. ``update_high_water_mark`` must refuse a naive
+    stamp on either reading -- rather than silently reading it as the
+    host's zone, mispricing the pairing gap, or comparing it against an
+    aware stamp and raising a confusing ``TypeError`` deep inside.
+    """
+    naive_current = (dt.datetime(2026, 9, 24, 11, 1), 2.60)
+    with pytest.raises(ValueError):
+        update_high_water_mark(
+            prior_hwm=2.00, entry_price=2.00,
+            previous=(NOW, 2.05), current=naive_current,
+            previous_quote_age_s=5.0, current_quote_age_s=5.0, rules=RULES,
+        )
+
+    naive_previous = (dt.datetime(2026, 9, 24, 11, 0), 2.05)
+    with pytest.raises(ValueError):
+        update_high_water_mark(
+            prior_hwm=2.00, entry_price=2.00,
+            previous=naive_previous,
+            current=(NOW + dt.timedelta(seconds=30), 2.60),
+            previous_quote_age_s=5.0, current_quote_age_s=5.0, rules=RULES,
+        )
 
 
 # ------------------------------------------------------ test_a_one_cycle_bid_flash_pulled_the_stop_up
 def test_a_one_cycle_bid_flash_pulled_the_stop_up():
     """The mirror of the phantom-high test: a one-cycle flash that then
     reverts must not pull HWM (and so the stop) up on the strength of that
-    single cycle.
+    single cycle. Both readings are fresh here -- isolating the pairing
+    (lesser-of-two) rule from the freshness gate B1 covers separately.
     """
     t0 = NOW
     t1 = NOW + dt.timedelta(seconds=30)
     hwm = update_high_water_mark(
         prior_hwm=2.00, entry_price=2.00,
-        previous=(t0, 2.05), current=(t1, 2.60), rules=RULES,
+        previous=(t0, 2.05), current=(t1, 2.60),
+        previous_quote_age_s=5.0, current_quote_age_s=5.0, rules=RULES,
     )
     assert hwm == pytest.approx(2.05)
 
@@ -122,7 +203,7 @@ def test_a_one_cycle_bid_flash_pulled_the_stop_up():
     # let a single flash count either -- there is nothing to pair it with.
     hwm2 = update_high_water_mark(
         prior_hwm=2.00, entry_price=2.00, previous=None, current=(t1, 2.60),
-        rules=RULES,
+        current_quote_age_s=5.0, rules=RULES,
     )
     assert hwm2 == 2.00
 
@@ -142,8 +223,8 @@ def test_the_trail_sat_inside_the_spread():
     input; that test covers the freeze side, this one the floor.
     """
     floor_only = ExitRules(trailing_enabled=True, trail_min_hwm_fraction=0.0)
-    d = _distance(abs_delta=0.05, sigma_1m=0.0001, spread=0.03, hwm=1.00,
-                  rules=floor_only)
+    d = _distance(abs_delta=0.05, sigma_1m=0.0001, spread=0.03, mid=1.00,
+                  hwm=1.00, rules=floor_only)
     assert d is not None
     assert d >= 2 * 0.03 - 1e-9
 
@@ -197,18 +278,39 @@ def test_a_trail_ratcheted_from_a_one_sided_quote():
 # ----------------------------- test_a_trail_was_sized_on_a_spread_above_the_freeze_threshold
 def test_a_trail_was_sized_on_a_spread_above_the_freeze_threshold():
     """Section 2.5 also freezes when the spread is above
-    ``max_spread_fraction`` -- CLAUDE.md section 4's measured case, a
-    sub-$0.25 option with a spread at 100% of mid. A numerically valid but
-    very wide spread must never be read as "just widen the floor"
-    (``trail_min_spread_multiple * spread``); that is a materially different,
-    looser policy than the "freeze, never guess" section 2.5's header states.
+    ``max_spread_fraction`` of the quote's own **mid** -- CLAUDE.md
+    section 4's measured case, a sub-$0.25 option with a spread at 100% of
+    mid. A numerically valid but very wide spread must never be read as
+    "just widen the floor" (``trail_min_spread_multiple * spread``); that is
+    a materially different, looser policy than the "freeze, never guess"
+    section 2.5's header states.
     """
-    # spread is 50% of hwm: far past the 5% default max_spread_fraction.
-    d = _distance(spread=1.00, hwm=2.00)
+    # spread is 50% of mid: far past the 5% default max_spread_fraction.
+    d = _distance(spread=1.00, mid=2.00, hwm=2.00)
     assert d is None
 
-    d_ok = _distance(spread=0.02, hwm=2.00)   # 1%: well inside the threshold
+    d_ok = _distance(spread=0.02, mid=2.00, hwm=2.00)  # 1%: well inside
     assert d_ok is not None
+
+
+# ---- test_a_wide_spread_did_not_freeze_the_trail_because_it_was_measured_against_the_high
+def test_a_wide_spread_did_not_freeze_the_trail_because_it_was_measured_against_the_high():
+    """The spread freeze (design section 2.5) must be measured against the
+    quote's own mid, not against the high-water mark. The HWM is at or
+    above the bid, so measuring against it instead of the mid makes a wide
+    spread look artificially narrow and lets a book past the freeze
+    threshold through unfrozen. Measured mistake: bid 1.50 / ask 1.62
+    (7.7% of its own $1.56 mid) with HWM 3.00 was **not** frozen, because
+    0.12/3.00 = 4% reads as inside the 5% ceiling.
+    """
+    d = _distance(spread=0.12, mid=1.56, hwm=3.00)
+    assert d is None   # frozen: 0.12/1.56 = 7.7%, past the 5% ceiling
+
+    # The same HWM, a spread that is inside the ceiling against BOTH
+    # denominators -- isolates that the fraction is read from mid, not
+    # dragged down by an unrelated, larger HWM.
+    d2 = _distance(spread=0.03, mid=1.56, hwm=3.00)
+    assert d2 is not None   # 0.03/1.56 = 1.9%: well inside the ceiling
 
 
 # --------------------------------------------- test_a_trail_armed_before_it_could_lock_in_breakeven
@@ -233,17 +335,36 @@ def test_a_trail_armed_before_it_could_lock_in_breakeven():
 
 # -------------------------------------- test_a_desired_stop_above_the_bid_was_sent_instead_of_exiting
 def test_a_desired_stop_above_the_bid_was_sent_instead_of_exiting():
-    """Never send a stop that is already marketable (design section 1.3): if
-    the desired stop is at or above the current sellable price, the position
-    must exit this cycle rather than have the engine try to rest an order
-    the venue would reject or that would fill immediately anyway. Here that
-    means ``should_exit`` fires TRAIL as soon as the sellable price is at or
-    below the computed trail stop -- it does not wait for a resting order to
-    be confirmed first.
+    """Never send a stop that is already marketable (design section 1.3): a
+    desired stop at or above ``bid - 1 tick`` must exit THIS cycle rather
+    than have the engine try to rest an order the venue would reject as
+    already-marketable, or that would fill immediately anyway.
+
+    This is a **wider** condition than "the stop is already >= the bid":
+    a stop exactly one tick *below* the bid is still ``>= bid - 1 tick`` and
+    must also fire. Measured mistake: stop 2.34 against bid 2.35 -- exactly
+    one tick below -- returned HOLD, because the guard checked only
+    ``fire_price <= trail_stop`` and never the marketable-band case section
+    1.3 actually names. The old assertion here (``sellable=2.30,
+    trail_stop=2.35``) was satisfied by ``fire_price <= trail_stop`` alone
+    and could not tell that boundary apart -- it is kept below as one case
+    among three that do.
     """
+    # The stop is already at or above the bid: fires under either reading.
     d = decide(entry_price=2.00, mark=2.90, sellable=2.30, trail_stop=2.35)
     assert d.reason is ExitReason.TRAIL
     assert d.should_close
+
+    # The stop is exactly one tick BELOW the bid -- the boundary section 1.3
+    # is actually about. Must still fire, not rest.
+    d2 = decide(entry_price=2.00, mark=2.90, sellable=2.35, trail_stop=2.34)
+    assert d2.reason is ExitReason.TRAIL
+    assert d2.should_close
+
+    # Two ticks below the bid is genuinely NOT marketable: must not fire.
+    # This isolates the one-tick boundary from "any nearby stop fires".
+    d3 = decide(entry_price=2.00, mark=2.90, sellable=2.35, trail_stop=2.33)
+    assert d3.reason is not ExitReason.TRAIL
 
 
 def test_trail_never_fires_above_its_stop():
