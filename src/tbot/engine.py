@@ -2509,23 +2509,43 @@ class Engine:
                         self.portfolio.booked_under(
                             f"{order.idempotency_key}:{i}")
                         for i in range(len(order.fills)))
-                    # **Not called when `already_held`.** `apply_order`'s own
-                    # dedup is an *exact* key match, not the prefix match
-                    # above. A fill already in the book under the pre-qualifier
-                    # bare key -- the shape a replayed ledger can still carry --
-                    # would not be recognised by the qualified key `apply_order`
-                    # computes fresh from this order, and would be re-applied: a
-                    # SELL re-applied a second time drives the position toward
-                    # zero for a leg that is still open (BLIND-RUN-REST2,
-                    # survivor 101's mirror image, caught by
-                    # `test_an_exit_that_booked_nothing_was_reported_closed`).
-                    # `already_held` has already answered the only question
-                    # that matters here -- nothing in this order is new -- so
-                    # nothing is applied a second time under a different key.
-                    if not already_held:
-                        self.portfolio.apply_order(order)
+                    # **Always called, `already_held` or not.** `already_held`
+                    # is a coarse check -- "does any key with this leg's prefix
+                    # exist", true the moment *any* fraction of it is booked,
+                    # never mind how much -- and using it to *skip*
+                    # `apply_order` could lose a fill: a leg already booked
+                    # part-way, whose order this cycle reports a *larger*
+                    # cumulative under the very same id, read `already_held`
+                    # True from the coarse check alone and the larger
+                    # cumulative was never booked (BLIND-RUN-DEFERRED,
+                    # REST2-1b#33). `apply_order`'s own dedup is by *prefix*,
+                    # through `booked_delta` -- the identical rule
+                    # `Engine._unbooked_deltas` and `storage.trades.record_order`
+                    # use, not the exact-key match an earlier version of this
+                    # comment claimed -- so calling it unconditionally is safe:
+                    # a leg already fully covered contributes a delta of zero
+                    # and nothing is applied twice, while a leg only partly
+                    # covered still books what is actually missing. See
+                    # `Portfolio.apply_order`.
+                    booked = self.portfolio.apply_order(order)
                     self._record(order)
-                    if already_held:
+                    # `already_held` alone is not enough to call this cycle a
+                    # non-fill. It is the coarse "any fraction of this leg's
+                    # prefix was ever booked" check above, and the exact case
+                    # it is coarse about -- a partially-booked leg whose order
+                    # this cycle reports a *larger* cumulative under the same
+                    # id -- is the one REST2-1b#33 fixed `apply_order` to
+                    # book correctly. `apply_order`'s own return is the
+                    # precise answer: how many legs it just booked something
+                    # new for. When that is zero, `already_held` really did
+                    # mean nothing moved, and the branch below is correct.
+                    # When it is not, `apply_order` just booked a real fill
+                    # -- possibly the one that closed the position -- and
+                    # counting it as a non-fill would report a closed
+                    # position as still open and at risk (the exact false
+                    # "EXIT NOT FILLING" / DESK_BLOCKED_MARKERS marker this
+                    # regression guards).
+                    if already_held and not booked:
                         # Fills, and every one already in this book: the
                         # broker answered with an order it had under this key,
                         # and nothing was sold. That read "closed" and cleared
@@ -3460,6 +3480,13 @@ class Engine:
                 f"carries the resting size and cancelling to re-place would "
                 f"leave the position naked in between, which is the failure "
                 f"this order exists to remove.")
+            # Left alone in full, not only in its quantity. Falling through to
+            # the ratchet below would amend the stop on an order this process
+            # has just said it does not understand the size of -- a decision
+            # about an order whose shape is unverified, on the strength of a
+            # mark for a quantity that may not be what is actually resting.
+            # (BLIND-RUN-DEFERRED, engine-3#9.)
+            return
         prices = self._protective_prices(pos, mark, quote)
         if prices is None:
             return
@@ -3870,7 +3897,20 @@ class Engine:
             # exactly as the account accumulated profit it is forbidden to
             # trade. At a $500 float with a $1,000 reserve the daily brake would
             # be sized off $1,500 the bot may never touch.
-            equity = self.portfolio.float_equity(marks)
+            #
+            # The lower of marked and at-cost, never marked alone. The realised
+            # loss this switch measures does not move with a mark, but this
+            # denominator did: an open leg marked up past its cost inflates
+            # `float_equity(marks)`, so the same realised loss divides down to
+            # a smaller fraction the moment an unrelated position is having a
+            # good day -- and past the halt at $500/-$150/30%, a mark of $2.51
+            # on a $1.00 leg released the switch outright with the loss
+            # unchanged (BLIND-RUN-DEFERRED, test-integrity#0). An unrealised
+            # *loss* still has to tighten the switch immediately, which is
+            # `float_equity`'s own conservative direction and the `min` keeps
+            # it: only a gain is blocked from loosening the brake.
+            equity = min(self.portfolio.float_equity(marks),
+                        self.portfolio.float_equity({}))
             lost = self.portfolio.day_loss_fraction(day, equity=equity)
             if lost >= fraction > 0:
                 return True, (f"kill switch: {lost:.1%} of equity lost today, "
@@ -4043,13 +4083,18 @@ class Engine:
         session-end flatten, after which the position is carried overnight. See
         :data:`REMEMBERED_QUOTE_MAX_AGE_S`.
 
-        ``allow_remembered=False`` is for the one caller that must not have it.
-        Writing a position down to $0.00 in ``_mark_the_unsellable`` lifts the
-        L1 freeze, which is the loosening direction, and it is reached by
-        counting five consecutive cycles of a bid-less quote. A remembered
-        quote would let one reading be counted five times -- "a rule that asks
-        the same frozen book the same question four times learns nothing from
-        the repetition" -- so that caller sees only books fetched this cycle.
+        ``allow_remembered=False`` is for the one caller that must not have
+        *any* non-fresh reading -- not this engine's own memory, and not the
+        history layer either. Writing a position down to $0.00 in
+        ``_mark_the_unsellable`` lifts the L1 freeze, which is the loosening
+        direction, and it is reached by counting five consecutive cycles of a
+        bid-less quote. Both fallback layers can hand back the very same quote
+        object on every call -- the history layer's own docstring gives no age
+        bound at all -- so either one, left ungated, lets one reading be
+        counted five times: "a rule that asks the same frozen book the same
+        question four times learns nothing from the repetition." That caller
+        sees only books fetched this cycle, in full (BLIND-RUN-DEFERRED,
+        engine-3#5).
 
         ``remembered`` is filled with the symbols answered from memory, because
         a caller has to be able to charge them differently. See ``_run_exits``:
@@ -4061,7 +4106,7 @@ class Engine:
         held = [p.occ_symbol for p in self.portfolio.open_positions]
         missing = [occ for occ in held if occ not in by_symbol]
         out = {occ: by_symbol[occ] for occ in held if occ in by_symbol}
-        if missing:
+        if missing and allow_remembered:
             for occ, quote in self._safe_held_quotes(missing).items():
                 out.setdefault(occ, quote)
         # Two different instants, and conflating them is how a memory stops
