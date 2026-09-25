@@ -40,8 +40,10 @@ __all__ = [
     "ScheduledEvent",
     "Timing",
     "classify_timing",
+    "deliveries_coverage",
     "earnings_coverage",
     "is_in_event_window",
+    "macro_schedule_coverage",
     "next_scheduled",
     "upcoming_events",
 ]
@@ -439,6 +441,52 @@ def next_scheduled(now: dt.datetime,
     return upcoming[0] if upcoming else None
 
 
+def _schedule_coverage(now: dt.datetime, kind: str,
+                       schedule: list[ScheduledEvent],
+                       refresh_hint: str) -> EarningsCoverage:
+    """Shared by :func:`earnings_coverage`, :func:`deliveries_coverage` and
+    :func:`macro_schedule_coverage`. Same three-way question -- is there an
+    entry of this ``kind`` ahead of ``now``, has the list run out, or has an
+    unconfirmed guess already passed -- with one answer for all three
+    calendars, because a hand-written list that nobody notices running out is
+    the same defect whichever half of it rotted.
+
+    Before this existed only the earnings half asked it. Until
+    ``deliveries_coverage`` and ``macro_schedule_coverage`` were added, a
+    deliveries entry running out, or its unconfirmed date passing, or the
+    macro calendar sailing past its last 2026 entry, was invisible in exactly
+    the way the earnings half was before 2026-09-15: ``is_in_event_window``
+    quietly returns ``None`` past the end of a hard-coded list, and nothing
+    said the list itself had stopped covering the present.
+    """
+    events = sorted((e for e in schedule if e.kind == kind), key=lambda e: e.when)
+    if not events:
+        return EarningsCoverage(None, f"the calendar holds no {kind} announcement at all")
+
+    for event in events:
+        if event.when > now:
+            return EarningsCoverage(event)
+        if not event.confirmed:
+            # The provenance goes in the sentence rather than staying on the
+            # event. This sentence is the only place `source` is ever read at
+            # runtime for the earnings case -- R17 puts it straight into the
+            # refusal the operator sees -- and without it the operator is
+            # told the calendar has stopped working but not which of several
+            # look-alike lines to replace.
+            return EarningsCoverage(None, (
+                f"{event.name} was pencilled in for "
+                f"{event.when.astimezone(ET):%Y-%m-%d} and never confirmed, and "
+                f"that date has passed, so whether the announcement is still ahead "
+                f"is unknown. Where that date came from: {event.source}. "
+                f"{refresh_hint}"))
+
+    last = events[-1]
+    return EarningsCoverage(None, (
+        f"the calendar ends at {last.name} on "
+        f"{last.when.astimezone(ET):%Y-%m-%d} and has not been refreshed since. "
+        f"Where that date came from: {last.source}. {refresh_hint}"))
+
+
 def earnings_coverage(now: dt.datetime,
                       schedule: list[ScheduledEvent] | None = None) -> EarningsCoverage:
     """The next earnings announcement this calendar can still be trusted about.
@@ -465,33 +513,57 @@ def earnings_coverage(now: dt.datetime,
     cheerful ``None`` that reads the same as "nothing is near".
     """
     schedule = TSLA_SCHEDULE if schedule is None else schedule
-    earnings = sorted((e for e in schedule if e.kind == "earnings"),
-                      key=lambda e: e.when)
-    if not earnings:
-        return EarningsCoverage(
-            None, "the calendar holds no earnings announcement at all")
+    return _schedule_coverage(now, "earnings", schedule, _REFRESH_IN_PLACE)
 
-    for event in earnings:
-        if event.when > now:
-            return EarningsCoverage(event)
-        if not event.confirmed:
-            # The provenance goes in the sentence rather than staying on the
-            # event. This sentence is the only place `source` is ever read at
-            # runtime -- R17 puts it straight into the refusal the operator sees
-            # -- and without it the operator is told the calendar has stopped
-            # working but not which of four look-alike lines to replace.
-            return EarningsCoverage(None, (
-                f"{event.name} was pencilled in for "
-                f"{event.when.astimezone(ET):%Y-%m-%d} and never confirmed, and "
-                f"that date has passed, so whether the announcement is still ahead "
-                f"is unknown. Where that date came from: {event.source}. "
-                f"{_REFRESH_IN_PLACE}"))
 
-    last = earnings[-1]
-    return EarningsCoverage(None, (
-        f"the calendar ends at {last.name} on "
-        f"{last.when.astimezone(ET):%Y-%m-%d} and has not been refreshed since. "
-        f"Where that date came from: {last.source}. {_REFRESH_IN_PLACE}"))
+def deliveries_coverage(now: dt.datetime,
+                        schedule: list[ScheduledEvent] | None = None) -> EarningsCoverage:
+    """The next deliveries release this calendar can still be trusted about.
+
+    Mirrors :func:`earnings_coverage` exactly, for the other half of
+    ``TSLA_SCHEDULE``. R17's spanning refusal (a contract whose life crosses
+    the event) is deliberately earnings-only -- extending it to deliveries
+    was tried and cost 11 of 13 otherwise-actionable candidates in a live
+    session, see R17's own docstring -- so nothing consumes this half the way
+    R17 consumes earnings. That is a reason to leave the *spanning* check
+    alone, not a reason to leave the calendar itself unwatched: the day-window
+    blackout (`is_in_event_window`, which does cover deliveries) goes quietly
+    blind past the end of the list exactly like the earnings half used to, and
+    before this function existed nothing said so. Two independent risks, one
+    hand-written list, and only one of them had a guard.
+    """
+    schedule = TSLA_SCHEDULE if schedule is None else schedule
+    return _schedule_coverage(now, "deliveries", schedule, _REFRESH_IN_PLACE)
+
+
+_MACRO_REFRESH = (
+    "MACRO_SCHEDULE is built one calendar year at a time from the Fed and BLS "
+    "release calendars (see its own comment); extend it with the next year's "
+    "dates")
+
+
+def macro_schedule_coverage(now: dt.datetime,
+                            schedule: list[ScheduledEvent] | None = None
+                            ) -> EarningsCoverage:
+    """Whether ``MACRO_SCHEDULE`` still has an FOMC/CPI/jobs entry ahead of
+    ``now``.
+
+    ``MACRO_SCHEDULE`` is 2026 only (see its own definition): eight FOMC
+    statements and twenty-four BLS releases, and nothing beyond
+    2026-12-10. Once ``now`` passes that last entry, ``is_in_event_window``
+    and ``classify_timing``'s macro branch both quietly stop finding any
+    release -- which reads exactly like a quiet macro calendar rather than an
+    unrefreshed one, the same silent failure earnings had before
+    ``earnings_coverage`` existed. This does not gate R17: the macro window is
+    deliberately narrow rather than a full halt (a day-granularity blackout
+    applied to FOMC/CPI/jobs blocks 41% of the trading year, see
+    ``MACRO_NOTE``), so running this calendar dry must not, and does not,
+    refuse a single order by itself. It exists to be checked, the same way the
+    earnings alarm is: see
+    ``test_the_macro_calendar_goes_red_before_it_runs_out``.
+    """
+    schedule = MACRO_SCHEDULE if schedule is None else schedule
+    return _schedule_coverage(now, "macro", schedule, _MACRO_REFRESH)
 
 
 def is_in_event_window(now: dt.datetime,

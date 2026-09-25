@@ -640,9 +640,18 @@ def r10_event_guard(intent: OrderIntent, ctx: RuleContext) -> Verdict:
             by_expiry.setdefault(e, iv)
         own_iv = by_expiry.get(front)
         if own_iv is not None:
-            behind = sorted(iv for e, iv in curve if e > front)
+            # Sorted by EXPIRY, not by IV: the baseline is what is priced on
+            # the next three expiries behind the candidate, matching both this
+            # rule's own docstring and `Engine._term_structure`. Sorting the
+            # bare IVs instead (dropping the expiry) picked the three LOWEST
+            # prints anywhere on the curve -- a single far-dated, illiquid
+            # low-IV strike dragged the baseline down and manufactured a kink
+            # against every nearer candidate. See
+            # test_r10_baselined_on_the_lowest_ivs_not_the_next_expiries.
+            behind = sorted(((e, iv) for e, iv in curve if e > front),
+                            key=lambda pair: pair[0])
             if len(behind) >= 2:
-                own_baseline = statistics.median(behind[:3])
+                own_baseline = statistics.median(iv for _, iv in behind[:3])
                 own_kink = own_iv - own_baseline
                 if own_kink >= threshold:
                     return Verdict.fail(
