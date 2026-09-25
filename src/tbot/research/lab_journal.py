@@ -41,6 +41,32 @@ newline, and the next append would write its row straight onto the fragment,
 acknowledged and fsynced and unparseable on the next load. So ``load`` notes a
 missing final newline, as does an append that failed part way, and the next
 append starts on a line of its own.
+
+A file that cannot be *read* at all -- permissions, EIO -- is different from
+one of the line-level faults above: ``rows`` comes back empty exactly as it
+would for a journal that has genuinely never been written to, and unknown
+must never collapse into zero (CLAUDE.md, data honesty). ``load`` keeps
+``read_error`` set for the duration of that state, cleared on the next load
+that succeeds, so a caller can tell "this book has done nothing" from "this
+book's history could not be read."
+
+**`read_error` has no caller yet, and that is a known, tracked gap, not a
+closed one (review-REST3-16.json, MAJOR).** The flag is correct and
+mutation-proven on its own terms, but nothing downstream consults it, so a
+live read failure tonight would still leave the leaderboard reporting a book
+as flat -- the exact misreport this file exists to prevent -- with only a log
+line and this in-process flag to show for it. Wiring a consumer needs to sit
+in `StrategyLab` (`research/lab.py:2043-2078` -- `cycles_run`/`replay`
+-- and `:2966-2977` -- `diagnosis`/`book_diagnosis`) and in
+`/api/lab` (`web/api.py:6108-6206`), both files with unmerged, in-flight
+fix groups editing exactly those regions as this docstring is written
+(`git log --all -- src/tbot/research/lab.py` and `-- src/tbot/web/api.py`
+show REST3-4 and REST3-3 respectively). Landing a second, uncoordinated edit
+there now is the specific failure CLAUDE.md's file-disjointness rule
+exists to prevent ("Two agents editing one file is how a clean night becomes
+a bad merge"). The next fix group that legitimately owns either file should
+have this be its first line of work, checked against a caller-added test
+named after this same mistake -- not filed away again as "someday."
 """
 
 from __future__ import annotations
@@ -71,6 +97,12 @@ class LabJournal:
     _loaded: bool = False
     _needs_newline: bool = False
     """The file ends mid-line, so the next write must start a new one first."""
+    _read_error: bool = False
+    """The last `load()` could not read the file at all (OSError: permission
+    denied, EIO, a vanished disk). Rows is then empty for the wrong reason --
+    the journal was not read, not that nothing was written -- and this is the
+    only place that distinction survives; `load()` still returns 0 either
+    way, to keep `__post_init__` unguarded at boot."""
 
     def __post_init__(self) -> None:
         if self.path is not None:
@@ -82,6 +114,15 @@ class LabJournal:
         """Every row, in the order it was written. Pure: no side effects."""
         return list(self._rows)
 
+    @property
+    def read_error(self) -> bool:
+        """True when the most recent `load()` hit an unreadable file rather
+        than a genuinely empty or missing one. An empty journal claims the
+        lab has done nothing; a caller that would act on that claim -- feed
+        it to the leaderboard, decide a book is flat, resume as if nothing
+        was lost -- must check this first."""
+        return self._read_error
+
     def of_book(self, book_id: str, event: str | None = None) -> list[dict]:
         return [r for r in self._rows
                 if r.get("book") == book_id and (event is None or r.get("event") == event)]
@@ -90,6 +131,7 @@ class LabJournal:
         """Read the log back. Returns how many rows were recovered."""
         self._rows, self._keys, self._loaded = [], set(), True
         self._needs_newline = False
+        self._read_error = False
         if self.path is None or not self.path.exists():
             return 0
         try:
@@ -98,7 +140,10 @@ class LabJournal:
             # Never silently start an empty log: an empty journal claims the lab
             # has done nothing, which is the misreport this file exists to
             # prevent, and the leaderboard would be computed from a book that
-            # looks flat because its history could not be read.
+            # looks flat because its history could not be read. `rows` is
+            # still empty either way -- this flag is what lets a caller tell
+            # the two apart instead of trusting a silent zero.
+            self._read_error = True
             log.error("lab journal unreadable, the leaderboard understates every "
                       "book: %s", exc)
             return 0
