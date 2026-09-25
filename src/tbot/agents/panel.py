@@ -284,6 +284,25 @@ class AgentPanel:
         return PanelResult(cluster_id=cluster.cluster_id, confidence=confidence,
                            view=view, panel=panel, model_calls=calls, notes=notes)
 
+    def _requests_booked_today(self, now: dt.datetime) -> int | None:
+        """The true count of provider requests booked today, or ``None`` when
+        there is no ledger to read it from.
+
+        ``self.calls_today`` exists only to pace ``_budget_ok`` within this
+        process: it adds 1 on a success and 0 on a caught :class:`RouterError`
+        however many models the rotation actually tried, and every restart
+        zeroes it. ``QuotaLedger.record`` (router.py) runs once per booked
+        attempt, win or lose, and persists to disk, so it is the only number
+        that matches what the provider actually saw. ``status()`` reports
+        this instead of the in-process pacer (llm-agents#7,
+        test_calls_today_miscounted_booked_attempts.py).
+        """
+        ledger = getattr(self.router, "ledger", None) if self.router else None
+        quotas = getattr(ledger, "quotas", None) if ledger is not None else None
+        if not quotas:
+            return None
+        return sum(ledger.usage(provider, now)[0] for provider in quotas)
+
     # ----------------------------------------------------------------- status
     def status(self, now: dt.datetime) -> dict:
         """What the operator needs to see, and nothing the operator can press.
@@ -292,9 +311,10 @@ class AgentPanel:
         route that reaches the panel. An interface that could switch the agent
         layer on would be a second path into the decision loop.
         """
+        booked = self._requests_booked_today(now)
         out: dict = {
             "enabled": self.router is not None and self.call is not None,
-            "calls_today": self.calls_today,
+            "calls_today": self.calls_today if booked is None else booked,
             "call_cap": self.max_calls_per_day,
             "budget_s": self.budget_s,
             "prompt_refusals": self.refusals,
