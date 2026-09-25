@@ -153,8 +153,12 @@ def _webull_sandbox(env: Mapping[str, str]) -> Broker | None:
     """
     try:
         from tbot.broker.webull import (
+            PAPER_ACCOUNT_ID_ENV,
+            PAPER_APP_KEY_ENV,
+            PAPER_APP_SECRET_ENV,
             PROTECTIVE_ORDERS_KEY,
             WebullBroker,
+            legacy_trading_env_names_present,
             protective_orders_armed,
             webull_credentials,
         )
@@ -164,9 +168,13 @@ def _webull_sandbox(env: Mapping[str, str]) -> Broker | None:
         return None
     creds = webull_credentials(env)
     if creds is None:
-        log.error("%s=webull, but WEBULL_APP_KEY, WEBULL_APP_SECRET and "
-                  "WEBULL_ACCOUNT_ID are not all present. %s", VENUE_KEY,
-                  _WHAT_TRADES_INSTEAD)
+        legacy = legacy_trading_env_names_present(env)
+        legacy_note = (f" ({', '.join(legacy)} are set but ignored for "
+                       f"trading -- only the _PAPER names arm this venue)"
+                       if legacy else "")
+        log.error("%s=webull, but %s, %s and %s are not all present.%s %s",
+                  VENUE_KEY, PAPER_APP_KEY_ENV, PAPER_APP_SECRET_ENV,
+                  PAPER_ACCOUNT_ID_ENV, legacy_note, _WHAT_TRADES_INSTEAD)
         return None
     # **The standing-sell switch travels with the broker, or it does not
     # exist.** This factory has no config dict, so it reads the same key off

@@ -247,7 +247,13 @@ from tbot.risk.order import Leg, OrderIntent, OrderType, Side
 
 __all__ = [
     "CLEAR_ABSENT_UNSETTLED_ENV",
+    "LEGACY_TRADING_ENV_NAMES",
+    "PAPER_ACCOUNT_ID_ENV",
+    "PAPER_APP_KEY_ENV",
+    "PAPER_APP_SECRET_ENV",
     "PAPER_ENDPOINTS",
+    "PAPER_ENDPOINT_ENV",
+    "PAPER_REGION_ENV",
     "PROTECTIVE_ORDERS_KEY",
     "PROTECTIVE_ORDER_TYPE",
     "PROTECTIVE_TIME_IN_FORCE",
@@ -257,6 +263,7 @@ __all__ = [
     "WebullBroker",
     "clear_absent_unsettled_armed",
     "client_order_id",
+    "legacy_trading_env_names_present",
     "protective_orders_armed",
     "webull_armed",
     "webull_credentials",
@@ -692,6 +699,49 @@ def webull_armed(env: Mapping[str, str]) -> bool:
     return env.get("TBOT_ALLOW_WEBULL", "").strip().lower() in ("1", "true", "yes")
 
 
+PAPER_APP_KEY_ENV = "WEBULL_APP_KEY_PAPER"
+PAPER_APP_SECRET_ENV = "WEBULL_APP_SECRET_PAPER"
+PAPER_ACCOUNT_ID_ENV = "WEBULL_ACCOUNT_ID_PAPER"
+PAPER_ENDPOINT_ENV = "WEBULL_ENDPOINT_PAPER"
+PAPER_REGION_ENV = "WEBULL_REGION_PAPER"
+"""The only names the TRADING venue reads (design §11.1, 2026-09-24 evening).
+
+The operator renamed these in ``.env`` to keep the paper venue's credentials
+textually distinct from the market-data pair (``WEBULL_DATA_APP_KEY`` /
+``WEBULL_DATA_APP_SECRET``, read only by the data-side reader module) and from
+whatever a future funded venue would use. Before this rename, a key meant for
+data could be pasted into the plain ``WEBULL_APP_KEY`` slot -- or a stale plain
+name left over from an earlier ``.env`` -- and this adapter would trade on it
+without anyone having chosen that. Reading ONLY the ``_PAPER`` names makes that
+impossible: an operator who still has ``WEBULL_APP_KEY`` set gets a venue that
+refuses to arm rather than one that arms on the wrong key.
+"""
+
+LEGACY_TRADING_ENV_NAMES: tuple[str, ...] = (
+    "WEBULL_APP_KEY", "WEBULL_APP_SECRET", "WEBULL_ACCOUNT_ID", "WEBULL_ENDPOINT",
+)
+"""The plain names this venue used to read. NEVER read for trading again.
+
+Kept as a named tuple, not re-typed at each call site, so
+``legacy_trading_env_names_present`` and every test that pins this list read
+the exact same four names.
+"""
+
+
+def legacy_trading_env_names_present(env: Mapping[str, str]) -> tuple[str, ...]:
+    """Which legacy (pre-rename) trading names are set in ``env``, non-blank.
+
+    Never used to build credentials -- :func:`webull_credentials` reads only
+    the ``_PAPER`` names -- but a boot that finds one of these set is a boot
+    where an operator's file still carries a name this adapter no longer
+    trusts, and the resulting silence ("nothing looks wrong, because nothing
+    reads it") is exactly the kind of failure this repository logs once at
+    boot rather than lets go unremarked.
+    """
+    return tuple(n for n in LEGACY_TRADING_ENV_NAMES
+                if str(env.get(n, "") or "").strip())
+
+
 def webull_credentials(env: Mapping[str, str]) -> dict[str, str] | None:
     """Every credential, or ``None`` -- never a partial set.
 
@@ -700,12 +750,18 @@ def webull_credentials(env: Mapping[str, str]) -> dict[str, str] | None:
     environment, because a credential arriving from ``.env`` is the intended
     path.
 
+    **Reads ONLY the ``_PAPER`` names** (design §11.1). The legacy plain names
+    (``WEBULL_APP_KEY`` etc.) are never consulted here, however they are set --
+    a stale or misdirected plain-name credential must not silently arm this
+    adapter. ``legacy_trading_env_names_present`` is what a caller logs that
+    fact with; this function stays pure and never logs.
+
     The returned values are never logged, never put in an exception message and
     never rendered. Only their presence is reportable.
     """
-    key = (env.get("WEBULL_APP_KEY") or "").strip()
-    secret = (env.get("WEBULL_APP_SECRET") or "").strip()
-    account = (env.get("WEBULL_ACCOUNT_ID") or "").strip()
+    key = (env.get(PAPER_APP_KEY_ENV) or "").strip()
+    secret = (env.get(PAPER_APP_SECRET_ENV) or "").strip()
+    account = (env.get(PAPER_ACCOUNT_ID_ENV) or "").strip()
     if not (key and secret and account):
         return None
     return {
@@ -714,8 +770,8 @@ def webull_credentials(env: Mapping[str, str]) -> dict[str, str] | None:
         "account_id": account,
         # Strip *then* default: `or` ahead of `strip` turned a blank line into
         # the host "".
-        "endpoint": (env.get("WEBULL_ENDPOINT") or "").strip() or DEFAULT_ENDPOINT,
-        "region": (env.get("WEBULL_REGION") or "").strip() or DEFAULT_REGION,
+        "endpoint": (env.get(PAPER_ENDPOINT_ENV) or "").strip() or DEFAULT_ENDPOINT,
+        "region": (env.get(PAPER_REGION_ENV) or "").strip() or DEFAULT_REGION,
     }
 
 

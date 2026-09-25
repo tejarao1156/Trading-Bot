@@ -566,8 +566,9 @@ def test_a_dotenv_line_armed_a_real_venue_on_an_unattended_restart():
     """
     from tbot.app import _live_broker
 
-    env = {"TBOT_ALLOW_WEBULL": "1", "WEBULL_APP_KEY": "k",
-           "WEBULL_APP_SECRET": "s", "WEBULL_ACCOUNT_ID": "a"}
+    # Design §11.1: the paper venue reads ONLY the `_PAPER` credential names.
+    env = {"TBOT_ALLOW_WEBULL": "1", "WEBULL_APP_KEY_PAPER": "k",
+           "WEBULL_APP_SECRET_PAPER": "s", "WEBULL_ACCOUNT_ID_PAPER": "a"}
 
     assert _live_broker(env, armed=False) is None, \
         "a .env line armed a venue the host never asked for"
@@ -577,8 +578,8 @@ def test_a_dotenv_line_armed_a_real_venue_on_an_unattended_restart():
 def test_an_armed_host_with_half_the_credentials_does_not_reach_a_venue():
     from tbot.app import _live_broker
 
-    assert _live_broker({"WEBULL_APP_KEY": "k"}, armed=True) is None
-    assert webull_credentials({"WEBULL_APP_KEY": "k"}) is None
+    assert _live_broker({"WEBULL_APP_KEY_PAPER": "k"}, armed=True) is None
+    assert webull_credentials({"WEBULL_APP_KEY_PAPER": "k"}) is None
 
 
 def test_the_switch_is_spelled_the_same_way_as_every_other_source():

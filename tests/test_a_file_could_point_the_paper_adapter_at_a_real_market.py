@@ -31,8 +31,10 @@ import pytest
 from tbot.broker.base import BrokerError
 from tbot.broker.webull import DEFAULT_ENDPOINT, WebullBroker, webull_credentials
 
-CREDS = {"WEBULL_APP_KEY": "k", "WEBULL_APP_SECRET": "s",
-         "WEBULL_ACCOUNT_ID": "a"}
+# Design §11.1 (2026-09-24 evening): the operator renamed these in `.env`, and
+# the paper venue now reads ONLY the `_PAPER` names.
+CREDS = {"WEBULL_APP_KEY_PAPER": "k", "WEBULL_APP_SECRET_PAPER": "s",
+         "WEBULL_ACCOUNT_ID_PAPER": "a"}
 
 
 @pytest.mark.parametrize("host", [
@@ -40,10 +42,12 @@ CREDS = {"WEBULL_APP_KEY": "k", "WEBULL_APP_SECRET": "s",
     "https://api.webull.com",
     "evil.example.com",
 ])
-def test_a_file_could_point_the_paper_adapter_at_a_real_market(host):
+def test_a_production_endpoint_in_the_paper_slot_armed_real_money_trading(host):
+    """§11.1's named regression test: `WEBULL_ENDPOINT_PAPER` pointed at a real
+    market must never build a venue, whatever spelling it arrives in."""
     from tbot.app import _live_broker
 
-    env = {**CREDS, "WEBULL_ENDPOINT": host}
+    env = {**CREDS, "WEBULL_ENDPOINT_PAPER": host}
     assert _live_broker(env, armed=True) is None, (
         f"a line in .env pointed the paper adapter at {host}")
     with pytest.raises(BrokerError):
@@ -53,11 +57,12 @@ def test_a_file_could_point_the_paper_adapter_at_a_real_market(host):
 def test_a_file_could_point_the_registry_adapter_at_a_real_market():
     from tbot.broker.registry import _webull_sandbox
 
-    assert _webull_sandbox({**CREDS, "WEBULL_ENDPOINT": "api.webull.com"}) is None
+    assert _webull_sandbox(
+        {**CREDS, "WEBULL_ENDPOINT_PAPER": "api.webull.com"}) is None
 
 
 def test_a_blank_endpoint_line_became_an_empty_host():
-    creds = webull_credentials({**CREDS, "WEBULL_ENDPOINT": "   "})
+    creds = webull_credentials({**CREDS, "WEBULL_ENDPOINT_PAPER": "   "})
     assert creds["endpoint"] == DEFAULT_ENDPOINT, creds["endpoint"]
 
 
@@ -70,7 +75,21 @@ def test_the_paper_host_the_live_bot_uses_still_builds(line):
     """Requirement zero: the configuration running tonight must still arm."""
     from tbot.app import _live_broker
 
-    env = dict(CREDS) if line is None else {**CREDS, "WEBULL_ENDPOINT": line}
+    env = dict(CREDS) if line is None else {**CREDS, "WEBULL_ENDPOINT_PAPER": line}
     broker = _live_broker(env, armed=True)
     assert isinstance(broker, WebullBroker)
     assert broker._endpoint == DEFAULT_ENDPOINT
+
+
+def test_a_legacy_webull_key_was_read_for_paper_trading():
+    """The mistake this rename fixes: before §11.1, `webull_credentials` read
+    the PLAIN names, so a key meant for something else -- or a stale name left
+    over from an earlier `.env` -- could silently arm the paper venue. Setting
+    only the legacy plain names, with none of the `_PAPER` names present, must
+    build nothing."""
+    legacy_only = {"WEBULL_APP_KEY": "k", "WEBULL_APP_SECRET": "s",
+                   "WEBULL_ACCOUNT_ID": "a"}
+    assert webull_credentials(legacy_only) is None
+
+    from tbot.app import _live_broker
+    assert _live_broker(legacy_only, armed=True) is None

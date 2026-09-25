@@ -1,250 +1,274 @@
-# Runbook — turning Webull market data on (and off)
+# Runbook — arming Webull as the primary option chain (and turning it off)
 
-One switch. Off today, off by default for ever, and it falls straight back to
-the existing sources when off. **You can do this without me.**
+Supersedes the quotes-overlay-only version of this file. That overlay
+(`TBOT_WEBULL_QUOTES`) still exists and still does exactly what it always did
+-- fill gaps in whichever book won, twenty symbols a request. This runbook is
+about the NEW switch, `TBOT_WEBULL_CHAIN` (design
+`docs/audit/DESIGN-webull-primary-chain.md`, build group WB-4/G4), which lets
+Webull's own book be the chain the bot trades from, ranked every cycle against
+Cboe by measured quality -- never chosen because it is first in a list.
+
+**Off today. Off by default forever. With it off, the bot behaves exactly as
+it did before this build** (`test_an_unarmed_host_built_a_router_that_differs_
+from_today`, `test_the_paper_host_the_live_bot_uses_still_builds`).
 
 ---
 
-## To turn it ON
+## 0. The credential rename (§11.1) -- read this even if you are not arming
+   the chain today
 
-Three variables on the host — in `.env`, or `launchctl setenv`, or the plist:
+The operator renamed the TRADING credentials in `.env` from the plain names to
+`_PAPER` names. **This adapter now reads ONLY the `_PAPER` names.** The plain
+names are never consulted for trading, however they are set -- a stale or
+misdirected plain-name credential must not silently arm a venue.
 
-    TBOT_WEBULL_QUOTES=1
-    WEBULL_DATA_APP_KEY=<your production data key>
-    WEBULL_DATA_APP_SECRET=<your production data secret>
+    WEBULL_APP_KEY_PAPER=<paper account app key>
+    WEBULL_APP_SECRET_PAPER=<paper account app secret>
+    WEBULL_ACCOUNT_ID_PAPER=<paper account id>
+    WEBULL_ENDPOINT_PAPER=api.sandbox.webull.com     # optional; this is the default
+    WEBULL_REGION_PAPER=us                            # optional; this is the default
 
-Optional, and only when you actually want production rather than sandbox:
+If `WEBULL_APP_KEY`, `WEBULL_APP_SECRET`, `WEBULL_ACCOUNT_ID` or
+`WEBULL_ENDPOINT` (the legacy plain names) are still set in `.env`, the bot
+logs a WARNING once at boot naming them and saying they are ignored for
+trading. That is not an error -- it is what design §11.1 asks for -- but a
+name that used to matter and now does nothing deserves saying out loud rather
+than being discovered later from an adapter that never arms.
 
-    WEBULL_DATA_ENDPOINT=api.webull.com
+**Structural invariant, unconditional, and it was already true before this
+rename:** `WebullBroker` refuses to construct against any endpoint but
+`api.sandbox.webull.com` (`PAPER_ENDPOINTS` in `src/tbot/broker/webull.py`).
+No value of `WEBULL_ENDPOINT_PAPER` -- typo, copy-paste of the production
+host, anything -- can point this adapter at real money. The refusal is logged
+at ERROR and the desk stays off; it never raises past `app._live_broker` or
+`registry._webull_sandbox`, both of which already catch it. Pointing this
+adapter at a funded venue is a reviewed code change to `PAPER_ENDPOINTS`, never
+a line in a file (`tests/test_a_file_could_point_the_paper_adapter_at_a_real_
+market.py`, `tests/test_paper_trading_reads_only_paper_names.py`).
 
-### `.env` values are literal. No trailing comments.
+The market-DATA pair is unaffected by this rename and unchanged from before:
 
-The loader strips whitespace and quotes and **deliberately does not strip a
-`#`** — a secret may legitimately contain one, and silently truncating a
-credential is a far worse failure than the one it would fix. So this:
+    WEBULL_DATA_APP_KEY=<production data key>
+    WEBULL_DATA_APP_SECRET=<production data secret>
+    WEBULL_DATA_ENDPOINT=api.webull.com               # optional; sandbox is the default
+
+Read ONLY by `tbot.data.webull_quotes` (the overlay AND the new chain builder
+share this one reader instance, design §5). It can never reach the trading
+venue: `WebullQuotes` builds only a `DataClient`, never imports
+`TradeClient`/`webull.trade`, defines no order methods and holds no account
+id (`tests/test_webull_quotes.py`, AST-checked).
+
+**One rule that costs real money if broken, unchanged:** put data keys in
+`WEBULL_DATA_APP_KEY`, never in `WEBULL_APP_KEY_PAPER`. On production the
+quotes host and the real-money order host are the *same* endpoint,
+`api.webull.com` -- the separation is enforced in code, not by hostname.
+
+---
+
+## 1. Every `.env` variable this design reads (the arming checklist, §7)
+
+None of these are `TBOT_*` config-table keys -- design §5: "There are no new
+config keys." Every one is a host environment variable, read the same way
+`TBOT_ALLOW_WEBULL` and `TBOT_ALLOW_YAHOO` already are: from the process
+environment, a host decision, never from a settings row a deploy could carry
+to a machine that never agreed to it.
+
+| variable | required for | default | notes |
+|---|---|---|---|
+| `TBOT_ALLOW_WEBULL` | trading | off | read from the HOST environment before `load_dotenv`, never from `.env` alone |
+| `WEBULL_APP_KEY_PAPER` / `WEBULL_APP_SECRET_PAPER` / `WEBULL_ACCOUNT_ID_PAPER` | trading | — | §11.1; the ONLY trading credential names read |
+| `WEBULL_ENDPOINT_PAPER` | trading (optional) | `api.sandbox.webull.com` | any other host is refused, structurally |
+| `WEBULL_REGION_PAPER` | trading (optional) | `us` | |
+| `TBOT_WEBULL_QUOTES` | quote overlay | off | fills gaps in whichever book won; unaffected by this design |
+| `TBOT_WEBULL_CHAIN` | **primary chain (this design)** | off | see §2 below |
+| `WEBULL_DATA_APP_KEY` / `WEBULL_DATA_APP_SECRET` | quotes AND chain | — | shared by both; read only by `tbot.data.webull_quotes` |
+| `WEBULL_DATA_ENDPOINT` | quotes AND chain (optional) | `api.sandbox.webull.com` | **no inline `#` comment** -- see §3 below |
+| `TBOT_STANDBY_CBOE` | standby (§11.3) | ON | `0`/`false`/`no`/`off` removes Cboe's option chain entirely |
+| `TBOT_STANDBY_PYTH` | standby (§11.3) | ON | `0` removes Pyth's independent spot vote entirely |
+| `TBOT_STANDBY_STOCKANALYSIS` | standby (§11.3) | ON | `0` removes only the spot-consensus vote; the 5-minute/daily bar chart is unaffected |
+| `TBOT_ALLOW_MARKETDATA` | standby (§11.3, named but not wired) | — | **no marketdata.app client exists in `src`** (checked 2026-09-24: zero references outside `docs/`); this build reads nowhere and gates nothing. Documented in the design as an existing switch; it is not one yet. See `unresolved` in the WB-4 build record. |
+
+---
+
+## 2. To turn the PRIMARY CHAIN on
+
+    TBOT_WEBULL_CHAIN=1
+    WEBULL_DATA_APP_KEY=<production data key>
+    WEBULL_DATA_APP_SECRET=<production data secret>
+
+then restart:
+
+    launchctl kickstart -k gui/501/ai.wybe.tbot
+
+**What changes.** `_register_sources` additionally registers `webull_chain`,
+critical, `group="option_chain"` -- the same group `cboe_delayed` is in. The
+router's fetchers gain a `webull_chain` entry. Neither source is preferred by
+list position: the router ranks BOTH every cycle by measured quality (design
+§9-D2, the operator's decision, which overrides the design body's
+first-past-the-bar reading -- "choose between alternatives by measured
+quality every cycle, never by position in a list," CLAUDE.md §2).
+
+**What the group does to the ladder (design §2/§9-D1).** With Cboe dead and
+Webull healthy, the ladder no longer pins at L2_DEFENSIVE -- and the
+symmetric case holds too: Webull dead, Cboe healthy, also does not pin. A
+critical grouped source counts DEAD only when no member of its group is alive.
+This is the fix for the live measured fact this design started from: Cboe has
+been dead (frozen content, `staleness_s` 135,949) while answering HTTP 200,
+which is not health.
+
+**Do not arm this blind.** Run, read-only, outside the bot, for **at least 30
+in-session cycles** (the sample floor, CLAUDE.md §5):
+
+    ./.venv/bin/python scripts/measure_webull_chain.py
+
+against every gate in design §7 (M1-M9): per-row age p90, the `quote_time`
+vs `last_trade_time` question on illiquid rows, hot coverage ≥0.99 and how a
+no-bid contract is represented, requests/latency against the sandbox's 30
+requests/60s/endpoint limit, the stock print's age and its $ gap to Pyth, and
+the listing's page coverage. Every gate is a **measurement**, not an opinion;
+none of them are satisfied by this runbook, only by that script's output on
+the day you arm it.
+
+**`.env` line 43.** If `WEBULL_DATA_ENDPOINT` still carries an inline `#`
+comment, fix that FIRST (§3) -- the reader refuses such a value rather than
+mangling it into a bad hostname, and a refused reader means `TBOT_WEBULL_CHAIN`
+does nothing however it is set.
+
+## To turn either switch OFF
+
+Remove the variable and restart. `TBOT_WEBULL_CHAIN` off removes `webull_chain`
+from the source registry and the router's fetchers entirely -- not
+deprioritised, absent, exactly as if this design had never merged
+(`test_an_unarmed_host_built_a_router_that_differs_from_today`). Credentials
+can stay where they are.
+
+---
+
+## 3. `.env` values are literal. No trailing comments.
+
+Unchanged from the quotes-only version of this runbook and still the single
+most measured failure mode here. The loader strips whitespace and quotes and
+**deliberately does not strip a `#`** -- a secret may legitimately contain
+one, and silently truncating a credential is a worse failure than the one it
+would fix. So:
 
     WEBULL_DATA_ENDPOINT=api.webull.com      # only if y
 
-sets the endpoint to the whole 31-character string `api.webull.com      # only
-if y`, which is not a hostname. That is what `.env` line 43 says today, and it
-is why every request became `Failed to resolve
-'api.webull.com%20%20%20%20%20%20'`. **The one-line correction** — put the note
-above the value, not beside it:
+sets the endpoint to the whole 31-character string, which is not a hostname,
+and produces `Failed to resolve 'api.webull.com%20%20%20%20%20%20'` on every
+request. Put the note above the value, never beside it:
 
     # only if you want production rather than sandbox
     WEBULL_DATA_ENDPOINT=api.webull.com
 
-Since 2026-09-19 the reader **refuses** such a value rather than dialling it.
-The log names the variable and the character, and the supplement stays off for
-the run. It does **not** quietly fall back to the sandbox: a book from a venue
-you did not configure would be labelled `webull_quotes` exactly like one you
-did.
-
-### And fixing that does not make the source work
-
-Both `api.webull.com` and `api.sandbox.webull.com` answered
-`{"error_code":"UNAUTHORIZED","http_status":401}` to the `WEBULL_DATA_*` pair —
-measured 2026-09-19 by the session that filed
-`docs/PRD-databento-realtime-and-today.md`, and **not re-run since**, because
-re-running it means asking a venue. `WEBULL_DATA_APP_KEY` is 21 characters and
-`WEBULL_DATA_APP_SECRET` 24, against the working **trading** pair's 35 and 32,
-which is consistent with the data pair not being a complete credential. Fixing
-the endpoint turns "cannot resolve" into "401". That is a better error, not a
-working source: expect `ON -> and it says so in the log`, not quotes.
-
-Then restart:
-
-    launchctl kickstart -k gui/501/ai.wybe.tbot
-
-## To turn it OFF
-
-Remove **`TBOT_WEBULL_QUOTES`** and restart. Nothing else needs touching — the
-credentials can stay where they are. The bot falls back to the existing chain
-sources immediately, with no code change and no config edit.
+The reader refuses such a value (`endpoint_problem`) rather than dialling it;
+the log names the variable and the character, and the source stays off for
+the run rather than quietly falling back.
 
 ---
 
-## ⚠️ The one rule that costs real money if broken
+## 4. Standby switches (§11.3) -- every OTHER price source, explicitly
 
-**Put the data keys in `WEBULL_DATA_APP_KEY`. Never in `WEBULL_APP_KEY`.**
+Webull is the primary price source once armed: chain and spot. Every other
+source of the same price data has its own switch, default ON, read at
+`build()` time:
 
-`WEBULL_APP_KEY` feeds the **order** path. On production, the quotes host and
-the real-money order host are **the same endpoint** — `api.webull.com`. There is
-no separate quotes host: `data-api.webull.com` does not respond and
-`quotes-api.webull.com` does not resolve, both measured 2026-09-18.
+    TBOT_STANDBY_CBOE=0            # remove Cboe's option chain entirely
+    TBOT_STANDBY_PYTH=0            # remove Pyth's independent spot vote entirely
+    TBOT_STANDBY_STOCKANALYSIS=0   # remove only the spot-consensus contribution
 
-So the separation is done in code, not by hostname, and it is enforced:
+Removing a standby is a stronger statement than "Webull usually wins it" --
+the source is never constructed and never asked. This is for proving
+Webull-only behaviour deliberately, or shedding a paid feed, not for everyday
+use: with `TBOT_STANDBY_CBOE=0` and Webull also down for a cycle, there is no
+chain source at all that cycle, and with `TBOT_STANDBY_PYTH=0` the spot
+rotation has no independent vote and no mark is ever corrected (design §3).
+The default (unset, ON) is what "no single point of failure" (CLAUDE.md §6)
+means in practice: every standby stays in the rotation and is used exactly
+when it measures better than Webull that cycle.
 
-* `WebullQuotes` builds only `DataClient`; it never imports `TradeClient`
-* it defines no `submit`, `place`, `cancel` or `preview`
-* it holds **no account id** — there is nowhere for an order to go
-* it **refuses to run** rather than borrow `WEBULL_APP_KEY`
-* a test asserts the trading adapter still points at `api.sandbox.webull.com`
-
-All five fail the build if broken.
-
----
-
-## Verified behaviour, every combination
-
-    nothing set (shipped default)              OFF -> existing sources
-    credentials present but NOT armed          OFF -> existing sources
-    armed but no data credentials              OFF -> and it says so in the log
-    armed + data credentials                   ON  -> api.sandbox.webull.com
-    armed + credentials + production endpoint  ON  -> api.webull.com
-    armed with only the TRADING credentials    OFF -> refuses to borrow them
-
-The default endpoint is the **sandbox**, deliberately, even though the sandbox
-is delayed. Pointing at production is an explicit act, never a default this code
-chose for you.
+`TBOT_ALLOW_MARKETDATA` is named in the design as an existing fourth standby
+switch. As of this build it gates nothing: no marketdata.app client exists
+anywhere in `src`. If one is added later, wiring its switch through this same
+pattern (`_standby_on`, `src/tbot/app.py`) is the natural next step, not a
+redesign.
 
 ---
 
-## How to tell whether the entitlement actually arrived
+## 5. What is still true after you turn the chain on
 
-**During market hours** — this test is meaningless outside them, because
-`quote_time` is then the closing print and a 15-minute delay cannot be told from
-real time:
-
-    ./.venv/bin/python scripts/compare_webull_chain.py
-
-Read the `ENTITLEMENT` block:
-
-    delay_minutes reported : [0.0]   -> REAL TIME, it reached this account
-    delay_minutes reported : [15.0]  -> still delayed, not entitled here
-
-There is **no other way to check**. `/app/subscriptions/list` returns 404 —
-verified twice, the second time with the SDK's own correctly-built request — so
-no endpoint can be asked what this account is entitled to.
-
-The same script also prints Webull's book beside the one the bot trades on, so
-one run answers both "did it arrive" and "is it better".
-
----
-
-## ⚠️ The one check to run BEFORE arming it, now that it is wired in
-
-Since 2026-09-19 the switch does more than fetch: the contracts under
-consideration get the vendor's greeks, its open interest, its sizes and its
-`quote_time`, and **`quote_time` feeds `assess_data`'s freshness term**, which
-is 35% of a data score that multiplies every contract's confidence.
-
-`assess_data` takes the **worse** of the assumed 900 seconds and the measured
-stamp — a sample of twenty rows may show the book is older than assumed, and can
-never show that the other 2,273 are fresher — so a stamp past the 1,200-second
-staleness ceiling zeroes the whole freshness term.
-
-"Worse of" holds for **every row the vendor answered about**, whether or not
-that row had a gap to fill. An earlier draft attached the stamp only alongside a
-fill, which meant a known-worse measurement was kept only when the vendor also
-happened to supply a greek, an open interest or a size — and on a source that
-publishes everything, such as Cboe, nothing was ever stamped at any age and the
-feature was permanently inert. Completeness is a fact about the chosen source;
-age is a fact about time. `test_a_measurement_is_not_discarded_because_the_row_had_no_gap`
-fails the build if the two are coupled again.
-
-**Why that is a live risk and not a hypothetical.** In the one row ever captured
-from the venue, `quote_time` and `last_trade_time` were *byte-identical*:
-`1789761599000`, 15:59:59 Eastern, the last second of the 2026-09-18 session. So
-it is **not established** that `quote_time` dates a quote rather than a trade,
-and on an illiquid contract those are days apart. This repository has made the
-same mistake once already, reading Cboe's file-header stamp as a price stamp and
-understating every age by 900 seconds.
-
-Run against a real live Nasdaq book of 2,293 contracts on 2026-09-19, with the
-vendor answering all twenty candidates perfectly. **Read the columns
-differently** — the first two are measured, the third is arithmetic applied to
-past data:
-
-| what the stamp turns out to mean | data score (measured) | trade multiplier (measured) | R9 refusals among the 20 asked (measured) | of the 88 recorded scores, above the 0.40 bar (*projected*) |
-|---|---|---|---|---|
-| a quote stamp, 900s (declared)   | 0.641 → 0.642 | ×1.002 | 0 → 0  | 18 → 18 |
-| a trade stamp, 1,800s            | 0.641 → 0.554 | ×0.864 | 0 → 20 | 18 → **6** |
-
-*The data score and the multiplier are measured on that book. The R9 column is
-the rule itself evaluated on real intents built from it.* **The last column is
-a projection, not a measurement of what the bot did.** Those 88 `best_confidence`
-values are genuinely recorded in `lab_events.jsonl`, but the ×0.864 applied to
-them is computed from *today's* book, whose greek coverage and two-sided share
-are not the ones that produced them. What is sound is the form — `score_contract`
-closes the product as `conviction × flow × precedent × regime × gamma × data`
-(`compute/decision.py`), so the data term is a straight multiplier and the
-`min(1.0, …)` clamp does not bind at these levels. What is assumed is that the
-ratio transfers. Treat "18 → 6" as an estimate of scale, not a count.
-
-Both books agree on the shape: the captured Cboe response of 4,720 contracts
-gives 0.591 → 0.535 (×0.905) past the ceiling, and the same 0 → 20 R9 column.
-
-So, **during market hours**, before arming:
-
-    ./.venv/bin/python scripts/compare_webull_chain.py
-
-and read `quote_time` against `last_trade_time` on a liquid contract and on an
-illiquid one. If they differ in-session, `quote_time` is a quote stamp and the
-top row applies. If they are still identical, it is a trade stamp: the freshness
-half of this feature will make the score *worse* and you should decide that
-deliberately rather than discover it.
-
-    ./.venv/bin/python scripts/measure_quote_overlay_effect.py --live
-
-re-runs the whole before/after table against today's book at any time.
+* **The 20-symbol cap stays** on every batched request; it is a server limit
+  (HTTP 417 at 21), not a subscription tier.
+* **No source is ever mixed into one snapshot.** A failed hot batch leaves its
+  contracts absent, never filled from Cboe or an older book. Hot coverage
+  below 0.90 and the whole cycle's book returns `None` -- the router then asks
+  Cboe (or whichever standby is still on).
+* **If Webull stops answering mid-session**, the chain builder raises
+  `SourceNotDue` or returns `None` and the cycle continues on whatever
+  standby is armed. The degraded mode is "ask the next source," never "no
+  chain."
+* **The quote overlay (`TBOT_WEBULL_QUOTES`) skips a book the chain already
+  produced.** When the router's winning book is already `webull_chain`, the
+  overlay returns it untouched rather than asking the same shared reader
+  again for the same contracts (`test_the_overlay_asked_webull_about_its_own_
+  book`) -- there is no gap left to fill, and asking again would spend against
+  the one rolling per-host rate budget for nothing.
+* **A live stock print can no longer read a frozen option feed as healthy.**
+  For a source whose book is individually stamped per row (`age_measured`),
+  the health record's content clock is that measurement directly, never the
+  underlying stock's own print time (`test_a_live_stock_print_kept_a_frozen_
+  option_feed_healthy`). Cboe's existing behaviour, which relies on the stock
+  print because its own book carries only a flat assumed delay, is unchanged.
 
 ---
 
-## What is still true after you turn it on
+## 6. If it turns out the sandbox never honours the entitlement
 
-* **The 20-symbol cap stays.** It is a server limit (HTTP 417 at 21), not a
-  subscription tier. Webull enriches the contracts under consideration; the full
-  2,212-contract chain still comes from the existing sources. Replacing that
-  would be 111 requests a cycle.
-* **No existing source is removed, and Webull is not one.** It is *not* in the
-  router's source list and cannot be: the router chooses between whole books and
-  twenty symbols a request is not a book. It supplements whichever book won, and
-  only where that book published nothing — it never overwrites a figure the
-  chosen source did answer with. *"No single point of failure. Every component
-  has a defined degraded mode."*
-* **Filling an unpublished open interest can admit contracts R3 was refusing.**
-  On the 2026-09-19 book, 482 → 491 R3-liquid contracts — but read that as
-  **best case, and as a consequence of the model's own choice.** The measurement
-  script answers `open_interest = 500` wherever the book published none, against
-  a `min_open_interest` of 200, so every row whose only failure was the
-  unpublished figure is admitted *by construction*. It is not an upper bound on
-  a plausible vendor answer: a vendor replying 150 would admit none of the nine.
-  The honest reading is "nine rows in this book are refused on a zero that is
-  ours rather than the vendor's", and how many a real vendor would rescue is
-  unmeasured until the venue is armed. The direction is certain — filling an
-  unknown can only admit, never refuse — and it is the intended loosening.
-* **If Webull stops answering mid-session**, `snapshot` returns `{}` and the
-  cycle continues on the existing chain. The degraded mode is "no sizes this
-  cycle", never "no chain".
-* **The greek-set fill branch has no live traffic, and that is reported rather
-  than hidden.** It fires on `iv <= 0`, and on 2026-09-19 it fired **zero**
-  times on both real books: 391 Nasdaq rows and 450 Cboe rows carry `iv <= 0`
-  and not one clears `max_dte`, `min_premium`, the affordable cap and
-  `max_spread_fraction`, so none can enter the twenty asked about. All of the
-  measured greek-coverage gain (0.732 → 0.736) and all nine extra R3-liquid
-  contracts came from open interest. The branch is a guard against a partial
-  greek set, not a source of benefit; `measure_quote_overlay_effect.py` prints
-  its reach on every run so the claim stays checked.
-* **A per-contract stamp now reaches R9**, the hard freshness gate, via
-  `ChainSnapshot.quote_age_for`. It is worse-of and per contract, so an
-  unstamped row is unchanged and a stamped one can only tighten — see the R9
-  column in the table above, and note that the gate's other half (`spot older
-  than book`) cannot move, because the spot's age *is* the book's declared age
-  and the difference can only go negative.
+A real possibility, stated before any money is spent measuring it: the
+sandbox may report `delay_minutes: 15` whatever entitlement production holds.
+Two free questions to Webull support settle it -- does OpenAPI market data
+honour the consumer OPRA subscription, and does that apply to
+`api.sandbox.webull.com` or production only. If either answer is "no," leave
+`TBOT_WEBULL_CHAIN` off. The measured delayed case (design §7, M1: sandbox
+p90 901-915s) still scores at roughly 0.71 -- right at the router's 0.70 bar
+-- so Cboe (or whichever standby is armed) keeps winning most cycles even
+armed, and that is the expected, safe outcome of an unentitled key, not a
+bug.
 
 ---
 
-## If it turns out the sandbox never honours the entitlement
+## 7. Known gap, disclosed for whoever runs G5 (design §4/§6)
 
-A real possibility, stated before any money was spent: the sandbox is simulated
-and may report `delay_minutes: 15` whatever you buy. Two free questions to
-Webull support settle it:
+**`app.py`'s Nasdaq/Yahoo chain wiring was NOT removed by this build (G4/WB-4),
+even though design §4's action table assigns that specific deletion (imports
+at `app.py:95,113`; the `yahoo`/`nasdaq` client construction; the `_yahoo`/
+`_nasdaq` fetcher closures; their two router entries) to G4.** It is a
+deliberate, disclosed deviation, not an oversight the reviewer had to dig for:
 
-1. Does **OpenAPI** market data honour the consumer OPRA subscription, or does
-   API access carry its own entitlement?
-2. Does it apply to `api.sandbox.webull.com`, or production only?
+* The matching deletions in `sources.py` (the `yahoo_chain`/`nasdaq_chain`
+  `SourceSpec` rows), `nasdaq_chain.py` and `yahoo_chain.py` (the network
+  client classes) belong to **G5** per the same table (design §4/§6), and
+  none of those three files are in WB-4's file set.
+* Cutting only the `app.py` side now, ahead of G5, would orphan those specs
+  (still registered, no fetcher asking them) and would touch the ~40 test
+  files that exercise `YahooChainClient`/`NasdaqChainClient`/`"yahoo_chain"`/
+  `"nasdaq_chain"` directly against `sources.py`/`chain.py` rather than
+  through `app.build()` -- the design's own table assigns "delete the client
+  and spec assertions" in those tests to G5, not G4.
+* **Zero live behaviour difference today, either way.** `yahoo_chain` and
+  `nasdaq_chain` are both OFF by default (`_yahoo_allowed()`/
+  `_nasdaq_allowed()` in `sources.py` read `TBOT_ALLOW_YAHOO`/
+  `TBOT_ALLOW_NASDAQ`, both unset on this host, per the terms-of-service
+  rule), and `_register_sources` already computes
+  `critical=spec.critical and spec.enabled`, so a disabled source never pins
+  the capability ladder regardless of whether its `app.py` wiring is deleted
+  now or by G5. `_yahoo`/`_nasdaq` already raise `SourceNotDue` every cycle.
 
-If either answer is "no", leave the switch off. **The free tier is still worth
-having** — a measured `quote_time`, quote sizes, full greeks and 1-minute option
-bars, none of which any current source provides.
+**For G5: this is the row you still owe against `app.py`.** Delete
+`app.py:95,113` (the `YahooChainClient`/`NasdaqChainClient` imports), the
+`yahoo`/`nasdaq` construction near `_register_sources`, the `_yahoo`/
+`_nasdaq` fetcher closures, and their two entries in the `fetchers` list
+inside `build()`, together with the matching `sources.py`/`nasdaq_chain.py`/
+`yahoo_chain.py` removals and the test updates design §4's table lists for
+those files.
+
