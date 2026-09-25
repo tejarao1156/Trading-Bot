@@ -9,8 +9,9 @@ makes its named test fail; restoring the fix makes it pass again.
 """
 
 import datetime as dt
+import math
 
-from tbot.data.webull_quotes import WebullQuotes
+from tbot.data.webull_quotes import WebullQuotes, _bar_from_row
 
 
 class _FakeMarket:
@@ -96,6 +97,30 @@ def test_the_bar_feed_went_quiet_and_the_trend_kept_voting():
     assert all(b.ts != _NOW for b in series.bars), (
         "a bar was stamped with the reader's own wall clock rather than a "
         "vendor timestamp")
+
+
+def test_a_missing_bar_volume_was_read_as_zero_shares_traded():
+    """A bar row with no ``volume`` key must not become a confident "zero
+    shares traded" statement. ``_f`` returns ``None`` when the vendor field is
+    absent, and ``None or 0.0`` silently evaluates to ``0.0`` -- an invented
+    measurement, not the missing one CLAUDE.md §2 requires ("Unknown is not
+    zero... Absent data gets `None`... never an optimistic one that is
+    silent"). The sibling parser `bars.parse_sa_candles` gets this right for
+    the identical situation and reads ``nan``, which poisons downstream
+    arithmetic instead of quietly reading as "no shares traded"; `_bar_from_row`
+    must do the same."""
+    row = {
+        "timestamp": int(_NOW.timestamp() * 1000),
+        "open": 300.0, "high": 301.0, "low": 299.0, "close": 300.5,
+        # no "volume" key at all
+    }
+
+    bar = _bar_from_row(row)
+
+    assert bar is not None
+    assert math.isnan(bar.volume), (
+        f"a bar row with no volume field was read as volume={bar.volume!r} "
+        "instead of the unknown-data sentinel nan")
 
 
 def test_the_single_symbol_bar_path_404_was_read_as_no_bars():

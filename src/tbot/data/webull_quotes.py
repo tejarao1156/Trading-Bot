@@ -161,6 +161,7 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import math
 import os
 import time
 from collections.abc import Callable
@@ -740,6 +741,13 @@ def _bar_from_row(row: dict) -> Bar | None:
     makes for a null close, extended here to the timestamp as well, because an
     invented timestamp is worse than a dropped bar: it is invented data
     (CLAUDE.md §2 -- "missing data must never become invented data").
+
+    A row with no volume keeps its price and gets ``nan`` for volume, matching
+    the sibling parser `bars.parse_sa_candles`: unknown is not zero, and
+    ``_f(row, "volume") or 0.0`` used to read a vendor's silence as a confident
+    "zero shares traded" (`test_a_missing_bar_volume_was_read_as_zero_shares_
+    traded` guards this -- ``None or 0.0`` is ``0.0``, indistinguishable from a
+    vendor that actually reported no trades).
     """
     ts = None
     for key in _BAR_TS_KEYS:
@@ -749,13 +757,14 @@ def _bar_from_row(row: dict) -> Bar | None:
     close = _f(row, "close")
     if ts is None or close is None:
         return None
+    volume = _f(row, "volume")
     return Bar(
         ts=ts,
         open=_f(row, "open") or close,
         high=_f(row, "high") or close,
         low=_f(row, "low") or close,
         close=close,
-        volume=_f(row, "volume") or 0.0,
+        volume=volume if volume is not None else math.nan,
     )
 
 
