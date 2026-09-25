@@ -76,6 +76,7 @@ to a machine that never agreed to it.
 | variable | required for | default | notes |
 |---|---|---|---|
 | `TBOT_ALLOW_WEBULL` | trading | off | read from the HOST environment before `load_dotenv`, never from `.env` alone |
+| `TBOT_ALLOW_WEBULL_PAPER` | **nothing reads this** | — | not the arm switch, whatever its name suggests -- see the note just below the table |
 | `WEBULL_APP_KEY_PAPER` / `WEBULL_APP_SECRET_PAPER` / `WEBULL_ACCOUNT_ID_PAPER` | trading | — | §11.1; the ONLY trading credential names read |
 | `WEBULL_ENDPOINT_PAPER` | trading (optional) | `api.sandbox.webull.com` | any other host is refused, structurally |
 | `WEBULL_REGION_PAPER` | trading (optional) | `us` | |
@@ -87,6 +88,17 @@ to a machine that never agreed to it.
 | `TBOT_STANDBY_PYTH` | standby (§11.3) | ON | `0` removes Pyth's independent spot vote entirely |
 | `TBOT_STANDBY_STOCKANALYSIS` | standby (§11.3) | ON | `0` removes only the spot-consensus vote; the 5-minute/daily bar chart is unaffected |
 | `TBOT_ALLOW_MARKETDATA` | standby (§11.3, named but not wired) | — | **no marketdata.app client exists in `src`** (checked 2026-09-24: zero references outside `docs/`); this build reads nowhere and gates nothing. Documented in the design as an existing switch; it is not one yet. See `unresolved` in the WB-4 build record. |
+
+**`TBOT_ALLOW_WEBULL_PAPER` does nothing (F2.4, WB-4 verifier N4).** It reads
+as though it should arm the paper venue, and an operator's `.env` has
+historically carried it -- but the arm switch is `TBOT_ALLOW_WEBULL`, set in
+the plist, and it is the ONLY name `src/` or `scripts/` reads for that
+decision (grepped 2026-09-24: zero hits for `TBOT_ALLOW_WEBULL_PAPER` outside
+this file). It is not one of the legacy trading-credential names either
+(`WEBULL_APP_KEY` etc., §11.1), so the boot-time legacy-name WARNING never
+fires for it. Setting it, alone, changes nothing; do not believe it matters,
+and do not treat its presence or absence as evidence of whether the paper
+venue is armed.
 
 ---
 
