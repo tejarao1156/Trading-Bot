@@ -210,7 +210,24 @@ def _webull_sandbox(env: Mapping[str, str]) -> Broker | None:
     # cannot yet arm it (that key lands with exits v2 G-F) and why that is
     # exactly the requirement, not a gap: only an operator's hand, after
     # reading back a real 2-lot fill at the venue, may ever turn this on.
-    true_leg_quantity = webull_true_leg_quantity_enabled(load_config(env))
+    #
+    # Round 2 N1: `load_config(env)` here reads the *whole* merged
+    # environment, unlike the scoped, single-key `load_config` just above it
+    # for the protective switch. Any malformed `TBOT_*` variable anywhere in
+    # `env` -- not only one this venue reads -- used to raise `ConfigError`
+    # uncaught out of this function, into `broker_from_env`'s own blanket
+    # `except Exception`, which names nothing beyond "venue selection
+    # failed". Local, named refusal instead, exactly like the neighbouring
+    # one: a config that will not parse refuses this venue with the variable
+    # named, never an unnamed failure the operator has to go read a
+    # traceback to place.
+    try:
+        true_leg_quantity = webull_true_leg_quantity_enabled(load_config(env))
+    except ConfigError as exc:
+        log.error("%s=webull, but the merged environment does not parse as "
+                  "config (%s), so webull_true_leg_quantity cannot be read "
+                  "either. %s", VENUE_KEY, exc, _WHAT_TRADES_INSTEAD)
+        return None
     try:
         return WebullBroker(
             **creds, protective_orders_enabled=protective,

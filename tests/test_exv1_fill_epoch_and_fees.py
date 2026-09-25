@@ -13,6 +13,9 @@ from tbot.broker.webull import WebullBroker
 from tbot.data.chain import OptionQuote
 from tbot.market_calendar import ET
 from tbot.risk.order import Leg, OrderIntent, Side
+from tests.test_the_venue_nests_the_order_one_level_below_the_row import (
+    LIVE_FILLED_BUY,
+)
 
 TRADING_TS = dt.datetime(2026, 9, 3, 11, 0, tzinfo=ET)
 
@@ -83,70 +86,134 @@ def test_an_ordinary_millisecond_fill_time_still_parses():
 
 
 def test_a_genuine_second_epoch_within_todays_session_still_parses():
-    """A plausible 10-digit *seconds* epoch (today, not 2286) is unaffected."""
+    """A plausible 10-digit *seconds* epoch (today, not 2286) is unaffected.
+
+    **Was decorative.** Its only assertion used to be that the parsed date's
+    year/month/day matched 2026-09-03 -- and ``fallback`` is *also*
+    2026-09-03, so a mutation that silently made this read fall back (dividing
+    a genuine seconds epoch by 1000 as if it were milliseconds, landing in
+    1970 and tripping the "too early" guard) still passed: the fallback's own
+    date happened to agree. Fixed by asserting against the exact instant and
+    that the parse did not fall back at all, so a reader that returns
+    ``fallback`` by any road is caught rather than agreeing by coincidence.
+    """
     b = broker()
     fallback = dt.datetime(2026, 9, 3, 15, 0, tzinfo=dt.UTC)
-    seconds = str(int(dt.datetime(2026, 9, 3, 14, 30, tzinfo=dt.UTC).timestamp()))
+    source = dt.datetime(2026, 9, 3, 14, 30, tzinfo=dt.UTC)
+    seconds = str(int(source.timestamp()))
 
     parsed = b._filled_at({"filled_time": seconds}, fallback)
 
-    assert parsed.year == 2026 and parsed.month == 9 and parsed.day == 3
+    assert parsed != fallback, (
+        f"a genuine seconds epoch for {source.isoformat()} parsed to the "
+        f"fallback instant {fallback.isoformat()} instead of its own value -- "
+        f"the read fell back rather than actually parsing the epoch")
+    assert parsed == source, (
+        f"a genuine seconds epoch for {source.isoformat()} parsed to "
+        f"{parsed.isoformat()} instead of the exact instant it names")
 
 
 # --------------------------------------------------------------- EXV-1.4
 def test_venue_row_fees_are_booked_not_modelled():
-    """A row that states its own fee is booked at that figure, not the
-    schedule's model -- the $0.08 row named in the design.
+    """A row shaped exactly as the venue sends it books the venue's own
+    itemised fee, not the schedule's model.
+
+    ``LIVE_FILLED_BUY`` is the live paper account's own bytes (measured
+    read-only, 2026-09-21): ``orders[0].fees = [{"type": "REGULATORY_FEE",
+    "actual_value": "0.02"}, {"type": "CLEARING_FEE", "actual_value":
+    "0.03"}]``, which sums to $0.05. A reader that looks for a top-level
+    ``"fee"`` field -- the shape the venue never sends -- would find nothing
+    on this row and silently fall back to the model instead.
     """
     b = broker()
+
+    fills = b._fills_from_row(LIVE_FILLED_BUY, intent(),
+                              OrderStatus.FILLED, TRADING_TS)
+
+    assert len(fills) == 1
+    assert fills[0].fees == pytest.approx(0.05), (
+        f"the venue's own itemised fees on this row sum to $0.05 and were "
+        f"not booked at that figure (got {fills[0].fees!r})")
+    assert fills[0].fee_basis == "venue_recorded"
+
+
+def test_a_sell_rows_itemised_fees_sum_to_eight_cents():
+    """A sell whose ``fees`` rows sum to $0.08 -- the design's own figure --
+    is booked at the sum, not any single entry."""
+    b = broker()
     row = {
+        "symbol": "TSLA", "side": "SELL", "status": "FILLED",
         "filled_quantity": "1", "avg_filled_price": "1.41",
         "filled_time": str(int(TRADING_TS.timestamp() * 1000)),
-        "fee": "0.08",
+        "fees": [{"type": "REGULATORY_FEE", "actual_value": "0.05"},
+                 {"type": "CLEARING_FEE", "actual_value": "0.03"}],
     }
 
     fills = b._fills_from_row(row, intent(), OrderStatus.FILLED, TRADING_TS)
 
-    assert len(fills) == 1
-    assert fills[0].fees == pytest.approx(0.08), (
-        f"the venue stated a fee of $0.08 on this row and it was not booked "
-        f"at that figure (got {fills[0].fees!r})")
+    assert fills[0].fees == pytest.approx(0.08)
+    assert fills[0].fee_basis == "venue_recorded"
 
 
 def test_a_row_with_no_stated_fee_still_falls_back_to_the_model():
-    """Absent a per-row fee, the modelled schedule is still what prices it --
-    the labelled fallback, never silence."""
+    """An empty ``fees`` list -- unfilled, or the venue stating none -- falls
+    back to the modelled schedule, labelled as such, never silence."""
     from tbot.broker.fees import schedule_for
 
     b = broker()
     row = {
         "filled_quantity": "1", "avg_filled_price": "1.41",
         "filled_time": str(int(TRADING_TS.timestamp() * 1000)),
+        "fees": [],
     }
 
     fills = b._fills_from_row(row, intent(), OrderStatus.FILLED, TRADING_TS)
 
     expected = schedule_for(TRADING_TS.date()).buy_fees(1)
     assert fills[0].fees == pytest.approx(expected)
+    assert fills[0].fee_basis == "modelled"
 
 
 def test_a_zero_venue_fee_is_booked_as_zero_not_modelled():
-    """A row that states a fee of exactly $0.00 is a measurement, not an
-    absence -- "unknown is not zero" cuts the other way too."""
+    """A ``fees`` list that itemises an entry of exactly $0.00 is a
+    measurement, not an absence -- "unknown is not zero" cuts the other way
+    too, and it must still be booked as ``venue_recorded``."""
     b = broker()
     row = {
         "filled_quantity": "1", "avg_filled_price": "1.41",
         "filled_time": str(int(TRADING_TS.timestamp() * 1000)),
-        "fee": "0",
+        "fees": [{"type": "REGULATORY_FEE", "actual_value": "0"}],
     }
 
     fills = b._fills_from_row(row, intent(), OrderStatus.FILLED, TRADING_TS)
 
     assert fills[0].fees == 0.0
+    assert fills[0].fee_basis == "venue_recorded"
 
 
 def test_a_stated_fee_is_never_blended_with_the_modelled_figure():
-    """The row's own fee replaces the model outright; it is never added to it."""
+    """The row's own itemised fee replaces the model outright; it is never
+    added to it."""
+    from tbot.broker.fees import schedule_for
+
+    b = broker()
+
+    fills = b._fills_from_row(LIVE_FILLED_BUY, intent(),
+                              OrderStatus.FILLED, TRADING_TS)
+
+    modelled = schedule_for(TRADING_TS.date()).buy_fees(1)
+    assert fills[0].fees == pytest.approx(0.05)
+    assert fills[0].fees != pytest.approx(0.05 + modelled)
+    assert isinstance(fills[0], Fill)
+
+
+def test_the_fee_reader_was_proven_only_on_a_shape_the_venue_never_sends():
+    """The pre-fix reader's own test passed on an invented top-level ``"fee"``
+    field the venue never sends. That shape must now fall back to the model,
+    not be read as the venue's number -- otherwise the reader is still only
+    proven on fiction (CLAUDE.md §2: "the development fixture was good data,
+    so every test passed while the live path was unusable").
+    """
     from tbot.broker.fees import schedule_for
 
     b = broker()
@@ -158,7 +225,10 @@ def test_a_stated_fee_is_never_blended_with_the_modelled_figure():
 
     fills = b._fills_from_row(row, intent(), OrderStatus.FILLED, TRADING_TS)
 
-    modelled = schedule_for(TRADING_TS.date()).buy_fees(1)
-    assert fills[0].fees == pytest.approx(0.08)
-    assert fills[0].fees != pytest.approx(0.08 + modelled)
-    assert isinstance(fills[0], Fill)
+    expected = schedule_for(TRADING_TS.date()).buy_fees(1)
+    assert fills[0].fees == pytest.approx(expected), (
+        f"a top-level 'fee' field -- a shape the venue never sends -- was "
+        f"read as the venue's own number (got {fills[0].fees!r}); only the "
+        f"nested 'fees' list the venue actually sends may set fee_basis "
+        f"'venue_recorded'")
+    assert fills[0].fee_basis == "modelled"

@@ -310,6 +310,39 @@ def test_dropping_the_protective_switch_from_the_registry_fails_nothing(
         "the credentials must travel with the switch"
 
 
+def test_an_unrelated_malformed_config_variable_refused_the_venue_with_a_named_reason(
+        recorder, caplog):
+    """round 2 N1. ``_webull_sandbox``'s second ``load_config(env)`` call --
+    for ``webull_true_leg_quantity_enabled`` -- read the *whole* merged
+    environment, unlike the first, scoped ``load_config`` call just above it
+    for the protective switch. Any malformed ``TBOT_*`` variable anywhere in
+    that environment, not only one this venue reads, made venue selection
+    fail: ``load_config`` raises ``ConfigError`` for it, uncaught here, out
+    of ``_webull_sandbox`` and into ``broker_from_env``'s own blanket
+    ``except Exception``, which logs only "venue selection failed" with no
+    name for what actually went wrong.
+
+    Fixed by moving that second ``load_config(env)`` inside its own local
+    ``try``, so this refusal is named exactly like the neighbouring one
+    already is, and the venue is refused -- never raised out through
+    `broker_from_env` -- the same as every other half-configured venue.
+    """
+    env = {**_CREDS, "TBOT_ALLOW_WEBULL": "1", "TBOT_CAPITAL": "not-a-number"}
+
+    with caplog.at_level(logging.ERROR, logger="tbot.broker.registry"):
+        built = _on_host({**env, VENUE_KEY: "webull"})
+
+    assert built is None, (
+        "an unrelated malformed TBOT_* variable must refuse the venue "
+        "cleanly, not build one anyway or raise out of registry selection")
+    assert recorder.calls == [], "a refused venue must never be constructed"
+    messages = " ".join(r.getMessage() for r in caplog.records)
+    assert "TBOT_CAPITAL" in messages, (
+        f"the refusal must name the config variable that failed to parse, "
+        f"not just say venue selection failed (got: {messages!r})")
+    assert "webull" in messages.lower()
+
+
 def test_a_refused_venue_promises_that_the_simulator_trades(
         monkeypatch, caplog):
     """#27: every refusal logged "The simulator trades". Once wired, that is

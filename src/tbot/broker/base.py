@@ -123,6 +123,21 @@ class Fill:
     did, so every row written without it carries a measured spread.
     """
 
+    fee_basis: str | None = None
+    """Where ``fees`` came from: ``"venue_recorded"``, ``"modelled"`` or unset.
+
+    Defaulted to ``None`` -- today's behaviour, unlabelled -- so every historical
+    fill and every construction that predates this field stays valid. A producer
+    that now distinguishes the two is expected to stamp one of the two strings
+    explicitly; ``None`` after this field exists means the caller has not been
+    updated to say which, not that the fee is unknown.
+
+    A venue number and a modelled number are never blended inside one fill (see
+    ``WebullBroker._fills_from_row``), and this is what lets a reader downstream
+    tell the two apart without re-deriving which path priced the fee. CLAUDE.md
+    §5: "Data provenance travels with every result and tiers are never blended."
+    """
+
     @property
     def divergence(self) -> float | None:
         """Fill against what the repricer expected.

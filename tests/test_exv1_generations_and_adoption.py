@@ -124,6 +124,67 @@ def test_a_burned_generation_left_the_lot_never_clear():
         f"forever (got {result!r})")
 
 
+def test_a_not_present_reply_after_a_replace_licensed_a_second_sell():
+    """A generation the caller knows was **accepted** by the venue (round 2
+    N2's ``accepted_generations``) must never resolve TERMINAL on "Order not
+    present" -- it must stay UNKNOWN and block the lot, never license a
+    second protective sell on top of an order that may still genuinely be
+    resting under an id this code merely failed to read.
+
+    Before this fix, ``lot_is_clear`` applied 417-means-TERMINAL to *every*
+    generation with no way to know which had actually been sent -- exactly
+    the gap N2 in fix-EXV-1-round2-required.md names: '`lot_is_clear` takes
+    the set of accepted generations from its caller, and applies
+    417-means-TERMINAL only to generations not in that set.'
+    """
+    gen0_id = protective_client_order_id(VENUE, OCC, OPENED_AT, 0)
+    gen1_id = protective_client_order_id(VENUE, OCC, OPENED_AT, 1)
+    venue = FakeVenue(
+        open_orders=Resp({"data": []}),
+        details={
+            gen0_id: Resp({"orders": [{"client_order_id": gen0_id,
+                                       "order_status": "CANCELLED"}]}),
+            gen1_id: _NotPresentError(),
+        })
+    b = broker(venue, protective_orders_enabled=True,
+               protective_venue_budget_limit_60s=1000)
+
+    result = b.lot_is_clear(OCC, OPENED_AT, max_gen=1,
+                            accepted_generations=frozenset({1}))
+
+    assert result is None, (
+        f"generation 1 was declared accepted -- the venue was sent this "
+        f"exact id -- and 'Order not present' on it must stay UNKNOWN, "
+        f"never be read as TERMINAL and license a second sell (got "
+        f"{result!r})")
+
+
+def test_a_never_accepted_generation_still_clears_on_not_present():
+    """The positive case for ``accepted_generations``: a generation the
+    caller explicitly says was **never** accepted still resolves TERMINAL on
+    "Order not present" and the lot still goes clear -- the burned-counter
+    case N2 exists to fix in the first place must keep working once the
+    parameter is wired in."""
+    gen0_id = protective_client_order_id(VENUE, OCC, OPENED_AT, 0)
+    gen1_id = protective_client_order_id(VENUE, OCC, OPENED_AT, 1)
+    venue = FakeVenue(
+        open_orders=Resp({"data": []}),
+        details={
+            gen0_id: Resp({"orders": [{"client_order_id": gen0_id,
+                                       "order_status": "CANCELLED"}]}),
+            gen1_id: _NotPresentError(),
+        })
+    b = broker(venue, protective_orders_enabled=True,
+               protective_venue_budget_limit_60s=1000)
+
+    result = b.lot_is_clear(OCC, OPENED_AT, max_gen=1,
+                            accepted_generations=frozenset())
+
+    assert result is True, (
+        f"generation 1, explicitly declared never accepted, must still let "
+        f"the lot go clear on 'Order not present' (got {result!r})")
+
+
 def test_a_generation_that_could_not_be_read_still_blocks_the_lot():
     """The negative case: a genuinely unreadable (not "not present") detail
     read must still refuse to call the lot clear."""

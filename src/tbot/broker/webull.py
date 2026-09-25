@@ -221,6 +221,7 @@ import math
 import os
 import time
 from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import Any
@@ -791,31 +792,54 @@ _FILLED_PRICE_FIELDS = ("avg_filled_price", "avgFilledPrice", "average_price",
 _FILLED_TIME_FIELDS = ("filled_time", "filledTime", "updated_time",
                        "update_time", "last_filled_time")
 
-_VENUE_FEE_FIELDS = ("fee", "fees", "transaction_fee", "transactionFee",
-                     "commission_fee", "commissionFee", "charge_fee",
-                     "chargeFee")
-"""Where a fill's own itemised fee might be, in the venue's spelling.
+def _venue_itemised_fee(row: Mapping[str, Any]) -> float | None:
+    """The venue's own per-order fee, summed from the shape it actually sends.
 
-**Candidates, in this file's own established sense** -- see
-``_STOP_PRICE_FIELDS`` and ``_FILLED_TIME_FIELDS`` for the same caveat
-attached to fields this adapter has read for years: the row this reads has
-been seen to carry a fee (DESIGN-exits-v2-prereqs §EXV-1.4, the $0.08 row),
-which the SDK's own 297 modules never spell out anywhere -- ``estimated_
-transaction_fee`` on ``preview_order`` is the only fee name this adapter's
-own docstrings had ever measured before now, on an endpoint it never calls.
-This tuple is this file's best reading of a live measurement its author
-could not re-open from this worktree; it should be checked against the
-verifier evidence it was built from (EX-B/EX-D verifier reports,
-``DESIGN-S5-and-venue-2026-09-24.md``, ``INVESTIGATIONS-2026-09-24.md``)
-before this ships, exactly as every other never-fully-confirmed field list in
-this module already asks a reader to do.
+    **Measured, not guessed** -- this replaced a guessed tuple of flat field
+    names (``_VENUE_FEE_FIELDS``: ``"fee"``, ``"fees"``, ``"transaction_fee"``,
+    ...) that was never checked against a real row and, on the one shape the
+    venue is known to send, silently found nothing and fell back to the model
+    on every live fill: ``test_the_fee_reader_was_proven_only_on_a_shape_the_
+    venue_never_sends``.
 
-Read with :func:`_deep_number`, not a new parser: that walker already
-descends ``base.order_records`` outermost first and already keeps a literal
-``"0"`` rather than refusing it (its own docstring: "a `filled_quantity` of
-`0` is a measurement and must stay one") -- exactly right for a fee, where
-the venue stating it charged nothing is a real answer, not a missing one.
-"""
+    Webull states fees one level below the order, the same nesting
+    :func:`order_records` already exists to read (CLAUDE.md's own lesson,
+    "the development fixture was good data, so every test passed while the
+    live path was unusable")::
+
+        orders[i].fees = [{"type": "REGULATORY_FEE", "actual_value": "0.02"},
+                          {"type": "CLEARING_FEE", "actual_value": "0.03"}]
+
+    -- measured read-only on the live paper account, 2026-09-21
+    (``LIVE_FILLED_BUY`` in
+    ``tests/test_the_venue_nests_the_order_one_level_below_the_row.py``).
+
+    Summed over ``rec["fees"]`` for **every** record :func:`order_records`
+    yields, not just the first that carries one: a combo can hold more than
+    one order record, and the venue's own fee is additive across them.
+
+    An empty (or absent) ``fees`` list -- the row is unfilled, or the venue
+    states no fee for it -- contributes nothing and is not read as a stated
+    $0.00: only a record that actually itemises an entry counts as "the venue
+    answered", so this returns ``None`` (fall back to the model, labelled)
+    unless at least one entry was read. A stated entry of literal ``"0"`` is
+    still a measurement and is kept, exactly as :func:`_deep_number` keeps a
+    literal ``filled_quantity`` of ``"0"``.
+    """
+    total = 0.0
+    stated = False
+    for rec in order_records(row):
+        fees = rec.get("fees")
+        if not isinstance(fees, list):
+            continue
+        for entry in fees:
+            if not isinstance(entry, Mapping):
+                continue
+            value = _number(entry, ("actual_value",))
+            if value is not None:
+                total += value
+                stated = True
+    return total if stated else None
 
 
 # ------------------------------------------------------------------- arming
@@ -1865,6 +1889,12 @@ class WebullBroker(Broker):
             # order that exists with nobody watching it is precisely what the
             # `finally` below is for.
             may_exist = True
+            # Count-only, never a gate: an entry or exit's own place is
+            # mandatory and must always reach the venue. Metered so the
+            # 'place' endpoint's rolling budget is not left undercounted by
+            # the path every entry and every exit actually takes (round 2
+            # B2 -- only the protective-only surface counted before this).
+            self._venue_budget.record("place")
             resp = self._api().place_order(self._account_id, [payload])
             order = self._read_response(resp, intent, idempotency_key, coid, ts)
             while order is None or not order.is_terminal:
@@ -1920,6 +1950,9 @@ class WebullBroker(Broker):
         or omit one it does.
         """
         try:
+            # Count-only, never a gate: an exit's own cancel is
+            # risk-reducing and mandatory (round 2 B2).
+            self._venue_budget.record("cancel")
             self._api().cancel_order(self._account_id, coid)
         except Exception as exc:
             log.warning("webull cancel of %s failed: %s: %s",
@@ -1995,6 +2028,10 @@ class WebullBroker(Broker):
         the cancel down with it.
         """
         try:
+            # Count-only, never a gate: `_poll` is the entry/exit poll every
+            # `submit` round trip makes, and it must be metered exactly like
+            # the protective surface's own detail read (round 2 B2).
+            self._venue_budget.record("detail")
             resp = self._api().get_order_detail(self._account_id, coid)
         except Exception as exc:
             log.debug("webull poll of %s failed: %s: %s",
@@ -2154,27 +2191,34 @@ class WebullBroker(Broker):
         quote is the right source and not merely a convenient one: the decision
         was made against that book, so that is the spread the decision crossed.
 
-        ``fees`` come from the venue's own row when it states one, and from
+        ``fees`` come from the venue's own itemised ``orders[i].fees`` rows
+        when it states any, summed by :func:`_venue_itemised_fee`, and from
         ``broker.fees`` -- venue-agnostic, reused unchanged -- only when it
         does not.
 
-        **Corrected.** This docstring used to say no response read here
+        **Corrected twice.** This docstring first said no response read here
         carries a per-fill fee, on the strength of the SDK's 297 modules never
         containing the string "fee" and none of the three order endpoints
         this adapter reads ever having returned one. A row **has** since been
-        seen to carry one -- the $0.08 row, DESIGN-exits-v2-prereqs §EXV-1.4
-        -- so that claim no longer holds, and reading a row for
-        :data:`_VENUE_FEE_FIELDS` and booking what it says, unmodelled, is
-        what "unknown is not zero" demands the moment a number stops being
-        unknown. Modelled and measured are never blended inside one fill:
-        when the row states a fee this **is** the fee, in full, replacing
-        every modelled term rather than adding to it; only when it states
-        none does the schedule -- ``MEASURED_VENUE_FEE_PER_CONTRACT``
-        included, still **inferred**, from one account-level total across 24
-        fills and never read per fill -- price it as a fallback, and each
-        path says which one it took in the log. Historical fills already
-        booked under the modelled figure are not rewritten: this only changes
-        what a *new* fill is priced from.
+        seen to carry one -- the itemised ``fees`` array, DESIGN-exits-v2-
+        prereqs §EXV-1.4, measured on ``LIVE_FILLED_BUY`` -- so that claim no
+        longer holds. It was then read with a guessed flat field name
+        (``_VENUE_FEE_FIELDS``, never checked against a real row) that never
+        matched the venue's actual nesting and silently fell back to the
+        model on every live fill while its own test passed on an invented
+        top-level ``"fee"`` field. :func:`_venue_itemised_fee` reads the
+        measured shape instead, which is what "unknown is not zero" demands
+        the moment a number stops being unknown. Modelled and measured are
+        never blended inside one fill: when the row itemises a fee this **is**
+        the fee, in full, replacing every modelled term rather than adding to
+        it, and the fill's ``fee_basis`` is stamped ``"venue_recorded"``; only
+        when it states none does the schedule -- ``MEASURED_VENUE_FEE_PER_
+        CONTRACT`` included, still **inferred**, from one account-level total
+        across 24 fills and never read per fill -- price it as a fallback,
+        stamped ``fee_basis="modelled"``, and each path says which one it
+        took in the log. Historical fills already booked under the modelled
+        figure are not rewritten: this only changes what a *new* fill is
+        priced from.
 
         ``repriced_estimate`` is carried through so simulator-versus-venue
         divergence is measured from the first live fill rather than discovered
@@ -2206,23 +2250,26 @@ class WebullBroker(Broker):
         # applied to each leg rather than invented split unevenly -- the
         # pessimistic direction, and the one that never silently discards a
         # fee the venue actually charged.
-        venue_fee = _deep_number(row, _VENUE_FEE_FIELDS)
+        venue_fee = _venue_itemised_fee(row)
         fills: list[Fill] = []
         for leg in intent.legs:
             n = contracts * leg.ratio
             notional = price * 100.0 * n
             if venue_fee is not None:
                 fees = venue_fee
+                fee_basis = "venue_recorded"
                 log.info(
-                    "webull: fill for %s booked at $%.4f in fees, read "
-                    "directly off the venue's own row (venue-recorded, not "
-                    "modelled)", leg.quote.occ_symbol, fees)
+                    "webull: fill for %s booked at $%.4f in fees, summed "
+                    "from the venue's own itemised 'fees' rows "
+                    "(venue-recorded, not modelled)", leg.quote.occ_symbol,
+                    fees)
             else:
                 fees = (sched.buy_fees(n) if leg.side is Side.BUY
                         else sched.sell_fees(n, notional))
+                fee_basis = "modelled"
                 log.info(
                     "webull: fill for %s booked at $%.4f in fees, modelled "
-                    "from broker.fees -- the venue's own row carried none",
+                    "from broker.fees -- the venue's own row itemised none",
                     leg.quote.occ_symbol, fees)
             fills.append(Fill(
                 occ_symbol=leg.quote.occ_symbol,
@@ -2233,6 +2280,7 @@ class WebullBroker(Broker):
                 spread_at_fill=leg.quote.spread,
                 repriced_estimate=repriced.get(leg.quote.occ_symbol),
                 venue=self.venue,
+                fee_basis=fee_basis,
             ))
         return fills
 
@@ -2737,7 +2785,13 @@ class WebullBroker(Broker):
         # exit's own confirmation, always `risk_reducing=True`, is never held
         # back by it. See `_VenueBudget` and
         # `test_a_trail_ratchet_spent_the_budget_an_exit_needed`.
-        return self._protective_order_detail_by_id(coid, risk_reducing=False)
+        #
+        # `generation_accepted=True` (round 2 N2): the replace call above did
+        # not raise, so the venue was just handed this exact id. A 417
+        # "Order not present" on this read-back is therefore never TERMINAL
+        # -- see `_protective_order_detail_by_id`.
+        return self._protective_order_detail_by_id(
+            coid, risk_reducing=False, generation_accepted=True)
 
     def release_protection(self, occ_symbol: str,
                            opened_at: dt.datetime, *,
@@ -2879,7 +2933,9 @@ class WebullBroker(Broker):
 
     def lot_is_clear(self, occ_symbol: str, opened_at: dt.datetime, *,
                      max_gen: int = 0, open_rows: Any = _UNSUPPLIED,
-                     risk_reducing: bool = True) -> bool | None:
+                     risk_reducing: bool = True,
+                     accepted_generations: AbstractSet[int] | None = None,
+                     ) -> bool | None:
         """Is it safe to say **nothing of ours** rests on this lot -- by
         *both* read paths, not one?
 
@@ -2912,6 +2968,24 @@ class WebullBroker(Broker):
         construction, an exit deciding whether it may finally sell -- exactly
         the risk-reducing case :class:`_VenueBudget` never refuses.
 
+        ``accepted_generations`` (round 2 N2): the set of generations the
+        caller positively knows were sent and accepted by the venue -- from
+        ``order_events`` accepted or created. Only a 417 "Order not present"
+        for a generation **not** in this set is read as TERMINAL (EX-B N2's
+        original case: a generation number a counter burned but that was
+        never actually sent, which answers "not present" for ever and must
+        not block the lot forever). A 417 for a generation that **is** in
+        this set is read as UNKNOWN instead, because the venue was
+        positively handed that exact id -- treating that answer as TERMINAL
+        would tell this method the lot is naked and license a second
+        protective sell on top of an order that may still genuinely be
+        resting under an id this code merely failed to read, the EX-B N3
+        two-live-sells hazard from the opposite direction. Defaulted
+        ``None`` (equivalent to the empty set: no generation is known
+        accepted) so a caller that does not yet track ``order_events`` -- G-C
+        wires the real caller -- keeps exactly the behaviour EX-B N2 always
+        had.
+
         **Not gated by ``protective_orders_enabled`` (EX-B N5/N6), by
         decision rather than by oversight.** Every method that may *place* or
         *amend* a standing sell opens with ``if not self._protective_enabled:
@@ -2937,7 +3011,9 @@ class WebullBroker(Broker):
             return False
         for gen in range(max(int(max_gen), 0) + 1):
             reading = self.protective_order_detail(
-                occ_symbol, opened_at, gen=gen, risk_reducing=risk_reducing)
+                occ_symbol, opened_at, gen=gen, risk_reducing=risk_reducing,
+                generation_accepted=(accepted_generations is not None
+                                     and gen in accepted_generations))
             if reading.state is ProtectionState.WORKING:
                 return False
             if reading.state is ProtectionState.UNKNOWN:
@@ -3335,7 +3411,9 @@ class WebullBroker(Broker):
 
     def protective_order_detail(self, occ_symbol: str, opened_at: dt.datetime,
                                 *, gen: int = 0,
-                                risk_reducing: bool = False) -> Protection:
+                                risk_reducing: bool = False,
+                                generation_accepted: bool = False
+                                ) -> Protection:
         """Path 2: read one generation's standing sell **straight from the
         venue, by its own id**, on ``get_order_detail`` -- never by trusting
         the response body of whatever call last touched it.
@@ -3367,13 +3445,26 @@ class WebullBroker(Broker):
         :meth:`lot_is_clear` is not -- see that method's docstring (EX-B
         N5/N6). A read can only inform, never place or amend, so it stays
         available while disarmed.
+
+        ``generation_accepted`` (round 2 N2): ``True`` when the caller
+        positively knows this exact generation was sent and accepted by the
+        venue -- from ``order_events`` accepted or created, or because this
+        call is itself a read-back right after this adapter's own REPLACE or
+        placement succeeded. It changes only how a 417 "Order not present"
+        answer is read: see :meth:`_protective_order_detail_by_id`.
+        Defaulted ``False`` so every existing caller keeps the behaviour it
+        had -- a generation nobody has vouched for is still read the way EX-B
+        N2 always read a burned-but-never-sent one.
         """
         coid = protective_client_order_id(self.venue, occ_symbol, opened_at, gen)
         return self._protective_order_detail_by_id(
-            coid, risk_reducing=risk_reducing)
+            coid, risk_reducing=risk_reducing,
+            generation_accepted=generation_accepted)
 
     def _protective_order_detail_by_id(self, coid: str, *,
-                                       risk_reducing: bool) -> Protection:
+                                       risk_reducing: bool,
+                                       generation_accepted: bool = False
+                                       ) -> Protection:
         if not self._venue_budget.allow("detail", risk_reducing=risk_reducing):
             log.warning(
                 "webull: the order-detail budget for %s is at or past its "
@@ -3391,6 +3482,30 @@ class WebullBroker(Broker):
             resp = self._api().get_order_detail(self._account_id, coid)
         except Exception as exc:
             if _order_never_present(exc):
+                if generation_accepted:
+                    # Round 2 N2. This exact generation is one the caller
+                    # positively knows was sent and accepted -- typically a
+                    # read-back right after this adapter's own REPLACE
+                    # succeeded (`reprice_protection(confirm_by_detail=
+                    # True)`), or a generation `order_events` recorded as
+                    # accepted or created. A 417 for an id the venue was
+                    # just handed is a read failure, not proof it was never
+                    # sent: reading it as TERMINAL would tell the caller the
+                    # lot is naked and licence a second protective sell on
+                    # top of an order that may still genuinely be resting
+                    # under an id this code merely failed to read -- the
+                    # EX-B N3 two-live-sells hazard, reached from the
+                    # opposite direction. Test:
+                    # test_a_not_present_reply_after_a_replace_licensed_a_
+                    # second_sell.
+                    log.warning(
+                        "webull: order detail for %s says the venue has "
+                        "never held an order under this id (%s), but this "
+                        "generation was accepted -- the venue was sent this "
+                        "exact id. Read as UNKNOWN, not TERMINAL: TERMINAL "
+                        "here would licence a second protective sell on a "
+                        "lot that may still be covered", coid, exc)
+                    return self._reading(coid, ProtectionState.UNKNOWN)
                 # EX-B N2: a generation number that was **burned but never
                 # sent** answers this way -- HTTP 417 "Order not present" --
                 # on every single retry, for ever. Reading that as UNKNOWN
@@ -3533,6 +3648,10 @@ class WebullBroker(Broker):
         """
         started = self._monotonic()
         try:
+            # Count-only, never a gate: health's own probe reads the same
+            # endpoint reconcile's Path 1 does, and must be metered exactly
+            # like that read is (round 2 B2).
+            self._venue_budget.record("open_list")
             self._body(self._api().list_order_open(self._account_id))
         except Exception as exc:
             return self._note_health(False, f"{type(exc).__name__}: {exc}")

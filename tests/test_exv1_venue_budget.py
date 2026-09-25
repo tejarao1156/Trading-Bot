@@ -10,6 +10,17 @@ import datetime as dt
 from tbot.broker.base import ProtectionState, protective_client_order_id
 from tbot.broker.webull import VENUE, WebullBroker
 from tbot.market_calendar import ET
+from tests.test_exv1_generations_and_adoption import _NotPresentError
+from tests.test_webull_broker import (
+    FakeVenue as EntryExitFakeVenue,
+)
+from tests.test_webull_broker import (
+    broker as entry_exit_broker,
+)
+from tests.test_webull_broker import (
+    detail,
+    intent,
+)
 
 TRADING_TS = dt.datetime(2026, 9, 3, 11, 0, tzinfo=ET)
 OPENED_AT = dt.datetime(2026, 9, 2, 10, 15, tzinfo=ET)
@@ -196,3 +207,99 @@ def test_the_budget_refused_reconciles_open_list_read():
 
     assert venue.open_calls == 1, (
         "reconcile's own open-order read must never be refused for budget")
+
+
+# ----------------------------------------------------- EX-B N4 / round 2 B2
+def test_an_exit_round_trip_left_the_budget_undercounted():
+    """An entry or exit's own ``submit`` -- not only the protective surface --
+    must move the venue budget too.
+
+    Before this fix, only the protective-only path (``protect``, its ratchet
+    replace, its two cancels, its own detail read) called
+    ``self._venue_budget.record(...)``. ``WebullBroker.submit`` -- the path
+    **every** entry and **every exit** actually takes (engine.py:1504, 2474)
+    -- called ``place_order``, ``cancel_order`` and ``get_order_detail``
+    directly and never told the budget. So the detail and open-list budgets
+    undercounted by every exit poll: an optional ratchet confirmation read
+    would be allowed to reach an endpoint the exit's own poll had already
+    saturated, exactly the starvation ``_VenueBudget`` exists to prevent
+    (DESIGN-exits-v2-prereqs.md §EXV-1.8, fix-EXV-1-round2-required.md B2).
+
+    One ``submit`` round trip -- place (SUBMITTED, non-terminal), at least
+    one poll (still SUBMITTED), a cancel, and a confirming poll (CANCELLED)
+    -- must move ``used_fraction`` for ``"place"``, ``"detail"`` and
+    ``"cancel"`` off zero.
+    """
+    venue = EntryExitFakeVenue(details=[detail("SUBMITTED")],
+                               after_cancel=detail("CANCELLED"))
+    b = entry_exit_broker(venue)
+
+    assert b._venue_budget.used_fraction("place") == 0.0
+    assert b._venue_budget.used_fraction("detail") == 0.0
+    assert b._venue_budget.used_fraction("cancel") == 0.0
+
+    order = b.submit(intent(), "entry|k")
+
+    assert order.is_terminal
+    assert venue.placed, "the round trip must have actually placed an order"
+    assert venue.cancelled, "the round trip must have actually cancelled it"
+    assert venue.detail_calls > 0, (
+        "the round trip must have actually polled get_order_detail")
+    assert b._venue_budget.used_fraction("place") > 0.0, (
+        "submit's place_order call left the 'place' budget undercounted")
+    assert b._venue_budget.used_fraction("detail") > 0.0, (
+        "submit's get_order_detail polls left the 'detail' budget "
+        "undercounted")
+    assert b._venue_budget.used_fraction("cancel") > 0.0, (
+        "submit's cancel_order call left the 'cancel' budget undercounted")
+
+
+def test_healths_own_open_list_read_is_metered():
+    """``health()``'s own non-mutating probe reads ``list_order_open`` every
+    cycle and must move the ``open_list`` budget too, exactly like
+    ``reconcile``'s own read -- both endpoints are the same venue limit."""
+    venue = FakeVenue(open_orders=Resp({"data": []}))
+    b = broker(venue)
+
+    assert b._venue_budget.used_fraction("open_list") == 0.0
+
+    health = b.health()
+
+    assert health.connected is True
+    assert b._venue_budget.used_fraction("open_list") > 0.0, (
+        "health()'s own list_order_open probe left the 'open_list' budget "
+        "undercounted")
+
+
+# ------------------------------------------------------------- N2 / round 2
+def test_a_replace_confirmations_not_present_reply_was_read_as_unknown_not_terminal():
+    """``reprice_protection(confirm_by_detail=True)`` must never read a 417
+    "Order not present" reply as TERMINAL.
+
+    This adapter just sent a REPLACE for this exact id and the venue's own
+    response to that replace was trusted enough to echo back (the untrusted
+    echo :meth:`reprice_protection`'s own docstring exists to not trust for
+    the *price*, but the replace call itself did not raise). A "not present"
+    answer on the very next read is therefore a read failure, not proof the
+    order was never sent -- unlike :meth:`_order_never_present`'s original
+    justification, a generation that was genuinely burned and never placed at
+    all. Reading it as TERMINAL tells the caller the lot is naked, which
+    licenses placing a second protective sell on top of an order that may
+    still genuinely be resting under an id this code merely failed to read --
+    the EX-B N3 two-live-sells hazard from the opposite direction
+    (fix-EXV-1-round2-required.md N2).
+    """
+    venue = FakeVenue(
+        open_orders=Resp({"data": [open_row()]}),
+        details={COID: _NotPresentError()},
+    )
+    b = broker(venue, protective_orders_enabled=True)
+
+    reading = b.reprice_protection(OCC, OPENED_AT, stop_price=1.10,
+                                   limit_price=1.00, confirm_by_detail=True)
+
+    assert reading.state is ProtectionState.UNKNOWN, (
+        f"a 417 'Order not present' right after a replace was read as "
+        f"{reading.state!r}; it must be UNKNOWN, never TERMINAL, because "
+        f"TERMINAL licenses a new placement on a lot that may still be "
+        f"covered")
