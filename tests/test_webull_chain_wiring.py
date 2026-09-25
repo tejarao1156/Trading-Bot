@@ -59,6 +59,45 @@ def test_an_unarmed_host_built_a_router_that_differs_from_today(tmp_path):
         app.close()
 
 
+def test_an_unarmed_host_constructed_a_chain_builder_it_never_used(
+        tmp_path, monkeypatch):
+    """F2.3 (WB-4 verifier N8): the test above claims 'zero `WebullChainBuilder`
+    construction', but hands `build` no reader at all, so no builder could be
+    constructed either way -- the claim holds vacuously. A spy WITH a reader
+    present proves it for real: unarmed, `app.py`'s `webull_chain_armed`
+    block must never construct a `WebullChainBuilder`, whether or not one
+    could be built, because nothing downstream of it is ever wired in to use
+    one.
+
+    Mutation A1c (WB-4 verifier §2): construct the builder unconditionally
+    and only guard whether it is INSERTED into the router. This test's
+    predecessor could not catch that mutant (it survived); this one does,
+    because the spy is constructed the instant `tbot.app.WebullChainBuilder`
+    is called at all, inserted or not."""
+    import tbot.app as app_module
+
+    calls: list[object] = []
+
+    class _SpyBuilder:
+        def __init__(self, *args, **kwargs):
+            calls.append((args, kwargs))
+
+        def fetch(self, now):
+            return None
+
+    monkeypatch.setattr(app_module, "WebullChainBuilder", _SpyBuilder)
+    app = build(_env(tmp_path), quotes_source=_FakeReader())
+    try:
+        assert calls == [], (
+            f"an unarmed host constructed {len(calls)} WebullChainBuilder"
+            "(s) it never uses -- a reader was available, so this is not "
+            "the vacuous case test_an_unarmed_host_built_a_router_that_"
+            "differs_from_today cannot distinguish from 'nothing could "
+            "be built anyway'")
+    finally:
+        app.close()
+
+
 def test_the_chain_switch_reached_nothing(tmp_path):
     """The mistake this guards: a switch that existed and did nothing. Armed
     (`TBOT_WEBULL_CHAIN=1`) with a reader available, `webull_chain` must be a

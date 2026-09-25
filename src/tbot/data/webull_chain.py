@@ -178,10 +178,15 @@ about ten cycles (WB-2 verifier round 4 measured 21 hot + 3 warm in steady
 state on the fixture)."""
 
 WARM_MAX_AGE_S = 900.0
-"""A warm row this old is dropped from the assembled book rather than shown.
-Fifteen minutes: long enough that one missed sweep does not empty the wing,
-short enough that a genuinely stalled sweep stops contributing to GEX rather
-than reporting a week-old wing as this cycle's."""
+"""A warm row is dropped from the cache once we have held it this long,
+measured from when WE fetched it, never from the vendor's own ``quote_time``
+(F2.1, architect decision 2026-09-24 -- see :meth:`WebullChainBuilder.
+_prune_warm_cache`). Fifteen minutes: long enough that one missed sweep does
+not empty the wing, short enough that a genuinely stalled sweep stops
+contributing to GEX rather than reporting a week-old wing as this cycle's.
+A dropped row is never shown younger than it is either way: the row a
+caller reads still carries its true vendor stamp via :func:`_stamped`,
+which this constant's retention decision never touches."""
 
 SNAPSHOT_REQUESTS_PER_60S = 24
 """Requests to the option-SNAPSHOT endpoint permitted in any rolling
@@ -222,9 +227,15 @@ does not go the whole session without seeing a contract added intraday."""
 
 DELTA_CACHE_MAX_AGE_S = 600.0
 """A contract's last observed delta is trusted for universe selection only
-this fresh (ten minutes, per the design's section 1). Older than this, the
+this fresh (ten minutes, per the design's section 1), measured from when WE
+fetched the answer that observed it -- never from the vendor's own
+``quote_time`` (F2.1, architect decision 2026-09-24: retention is by
+arrival, see :meth:`WebullChainBuilder._learn_deltas`). Older than this, the
 selection falls back to a Black-Scholes estimate rather than trusting a delta
-that predates the current market by an unknown, possibly large move."""
+that predates the current market by an unknown, possibly large move.
+:func:`_estimate_delta`'s ``max_age_s`` parameter lets a caller that wants
+the best-ever-observed delta regardless of freshness -- :meth:`WebullChainBuilder.
+_tradeable_band`, for the coverage figure -- pass ``None`` instead."""
 
 _WARM_LISTING_PAGES_PER_CYCLE = 2
 """Pages of a listing refresh fetched per cycle while an older listing keeps
@@ -507,17 +518,28 @@ def _estimate_delta(
     row: ListingRow, ref_spot: float, now: dt.datetime,
     last_delta: Mapping[str, tuple[float, dt.datetime]],
     atm_iv_by_expiry: Mapping[dt.date, float],
+    max_age_s: float | None = DELTA_CACHE_MAX_AGE_S,
 ) -> float | None:
     """``abs(delta)``, from a fresh cached vendor value or a Black-Scholes
     estimate. ``None`` only when the estimate itself cannot be computed (a
     non-finite spot or strike), never a substituted zero -- a contract this
     function cannot judge is left out of both tiers rather than kept on a
     guessed zero delta, which would silently exclude it from every band.
+
+    ``max_age_s`` gates how fresh a cached delta must be (against ``now``
+    minus the arrival instant :meth:`WebullChainBuilder._learn_deltas`
+    recorded) before it is trusted over the Black-Scholes fallback --
+    :data:`DELTA_CACHE_MAX_AGE_S` for actual selection (the default), and
+    ``None`` (never expires) for :meth:`WebullChainBuilder._tradeable_band`,
+    which measures whether a contract IS tradeable on the best information
+    ever observed, not whether THIS cycle's selection pass trusted a fresh
+    enough delta to have found it (F2.1, WB-2 verifier P2).
     """
     cached = last_delta.get(row.occ_symbol)
     if cached is not None:
         value, observed_at = cached
-        if (now - observed_at).total_seconds() <= DELTA_CACHE_MAX_AGE_S:
+        if max_age_s is None or (
+                now - observed_at).total_seconds() <= max_age_s:
             return abs(value)
     t = years_to_expiry(now, row.expiry)
     sigma = atm_iv_by_expiry.get(row.expiry)
@@ -896,6 +918,15 @@ class WebullChainBuilder:
             "warm_asked": 0,
             "warm_answered": 0,
             "listing_size": len(listing),
+            # `None`, never `0` (FU-2 round-2 verifier N1, "unknown is not
+            # zero"): populated below, once this cycle's own answers have
+            # joined `_last_delta` -- coverage against the TRADEABLE band
+            # (F2.1) -- but ONLY on a cycle that clears the hot coverage
+            # floor below and goes on to ship a book. A refused cycle never
+            # reaches that point, and `0` here would read as "nothing is
+            # tradeable" rather than "not computed this cycle".
+            "tradeable": None,
+            "tradeable_answered": None,
         }
         if coverage < self._hot_min_coverage:
             if asked_hot == 0:
@@ -940,10 +971,11 @@ class WebullChainBuilder:
 
         # `hot_answers` was already learned from above, before the coverage
         # check. The warm cache is re-read every cycle, not only when freshly
-        # asked, but each cached delta keeps the instant it was OBSERVED --
-        # the vendor's stamp, or for an unstamped answer the cycle it
-        # arrived on -- never this cycle's `now`: re-dating it every cycle
-        # kept a many-minutes-old delta inside DELTA_CACHE_MAX_AGE_S forever.
+        # asked, but each cached delta keeps the instant it was FETCHED --
+        # never this cycle's `now` and never the vendor's own stamp (F2.1):
+        # re-dating it every cycle kept a many-minutes-old delta inside
+        # DELTA_CACHE_MAX_AGE_S forever, and keying it to the vendor's stamp
+        # on a delayed feed expired it before it was ever used once.
         self._learn_deltas(self._warm_cache,
                            received_at=self._warm_received_at, now=now)
         # At-the-money IV per expiry from EVERY near-the-money row now held:
@@ -951,6 +983,21 @@ class WebullChainBuilder:
         # pass here used to overwrite, per expiry, the median the hot pass
         # had just computed -- discarding this cycle's own observations.
         self._learn_atm_iv({**self._warm_cache, **hot_answers}, ref_spot)
+
+        # Coverage against the TRADEABLE band, not only the selected one
+        # (F2.1, CLAUDE.md "rank only what you can buy"): `hot_asked` above
+        # counts only what THIS cycle's selection pass, gated by
+        # DELTA_CACHE_MAX_AGE_S, decided to ask about. A contract can be
+        # genuinely tradeable -- its best ever-observed delta sits inside the
+        # hot band -- and still have been missed by that pass (WB-2 verifier
+        # P2: 11 of 350 such contracts on a delayed feed, before this
+        # module's retention fix). Computed with this cycle's own answers
+        # already folded into `_last_delta` above, so it reflects the most
+        # informed view available, never a stale one.
+        tradeable = self._tradeable_band(listing, ref_spot, now)
+        self.last_cycle_stats["tradeable"] = len(tradeable)
+        self.last_cycle_stats["tradeable_answered"] = sum(
+            1 for sym in tradeable if sym in hot_answers)
 
         ingest_ts = self._wall_clock()
         quotable_hot = [a for a in hot_answers.values()
@@ -1057,11 +1104,19 @@ class WebullChainBuilder:
         self._last_book_spot = (spot, now)
         declared = [a.delay_minutes for a in quotable_hot
                     if a.delay_minutes is not None]
+        # (FU-2 round-2 verifier B1): computed and tested since F2.1, but
+        # unread until this line -- CLAUDE.md, "a component that is built,
+        # tested and never called is not a feature". Read from
+        # `last_cycle_stats` rather than the local `tradeable`/`sum(...)`
+        # above so the two can never drift.
         log.info(
-            "webull_chain: hot %d/%d warm %d/%d, %d requests in %.2fs, "
+            "webull_chain: hot %d/%d warm %d/%d tradeable %d/%d, "
+            "%d requests in %.2fs, "
             "age %.0fs (%s: measured %s, declared %s), stock %s, "
             "spot %.2f",
             answered_hot, asked_hot, len(warm_answers), len(warm_asked),
+            self.last_cycle_stats["tradeable_answered"],
+            self.last_cycle_stats["tradeable"],
             self._cycle_requests, self._clock() - started, hot_age_s,
             age_basis,
             # An unstamped book has no measured age; its `snapshot_ts` is
@@ -1149,29 +1204,31 @@ class WebullChainBuilder:
 
     def _prune_warm_cache(self, current_targets: frozenset[str],
                            now: dt.datetime) -> None:
+        """Drop a warm row once WE have held it longer than
+        :data:`WARM_MAX_AGE_S` -- retention by arrival, not by the vendor's
+        own ``quote_time`` (F2.1, architect decision 2026-09-24, WB-2
+        verifier P1/P2). A stamped row is aged the same way an unstamped one
+        already was: on a delayed feed every answer arrives 901-915s old at
+        the vendor, so pruning by that stamp threw the whole warm cache away
+        on the very cycle it was fetched, and the assembled book fell back
+        to hot rows only (GEX 43% off, the flip $7.38 off). The vendor's
+        stamp is not discarded -- :func:`_stamped` still serves every row
+        with its true, older vendor age -- this only decides how long the
+        cache keeps trying.
+
+        Aged by when the answer ARRIVED, never by when the symbol was last
+        ASKED: the sweep re-asks a symbol whether or not the venue answers,
+        so ageing by the ask would reset a row's clock every cycle and it
+        would never be pruned. A cached answer with no recorded arrival has
+        an unknown age, and unknown is not young.
+        """
         for sym in list(self._warm_cache):
             if sym not in current_targets:
                 del self._warm_cache[sym]
                 continue
-            ans = self._warm_cache[sym]
-            if ans.quote_time is not None:
-                age = (now - ans.quote_time).total_seconds()
-            else:
-                # An unstamped row (the vendor answered with no quote_time)
-                # is not ageless -- `WARM_MAX_AGE_S` only pruned rows that
-                # carried a stamp, so a row that never had one stayed in the
-                # book forever (measured: 60 minutes after it last answered).
-                # Age it by when its answer ARRIVED: the one clock this
-                # builder controls that dates the answer itself, and the
-                # conservative one, since the row could be older than that.
-                # Not by when the symbol was last ASKED: the sweep re-asks
-                # a symbol whether or not the venue answers, so a row
-                # answered once and never again had its age reset every
-                # cycle and was never pruned. A cached answer with no
-                # arrival time has an unknown age, and unknown is not young.
-                received_at = self._warm_received_at.get(sym)
-                age = ((now - received_at).total_seconds()
-                       if received_at is not None else float("inf"))
+            received_at = self._warm_received_at.get(sym)
+            age = ((now - received_at).total_seconds()
+                   if received_at is not None else float("inf"))
             if age > self._warm_max_age_s:
                 del self._warm_cache[sym]
 
@@ -1199,16 +1256,28 @@ class WebullChainBuilder:
     def _learn_deltas(self, answers: Mapping[str, VendorQuote], *,
                       received_at: Mapping[str, dt.datetime] | None,
                       now: dt.datetime) -> None:
-        """Cache each answer's vendor delta with the instant it was observed:
-        the vendor's own stamp or, for an unstamped answer, the cycle it
-        arrived on -- ``now`` when ``received_at`` is ``None`` (answers that
-        arrived this cycle), otherwise its entry there. An unstamped answer
+        """Cache each answer's vendor delta with the instant WE fetched it --
+        ``now`` when ``received_at`` is ``None`` (answers that arrived this
+        cycle, i.e. ``hot_answers``), otherwise its entry in
+        ``received_at`` (the warm cache's own recorded arrival). An answer
         with no arrival time is not cached: its age is unknown. Never
-        re-dated by a later cycle that did not observe it."""
+        re-dated by a later cycle that did not observe it.
+
+        **Retention is by arrival, never by the vendor's own ``quote_time``**
+        (F2.1, architect decision 2026-09-24, following WB-2 verifier P1/P2).
+        A delayed feed stamps every row 901-915s old on arrival; keying
+        retention to that stamp instead of the fetch instant meant
+        ``DELTA_CACHE_MAX_AGE_S`` (600s) was already exceeded the moment an
+        answer was cached, so selection on the very next cycle fell back to
+        the flat-volatility :data:`COLD_IV` estimate instead of the vendor's
+        own delta -- and for contracts where that estimate lands outside the
+        hot band, they are never asked about again (CLAUDE.md, "rank only
+        what you can buy"). The vendor's stamp remains what a SERVED row
+        carries (see :func:`_stamped`); it is simply never what decides
+        whether this internal cache still trusts the value."""
         for sym, ans in answers.items():
             q = ans.quote
-            observed_at = ans.quote_time or (
-                now if received_at is None else received_at.get(sym))
+            observed_at = now if received_at is None else received_at.get(sym)
             if observed_at is None:
                 continue
             # `q.delta == q.delta` excludes NaN. `q.delta != 0.0` excludes
@@ -1251,6 +1320,43 @@ class WebullChainBuilder:
             median = statistics.median(ivs)
             if median > 0:
                 self._atm_iv_by_expiry[expiry] = median
+
+    def _tradeable_band(
+        self, listing: Sequence[ListingRow], ref_spot: float, now: dt.datetime,
+    ) -> frozenset[str]:
+        """Every listed contract, within the hot DTE bound, whose BEST
+        currently-known delta -- a cached vendor value regardless of its age,
+        else the Black-Scholes estimate -- falls inside the hot delta band.
+
+        Ground truth for the ``tradeable``/``tradeable_answered`` coverage
+        figures in :attr:`last_cycle_stats` (F2.1): unlike
+        :func:`select_universe`'s own hot pass, this is never gated by
+        :data:`DELTA_CACHE_MAX_AGE_S` (``max_age_s=None`` below) -- it
+        measures whether a contract IS tradeable on everything ever
+        observed about it, not whether THIS cycle's selection pass trusted a
+        fresh enough delta to have found it. A contract can be genuinely
+        tradeable and still be missing from ``hot_symbols`` -- exactly the
+        WB-2 verifier's P2 finding -- and a coverage figure computed only
+        against the selected band (``hot_answered / hot_asked``) cannot see
+        that gap at all, because a never-selected contract never entered
+        either side of that fraction. Held positions are deliberately NOT
+        added here the way :func:`select_universe` adds them to ``hot`` --
+        this measures the delta-banded book, not the union `select_universe`
+        actually asks about.
+        """
+        asof = market_date(now)
+        out: set[str] = set()
+        for row in listing:
+            dte = (row.expiry - asof).days
+            if not (0 <= dte <= self._band.hot_max_dte):
+                continue
+            delta = _estimate_delta(row, ref_spot, now, self._last_delta,
+                                    self._atm_iv_by_expiry, max_age_s=None)
+            if delta is None:
+                continue
+            if self._band.hot_delta_min <= delta <= self._band.hot_delta_max:
+                out.add(row.occ_symbol)
+        return frozenset(out)
 
     def _worse_of_measured_and_declared(
         self, quotable_hot: list[VendorQuote], snapshot_ts: dt.datetime,

@@ -43,6 +43,7 @@ import urllib.request
 
 sys.path.insert(0, "src")
 
+from tbot.broker.webull import webull_credentials
 from tbot.data.chain import occ_symbol
 from tbot.data.webull_quotes import (
     MAX_SYMBOLS_PER_REQUEST,
@@ -199,17 +200,23 @@ def main() -> int:
     if args.use_trading_credentials:
         print("  ! using the TRADING credentials to read quotes. This is for\n"
               "    measuring the free sandbox tier only. Production data keys\n"
-              "    must go in WEBULL_DATA_APP_KEY, never WEBULL_APP_KEY, because\n"
-              "    that variable feeds the order path and on production the\n"
-              "    order path is real money.")
-        key = os.environ.get("WEBULL_APP_KEY", "")
-        secret = os.environ.get("WEBULL_APP_SECRET", "")
-        endpoint = os.environ.get("WEBULL_ENDPOINT", "").strip() or None
-        if not (key and secret):
-            print("  ! no trading credentials in the environment either")
+              "    must go in WEBULL_DATA_APP_KEY, never WEBULL_APP_KEY_PAPER,\n"
+              "    because that variable feeds the order path and on production\n"
+              "    the order path is real money.")
+        # Through `webull_credentials()`, the one reader (design §11.1, WB-4
+        # N3) -- never the legacy plain names directly. It reads ONLY the
+        # `_PAPER` names, so this probe now needs the same three the paper
+        # broker needs (key, secret and account id), not just the two this
+        # script used to read on its own.
+        creds = webull_credentials(os.environ)
+        if creds is None:
+            print("  ! no trading credentials in the environment either "
+                  "(WEBULL_APP_KEY_PAPER, WEBULL_APP_SECRET_PAPER and "
+                  "WEBULL_ACCOUNT_ID_PAPER must all be set)")
             return 2
-        wb = (WebullQuotes(app_key=key, app_secret=secret, endpoint=endpoint)
-              if endpoint else WebullQuotes(app_key=key, app_secret=secret))
+        wb = WebullQuotes(app_key=creds["app_key"],
+                          app_secret=creds["app_secret"],
+                          endpoint=creds["endpoint"])
     else:
         wb = WebullQuotes.from_env()
         if wb is None:
