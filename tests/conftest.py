@@ -266,6 +266,41 @@ def _reset_learned_state():
 
 
 @pytest.fixture(autouse=True)
+def _reset_news_cluster_memory():
+    """Clear `cluster_items`' cross-cycle memory between tests.
+
+    `_FIRST_SEEN_BY_NEWS_ID` and `_CLUSTER_ID_BY_NEWS_ID` are process-global by
+    design -- one bot, one memory of when a story first arrived and which
+    cluster_id it owns -- explicitly modelled on `_LEARNED_RELIABILITY` above
+    (see both modules' docstrings), and wrong in a suite for the same reason
+    `_reset_learned_state` exists: a test that reuses a news_id -- this
+    repository's own deterministic natural key, so real fixtures do reuse
+    them, e.g. the SEC EDGAR accession string
+    `tests/test_the_8k_route_has_never_executed.py` passes to its `_filing`
+    helper across five separate test functions -- would otherwise leak its
+    cached first-seen instant or cluster_id into whatever test runs next in
+    the same process, corrupting a decay score or a cluster_id an unrelated
+    test never asked to share.
+
+    Found on REST3-7's review, not anticipated: only
+    `tests/test_a_story_reseeded_or_restamped_each_cycle.py` cleared these two
+    caches, and only for its own tests, so any other test file reusing a
+    news_id was exposed to test-order-dependent leakage exactly like the one
+    `_reset_learned_state` was written to prevent for learned weights.
+    `tests/test_the_news_id_cache_leaked_between_unrelated_tests.py` holds the
+    leak to account, deliberately without a local fixture of its own, so it
+    exercises this one.
+    """
+    from tbot.data.news import _CLUSTER_ID_BY_NEWS_ID, _FIRST_SEEN_BY_NEWS_ID
+
+    _FIRST_SEEN_BY_NEWS_ID.clear()
+    _CLUSTER_ID_BY_NEWS_ID.clear()
+    yield
+    _FIRST_SEEN_BY_NEWS_ID.clear()
+    _CLUSTER_ID_BY_NEWS_ID.clear()
+
+
+@pytest.fixture(autouse=True)
 def _empty_news_replay_cache():
     """Start every test with no feed's news cached for replay.
 

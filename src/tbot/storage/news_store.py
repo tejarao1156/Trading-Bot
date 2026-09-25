@@ -110,6 +110,8 @@ INSERT INTO news_cluster
      d_component, confidence, recorded_at)
 VALUES (?,?,?,?,?,?,?,?)
 ON CONFLICT(cluster_id) DO UPDATE SET
+    first_seen  = CASE WHEN {first_seen_earlier} THEN excluded.first_seen
+                       ELSE news_cluster.first_seen END,
     event_class = excluded.event_class,
     r_component = CASE WHEN {raw_rises} THEN excluded.r_component
                        ELSE news_cluster.r_component END,
@@ -119,12 +121,16 @@ ON CONFLICT(cluster_id) DO UPDATE SET
                        ELSE news_cluster.d_component END,
     confidence  = CASE WHEN {capped_rises} THEN excluded.confidence
                        ELSE news_cluster.confidence END
-WHERE {raw_rises} OR {capped_rises}
+WHERE {raw_rises} OR {capped_rises} OR {first_seen_earlier}
 """.format(
     capped_rises="excluded.confidence > COALESCE(news_cluster.confidence, -1.0)",
     raw_rises=("excluded.r_component * excluded.c_component * excluded.d_component"
                " > COALESCE(news_cluster.r_component * news_cluster.c_component"
                " * news_cluster.d_component, -1.0)"),
+    # UTC ISO-8601 text sorts by instant (see `_utc_iso` and
+    # `test_a_published_timestamp_is_stored_in_utc_so_text_sorts_by_instant`),
+    # so a plain TEXT comparison is a correct chronological one here.
+    first_seen_earlier="excluded.first_seen < news_cluster.first_seen",
 )
 # Two peak rules, one per column group, and they are kept apart on purpose.
 #
@@ -143,9 +149,23 @@ WHERE {raw_rises} OR {capped_rises}
 # neither comparison is strict-greater, so nothing is written twice. On a
 # healthy run with nothing degraded the two peaks coincide and R, C and D still
 # "move together with the confidence they produced".
-# `first_seen` is not updated because it cannot change for a given cluster_id;
-# `recorded_at` is not updated because it is the first write. `event_class` is
-# the latest classification, as before.
+#
+# `first_seen` moves only EARLIER, on its own condition, independent of the
+# R/C/D peak rules above. It used to be excluded from the UPDATE entirely, on
+# the premise that a cluster_id's first_seen "cannot change" -- true only
+# while cluster_id was reminted from whichever item happened to seed a batch.
+# Once `cluster_items` started resolving a stable cluster_id across cycles
+# (`_resolve_cluster_id`, data-feeds#4), the premise broke: a window sliding
+# an old member out and a genuinely earlier item joining late is exactly the
+# scenario that fix keeps a stable id FOR, and the in-memory `first_seen` on
+# that later cycle reads correctly earlier -- but R, C and D typically do NOT
+# rise then (age goes up, D goes down), so gating first_seen on the same
+# `raw_rises OR capped_rises` condition would have frozen it at whatever the
+# first-recorded cycle happened to see, forever, for that cluster_id. A LATER
+# offered first_seen is never accepted (a member ageing out of the batch is
+# not evidence the story broke later than already recorded); only a genuinely
+# EARLIER one is. `recorded_at` is not updated because it is the first write.
+# `event_class` is the latest classification, as before.
 
 _MEMBER_SQL = """
 INSERT INTO news_cluster_member (cluster_id, news_id) VALUES (?,?)
