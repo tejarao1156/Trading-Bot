@@ -629,7 +629,7 @@ def test_the_ledger_refuses_a_second_key_for_one_venue_order(ledger):
     assert record_order(ledger, order(f"{VENUE_FILL_KEY_PREFIX}|webull|{coid}")) \
         is False, "one venue order was filed under two keys"
 
-    assert [k for _oid, k, _f in load_fills(ledger)] == ["entry|2026-09-03|x#0:0"]
+    assert [k for _oid, k, _f in load_fills(ledger)] == ["entry|2026-09-03|x#0:0:1"]
 
 
 def test_order_key_for_answers_none_for_an_order_it_has_never_seen(ledger):

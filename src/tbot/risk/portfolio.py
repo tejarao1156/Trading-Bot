@@ -16,7 +16,7 @@ import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 
-from tbot.broker.base import VENUE_UNKNOWN, Fill, PlacedOrder
+from tbot.broker.base import VENUE_UNKNOWN, Fill, PlacedOrder, booked_delta
 from tbot.compute.timeto import market_date
 
 log = logging.getLogger(__name__)
@@ -873,6 +873,38 @@ class Portfolio:
         the ledger and the book disagreeing about an order that is one row in
         ``order_events``" is a rule this repository already holds on the
         discovery path.
+
+        **The key carries the leg's cumulative fill quantity**, qualified
+        exactly the way ``Engine._book_discovered`` qualifies a
+        venue-discovered delta: ``"{idempotency_key}:{i}:{cumulative:g}"``.
+        It used to be the bare ``"{idempotency_key}:{i}"``, which books once
+        and then answers every later question about that leg as "fully
+        booked" regardless of size -- ``Engine._unbooked_deltas`` reads an
+        unqualified key as covering *whatever cumulative it is asked about*,
+        because a key written before this qualifier existed carried no
+        quantity to compare against. A partial fill (1 of 2) booked this
+        way, followed by the same order later reporting FILLED 2 of 2
+        through reconcile -- which quotes this process's own decision back,
+        since ``reconcile`` returns this process's live orders under their
+        original idempotency key -- read ``delta = cumulative - cumulative
+        == 0`` every time, and the second contract was never booked: the
+        venue held 2, this book held 1, and the exit stage sold only the one
+        it knew about, for ever (BLIND-RUN-REST2, survivor 101).
+
+        **Only the delta is applied, never the raw fill.** A venue's fill
+        carries the *cumulative* filled quantity for its leg
+        (``WebullBroker._fills_from_row`` reads ``cumulative_quantity``), so
+        qualifying the key by that cumulative and then applying the fill
+        as-is books the **whole new cumulative on every call**, not the
+        amount that is actually new: 1 of 2 applied, then the same order
+        reporting 2 of 2 applied again in full, leaves the book holding 3.
+        ``broker.base.booked_delta`` is asked the same question
+        ``Engine._unbooked_deltas`` asks of the live book -- what, of this
+        leg's existing keys, is already covered -- against this portfolio's
+        own ``booked_under``, so a bare pre-qualifier key from a replayed
+        ledger is read as the whole cumulative then known (conservative: it
+        can only under-book, never double-book) and a genuinely larger
+        cumulative books only its difference.
         """
         for fill in order.fills:
             pos = self._book.positions.get(fill.occ_symbol)
@@ -887,7 +919,16 @@ class Portfolio:
             # genuinely new fill collided with a replayed one and was dropped
             # from the book without a word. The idempotency key is deterministic
             # and is what the ledger stores, so the two agree by construction.
-            if self.apply_fill(fill, fill_key=f"{order.idempotency_key}:{i}"):
+            base = f"{order.idempotency_key}:{i}"
+            cumulative = abs(fill.quantity)
+            existing = self.booked_under(base)
+            result = booked_delta(base, cumulative, existing)
+            if result is None:
+                continue
+            delta, key = result
+            sign = 1 if fill.quantity > 0 else -1
+            delta_fill = replace(fill, quantity=sign * delta)
+            if self.apply_fill(delta_fill, fill_key=key):
                 applied += 1
         return applied
 

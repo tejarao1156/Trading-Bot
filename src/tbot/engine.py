@@ -257,9 +257,10 @@ again after a restart, is one fill.
 class DiscoveredBooking(PlacedOrder):
     """A discovered order as it is handed to the ledger: with the book's keys.
 
-    ``record_order`` files each fill under ``"{idempotency_key}:{leg}"``, which
-    is the key the submit path books under. Discovery does not book under that
-    key: it books the *delta* of a venue's cumulative fill under
+    ``record_order`` files each fill under
+    ``"{idempotency_key}:{leg}:{quantity:g}"``, which is the key the submit
+    path books under (``Portfolio.apply_order``). Discovery does not book
+    under that key: it books the *delta* of a venue's cumulative fill under
     ``"{base}:{leg}:{cumulative}"`` (see :meth:`Engine._book_discovered`). The
     two disagreed, and on 2026-09-22 three refuters reproduced what that cost:
     PARTIAL_FILLED 1 of 2 then FILLED 2 of 2 wrote the second delta under the
@@ -2448,15 +2449,36 @@ class Engine:
                 if pos.occ_symbol in self._exit_outcome_unknown:
                     resting = self._resting_on_contract(self.broker,
                                                         pos.occ_symbol)
-                    if resting is False:
+                    # **"Not resting" is not "safe".** A lost exit that
+                    # actually FILLED at the venue is not resting either --
+                    # nothing rests on a contract that has already been sold
+                    # -- so clearing on `resting is False` alone read a fill
+                    # as a cancel and sent a second SELL_TO_CLOSE for a lot
+                    # the venue no longer held (BLIND-RUN-REST2, survivor 98).
+                    # The adapter's own register of decisions whose outcome
+                    # is unknown -- the one `_lost_order_on` already reads
+                    # for entries -- is asked here too, about the SELL side,
+                    # and it only shrinks once this cycle's `reconcile`
+                    # (which runs before this stage every cycle) has settled
+                    # the order and booked whatever it filled.
+                    unresolved = self._sell_leg_unresolved(self.broker,
+                                                           pos.occ_symbol)
+                    if resting is False and not unresolved:
                         self._exit_outcome_unknown.discard(pos.occ_symbol)
                     else:
+                        if resting:
+                            why = "the venue still shows a sell resting on it"
+                        elif resting is None:
+                            why = "the venue's open orders could not be read"
+                        else:
+                            why = (
+                                "the adapter's own register of unresolved "
+                                "decisions still names this contract -- most "
+                                "likely because the lost sell filled and "
+                                "reconcile has not yet booked it")
                         waiting = (
                             "an earlier exit on this contract raised at submit "
-                            "and its outcome is unknown, and "
-                            + ("the venue still shows a sell resting on it"
-                               if resting else
-                               "the venue's open orders could not be read")
+                            "and its outcome is unknown, and " + why
                             + "; no second sell is sent beside one that may "
                             "still be live")
                         self._unsent_exit_cycles[pos.occ_symbol] = (
@@ -2478,10 +2500,30 @@ class Engine:
                     # off `apply_order`'s count, which is also 0 for a fill the
                     # book *refused* -- a sell the venue really executed, which
                     # must never be retried as though it had not happened.
+                    #
+                    # By prefix, not by the bare unqualified key: `apply_order`
+                    # books under `"{key}:{i}:{quantity:g}"` now, and a prefix
+                    # match still finds a fill booked under the pre-qualifier
+                    # key a replayed ledger may carry. See `Portfolio.apply_order`.
                     already_held = bool(order.fills) and all(
-                        self.portfolio.has_fill(f"{order.idempotency_key}:{i}")
+                        self.portfolio.booked_under(
+                            f"{order.idempotency_key}:{i}")
                         for i in range(len(order.fills)))
-                    self.portfolio.apply_order(order)
+                    # **Not called when `already_held`.** `apply_order`'s own
+                    # dedup is an *exact* key match, not the prefix match
+                    # above. A fill already in the book under the pre-qualifier
+                    # bare key -- the shape a replayed ledger can still carry --
+                    # would not be recognised by the qualified key `apply_order`
+                    # computes fresh from this order, and would be re-applied: a
+                    # SELL re-applied a second time drives the position toward
+                    # zero for a leg that is still open (BLIND-RUN-REST2,
+                    # survivor 101's mirror image, caught by
+                    # `test_an_exit_that_booked_nothing_was_reported_closed`).
+                    # `already_held` has already answered the only question
+                    # that matters here -- nothing in this order is new -- so
+                    # nothing is applied a second time under a different key.
+                    if not already_held:
+                        self.portfolio.apply_order(order)
                     self._record(order)
                     if already_held:
                         # Fills, and every one already in this book: the
@@ -3141,6 +3183,28 @@ class Engine:
            instead, and a read that fails is UNKNOWN and places nothing.
         """
         occ = pos.occ_symbol
+        if occ in self._exit_outcome_unknown:
+            # An exit on this contract raised at submit this cycle -- or an
+            # earlier one still not resolved -- and its outcome is not known.
+            # It may have FILLED without this process learning of it yet.
+            # `_maintain_protection` runs after the exit stage every cycle
+            # (see :meth:`tick`), and the release this process's own exit
+            # already performed before submitting means `standing.may_place`
+            # can read True here on the very same cycle the submit raised:
+            # the venue positively shows nothing resting, because the old
+            # stop is gone and the new sell -- if it went through -- does
+            # not rest either. Placing a fresh STOP_LOSS_LIMIT SELL_TO_CLOSE
+            # on the strength of that alone rests a sell on a lot the venue
+            # may have already sold (BLIND-RUN-REST2, survivor 99). Left
+            # unprotected for the cycle instead: recoverable, and the
+            # in-process exits still watch the position; a naked short is
+            # neither. Lifts the moment reconcile settles the order and
+            # `_exit_outcome_unknown` drops the contract.
+            result.errors.append(
+                f"NO STANDING SELL for {occ}: an earlier exit on this "
+                f"contract raised at submit and its outcome is unknown; no "
+                f"standing sell is placed beside one that may still be live")
+            return
         if pos.quantity <= 0:
             # A SELL_TO_CLOSE against a lot this book is short is a second
             # short. `_arm_protection` always skipped this; `_maintain_one`
@@ -3709,6 +3773,41 @@ class Engine:
                           "exit waits rather than risk a second sell", occ)
             return None
 
+    @staticmethod
+    def _sell_leg_unresolved(broker, occ: str) -> bool:
+        """True while the adapter's own lost-order register still names this
+        contract's SELL, whatever :meth:`_resting_on_contract` answers about
+        orders resting right now.
+
+        The two questions are not the same. "Nothing is resting" is true both
+        of a lost exit the venue never received and of one that FILLED --
+        an executed sell does not rest either -- and the gate above used to
+        treat both as safe to retry, sending a second SELL_TO_CLOSE for a lot
+        already sold (BLIND-RUN-REST2, survivor 98). This asks the register
+        that already answers the identical question for entries
+        (:meth:`_lost_order_on` reads it as ``unsettled_legs``), about the
+        SELL side of the same contract. It is read from memory, never calls
+        the venue, and shrinks only when this cycle's ``reconcile`` -- which
+        runs before the exit stage every cycle, see :meth:`tick` -- has
+        settled the order and booked whatever it filled.
+
+        ``False`` for a broker with no such register: the simulator is this
+        process, so nothing it placed can outlive a raise, and there is
+        nothing to collide with. A register that cannot be read is treated as
+        still unresolved -- unknown is not "safe" -- and logged rather than
+        raised.
+        """
+        ask = getattr(broker, "unsettled_legs", None)
+        if ask is None:
+            return False
+        try:
+            return (occ, Side.SELL) in ask()
+        except Exception:
+            log.exception("the adapter's register of unresolved decisions "
+                          "could not be read while asking about %s; treated "
+                          "as still unresolved", occ)
+            return True
+
     def _withdraw(self, broker, occ: str, opened_at: dt.datetime, *,
                   publish: bool) -> str | None:
         """Cancel one identity's standing sell. ``None`` once it is gone.
@@ -4084,8 +4183,22 @@ class Engine:
         lines: list[str] = []
         new: list[bool] = []
         try:
+            # **Long only.** A5-1's BOOK SHORT stays in the book with no exit
+            # sent against it, and this stage's zero mark is honest for a
+            # long -- "sold at the bid" is a floor under what a long is
+            # worth. For a negative-quantity position it is the opposite: a
+            # short's mark is a liability, `Portfolio.equity` adds
+            # `mark * 100 * quantity` with `quantity` negative, and writing
+            # that mark down to zero *erases* the liability rather than
+            # floors it -- an optimistic invention of exactly the kind
+            # "unknown is not zero" forbids. Measured: a 1-lot short at
+            # $1.00 stranded for 5 cycles inflated equity by the full $100
+            # cost basis and lifted the L1 freeze the short is supposed to
+            # hold in place until a person reconciles it (BLIND-RUN-REST2,
+            # survivor 102). A short stays unpriceable -- and the desk stays
+            # frozen -- until a real quote or a human resolves it.
             unpriced = {p.occ_symbol: p for p in self.portfolio.open_positions
-                        if out.get(p.occ_symbol) is None}
+                        if out.get(p.occ_symbol) is None and p.quantity > 0}
             # A contract that has a mark again, or is no longer held, starts
             # from zero the next time it loses one.
             for occ in [o for o in self._no_bid_cycles if o not in unpriced]:
@@ -4355,8 +4468,10 @@ class Engine:
                           "is held back this cycle")
             return {}
 
-    def _term_structure(self, snapshot: ChainSnapshot | None,
-                        asof: dt.date) -> tuple[float | None, float | None]:
+    def _term_structure(
+        self, snapshot: ChainSnapshot | None, asof: dt.date,
+    ) -> tuple[float | None, float | None,
+              tuple[tuple[dt.date, float], ...] | None]:
         """Front and baseline at-the-money implied volatility, or two Nones.
 
         R10 is the general, data-driven backstop for an event the calendar does
@@ -4386,30 +4501,45 @@ class Engine:
         own docstring cites: front 72.6% against 44.6%, 45.5% and 43.3% behind
         it, a 28.0-point kink.
 
+        **The third element is the full curve** -- every usable
+        ``(expiry, implied)`` pair, ascending -- not only the front and the
+        baseline. R10 used to judge every candidate against the *term
+        structure's own* front expiry, which on a Monday is the 0DTE print
+        nobody can buy; a Wednesday contract carrying a real, separately
+        measured event premium sailed through a rule whose only question was
+        "is your expiry within a day of today" (BLIND-RUN-REST2, survivor
+        104). The curve lets R10 ask the sharper question instead: is *this
+        candidate's own* reading kinked against what is priced behind it.
+        One call already computes every reading; nothing extra is fetched.
+
         Never raises. A rule that cannot be evaluated is bad; a cycle that dies
         computing an input for one is worse.
         """
         if snapshot is None:
-            return None, None
+            return None, None, None
         try:
             from tbot.compute.volatility import assess_volatility
 
             readings = assess_volatility(snapshot, asof)
-            usable = [r.implied for _e, r in sorted(readings.items())
+            usable = [(e, r.implied) for e, r in sorted(readings.items())
                       if r.implied is not None and math.isfinite(r.implied)
                       and r.implied > 0]
             if len(usable) < 2:
-                return None, None
-            return usable[0], statistics.median(usable[1:4])
+                return None, None, None
+            ivs = [iv for _e, iv in usable]
+            curve = tuple(usable)
+            return ivs[0], statistics.median(ivs[1:4]), curve
         except Exception as exc:
             log.warning("no volatility term structure this cycle (%s); R10 "
                         "will say it had none", type(exc).__name__)
-            return None, None
+            return None, None, None
 
-    def _rule_context(self, now: dt.datetime, marks: dict[str, float],
-                      snapshot: ChainSnapshot | None,
-                      term: tuple[float | None, float | None] | None = None,
-                      ) -> RuleContext:
+    def _rule_context(
+        self, now: dt.datetime, marks: dict[str, float],
+        snapshot: ChainSnapshot | None,
+        term: tuple[float | None, float | None,
+                    tuple[tuple[dt.date, float], ...] | None] | None = None,
+    ) -> RuleContext:
         """Everything the rules may consult, built in one place.
 
         One producer, so a field added to :class:`RuleContext` has exactly one
@@ -4417,8 +4547,9 @@ class Engine:
         ``test_no_rule_context_producer_leaves_a_rule_unable_to_evaluate``
         fails the build when it is not.
         """
-        front, baseline = (term if term is not None
-                           else self._term_structure(snapshot, market_date(now)))
+        front, baseline, curve = (
+            term if term is not None
+            else self._term_structure(snapshot, market_date(now)))
         return RuleContext(
             account=self._account_state(now, marks),
             config=self.config,
@@ -4426,6 +4557,7 @@ class Engine:
             asof=market_date(now),
             front_iv=front,
             baseline_iv=baseline,
+            iv_curve=curve,
         )
 
     def _safe_marks(self, result: CycleResult) -> dict[str, float]:
@@ -4723,10 +4855,12 @@ class Engine:
         This runs *before* ``apply_order``, so a fill the book already holds is
         by construction one that has been charged before.
         """
+        # By prefix: `apply_order` books under `"{key}:{i}:{quantity:g}"` now,
+        # not the bare `"{key}:{i}"`. See `Portfolio.apply_order`.
         debit = sum(f.price * 100.0 * f.quantity
                     for i, f in enumerate(order.fills)
                     if f.quantity > 0
-                    and not self.portfolio.has_fill(
+                    and not self.portfolio.booked_under(
                         f"{order.idempotency_key}:{i}"))
         self._charge_entry(debit, market_date(now))
 
@@ -4849,8 +4983,10 @@ class Engine:
                 return (f"{occ}: the entry filled nothing -- the venue "
                         f"finished it {order.status.value}{why}; nothing was "
                         f"bought")
+            # By prefix, for the same reason as `_charge_the_entry` above:
+            # `apply_order` books under a key qualified by quantity now.
             if order.fills and all(
-                    self.portfolio.has_fill(f"{order.idempotency_key}:{i}")
+                    self.portfolio.booked_under(f"{order.idempotency_key}:{i}")
                     for i in range(len(order.fills))):
                 return (f"{occ}: not bought again -- this identical contract, "
                         f"size and limit already filled this session as order "

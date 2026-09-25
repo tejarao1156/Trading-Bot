@@ -212,8 +212,10 @@ def _trade(conn, occ: str, n: int, *, venue="simulator") -> None:
 
 
 OCC = [f"TSLA2610{16 + i:02d}C00400000" for i in range(6)]
-# `record_order` keys each fill "{order key}:{leg}".
-_FILL_KEY = f"entry|{OCC[0]}|1:0"
+# `record_order` keys each fill "{order key}:{leg}:{quantity:g}" (REST2-1,
+# survivor 101: qualified by the fill's own quantity, matching
+# `Portfolio.apply_order`). `_trade` below always fills quantity=1.
+_FILL_KEY = f"entry|{OCC[0]}|1:0:1"
 
 
 def _mirror(tmp_path, name="q.db", **kw) -> PostgresMirror:
