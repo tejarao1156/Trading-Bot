@@ -2527,9 +2527,25 @@ class Engine:
                     # and nothing is applied twice, while a leg only partly
                     # covered still books what is actually missing. See
                     # `Portfolio.apply_order`.
-                    self.portfolio.apply_order(order)
+                    booked = self.portfolio.apply_order(order)
                     self._record(order)
-                    if already_held:
+                    # `already_held` alone is not enough to call this cycle a
+                    # non-fill. It is the coarse "any fraction of this leg's
+                    # prefix was ever booked" check above, and the exact case
+                    # it is coarse about -- a partially-booked leg whose order
+                    # this cycle reports a *larger* cumulative under the same
+                    # id -- is the one REST2-1b#33 fixed `apply_order` to
+                    # book correctly. `apply_order`'s own return is the
+                    # precise answer: how many legs it just booked something
+                    # new for. When that is zero, `already_held` really did
+                    # mean nothing moved, and the branch below is correct.
+                    # When it is not, `apply_order` just booked a real fill
+                    # -- possibly the one that closed the position -- and
+                    # counting it as a non-fill would report a closed
+                    # position as still open and at risk (the exact false
+                    # "EXIT NOT FILLING" / DESK_BLOCKED_MARKERS marker this
+                    # regression guards).
+                    if already_held and not booked:
                         # Fills, and every one already in this book: the
                         # broker answered with an order it had under this key,
                         # and nothing was sold. That read "closed" and cleared
