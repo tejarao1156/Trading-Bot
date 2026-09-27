@@ -777,13 +777,37 @@ class SpotTrail:
     configured cadence makes this bind sooner, which is the same direction.
     """
 
-    __slots__ = ("_points",)
+    __slots__ = ("_points", "_sources")
 
     def __init__(self) -> None:
         self._points: list[tuple[dt.datetime, float]] = []
+        self._sources: list[str | None] = []
+        """One tag per entry in ``_points``, same index, same length.
 
-    def note(self, spot: object, now: dt.datetime) -> None:
-        """Record one reading, and forget those well outside the window."""
+        A **parallel** list rather than a third element on each tuple in
+        ``_points``, deliberately: ``tbot.compute.shock.read_shock`` reads
+        ``getattr(trail, "_points", ())`` from outside this class and
+        destructures every entry as ``for at, px in points`` -- widening the
+        tuple would raise ``ValueError: too many values to unpack`` there on
+        the very next cycle, in a caller this fix does not own and must not
+        change the shape of. See VAL-3 survivor 4.
+        """
+
+    def note(self, spot: object, now: dt.datetime, *,
+            source: str | None = None) -> None:
+        """Record one reading, and forget those well outside the window.
+
+        ``source`` is ``ChainSnapshot.source``, for a caller that has one in
+        hand at the call site; it defaults to ``None``, which reads as "no
+        clock stated" rather than as a distinct source of its own -- see
+        :meth:`trend`. ``research/lab.py``'s own trail always takes the
+        default. The live engine cannot pass it here without widening
+        ``self.spot_trail.note(snapshot.spot, now)`` -- the exact text
+        ``test_both_call_sites_measure_a_trend_and_hand_it_to_the_exit``
+        greps the engine's source for, as proof the trail is fed at all -- so
+        it calls :meth:`tag_last` immediately afterwards instead. See VAL-3
+        survivor 4.
+        """
         try:
             price = float(spot)                     # type: ignore[arg-type]
         except (TypeError, ValueError):
@@ -791,24 +815,82 @@ class SpotTrail:
         if price != price or price <= 0:            # NaN, zero, negative
             return
         self._points.append((now, price))
+        self._sources.append(source)
         cutoff = now - dt.timedelta(minutes=self.WINDOW_MIN * 2)
         if self._points[0][0] < cutoff:
-            self._points = [(at, px) for at, px in self._points if at >= cutoff]
+            keep = [i for i, (at, _) in enumerate(self._points)
+                    if at >= cutoff]
+            self._points = [self._points[i] for i in keep]
+            self._sources = [self._sources[i] for i in keep]
+
+    def tag_last(self, source: str | None) -> None:
+        """Attach a source to the reading the most recent :meth:`note` kept.
+
+        A no-op when ``note`` rejected that reading (a NaN, zero, negative or
+        unparseable spot) -- ``_sources`` is always exactly as long as
+        ``_points``, so an empty trail has nothing to tag, and there is no
+        way to tag the wrong entry. Calling this before the first ``note``,
+        or twice in a row with no ``note`` between, only ever touches the
+        newest recorded point, never an older one.
+        """
+        if self._sources:
+            self._sources[-1] = source
 
     def trend(self, now: dt.datetime) -> float | None:
         """The signed move across the window, or ``None`` rather than a guess.
 
         ``None`` whenever the answer would be invented: an empty trail after a
-        restart, a window sampled too thinly, a first reading of zero, or a
-        trail that has not been fed for longer than :attr:`STALE_AFTER_S`.
+        restart, a window sampled too thinly, a first reading of zero, a
+        trail that has not been fed for longer than :attr:`STALE_AFTER_S`, or
+        -- VAL-3 survivor 4 -- **a window whose readings do not all come from
+        the same book.**
+
+        Before this, a window straddling a Webull-armed cycle and a Cboe
+        fallback cycle (or the reverse) silently differenced a real-time print
+        against a 900-second-old one as though the two were one continuous
+        clock. Measured consequence: a hold-extension gate reading that
+        manufactured cross-clock difference as a genuine 15-minute move could
+        extend a decaying hold by up to the full 2-hour ``max_hold_hours`` on
+        an artifact of the source flip, not of the underlying actually moving.
+
+        The fix reads every point in the window, not only the first and the
+        last: a flip anywhere inside the window, not only at its edges, is
+        still a discontinuity the two endpoints cannot be safely differenced
+        across. Readings with no source stated (``None`` -- the lab's trail,
+        and any live reading recorded before this field existed) are excluded
+        from the mixed-source check rather than counted as their own source:
+        a trail that has only ever recorded ``None`` must keep behaving
+        exactly as it always did, and a live trail transitioning from
+        unstamped history to stamped readings must not refuse on that
+        transition alone.
         """
         if not self._points:
             return None
+        # `_sources` is written only by `note()`, in lockstep with `_points`.
+        # Several existing tests (`test_the_trail_refuses_to_invent_a_
+        # direction`, `test_readings_outside_the_window_do_not_count`,
+        # `test_shock_detector.py`) reach past `note()` and assign `_points`
+        # directly to build a fixture, which leaves `_sources` at whatever it
+        # was -- `[]` on a fresh trail. `zip` over mismatched lengths would
+        # silently truncate the window to nothing, so length is checked
+        # first and a mismatch reads as "no source stated for any of these",
+        # not as "these points do not exist": exactly the behaviour every
+        # point had before this field existed.
+        sources = (self._sources if len(self._sources) == len(self._points)
+                  else [None] * len(self._points))
         cutoff = now - dt.timedelta(minutes=self.WINDOW_MIN)
-        window = [(at, px) for at, px in self._points if at >= cutoff]
+        window = [(at, px, src) for (at, px), src
+                 in zip(self._points, sources, strict=True) if at >= cutoff]
         if len(window) < self.MIN_READINGS:
             return None
         if (now - window[-1][0]).total_seconds() > self.STALE_AFTER_S:
+            return None
+        stated_sources = {src for _, _, src in window if src is not None}
+        if len(stated_sources) > 1:
+            # A book identity changed inside the window this trend is about
+            # to difference across. Reporting a move here would be comparing
+            # two clocks and calling it one; no extension is the safe
+            # reading, exactly as an empty or too-thin trail already is.
             return None
         first, last = window[0][1], window[-1][1]
         if first <= 0:

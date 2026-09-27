@@ -956,6 +956,14 @@ class Engine:
             # like a dense, calm market to anything reading the trail.
             self.last_snapshot = snapshot
             self.spot_trail.note(snapshot.spot, now)
+            # VAL-3 survivor 4: tagged with the book's own source, as a
+            # second statement rather than a `source=` kwarg on the call
+            # above, so `test_both_call_sites_measure_a_trend_and_hand_it_
+            # to_the_exit` (tests/test_trend_aware_hold.py) keeps finding the
+            # exact call it greps the source for. `trend()` refuses to
+            # difference a real-time reading against a 15-minute-delayed one
+            # inside the same window; see `SpotTrail.trend` and `tag_last`.
+            self.spot_trail.tag_last(snapshot.source)
             self._last_chain_at = now
 
         # 2. Capability level, from live health plus what we can price.
@@ -2253,6 +2261,16 @@ class Engine:
         # the fallback only fills a gap, and only for contracts the book holds.
         from_memory: set[str] = set()
         by_symbol = self._held_quote_map(snapshot, now, remembered=from_memory)
+        # VAL-3 survivor 2: an exit line said what fired and what it fired on,
+        # never how old the book behind it was. After Webull is armed,
+        # `snapshot.source` flips between `webull_chain` (seconds old,
+        # measured) and `cboe_delayed` (900s, assumed) cycle to cycle, and
+        # neither `_log_exit`'s line nor the order this stage submits said
+        # which -- an operator reading a stop fire could not tell a real-time
+        # book from a 15-minute-old fallback. Computed once per cycle, not per
+        # position: the chosen source does not change within one `_run_exits`
+        # call. Reporting only -- nothing below reads `book`.
+        book = self._exit_book_provenance(snapshot)
         # A position that has left the book stops being counted for non-fills,
         # and for exits the protective interlock held back.
         held_now = {p.occ_symbol for p in self.portfolio.open_positions}
@@ -2309,7 +2327,7 @@ class Engine:
                     self._exit_stage_findings.append(short)
                     self._log_exit(closed, pos, None,
                                    "REFUSED: BOOK SHORT; this bot only sells "
-                                   "to close")
+                                   "to close", book=book)
                     continue
                 quote = by_symbol.get(pos.occ_symbol)
                 mark = marks.get(pos.occ_symbol)
@@ -2383,7 +2401,8 @@ class Engine:
                     # `_unsent_exit_cycles`.
                     self._unsent_exit_cycles[pos.occ_symbol] = (
                         unsent + 1, "no quote to sell against")
-                    self._log_exit(closed, pos, decision, "no quote to sell against")
+                    self._log_exit(closed, pos, decision,
+                                   "no quote to sell against", book=book)
                     continue
                 intent = OrderIntent(
                     legs=[Leg(quote=quote, side=Side.SELL)],
@@ -2400,11 +2419,16 @@ class Engine:
                         unfilled=self._unfilled_exit_cycles.get(
                             pos.occ_symbol, 0)),
                     submitted_at=now,
+                    # `book` rides on the recorded order (`record_order` writes
+                    # `intent.meta` whole into `order_events.payload_json`) so
+                    # the same provenance the log line carries survives a
+                    # restart and a ledger replay, not only this cycle's
+                    # stdout.
                     meta={"exit": True, "reason": str(decision.reason),
-                          "detail": decision.detail},
+                          "detail": decision.detail, "book": book},
                 )
                 if self.dry_run:
-                    self._log_exit(closed, pos, decision, "dry run")
+                    self._log_exit(closed, pos, decision, "dry run", book=book)
                     continue
                 # **This process may not sell what its broker is not holding.**
                 #
@@ -2431,7 +2455,7 @@ class Engine:
                         f"REFUSED: held at {pos.venue or VENUE_UNKNOWN}, this "
                         f"process is wired to "
                         f"{getattr(self.broker, 'venue', None) or VENUE_UNKNOWN}",
-                        venue=pos.venue)
+                        venue=pos.venue, book=book)
                     continue
                 # **The standing sell comes off before ours goes on.**
                 #
@@ -2453,7 +2477,7 @@ class Engine:
                     # no order for `_count_the_non_fill` to see. See
                     # `_deferred_exit_cycles`.
                     self._deferred_exit_cycles[pos.occ_symbol] = held_back + 1
-                    self._log_exit(closed, pos, decision, blocked)
+                    self._log_exit(closed, pos, decision, blocked, book=book)
                     continue
                 # **Not beside an exit whose fate is unknown.** See
                 # `_exit_outcome_unknown`.
@@ -2508,7 +2532,7 @@ class Engine:
                         self._unsent_exit_cycles[pos.occ_symbol] = (
                             unsent + 1, waiting)
                         self._log_exit(closed, pos, decision,
-                                       f"NOT SENT: {waiting}")
+                                       f"NOT SENT: {waiting}", book=book)
                         continue
                 key = self._idempotency_key(intent, now, kind="exit",
                                             round_trip=pos.opened_at)
@@ -2585,12 +2609,12 @@ class Engine:
                             "NOT SENT: the venue returned an order this book "
                             f"already holds ({order.order_id}); the position "
                             "is still open and the exit is re-proposed next "
-                            "cycle", venue=order.venue)
+                            "cycle", venue=order.venue, book=book)
                         continue
                     self._count_the_non_fill(pos.occ_symbol, order)
                     self._log_exit(closed, pos, decision,
                                    self._exit_outcome(order),
-                                   venue=order.venue)
+                                   venue=order.venue, book=book)
                 except VenueMismatch as exc:
                     # The third gate, and the only one that can fire after an
                     # order has actually been placed. `broker.venue` passed the
@@ -2608,7 +2632,8 @@ class Engine:
                                    "submitted and NOT booked: the fill named "
                                    f"{exc.fill_venue} and the position is held "
                                    f"at {exc.held_at}",
-                                   venue=getattr(self.broker, "venue", None))
+                                   venue=getattr(self.broker, "venue", None),
+                                   book=book)
                 except Exception as exc:
                     # The venue the submission was *attempted* at, which is the
                     # one that refused it. The position's own venue answers a
@@ -2626,12 +2651,14 @@ class Engine:
                     self._unsent_exit_cycles[pos.occ_symbol] = (unsent + 1,
                                                                 failed)
                     self._log_exit(closed, pos, decision, failed,
-                                   venue=getattr(self.broker, "venue", None))
+                                   venue=getattr(self.broker, "venue", None),
+                                   book=book)
             except Exception as exc:
                 log.exception("exit check failed for %s; other positions "
                               "continue", pos.occ_symbol)
                 self._log_exit(closed, pos, None,
-                               f"exit check raised: {type(exc).__name__}: {exc}")
+                               f"exit check raised: {type(exc).__name__}: {exc}",
+                               book=book)
         return closed
 
     def _unpriceable_notice(self, unpriceable: list[str]) -> str:
@@ -2817,7 +2844,7 @@ class Engine:
 
     @staticmethod
     def _log_exit(sink: list[str], pos, decision, outcome: str,
-                  venue: str | None = None) -> None:
+                  venue: str | None = None, book: str | None = None) -> None:
         """Record one exit, and say it out loud.
 
         `decision` is None when the exit check itself raised, which is the one
@@ -2832,6 +2859,19 @@ class Engine:
         `VENUE_UNKNOWN` is what a position replayed off a pre-venue ledger
         reads as rather than a guess.
 
+        **The book is named too (VAL-3 survivor 2).** `book` is
+        `_exit_book_provenance(snapshot)` from the caller's own cycle --
+        `"webull_chain 2s measured"` or `"cboe_delayed 900s assumed"` -- so a
+        reader of a stop line can tell a real-time fire from one made on a
+        15-minute-old fallback without cross-referencing the chain-router log
+        by timestamp. `None` (the default, kept for the two direct-call sites
+        in `tests/test_venue_identity.py` that predate this field and pass no
+        book) omits the fragment rather than printing a guess; every call from
+        `_run_exits` passes one explicitly. Reporting only: this string is
+        never read by `should_exit`, `exit_limit` or anything that decides
+        whether or at what price a sell goes out, so a source flip changes
+        what the line says, never what the exit does.
+
         **It reaches the log.** These sentences went into `CycleResult.exits`,
         which is read for a count in `summary()` and by nothing else: the rule
         that fired, the numbers it fired on, the outcome and now the venue were
@@ -2844,8 +2884,40 @@ class Engine:
         what = decision.describe() if decision is not None else "not evaluated"
         at = venue or getattr(pos, "venue", None) or VENUE_UNKNOWN
         line = f"{pos.occ_symbol} {what} [{outcome}] @{at}"
+        if book:
+            line += f" (book {book})"
         sink.append(line)
         log.info("exit: %s", line)
+
+    @staticmethod
+    def _exit_book_provenance(snapshot: ChainSnapshot | None) -> str | None:
+        """How old and from where the book behind this cycle's exits was.
+
+        VAL-3 survivor 2. `_run_exits` receives `snapshot: ChainSnapshot |
+        None` and, before this fix, never read `snapshot.source`,
+        `snapshot.data_age_s` or `snapshot.age_is_measured` -- all three
+        already in scope where every exit is decided. After Webull is armed
+        the router can hand this stage `webull_chain` one cycle (seconds old,
+        measured) and `cboe_delayed` the next (900s, assumed, on a fallback),
+        and neither the log line nor the recorded order said which, so an
+        operator reading a fired stop could not tell a real-time decision from
+        one made on a 15-minute-old book.
+
+        Returns `None` when no chain reached this cycle at all -- `_run_exits`
+        still runs off remembered quotes and marks in that case, off no book
+        whatsoever, and that is a fact worth the line staying silent about
+        rather than inventing a source for. Otherwise the format is fixed and
+        greppable: `"{source} {age_s:.0f}s {measured|assumed}"`.
+
+        Reporting only, and it has to stay that way: nothing downstream reads
+        this string, so a wrong or missing return value can degrade what an
+        operator can tell from the log, never whether or at what price a stop
+        fires.
+        """
+        if snapshot is None:
+            return None
+        basis = "measured" if snapshot.age_is_measured else "assumed"
+        return f"{snapshot.source} {snapshot.data_age_s:.0f}s {basis}"
 
     # ------------------------------------------------------- the standing sell
     #
