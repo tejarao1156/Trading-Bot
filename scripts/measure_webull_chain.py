@@ -78,6 +78,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 
 from tbot.compute.timeto import market_date
 from tbot.data.webull_chain import SYMBOLS_PER_REQUEST, WebullChainBuilder
+from tbot.market_calendar import ET
 
 log = logging.getLogger("measure_webull_chain")
 
@@ -109,11 +110,33 @@ guessing at a different shape."""
 PYTH_KEY = "realtime_spot"
 """The key the live ``/api/market`` endpoint actually serves. The prior
 version of this script read ``underlying_realtime`` -- a boolean freshness
-flag on the WEBULL book itself, not a Pyth price -- so M5's gap-to-Pyth was
+flag on the WEBULL book itself, not a Pyth price -- so this key's own gap was
 always computed against a number that could never be there (n=0 forever).
 ``test_measure_webull_chain.py::
 test_the_pyth_gap_read_the_freshness_flag_instead_of_the_dashboards_own_spot_key``
-guards this."""
+guards this.
+
+This key is ``RotatingSpot.consensus()`` (``src/tbot/data/spot.py``): the
+MEDIAN of every source that answered fresh this cycle -- today Pyth AND
+stockanalysis -- read off the bot's own last cycle, not fetched at this
+script's instant. It is **not** a Pyth price by itself, so it no longer feeds
+``m5_pyth_gap_usd_median`` (survivor 6, VALIDATE-0927-FINDINGS.json); it now
+feeds only the separately-named, explicitly-labelled
+``m5_consensus_gap_usd_median``, which is informational and never asserted
+against the design's G5 Pyth bar."""
+
+PYTH_GAP_MAX_PAIR_SKEW_S = 10.0
+"""M5's pairing bound between the stock print's own ``quote_time``
+(``ChainSnapshot.underlying_last_ts``) and Pyth's own ``publish_time``. Pyth
+ticks continuously -- this module's docstring elsewhere in the codebase
+(``src/tbot/data/spot.py``) measured a distinct ``publish_time`` on every
+single one of twelve consecutive polls -- so two stamps more than this many
+seconds apart are not describing the same instant, and a gap computed from
+them would be noise dressed as a measurement (CLAUDE.md: "never mix sources
+inside one snapshot" applies to one source read twice at two different
+times, not only to two different sources). An operator's stated assumption,
+not a live measurement; reported alongside every run so it can be revisited
+against real pairing latency."""
 
 NEAR_EXPIRY_MAX_DTE = 60
 """M6's "near expiries present" bar: the design's own warm-band ceiling
@@ -191,6 +214,35 @@ class _CountingReader:
         return reason
 
 
+_WEBULL_CHAIN_LOGGER_NAME = "tbot.data.webull_chain"
+"""``WebullChainBuilder``'s own logger name (``__name__`` in
+``src/tbot/data/webull_chain.py``). Every refusal branch in ``_fetch_
+uncached`` logs a WARNING with its own reason before returning ``None`` --
+:class:`_ReasonCapture` below listens for exactly that, read-only, so a
+refused cycle's real reason reaches this script's report instead of only a
+log line nobody keeps (survivor 7, VALIDATE-0927-FINDINGS.json)."""
+
+
+class _ReasonCapture(logging.Handler):
+    """Captures WARNING-and-above messages from the builder's own logger
+    during one cycle's ``fetch()`` call.
+
+    Attached and removed around a single call, never left on the logger
+    between cycles -- this is instrumentation for this script's own report,
+    not a change to what the builder logs or how. If a cycle logs more than
+    one WARNING before refusing (not observed in the current builder, which
+    returns immediately after its first refusal log), every message is kept
+    and joined, rather than picking one and discarding the rest.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.WARNING)
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(record.getMessage())
+
+
 def _percentiles(values: list[float], pct: tuple[float, ...]) -> dict[str, float | None]:
     if not values:
         return {f"p{int(p * 100)}": None for p in pct}
@@ -205,9 +257,16 @@ def _percentiles(values: list[float], pct: tuple[float, ...]) -> dict[str, float
 
 
 def _pyth_underlying() -> float | None:
-    """The bot's own Pyth spot, read from its dashboard -- read-only, and
-    absent (rather than assumed) when the bot is not reachable or the key
-    is not the one the dashboard actually serves."""
+    """The bot's own dashboard consensus spot -- read-only, and absent
+    (rather than assumed) when the bot is not reachable or the key is not
+    the one the dashboard actually serves.
+
+    Despite the name (kept for the existing tests that pin the key-reading
+    behaviour), this is ``RotatingSpot.consensus()``: the median of every
+    fresh source the dashboard's last cycle saw, not a Pyth reading by
+    itself. It feeds only ``m5_consensus_gap_usd_median`` -- see
+    :func:`_build_pyth_client` and :func:`_m5_pyth_gap_usd` for the actual
+    Pyth-vs-print measurement."""
     import urllib.request
 
     try:
@@ -220,6 +279,42 @@ def _pyth_underlying() -> float | None:
         return None
     v = body.get(PYTH_KEY)
     return float(v) if isinstance(v, int | float) and v > 0 else None
+
+
+def _build_pyth_client():
+    """The real Pyth client (``tbot.data.spot.pyth_source``), armed from the
+    process environment, or ``(None, reason)`` when no key is configured.
+
+    This -- not the dashboard's own consensus key above -- is what M5's gap
+    to Pyth must be measured against: a reading fetched at (approximately)
+    this script's own instant, from Pyth alone, never blended with any other
+    source (CLAUDE.md: "never mix sources inside one snapshot")."""
+    from tbot.data.spot import pyth_source
+
+    result = pyth_source(os.environ)
+    if result is None:
+        return None, "no Pyth key configured (PYTH / PYTH_API_KEY unset)"
+    _name, client = result
+    return client, None
+
+
+def _m5_pyth_gap_usd(underlying_last: float, underlying_last_ts: dt.datetime,
+                     pyth_quote, max_skew_s: float,
+                     ) -> tuple[float | None, str | None]:
+    """M5: ``|stock print - Pyth price|``, counted only when the print's own
+    stamp and Pyth's ``publish_time`` are within ``max_skew_s`` of each
+    other. ``(None, reason)`` when no usable pair could be formed --
+    CLAUDE.md's "missing data must never become invented data" applies to a
+    gap computed from two stamps that are not describing the same instant as
+    much as it applies to a gap with nothing on one side at all."""
+    if pyth_quote is None:
+        return None, "no Pyth reading this cycle"
+    skew = abs((pyth_quote.at - underlying_last_ts).total_seconds())
+    if skew > max_skew_s:
+        return None, (
+            f"pyth stamp skew {skew:.1f}s exceeds the {max_skew_s:.0f}s "
+            "pairing bound")
+    return abs(underlying_last - pyth_quote.price), None
 
 
 def _hot_quotes(quotes, hot_symbols: frozenset[str] | None) -> list:
@@ -321,10 +416,13 @@ def run(cycles: int, interval_s: float, data_dir: pathlib.Path) -> dict:
 
     counting = _CountingReader(reader)
     builder = WebullChainBuilder(counting, data_dir)
+    pyth_client, pyth_client_reason = _build_pyth_client()
 
     hot_row_ages_s: list[float] = []
     stock_ages_s: list[float] = []
     pyth_gaps: list[float] = []
+    pyth_gap_drop_reasons: list[str] = []
+    consensus_gaps: list[float] = []
     requests_per_cycle: list[int] = []
     seconds_per_cycle: list[float] = []
     quote_counts: list[int] = []
@@ -339,7 +437,10 @@ def run(cycles: int, interval_s: float, data_dir: pathlib.Path) -> dict:
     near_expiry_seen = False
     cycles_with_snapshot = 0
     cycles_refused = 0
+    cycles_refused_after_warmup = 0
     breaker_open_cycles = 0
+    refusals: list[dict[str, object]] = []
+    webull_chain_logger = logging.getLogger(_WEBULL_CHAIN_LOGGER_NAME)
 
     print(f"measuring {cycles} cycles, {interval_s:.0f}s apart -- read-only, "
          "no order is ever placed")
@@ -349,11 +450,15 @@ def run(cycles: int, interval_s: float, data_dir: pathlib.Path) -> dict:
         breaker_before = counting.breaker_open_observations
         t0 = time.perf_counter()
         now = dt.datetime.now(dt.UTC)
+        capture = _ReasonCapture()
+        webull_chain_logger.addHandler(capture)
         try:
             snap = builder.fetch(now)
         except Exception as exc:  # SourceNotDue included: a cycle never raises
-            print(f"  cycle {k}: not due / failed ({type(exc).__name__})")
             snap = None
+            capture.messages.append(f"{type(exc).__name__}: {exc}")
+        finally:
+            webull_chain_logger.removeHandler(capture)
         elapsed = time.perf_counter() - t0
         after = (counting.snapshot_requests, counting.list_requests,
                  counting.stock_requests)
@@ -373,8 +478,17 @@ def run(cycles: int, interval_s: float, data_dir: pathlib.Path) -> dict:
 
         if snap is None:
             cycles_refused += 1
-            print(f"  cycle {k}: refused (coverage, spot, or listing not "
-                 "ready yet)")
+            if cycles_with_snapshot > 0:
+                cycles_refused_after_warmup += 1
+            reason = ("; ".join(capture.messages) if capture.messages
+                      else "refused with no reason logged by the builder")
+            refusals.append({
+                "cycle": k,
+                "at_et": now.astimezone(ET).isoformat(),
+                "reason": reason,
+                "after_warmup": cycles_with_snapshot > 0,
+            })
+            print(f"  cycle {k}: refused ({reason})")
         else:
             cycles_with_snapshot += 1
             quote_counts.append(len(snap.quotes))
@@ -398,9 +512,18 @@ def run(cycles: int, interval_s: float, data_dir: pathlib.Path) -> dict:
             if snap.underlying_last_ts is not None:
                 stock_ages_s.append(
                     max(0.0, (now - snap.underlying_last_ts).total_seconds()))
-                pyth = _pyth_underlying()
-                if pyth is not None and pyth > 0:
-                    pyth_gaps.append(abs(snap.underlying_last - pyth))
+                pyth_quote = (pyth_client.fetch(dt.datetime.now(dt.UTC))
+                             if pyth_client is not None else None)
+                gap, drop_reason = _m5_pyth_gap_usd(
+                    snap.underlying_last, snap.underlying_last_ts,
+                    pyth_quote, PYTH_GAP_MAX_PAIR_SKEW_S)
+                if gap is not None:
+                    pyth_gaps.append(gap)
+                elif drop_reason is not None:
+                    pyth_gap_drop_reasons.append(drop_reason)
+                consensus = _pyth_underlying()
+                if consensus is not None and consensus > 0:
+                    consensus_gaps.append(abs(snap.underlying_last - consensus))
             print(f"  cycle {k}: {len(snap.quotes)} quotes, age "
                  f"{snap.data_age_s:.0f}s, spot {snap.spot:.2f}, "
                  f"{requests_per_cycle[-1]} requests, {elapsed:.2f}s")
@@ -420,6 +543,8 @@ def run(cycles: int, interval_s: float, data_dir: pathlib.Path) -> dict:
         "cycles": cycles,
         "cycles_with_snapshot": cycles_with_snapshot,
         "cycles_refused": cycles_refused,
+        "cycles_refused_after_warmup": cycles_refused_after_warmup,
+        "refusals": refusals,
         "quote_count_last": quote_counts[-1] if quote_counts else None,
         "quote_count_median": statistics.median(quote_counts) if quote_counts else None,
         "m1_hot_row_age_s": _percentiles(hot_row_ages_s, (0.50, 0.90, 0.99)),
@@ -448,6 +573,20 @@ def run(cycles: int, interval_s: float, data_dir: pathlib.Path) -> dict:
         "m5_stock_age_s": _percentiles(stock_ages_s, (0.50, 0.90)),
         "m5_pyth_gap_usd_median": statistics.median(pyth_gaps) if pyth_gaps else None,
         "m5_pyth_gap_n": len(pyth_gaps),
+        "m5_pyth_gap_max_pair_skew_s": PYTH_GAP_MAX_PAIR_SKEW_S,
+        "m5_pyth_gap_reason": (
+            pyth_client_reason if pyth_client is None
+            else (pyth_gap_drop_reasons[-1]
+                 if not pyth_gaps and pyth_gap_drop_reasons else None)),
+        "m5_pyth_gap_pairs_dropped": len(pyth_gap_drop_reasons),
+        "m5_consensus_gap_usd_median": (
+            statistics.median(consensus_gaps) if consensus_gaps else None),
+        "m5_consensus_gap_n": len(consensus_gaps),
+        "m5_consensus_gap_is_not_pyth": (
+            "this dashboard-served value is RotatingSpot.consensus() -- the "
+            "median of every fresh source (today Pyth and stockanalysis) "
+            "read off the bot's own last cycle, informational only. "
+            "m5_pyth_gap_usd_median above is the real Pyth comparison"),
         "m6_listing_size_last": listing_sizes[-1] if listing_sizes else None,
         "m6_near_expiry_present": near_expiry_seen,
         "m7_parity_gap_usd_median": (
